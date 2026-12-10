@@ -1,0 +1,138 @@
+[crates.obsr-model]
+domain = "obsr-data-db"
+allowed-dependencies = []
+
+[crates.obsr-config]
+domain = "obsr-data-db"
+allowed-dependencies = ["obsr-model"]
+
+[crates.obsr-db]
+domain = "obsr-data-db"
+allowed-dependencies = ["obsr-model", "obsr-config"]
+
+[crates.obsr-telemetry]
+domain = "obsr-data-db"
+allowed-dependencies = []
+
+[crates.obsr-admin]
+domain = "obsr-data-db"
+allowed-dependencies = ["obsr-model", "obsr-config", "obsr-db", "obsr-telemetry"]
+
+[crates.xtask]
+domain = "obsr-data-db"
+allowed-dependencies = []
+
+[crates.obsr-proto]
+domain = "obsr-backend-core"
+allowed-dependencies = ["obsr-model"]
+
+[crates.obsr-solv-sys]
+domain = "obsr-backend-core"
+allow-unsafe = true
+allowed-dependencies = []
+
+[crates.obsr-solv]
+domain = "obsr-backend-core"
+allowed-dependencies = ["obsr-solv-sys", "obsr-model"]
+
+[crates.obsr-buildrecipe]
+domain = "obsr-backend-core"
+allowed-dependencies = ["obsr-model"]
+
+[crates.obsr-filestore]
+domain = "obsr-backend-core"
+allowed-dependencies = ["obsr-model"]
+
+[crates.obsr-source]
+domain = "obsr-backend-core"
+allowed-dependencies = [
+    "obsr-model",
+    "obsr-config",
+    "obsr-db",
+    "obsr-filestore",
+    "obsr-buildrecipe",
+    "obsr-proto",
+]
+
+[crates.obsr-repostore]
+domain = "obsr-backend-core"
+allowed-dependencies = [
+    "obsr-model",
+    "obsr-config",
+    "obsr-db",
+    "obsr-filestore",
+    "obsr-proto",
+    "obsr-solv",
+]
+
+[crates.obsr-scheduler]
+domain = "obsr-backend-core"
+allowed-dependencies = [
+    "obsr-model",
+    "obsr-config",
+    "obsr-db",
+    "obsr-solv",
+    "obsr-buildrecipe",
+]
+
+[crates.obsr-dispatcher]
+domain = "obsr-backend-core"
+allowed-dependencies = ["obsr-model", "obsr-config", "obsr-db", "obsr-proto"]
+
+[crates.obsr-signer]
+domain = "obsr-backend-core"
+allowed-dependencies = ["obsr-model", "obsr-config", "obsr-db"]
+
+[crates.obsr-publisher]
+domain = "obsr-backend-core"
+allowed-dependencies = ["obsr-model", "obsr-config", "obsr-db", "obsr-filestore"]
+
+[crates.obsr-backend]
+domain = "obsr-backend-core"
+allowed-dependencies = [
+    "obsr-model",
+    "obsr-config",
+    "obsr-db",
+    "obsr-telemetry",
+    "obsr-proto",
+    "obsr-solv-sys",
+    "obsr-solv",
+    "obsr-buildrecipe",
+    "obsr-filestore",
+    "obsr-source",
+    "obsr-repostore",
+    "obsr-scheduler",
+    "obsr-dispatcher",
+    "obsr-signer",
+    "obsr-publisher",
+]
+
+[crates.obsr-worker]
+domain = "obsr-worker"
+allowed-dependencies = ["obsr-proto", "obsr-model", "obsr-telemetry"]
+
+[crates.obsr-service-runner]
+domain = "obsr-worker"
+allowed-dependencies = ["obsr-model", "obsr-config", "obsr-db", "obsr-telemetry"]
+
+[crates.obsr-api]
+domain = "obsr-api"
+allowed-dependencies = [
+    "obsr-backend",
+    "obsr-model",
+    "obsr-config",
+    "obsr-db",
+    "obsr-telemetry",
+]
+
+[crates.obsr-osc-core]
+domain = "obsr-osc"
+allowed-dependencies = ["obsr-model"]
+
+[crates.obsr-osc]
+domain = "obsr-osc"
+allowed-dependencies = ["obsr-osc-core", "obsr-model"]
+
+[crates.obsr-compat-qa]
+domain = "obsr-compat-qa"
+allowed-dependencies = []

@@ -1,0 +1,19 @@
+[package]
+name = "obsr-solv-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+# Cargo cannot inherit workspace lints and override individual entries.
+# This is the only crate permitted to use unsafe Rust.
+[lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "warn"
