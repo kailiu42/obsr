@@ -1,0 +1,53 @@
+# Contributing to OBSR
+
+Start a topic branch from the latest `main` and open one PR per issue. Include
+the issue key in the PR title and the checks you ran in the description. Sign
+off every commit with `git commit -s`. Do not push directly to `main`,
+self-merge, or open throwaway PRs to exercise CI.
+
+## Domain boundaries
+
+Modify only the crates or directories your issue owns. `architecture.toml`
+lists each crate's `domain` and `allowed-dependencies`, including build and
+test dependencies. API code accesses backend services through the
+`obsr-backend` facade; compatibility tests use HTTP and CLI only. Coordinate
+cross-domain changes through prerequisite issues and explain changes to the
+dependency policy in the PR.
+
+Declare external dependencies in `[workspace.dependencies]` and inherit them
+in members. Commit `Cargo.lock` changes; use the pinned toolchain from
+`rust-toolchain.toml`. Upgrade the toolchain in its own PR with the accompanying
+lint fixes. `obsr-solv-sys` is the only crate allowed to contain `unsafe`; each
+unsafe block there must have a documented safety invariant.
+
+Reimplement upstream behavior from its contracts and compatibility tests,
+rather than translating upstream code line by line. Review license terms when
+adopting source or adding dependencies.
+
+## PR checks
+
+Run these from the repository root:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo xtask check-arch
+cargo deny --locked check
+```
+
+Install `cargo-deny` 0.22.3 for the same dependency checks as CI. Report
+verification results in the PR; CI also checks commit sign-offs.
+
+## Observability
+
+Initialize stderr logging once per process through `obsr-telemetry`. Explicit
+log filters take precedence over `RUST_LOG`; stdout remains available for CLI
+output. Libraries emit events and metrics without installing global state.
+
+Use metric names of the form `obsr_<component>_<name>_<unit>`; do not use project
+names, package names, or usernames as labels. Keep `/livez`, `/readyz`, and
+`/metrics` on an internal admin listener (conventional port 9464), not on the
+public Gateway. Workers should bind this listener to loopback by default.
+Liveness reports that the server is running; readiness reports whether its
+registered dependencies are usable.
