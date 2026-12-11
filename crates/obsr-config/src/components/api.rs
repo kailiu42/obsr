@@ -1,5 +1,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::{NonZeroU32, NonZeroUsize};
 
+use ipnet::IpNet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +27,7 @@ pub struct ApiConfig {
     pub redis: RedisConfig,
     /// Public API and Web UI addresses.
     pub public: PublicConfig,
-    /// API listener settings.
+    /// API listener and request settings.
     #[serde(default)]
     pub api: ApiSettings,
     /// Authentication and identity settings.
@@ -41,26 +43,95 @@ impl Validate for ApiConfig {
         self.database.validate(issues);
         self.redis.validate(issues);
         self.public.validate(issues);
+        self.api.validate(issues);
         self.oidc.validate(issues);
     }
 }
 
-/// API server listener settings.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+/// API listener and request settings.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ApiSettings {
     /// Address for the API listener.
-    #[serde(default = "listen")]
     pub listen: SocketAddr,
+    /// Default request body limit for XML API routes, in bytes.
+    pub max_body_size: NonZeroUsize,
+    /// CIDRs of peers allowed to supply forwarded client addresses.
+    ///
+    /// When empty, use only the peer address. Canonicalize peer addresses with
+    /// `IpAddr::to_canonical` before matching so IPv4-mapped IPv6 addresses
+    /// match IPv4 networks on dual-stack listeners.
+    pub trusted_proxies: Vec<IpNet>,
+    /// Per-replica token bucket settings.
+    pub rate_limit: RateLimitConfig,
 }
 
 impl Default for ApiSettings {
     fn default() -> Self {
-        Self { listen: listen() }
+        Self {
+            listen: (Ipv4Addr::UNSPECIFIED, 8080).into(),
+            max_body_size: NonZeroUsize::new(16 * 1024 * 1024).expect("16 MiB is nonzero"),
+            trusted_proxies: Vec::new(),
+            rate_limit: RateLimitConfig::default(),
+        }
     }
 }
 
-fn listen() -> SocketAddr {
-    (Ipv4Addr::UNSPECIFIED, 8080).into()
+impl Validate for ApiSettings {
+    fn validate(&self, issues: &mut ValidationIssues) {
+        for (i, network) in self.trusted_proxies.iter().enumerate() {
+            if network.prefix_len() == 0 {
+                issues.add(
+                    format!("api.trusted_proxies[{i}]"),
+                    "must not trust every address in an IP family",
+                );
+            } else if network.addr() != network.network() {
+                issues.add(
+                    format!("api.trusted_proxies[{i}]"),
+                    "must have all host bits set to zero",
+                );
+            }
+        }
+    }
+}
+
+/// Request quotas for authenticated and anonymous clients.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct RateLimitConfig {
+    /// Enable request rate limiting.
+    pub enabled: bool,
+    /// Quota for authenticated clients, keyed by login.
+    pub authenticated: RateLimitQuota,
+    /// Quota for anonymous clients, keyed by client IP address.
+    pub anonymous: RateLimitQuota,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            authenticated: RateLimitQuota {
+                per_second: NonZeroU32::new(50).expect("authenticated rate is nonzero"),
+                burst: NonZeroU32::new(200).expect("authenticated burst is nonzero"),
+            },
+            anonymous: RateLimitQuota {
+                per_second: NonZeroU32::new(10).expect("anonymous rate is nonzero"),
+                burst: NonZeroU32::new(50).expect("anonymous burst is nonzero"),
+            },
+        }
+    }
+}
+
+/// Refill rate and burst capacity of one client's token bucket.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct RateLimitQuota {
+    /// Tokens replenished per second.
+    pub per_second: NonZeroU32,
+    /// Maximum tokens held in the bucket.
+    pub burst: NonZeroU32,
 }

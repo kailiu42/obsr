@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,13 @@ use url::Url;
 use super::Duration;
 use crate::{Secret, Validate, ValidationIssues};
 
-/// Client credentials for the RFC 7662 token introspection fallback.
+const MAX_CACHE_TTL: Duration = Duration::from_secs(3600);
+
+fn cache_ttl() -> Duration {
+    Duration::from_secs(60)
+}
+
+/// Settings for the RFC 7662 token introspection fallback.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -17,6 +24,9 @@ pub struct IntrospectionConfig {
     /// Introspection client secret.
     #[serde(rename = "client_secret_file", alias = "client_secret")]
     pub client_secret: Secret,
+    /// Maximum lifetime of a positive result, also bounded by the token's `exp`.
+    #[serde(default = "cache_ttl")]
+    pub cache_ttl: Duration,
 }
 
 /// Confidential client used by the Web UI backend.
@@ -83,6 +93,11 @@ pub struct ApiOidcConfig {
     pub clock_skew: Duration,
     /// Lifetime of cached JSON Web Key Sets.
     pub jwks_cache_ttl: Duration,
+    /// Lifetime of cached identities, including suspension, groups, and global roles.
+    #[serde(default = "cache_ttl")]
+    pub identity_cache_ttl: Duration,
+    /// PEM CA file to trust for identity provider HTTPS in addition to system roots.
+    pub ca_file: Option<PathBuf>,
     /// Optional fallback for opaque tokens.
     pub introspection: Option<IntrospectionConfig>,
     /// Identity provider claims used for logins and groups.
@@ -104,8 +119,13 @@ impl Validate for ApiOidcConfig {
             &self.issuer,
             self.insecure_allow_http_issuer,
             &self.audiences,
+            self.ca_file.as_deref(),
+            self.introspection.as_ref(),
             issues,
         );
+        if !(Duration::from_secs(1)..=MAX_CACHE_TTL).contains(&self.identity_cache_ttl) {
+            issues.add("oidc.identity_cache_ttl", "must be between 1s and 1h");
+        }
     }
 }
 
@@ -126,6 +146,8 @@ pub struct DispatcherOidcConfig {
     pub clock_skew: Duration,
     /// Lifetime of cached JSON Web Key Sets.
     pub jwks_cache_ttl: Duration,
+    /// PEM CA file to trust for identity provider HTTPS in addition to system roots.
+    pub ca_file: Option<PathBuf>,
     /// Optional fallback for opaque tokens.
     pub introspection: Option<IntrospectionConfig>,
     /// Role required of worker tokens.
@@ -141,6 +163,8 @@ impl Validate for DispatcherOidcConfig {
             &self.issuer,
             self.insecure_allow_http_issuer,
             &self.audiences,
+            self.ca_file.as_deref(),
+            self.introspection.as_ref(),
             issues,
         );
     }
@@ -154,6 +178,8 @@ fn validate_resource_server(
     issuer: &Url,
     insecure_allow_http_issuer: bool,
     audiences: &[String],
+    ca_file: Option<&Path>,
+    introspection: Option<&IntrospectionConfig>,
     issues: &mut ValidationIssues,
 ) {
     if !super::public::is_http_endpoint(issuer) {
@@ -175,5 +201,16 @@ fn validate_resource_server(
     }
     if audiences.is_empty() {
         issues.add("oidc.audiences", "must contain at least one audience");
+    }
+    if ca_file.is_some_and(|path| path.as_os_str().is_empty()) {
+        issues.add("oidc.ca_file", "must not be empty");
+    }
+    if introspection.is_some_and(|config| {
+        config.cache_ttl.as_std().is_zero() || config.cache_ttl > MAX_CACHE_TTL
+    }) {
+        issues.add(
+            "oidc.introspection.cache_ttl",
+            "must be greater than 0 and at most 1h",
+        );
     }
 }

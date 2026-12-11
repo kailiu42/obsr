@@ -1,4 +1,9 @@
-use std::{io::Write, net::SocketAddr, time::Duration};
+use std::{
+    io::Write,
+    net::SocketAddr,
+    num::{NonZeroU32, NonZeroUsize},
+    time::Duration,
+};
 
 use obsr_config::{
     Component, ConfigError, EnvSource, FileSource, LoadOptions, SecretFiles, check,
@@ -8,7 +13,7 @@ use obsr_config::{
     load,
     sections::{DatabaseSslMode, DomainMode, LogFormat},
 };
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, tempdir};
 
 const DATABASE: &str = "\
 database:
@@ -30,6 +35,10 @@ oidc:
   clock_skew: 15s
   jwks_cache_ttl: 10m
 ";
+
+const INTROSPECTION: &str = "  introspection:\n    client_id: obsr-introspection\n";
+
+const DISPATCHER: &str = "  roles_claim: roles\ndispatcher:\n  listen: 0.0.0.0:9101\n";
 
 const SINGLE: &str = "\
 public:
@@ -91,6 +100,59 @@ fn api_defaults_keep_separate_domains_and_enable_probes() {
     assert_eq!(config.oidc.claims.login, "preferred_username");
     assert_eq!(config.oidc.claims.groups, "groups");
     assert!(config.oidc.global_roles.admin.is_empty());
+    assert_eq!(NonZeroUsize::get(config.api.max_body_size), 16_777_216);
+    assert!(config.api.trusted_proxies.is_empty());
+    let rate_limit = config.api.rate_limit;
+    assert!(rate_limit.enabled);
+    let authenticated = rate_limit.authenticated;
+    let anonymous = rate_limit.anonymous;
+    assert_eq!(
+        [authenticated.per_second, authenticated.burst].map(NonZeroU32::get),
+        [50, 200]
+    );
+    assert_eq!(
+        [anonymous.per_second, anonymous.burst].map(NonZeroU32::get),
+        [10, 50]
+    );
+    assert_eq!(
+        config.oidc.identity_cache_ttl.as_std(),
+        Duration::from_secs(60)
+    );
+    assert!(config.oidc.ca_file.is_none());
+}
+
+#[test]
+fn api_limits_require_positive_values_and_complete_quotas() {
+    let base = format!("{DATABASE}{REDIS}{SINGLE}{OIDC}api:\n");
+    let zero_body = format!("{base}  max_body_size: 0\n");
+    assert_failure(check_yaml(Component::Api, &zero_body), "api.max_body_size");
+
+    for bucket in ["authenticated", "anonymous"] {
+        for (quota, field) in [
+            ("per_second: 0, burst: 1", "per_second"),
+            ("per_second: 1, burst: 0", "burst"),
+            ("per_second: 1", "burst"),
+            ("burst: 1", "per_second"),
+        ] {
+            let yaml = format!("{base}  rate_limit:\n    {bucket}: {{{quota}}}\n");
+            assert_failure(
+                check_yaml(Component::Api, &yaml),
+                &format!("api.rate_limit.{bucket}.{field}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn trusted_proxy_errors_identify_the_entry_without_echoing_it() {
+    for input in ["10.0.0.5/8", "0.0.0.0/0", "::/0", "10.0.0.1", "bogus"] {
+        let yaml = format!(
+            "{DATABASE}{REDIS}{SINGLE}{OIDC}api:\n  trusted_proxies: ['192.0.2.0/24', '{input}']\n"
+        );
+        let error = assert_failure(check_yaml(Component::Api, &yaml), "api.trusted_proxies[1]");
+        assert!(!error.to_string().contains(input), "{error}");
+        assert!(!format!("{error:?}").contains(input), "{error:?}");
+    }
 }
 
 #[test]
@@ -141,19 +203,19 @@ fn an_http_issuer_requires_an_explicit_opt_in_and_audience() {
 
 #[test]
 fn dispatcher_auth_uses_the_same_issuer_rules_but_its_own_role_settings() {
-    let settings = "  roles_claim: roles\ndispatcher:\n  listen: 0.0.0.0:9101\n";
     let http = OIDC.replace("https://", "http://");
     assert_failure(
         check_yaml(
             Component::Dispatcher,
-            &format!("{DATABASE}{REDIS}{http}{settings}"),
+            &format!("{DATABASE}{REDIS}{http}{DISPATCHER}"),
         ),
         "oidc.issuer",
     );
 
-    let (_file, options) = write_config(&format!("{DATABASE}{REDIS}{OIDC}{settings}"));
+    let (_file, options) = write_config(&format!("{DATABASE}{REDIS}{OIDC}{DISPATCHER}"));
     let config = load::<DispatcherConfig>(&options).expect("load dispatcher configuration");
     assert_eq!(config.oidc.worker_role, "obsr-worker");
+    assert!(config.oidc.ca_file.is_none());
     assert_eq!(
         config.dispatcher.keepalive_interval.as_std(),
         Duration::from_secs(30)
@@ -167,11 +229,77 @@ fn dispatcher_auth_uses_the_same_issuer_rules_but_its_own_role_settings() {
         Duration::from_secs(45)
     );
 
-    let with_api_claims = format!("{DATABASE}{REDIS}{OIDC}  claims: {{}}\n{settings}");
+    let with_api_claims = format!("{DATABASE}{REDIS}{OIDC}  claims: {{}}\n{DISPATCHER}");
     assert_failure(
         check_yaml(Component::Dispatcher, &with_api_claims),
         "oidc.claims",
     );
+}
+
+#[test]
+fn api_identity_cache_ttl_has_inclusive_bounds() {
+    for input in ["999ms", "61m"] {
+        let yaml = format!("{DATABASE}{REDIS}{SINGLE}{OIDC}  identity_cache_ttl: {input}\n");
+        assert_failure(check_yaml(Component::Api, &yaml), "oidc.identity_cache_ttl");
+    }
+    for (input, seconds) in [("1s", 1), ("1h", 3_600)] {
+        let yaml = format!("{DATABASE}{REDIS}{SINGLE}{OIDC}  identity_cache_ttl: {input}\n");
+        let (_file, options) = write_config(&yaml);
+        let config = load::<ApiConfig>(&options).expect("load a TTL at the inclusive bound");
+        assert_eq!(
+            config.oidc.identity_cache_ttl.as_std(),
+            Duration::from_secs(seconds),
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn both_oidc_roles_accept_a_ca_path_and_default_the_introspection_cache_ttl() {
+    let dir = tempdir().expect("temporary directory for the unmounted CA path");
+    let ca_file = dir.path().join("idp-ca.pem");
+    let oidc = format!("{OIDC}  ca_file: '{}'\n{INTROSPECTION}", ca_file.display());
+    let secret = EnvSource::Vars(vec![(
+        "OBSR__OIDC__INTROSPECTION__CLIENT_SECRET".into(),
+        "test-secret".into(),
+    )]);
+
+    let (_api_file, mut api_options) = write_config(&format!("{DATABASE}{REDIS}{SINGLE}{oidc}"));
+    api_options.env = secret.clone();
+    let api = load::<ApiConfig>(&api_options).expect("load API with introspection configured");
+    assert_eq!(api.oidc.ca_file.as_deref(), Some(ca_file.as_path()));
+    let introspection = api.oidc.introspection.expect("configured introspection");
+    assert_eq!(introspection.cache_ttl.as_std(), Duration::from_secs(60));
+
+    let (_dispatcher_file, mut dispatcher_options) =
+        write_config(&format!("{DATABASE}{REDIS}{oidc}{DISPATCHER}"));
+    dispatcher_options.env = secret;
+    let dispatcher = load::<DispatcherConfig>(&dispatcher_options)
+        .expect("load dispatcher with introspection configured");
+    assert_eq!(dispatcher.oidc.ca_file.as_deref(), Some(ca_file.as_path()));
+    let introspection = dispatcher
+        .oidc
+        .introspection
+        .expect("configured introspection");
+    assert_eq!(introspection.cache_ttl.as_std(), Duration::from_secs(60));
+}
+
+#[test]
+fn both_oidc_roles_reject_out_of_range_introspection_ttls_and_empty_ca_paths() {
+    for (component, public, settings) in [
+        (Component::Api, SINGLE, ""),
+        (Component::Dispatcher, "", DISPATCHER),
+    ] {
+        for input in ["0s", "2h"] {
+            let yaml = format!(
+                "{DATABASE}{REDIS}{public}{OIDC}{INTROSPECTION}    client_secret_file: /run/secrets/oidc-introspection\n    cache_ttl: {input}\n{settings}"
+            );
+            assert_failure(check_yaml(component, &yaml), "oidc.introspection.cache_ttl");
+        }
+
+        let yaml = format!("{DATABASE}{REDIS}{public}{OIDC}  ca_file: ''\n{settings}");
+        assert_failure(check_yaml(component, &yaml), "oidc.ca_file");
+    }
 }
 
 #[test]
