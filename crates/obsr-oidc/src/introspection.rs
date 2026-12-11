@@ -3,18 +3,13 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use base64::prelude::{BASE64_STANDARD, Engine as _};
 use moka::{Expiry, future::Cache};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
-use url::form_urlencoded;
 
-use crate::{
-    ConfigError, IntrospectionConfig, TokenSource, VerifiedToken, Verifier, VerifyError, http,
-    token,
-};
+use crate::{IntrospectionConfig, TokenSource, VerifiedToken, Verifier, VerifyError, http, token};
 
 const NEGATIVE_TTL: Duration = Duration::from_secs(10);
 const MAX_CACHE_ENTRIES: u64 = 4096;
@@ -51,21 +46,9 @@ impl Expiry<Fingerprint, Cached> for EntryExpiry {
 }
 
 impl Introspection {
-    pub(crate) fn new(config: IntrospectionConfig) -> Result<Self, ConfigError> {
-        // RFC 6749 requires form-encoding each credential before applying Basic encoding.
-        let mut credentials: String =
-            form_urlencoded::byte_serialize(config.client_id.as_bytes()).collect();
-        credentials.push(':');
-        credentials.extend(form_urlencoded::byte_serialize(
-            config.client_secret.as_bytes(),
-        ));
-        let mut encoded = String::from("Basic ");
-        BASE64_STANDARD.encode_string(credentials, &mut encoded);
-        let mut auth =
-            HeaderValue::from_str(&encoded).map_err(|_| ConfigError::IntrospectionCredentials)?;
-        auth.set_sensitive(true);
-        Ok(Self {
-            auth,
+    pub(crate) fn new(config: IntrospectionConfig) -> Self {
+        Self {
+            auth: http::client_secret_basic(&config.client_id, &config.client_secret),
             cache: Cache::builder()
                 .max_capacity(MAX_CACHE_ENTRIES)
                 .expire_after(EntryExpiry {
@@ -73,7 +56,7 @@ impl Introspection {
                 })
                 .build(),
             permits: Semaphore::new(MAX_IN_FLIGHT),
-        })
+        }
     }
 
     pub(crate) async fn verify(

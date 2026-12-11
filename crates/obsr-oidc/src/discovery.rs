@@ -20,6 +20,10 @@ pub(crate) struct Metadata {
     pub(crate) issuer: String,
     pub(crate) jwks_uri: Option<Url>,
     pub(crate) introspection_endpoint: Option<Url>,
+    pub(crate) authorization_endpoint: Option<Url>,
+    pub(crate) token_endpoint: Option<Url>,
+    pub(crate) end_session_endpoint: Option<Url>,
+    pub(crate) code_challenge_methods_supported: Option<Vec<String>>,
 }
 
 pub(crate) struct Discovery {
@@ -82,6 +86,9 @@ impl Discovery {
                     if old.issuer != next.issuer
                         || old.jwks_uri != next.jwks_uri
                         || old.introspection_endpoint != next.introspection_endpoint
+                        || old.authorization_endpoint != next.authorization_endpoint
+                        || old.token_endpoint != next.token_endpoint
+                        || old.end_session_endpoint != next.end_session_endpoint
                     {
                         tracing::info!("OIDC discovery issuer or endpoints changed");
                     }
@@ -160,10 +167,16 @@ async fn fetch(
     }
     if (introspection && metadata.introspection_endpoint.is_none())
         || (!introspection && metadata.jwks_uri.is_none())
-        || [&metadata.jwks_uri, &metadata.introspection_endpoint]
-            .into_iter()
-            .flatten()
-            .any(|url| !http::valid_url(url, issuer.scheme() == "http"))
+        || [
+            &metadata.jwks_uri,
+            &metadata.introspection_endpoint,
+            &metadata.authorization_endpoint,
+            &metadata.token_endpoint,
+            &metadata.end_session_endpoint,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|url| !http::valid_url(url, issuer.scheme() == "http"))
     {
         return Err(VerifyError::InvalidMetadata);
     }
@@ -182,6 +195,10 @@ mod tests {
                 issuer: "https://idp.example".into(),
                 jwks_uri: None,
                 introspection_endpoint: None,
+                authorization_endpoint: None,
+                token_endpoint: None,
+                end_session_endpoint: None,
+                code_challenge_methods_supported: None,
             })
         };
         let old = metadata();
