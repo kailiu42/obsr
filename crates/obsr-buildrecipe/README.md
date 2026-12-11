@@ -41,3 +41,26 @@ cargo fuzz run --sanitizer none macro_expand \
 The checked-in samples are initial edge-case inputs. Put minimized crash
 inputs in `fuzz/regressions/<target>/` to replay them offline and seed that
 target in CI.
+
+## Verification
+
+The modules listed under `verification.modules` in `architecture.toml` must
+keep a Kani proof and are covered by property tests (RFC-0002 §§4.2, 5.1).
+
+- Kani harnesses live in `src/<module>/verification.rs`, behind
+  `#[cfg(kani)]`. Each file header lists what is proven, within which input
+  bounds, and what is not. Harnesses gated by `obsr_kani_deep` run nightly.
+- Property tests live in `tests/properties/`; the document-budget property is
+  a unit test in `src/macros/budget.rs`. Strategies and renderers in
+  `tests/strategies/` are shared with the generative differential tests.
+- Commit any `proptest-regressions` file that a real failure produces.
+
+From the workspace root:
+
+```sh
+source .github/verify-tools.env
+cargo kani -p obsr-buildrecipe -j 2 --output-format terse -Z unstable-options --harness-timeout 120s
+RUSTFLAGS="--cfg obsr_kani_deep" cargo kani -p obsr-buildrecipe --harness _deep -Z unstable-options --harness-timeout 30m
+PROPTEST_RNG_SEED=1 cargo test -p obsr-buildrecipe --locked --test properties
+PROPTEST_CASES=20000 cargo test -p obsr-buildrecipe --locked
+```
