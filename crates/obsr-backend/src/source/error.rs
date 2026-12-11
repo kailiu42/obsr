@@ -1,6 +1,7 @@
 use std::fmt::Display;
 
 use obsr_db::source::meta::MetaError;
+use obsr_db::source::meta_revisions::MetaRevisionError;
 use obsr_db::source::packages::PackageError;
 use obsr_db::source::prjconf::ProjectConfigError;
 use obsr_db::source::projects::ProjectError;
@@ -170,6 +171,30 @@ impl From<MetaError> for SourceServiceError {
                 Self::new(Conflict, "repository_in_use", error.to_string())
             }
             MetaError::Database(error) => error.into(),
+            _ => Self::internal(error),
+        }
+    }
+}
+
+impl From<MetaRevisionError> for SourceServiceError {
+    fn from(error: MetaRevisionError) -> Self {
+        match error {
+            MetaRevisionError::NotFound => {
+                Self::new(SourceErrorKind::NotFound, "unknown_meta", error.to_string())
+            }
+            MetaRevisionError::RevisionConflict | MetaRevisionError::RevisionExhausted => {
+                Self::new(
+                    SourceErrorKind::Conflict,
+                    "revision_conflict",
+                    error.to_string(),
+                )
+            }
+            MetaRevisionError::NumberOutOfRange(_) => Self::new(
+                SourceErrorKind::BadRequest,
+                "invalid_revision",
+                error.to_string(),
+            ),
+            MetaRevisionError::Database(error) => error.into(),
             _ => Self::internal(error),
         }
     }

@@ -18,8 +18,8 @@ use obsr_storage_client::{ServiceToken, ShardRouter, StorageClient};
 
 use super::{
     BlobInfo, ByteRange, CommitOptions, CommitTarget, FileDownload, FileListCommit, FileUpload,
-    ReadOptions, SourceErrorKind, SourceFuture, SourceService, SourceServiceError, SourceStream,
-    UploadFile, UploadTarget, listing, metadata,
+    MetaUpdate, ReadOptions, SourceErrorKind, SourceFuture, SourceService, SourceServiceError,
+    SourceStream, UploadFile, UploadTarget, listing, metadata,
 };
 
 /// Reads repository state from PostgreSQL and routes blob, commit and expansion operations.
@@ -103,9 +103,9 @@ impl SourceService for BackendSourceService {
     fn create_project<'a>(
         &'a self,
         project: &'a ProjectName,
-        spec: &'a ProjectMetaSpec,
+        update: MetaUpdate<'a, ProjectMetaSpec>,
     ) -> SourceFuture<'a, Project> {
-        Box::pin(metadata::create_project(&self.db, project, spec))
+        Box::pin(metadata::create_project(&self.db, project, update))
     }
 
     fn project_meta<'a>(&'a self, project: &'a ProjectName) -> SourceFuture<'a, ProjectMetaSpec> {
@@ -115,9 +115,9 @@ impl SourceService for BackendSourceService {
     fn put_project_meta<'a>(
         &'a self,
         project: &'a ProjectName,
-        spec: &'a ProjectMetaSpec,
+        update: MetaUpdate<'a, ProjectMetaSpec>,
     ) -> SourceFuture<'a, ()> {
-        Box::pin(metadata::put_project_meta(&self.db, project, spec))
+        Box::pin(metadata::put_project_meta(&self.db, project, update))
     }
 
     fn project_config<'a>(
@@ -156,9 +156,9 @@ impl SourceService for BackendSourceService {
         &'a self,
         project: &'a ProjectName,
         package: &'a PackageName,
-        spec: &'a PackageMetaSpec,
+        update: MetaUpdate<'a, PackageMetaSpec>,
     ) -> SourceFuture<'a, Package> {
-        Box::pin(metadata::create_package(&self.db, project, package, spec))
+        Box::pin(metadata::create_package(&self.db, project, package, update))
     }
 
     fn package_meta<'a>(
@@ -173,9 +173,11 @@ impl SourceService for BackendSourceService {
         &'a self,
         project: &'a ProjectName,
         package: &'a PackageName,
-        spec: &'a PackageMetaSpec,
+        update: MetaUpdate<'a, PackageMetaSpec>,
     ) -> SourceFuture<'a, ()> {
-        Box::pin(metadata::put_package_meta(&self.db, project, package, spec))
+        Box::pin(metadata::put_package_meta(
+            &self.db, project, package, update,
+        ))
     }
 
     fn delete_package<'a>(

@@ -1,6 +1,9 @@
 use obsr_db::events::{self, NewEvent};
 use obsr_db::pool::Db;
 use obsr_db::source::Visibility;
+use obsr_db::source::meta_revisions::{
+    MetaOwner, MetaRevisionRepository, NewMetaRevision, PgMetaRevisions,
+};
 use obsr_db::source::packages::{Package, PackageMetaSpec, PackageRepository, PgPackages};
 use obsr_db::source::prjconf::{
     NewProjectConfig, PgProjectConfigs, ProjectConfigRepository, ProjectConfigRevision,
@@ -10,9 +13,9 @@ use obsr_model::events::{
     EventPayload, ProjectChange, ProjectChangedV1, SourceChange, SourceChangedV1,
 };
 use obsr_model::types::{PackageName, ProjectName, Rev};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgTransaction};
 
-use super::SourceServiceError;
+use super::{MetaUpdate, SourceServiceError};
 
 pub(super) async fn project(
     conn: &mut PgConnection,
@@ -54,11 +57,11 @@ pub(super) async fn list_projects(
 pub(super) async fn create_project(
     db: &Db,
     name: &ProjectName,
-    spec: &ProjectMetaSpec,
+    update: MetaUpdate<'_, ProjectMetaSpec>,
 ) -> Result<Project, SourceServiceError> {
     let mut tx = db.pool().begin().await?;
     let project = PgProjects.create(&mut tx, name).await?;
-    PgProjects.replace_meta(&mut tx, project.id, spec).await?;
+    replace_project_meta(&mut tx, project.id, update).await?;
     emit(
         &mut tx,
         &ProjectChangedV1::new(name.clone(), ProjectChange::Created),
@@ -85,11 +88,11 @@ pub(super) async fn project_meta(
 pub(super) async fn put_project_meta(
     db: &Db,
     name: &ProjectName,
-    spec: &ProjectMetaSpec,
+    update: MetaUpdate<'_, ProjectMetaSpec>,
 ) -> Result<(), SourceServiceError> {
     let mut tx = db.pool().begin().await?;
     let project = project(&mut tx, name).await?;
-    PgProjects.replace_meta(&mut tx, project.id, spec).await?;
+    replace_project_meta(&mut tx, project.id, update).await?;
     emit(
         &mut tx,
         &ProjectChangedV1::new(name.clone(), ProjectChange::Meta),
@@ -97,6 +100,15 @@ pub(super) async fn put_project_meta(
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+async fn replace_project_meta(
+    tx: &mut PgTransaction<'_>,
+    project_id: i64,
+    update: MetaUpdate<'_, ProjectMetaSpec>,
+) -> Result<(), SourceServiceError> {
+    PgProjects.replace_meta(tx, project_id, update.spec).await?;
+    append_meta_revision(tx, MetaOwner::Project(project_id), update).await
 }
 
 pub(super) async fn project_config(
@@ -175,12 +187,12 @@ pub(super) async fn create_package(
     db: &Db,
     project_name: &ProjectName,
     name: &PackageName,
-    spec: &PackageMetaSpec,
+    update: MetaUpdate<'_, PackageMetaSpec>,
 ) -> Result<Package, SourceServiceError> {
     let mut tx = db.pool().begin().await?;
     let project = project(&mut tx, project_name).await?;
     let package = PgPackages.create(&mut tx, project.id, name).await?;
-    PgPackages.replace_meta(&mut tx, package.id, spec).await?;
+    replace_package_meta(&mut tx, package.id, update).await?;
     emit_package(&mut tx, project_name, name, SourceChange::Meta).await?;
     tx.commit().await?;
     Ok(package)
@@ -206,14 +218,43 @@ pub(super) async fn put_package_meta(
     db: &Db,
     project_name: &ProjectName,
     name: &PackageName,
-    spec: &PackageMetaSpec,
+    update: MetaUpdate<'_, PackageMetaSpec>,
 ) -> Result<(), SourceServiceError> {
     let mut tx = db.pool().begin().await?;
     let project = project(&mut tx, project_name).await?;
     let package = package(&mut tx, project.id, name).await?;
-    PgPackages.replace_meta(&mut tx, package.id, spec).await?;
+    replace_package_meta(&mut tx, package.id, update).await?;
     emit_package(&mut tx, project_name, name, SourceChange::Meta).await?;
     tx.commit().await?;
+    Ok(())
+}
+
+async fn replace_package_meta(
+    tx: &mut PgTransaction<'_>,
+    package_id: i64,
+    update: MetaUpdate<'_, PackageMetaSpec>,
+) -> Result<(), SourceServiceError> {
+    PgPackages.replace_meta(tx, package_id, update.spec).await?;
+    append_meta_revision(tx, MetaOwner::Package(package_id), update).await
+}
+
+async fn append_meta_revision<T>(
+    tx: &mut PgTransaction<'_>,
+    owner: MetaOwner,
+    update: MetaUpdate<'_, T>,
+) -> Result<(), SourceServiceError> {
+    PgMetaRevisions
+        .commit(
+            tx,
+            owner,
+            NewMetaRevision {
+                meta: update.xml,
+                user_login: update.user,
+                comment: update.comment,
+                request_id: update.request_id,
+            },
+        )
+        .await?;
     Ok(())
 }
 

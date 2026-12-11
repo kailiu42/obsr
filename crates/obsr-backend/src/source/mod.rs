@@ -142,19 +142,39 @@ impl DeferredOptions {
     }
 }
 
-/// Selects the tree to list or open; by default uses staged sources before the head.
+/// Selects the source or metadata tree to list or open.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReadOptions {
-    /// A revision number, digest, `latest`, `build`, `upload`, or `repository`.
+    /// A source revision number, digest, `latest`, `build`, `upload`, or `repository`.
+    /// If omitted, staged sources take precedence over the committed head.
+    ///
+    /// In metadata mode, the choices are a decimal revision number, a metadata
+    /// `srcmd5`, or `latest`. Omitting the selector reads the latest metadata revision.
     pub rev: Option<RevSpec>,
-    /// Select the linked tree's expanded files.
+    /// Select the linked source tree's expanded files.
     pub expand: bool,
-    /// Override the first link's target revision.
+    /// Override the first source link's target revision.
     pub linkrev: Option<LinkRev>,
-    /// Request the metadata tree, rather than the source tree.
+    /// Select the package's `_meta` history, or the project's when the package is `_project`.
+    /// Metadata reads do not resolve links or fall back to current normalized metadata.
     pub meta: bool,
     /// Deferred options are rejected before loading a tree.
     pub deferred: DeferredOptions,
+}
+
+/// A normalized metadata update and the matching XML snapshot supplied by the API.
+#[derive(Debug)]
+pub struct MetaUpdate<'a, T> {
+    /// Validated project or package metadata to store as the current state.
+    pub spec: &'a T,
+    /// Exact `_meta` bytes to store in history without re-rendering.
+    pub xml: &'a [u8],
+    /// Login making the change.
+    pub user: &'a Login,
+    /// Optional commit message.
+    pub comment: Option<&'a str>,
+    /// Accepted request that caused the change.
+    pub request_id: Option<u64>,
 }
 
 /// Audit data and optimistic concurrency guard for a source change.
@@ -281,22 +301,25 @@ pub struct FileListCommit<'a> {
 ///
 /// Errors carry an OBS status code and summary. Read operations never look up sources
 /// in archived incarnations of a reused name.
+///
+/// Metadata writes commit the normalized state, supplied XML snapshot, and change
+/// event in the same transaction.
 pub trait SourceService: Send + Sync {
     /// Lists project records in name order.
     fn list_projects(&self, visibility: Visibility) -> SourceFuture<'_, Vec<Project>>;
-    /// Creates a project and installs its initial metadata in one transaction.
+    /// Creates a project with its initial normalized metadata and `_meta` revision.
     fn create_project<'a>(
         &'a self,
         project: &'a ProjectName,
-        spec: &'a ProjectMetaSpec,
+        update: MetaUpdate<'a, ProjectMetaSpec>,
     ) -> SourceFuture<'a, Project>;
     /// Loads the normalized metadata of a live project.
     fn project_meta<'a>(&'a self, project: &'a ProjectName) -> SourceFuture<'a, ProjectMetaSpec>;
-    /// Replaces the normalized metadata of a live project.
+    /// Replaces a live project's normalized metadata and appends a `_meta` revision.
     fn put_project_meta<'a>(
         &'a self,
         project: &'a ProjectName,
-        spec: &'a ProjectMetaSpec,
+        update: MetaUpdate<'a, ProjectMetaSpec>,
     ) -> SourceFuture<'a, ()>;
     /// Reads a project's configuration at the selected revision, or at its head.
     fn project_config<'a>(
@@ -320,12 +343,12 @@ pub trait SourceService: Send + Sync {
         project: &'a ProjectName,
         visibility: Visibility,
     ) -> SourceFuture<'a, Vec<Package>>;
-    /// Creates a package and installs its initial metadata.
+    /// Creates a package with its initial normalized metadata and `_meta` revision.
     fn create_package<'a>(
         &'a self,
         project: &'a ProjectName,
         package: &'a PackageName,
-        spec: &'a PackageMetaSpec,
+        update: MetaUpdate<'a, PackageMetaSpec>,
     ) -> SourceFuture<'a, Package>;
     /// Loads the normalized metadata of a live package.
     fn package_meta<'a>(
@@ -333,12 +356,12 @@ pub trait SourceService: Send + Sync {
         project: &'a ProjectName,
         package: &'a PackageName,
     ) -> SourceFuture<'a, PackageMetaSpec>;
-    /// Replaces the normalized metadata of a live package.
+    /// Replaces a live package's normalized metadata and appends a `_meta` revision.
     fn put_package_meta<'a>(
         &'a self,
         project: &'a ProjectName,
         package: &'a PackageName,
-        spec: &'a PackageMetaSpec,
+        update: MetaUpdate<'a, PackageMetaSpec>,
     ) -> SourceFuture<'a, ()>;
     /// Archives a package without discarding its source history.
     fn delete_package<'a>(
@@ -352,7 +375,7 @@ pub trait SourceService: Send + Sync {
         project: &'a ProjectName,
         package: &'a PackageName,
     ) -> SourceFuture<'a, ()>;
-    /// Lists a source tree, including link information even without `expand`.
+    /// Lists the selected tree, including link information for source trees.
     fn list_files<'a>(
         &'a self,
         project: &'a ProjectName,

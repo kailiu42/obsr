@@ -101,29 +101,28 @@ impl Commit<'_> {
                 .get_revision(&mut conn, package_id, RevisionSelector::Latest)
                 .await
                 .map_err(source_error)?;
-            let upload = PgSources
-                .get_upload(&mut conn, package_id)
-                .await
-                .map_err(source_error)?;
-            let old = read_tree(
-                &mut conn,
-                package_id,
-                upload
-                    .as_ref()
-                    .or_else(|| head.as_ref().map(|rev| &rev.srcmd5)),
-            )
-            .await?;
-            Some((head, upload, old))
+            // withvalidate trusts checked-in sources (including an expanded link), not the
+            // upload tree. Otherwise the upload tree can supply already-registered digests.
+            let upload = if self.request.validate {
+                None
+            } else {
+                PgSources
+                    .get_upload(&mut conn, package_id)
+                    .await
+                    .map_err(source_error)?
+            };
+            let digest = upload.or_else(|| head.as_ref().map(|rev| rev.srcmd5.clone()));
+            let old = read_tree(&mut conn, package_id, digest.as_ref()).await?;
+            Some((head.map(|rev| rev.rev), digest, old))
         };
         drop(conn);
         let mut puts = Vec::with_capacity(listed.len());
         let mut missing = Vec::new();
-        if let Some((head, upload, old)) = &snapshot {
+        if let Some((_, digest, old)) = &snapshot {
             let expanded =
                 if self.request.validate && old.iter().any(|entry| entry.name() == "_link") {
-                    let srcmd5 = upload
+                    let srcmd5 = digest
                         .as_ref()
-                        .or_else(|| head.as_ref().map(|rev| &rev.srcmd5))
                         .expect("a nonempty tree has a source digest");
                     self.expanded_entries(package_id, srcmd5).await?
                 } else {
@@ -173,9 +172,8 @@ impl Commit<'_> {
             .await
             .map_err(source_error)?;
         if self.request.validate
-            && let Some((prior_head, prior_upload, _)) = &snapshot
-            && (prior_head.as_ref().map(|rev| rev.rev) != head.as_ref().map(|rev| rev.rev)
-                || prior_upload != &upload)
+            && let Some((prior_head, _, _)) = &snapshot
+            && *prior_head != head.as_ref().map(|rev| rev.rev)
         {
             return Err(conflict(
                 "stale_revision",
