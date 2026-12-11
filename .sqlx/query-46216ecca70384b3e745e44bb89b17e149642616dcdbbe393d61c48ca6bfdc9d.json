@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE signing_keys SET retired_at = clock_timestamp()\n             WHERE (project_id = $1 OR (project_id IS NULL AND $1 IS NULL)) AND retired_at IS NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "46216ecca70384b3e745e44bb89b17e149642616dcdbbe393d61c48ca6bfdc9d"
+}

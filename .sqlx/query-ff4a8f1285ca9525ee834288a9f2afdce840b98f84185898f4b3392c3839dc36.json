@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO prpa_state\n                 (repository_id, arch, epoch, state, details, dirty,\n                  packstatus, packstatus_digest, lastcheck)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, sha256(convert_to(($7::jsonb)::text, 'UTF8')), $8)\n             ON CONFLICT (repository_id, arch) DO UPDATE\n             SET epoch = EXCLUDED.epoch, state = EXCLUDED.state, details = EXCLUDED.details,\n                 dirty = EXCLUDED.dirty, packstatus = EXCLUDED.packstatus,\n                 packstatus_digest = EXCLUDED.packstatus_digest, lastcheck = EXCLUDED.lastcheck,\n                 checked_at = EXCLUDED.checked_at, updated_at = clock_timestamp()\n             WHERE prpa_state.epoch <= EXCLUDED.epoch AND\n                   (prpa_state.state, prpa_state.details, prpa_state.dirty,\n                    prpa_state.packstatus_digest, prpa_state.lastcheck) IS DISTINCT FROM\n                   (EXCLUDED.state, EXCLUDED.details, EXCLUDED.dirty,\n                    EXCLUDED.packstatus_digest, EXCLUDED.lastcheck)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Bool",
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ff4a8f1285ca9525ee834288a9f2afdce840b98f84185898f4b3392c3839dc36"
+}

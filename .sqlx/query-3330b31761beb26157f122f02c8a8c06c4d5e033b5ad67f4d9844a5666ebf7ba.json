@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH repository AS MATERIALIZED (\n                 SELECT id FROM repositories WHERE id = $1 FOR KEY SHARE\n             )\n             UPDATE published_repos AS p SET generation = p.generation + 1, state = 'unpublished',\n                 current_snapshot = NULL, published_at = NULL, inputs = '{}'::jsonb, last_error = NULL\n             FROM repository WHERE p.repository_id = repository.id AND p.generation = $2\n             RETURNING p.generation",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "published_repos",
+            "name": "generation"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3330b31761beb26157f122f02c8a8c06c4d5e033b5ad67f4d9844a5666ebf7ba"
+}

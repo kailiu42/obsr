@@ -1,0 +1,91 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH ready AS (\n                SELECT t.id\n                FROM sign_tasks AS t JOIN build_jobs AS j ON j.id = t.job_id\n                WHERE t.repo_shard_id = $1 AND t.state = 'pending' AND t.run_at <= now()\n                  AND j.state = 'signing' AND j.attempt = t.job_attempt\n                ORDER BY t.run_at, t.id LIMIT $2\n                FOR UPDATE OF t SKIP LOCKED\n            ), claimed AS (\n                UPDATE sign_tasks AS t\n                SET state = 'running', attempt = t.attempt + 1, lease_owner = $3,\n                    lease_expires_at = clock_timestamp() + $4::bigint * interval '1 microsecond',\n                    updated_at = clock_timestamp()\n                FROM ready WHERE t.id = ready.id\n                RETURNING t.id, t.attempt, t.lease_expires_at, t.job_id, t.job_attempt,\n                          t.repo_shard_id, t.run_at\n            )\n            SELECT id AS \"id!\", attempt AS \"attempt!\", lease_expires_at AS \"lease_expires_at!\",\n                   job_id AS \"job_id!\", job_attempt AS \"job_attempt!\", repo_shard_id AS \"repo_shard_id!\"\n            FROM claimed ORDER BY run_at, id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sign_tasks",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "attempt!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "sign_tasks",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "lease_expires_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sign_tasks",
+            "name": "lease_expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "job_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sign_tasks",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "job_attempt!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "sign_tasks",
+            "name": "job_attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "repo_shard_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sign_tasks",
+            "name": "repo_shard_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "7a37b7a7dd4b86628f73270be52494449c5aae59520c6cc935a81052c0f0591f"
+}

@@ -14,6 +14,7 @@
 
 pub mod advisory;
 pub mod auth;
+pub mod build;
 pub mod config;
 pub mod dispatch;
 pub mod error;
@@ -22,8 +23,10 @@ pub mod leader;
 pub mod lease;
 pub mod migrate;
 pub mod pool;
+pub mod publish;
 #[cfg(feature = "redis")]
 pub mod redis;
+pub mod sign;
 pub mod source;
 pub mod storage;
 pub mod tasks;

@@ -1,0 +1,203 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT job_id, attempt, package_name, rev, srcmd5, verifymd5, versrel, bcnt,\n                reason, ready_at, started_at, finished_at, code, worker_id, host_arch\n         FROM build_job_history\n         WHERE project_name = $1 AND repository_name = $2 AND arch = $3\n           AND ($4::text IS NULL OR package_name = $4)\n           AND ($5::text IS NULL OR code = $5)\n           AND ($6::timestamptz IS NULL OR finished_at >= $6)\n           AND ($7::timestamptz IS NULL OR finished_at < $7)\n         ORDER BY finished_at DESC, job_id DESC, attempt DESC LIMIT $8",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "package_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "package_name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "rev",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "rev"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "srcmd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "srcmd5"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "verifymd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "verifymd5"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "versrel",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "versrel"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "bcnt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "bcnt"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "ready_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "ready_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "finished_at"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "code"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "worker_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "worker_id"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "host_arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "host_arch"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "bcf99d1e5aff57655ad1cf6508b84f7ec0a8a4a7449bdf1771fb5376155f4bd6"
+}

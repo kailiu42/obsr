@@ -1,0 +1,91 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT rev, srcmd5, versrel, bcnt, finished_at, duration_seconds\n         FROM build_history WHERE repository_id = $1 AND arch = $2 AND package_name = $3\n         ORDER BY finished_at DESC, job_id DESC, attempt DESC LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "rev",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_history",
+            "name": "rev"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "srcmd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_history",
+            "name": "srcmd5"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "versrel",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_history",
+            "name": "versrel"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "bcnt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_history",
+            "name": "bcnt"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_history",
+            "name": "finished_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "duration_seconds",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_history",
+            "name": "duration_seconds"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "58475622a0727ed516f60fdb0a25b6749d32d76823e9f8b5eb20e738e55e9abb"
+}

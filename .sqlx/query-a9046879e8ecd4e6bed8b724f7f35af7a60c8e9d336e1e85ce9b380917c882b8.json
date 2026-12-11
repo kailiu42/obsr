@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO workers\n                 (worker_id, auth_subject, pool, host_arch, build_arches, hardware, sandbox,\n                  host_labels, linux, worker_version, protocol_revision, slots)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)\n             ON CONFLICT (worker_id) DO UPDATE\n             SET pool = EXCLUDED.pool, host_arch = EXCLUDED.host_arch,\n                 build_arches = EXCLUDED.build_arches, hardware = EXCLUDED.hardware,\n                 sandbox = EXCLUDED.sandbox, host_labels = EXCLUDED.host_labels,\n                 linux = EXCLUDED.linux, worker_version = EXCLUDED.worker_version,\n                 protocol_revision = EXCLUDED.protocol_revision, slots = EXCLUDED.slots,\n                 registered_at = clock_timestamp()\n             WHERE workers.auth_subject = EXCLUDED.auth_subject AND\n                   (workers.pool, workers.host_arch, workers.build_arches, workers.hardware,\n                    workers.sandbox, workers.host_labels, workers.linux, workers.worker_version,\n                    workers.protocol_revision, workers.slots) IS DISTINCT FROM\n                   (EXCLUDED.pool, EXCLUDED.host_arch, EXCLUDED.build_arches, EXCLUDED.hardware,\n                    EXCLUDED.sandbox, EXCLUDED.host_labels, EXCLUDED.linux, EXCLUDED.worker_version,\n                    EXCLUDED.protocol_revision, EXCLUDED.slots)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "TextArray",
+        "Jsonb",
+        "Text",
+        "TextArray",
+        "Jsonb",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a9046879e8ecd4e6bed8b724f7f35af7a60c8e9d336e1e85ce9b380917c882b8"
+}

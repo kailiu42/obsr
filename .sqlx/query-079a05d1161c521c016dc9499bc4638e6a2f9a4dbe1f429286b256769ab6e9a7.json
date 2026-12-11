@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_jobs SET state = 'building', started_at = clock_timestamp(),\n                 updated_at = clock_timestamp()\n             WHERE id = $1 AND lease_expires_at > clock_timestamp()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "079a05d1161c521c016dc9499bc4638e6a2f9a4dbe1f429286b256769ab6e9a7"
+}

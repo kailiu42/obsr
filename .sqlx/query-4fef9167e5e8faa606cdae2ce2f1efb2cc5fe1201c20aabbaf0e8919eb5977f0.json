@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO build_meta\n                 (repository_id, arch, package_name, srcmd5, meta_md5, is_fake, meta_size,\n                  meta, job_id, job_attempt, consecutive_failures)\n             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)\n             ON CONFLICT (repository_id, arch, package_name) DO UPDATE\n             SET srcmd5 = EXCLUDED.srcmd5, meta_md5 = EXCLUDED.meta_md5, is_fake = EXCLUDED.is_fake,\n                 meta_size = EXCLUDED.meta_size, meta = EXCLUDED.meta, job_id = EXCLUDED.job_id,\n                 job_attempt = EXCLUDED.job_attempt,\n                 consecutive_failures = EXCLUDED.consecutive_failures,\n                 updated_at = clock_timestamp()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Int8",
+        "Text",
+        "Int8",
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4fef9167e5e8faa606cdae2ce2f1efb2cc5fe1201c20aabbaf0e8919eb5977f0"
+}

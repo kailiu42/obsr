@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM build_jobs WHERE state IN ('done', 'cancelled', 'failed') AND updated_at < $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "eccd91d87872db8ec974148b33364b023bba12b933d328246b28dc2a3e708535"
+}

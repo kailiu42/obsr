@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH locked AS MATERIALIZED (\n                   SELECT id FROM build_jobs\n                   WHERE id = ANY($1::bigint[]) AND arch = $3 AND state = 'scheduled'\n                   ORDER BY id FOR UPDATE\n               ), complete AS (\n                   SELECT count(*) = cardinality($1::bigint[]) AS ok FROM locked\n               ), updated AS (\n                   UPDATE build_jobs j SET dispatch_score = scores.score, updated_at = clock_timestamp()\n                   FROM unnest($1::bigint[], $2::double precision[]) AS scores(id, score), complete\n                   WHERE j.id = scores.id AND complete.ok AND j.dispatch_score IS DISTINCT FROM scores.score\n               )\n               SELECT ok AS \"ok!\" FROM complete",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ok!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "Float8Array",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "6c0b2b314d5c9a96792508bf95df21e1913c14cda95c3e6fc84b9240d7c8ca90"
+}

@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT package_name, max(bcnt) AS \"bcnt!\" FROM build_history\n           WHERE repository_id = $1 AND arch = $2 AND versrel = $3\n           GROUP BY package_name ORDER BY package_name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "package_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_history",
+            "name": "package_name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "bcnt!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "9a9d6376dca7f1ffb59e724e19537d7b1312b57fbdc3104d200fc281acf26820"
+}

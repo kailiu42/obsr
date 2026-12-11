@@ -1,0 +1,206 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT worker_id, auth_subject, pool, host_arch, build_arches,\n                      hardware AS \"hardware: Json<WorkerHardware>\", sandbox, host_labels,\n                      linux AS \"linux: Json<WorkerLinux>\", worker_version, protocol_revision,\n                      slots, disabled_at, disabled_reason, first_seen_at, registered_at\n               FROM workers ORDER BY worker_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "worker_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "worker_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "auth_subject",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "auth_subject"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "pool",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "pool"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "host_arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "host_arch"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "build_arches",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "build_arches"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "hardware: Json<WorkerHardware>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "hardware"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "sandbox",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "sandbox"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "host_labels",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "host_labels"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "linux: Json<WorkerLinux>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "linux"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "worker_version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "worker_version"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "protocol_revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "protocol_revision"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "slots",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "slots"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "disabled_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "disabled_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "disabled_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "disabled_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "first_seen_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "first_seen_at"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "registered_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "registered_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "ed16701da604810b04952b83575154fa77be407482ef3da194dd0a5f20c963b2"
+}

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT build_job_history_maintain_partitions(true, make_interval(days => $1)) IS NULL AS \"ignored!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ignored!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "37ff09815444d203b13ee532e35f99cfb483df0e0ed16bfd5a912cce094ab1a8"
+}

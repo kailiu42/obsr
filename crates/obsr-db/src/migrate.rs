@@ -75,7 +75,7 @@ pub async fn status(db: &Db) -> Result<Status, SchemaError> {
     status_on(&mut connection).await
 }
 
-/// Applies pending migrations and maintains the outbox partitions.
+/// Applies pending migrations and maintains the outbox and job history partitions.
 ///
 /// # Errors
 ///
@@ -90,6 +90,7 @@ pub async fn run(db: &Db) -> Result<Report, SchemaError> {
     // SQLx re-acquires this lock on the same session and releases its own hold.
     MIGRATOR.run(&mut connection).await?;
     crate::events::maintain_partitions(db.pool()).await?;
+    crate::build::history::maintain_partitions(db.pool(), None).await?;
     connection.unlock().await?;
     Ok(Report {
         previously_applied: state.applied,

@@ -1,0 +1,113 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT epoch, state, details, dirty,\n                      packstatus AS \"packstatus: Json<PackStatusSnapshot>\", lastcheck,\n                      checked_at, updated_at\n               FROM prpa_state WHERE repository_id = $1 AND arch = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "epoch",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "prpa_state",
+            "name": "epoch"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "prpa_state",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "details",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "prpa_state",
+            "name": "details"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "dirty",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "prpa_state",
+            "name": "dirty"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "packstatus: Json<PackStatusSnapshot>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "prpa_state",
+            "name": "packstatus"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "lastcheck",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "prpa_state",
+            "name": "lastcheck"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "checked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "prpa_state",
+            "name": "checked_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "prpa_state",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "23f7280619592fda9e9a6284ca38db6b8661846a69cbc483ac8cb4aafd512c5e"
+}

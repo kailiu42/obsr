@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_jobs SET lease_expires_at = greatest(lease_expires_at,\n                   clock_timestamp() + $2::bigint * interval '1 microsecond'),\n                   updated_at = clock_timestamp()\n               WHERE id = $1 AND lease_expires_at > clock_timestamp()\n               RETURNING lease_expires_at AS \"lease_expires_at!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "lease_expires_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "lease_expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "cf7b4a58541b6b65481b7f2e8cb8cb0d5cc4226f426308c768737ffdbf00d74d"
+}

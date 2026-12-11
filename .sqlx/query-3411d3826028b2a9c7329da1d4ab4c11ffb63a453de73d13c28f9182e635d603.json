@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id FROM projects p JOIN repositories r ON r.project_id = p.id\n         JOIN repository_architectures ra ON ra.repository_id = r.id\n         WHERE p.name = $1 AND p.deleted_at IS NULL AND r.name = $2 AND ra.arch = $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3411d3826028b2a9c7329da1d4ab4c11ffb63a453de73d13c28f9182e635d603"
+}

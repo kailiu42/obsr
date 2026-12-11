@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH repository AS MATERIALIZED (\n                 SELECT id FROM repositories WHERE id = $1 FOR KEY SHARE\n             )\n             UPDATE published_repos AS p SET generation = p.generation + 1, state = 'failed', last_error = $3\n             FROM repository WHERE p.repository_id = repository.id AND p.generation = $2 AND p.state = 'publishing'\n             RETURNING p.generation",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "published_repos",
+            "name": "generation"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8e461ef7183e32ebe888024f95d5f8c1da86054b399426a0b60df1898ee75711"
+}

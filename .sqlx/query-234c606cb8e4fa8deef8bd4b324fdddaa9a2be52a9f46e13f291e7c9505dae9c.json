@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH locked_job AS MATERIALIZED (\n                SELECT j.id, j.state, j.attempt\n                FROM sign_tasks AS t JOIN build_jobs AS j ON j.id = t.job_id\n                WHERE t.id = $1 AND t.attempt = $2 AND t.state = 'running'\n                  AND t.lease_expires_at > now()\n                FOR UPDATE OF j\n            ), locked_task AS MATERIALIZED (\n                SELECT t.id, t.lease_expires_at,\n                       (j.state = 'signing' AND j.attempt = t.job_attempt) AS needs_signing\n                FROM sign_tasks AS t JOIN locked_job AS j ON j.id = t.job_id\n                WHERE t.id = $1 AND t.attempt = $2 AND t.state = 'running'\n                FOR UPDATE OF t\n            ), settled AS (\n                UPDATE sign_tasks AS t\n                SET state = CASE\n                        WHEN NOT locked_task.needs_signing THEN 'cancelled'\n                        WHEN $3::text IS NOT NULL THEN 'succeeded'\n                        ELSE 'failed'\n                    END,\n                    key_fingerprint = CASE WHEN locked_task.needs_signing THEN $3 END,\n                    last_error = CASE WHEN locked_task.needs_signing THEN $4::text ELSE t.last_error END,\n                    lease_owner = NULL, lease_expires_at = NULL,\n                    updated_at = clock_timestamp(), finished_at = clock_timestamp()\n                FROM locked_task\n                WHERE t.id = locked_task.id AND locked_task.lease_expires_at > clock_timestamp()\n                RETURNING t.job_id, t.job_attempt, t.state\n            ), finished AS (\n                UPDATE build_jobs AS j\n                SET state = 'finished',\n                    result = CASE WHEN settled.state = 'failed' THEN 'failed' ELSE j.result END,\n                    failure_reason = CASE WHEN settled.state = 'failed' THEN $4 ELSE j.failure_reason END,\n                    updated_at = clock_timestamp()\n                FROM settled\n                WHERE j.id = settled.job_id AND j.attempt = settled.job_attempt\n                  AND j.state = 'signing' AND settled.state IN ('succeeded', 'failed')\n                RETURNING j.repo_shard_id\n            )\n            SELECT finished.repo_shard_id AS \"repo_shard_id?\"\n            FROM settled LEFT JOIN finished ON true\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "repo_shard_id?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "repo_shard_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "234c606cb8e4fa8deef8bd4b324fdddaa9a2be52a9f46e13f291e7c9505dae9c"
+}
