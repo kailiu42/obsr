@@ -75,7 +75,7 @@ tests:
       dispatcher.enabled: false
     asserts:
       - hasDocuments:
-          count: 2
+          count: 3
 
   - it: shares the API host with the UI catch-all in single layout
     values: [../ci/gateway-values.yaml, ../ci/single-values.yaml]

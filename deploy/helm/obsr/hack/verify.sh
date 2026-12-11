@@ -48,6 +48,7 @@ expect_schema_error /database/url 'database.url=https://db.example.test/obsr'
 expect_schema_error /database/url 'database.url=postgres://obsr:bad-example@db.example.test/obsr'
 expect_schema_error /migrations/image/digest migrations.image.digest=sha256:abc
 expect_schema_error /api/introspection/key 'api.introspection.key=bad/key'
+expect_schema_error /api/session/key 'api.session.key=bad/key'
 
 expect_schema_error /redis redis.uriKey=uri
 expect_schema_error /redis/url 'redis.url=https://cache.example.test'

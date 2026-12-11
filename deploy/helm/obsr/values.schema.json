@@ -160,7 +160,8 @@
         },
         "routes": {
           "type": "object",
-          "propertyNames": { "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$", "maxLength": 63 },
+          "propertyNames": { "pattern": "^(uiApi|[a-z0-9]([a-z0-9-]*[a-z0-9])?)$", "maxLength": 63 },
+          "not": { "required": ["uiApi", "ui-api"] },
           "additionalProperties": { "$ref": "#/$defs/route" }
         }
       }
@@ -207,6 +208,15 @@
         "introspection": {
           "type": "object",
           "additionalProperties": false,
+          "properties": {
+            "existingSecret": { "$ref": "#/$defs/optionalReference" },
+            "key": { "$ref": "#/$defs/secretKey" }
+          }
+        },
+        "session": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["key"],
           "properties": {
             "existingSecret": { "$ref": "#/$defs/optionalReference" },
             "key": { "$ref": "#/$defs/secretKey" }

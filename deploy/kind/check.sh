@@ -13,7 +13,7 @@ check_environment() (
     local gateway_host=rke2-traefik.kube-system.svc.cluster.local
     local gateway_ip discovery="$issuer/.well-known/openid-configuration"
     local oidc="$issuer/protocol/openid-connect"
-    local callback="https://build.$domain:8443/callback"
+    local callback="https://build.$domain:8443/ui-api/v1/auth/callback"
     local tool
 
     check_fail() {
@@ -267,6 +267,7 @@ SH
         --values "$here/values-dev.yaml" \
         --set api.enabled=true --set api.replicas=0 \
         --set-string "routing.hosts.api=$policy_host" \
+        --set routing.routes.uiApi=null \
         --set routing.routes.api.component=api --set routing.routes.api.kind=http \
         --set routing.routes.api.host=api --set routing.routes.api.backend.port=8080 \
         --set networkPolicy.allow.api.gateway=true --set 'networkPolicy.allow.api.ports={8080}' >/dev/null ||
