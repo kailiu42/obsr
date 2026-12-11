@@ -14,7 +14,7 @@ use obsr_model::xml::{ApiStatus, Person};
 use sqlx::PgConnection;
 
 use crate::app::AppState;
-use crate::auth::Principal;
+use crate::authz::Subject;
 use crate::error::ApiError;
 use crate::{cmd, xml};
 
@@ -26,12 +26,8 @@ pub(super) async fn find_user(conn: &mut PgConnection, login: &Login) -> Result<
         .ok_or_else(ApiError::missing)
 }
 
-fn can_edit(actor: &Principal, user: &User) -> bool {
-    matches!(
-        actor,
-        Principal::User { user_id, global_roles, .. }
-            if *user_id == user.id || global_roles.contains(&GlobalRole::Admin)
-    )
+fn can_edit(actor: &Subject, user: &User) -> bool {
+    actor.user_id() == Some(user.id) || actor.is_admin()
 }
 
 fn profile(user: User, global_roles: Vec<GlobalRole>) -> Person {
@@ -58,7 +54,7 @@ fn profile(user: User, global_roles: Vec<GlobalRole>) -> Person {
 pub(super) async fn show(
     State(state): State<AppState>,
     login: Result<Path<Login>, PathRejection>,
-    actor: Result<Extension<Principal>, ExtensionRejection>,
+    actor: Result<Extension<Subject>, ExtensionRejection>,
 ) -> Result<Response, ApiError> {
     let Path(login) = login.map_err(|_| ApiError::missing())?;
     let Extension(actor) = actor.map_err(ApiError::internal)?;
@@ -95,7 +91,7 @@ pub(super) async fn command(method: Method, uri: Uri) -> ApiError {
 pub(super) async fn update(
     State(state): State<AppState>,
     login: Result<Path<Login>, PathRejection>,
-    actor: Result<Extension<Principal>, ExtensionRejection>,
+    actor: Result<Extension<Subject>, ExtensionRejection>,
     request: Request,
 ) -> Result<Response, ApiError> {
     if let Some(rejection) = cmd::rejection(request.method(), request.uri()) {

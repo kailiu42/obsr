@@ -13,6 +13,7 @@ use axum::{
 use crate::{
     app::AppState,
     auth::{AuthPolicy, Principal, well_known},
+    authz::Subject,
     cmd,
 };
 
@@ -30,7 +31,7 @@ pub(crate) async fn access(
     let policy = policy(&state, &request);
     let principal = state
         .bearer
-        .authenticate(policy, request.headers(), &state.pool)
+        .authenticate(policy, request.headers(), &state.authz)
         .await;
     let limited = state.limits.check(principal.as_ref().ok(), client_ip);
     let login = match &principal {
@@ -41,8 +42,19 @@ pub(crate) async fn access(
         (_, Err(limit)) => limit.into_response(),
         (Err(error), Ok(())) => error.into_response(),
         (Ok(principal), Ok(())) => {
-            request.extensions_mut().insert(principal);
-            next.run(request).await
+            let subject = if policy == AuthPolicy::Public {
+                Ok(Subject::public())
+            } else {
+                state.authz.subject(&principal).await
+            };
+            match subject {
+                Ok(subject) => {
+                    request.extensions_mut().insert(subject);
+                    request.extensions_mut().insert(principal);
+                    next.run(request).await
+                }
+                Err(error) => error.into_response(),
+            }
         }
     };
     if let Some(login) = login {
@@ -58,6 +70,8 @@ fn policy(state: &AppState, request: &Request) -> AuthPolicy {
         || cmd::is_public_registration(request.method(), path, request.uri().query())
     {
         AuthPolicy::Public
+    } else if path == "/public" || path.starts_with("/public/") {
+        AuthPolicy::AnonymousOnly
     } else {
         request
             .extensions()

@@ -15,6 +15,8 @@ pub enum AuthPolicy {
     Public,
     /// Allows requests without credentials only when instance configuration permits it.
     AnonymousIfAllowed,
+    /// Ignores credentials and requires instance configuration to allow anonymous access.
+    AnonymousOnly,
     /// Requires a verified bearer token and mapped OBSR identity.
     #[default]
     Authenticated,

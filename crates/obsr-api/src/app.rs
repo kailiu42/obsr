@@ -10,6 +10,7 @@ use axum::{
 };
 use ipnet::IpNet;
 use obsr_config::components::ApiConfig;
+use obsr_db::redis::Redis;
 use obsr_telemetry::{Health, MetricsHandle};
 use sqlx::{Connection, PgPool};
 use tokio_util::sync::CancellationToken;
@@ -24,6 +25,7 @@ use url::Url;
 
 use crate::{
     auth::{Bearer, well_known},
+    authz::Authz,
     error::ApiError,
     middleware as api_middleware, routes,
 };
@@ -36,6 +38,7 @@ pub(crate) struct AppState(Arc<StateInner>);
 pub(crate) struct StateInner {
     pub(crate) pool: PgPool,
     pub(crate) bearer: Bearer,
+    pub(crate) authz: Authz,
     pub(crate) resource: Url,
     pub(crate) configured_issuer: Url,
     pub(crate) metadata_path: String,
@@ -68,17 +71,19 @@ impl Api {
     /// # Errors
     ///
     /// Returns an error if the verifier or bearer challenge cannot be configured.
-    pub fn new(config: &ApiConfig, pool: PgPool) -> anyhow::Result<Self> {
+    pub fn new(config: &ApiConfig, pool: PgPool, cache: Option<Redis>) -> anyhow::Result<Self> {
         let resource = config.public.api_url.clone();
         let metadata_url = well_known::metadata_url(&resource);
         anyhow::ensure!(
             !metadata_url.path().contains(['{', '}']),
             "public.api_url must percent-encode braces in the path"
         );
-        let bearer = Bearer::new(&config.oidc, pool.clone(), &metadata_url)?;
+        let authz = Authz::new(pool.clone(), cache);
+        let bearer = Bearer::new(&config.oidc, pool.clone(), &authz, &metadata_url)?;
         Ok(Self(AppState(Arc::new(StateInner {
             pool,
             bearer,
+            authz,
             resource,
             configured_issuer: config.oidc.issuer.clone(),
             metadata_path: metadata_url.path().into(),
