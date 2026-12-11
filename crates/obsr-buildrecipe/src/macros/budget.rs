@@ -189,4 +189,41 @@ mod tests {
             b"xxx"
         );
     }
+
+    proptest::proptest! {
+        /// M2: a shared document budget only shrinks, never underflows, pays
+        /// for every output byte, and rejects lines it cannot afford.
+        #[test]
+        fn document_budget_is_charged_for_every_line(
+            levels in 1_usize..14,
+            uses in proptest::collection::vec(0_usize..14, 1..6),
+            steps in 0_usize..400,
+            bytes in 0_usize..40_000,
+            lua_work in 0_usize..64,
+        ) {
+            let mut lines = vec!["%define e0 x".to_owned()];
+            for level in 1..=levels {
+                let previous = level - 1;
+                lines.push(format!("%define e{level} %{{e{previous}}}%{{e{previous}}}"));
+            }
+            lines.extend(uses.iter().map(|&level| format!("use %{{e{}}}", level.min(levels))));
+            lines.push(r#"%{lua:print(string.rep("y", 9))}"#.to_owned());
+
+            let mut budget = ExpansionBudget { steps, bytes, lua_work };
+            let mut macros = MacroTable::new();
+            for line in &lines {
+                let before = (budget.steps, budget.bytes, budget.lua_work);
+                let result = macros.expand_line_with_budget(line.as_bytes(), &mut budget);
+                proptest::prop_assert!(budget.steps <= before.0);
+                proptest::prop_assert!(budget.bytes <= before.1);
+                proptest::prop_assert!(budget.lua_work <= before.2);
+                if before.1 < line.len() {
+                    proptest::prop_assert!(result.is_err());
+                }
+                if let Ok(output) = result {
+                    proptest::prop_assert!(output.len() <= before.1 - budget.bytes);
+                }
+            }
+        }
+    }
 }
