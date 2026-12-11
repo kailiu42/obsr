@@ -33,6 +33,7 @@ allowed-dependencies = ["obsr-model", "obsr-proto"]
 [crates.obsr-solv-sys]
 domain = "obsr-backend-core"
 allow-unsafe = true
+unsafe-lints = "strict"
 allowed-dependencies = []
 
 [crates.obsr-solv]
