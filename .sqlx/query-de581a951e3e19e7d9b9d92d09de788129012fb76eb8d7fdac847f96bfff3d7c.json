@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT name, md5, size, mtime FROM meta_revision_files\n             WHERE meta_revision_id = $1 ORDER BY name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "meta_revision_files",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "md5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "meta_revision_files",
+            "name": "md5"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "size",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "meta_revision_files",
+            "name": "size"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "mtime",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "meta_revision_files",
+            "name": "mtime"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "de581a951e3e19e7d9b9d92d09de788129012fb76eb8d7fdac847f96bfff3d7c"
+}

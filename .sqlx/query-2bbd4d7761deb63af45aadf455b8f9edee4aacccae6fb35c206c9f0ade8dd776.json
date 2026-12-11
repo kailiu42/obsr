@@ -1,0 +1,71 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH previous_revisions AS (\n                 SELECT id FROM meta_revisions WHERE project_id = $6 AND package_id IS NULL\n                 UNION ALL\n                 SELECT id FROM meta_revisions WHERE package_id = $7\n             ), written AS (\n                 INSERT INTO meta_revision_files (meta_revision_id, name, content, mtime)\n                 SELECT $1::bigint, $2::text, $3::bytea, COALESCE((\n                     SELECT min(f.mtime) FROM previous_revisions r\n                     JOIN meta_revision_files f ON f.meta_revision_id = r.id\n                     WHERE f.name = $2 AND f.md5 = $4\n                 ), $5::timestamptz)\n                 UNION ALL\n                 SELECT $1, name, content, mtime FROM meta_revision_files\n                 WHERE meta_revision_id = $8 AND name <> $2\n                 RETURNING name, md5, size, mtime\n             )\n             SELECT name AS \"name!\", md5 AS \"md5!\", size AS \"size!\", mtime AS \"mtime!\"\n             FROM written ORDER BY name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "meta_revision_files",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "md5!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "meta_revision_files",
+            "name": "md5"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "size!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "meta_revision_files",
+            "name": "size"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "mtime!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "meta_revision_files",
+            "name": "mtime"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Bytea",
+        "Text",
+        "Timestamptz",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "2bbd4d7761deb63af45aadf455b8f9edee4aacccae6fb35c206c9f0ade8dd776"
+}

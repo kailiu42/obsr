@@ -1,0 +1,130 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO meta_revisions (project_id, package_id, rev, srcmd5, user_login, comment, requestid)\n             VALUES ($1, $2, $3, $4, $5, $6, $7)\n             RETURNING id, project_id, package_id, rev, srcmd5, time, user_login, comment, requestid",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "meta_revisions",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "project_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "meta_revisions",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "package_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "meta_revisions",
+            "name": "package_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "rev",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "meta_revisions",
+            "name": "rev"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "srcmd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "meta_revisions",
+            "name": "srcmd5"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "time",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "meta_revisions",
+            "name": "time"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "user_login",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "meta_revisions",
+            "name": "user_login"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "comment",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "meta_revisions",
+            "name": "comment"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "requestid",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "meta_revisions",
+            "name": "requestid"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "5aaf5d9e5107738b4a792c057e212041545a800da0e0e19fd9ea2f07f2faf214"
+}

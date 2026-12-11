@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH replacement AS (SELECT md5($1::bytea) AS md5, $2::text COLLATE \"C\" AS name),\n                  manifest AS (\n                      SELECT md5, name FROM replacement\n                      UNION ALL\n                      SELECT md5, name FROM meta_revision_files\n                      WHERE meta_revision_id = $3 AND name <> $2\n                  )\n             SELECT replacement.md5 AS \"md5!\",\n                    (SELECT md5(string_agg(md5 || '  ' || name || E'\\n', '' ORDER BY name))\n                     FROM manifest) AS \"srcmd5!\"\n             FROM replacement",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "md5!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "srcmd5!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "5e7c5bd2f894343a0a3b85a1e8d8f08ef2f3025d7f0d529ee1d75d127d3b9c9c"
+}
