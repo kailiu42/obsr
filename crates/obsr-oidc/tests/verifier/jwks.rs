@@ -4,16 +4,9 @@ use obsr_oidc::{Verifier, VerifyError};
 use wiremock::{MockServer, ResponseTemplate};
 
 use crate::support::{
-    claims, config, ec_jwk, jwks_mock, jwks_response, mount_discovery, rsa_jwk, sign_ec, sign_rsa,
+    advance, claims, config, discovery_mock, ec_jwk, jwks_mock, jwks_response, metadata,
+    mount_discovery, rsa_jwk, sign_ec, sign_rsa,
 };
-
-// Only advance the clock between HTTP requests. A frozen current-thread runtime
-// would otherwise auto-advance the request timeout while wiremock handles I/O.
-async fn advance(seconds: u64) {
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(seconds)).await;
-    tokio::time::resume();
-}
 
 #[tokio::test]
 async fn refreshes_rotated_keys_once_and_throttles_unknown_ids() {
@@ -67,7 +60,13 @@ async fn refreshes_rotated_keys_once_and_throttles_unknown_ids() {
 #[tokio::test]
 async fn preserves_stale_keys_only_for_a_bounded_outage() {
     let server = MockServer::start().await;
-    mount_discovery(&server).await;
+    // Discover initially, on TTL expiry, and before the last JWKS attempt after invalidation.
+    discovery_mock(
+        ResponseTemplate::new(200).set_body_json(metadata(&server, &server.uri())),
+        3,
+    )
+    .mount(&server)
+    .await;
     let mut config = config(&server.uri());
     config.jwks_cache_ttl = Duration::from_secs(60);
     let verifier = Verifier::new(config).expect("valid verifier config");

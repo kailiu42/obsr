@@ -117,26 +117,33 @@ impl Introspection {
             .introspection_endpoint
             .as_ref()
             .ok_or(VerifyError::InvalidMetadata)?;
-        let response = verifier
-            .client
-            .post(uri.clone())
-            .header(AUTHORIZATION, self.auth.clone())
-            .form(&[("token", raw)])
-            .send()
-            .await
-            .map_err(|_| VerifyError::IdpUnavailable)?;
-        let claims: Value = http::json(response).await?;
-        match claims.get("active").and_then(Value::as_bool) {
-            Some(true) => VerifiedToken::from_claims(
-                claims,
-                &metadata.issuer,
-                &verifier.audiences,
-                verifier.clock_skew,
-                TokenSource::Introspection,
-            ),
-            Some(false) => Err(VerifyError::Inactive),
-            None => Err(VerifyError::IdpUnavailable),
+        let result = async {
+            let response = verifier
+                .client
+                .post(uri.clone())
+                .header(AUTHORIZATION, self.auth.clone())
+                .form(&[("token", raw)])
+                .send()
+                .await
+                .map_err(|_| VerifyError::IdpUnavailable)?;
+            let claims: Value = http::json(response).await?;
+            match claims.get("active").and_then(Value::as_bool) {
+                Some(true) => VerifiedToken::from_claims(
+                    claims,
+                    &metadata.issuer,
+                    &verifier.audiences,
+                    verifier.clock_skew,
+                    TokenSource::Introspection,
+                ),
+                Some(false) => Err(VerifyError::Inactive),
+                None => Err(VerifyError::IdpUnavailable),
+            }
         }
+        .await;
+        if matches!(result, Err(VerifyError::IdpUnavailable)) {
+            verifier.discovery.invalidate(&metadata);
+        }
+        result
     }
 }
 

@@ -13,7 +13,9 @@ pub struct VerifierConfig {
     pub audiences: Vec<String>,
     /// Time tolerance for expiration, not-before and issued-at claims.
     pub clock_skew: Duration,
-    /// Time for which a downloaded set of signing keys is fresh.
+    /// Time for which downloaded signing keys are fresh.
+    ///
+    /// Also used for discovery metadata, with a minimum of 30 seconds and a maximum of 24 hours.
     pub jwks_cache_ttl: Duration,
     /// Opts in to a plaintext HTTP issuer and its plaintext endpoints.
     pub insecure_allow_http_issuer: bool,
