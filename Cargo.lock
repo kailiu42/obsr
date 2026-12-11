@@ -1476,6 +1476,7 @@ dependencies = [
  "anyhow",
  "cargo_metadata",
  "serde",
+ "syn 3.0.10",
  "toml",
 ]
 

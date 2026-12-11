@@ -1,12 +1,14 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
     fmt, fs,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
 use cargo_metadata::{Dependency, DependencyKind, MetadataCommand};
 use serde::{Deserialize, de::DeserializeOwned};
+
+mod reexports;
 
 const LICENSE: &str = "GPL-2.0-or-later";
 const UNSAFE_EXCEPTION: &str = "obsr-solv-sys";
@@ -22,6 +24,8 @@ struct Architecture {
 struct CrateRule {
     domain: String,
     allowed_dependencies: BTreeSet<String>,
+    allowed_closure: Option<BTreeSet<String>>,
+    allowed_reexports: Option<BTreeSet<String>>,
     #[serde(default)]
     allow_unsafe: bool,
 }
@@ -81,6 +85,8 @@ struct CrateInfo {
     publish_disabled: bool,
     lints: Lints,
     dependencies: Vec<DepEdge>,
+    lib_name: Option<String>,
+    sources: BTreeMap<PathBuf, String>,
 }
 
 struct DepEdge {
@@ -144,7 +150,7 @@ fn load_workspace() -> Result<(Architecture, Workspace)> {
         .context("running cargo metadata --no-deps --locked")?;
 
     let root = metadata.workspace_root.as_std_path();
-    let architecture = read_toml(&root.join("architecture.toml"))?;
+    let architecture: Architecture = read_toml(&root.join("architecture.toml"))?;
     let root_manifest: Manifest = read_toml(&root.join("Cargo.toml"))?;
     let forbids_unsafe = root_manifest.workspace.and_then(|workspace| {
         workspace
@@ -160,8 +166,23 @@ fn load_workspace() -> Result<(Architecture, Workspace)> {
             continue;
         }
         let manifest: Manifest = read_toml(package.manifest_path.as_std_path())?;
+        let name = package.name.into_inner();
+        let lib = package.targets.iter().find(|target| {
+            target.is_lib() || target.is_rlib() || target.is_dylib() || target.is_proc_macro()
+        });
+        let mut sources = BTreeMap::new();
+        if architecture
+            .crates
+            .get(&name)
+            .is_some_and(|rule| rule.allowed_reexports.is_some())
+        {
+            let source_dir = lib
+                .and_then(|target| target.src_path.as_std_path().parent())
+                .with_context(|| format!("{name} declares allowed-reexports but has no library"))?;
+            read_sources(root, source_dir, &mut sources)?;
+        }
         crates.insert(
-            package.name.into_inner(),
+            name,
             CrateInfo {
                 license: package.license,
                 publish_disabled: package
@@ -173,6 +194,8 @@ fn load_workspace() -> Result<(Architecture, Workspace)> {
                     .into_iter()
                     .map(DepEdge::from)
                     .collect(),
+                lib_name: lib.map(|target| target.name.clone()),
+                sources,
             },
         );
     }
@@ -184,6 +207,28 @@ fn load_workspace() -> Result<(Architecture, Workspace)> {
             crates,
         },
     ))
+}
+
+fn read_sources(root: &Path, dir: &Path, sources: &mut BTreeMap<PathBuf, String>) -> Result<()> {
+    for entry in fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("reading entry in {}", dir.display()))?;
+        let path = entry.path();
+        if entry
+            .file_type()
+            .with_context(|| format!("checking file type of {}", path.display()))?
+            .is_dir()
+        {
+            read_sources(root, &path, sources)?;
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            let source =
+                fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+            sources.insert(
+                path.strip_prefix(root).unwrap_or(&path).to_path_buf(),
+                source,
+            );
+        }
+    }
+    Ok(())
 }
 
 fn read_toml<T: DeserializeOwned>(path: &Path) -> Result<T> {
@@ -216,6 +261,12 @@ fn validate(architecture: &Architecture, workspace: &Workspace) -> Vec<String> {
                     "{name}'s allowlist names unknown crate {dependency}; see RFC-0001 §4"
                 ));
             }
+        }
+        if let Some(allowed) = &rule.allowed_closure {
+            validate_closure(architecture, name, rule, allowed, &mut violations);
+        }
+        if let Some(allowed) = &rule.allowed_reexports {
+            validate_reexports_policy(architecture, name, rule, allowed, &mut violations);
         }
     }
 
@@ -251,8 +302,104 @@ fn validate(architecture: &Architecture, workspace: &Workspace) -> Vec<String> {
                 ));
             }
         }
+        if let Some(allowed) = &rule.allowed_reexports {
+            let mut forbidden = BTreeSet::new();
+            for (package, info) in &workspace.crates {
+                if package != name
+                    && !allowed.contains(package)
+                    && let Some(lib_name) = &info.lib_name
+                {
+                    forbidden.insert(lib_name.replace('-', "_"));
+                }
+            }
+            for edge in &krate.dependencies {
+                if !allowed.contains(&edge.package)
+                    && workspace.crates.contains_key(&edge.package)
+                    && let Some(alias) = &edge.alias
+                {
+                    forbidden.insert(alias.replace('-', "_"));
+                }
+            }
+            for (path, source) in &krate.sources {
+                reexports::validate_source(path, source, &forbidden, &mut violations);
+            }
+        }
     }
     violations
+}
+
+fn validate_closure(
+    architecture: &Architecture,
+    name: &str,
+    rule: &CrateRule,
+    allowed: &BTreeSet<String>,
+    violations: &mut Vec<String>,
+) {
+    for dependency in allowed {
+        if !architecture.crates.contains_key(dependency) {
+            violations.push(format!(
+                "{name}'s allowed-closure names unknown crate {dependency}; see RFC-0001 §4"
+            ));
+        }
+    }
+    for dependency in rule.allowed_dependencies.difference(allowed) {
+        violations.push(format!(
+            "{name}'s allowed-closure omits direct dependency {dependency}; see RFC-0001 §4"
+        ));
+    }
+
+    // The first predecessor found by BFS gives a shortest policy path.
+    let mut parents = BTreeMap::from([(name, name)]);
+    let mut queue = VecDeque::from([name]);
+    while let Some(from) = queue.pop_front() {
+        let Some(from_rule) = architecture.crates.get(from) else {
+            continue; // The direct policy check already reports unknown crates.
+        };
+        for dependency in &from_rule.allowed_dependencies {
+            let to = dependency.as_str();
+            if let Entry::Vacant(entry) = parents.entry(to) {
+                entry.insert(from);
+                queue.push_back(to);
+                if from != name && !allowed.contains(to) {
+                    let mut path = vec![to];
+                    let mut step = from;
+                    while step != name {
+                        path.push(step);
+                        step = parents[step];
+                    }
+                    path.push(name);
+                    path.reverse();
+                    violations.push(format!(
+                        "{name}'s dependency closure reaches {to} via {}; not in allowed-closure; see RFC-0001 §4",
+                        path.join(" -> ")
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn validate_reexports_policy(
+    architecture: &Architecture,
+    name: &str,
+    rule: &CrateRule,
+    allowed: &BTreeSet<String>,
+    violations: &mut Vec<String>,
+) {
+    for dependency in allowed.difference(&rule.allowed_dependencies) {
+        violations.push(format!(
+            "{name}'s allowed-reexports includes {dependency}, which is not an allowed dependency of {name}; see RFC-0001 §4"
+        ));
+    }
+    for (consumer, consumer_rule) in &architecture.crates {
+        if consumer_rule.allowed_dependencies.contains(name) {
+            for dependency in allowed.difference(&consumer_rule.allowed_dependencies) {
+                violations.push(format!(
+                    "{name}'s allowed-reexports includes {dependency}, which is not an allowed dependency of {consumer}; see RFC-0001 §4"
+                ));
+            }
+        }
+    }
 }
 
 fn validate_unsafe_lints(lints: &Lints, violations: &mut Vec<String>) {
