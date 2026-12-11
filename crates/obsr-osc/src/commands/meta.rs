@@ -14,6 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, stdin};
 use crate::args::{project, slash_split};
 use crate::context::Context;
 use crate::errors::{failure, wrong_args};
+use crate::output::visible;
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -337,14 +338,9 @@ async fn edit_loop(
         };
         match upload(remote, target, options, RequestBody::File(file.into())).await {
             Ok(()) => return Ok(true),
-            Err(error @ ApiError::Http { code, .. }) => {
-                if let Some(label) = error.error_code() {
-                    eprintln!("BuildService API error: {label} ({})", code.as_u16());
-                } else {
-                    eprintln!("BuildService API error: {}", code.as_u16());
-                }
-                if let Some(summary) = error.summary() {
-                    eprintln!("{summary}");
+            Err(error @ ApiError::Http { .. }) => {
+                for line in api_error_lines(&error) {
+                    eprintln!("{line}");
                 }
             }
             Err(error) => return Err(error.into()),
@@ -361,6 +357,24 @@ async fn edit_loop(
             _ => return Ok(false),
         }
     }
+}
+
+fn api_error_lines(error: &ApiError) -> Vec<String> {
+    let ApiError::Http { code, .. } = error else {
+        return Vec::new();
+    };
+    let first = if let Some(label) = error.error_code() {
+        format!(
+            "BuildService API error: {} ({})",
+            visible(label),
+            code.as_u16()
+        )
+    } else {
+        format!("BuildService API error: {}", code.as_u16())
+    };
+    let mut lines = vec![first];
+    lines.extend(error.summary().map(visible));
+    lines
 }
 
 async fn template(client: &ApiClient, target: MetaTarget<'_>) -> Result<String> {
@@ -453,3 +467,33 @@ const GROUP_TEMPLATE: &str = r#"<group>
   </person>
 </group>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use obsr_model::xml::ApiStatus;
+    use obsr_model::xml::status::StatusItem;
+
+    use super::*;
+
+    #[test]
+    fn meta_edit_error_keeps_server_text_but_removes_controls() {
+        let error = ApiError::Http {
+            code: StatusCode::BAD_REQUEST,
+            origin: "https://example.test".into(),
+            error_code: Some("bad\u{1b}_request\r".into()),
+            body: None,
+            status: Some(Box::new(ApiStatus {
+                code: "400".into(),
+                origin: None,
+                items: vec![StatusItem::Summary("Invalid\u{7} metadata\r".into())],
+            })),
+        };
+        assert_eq!(
+            api_error_lines(&error),
+            [
+                "BuildService API error: bad_request (400)",
+                "Invalid metadata"
+            ]
+        );
+    }
+}

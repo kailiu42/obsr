@@ -123,7 +123,7 @@ impl DeviceFlowUi for Terminal {
     }
 }
 
-fn visible(text: &str) -> String {
+pub(crate) fn visible(text: &str) -> String {
     text.chars()
         .filter(|character| !character.is_control())
         .collect()
