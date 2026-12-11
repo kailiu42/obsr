@@ -43,6 +43,11 @@ allowed-dependencies = ["obsr-solv-sys", "obsr-model"]
 domain = "obsr-backend-core"
 allowed-dependencies = ["obsr-model"]
 
+[crates.obsr-buildrecipe.verification]
+level = "required"
+modules = []
+fuzz-targets = ["expand", "expr", "macro_expand", "prjconf", "rich_dep", "verscmp"]
+
 [crates.obsr-filestore]
 domain = "obsr-backend-core"
 allowed-dependencies = ["obsr-model"]

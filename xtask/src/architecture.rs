@@ -8,7 +8,12 @@ use anyhow::{Context, Result, bail};
 use cargo_metadata::{Dependency, DependencyKind, MetadataCommand};
 use serde::{Deserialize, de::DeserializeOwned};
 
+use crate::verify_plan::Plan;
+use verification::{UnsafeLints, Verification};
+
 mod reexports;
+mod rust_scan;
+mod verification;
 
 const LICENSE: &str = "GPL-2.0-or-later";
 const UNSAFE_EXCEPTION: &str = "obsr-solv-sys";
@@ -28,6 +33,8 @@ struct CrateRule {
     allowed_reexports: Option<BTreeSet<String>>,
     #[serde(default)]
     allow_unsafe: bool,
+    unsafe_lints: Option<UnsafeLints>,
+    verification: Option<Verification>,
 }
 
 #[derive(Deserialize)]
@@ -51,7 +58,7 @@ struct Lints {
     clippy: BTreeMap<String, LintSetting>,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 enum LintLevel {
     Allow,
@@ -76,11 +83,15 @@ impl LintSetting {
 }
 
 struct Workspace {
+    root: PathBuf,
     forbids_unsafe: bool,
     crates: BTreeMap<String, CrateInfo>,
 }
 
 struct CrateInfo {
+    dir: PathBuf,
+    kani_roots: Vec<PathBuf>,
+    property_roots: Vec<PathBuf>,
     license: Option<String>,
     publish_disabled: bool,
     lints: Lints,
@@ -142,6 +153,19 @@ pub(crate) fn check() -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn verification_plan() -> Result<Plan> {
+    let (architecture, workspace) = load_workspace()?;
+    let mut violations = Vec::new();
+    let plan = verification::validate(&architecture, &workspace, &mut violations);
+    if !violations.is_empty() {
+        bail!(
+            "workspace verification violations:\n{}",
+            violations.join("\n")
+        );
+    }
+    Ok(plan)
+}
+
 fn load_workspace() -> Result<(Architecture, Workspace)> {
     let metadata = MetadataCommand::new()
         .no_deps()
@@ -184,6 +208,28 @@ fn load_workspace() -> Result<(Architecture, Workspace)> {
         crates.insert(
             name,
             CrateInfo {
+                dir: package
+                    .manifest_path
+                    .as_std_path()
+                    .parent()
+                    .context("package manifest has no parent directory")?
+                    .to_path_buf(),
+                kani_roots: lib
+                    .into_iter()
+                    .chain(package.targets.iter().filter(|target| target.is_bin()))
+                    .map(|target| target.src_path.as_std_path().to_path_buf())
+                    .collect(),
+                property_roots: lib
+                    .into_iter()
+                    .chain(
+                        package
+                            .targets
+                            .iter()
+                            .filter(|target| target.is_test() || target.is_bin()),
+                    )
+                    .filter(|target| target.test)
+                    .map(|target| target.src_path.as_std_path().to_path_buf())
+                    .collect(),
                 license: package.license,
                 publish_disabled: package
                     .publish
@@ -203,6 +249,7 @@ fn load_workspace() -> Result<(Architecture, Workspace)> {
     Ok((
         architecture,
         Workspace {
+            root: root.to_path_buf(),
             forbids_unsafe,
             crates,
         },
@@ -325,6 +372,7 @@ fn validate(architecture: &Architecture, workspace: &Workspace) -> Vec<String> {
             }
         }
     }
+    verification::validate(architecture, workspace, &mut violations);
     violations
 }
 
