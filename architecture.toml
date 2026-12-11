@@ -39,6 +39,10 @@ allowed-dependencies = []
 domain = "obsr-backend-core"
 allowed-dependencies = ["obsr-solv-sys", "obsr-model"]
 
+[crates.obsr-solv.verification]
+level = "advisory"
+fuzz-runner = "dedicated"
+
 [crates.obsr-buildrecipe]
 domain = "obsr-backend-core"
 allowed-dependencies = ["obsr-model"]
