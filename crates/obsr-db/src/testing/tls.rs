@@ -1,17 +1,14 @@
-use std::io::Write;
 use std::path::Path;
 
-use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
-};
-use tempfile::{NamedTempFile, TempPath};
+use rcgen::KeyPair;
+use tempfile::TempPath;
 use testcontainers_modules::testcontainers::{
     ContainerAsync, CopyTargetOptions, GenericImage, ImageExt,
     core::{CmdWaitFor, ExecCommand, IntoContainerPort, WaitFor},
     runners::AsyncRunner,
 };
-use url::Host;
+
+use super::certs::certificates;
 
 const POSTGRES_PORT: u16 = 5432;
 const AWAITING_CERT: &str = "waiting for PostgreSQL test certificate";
@@ -102,39 +99,4 @@ impl TlsPostgres {
             .await
             .expect("remove PostgreSQL TLS container");
     }
-}
-
-fn certificates(host: &Host, server_key: &KeyPair) -> (TempPath, String) {
-    let mut ca_params = CertificateParams::default();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, "OBSR PostgreSQL test CA");
-    let ca_key = KeyPair::generate().expect("generate PostgreSQL test CA key");
-    let ca_cert = ca_params
-        .self_signed(&ca_key)
-        .expect("create PostgreSQL test root certificate");
-    let issuer = Issuer::new(ca_params, ca_key);
-
-    let san = match host {
-        Host::Ipv6(address) => address.to_string(),
-        _ => host.to_string(),
-    };
-    let mut names = vec!["localhost".to_owned(), "127.0.0.1".to_owned()];
-    if !names.contains(&san) {
-        names.push(san);
-    }
-    let mut server_params = CertificateParams::new(names).expect("encode PostgreSQL server SANs");
-    server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let server_cert = server_params
-        .signed_by(server_key, &issuer)
-        .expect("sign PostgreSQL test server certificate");
-
-    let mut ca_file = NamedTempFile::new().expect("create temporary PostgreSQL CA file");
-    ca_file
-        .write_all(ca_cert.pem().as_bytes())
-        .expect("write PostgreSQL test root certificate");
-    (ca_file.into_temp_path(), server_cert.pem())
 }

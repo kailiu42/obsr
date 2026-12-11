@@ -8,7 +8,7 @@ publish.workspace = true
 repository.workspace = true
 
 [features]
-redis = ["dep:redis"]
+redis = ["dep:redis", "dep:rustls"]
 testing = ["dep:rcgen", "dep:tempfile", "dep:testcontainers-modules", "dep:url"]
 
 [dependencies]
@@ -19,6 +19,7 @@ obsr-model.workspace = true
 rcgen = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
 regex.workspace = true
+rustls = { workspace = true, optional = true }
 serde_json.workspace = true
 sqlx.workspace = true
 tempfile = { workspace = true, optional = true }

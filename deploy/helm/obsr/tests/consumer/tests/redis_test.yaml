@@ -1,0 +1,168 @@
+suite: Redis configuration and Secret projections
+templates:
+  - templates/scheduler-configmap.yaml
+  - templates/scheduler-pod.yaml
+release:
+  name: check
+  namespace: obsr
+tests:
+  - it: uses the default user and password key without projecting a CA for plaintext
+    values: [../values-plain.yaml]
+    asserts:
+      - equal:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: redis
+          value:
+            url: redis://valkey.example.test:6379/0
+            password_file: /etc/obsr/secrets/redis/password
+        template: templates/scheduler-configmap.yaml
+      - contains:
+          path: spec.volumes
+          content:
+            name: redis
+            secret:
+              secretName: ci-redis
+              defaultMode: 288
+              items:
+                - key: password
+                  path: password
+        template: templates/scheduler-pod.yaml
+      - notContains:
+          path: spec.volumes
+          any: true
+          content:
+            name: redis-ca
+        template: templates/scheduler-pod.yaml
+
+  - it: projects a custom password key and the TLS CA to read-only mounts
+    values: [../values-tls.yaml]
+    asserts:
+      - equal:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: redis
+          value:
+            url: rediss://valkey.example.test:6380/1
+            username: ci-scheduler
+            password_file: /etc/obsr/secrets/redis/password
+            tls_ca_cert_file: /etc/obsr/secrets/redis-ca/ca.crt
+        template: templates/scheduler-configmap.yaml
+      - contains:
+          path: spec.volumes
+          content:
+            name: redis
+            secret:
+              secretName: ci-redis
+              defaultMode: 288
+              items:
+                - key: acl-password
+                  path: password
+        template: templates/scheduler-pod.yaml
+      - contains:
+          path: spec.volumes
+          content:
+            name: redis-ca
+            secret:
+              secretName: ci-redis-ca
+              defaultMode: 288
+              items:
+                - key: ca.crt
+                  path: ca.crt
+        template: templates/scheduler-pod.yaml
+      - contains:
+          path: spec.containers[0].volumeMounts
+          content:
+            name: redis
+            mountPath: /etc/obsr/secrets/redis
+            readOnly: true
+        template: templates/scheduler-pod.yaml
+      - contains:
+          path: spec.containers[0].volumeMounts
+          content:
+            name: redis-ca
+            mountPath: /etc/obsr/secrets/redis-ca
+            readOnly: true
+        template: templates/scheduler-pod.yaml
+
+  - it: projects an alternate CA key to the same path for a valkeys endpoint
+    values: [../values-tls.yaml]
+    set:
+      obsr.redis.url: valkeys://valkey.example.test:6380
+      obsr.redis.tls.caKey: bundle.pem
+    asserts:
+      - equal:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: redis.url
+          value: valkeys://valkey.example.test:6380
+        template: templates/scheduler-configmap.yaml
+      - contains:
+          path: spec.volumes
+          content:
+            name: redis-ca
+            secret:
+              secretName: ci-redis-ca
+              defaultMode: 288
+              items:
+                - key: bundle.pem
+                  path: ca.crt
+        template: templates/scheduler-pod.yaml
+
+  - it: sets the URL without projecting a password when no Secret is configured
+    set:
+      obsr.redis.url: valkey://valkey.example.test
+    asserts:
+      - equal:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: redis
+          value:
+            url: valkey://valkey.example.test
+        template: templates/scheduler-configmap.yaml
+      - notContains:
+          path: spec.volumes
+          any: true
+          content:
+            name: redis
+        template: templates/scheduler-pod.yaml
+
+  - it: lets component and global Redis overrides win without losing the other defaults
+    values: [../values-tls.yaml]
+    set:
+      obsr.global.config.redis.url: rediss://global-valkey.example.test:6380/1
+      obsr.global.config.redis.username: global-user
+      obsr.scheduler.config.redis.url: rediss://scheduler-valkey.example.test:6380/2
+    asserts:
+      - equal:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: redis
+          value:
+            url: rediss://scheduler-valkey.example.test:6380/2
+            username: global-user
+            password_file: /etc/obsr/secrets/redis/password
+            tls_ca_cert_file: /etc/obsr/secrets/redis-ca/ca.crt
+        template: templates/scheduler-configmap.yaml
+
+  - it: rejects the old URI Secret key setting
+    set:
+      obsr.redis.uriKey: uri
+    asserts:
+      - failedTemplate:
+          errorPattern: '(?s)values don''t meet the specifications of the schema.*/redis.*uriKey'
+
+  - it: rejects userinfo even without a password
+    set:
+      obsr.redis.url: redis://default@valkey.example.test
+    asserts:
+      - failedTemplate:
+          errorPattern: '(?s)values don''t meet the specifications of the schema.*/redis/url'
+
+  - it: rejects a CA Secret with a plaintext endpoint
+    values: [../values-plain.yaml]
+    set:
+      obsr.redis.tls.caSecret: ci-redis-ca
+    asserts:
+      - failedTemplate:
+          errorPattern: '(?s)values don''t meet the specifications of the schema.*/redis/url'

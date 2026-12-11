@@ -1,0 +1,5 @@
+{{- $root := .Subcharts.obsr -}}
+{{- if $root.Values.scheduler.enabled -}}
+{{- $context := dict "root" $root "component" "scheduler" "dependencies" (list "database" "redis") -}}
+{{ include "obsr.configMap" $context }}
+{{- end -}}

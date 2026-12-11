@@ -28,11 +28,22 @@ database:
         ssl_mode: verify-full
         ssl_root_cert_file: /etc/obsr/secrets/database-ca/ca.crt
 redis:
+  # Credential-free URL: redis:// or valkey:// for plaintext, rediss:// or
+  # valkeys:// for TLS. Append /<db> to select a non-default logical database.
+  url: ""
+  # Leave empty to use the default Redis user.
+  username: ""
   existingSecret: ""
-  uriKey: uri
+  passwordKey: password
   config:
     redis:
-      url_file: /etc/obsr/secrets/redis/uri
+      password_file: /etc/obsr/secrets/redis/password
+  tls:
+    caSecret: ""
+    caKey: ca.crt
+    config:
+      redis:
+        tls_ca_cert_file: /etc/obsr/secrets/redis-ca/ca.crt
 oidc:
   existingSecret: ""
   clientSecretKey: client-secret

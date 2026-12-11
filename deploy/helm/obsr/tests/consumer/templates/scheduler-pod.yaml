@@ -1,0 +1,16 @@
+{{- $root := .Subcharts.obsr -}}
+{{- if $root.Values.scheduler.enabled -}}
+{{- $context := dict "root" $root "component" "scheduler" "dependencies" (list "database" "redis") -}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "obsr.componentFullname" $context }}
+spec:
+  {{- include "obsr.podSecurity" $context | nindent 2 }}
+  containers:
+    - name: scheduler
+      image: {{ include "obsr.image" $context | quote }}
+      {{- include "obsr.containerSecurity" $context | nindent 6 }}
+      {{- include "obsr.volumeMounts" $context | nindent 6 }}
+  {{- include "obsr.volumes" $context | nindent 2 }}
+{{- end -}}

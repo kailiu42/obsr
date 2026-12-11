@@ -21,7 +21,6 @@ database:
 const REDIS: &str = "\
 redis:
   url: rediss://valkey.example.test/0
-  username: obsr
 ";
 
 const OIDC: &str = "\
@@ -219,6 +218,87 @@ fn embedded_credentials_are_rejected_without_echoing_them() {
         );
         assert!(!format!("{error:?}").contains("must-not-echo"));
     }
+}
+
+#[test]
+fn redis_accepts_tcp_schemes_and_single_database_indexes() {
+    for url in [
+        "redis://valkey.example.test",
+        "rediss://valkey.example.test:6379/",
+        "valkey://[::1]:6379/001",
+        "valkeys://valkey.example.test/9223372036854775807",
+    ] {
+        let yaml = format!("{DATABASE}redis:\n  url: '{url}'\n{SINGLE}{OIDC}");
+        check_yaml(Component::Api, &yaml)
+            .unwrap_or_else(|error| panic!("expected to accept {url}: {error}"));
+    }
+}
+
+#[test]
+fn redis_rejects_invalid_urls_without_echoing_input() {
+    for url in [
+        "REDISS://valkey.example.test",
+        "redis+unix:///valkey.sock",
+        "redis:///0",
+        "redis://valkey.example.test:must-not-echo",
+        "redis://must-not-echo@valkey.example.test",
+        "redis://@valkey.example.test",
+        "redis://:@valkey.example.test",
+        "redis://valkey.example.test?protocol=must-not-echo",
+        "redis://valkey.example.test?",
+        "rediss://valkey.example.test#insecure",
+        "rediss://valkey.example.test#must-not-echo",
+        "rediss://valkey.example.test#",
+        "valkey://valkey.example.test/must-not-echo",
+        "valkey://valkey.example.test/1/2",
+        "valkey://valkey.example.test//1",
+        "valkey://valkey.example.test/1/",
+        "valkey://valkey.example.test/must-not-echo/../1",
+        "valkey://valkey.example.test/-1",
+        "valkey://valkey.example.test/+1",
+        "valkey://valkey.example.test/9223372036854775808",
+    ] {
+        let yaml = format!("{DATABASE}redis:\n  url: '{url}'\n{SINGLE}{OIDC}");
+        let error = assert_failure(check_yaml(Component::Api, &yaml), "redis.url");
+        assert!(!error.to_string().contains("must-not-echo"), "{error}");
+        assert!(!format!("{error:?}").contains("must-not-echo"));
+    }
+}
+
+#[test]
+fn redis_named_acl_user_must_be_nonempty_and_have_a_password() {
+    let password = "  password_file: /run/secrets/obsr/redis-password\n";
+    for settings in [password.to_owned(), format!("{password}  username: obsr\n")] {
+        let yaml = format!("{DATABASE}{REDIS}{settings}{SINGLE}{OIDC}");
+        check_yaml(Component::Api, &yaml).expect("password works with or without an ACL username");
+    }
+
+    for settings in [
+        "  username: must-not-echo\n".to_owned(),
+        format!("{password}  username: ''\n"),
+    ] {
+        let yaml = format!("{DATABASE}{REDIS}{settings}{SINGLE}{OIDC}");
+        let error = assert_failure(check_yaml(Component::Api, &yaml), "redis.username");
+        assert!(!error.to_string().contains("must-not-echo"), "{error}");
+    }
+}
+
+#[test]
+fn redis_ca_path_requires_a_tls_scheme() {
+    for scheme in ["redis", "valkey", "rediss", "valkeys"] {
+        let yaml = format!(
+            "{DATABASE}redis:\n  url: {scheme}://valkey.example.test\n  \
+             tls_ca_cert_file: /example/redis-ca.crt\n{SINGLE}{OIDC}"
+        );
+        let result = check_yaml(Component::Api, &yaml);
+        if matches!(scheme, "rediss" | "valkeys") {
+            result.expect("TLS URLs accept a CA bundle");
+        } else {
+            assert_failure(result, "redis.tls_ca_cert_file");
+        }
+    }
+    let yaml = format!("{DATABASE}{REDIS}  tls_ca_cert_file: ''\n{SINGLE}{OIDC}");
+    assert_failure(check_yaml(Component::Api, &yaml), "redis.tls_ca_cert_file");
 }
 
 #[test]

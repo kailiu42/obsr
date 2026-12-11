@@ -75,6 +75,25 @@ chain but not the hostname. `require` encrypts without verifying the server;
 take precedence over driver defaults. If not supplied, the driver may still
 use libpq-style inputs such as `PGPASSWORD`, `.pgpass`, and `PGSSLROOTCERT`.
 
+## Redis and Valkey
+
+`redis.url` is required for API, scheduler, and dispatcher. Use a lowercase
+`redis://` or `valkey://` URL for plaintext, or `rediss://` or `valkeys://` for
+TLS. Include a host and, optionally, one nonnegative decimal database index
+(for example, `rediss://valkey.example.test:6379/0`). Do not include user
+information, a query, or a fragment.
+
+In YAML, point `redis.password_file` to the mounted password. Set
+`redis.username` only for a named ACL user; it must be nonempty and requires
+a password. With a password but no username the client authenticates as the
+default user. To override the password, set `OBSR__REDIS__PASSWORD_FILE` or
+`OBSR__REDIS__PASSWORD`, not both.
+
+TLS verifies the server certificate and hostname. To use a private PEM CA
+bundle, set `redis.tls_ca_cert_file` with a `rediss://` or `valkeys://` URL.
+Mount the bundle where the client can read it. Override the connection URL
+and CA path with `OBSR__REDIS__URL` and `OBSR__REDIS__TLS_CA_CERT_FILE`.
+
 ## Validation and schemas
 
 ```sh
@@ -104,3 +123,15 @@ consumer.
 
 To open a PostgreSQL pool with this configuration, pass
 `obsr_db::pool::DbOptions::from(&config.database)` to `obsr_db::pool::Db::connect`.
+
+To configure a Redis client, pass the connection settings separately from the
+client options:
+
+```rust
+use obsr_db::redis::{Redis, RedisConnection, RedisOptions};
+
+let redis = Redis::with_connection(
+    &RedisConnection::from(&config.redis),
+    RedisOptions::default(),
+)?;
+```

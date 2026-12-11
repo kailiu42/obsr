@@ -1,0 +1,8 @@
+obsr:
+  redis:
+    url: rediss://valkey.example.test:6380/1
+    username: ci-scheduler
+    existingSecret: ci-redis
+    passwordKey: acl-password
+    tls:
+      caSecret: ci-redis-ca

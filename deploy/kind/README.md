@@ -55,7 +55,9 @@ passwordless URL `postgresql://obsr@obsr-pg-rw.obsr-deps.svc.cluster.local/obsr`
 and reads the password and CA from the copied `obsr-pg-app` and `obsr-pg-ca`
 Secrets. For local `psql` with `verify-full`, use the same Service DNS name
 in `host`, the loopback address in `hostaddr`, and `ca.crt` from Secret
-`obsr-pg-ca` as `sslrootcert`. Valkey requires the generated password.
+`obsr-pg-ca` as `sslrootcert`. Valkey uses a plaintext `redis://` connection
+in kind only. It requires the generated password for the default user;
+the chart reads it from the copied `obsr-valkey` Secret's `password` key.
 
 ## Smoke-test the admin image
 

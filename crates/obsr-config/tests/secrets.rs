@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use obsr_config::components::{AdminConfig, KeyBackend, SignerConfig};
+use obsr_config::components::{AdminConfig, KeyBackend, SchedulerConfig, SignerConfig};
 use obsr_config::sections::DatabaseSslMode;
 use obsr_config::{
     Component, ConfigSource, EnvSource, FileSource, LoadOptions, SecretFiles, check, load,
@@ -14,6 +14,13 @@ database:
   max_connections: 12
   min_connections: 2
   acquire_timeout: 5s
+";
+
+const SCHEDULER: &str = "\
+scheduler: {arch: x86_64, solv_cache_dir: /var/cache/obsr/solv}
+redis:
+  url: redis://localhost
+  username: obsr
 ";
 
 fn options(dir: &Path, yaml: &str, vars: &[(&str, &str)]) -> LoadOptions {
@@ -114,6 +121,70 @@ fn direct_env_values_override_a_file_path_without_reading_it() {
         );
         assert!(!format!("{opts:?}").contains("0042"));
     }
+}
+
+#[test]
+fn redis_password_uses_the_effective_secret_source() {
+    let dir = tempdir().expect("temporary secret directory");
+    let path = dir.path().join("redis-password");
+    let yaml = format!(
+        "{DATABASE}{SCHEDULER}  password_file: '{}'\n",
+        path.display()
+    );
+    fs::write(&path, "file-password-test-only\n").expect("write the Redis password");
+    let config =
+        load::<SchedulerConfig>(&options(dir.path(), &yaml, &[])).expect("load Redis secret file");
+    let secret = config.redis.password.expect("Redis password from file");
+    assert_eq!(secret.expose(), "file-password-test-only");
+    assert_eq!(format!("{secret:?}"), "***");
+
+    fs::remove_file(path).expect("unmount the Redis password");
+    let mut opts = options(dir.path(), &yaml, &[]);
+    let error = load::<SchedulerConfig>(&opts).expect_err("missing Redis password file");
+    assert_eq!(error.issues()[0].path(), "redis.password_file");
+    assert_eq!(error.issues()[0].reason(), "secret file not found");
+    opts.secret_files = SecretFiles::PathOnly;
+    check(Component::Scheduler, &opts).expect("path-only validation permits an unmounted secret");
+
+    let override_path = dir.path().join("redis-override");
+    fs::write(&override_path, "override-file-test-only").expect("write Redis password override");
+    let override_path = override_path.to_str().expect("UTF-8 temporary path");
+    for (variable, value, expected) in [
+        (
+            "OBSR__REDIS__PASSWORD_FILE",
+            override_path,
+            "override-file-test-only",
+        ),
+        ("OBSR__REDIS__PASSWORD", "0042", "0042"),
+    ] {
+        let opts = options(dir.path(), &yaml, &[(variable, value)]);
+        let config =
+            load::<SchedulerConfig>(&opts).expect("environment supersedes the missing file");
+        assert_eq!(
+            config
+                .redis
+                .password
+                .expect("Redis password override")
+                .expose(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn redis_rejects_an_inline_yaml_password_even_if_overridden() {
+    let dir = tempdir().expect("temporary secret directory");
+    let yaml = format!("{DATABASE}{SCHEDULER}  password: must-not-echo\n");
+    let opts = options(
+        dir.path(),
+        &yaml,
+        &[("OBSR__REDIS__PASSWORD", "replacement")],
+    );
+    let error = load::<SchedulerConfig>(&opts).expect_err("plaintext Redis password in YAML");
+    assert_eq!(error.issues()[0].path(), "redis.password");
+    assert!(error.issues()[0].reason().contains("plaintext secrets"));
+    assert!(!error.to_string().contains("must-not-echo"));
+    assert!(!format!("{error:?}").contains("must-not-echo"));
 }
 
 #[test]

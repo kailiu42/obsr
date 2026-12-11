@@ -22,7 +22,10 @@ fn mount_secrets(document: &mut Value, mount: &Path) {
     match document {
         Value::Object(fields) => {
             for (key, value) in fields {
-                if key.ends_with("_file") {
+                if matches!(
+                    key.as_str(),
+                    "password_file" | "client_secret_file" | "kek_file"
+                ) {
                     let placeholder = value.as_str().expect("sample secret path must be a string");
                     let name = Path::new(placeholder)
                         .file_name()
@@ -92,14 +95,22 @@ fn samples_load_with_mounted_secret_files() {
         check(component, &options)
             .unwrap_or_else(|err| panic!("{component} sample with mounted secrets: {err}"));
 
-        let password_file = document["database"]["password_file"]
-            .as_str()
-            .expect("sample must demonstrate a mounted database password");
-        fs::remove_file(password_file).expect("unmount database password for the negative check");
-        assert!(
-            check(component, &options).is_err(),
-            "{component} sample must fail when its mounted password is absent"
-        );
+        let sections: &[&str] = match component {
+            Component::Api | Component::Dispatcher | Component::Scheduler => &["database", "redis"],
+            _ => &["database"],
+        };
+        for &section in sections {
+            let password_file = document[section]["password_file"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{component} sample must mount {section}.password_file"));
+            let unmounted = mount.join("unmounted-password");
+            fs::rename(password_file, &unmounted).expect("unmount the sample password");
+            let error = check(component, &options)
+                .expect_err("sample must fail when its mounted password is absent");
+            assert_eq!(error.issues()[0].path(), format!("{section}.password_file"));
+            assert_eq!(error.issues()[0].reason(), "secret file not found");
+            fs::rename(unmounted, password_file).expect("restore the sample password");
+        }
     }
 }
 

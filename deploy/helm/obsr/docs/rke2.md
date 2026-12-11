@@ -150,6 +150,33 @@ networkPolicy:
               port: 5432
 ```
 
+## Provision Valkey or Redis separately
+
+Provide a TLS-enabled endpoint and create its password Secret and, for a
+private CA, its PEM CA Secret in the OBSR release namespace. For example:
+
+```yaml
+redis:
+  url: rediss://valkey.cache.svc.cluster.local:6380/0
+  username: obsr
+  existingSecret: obsr-valkey-auth
+  tls:
+    caSecret: obsr-valkey-ca
+```
+
+Use the TLS listener port from your Valkey deployment. The Service DNS
+name in the URL must match a DNS SAN on the server certificate. Keep
+credentials out of the URL: the password comes from the `password` key and
+the CA from `ca.crt` by default. Omit `redis.username` when using the default
+ACL user. If using a certificate trusted by the OBSR image, omit
+`redis.tls.caSecret`.
+
+If you enable egress isolation, allow DNS and the Redis service's TCP
+listener (6380 in this example) from each component that needs Redis. For
+example, in `networkPolicy.allow.scheduler.egress`, use a peer combining a
+`namespaceSelector` for `cache` with a `podSelector` for the Valkey Pods.
+If you also isolate ingress to the Redis Pods, allow matching traffic there.
+
 Under the CIS profile, keep the OBSR control plane under the restricted
 Pod Security Standard. Only workers whose executor actually requires
 privileges should run in a separately configured worker namespace and on

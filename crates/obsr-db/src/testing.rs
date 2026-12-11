@@ -14,10 +14,15 @@ use url::Url;
 use crate::migrate;
 use crate::pool::{Db, DbOptions};
 
+mod certs;
+#[cfg(feature = "redis")]
+mod redis_tls;
 mod tls;
 
 #[cfg(feature = "redis")]
 pub use crate::redis::testing::TestRedis;
+#[cfg(feature = "redis")]
+pub use redis_tls::TestRedisTls;
 
 /// A PostgreSQL database owned by one test.
 pub struct TestDb {
