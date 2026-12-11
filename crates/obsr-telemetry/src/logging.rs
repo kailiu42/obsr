@@ -8,7 +8,7 @@ use tracing_subscriber::{
     EnvFilter,
     filter::LevelFilter,
     fmt::{
-        FmtContext,
+        FmtContext, MakeWriter,
         format::{FormatEvent, FormatFields, Writer},
     },
     registry::LookupSpan,
@@ -72,28 +72,13 @@ pub fn init_logging(options: &LogOptions) -> Result<LogGuard, TelemetryError> {
 
     let stderr = io::stderr();
     let terminal = stderr.is_terminal();
-    let json = match options.format {
-        LogFormat::Auto => !terminal,
-        LogFormat::Json => true,
-        LogFormat::Pretty => false,
-    };
-    let builder = tracing_subscriber::fmt()
-        .with_writer(io::stderr)
-        .with_env_filter(filter);
-    if json {
-        set_global_default(
-            builder
-                .json()
-                .with_ansi(false)
-                .event_format(ServiceFormat {
-                    inner: tracing_subscriber::fmt::format().json(),
-                    service: ServiceField::Json(json_prefix(options.service)),
-                })
-                .finish(),
-        )
+    if uses_json(options.format, terminal) {
+        set_global_default(json_subscriber(options.service, filter, io::stderr))
     } else {
         set_global_default(
-            builder
+            tracing_subscriber::fmt()
+                .with_writer(io::stderr)
+                .with_env_filter(filter)
                 .pretty()
                 .with_ansi(terminal)
                 .event_format(ServiceFormat {
@@ -106,6 +91,31 @@ pub fn init_logging(options: &LogOptions) -> Result<LogGuard, TelemetryError> {
     .map_err(TelemetryError::LoggingInstall)?;
 
     Ok(LogGuard { stderr })
+}
+
+fn uses_json(format: LogFormat, terminal: bool) -> bool {
+    match format {
+        LogFormat::Auto => !terminal,
+        LogFormat::Json => true,
+        LogFormat::Pretty => false,
+    }
+}
+
+fn json_subscriber(
+    service: &str,
+    filter: EnvFilter,
+    writer: impl for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
+) -> impl Subscriber + Send + Sync + 'static {
+    tracing_subscriber::fmt()
+        .with_writer(writer)
+        .with_env_filter(filter)
+        .json()
+        .with_ansi(false)
+        .event_format(ServiceFormat {
+            inner: tracing_subscriber::fmt::format().json(),
+            service: ServiceField::Json(json_prefix(service)),
+        })
+        .finish()
 }
 
 enum ServiceField {
@@ -183,4 +193,91 @@ fn json_prefix(service: &str) -> String {
     }
     prefix.push_str("\",");
     prefix
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        str,
+        sync::{Arc, Mutex},
+    };
+
+    use serde_json::Value;
+    use tracing::subscriber::with_default;
+
+    use super::*;
+
+    struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl<'writer> MakeWriter<'writer> for BufferWriter {
+        type Writer = <Mutex<Vec<u8>> as MakeWriter<'writer>>::Writer;
+
+        fn make_writer(&'writer self) -> Self::Writer {
+            self.0.make_writer()
+        }
+    }
+
+    #[test]
+    fn json_events_start_with_escaped_service_and_preserve_tracing_context() {
+        const SERVICE: &str = "q\"b\\n\nc\u{1}";
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let filter = EnvFilter::try_new("info").expect("valid info filter");
+        let subscriber = json_subscriber(SERVICE, filter, BufferWriter(Arc::clone(&output)));
+        with_default(subscriber, || {
+            let span = tracing::info_span!("operation", request_id = 7);
+            let _entered = span.enter();
+            tracing::info!(target: "obsr::test", items = 2, "started");
+            tracing::warn!(target: "obsr::test", items = 3, "retried");
+        });
+
+        let output = output.lock().expect("log buffer lock not poisoned");
+        let output = str::from_utf8(&output).expect("JSON logs are UTF-8");
+        let mut lines = output.split_inclusive('\n');
+        for (message, items, level) in [("started", 2, "INFO"), ("retried", 3, "WARN")] {
+            let line = lines.next().expect("one log line for each tracing event");
+            assert!(line.ends_with('\n'), "unterminated line: {line:?}");
+            let event: Value = serde_json::from_str(line).expect("each line is valid JSON");
+            assert!(line.starts_with("{\"service\":"), "{line}");
+            assert!(line.contains(r"c\u0001"), "{line}");
+            assert_eq!(event["service"], SERVICE, "{line}");
+            assert_eq!(event["fields"]["message"], message, "{line}");
+            assert_eq!(event["fields"]["items"], items, "{line}");
+            assert_eq!(event["level"], level, "{line}");
+            assert_eq!(event["target"], "obsr::test", "{line}");
+            assert_eq!(event["span"]["name"], "operation", "{line}");
+            assert_eq!(event["span"]["request_id"], 7, "{line}");
+            assert_eq!(event["spans"][0], event["span"], "{line}");
+        }
+        assert!(lines.next().is_none(), "unexpected extra lines: {output:?}");
+    }
+
+    #[test]
+    fn auto_uses_json_only_for_nonterminal_stderr() {
+        assert!(uses_json(LogFormat::Auto, false), "nonterminal stderr");
+        assert!(!uses_json(LogFormat::Auto, true), "terminal stderr");
+    }
+
+    #[test]
+    fn explicit_formats_override_terminal_detection() {
+        for terminal in [false, true] {
+            assert!(uses_json(LogFormat::Json, terminal), "terminal: {terminal}");
+            assert!(
+                !uses_json(LogFormat::Pretty, terminal),
+                "terminal: {terminal}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_object_rejects_a_malformed_first_segment() {
+        let mut output = String::new();
+        let prefix = json_prefix("test");
+        let mut object = JsonObject {
+            writer: Writer::new(&mut output),
+            prefix: Some(&prefix),
+        };
+
+        assert_eq!(object.write_str("not an object"), Err(fmt::Error));
+        assert!(output.is_empty(), "malformed segment wrote {output:?}");
+    }
 }
