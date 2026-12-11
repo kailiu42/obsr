@@ -1,14 +1,19 @@
 use std::borrow::Cow;
 use std::env;
 use std::io::{self, Write};
-use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use obsr_osc_core::api::ApiError;
 use obsr_osc_core::remote::Remote;
 use obsr_osc_core::remote::build::RebuildQuery;
+use obsr_osc_core::wc::WcError;
 
-use super::results::{normalize_project, resolve_flavors, working_copy};
+use super::results::{normalize_project, resolve_flavors};
+use crate::args::{
+    ArgOptions, ProjectPackage, ProjectPackageOptions, RepositoryArch, RepositoryArchOptions,
+    ValueError, check_project_package_repository_arch_syntax, ensure_no_remaining_args,
+    pop_project_package_repository_arch_from_args,
+};
 use crate::context::Context;
 use crate::errors::{failure, wrong_args, wrong_options};
 
@@ -31,15 +36,32 @@ pub(crate) struct Args {
 pub(crate) async fn run(ctx: &Context, args: Args) -> Result<()> {
     let cwd = env::current_dir()?;
     let mut remaining = args.target.as_slice();
-    let (project, package) = pair(&mut remaining, "project", "package")?;
-    let (repository, arch) = pair(&mut remaining, "repository", "arch")?;
-    if !remaining.is_empty() {
-        return Err(wrong_args(format!(
-            "Unexpected args: {}",
-            remaining.join(" ")
-        )));
-    }
-    let (project, package) = resolve_target(ctx, &cwd, project, package)?;
+    let (ProjectPackage { project, package }, RepositoryArch { repository, arch }) =
+        pop_project_package_repository_arch_from_args(
+            &mut remaining,
+            ProjectPackageOptions {
+                package: ArgOptions {
+                    optional: true,
+                    ..ProjectPackageOptions::WORKING_COPY.package
+                },
+                require_working_copy_for_package: true,
+                ..ProjectPackageOptions::WORKING_COPY
+            },
+            RepositoryArchOptions {
+                repository: ArgOptions::OPTIONAL,
+                arch: ArgOptions::OPTIONAL,
+            },
+            &cwd,
+        )
+        .or_else(|error| {
+            // Report syntax problems before working-copy or fallback errors, as rebuild did.
+            check_project_package_repository_arch_syntax(&args.target)?;
+            Err(error)
+        })
+        .map_err(target_error)?;
+    ensure_no_remaining_args(remaining)?;
+    let project = project.context("missing working copy project")?;
+    let project = normalize_project(ctx, &project);
     let package = package.as_deref();
     let repository = args
         .repository
@@ -99,63 +121,14 @@ pub(crate) async fn run(ctx: &Context, args: Args) -> Result<()> {
     }
 }
 
-fn pair<'a>(
-    args: &mut &'a [String],
-    first: &str,
-    second: &str,
-) -> Result<(Option<&'a str>, Option<&'a str>)> {
-    let Some((arg, tail)) = args.split_first() else {
-        return Ok((None, None));
-    };
-    *args = tail;
-    if let Some((left, right)) = arg.split_once('/') {
-        if right.contains('/') {
-            return Err(failure(format!(
-                "*** Error: Argument doesn't match the '<{first}>/<{second}>' pattern: {arg}"
-            )));
-        }
-        return Ok((Some(left), Some(right)));
+fn target_error(error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<ValueError>().is_some() {
+        failure(format!("*** Error: {error}"))
+    } else if matches!(error.downcast_ref::<WcError>(), Some(WcError::Scm)) {
+        failure("Command 'osc rebuild' is not supported with git.")
+    } else {
+        error
     }
-    let Some((next, tail)) = args.split_first() else {
-        return Ok((Some(arg), None));
-    };
-    *args = tail;
-    Ok((Some(arg), Some(next)))
-}
-
-fn resolve_target<'a>(
-    ctx: &Context,
-    cwd: &Path,
-    project: Option<&'a str>,
-    package: Option<&'a str>,
-) -> Result<(Cow<'a, str>, Option<Cow<'a, str>>)> {
-    let use_project = project.is_none_or(|project| project == ".");
-    let use_package = project.is_none() || package == Some(".");
-    let copy = (use_project || use_package)
-        .then(|| working_copy(cwd, "rebuild"))
-        .transpose()?;
-    let project = if use_project {
-        let value = copy
-            .as_ref()
-            .context("missing working copy")?
-            .project()?
-            .context("missing working copy project")?;
-        match normalize_project(ctx, &value) {
-            Cow::Borrowed(_) => Cow::Owned(value),
-            Cow::Owned(name) => Cow::Owned(name),
-        }
-    } else {
-        normalize_project(ctx, project.unwrap_or_default())
-    };
-    let package = if use_package {
-        copy.as_ref()
-            .context("missing working copy")?
-            .package()?
-            .map(Cow::Owned)
-    } else {
-        package.map(Cow::Borrowed)
-    };
-    Ok((project, package))
 }
 
 async fn trigger(remote: &Remote<'_>, project: &str, query: &RebuildQuery<'_>) -> Result<()> {

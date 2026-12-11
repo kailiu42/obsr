@@ -441,3 +441,61 @@ async fn rebuild_infers_package_and_rebuilds_sorted_flavors_with_filters() {
     .await;
     assert_output(&output, 0, b"ok\ndone\nok\n", b"");
 }
+
+#[tokio::test]
+async fn rebuild_accepts_paired_positionals_and_flag_overrides() {
+    let server = ScriptedServer::start([ScriptedStep::new(
+        "POST",
+        "/build/P?cmd=rebuild&package=pkg&repository=override&arch=x86_64",
+        200,
+        b"<status code=\"ok\"/>",
+    )])
+    .await;
+    let dir = setup(&server, "");
+    package_checkout(&dir, &server);
+    let output = invoke(
+        &server,
+        &dir,
+        &["rebuild", "./.", "repo/x86_64", "--repo", "override"],
+    )
+    .await;
+    assert_output(&output, 0, b"ok\n", b"");
+}
+
+#[tokio::test]
+async fn rebuild_reports_positional_syntax_errors_before_working_copy_errors() {
+    let server = ScriptedServer::start([]).await;
+    let dir = setup(&server, "");
+    for (args, code, stderr) in [
+        (
+            &["rebuild", "P/pkg/extra"][..],
+            1,
+            &b"*** Error: Argument doesn't match the '<project>/<package>' pattern: P/pkg/extra\n"[..],
+        ),
+        (
+            &["rebuild", "./.", "repo/arch/extra"][..],
+            1,
+            &b"*** Error: Argument doesn't match the '<repository>/<arch>' pattern: repo/arch/extra\n"[..],
+        ),
+        (
+            &["rebuild", "./.", "repo/arch", "extra"][..],
+            2,
+            &b"Unexpected args: extra\n"[..],
+        ),
+    ] {
+        let output = invoke(&server, &dir, args).await;
+        assert_output(&output, code, b"", stderr);
+    }
+}
+
+#[tokio::test]
+async fn rebuild_rejects_package_placeholder_outside_checkout() {
+    let server = ScriptedServer::start([]).await;
+    let dir = setup(&server, "");
+    let output = invoke(&server, &dir, &["rebuild", "--all", "P/."]).await;
+    let stderr = format!(
+        "Directory '{}' is not a working copy\n",
+        dir.path().display()
+    );
+    assert_output(&output, 1, b"", stderr.as_bytes());
+}
