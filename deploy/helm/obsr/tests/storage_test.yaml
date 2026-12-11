@@ -1,0 +1,137 @@
+suite: storage shards
+templates:
+  - templates/storage/shards.yaml
+release:
+  name: check
+  namespace: obsr
+tests:
+  - it: deploys no storage resources on the default chart
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: pins one shard replica to its own claim and governing Service
+    values: [../ci/storage-values.yaml]
+    documentSelector:
+      path: spec.template.metadata.labels["obsr.io/storage-shard"]
+      value: archive
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.serviceName
+          value: check-pods-srcstore-archive
+      - equal:
+          path: spec.volumeClaimTemplates[0].spec
+          value:
+            accessModes: [ReadWriteOnce]
+            resources:
+              requests:
+                storage: 8Gi
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: [srcstore, --config, /etc/obsr/srcstore.yaml]
+      - equal:
+          path: spec.template.spec.containers[0].resources.requests.cpu
+          value: 250m
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/kailiu42/obsr-backend:source-ci
+
+  - it: mounts only projected review credentials and the requested public key
+    values: [../ci/storage-values.yaml]
+    documentSelector:
+      path: spec.template.metadata.labels["obsr.io/storage-shard"]
+      value: primary
+    asserts:
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: check-srcstore
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: reviewer
+            projected:
+              defaultMode: 288
+              sources:
+                - serviceAccountToken:
+                    path: token
+                    expirationSeconds: 3600
+                - configMap:
+                    name: kube-root-ca.crt
+                    items:
+                      - key: ca.crt
+                        path: ca.crt
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: capability-keys
+            projected:
+              sources:
+                - secret:
+                    name: ci-dispatcher-public-keys
+                    items:
+                      - key: public.pem
+                        path: dispatcher-main.pem
+
+  - it: serves the intended shard on its governing Service without publishing admin
+    values: [../ci/storage-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-pods-srcstore-archive
+    asserts:
+      - equal:
+          path: spec.selector["obsr.io/storage-shard"]
+          value: archive
+      - equal:
+          path: spec.clusterIP
+          value: None
+      - equal:
+          path: spec.ports
+          value:
+            - name: http
+              port: 8080
+              targetPort: http
+
+  - it: advertises the separate in-cluster and worker URLs
+    values: [../ci/storage-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-repostore-main-config
+    asserts:
+      - matchRegex:
+          path: data["repostore.yaml"]
+          pattern: '(?m)^  internal_url: http://check-repostore-main\.obsr\.svc:8080/$'
+      - matchRegex:
+          path: data["repostore.yaml"]
+          pattern: '(?m)^  external_url: https://storage\.ci\.example\.test:8443/repostore/main/$'
+      - matchRegex:
+          path: data["repostore.yaml"]
+          pattern: '(?m)^signer_endpoint: https://signer\.obsr\.svc:9443/$'
+      - matchRegex:
+          path: data["repostore.yaml"]
+          pattern: '(?m)^  password_file: /etc/obsr/secrets/database/password$'
+      - matchRegex:
+          path: data["repostore.yaml"]
+          pattern: '(?m)^      token_file: /var/run/secrets/obsr/kubernetes/token$'
+      - notMatchRegex:
+          path: data["repostore.yaml"]
+          pattern: 'pg-password|ci-database|ci-db-ca'
+
+  - it: rejects duplicate shard names before they become the same workload
+    values: [../ci/storage-values.yaml]
+    set:
+      routing.mode: none
+      srcstore.shards:
+        - name: duplicate
+          default: true
+          persistence: {size: 2Gi}
+        - name: duplicate
+          persistence: {size: 2Gi}
+    asserts:
+      - failedTemplate:
+          errorPattern: srcstore.shards repeats shard name

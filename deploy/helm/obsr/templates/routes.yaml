@@ -15,8 +15,23 @@
 {{- $grpc := eq $route.kind "grpc" -}}
 {{- $component := dict "root" $root "component" $route.component -}}
 {{- $service := include "obsr.componentFullname" $component -}}
+{{- $port := ($route.backend | default dict).port -}}
 {{- $paths := list "/" -}}
-{{- if not $grpc -}}
+{{- $storage := include "obsr.isStorage" $route.component -}}
+{{- if $storage -}}
+  {{- if $grpc -}}
+    {{- fail (printf "routing.routes.%s must use HTTP for storage" $name) -}}
+  {{- end -}}
+  {{- $shard := include "obsr.storageRouteShard" (dict "shards" $owner.shards "requested" $route.shard "component" $route.component "route" $name) -}}
+  {{- $context := merge (dict "shard" (dict "name" $shard)) $component -}}
+  {{- $service = include "obsr.storageName" $context -}}
+  {{- $port = include "obsr.storagePort" $context -}}
+  {{- $prefix := include "obsr.storagePrefix" $context -}}
+  {{- if and $route.paths (not (deepEqual $route.paths (list $prefix))) -}}
+    {{- fail (printf "routing.routes.%s must match only its worker storage prefix %s" $name $prefix) -}}
+  {{- end -}}
+  {{- $paths = list $prefix -}}
+{{- else if not $grpc -}}
   {{- $paths = default $paths $route.paths -}}
 {{- end }}
 ---
@@ -42,6 +57,9 @@ metadata:
       {{- end }}
     {{- end }}
     {{- with $route.ingress }}
+      {{- if and $storage .annotations }}
+        {{- fail (printf "routing.routes.%s cannot set Ingress annotations for storage" $name) }}
+      {{- end }}
       {{- range $key, $value := .annotations }}
         {{- $_ := set $annotations $key $value }}
       {{- end }}
@@ -64,7 +82,7 @@ spec:
   rules:
     - backendRefs:
         - name: {{ $service | quote }}
-          port: {{ $route.backend.port }}
+          port: {{ $port }}
       {{- if not $grpc }}
       matches:
         {{- range $paths }}
@@ -100,7 +118,7 @@ spec:
               service:
                 name: {{ $service | quote }}
                 port:
-                  number: {{ $route.backend.port }}
+                  number: {{ $port }}
           {{- end }}
   {{- end }}
 {{- end -}}

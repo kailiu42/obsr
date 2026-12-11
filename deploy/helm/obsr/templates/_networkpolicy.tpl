@@ -1,11 +1,20 @@
 {{- define "obsr.networkPolicy" -}}
 {{- $policy := .root.Values.networkPolicy -}}
 {{- $allow := get $policy.allow .component | default dict -}}
+{{- $ports := $allow.ports -}}
+{{- if include "obsr.isStorage" .component -}}
+  {{- $ports = list (include "obsr.storagePort" .) -}}
+  {{- range $allow.ports -}}
+    {{- if ne (toString .) (first $ports) -}}
+      {{- fail (printf "networkPolicy.allow.%s.ports may only list storage port %s" $.component (first $ports)) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- $appIngress := or $allow.components $allow.gateway -}}
 {{- $ingress := or $appIngress $allow.metrics -}}
 {{- $egress := and $policy.egress.enabled $allow.egress -}}
 {{- if or $ingress $egress }}
-{{- if and $appIngress (not $allow.ports) -}}
+{{- if and $appIngress (not $ports) -}}
 {{- fail (printf "networkPolicy.allow.%s.ports must list the destination ports for component or Gateway traffic" .component) -}}
 {{- end }}
 {{- if and $allow.gateway (not $policy.gatewayFrom) -}}
@@ -44,7 +53,7 @@ spec:
         - {{ toYaml $policy.gatewayFrom | indent 10 | trim }}
         {{- end }}
       ports:
-        {{- range $allow.ports }}
+        {{- range $ports }}
         - protocol: TCP
           port: {{ . }}
         {{- end }}

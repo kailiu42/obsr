@@ -1,6 +1,7 @@
 pub mod dispatcher;
 pub mod publisher;
-pub mod repostore;
+mod repostore;
 pub mod scheduler;
 pub mod signer;
-pub mod srcstore;
+pub mod storage;
+mod storage_metrics;

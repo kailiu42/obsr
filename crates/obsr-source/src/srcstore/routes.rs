@@ -20,7 +20,7 @@ use obsr_storage_client::server::auth::{AuthError, ServiceCaller, WorkerCaller};
 use obsr_storage_client::server::response::{ApiError, BlobRead, ReadMethod, ReadSelection};
 use obsr_storage_client::v1::decode_repr_digest;
 
-use super::SrcstoreState;
+use super::{BytesWritten, SrcstoreState};
 
 type UploadPath = Result<Path<(ProjectName, PackageName, FileName)>, PathRejection>;
 type ServiceReadPath = Result<Path<(ProjectName, PackageName, Md5, FileName)>, PathRejection>;
@@ -104,7 +104,11 @@ async fn put_blob(
             .expect("32 digest bytes form a valid SHA-256"),
         size: info.size,
     };
-    Ok((status, Json(response)).into_response())
+    let mut response = (status, Json(response)).into_response();
+    if status == StatusCode::CREATED {
+        response.extensions_mut().insert(BytesWritten(info.size));
+    }
+    Ok(response)
 }
 
 async fn service_read(

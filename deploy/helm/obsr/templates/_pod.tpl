@@ -45,7 +45,11 @@ readinessProbe:
 {{- end -}}
 
 {{- define "obsr.configName" -}}
-{{- include "obsr.suffixedName" (dict "root" .root "suffix" (printf "%s-config" (include "obsr.componentName" .))) -}}
+{{- $suffix := include "obsr.componentName" . -}}
+{{- with .shard -}}
+  {{- $suffix = printf "%s-%s" $suffix .name -}}
+{{- end -}}
+{{- include "obsr.suffixedName" (dict "root" .root "suffix" (printf "%s-config" $suffix)) -}}
 {{- end -}}
 
 {{- define "obsr.configData" -}}
@@ -67,7 +71,15 @@ readinessProbe:
   {{- end -}}
 {{- end -}}
 {{- $values := get .root.Values (include "obsr.valuesKey" .) | default dict -}}
-{{- mustMergeOverwrite $config (deepCopy .root.Values.global.config) ($values.config | default dict) | toYaml -}}
+{{- mustMergeOverwrite $config (deepCopy .root.Values.global.config) (deepCopy ($values.config | default dict)) | toYaml -}}
+{{- end -}}
+
+{{- define "obsr.renderedConfig" -}}
+{{- if .configData -}}
+{{- .configData -}}
+{{- else -}}
+{{- include "obsr.configData" . -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "obsr.configMap" -}}
@@ -83,13 +95,13 @@ metadata:
   {{- end }}
 data:
   {{ include "obsr.configFilename" . }}: |
-    {{- include "obsr.configData" . | nindent 4 }}
+    {{- include "obsr.renderedConfig" . | nindent 4 }}
 {{- end -}}
 
 {{- define "obsr.podAnnotations" -}}
 {{- $values := get .root.Values (include "obsr.valuesKey" .) | default dict -}}
 {{- $annotations := deepCopy ($values.podAnnotations | default dict) -}}
-{{- $_ := set $annotations "checksum/config" (include "obsr.configData" . | sha256sum) -}}
+{{- $_ := set $annotations "checksum/config" (include "obsr.renderedConfig" . | sha256sum) -}}
 {{- toYaml $annotations -}}
 {{- end -}}
 

@@ -1,0 +1,548 @@
+//! Configuration and lifecycle shared by the source and repository storage roles.
+
+use std::future::IntoFuture;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use axum::Router;
+use obsr_config::components::{RepostoreConfig, SrcstoreConfig, StorageConfig};
+use obsr_config::sections::{
+    CapabilityPublicKeyConfig, DatabaseConfig, LogConfig, LogFormat as ConfigLogFormat,
+    ProbesConfig, ServiceAuthConfig,
+};
+use obsr_config::{FileSource, LoadOptions, load};
+use obsr_db::pool::{Db, DbOptions};
+use obsr_db::storage::{
+    NewStorageShard, PgStorageShards, ShardDefault, ShardKind as DbShardKind,
+    StorageShardRepository,
+};
+use obsr_filestore::{StoreError, Volume, VolumeIdentity, VolumeOptions};
+use obsr_proto::capability::CapabilityKeyring;
+use obsr_source::srcstore::SrcstoreState;
+use obsr_storage_client::server::auth::CallerAuthenticator;
+use obsr_storage_client::server::token_review::{TokenReviewOptions, TokenReviewVerifier};
+use obsr_storage_client::{ServiceToken, ShardDescription, ShardEndpoint, ShardId, ShardKind};
+use obsr_telemetry::{Health, LogFormat, LogOptions, Readiness, admin_router, init_logging};
+use sqlx::Connection;
+use tokio::net::TcpListener;
+use tokio::time::{self, Instant, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
+
+use super::repostore;
+use super::storage_metrics::StorageMetrics;
+
+const CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const POSTGRES_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// Load this YAML file instead of /etc/obsr/<role>.yaml.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+}
+
+struct Config {
+    log: LogConfig,
+    probes: ProbesConfig,
+    database: DatabaseConfig,
+    storage: StorageConfig,
+}
+
+impl Config {
+    fn load(args: Args, kind: ShardKind) -> Result<Self> {
+        let options = LoadOptions {
+            file: args.config.map_or(FileSource::Default, FileSource::Path),
+            ..LoadOptions::default()
+        };
+        let config = match kind {
+            ShardKind::Source => {
+                let config = load::<SrcstoreConfig>(&options)?;
+                Self {
+                    log: config.log,
+                    probes: config.probes,
+                    database: config.database,
+                    storage: config.storage,
+                }
+            }
+            ShardKind::Repository => {
+                let config = load::<RepostoreConfig>(&options)?;
+                Self {
+                    log: config.log,
+                    probes: config.probes,
+                    database: config.database,
+                    storage: config.storage,
+                }
+            }
+        };
+        ensure!(
+            config.storage.internal_url.path() == "/",
+            "storage.internal_url must use the root path"
+        );
+        Ok(config)
+    }
+}
+
+struct Checks {
+    volume: Readiness,
+    database: Readiness,
+    registration: Readiness,
+}
+
+impl Checks {
+    fn new(health: &Health) -> Self {
+        Self {
+            volume: health.component("volume"),
+            database: health.component("database"),
+            registration: health.component("registration"),
+        }
+    }
+
+    fn unready(&self) {
+        self.volume.set(false);
+        self.database.set(false);
+        self.registration.set(false);
+    }
+
+    async fn open_volume(&self, kind: ShardKind, storage: &StorageConfig) -> Result<Volume> {
+        let volume = Volume::open(
+            &storage.data_dir,
+            VolumeIdentity::new(kind.to_string(), &storage.shard),
+            VolumeOptions {
+                max_object_bytes: Some(storage.max_object_bytes.get()),
+                reserve_free_bytes: storage.reserve_free_bytes,
+            },
+        )
+        .await
+        .with_context(|| format!("open storage volume {}", storage.data_dir.display()))?;
+        let free = sample_space(&volume, StorageMetrics::for_shard(kind))
+            .await
+            .context("check storage volume free bytes")?;
+        let reserve = storage.reserve_free_bytes;
+        ensure!(
+            free >= reserve,
+            "storage volume has {free} free bytes, below its {reserve}-byte reserve"
+        );
+        self.volume.set(true);
+        Ok(volume)
+    }
+
+    async fn monitor(
+        &self,
+        dependencies: &Dependencies,
+        metrics: StorageMetrics,
+        shutdown: &CancellationToken,
+    ) {
+        let mut ticks = time::interval_at(Instant::now() + CHECK_INTERVAL, CHECK_INTERVAL);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            let check = async {
+                ticks.tick().await;
+                tokio::join!(
+                    async {
+                        let ready = sample_space(&dependencies.volume, metrics)
+                            .await
+                            .is_ok_and(|free| free >= dependencies.reserve_free_bytes);
+                        self.volume.set(ready);
+                    },
+                    async {
+                        self.database.set(postgres_ready(&dependencies.db).await);
+                    },
+                );
+            };
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                () = check => {},
+            }
+        }
+        self.unready();
+    }
+}
+
+pub async fn run(args: Args, kind: ShardKind) -> Result<()> {
+    let Config {
+        log,
+        probes,
+        database,
+        storage,
+    } = Config::load(args, kind).context("load storage role configuration")?;
+    let component = component_name(kind);
+    let _logging = init_logging(&LogOptions {
+        service: component,
+        format: match log.format {
+            ConfigLogFormat::Json => LogFormat::Json,
+            ConfigLogFormat::Pretty => LogFormat::Pretty,
+            _ => LogFormat::Auto,
+        },
+        filter: log.filter,
+    })?;
+    let metrics = obsr_telemetry::install_metrics()?;
+    StorageMetrics::for_shard(kind).describe();
+    let health = Health::new();
+    let checks = Checks::new(&health);
+    let admin = TcpListener::bind(probes.listen)
+        .await
+        .context("bind storage admin listener")?;
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("install SIGTERM handler")?;
+    let signal = async {
+        #[cfg(unix)]
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c().await
+    };
+
+    let shutdown = CancellationToken::new();
+    let admin_shutdown = CancellationToken::new();
+    let admin = axum::serve(admin, admin_router(health, Some(metrics)))
+        .with_graceful_shutdown(admin_shutdown.clone().cancelled_owned());
+    let (data, admin, signal) = tokio::join!(
+        async {
+            let result = serve(kind, storage, database, &checks, &shutdown).await;
+            checks.unready();
+            shutdown.cancel();
+            admin_shutdown.cancel();
+            result
+        },
+        async {
+            let result = admin.await.context("serve storage admin listener");
+            shutdown.cancel();
+            result
+        },
+        async {
+            tokio::select! {
+                () = shutdown.cancelled() => Ok(()),
+                result = signal => {
+                    tracing::info!("draining storage listeners");
+                    checks.unready();
+                    shutdown.cancel();
+                    result.context("wait for shutdown signal")
+                }
+            }
+        },
+    );
+    data.and(admin).and(signal)
+}
+
+async fn serve(
+    kind: ShardKind,
+    storage: StorageConfig,
+    database: DatabaseConfig,
+    checks: &Checks,
+    shutdown: &CancellationToken,
+) -> Result<()> {
+    let RunningStorage {
+        listener,
+        router,
+        dependencies,
+    } = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return Ok(()),
+        result = initialize(kind, storage, database, checks) => result?,
+    };
+    let metrics = StorageMetrics::for_shard(kind);
+    let server = axum::serve(listener, metrics.instrument(router))
+        .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+        .into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => result,
+        () = checks.monitor(&dependencies, metrics, shutdown) => server.await,
+    }
+    .context("serve storage data listener")
+}
+
+struct RunningStorage {
+    listener: TcpListener,
+    router: Router,
+    dependencies: Dependencies,
+}
+
+struct Dependencies {
+    db: Db,
+    volume: Volume,
+    reserve_free_bytes: u64,
+}
+
+async fn initialize(
+    kind: ShardKind,
+    storage: StorageConfig,
+    database: DatabaseConfig,
+    checks: &Checks,
+) -> Result<RunningStorage> {
+    let component = component_name(kind);
+    let volume = checks.open_volume(kind, &storage).await?;
+
+    let registration = NewStorageShard {
+        kind: match kind {
+            ShardKind::Source => DbShardKind::Src,
+            ShardKind::Repository => DbShardKind::Repo,
+        },
+        name: &storage.shard,
+        internal_url: storage.internal_url.as_str(),
+        external_url: storage.external_url.as_str(),
+        default: if storage.default_shard {
+            ShardDefault::Promote
+        } else {
+            ShardDefault::Keep
+        },
+    };
+    let auth = load_authenticator(storage.capability_keys, storage.service_auth).await?;
+    let db_options = DbOptions::from(&database).application_name(component);
+    let db = Db::connect(&db_options)
+        .await
+        .context("connect storage to PostgreSQL")?;
+    checks.database.set(true);
+    let listener = TcpListener::bind(storage.listen)
+        .await
+        .context("bind storage data listener")?;
+    let mut transaction = db
+        .pool()
+        .begin()
+        .await
+        .context("begin shard registration")?;
+    let registered = PgStorageShards
+        .register_shard(&mut transaction, registration)
+        .await
+        .context("register storage shard")?;
+    let id = ShardId(registered.id);
+    let router = match kind {
+        ShardKind::Source => {
+            let endpoint = ShardEndpoint {
+                kind,
+                id,
+                name: registered.name,
+                internal_url: storage.internal_url,
+                external_url: storage.external_url,
+            };
+            let state = SrcstoreState::new(volume.clone(), &endpoint, db.clone(), auth)
+                .context("configure source storage routes")?;
+            obsr_source::srcstore::router(state)
+        }
+        ShardKind::Repository => repostore::router(
+            auth,
+            ShardDescription {
+                kind,
+                id,
+                name: registered.name,
+            },
+        ),
+    };
+    transaction
+        .commit()
+        .await
+        .context("commit storage shard registration")?;
+    checks.registration.set(true);
+    tracing::info!(
+        shard = storage.shard,
+        shard_id = id.0,
+        "serving storage shard"
+    );
+    Ok(RunningStorage {
+        listener,
+        router,
+        dependencies: Dependencies {
+            db,
+            volume,
+            reserve_free_bytes: storage.reserve_free_bytes,
+        },
+    })
+}
+
+async fn sample_space(volume: &Volume, metrics: StorageMetrics) -> Result<u64, StoreError> {
+    let free = volume.available_bytes().await?;
+    metrics.volume_free(free);
+    Ok(free)
+}
+
+async fn postgres_ready(db: &Db) -> bool {
+    time::timeout(POSTGRES_CHECK_TIMEOUT, async {
+        let mut connection = db.pool().acquire().await?;
+        connection.ping().await
+    })
+    .await
+    .is_ok_and(|result| result.is_ok())
+}
+
+async fn load_authenticator(
+    capability_keys: Vec<CapabilityPublicKeyConfig>,
+    auth: ServiceAuthConfig,
+) -> Result<CallerAuthenticator> {
+    let mut entries = Vec::with_capacity(capability_keys.len());
+    for key in capability_keys {
+        let pem = tokio::fs::read_to_string(&key.public_key_file)
+            .await
+            .with_context(|| format!("read worker capability key {:?}", key.kid))?;
+        entries.push((key.kid, pem));
+    }
+    let keyring =
+        CapabilityKeyring::from_pem_entries(entries).context("load worker capability keys")?;
+    let reviewer = auth.token_review;
+    ServiceToken::new(&reviewer.token_file)
+        .authorization()
+        .await
+        .context("read initial Kubernetes TokenReview service credential")?;
+    let service = TokenReviewVerifier::new(TokenReviewOptions::new(
+        reviewer.api_server,
+        reviewer.ca_file,
+        reviewer.token_file,
+        auth.audience,
+        auth.allowed_service_accounts.into_iter().collect(),
+        auth.cache_ttl.as_std(),
+    ))
+    .await
+    .context("configure Kubernetes TokenReview")?;
+    Ok(CallerAuthenticator::new(keyring, service))
+}
+
+fn component_name(kind: ShardKind) -> &'static str {
+    match kind {
+        ShardKind::Source => "srcstore",
+        ShardKind::Repository => "repostore",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use obsr_config::EnvSource;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    fn storage_config(dir: &Path, shard: &str) -> StorageConfig {
+        let file = dir.join(format!("{shard}.yaml"));
+        fs::write(
+            &file,
+            format!(
+                "\
+database:
+  url: postgres://postgres@database/obsr
+storage:
+  listen: 127.0.0.1:0
+  shard: {shard}
+  internal_url: http://srcstore/
+  external_url: https://storage.example/srcstore/{shard}/
+  data_dir: '{}'
+  reserve_free_bytes: 0
+  service_auth:
+    allowed_service_accounts: ['system:serviceaccount:obsr:api']
+",
+                dir.join("volume").display()
+            ),
+        )
+        .expect("write storage configuration");
+        load::<SrcstoreConfig>(&LoadOptions {
+            file: FileSource::Path(file),
+            env: EnvSource::None,
+            ..LoadOptions::default()
+        })
+        .expect("valid storage configuration")
+        .storage
+    }
+
+    async fn unready_components(admin: &Router) -> String {
+        let response = admin
+            .clone()
+            .oneshot(
+                Request::get("/readyz")
+                    .body(Body::empty())
+                    .expect("probe request"),
+            )
+            .await
+            .expect("infallible router");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = to_bytes(response.into_body(), 1024)
+            .await
+            .expect("bounded probe response");
+        str::from_utf8(&bytes)
+            .expect("probe response UTF-8")
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn volume_startup_checks_identity_and_free_space_before_readiness() {
+        let dir = tempfile::tempdir().expect("temporary storage directory");
+        fs::create_dir(dir.path().join("volume")).expect("create volume mount point");
+        let config = storage_config(dir.path(), "main");
+        let health = Health::new();
+        let checks = Checks::new(&health);
+        let admin = admin_router(health, None);
+
+        let initial = unready_components(&admin).await;
+        for dependency in ["volume", "database", "registration"] {
+            assert!(initial.contains(dependency), "{initial}");
+        }
+
+        let mut insufficient_space = storage_config(dir.path(), "main");
+        insufficient_space.reserve_free_bytes = u64::MAX;
+        let error = checks
+            .open_volume(ShardKind::Source, &insufficient_space)
+            .await
+            .expect_err("reserve larger than the volume must fail startup");
+        assert!(error.to_string().contains("below its"));
+        assert!(unready_components(&admin).await.contains("volume"));
+
+        let mounted = checks
+            .open_volume(ShardKind::Source, &config)
+            .await
+            .expect("correct volume with adequate space");
+        let waiting_for_registration = unready_components(&admin).await;
+        assert!(waiting_for_registration.contains("database"));
+        assert!(waiting_for_registration.contains("registration"));
+        assert!(!waiting_for_registration.contains("volume"));
+        drop(mounted);
+
+        checks.unready();
+        let different_shard = storage_config(dir.path(), "another");
+        let error = checks
+            .open_volume(ShardKind::Source, &different_shard)
+            .await
+            .expect_err("wrong shard's volume must fail startup");
+        assert!(matches!(
+            error.downcast_ref::<StoreError>(),
+            Some(StoreError::InvalidIdentity)
+        ));
+        assert!(unready_components(&admin).await.contains("volume"));
+    }
+
+    #[test]
+    fn free_space_gauge_reports_the_measured_available_bytes() {
+        let dir = tempfile::tempdir().expect("temporary volume mount point");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let free = metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let volume = Volume::open(
+                    dir.path(),
+                    VolumeIdentity::new("repo", "main"),
+                    VolumeOptions::default(),
+                )
+                .await
+                .expect("test volume");
+                sample_space(&volume, StorageMetrics::for_shard(ShardKind::Repository))
+                    .await
+                    .expect("measure free space on test volume")
+            })
+        });
+        let scrape = recorder.handle().render();
+        let gauge = scrape
+            .lines()
+            .find_map(|line| line.strip_prefix("obsr_repostore_volume_free_bytes "))
+            .expect("repository free-space gauge exported");
+        assert_eq!(gauge.parse::<f64>().expect("numeric gauge"), free as f64);
+    }
+}

@@ -1,0 +1,79 @@
+global:
+  domain: ci.example.test
+database:
+  url: postgresql://obsr@ci-postgres.obsr.svc/obsr
+  existingSecret: ci-database
+  passwordKey: pg-password
+  tls:
+    caSecret: ci-db-ca
+    caKey: bundle.pem
+storageAuth:
+  audience: ci-storage
+srcstore:
+  enabled: true
+  image:
+    tag: source-ci
+  shards:
+    - name: primary
+      default: true
+      persistence:
+        size: 4Gi
+        storageClassName: ci-storage
+    - name: archive
+      persistence:
+        size: 8Gi
+      resources:
+        requests:
+          cpu: 250m
+  serviceAuth:
+    allowedServiceAccounts:
+      - system:serviceaccount:obsr:check-api
+  capabilityKeys:
+    - kid: dispatcher-main
+      existingSecret: ci-dispatcher-public-keys
+      publicKeyKey: public.pem
+repostore:
+  enabled: true
+  shards:
+    - name: main
+      default: true
+      externalOrigin: https://storage.ci.example.test:8443
+      persistence:
+        size: 4Gi
+  serviceAuth:
+    allowedServiceAccounts:
+      - system:serviceaccount:obsr:check-publisher
+  config:
+    signer_endpoint: https://signer.obsr.svc:9443/
+routing:
+  routes:
+    storage-source:
+      component: srcstore
+      kind: http
+      host: storage
+    storage-archive:
+      component: srcstore
+      shard: archive
+      kind: http
+      host: storage
+    storage-repo:
+      component: repostore
+      kind: http
+      host: storage
+      backend:
+        port: 8080
+networkPolicy:
+  metricsFrom:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: monitoring
+    podSelector:
+      matchLabels:
+        app: scraper
+  allow:
+    srcstore:
+      components: [api]
+      gateway: true
+      metrics: true
+    repostore:
+      gateway: true
