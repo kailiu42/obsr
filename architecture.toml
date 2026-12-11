@@ -50,7 +50,15 @@ allowed-dependencies = ["obsr-model"]
 
 [crates.obsr-buildrecipe.verification]
 level = "required"
-modules = []
+modules = [
+    "src/deps",
+    "src/expand",
+    "src/expr",
+    "src/macros",
+    "src/preprocess",
+    "src/prjconf",
+    "src/version",
+]
 fuzz-targets = ["expand", "expr", "macro_expand", "prjconf", "rich_dep", "verscmp"]
 
 [crates.obsr-filestore]
