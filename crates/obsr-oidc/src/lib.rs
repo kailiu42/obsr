@@ -9,14 +9,13 @@ mod jwks;
 mod jwt;
 mod token;
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use jsonwebtoken::crypto::CryptoProvider;
 use reqwest::Client;
-use tokio::sync::OnceCell;
 use url::Url;
 
-use discovery::Metadata;
+use discovery::{Discovery, Metadata};
 use introspection::Introspection;
 use jwks::Keys;
 use jwt::Jws;
@@ -29,7 +28,7 @@ pub use token::{TokenSource, VerifiedToken};
 pub struct Verifier {
     client: Client,
     issuer: Url,
-    metadata: OnceCell<Metadata>,
+    discovery: Discovery,
     keys: Keys,
     audiences: Vec<String>,
     clock_skew: std::time::Duration,
@@ -55,7 +54,7 @@ impl Verifier {
         Ok(Self {
             client,
             issuer: config.issuer,
-            metadata: OnceCell::new(),
+            discovery: Discovery::new(config.jwks_cache_ttl),
             keys: Keys::new(config.jwks_cache_ttl),
             audiences: config.audiences,
             clock_skew: config.clock_skew,
@@ -72,9 +71,11 @@ impl Verifier {
         Ok(self.metadata().await?.issuer.clone())
     }
 
-    /// Returns the exact issuer identifier if discovery has already succeeded.
-    pub fn cached_issuer(&self) -> Option<&str> {
-        self.metadata.get().map(|metadata| metadata.issuer.as_str())
+    /// Returns the last discovered issuer identifier without triggering a refresh.
+    pub fn cached_issuer(&self) -> Option<String> {
+        self.discovery
+            .cached()
+            .map(|metadata| metadata.issuer.clone())
     }
 
     /// Authenticates a bearer token and returns the verified identity and claims.
@@ -98,32 +99,32 @@ impl Verifier {
         result
     }
 
-    async fn metadata(&self) -> Result<&Metadata, VerifyError> {
-        self.metadata
-            .get_or_try_init(|| {
-                discovery::fetch(&self.client, &self.issuer, self.introspection.is_some())
-            })
+    async fn metadata(&self) -> Result<Arc<Metadata>, VerifyError> {
+        self.discovery
+            .get(&self.client, &self.issuer, self.introspection.is_some())
             .await
     }
 
     async fn verify_jws(&self, jws: Jws<'_>) -> Result<VerifiedToken, VerifyError> {
+        let metadata = self.metadata().await?;
         let key = self
             .keys
             .key(&jws.kid, jws.algorithm, || async {
-                let uri = self
-                    .metadata()
-                    .await?
+                let uri = metadata
                     .jwks_uri
                     .as_ref()
                     .ok_or(VerifyError::InvalidMetadata)?;
-                jwks::fetch(&self.client, uri).await
+                let result = jwks::fetch(&self.client, uri).await;
+                if result.is_err() {
+                    self.discovery.invalidate(&metadata);
+                }
+                result
             })
             .await?;
         let claims = jws.verify(&key)?;
-        let issuer = &self.metadata().await?.issuer;
         VerifiedToken::from_claims(
             claims,
-            issuer,
+            &metadata.issuer,
             &self.audiences,
             self.clock_skew,
             TokenSource::Jwt,

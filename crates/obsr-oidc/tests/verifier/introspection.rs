@@ -8,7 +8,10 @@ use wiremock::{
     matchers::{body_string, header, method, path},
 };
 
-use crate::support::{INTROSPECTION, config, introspection_config, mount_discovery, unix_now};
+use crate::support::{
+    INTROSPECTION, JWKS, advance, config, discovery_mock, introspection_config, metadata,
+    metadata_with, mount_discovery, unix_now,
+};
 
 #[tokio::test]
 async fn coalesces_and_caches_active_opaque_token_with_basic_client_auth() {
@@ -139,4 +142,65 @@ async fn undecodable_compact_header_is_opaque_but_expiry_caps_positive_cache_ttl
         assert_eq!(token.subject, "opaque-subject");
         assert_eq!(token.audiences, ["obsr-api"]);
     }
+}
+
+#[tokio::test]
+async fn rediscovers_moved_introspection_endpoint() {
+    const MOVED_INTROSPECTION: &str = "/introspect-v2";
+    let server = MockServer::start().await;
+    let issuer = server.uri();
+    let initial = discovery_mock(
+        ResponseTemplate::new(200).set_body_json(metadata(&server, &issuer)),
+        1,
+    )
+    .mount_as_scoped(&server)
+    .await;
+    Mock::given(method("POST"))
+        .and(path(INTROSPECTION))
+        .and(body_string("token=opaque"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut config = config(&issuer);
+    config.introspection = Some(introspection_config());
+    let verifier = Verifier::new(config).expect("valid verifier config");
+    assert_eq!(
+        verifier
+            .verify("opaque")
+            .await
+            .expect_err("old introspection endpoint is gone"),
+        VerifyError::IdpUnavailable
+    );
+    drop(initial);
+
+    discovery_mock(
+        ResponseTemplate::new(200).set_body_json(metadata_with(
+            &server,
+            &issuer,
+            JWKS,
+            MOVED_INTROSPECTION,
+        )),
+        1,
+    )
+    .mount(&server)
+    .await;
+    Mock::given(method("POST"))
+        .and(path(MOVED_INTROSPECTION))
+        .and(body_string("token=opaque"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "active": true, "sub": "moved-subject" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    advance(30).await;
+    let token = verifier
+        .verify("opaque")
+        .await
+        .expect("retry uses the replacement introspection endpoint");
+    assert_eq!(token.source, TokenSource::Introspection);
+    assert_eq!(token.subject, "moved-subject");
 }

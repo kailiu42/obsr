@@ -34,15 +34,13 @@ struct Metadata<'a> {
 
 pub(crate) async fn get(State(state): State<AppState>) -> impl IntoResponse {
     let verifier = &state.bearer.verifier;
-    let discovered;
-    let issuer = if let Some(issuer) = verifier.cached_issuer() {
-        issuer
-    } else {
-        discovered = verifier.discovered_issuer().await.ok();
-        discovered
-            .as_deref()
-            .unwrap_or(state.configured_issuer.as_str())
+    let discovered = match verifier.cached_issuer() {
+        Some(issuer) => Some(issuer),
+        None => verifier.discovered_issuer().await.ok(),
     };
+    let issuer = discovered
+        .as_deref()
+        .unwrap_or(state.configured_issuer.as_str());
     let body = Json(Metadata {
         resource: state.resource.as_str(),
         authorization_servers: [issuer],

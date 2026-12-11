@@ -14,7 +14,7 @@ use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use obsr_oidc::{IntrospectionConfig, VerifierConfig};
 use serde_json::{Value, json};
 use wiremock::{
-    Mock, MockServer, ResponseTemplate,
+    Mock, MockServer, Respond, ResponseTemplate,
     matchers::{method, path},
 };
 
@@ -43,20 +43,45 @@ pub(super) fn introspection_config() -> IntrospectionConfig {
 }
 
 pub(super) fn metadata(server: &MockServer, issuer: &str) -> Value {
+    metadata_with(server, issuer, JWKS, INTROSPECTION)
+}
+
+pub(super) fn metadata_with(
+    server: &MockServer,
+    issuer: &str,
+    jwks_path: &str,
+    introspection_path: &str,
+) -> Value {
+    let base = server.uri();
     json!({
         "issuer": issuer,
-        "jwks_uri": format!("{}{JWKS}", server.uri()),
-        "introspection_endpoint": format!("{}{INTROSPECTION}", server.uri()),
+        "jwks_uri": format!("{base}{jwks_path}"),
+        "introspection_endpoint": format!("{base}{introspection_path}"),
     })
 }
 
-pub(super) async fn mount_discovery(server: &MockServer) {
+pub(super) fn discovery_mock(response: impl Respond + 'static, requests: u64) -> Mock {
     Mock::given(method("GET"))
         .and(path(DISCOVERY))
-        .respond_with(ResponseTemplate::new(200).set_body_json(metadata(server, &server.uri())))
-        .expect(1)
-        .mount(server)
-        .await;
+        .respond_with(response)
+        .expect(requests)
+}
+
+pub(super) async fn mount_discovery(server: &MockServer) {
+    discovery_mock(
+        ResponseTemplate::new(200).set_body_json(metadata(server, &server.uri())),
+        1,
+    )
+    .mount(server)
+    .await;
+}
+
+// Only advance the clock between HTTP requests. A frozen current-thread runtime
+// would otherwise auto-advance the request timeout while wiremock handles I/O.
+pub(super) async fn advance(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
 }
 
 pub(super) fn jwks_response(keys: Vec<Value>) -> ResponseTemplate {
