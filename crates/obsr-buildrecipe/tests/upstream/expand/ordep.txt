@@ -1,0 +1,20 @@
+# obs-build 20261204 (a1d70618b41ab5bc2f31985ae20d9af106060745), GPL-2.0-only OR GPL-3.0-only
+# Source: t/ordep.t; repository, configurations, then expected results.
+P: a = 1-1
+R: x | y
+P: b = 1-1
+R: d | e
+P: c = 1-1
+R: d | f
+P: d = 1-1
+P: e = 1-1
+P: f = 1-1
+P: g = 1-1
+R: x | e | d
+---
+Binarytype: deb ; Prefer: f
+---
+0	error	a	nothing provides x | y needed by a
+0	ok	b	b ; d
+0	ok	c	c ; f
+0	ok	g	e ; g

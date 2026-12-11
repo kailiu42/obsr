@@ -4,3 +4,12 @@
 //! version comparison.
 //!
 //! RFC-0001 §§4, 7; OBSR-13, OBSR-14, and OBSR-15.
+
+pub mod deps;
+pub mod expand;
+pub mod expr;
+pub mod macros;
+mod perl;
+pub mod preprocess;
+pub mod prjconf;
+pub mod version;

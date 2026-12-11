@@ -1,0 +1,37 @@
+# obs-build 20261204 (a1d70618b41ab5bc2f31985ae20d9af106060745), GPL-2.0-only OR GPL-3.0-only
+# Source: t/filerequires.t; repository, configurations, then expected results.
+P: a = 1-1
+R: b
+P: b = 1-1
+R: /file
+s: e
+P: c = 1-1
+P: d = 1-1
+r: b
+P: e = 1-1
+---
+
+FileProvides: /file c
+ExpandFlags: keepfilerequires
+ExpandFlags: keepfilerequires ; FileProvides: /file c
+ExpandFlags: dorecommends
+ExpandFlags: dorecommends ; FileProvides: /file c
+ExpandFlags: dorecommends keepfilerequires
+ExpandFlags: dorecommends keepfilerequires ; FileProvides: /file c
+ExpandFlags: dosupplements
+ExpandFlags: dosupplements ; FileProvides: /file c
+ExpandFlags: dosupplements keepfilerequires
+ExpandFlags: dosupplements keepfilerequires ; FileProvides: /file c
+---
+0	ok	a	a ; b
+1	ok	a	a ; b ; c
+2	error	a	nothing provides /file needed by b
+3	ok	a	a ; b ; c
+4	ok	d	b ; d
+5	ok	d	b ; c ; d
+6	error	d	nothing provides /file needed by b
+7	ok	d	b ; c ; d
+8	ok	e	b ; e
+9	ok	e	b ; c ; e
+10	error	e	nothing provides /file needed by b
+11	ok	e	b ; c ; e

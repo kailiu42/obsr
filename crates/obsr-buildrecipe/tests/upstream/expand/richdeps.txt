@@ -1,0 +1,103 @@
+# obs-build 20261204 (a1d70618b41ab5bc2f31985ae20d9af106060745), GPL-2.0-only OR GPL-3.0-only
+# Source: t/richdeps.t; repository, configurations, then expected results.
+P: a = 1-1
+R: (b if c) d
+P: b = 1-1
+P: c = 1-1
+P: d = 1-1
+R: c
+P: n1 = 1-1
+R: n
+P: n2 = 1-1
+C: d
+P: i = 1-1
+P: j = 1-1
+R: k
+P: k = 1-1
+C: (i and j)
+P: lr = 1-1
+R: (b if b)
+P: lc1 = 1-1
+C: (b if b)
+P: lc2 = 1-1
+C: (n if n)
+P: m = 1-1
+C: (b and (n if b))
+P: cx = 1-1
+C: (b and cx and d)
+P: ign1 = 1-1
+R: (ign and b)
+P: ign2 = 1-1
+R: (ign or b)
+P: ign3 = 1-1
+R: (b if ign)
+P: ign4 = 1-1
+R: (ign if b)
+P: bad1 = 1-1
+R: (n foo m)
+P: bad2 = 1-1
+C: (n foo m)
+P: sc = 1-1
+C: (a or sc) (n or sc)
+P: ifelse = 1-1
+R: (b if i else c)
+P: unless = 1-1
+C: (b unless i)
+P: unlesselse = 1-1
+C: (b unless i else c)
+P: wa = 1-1 wx
+P: wb = 1-1 wx wy
+P: wc = 1-1 wy
+P: foo = 1-1
+P: bar = 1-1
+R: (baz if foo)
+---
+Ignore: ign
+---
+0	error	()	cannot parse dependency ()
+0	error	(n and )	cannot parse dependency (n and )
+0	error	(n foo m)	cannot parse dependency (n foo m)
+0	error	n	nothing provides n
+0	error	(n or o)	nothing provides (n or o)
+0	error	(n and o)	nothing provides (n and o)
+0	error	n1	nothing provides n needed by n1
+0	error	(n2 and d)	n2 conflicts with d
+0	error	(n2 or d)	have choice for (n2 or d): d n2
+0	ok	a	a ; b ; c ; d
+0	error	i ; j	(provider k conflicts with i) ; (provider k conflicts with j) ; conflict for providers of k needed by j
+0	ok	(b if b)	
+0	ok	(n if n)	
+0	ok	lr	lr
+0	error	lc1	(provider b is in conflict with lc1) ; conflict for providers of (b if b) needed by lc1
+0	error	lc2	lc2 conflicts with always true (n if n)
+0	ok	m	m
+0	error	b ; c ; d ; !(b and c and d)	conflicts with b ; conflicts with c ; conflicts with d
+0	error	!(n if n)	conflict with always true (n if n)
+0	error	b ; cx ; d	cx conflicts with b ; cx conflicts with d
+0	error	ign	nothing provides ign
+0	ok	ign1	b ; ign1
+0	ok	ign2	ign2
+0	ok	ign3	ign3
+0	ok	b ; ign4	b ; ign4
+0	error	(ign and b)	nothing provides (ign and b)
+0	error	bad1	cannot parse dependency (n foo m) from bad1
+0	error	bad2	cannot parse dependency (n foo m) from bad2
+0	ok	sc ; b	b ; sc
+0	error	ifelse	have choice for (b if i else c) needed by ifelse: c i
+0	ok	ifelse ; i	b ; i ; ifelse
+0	ok	ifelse ; c	c ; ifelse
+0	ok	unless ; b	b ; i ; unless
+0	error	unless ; b ; !i	(provider i is in conflict) ; conflict for providers of (b unless i) needed by unless
+0	error	unlesselse ; b ; c	(provider i is in conflict with unlesselse) ; conflict for providers of (b unless i else c) needed by unlesselse
+0	ok	unlesselse ; b	b ; i ; unlesselse
+0	ok	unlesselse ; c	c ; unlesselse
+0	error	(wx and wy)	have choice for (wx and wy): wa wb ; have choice for (wx and wy): wb wc
+0	ok	(wx with wy)	wb
+0	ok	(wx without wy)	wa
+0	ok	(wy without wx)	wc
+0	ok	(wa with wa)	wa
+0	error	(wa with nnn)	nothing provides (wa with nnn)
+0	error	(wa without wa)	nothing provides (wa without wa)
+0	ok	(wa without nnn)	wa
+0	error	foo ; bar	nothing provides (baz if foo) needed by bar
+0	error	bar ; --directdepsend-- ; foo	(provider foo conflicts with (baz if foo) needed by bar) ; conflict for providers of foo

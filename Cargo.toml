@@ -39,6 +39,7 @@ obsr-worker = { path = "crates/obsr-worker" }
 
 anyhow = "1"
 axum = "0.8.9"
+bstr = { version = "1.14", default-features = false, features = ["std"] }
 cargo_metadata = "0.23"
 clap = { version = "4.6", features = ["derive"] }
 http-body-util = "0.1"
