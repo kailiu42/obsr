@@ -3,6 +3,8 @@
 mod combine;
 mod directives;
 mod substitute;
+#[cfg(kani)]
+mod verification;
 
 use std::collections::{BTreeMap, BTreeSet};
 
