@@ -1,5 +1,25 @@
 {
   "$defs": {
+    "CapabilityPublicKeyConfig": {
+      "additionalProperties": false,
+      "description": "A verification key for worker capability tokens.",
+      "properties": {
+        "kid": {
+          "description": "Key ID carried in the token.",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "type": "string"
+        },
+        "public_key_file": {
+          "description": "Ed25519 SubjectPublicKeyInfo PEM file read by the storage service.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kid",
+        "public_key_file"
+      ],
+      "type": "object"
+    },
     "DatabaseConfig": {
       "additionalProperties": false,
       "description": "PostgreSQL connection and pool settings.",
@@ -140,12 +160,68 @@
       "description": "Sensitive text whose debug and display representations never reveal its value.",
       "type": "string"
     },
+    "ServiceAuthConfig": {
+      "additionalProperties": false,
+      "description": "Kubernetes identity verification settings for internal service requests.",
+      "properties": {
+        "allowed_service_accounts": {
+          "description": "Allowed identities in `system:serviceaccount:<namespace>:<name>` form.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "audience": {
+          "default": "obsr-storage",
+          "description": "Audience expected in caller tokens.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "cache_ttl": {
+          "$ref": "#/$defs/Duration",
+          "default": "5m",
+          "description": "How long to cache a token review, up to 10m; 0s disables caching."
+        },
+        "token_review": {
+          "$ref": "#/$defs/TokenReviewConfig",
+          "default": {
+            "api_server": "https://kubernetes.default.svc/",
+            "ca_file": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+            "token_file": "/var/run/secrets/kubernetes.io/serviceaccount/token"
+          },
+          "description": "Kubernetes TokenReview endpoint and credentials."
+        }
+      },
+      "required": [
+        "allowed_service_accounts"
+      ],
+      "type": "object"
+    },
     "StorageConfig": {
       "additionalProperties": false,
-      "description": "Bind address and local filesystem settings for a storage shard.",
+      "description": "Routing, local filesystem, and authentication settings for a storage shard.",
       "properties": {
+        "capability_keys": {
+          "default": [],
+          "description": "Worker capability verification keys; an empty list authorizes no workers.",
+          "items": {
+            "$ref": "#/$defs/CapabilityPublicKeyConfig"
+          },
+          "type": "array"
+        },
         "data_dir": {
           "description": "Directory on the shard's persistent volume.",
+          "type": "string"
+        },
+        "default_shard": {
+          "default": false,
+          "description": "Whether this is the default shard for its storage kind.",
+          "type": "boolean"
+        },
+        "external_url": {
+          "description": "Gateway base URL advertised to workers.",
+          "format": "uri",
           "type": "string"
         },
         "gc_grace": {
@@ -153,22 +229,70 @@
           "default": "1day",
           "description": "Time that unreferenced objects remain eligible for recovery before GC."
         },
+        "internal_url": {
+          "description": "Base URL advertised to in-cluster callers.",
+          "format": "uri",
+          "type": "string"
+        },
         "listen": {
           "description": "Address for storage requests.",
           "type": "string"
         },
-        "shard": {
-          "description": "Shard identifier used by storage routing.",
-          "format": "uint32",
+        "max_object_bytes": {
+          "default": 68719476736,
+          "description": "Maximum size of a single object in bytes.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "reserve_free_bytes": {
+          "default": 1073741824,
+          "description": "Number of bytes to keep free on the shard's volume.",
+          "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "service_auth": {
+          "$ref": "#/$defs/ServiceAuthConfig",
+          "description": "Identity verification settings for in-cluster callers."
+        },
+        "shard": {
+          "description": "Stable shard name used by storage routing and registration.",
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+          "type": "string"
         }
       },
       "required": [
         "listen",
         "shard",
-        "data_dir"
+        "internal_url",
+        "external_url",
+        "data_dir",
+        "service_auth"
       ],
+      "type": "object"
+    },
+    "TokenReviewConfig": {
+      "additionalProperties": false,
+      "description": "Endpoint and mounted files used to call the Kubernetes TokenReview API.",
+      "properties": {
+        "api_server": {
+          "default": "https://kubernetes.default.svc/",
+          "description": "HTTPS base URL of the Kubernetes API server.",
+          "format": "uri",
+          "type": "string"
+        },
+        "ca_file": {
+          "default": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+          "description": "CA certificate file used to verify the API server.",
+          "type": "string"
+        },
+        "token_file": {
+          "default": "/var/run/secrets/kubernetes.io/serviceaccount/token",
+          "description": "Mounted service account token file for submitting TokenReviews.",
+          "type": "string"
+        }
+      },
       "type": "object"
     }
   },

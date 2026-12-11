@@ -53,7 +53,7 @@ impl Validate for PublicConfig {
     }
 }
 
-pub(crate) fn validate_http_endpoint(url: &Url, path: &'static str, issues: &mut ValidationIssues) {
+pub(crate) fn validate_http_endpoint(url: &Url, path: &str, issues: &mut ValidationIssues) {
     if !is_http_endpoint(url) {
         issues.add(path, "must be an HTTP(S) URL with a host");
     }
@@ -66,6 +66,27 @@ pub(crate) fn validate_http_endpoint(url: &Url, path: &'static str, issues: &mut
         })
     {
         issues.add(path, "must not contain credentials");
+    }
+}
+
+pub(crate) fn validate_base_url(
+    url: &Url,
+    path: &str,
+    https_only: bool,
+    issues: &mut ValidationIssues,
+) {
+    if https_only {
+        if url.scheme() != "https" || !url.has_host() {
+            issues.add(path, "must be an HTTPS URL with a host");
+        }
+    } else if !is_http_endpoint(url) {
+        issues.add(path, "must be an HTTP(S) URL with a host");
+    }
+    if !url.path().ends_with('/') {
+        issues.add(path, "path must end with /");
+    }
+    if has_userinfo(url) || url.query().is_some() || url.fragment().is_some() {
+        issues.add(path, "must not contain credentials, a query, or a fragment");
     }
 }
 

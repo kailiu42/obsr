@@ -6,6 +6,15 @@ database:
   acquire_timeout: "5s"
 storage:
   listen: "0.0.0.0:9444"
-  shard: 0
+  shard: main
+  internal_url: http://srcstore-main.obsr.svc.cluster.local:9444/
+  external_url: https://storage.example.test/srcstore/main/
+  default_shard: true
   data_dir: /var/lib/obsr/srcstore
   gc_grace: "24h"
+  capability_keys:
+    - kid: dispatcher-main
+      public_key_file: /etc/obsr/keys/dispatcher-main.pub.pem
+  service_auth:
+    allowed_service_accounts:
+      - "system:serviceaccount:obsr:obsr-api"

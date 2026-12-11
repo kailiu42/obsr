@@ -6,7 +6,16 @@ database:
   acquire_timeout: "5s"
 storage:
   listen: "0.0.0.0:9445"
-  shard: 0
+  shard: main
+  internal_url: http://repostore-main.obsr.svc.cluster.local:9445/
+  external_url: https://storage.example.test/repostore/main/
+  default_shard: true
   data_dir: /var/lib/obsr/repostore
   gc_grace: "24h"
+  capability_keys:
+    - kid: dispatcher-main
+      public_key_file: /etc/obsr/keys/dispatcher-main.pub.pem
+  service_auth:
+    allowed_service_accounts:
+      - "system:serviceaccount:obsr:obsr-api"
 signer_endpoint: https://signer.example.test:9443

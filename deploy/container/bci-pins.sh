@@ -55,19 +55,19 @@ for kind in base micro; do
   printf '%s: pinned=%s current=%s\n' "$ref" "$pinned" "$current"
   [[ $current != "$pinned" ]] || continue
 
-  index=$(docker buildx imagetools inspect --raw "$ref@$pinned")
+  index=$(docker buildx imagetools inspect --raw "$ref@$current")
   for arch in amd64 arm64; do
     child=$(jq -er --arg arch "$arch" '
       [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest]
       | select(length == 1) | .[0] | select(test("^sha256:[a-f0-9]{64}$"))
-    ' <<< "$index") || fail "Expected one linux/$arch manifest in $ref@$pinned."
+    ' <<< "$index") || fail "Expected one linux/$arch manifest in $ref@$current."
     config=$(docker buildx imagetools inspect --format '{{json .Image}}' "$ref@$child")
     created=$(jq -er '.created | select(type == "string" and length > 0)' <<< "$config") ||
-      fail "Missing linux/$arch creation time for $ref@$pinned."
+      fail "Missing linux/$arch creation time for $ref@$current."
     timestamp=$(date -u -d "$created" +%s)
     if (( timestamp < cutoff )); then
-      printf '::error::%s linux/%s pin %s (built %s) is more than %s days old and is behind %s.\n' \
-        "$ref" "$arch" "$pinned" "$created" "$2" "$current" >&2
+      printf '::error::%s linux/%s: pin %s is behind current index %s, whose image was built %s (more than %s days ago).\n' \
+        "$ref" "$arch" "$pinned" "$current" "$created" "$2" >&2
       status=1
     fi
   done

@@ -44,8 +44,11 @@ deploy/kind/obsr-kind.sh image-smoke "ghcr.io/kailiu42/obsr-admin:$tag"
 - CI adds the OCI `org.opencontainers.image.base.name` and `base.digest`
   labels from the `bci-micro` pin. Plain local builds omit these labels.
 
-The weekly Base images workflow reports stale pins. If a refresh PR is
-missing, look up both current indexes and update the two `FROM` pins in
+The weekly Base images workflow flags a pin only if it differs from the
+registry's current index and at least one of that index's Linux amd64 or
+arm64 images was built more than 14 days ago. The age of the pinned image
+does not count toward the 14-day window. If a refresh PR is missing, look
+up both current indexes and update the two `FROM` pins in
 `deploy/container/Containerfile` in the same PR:
 
 ```sh
