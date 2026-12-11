@@ -18,7 +18,7 @@ use tower::ServiceBuilder;
 use tower_http::{
     limit::RequestBodyLimitLayer,
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
-    sensitive_headers::SetSensitiveRequestHeadersLayer,
+    sensitive_headers::{SetSensitiveRequestHeadersLayer, SetSensitiveResponseHeadersLayer},
     trace::TraceLayer,
 };
 use url::Url;
@@ -27,7 +27,7 @@ use crate::{
     auth::{Bearer, well_known},
     authz::Authz,
     error::ApiError,
-    middleware as api_middleware, routes,
+    middleware as api_middleware, routes, ui,
 };
 
 pub(crate) const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
@@ -39,6 +39,7 @@ pub(crate) struct StateInner {
     pub(crate) pool: PgPool,
     pub(crate) bearer: Bearer,
     pub(crate) authz: Authz,
+    pub(crate) ui: Option<ui::Bff>,
     pub(crate) resource: Url,
     pub(crate) configured_issuer: Url,
     pub(crate) metadata_path: String,
@@ -80,10 +81,12 @@ impl Api {
         );
         let authz = Authz::new(pool.clone(), cache);
         let bearer = Bearer::new(&config.oidc, pool.clone(), &authz, &metadata_url)?;
+        let ui = ui::Bff::new(config, &bearer)?;
         Ok(Self(AppState(Arc::new(StateInner {
             pool,
             bearer,
             authz,
+            ui,
             resource,
             configured_issuer: config.oidc.issuer.clone(),
             metadata_path: metadata_url.path().into(),
@@ -104,11 +107,12 @@ impl Api {
         router
             .fallback(|| async { ApiError::missing() })
             .method_not_allowed_fallback(routes::method_not_allowed)
-            .layer(DefaultBodyLimit::disable())
             .layer(middleware::from_fn_with_state(
                 state.clone(),
                 api_middleware::access,
             ))
+            .nest("/ui-api", ui::router(state))
+            .layer(DefaultBodyLimit::disable())
             // Rebox the limited body at the router boundary so the auth middleware
             // receives Axum's request type without buffering the request stream.
             .layer(RequestBodyLimitLayer::new(state.max_body_size))
@@ -119,6 +123,10 @@ impl Api {
                     .layer(SetSensitiveRequestHeadersLayer::new([
                         header::AUTHORIZATION,
                         header::COOKIE,
+                    ]))
+                    .layer(SetSensitiveResponseHeadersLayer::new([
+                        header::SET_COOKIE,
+                        header::LOCATION,
                     ]))
                     .layer(
                         TraceLayer::new_for_http()
@@ -151,6 +159,13 @@ impl Api {
             }
         }
     }
+
+    /// Deletes expired browser sessions and pending login requests until shutdown.
+    pub async fn session_cleanup(&self, shutdown: CancellationToken) {
+        if self.0.ui.is_some() {
+            ui::cleanup(&self.0.pool, shutdown).await;
+        }
+    }
 }
 
 async fn postgres_readiness(
@@ -171,4 +186,133 @@ async fn postgres_readiness(
         }
     }
     next.run(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Method, Request},
+        routing::any,
+    };
+    use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
+    use obsr_db::{
+        auth::{
+            sessions::{NewSession, PgSessions, SessionHash, SessionRepository, SessionTokens},
+            users::{OidcIdentity, PgUsers, UserProfile, UserRepository},
+        },
+        testing::TestDb,
+    };
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use time::OffsetDateTime;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn every_unsafe_method_on_a_protected_ui_route_requires_session_and_csrf() {
+        const ISSUER: &str = "https://idp.example.test";
+        const UI: &str = "https://build.example.test";
+        const WRITE: &str = "/ui-api/v1/write";
+        let config: ApiConfig = serde_json::from_value(json!({
+            "database": {"url": "postgres://unused@localhost/unused"},
+            "redis": {"url": "redis://localhost:6379"},
+            "public": {"domain_mode": "single", "api_url": UI},
+            "api": {"rate_limit": {"enabled": false}},
+            "oidc": {
+                "issuer": ISSUER, "audiences": ["obsr-api"],
+                "clock_skew": "0s", "jwks_cache_ttl": "10m",
+                "web_client": {
+                    "client_id": "test", "client_secret": "fixture",
+                    "scopes": ["openid"], "session_keys": BASE64_URL_SAFE_NO_PAD.encode([1; 32]),
+                }
+            }
+        }))
+        .expect("BFF configuration");
+        let db = TestDb::start().await;
+        let pool = db.db().pool();
+        let api = Api::new(&config, pool.clone(), None).expect("configured API");
+        let token = BASE64_URL_SAFE_NO_PAD.encode([2; 32]);
+        let cookie = format!("__Host-obsr_session={token}");
+        let mut tx = pool.begin().await.expect("begin test transaction");
+        let user = PgUsers
+            .login_upsert(
+                &mut tx,
+                OidcIdentity {
+                    issuer: ISSUER,
+                    subject: "test-subject",
+                },
+                &"alice".parse().expect("valid login"),
+                UserProfile::default(),
+            )
+            .await
+            .expect("create test user");
+        let now = OffsetDateTime::now_utc();
+        PgSessions
+            .create(
+                &mut tx,
+                NewSession {
+                    id_hash: SessionHash(Sha256::digest(&token).into()),
+                    user_id: user.id,
+                    csrf_secret: &[3; 32],
+                    tokens: SessionTokens {
+                        refresh_token_sealed: None,
+                        id_token_sealed: None,
+                        access_expires_at: now + Duration::from_secs(300),
+                        idp_sid: None,
+                    },
+                    expires_at: now + Duration::from_secs(3600),
+                },
+            )
+            .await
+            .expect("seed live session");
+        tx.commit().await.expect("commit test session");
+
+        let current = api
+            .router()
+            .oneshot(
+                Request::get("/ui-api/v1/session")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("current request"),
+            )
+            .await
+            .expect("session status");
+        let status: Value = serde_json::from_slice(
+            &to_bytes(current.into_body(), 4096)
+                .await
+                .expect("session body"),
+        )
+        .expect("session JSON");
+        let csrf = status["csrf_token"]
+            .as_str()
+            .expect("session supplies CSRF token");
+        let router: Router = Router::new()
+            .route(WRITE, any(|| async { StatusCode::NO_CONTENT }))
+            .route_layer(middleware::from_fn_with_state(api.0, ui::authenticate));
+
+        for method in [Method::PUT, Method::PATCH, Method::DELETE] {
+            for (session, token, expected) in [
+                (None, None, StatusCode::UNAUTHORIZED),
+                (Some(cookie.as_str()), None, StatusCode::FORBIDDEN),
+                (Some(cookie.as_str()), Some(csrf), StatusCode::NO_CONTENT),
+            ] {
+                let mut request = Request::builder().method(method.clone()).uri(WRITE);
+                if let Some(session) = session {
+                    request = request.header(header::COOKIE, session);
+                }
+                if let Some(token) = token {
+                    request = request.header("x-csrf-token", token);
+                }
+                let response = router
+                    .clone()
+                    .oneshot(request.body(Body::empty()).expect("mutation request"))
+                    .await
+                    .expect("mutation response");
+                assert_eq!(response.status(), expected, "{method}, {expected}");
+            }
+        }
+        db.close().await;
+    }
 }

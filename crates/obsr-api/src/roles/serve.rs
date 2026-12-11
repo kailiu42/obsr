@@ -79,7 +79,12 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let cleanup = tokio::spawn({
         let api = api.clone();
         let shutdown = shutdown.clone();
-        async move { api.rate_limit_cleanup(shutdown).await }
+        async move {
+            tokio::join!(
+                api.rate_limit_cleanup(shutdown.clone()),
+                api.session_cleanup(shutdown)
+            );
+        }
     });
     let result = tokio::try_join!(
         async {
@@ -101,6 +106,6 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     );
     shutdown.cancel();
     signals.abort();
-    cleanup.await.context("join rate limit cleanup")?;
+    cleanup.await.context("join API cleanup")?;
     result.map(|_| ())
 }

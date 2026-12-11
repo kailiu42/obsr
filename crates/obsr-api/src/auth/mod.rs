@@ -6,7 +6,7 @@ mod principal;
 pub(crate) mod well_known;
 
 pub(crate) use bearer::Bearer;
-pub use principal::{Principal, PrincipalKind};
+pub use principal::{Credential, Principal, PrincipalKind};
 
 /// Credential requirement for an API route.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -17,7 +17,7 @@ pub enum AuthPolicy {
     AnonymousIfAllowed,
     /// Ignores credentials and requires instance configuration to allow anonymous access.
     AnonymousOnly,
-    /// Requires a verified bearer token and mapped OBSR identity.
+    /// Requires a verified credential and mapped OBSR identity.
     #[default]
     Authenticated,
 }

@@ -9,7 +9,10 @@ use obsr_model::xml::{self, ApiStatus, status::StatusItem};
 pub(crate) const ERROR_CODE: HeaderName = HeaderName::from_static("x-opensuse-errorcode");
 pub(crate) const XML_CONTENT_TYPE: &str = "application/xml; charset=utf-8";
 
-#[derive(Debug)]
+#[derive(Clone, Copy)]
+pub(crate) struct ErrorCode(pub(crate) &'static str);
+
+#[derive(Clone, Debug)]
 pub(crate) struct ApiError {
     status: StatusCode,
     code: &'static str,
@@ -45,6 +48,20 @@ impl ApiError {
         self
     }
 
+    pub(crate) fn code(&self) -> &'static str {
+        self.code
+    }
+
+    pub(crate) fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    pub(crate) fn into_problem(self) -> Response {
+        let mut response = crate::ui::problem::response(self.status, self.code, self.summary);
+        response.headers_mut().extend(self.headers);
+        response
+    }
+
     pub(crate) fn missing() -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", "Not found")
     }
@@ -73,6 +90,12 @@ impl IntoResponse for ApiError {
             header::CONTENT_TYPE,
             HeaderValue::from_static(XML_CONTENT_TYPE),
         );
-        (self.status, self.headers, body).into_response()
+        (
+            self.status,
+            self.headers,
+            axum::Extension(ErrorCode(self.code)),
+            body,
+        )
+            .into_response()
     }
 }

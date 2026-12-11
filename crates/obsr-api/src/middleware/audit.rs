@@ -11,14 +11,14 @@ use obsr_model::types::Login;
 use crate::{
     app::{AppState, REQUEST_ID},
     client_ip,
-    error::ERROR_CODE,
+    error::ErrorCode,
 };
 
 #[derive(Clone, Copy)]
-pub(super) struct ClientIp(pub(super) Option<IpAddr>);
+pub(crate) struct ClientIp(pub(crate) Option<IpAddr>);
 
 #[derive(Clone)]
-pub(super) struct LoginLabel(pub(super) Login);
+pub(crate) struct LoginLabel(pub(crate) Login);
 
 pub(crate) async fn log(
     State(state): State<AppState>,
@@ -37,9 +37,9 @@ pub(crate) async fn log(
         return response;
     }
     let reason = response
-        .headers()
-        .get(&ERROR_CODE)
-        .and_then(|value| value.to_str().ok())
+        .extensions()
+        .get::<ErrorCode>()
+        .map(|code| code.0)
         .or_else(|| status.canonical_reason())
         .unwrap_or("request completed");
     tracing::info!(

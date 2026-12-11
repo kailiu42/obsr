@@ -10,16 +10,25 @@ pub enum PrincipalKind {
     Machine,
 }
 
+/// Routes accept either a bearer token or a server-side browser session, never both.
+#[derive(Clone, Debug)]
+pub enum Credential {
+    /// The token verified for this request, not a credential from the identity cache.
+    Bearer(VerifiedToken),
+    /// A live browser session verified against PostgreSQL.
+    Session,
+}
+
 /// The local identity and explicit privileges associated with a request.
 #[derive(Clone, Debug)]
 #[expect(
     clippy::large_enum_variant,
-    reason = "avoid boxing the token on every authenticated request"
+    reason = "keep authenticated principals inline"
 )]
 pub enum Principal {
     /// The route allowed access without credentials.
     Anonymous,
-    /// An active local account associated with a verified token.
+    /// An active local account associated with a verified credential.
     User {
         /// Immutable local account ID.
         user_id: i64,
@@ -29,7 +38,7 @@ pub enum Principal {
         global_roles: Vec<GlobalRole>,
         /// The mapping used for this request.
         kind: PrincipalKind,
-        /// The verified token for this request, never a token from the identity cache.
-        token: VerifiedToken,
+        /// The credential used on this request.
+        credential: Credential,
     },
 }
