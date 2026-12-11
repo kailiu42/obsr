@@ -17,10 +17,20 @@ test dependencies. API code accesses backend services through the
 cross-domain changes through prerequisite issues and explain changes to the
 dependency policy in the PR.
 
+Where present, `allowed-closure` limits which internal crates are reachable
+through the `allowed-dependencies` policy. A facade may publicly re-export
+internal crates only from its `allowed-reexports` list, and those crates must
+already be allowed dependencies of the facade and its consumers.
+`cargo xtask check-arch` checks `pub use` and `pub extern crate` in the
+facade's Rust sources. Reviewers still need to check cross-module re-exports
+via `crate::`, `self::`, and `super::`, public type aliases and signatures,
+macro expansions, and files referenced by `#[path]` outside the source tree.
+
 Each domain may add dependencies in the root `Cargo.toml` under
 `[workspace.dependencies]` and update `Cargo.lock` accordingly. Inherit
 external dependencies in members. Changes to policy files (`architecture.toml`,
-`deny.toml`, `.github/`, `rust-toolchain.toml`, `clippy.toml`, and `CODEOWNERS`)
+`deny.toml`, `.github/` including `CODEOWNERS`, `xtask/`, `rust-toolchain.toml`,
+and `clippy.toml`)
 require approval from Kai Liu (`kailiu42`).
 
 Use the pinned toolchain from `rust-toolchain.toml`. Upgrade it in its own PR
@@ -47,7 +57,8 @@ cargo deny --locked check
 Install `cargo-deny` 0.22.3 for the same dependency checks as CI. The
 `obsr-model` XML contract tests require `xmllint` on `PATH` (`libxml2-utils`
 on Ubuntu/Debian, `libxml2-tools` on openSUSE). Report verification results in
-the PR; CI also checks commit sign-offs.
+the PR; CI also checks commit sign-offs. Each commit needs a `Signed-off-by`
+trailer matching its author email (case-insensitively).
 
 For changes under `deploy/`, install Python 3 with PyYAML and `jq`, then run:
 
