@@ -150,7 +150,16 @@ fn file_layer(path: &Path, required: bool) -> Result<Node<'_>, ConfigError> {
             error.reason,
         )
     })?;
-    Ok(Node::from_json(Origin::File(path), json))
+    let origin = Origin::File(path);
+    match json {
+        serde_json::Value::Null => Ok(Node::new(origin, Value::Map(BTreeMap::new()))),
+        serde_json::Value::Object(_) => Ok(Node::from_json(origin, json)),
+        _ => Err(ConfigError::single(
+            ".".to_owned(),
+            origin.source(),
+            "expected a mapping",
+        )),
+    }
 }
 
 pub(crate) struct YamlError {

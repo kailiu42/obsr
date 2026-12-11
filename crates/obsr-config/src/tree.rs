@@ -103,9 +103,7 @@ impl<'src> Node<'src> {
     }
 
     pub(crate) fn overlay(self, mut higher: Self) -> Self {
-        if matches!(self.value, Value::Map(_))
-            && matches!(higher.value, Value::Map(_) | Value::Env(_))
-        {
+        if matches!(higher.value, Value::Map(_) | Value::Env(_)) {
             higher.lower = Some(Box::new(self));
         }
         higher
@@ -219,6 +217,7 @@ impl<'src> Node<'src> {
         if matches!(node.value, Value::Map(_))
             && let Origin::Env(name) = source
             && matches!(error.field, None | Some(ErrorField::Unknown(_)))
+            && error.source.is_none()
         {
             // A structural override under a scalar, sequence or user-keyed map
             // must diagnose the entire variable path, not just the parent.
@@ -260,10 +259,13 @@ impl<'src> Node<'src> {
             return Err(DeError::new("expected a mapping"));
         };
         mark_struct_fields(higher, fields)?;
-        if let Some(ref mut lower) = self.lower
-            && let Value::Map(lower_fields) = &mut lower.value
-        {
-            mark_struct_fields(lower_fields, fields)?;
+        if let Some(lower) = self.lower.take() {
+            let mut lower_fields = match lower.value {
+                Value::Map(fields) => fields,
+                Value::Null => return Ok(()),
+                _ => return Err(DeError::sourced("expected a mapping", lower.origin)),
+            };
+            mark_struct_fields(&mut lower_fields, fields)?;
             for key in fields {
                 if let Some(alias) = key.strip_suffix("_file")
                     && fields.contains(&alias)
@@ -275,7 +277,7 @@ impl<'src> Node<'src> {
                     }
                 }
             }
-            for (key, low) in std::mem::take(lower_fields) {
+            for (key, low) in lower_fields {
                 if let Some(high) = higher.remove(&key) {
                     higher.insert(key, low.overlay(high));
                 } else {
@@ -283,7 +285,6 @@ impl<'src> Node<'src> {
                 }
             }
         }
-        self.lower = None;
         Ok(())
     }
 }
@@ -358,11 +359,17 @@ impl DeError {
         }
     }
 
+    fn sourced(reason: &'static str, origin: Origin<'_>) -> Self {
+        Self {
+            source: Some(origin.source()),
+            ..Self::new(reason)
+        }
+    }
+
     fn declared(field: &'static str, reason: &'static str, origin: Origin<'_>) -> Self {
         Self {
-            reason,
             field: Some(ErrorField::Declared(field)),
-            source: Some(origin.source()),
+            ..Self::sourced(reason, origin)
         }
     }
 }

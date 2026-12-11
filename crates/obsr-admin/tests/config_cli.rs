@@ -190,6 +190,37 @@ fn validate_reports_each_environment_issue_and_can_ignore_overrides() -> anyhow:
 }
 
 #[test]
+fn validate_rejects_malformed_database_section_even_with_environment() -> anyhow::Result<()> {
+    let marker = "sensitive-database-section";
+    let temp = tempdir()?;
+    let file = temp.path().join("malformed.yaml");
+    fs::write(&file, format!("database: {marker}\n"))?;
+
+    let output = config_command()
+        .args(["validate", "--component", "admin", "--file"])
+        .arg(&file)
+        .env("OBSR__DATABASE__URL", "postgres://obsr@localhost/obsr")
+        .env("OBSR__DATABASE__MAX_CONNECTIONS", "12")
+        .env("OBSR__DATABASE__MIN_CONNECTIONS", "2")
+        .env("OBSR__DATABASE__ACQUIRE_TIMEOUT", "5s")
+        .output()?;
+
+    assert_status(&output, 1);
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.lines().any(|line| {
+            line.contains("database (")
+                && line.contains("malformed.yaml")
+                && line.contains("expected a mapping")
+        }),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(marker), "{stderr}");
+    Ok(())
+}
+
+#[test]
 fn validate_reads_secret_files_unless_explicitly_skipped() -> anyhow::Result<()> {
     let temp = tempdir()?;
     let file = temp.path().join("custom.yaml");
