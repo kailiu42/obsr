@@ -26,6 +26,10 @@ allowed-dependencies = []
 domain = "obsr-backend-core"
 allowed-dependencies = ["obsr-model"]
 
+[crates.obsr-storage-client]
+domain = "obsr-backend-core"
+allowed-dependencies = ["obsr-model", "obsr-proto"]
+
 [crates.obsr-solv-sys]
 domain = "obsr-backend-core"
 allow-unsafe = true
@@ -52,6 +56,7 @@ allowed-dependencies = [
     "obsr-filestore",
     "obsr-buildrecipe",
     "obsr-proto",
+    "obsr-storage-client",
 ]
 
 [crates.obsr-repostore]
@@ -63,6 +68,7 @@ allowed-dependencies = [
     "obsr-filestore",
     "obsr-proto",
     "obsr-solv",
+    "obsr-storage-client",
 ]
 
 [crates.obsr-scheduler]
@@ -73,21 +79,44 @@ allowed-dependencies = [
     "obsr-db",
     "obsr-solv",
     "obsr-buildrecipe",
+    "obsr-storage-client",
 ]
 
 [crates.obsr-dispatcher]
 domain = "obsr-backend-core"
-allowed-dependencies = ["obsr-model", "obsr-config", "obsr-db", "obsr-proto"]
+allowed-dependencies = [
+    "obsr-model",
+    "obsr-config",
+    "obsr-db",
+    "obsr-proto",
+    "obsr-storage-client",
+]
 
 [crates.obsr-signer]
 domain = "obsr-backend-core"
-allowed-dependencies = ["obsr-model", "obsr-config", "obsr-db"]
+allowed-dependencies = ["obsr-model", "obsr-config", "obsr-db", "obsr-storage-client"]
 
 [crates.obsr-publisher]
 domain = "obsr-backend-core"
-allowed-dependencies = ["obsr-model", "obsr-config", "obsr-db", "obsr-filestore"]
+allowed-dependencies = [
+    "obsr-model",
+    "obsr-config",
+    "obsr-db",
+    "obsr-filestore",
+    "obsr-storage-client",
+]
 
 [crates.obsr-backend]
+domain = "obsr-backend-core"
+allowed-dependencies = [
+    "obsr-model",
+    "obsr-config",
+    "obsr-db",
+    "obsr-source",
+    "obsr-storage-client",
+]
+
+[crates.obsr-backend-server]
 domain = "obsr-backend-core"
 allowed-dependencies = [
     "obsr-model",
@@ -105,15 +134,22 @@ allowed-dependencies = [
     "obsr-dispatcher",
     "obsr-signer",
     "obsr-publisher",
+    "obsr-storage-client",
 ]
 
 [crates.obsr-worker]
 domain = "obsr-worker"
-allowed-dependencies = ["obsr-proto", "obsr-model", "obsr-telemetry"]
+allowed-dependencies = ["obsr-proto", "obsr-model", "obsr-telemetry", "obsr-storage-client"]
 
 [crates.obsr-service-runner]
 domain = "obsr-worker"
-allowed-dependencies = ["obsr-model", "obsr-config", "obsr-db", "obsr-telemetry"]
+allowed-dependencies = [
+    "obsr-model",
+    "obsr-config",
+    "obsr-db",
+    "obsr-telemetry",
+    "obsr-storage-client",
+]
 
 [crates.obsr-api]
 domain = "obsr-api"

@@ -17,5 +17,6 @@ With [rustup](https://rustup.rs/), run `cargo build --workspace --locked` and
 `cargo test --workspace --locked`. See [CONTRIBUTING.md](CONTRIBUTING.md) for
 the other checks and contribution guidelines.
 
-OBSR is licensed under the GNU General Public License, version 2 or any
-later version. See [LICENSE](LICENSE).
+OBSR source code is licensed under GPL-2.0-or-later. See [LICENSE](LICENSE).
+Because the dependency graph includes Apache-2.0 components, distributed
+binaries are provided under GPL-3.0-or-later.

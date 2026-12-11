@@ -9,7 +9,7 @@ mod roles;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(about = "Run an OBSR backend role", version)]
+#[command(name = "obsr-backend", about = "Run an OBSR backend role", version)]
 struct Cli {
     #[command(subcommand)]
     role: Role,

@@ -5,6 +5,9 @@ the issue key in the PR title and the checks you ran in the description. Sign
 off every commit with `git commit -s`. Do not push directly to `main`,
 self-merge, or open throwaway PRs to exercise CI.
 
+Use `area: summary` for commit subjects, wrap the body at 72 characters, and
+include an `Issue: OBSR-n` trailer before `Signed-off-by`.
+
 ## Domain boundaries
 
 Modify only the crates or directories your issue owns. `architecture.toml`
@@ -14,11 +17,16 @@ test dependencies. API code accesses backend services through the
 cross-domain changes through prerequisite issues and explain changes to the
 dependency policy in the PR.
 
-Declare external dependencies in `[workspace.dependencies]` and inherit them
-in members. Commit `Cargo.lock` changes; use the pinned toolchain from
-`rust-toolchain.toml`. Upgrade the toolchain in its own PR with the accompanying
-lint fixes. `obsr-solv-sys` is the only crate allowed to contain `unsafe`; each
-unsafe block there must have a documented safety invariant.
+Each domain may add dependencies in the root `Cargo.toml` under
+`[workspace.dependencies]` and update `Cargo.lock` accordingly. Inherit
+external dependencies in members. Changes to policy files (`architecture.toml`,
+`deny.toml`, `.github/`, `rust-toolchain.toml`, `clippy.toml`, and `CODEOWNERS`)
+require approval from Kai Liu (`kailiu42`).
+
+Use the pinned toolchain from `rust-toolchain.toml`. Upgrade it in its own PR
+with the accompanying lint fixes. `obsr-solv-sys` is the only crate allowed to
+contain `unsafe`; each unsafe block there must have a documented safety
+invariant.
 
 Reimplement upstream behavior from its contracts and compatibility tests,
 rather than translating upstream code line by line. Review license terms when
