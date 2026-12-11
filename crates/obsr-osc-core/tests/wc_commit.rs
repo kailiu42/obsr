@@ -2,13 +2,16 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use obsr_osc_core::api::{ApiClient, ApiError};
 use obsr_osc_core::config::{Config, GeneralOptions};
 use obsr_osc_core::remote::Remote;
 use obsr_osc_core::store::{ProjectPackages, TrackedPackage};
 use obsr_osc_core::testing::{ScriptedServer, ScriptedStep, xml_equal};
-use obsr_osc_core::wc::commit::{CommitCritical, CommitOptions, CommitOutcome, ProjectCommit};
+use obsr_osc_core::wc::commit::{
+    CommitCritical, CommitOptions, CommitOutcome, ProjectCommit, ServicePoll,
+};
 use obsr_osc_core::wc::{FileState, PackageWc, ProjectWc, WcError};
 use tempfile::TempDir;
 use url::Url;
@@ -21,6 +24,12 @@ fn fixtures() -> PathBuf {
 
 fn response(name: &str) -> Vec<u8> {
     fs::read(fixtures().join(name)).expect("upstream response fixture")
+}
+
+fn extra_listing(fixture: &str, elements: &str) -> String {
+    String::from_utf8(response(fixture))
+        .expect("XML fixture")
+        .replace("</directory>", &format!("{elements}\n</directory>"))
 }
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -53,6 +62,23 @@ fn client(temp: &TempDir, uri: &str) -> (ApiClient, Url) {
     )
 }
 
+fn checkout(package: &str) -> (TempDir, PackageWc) {
+    let temp = tempfile::tempdir().expect("test directory");
+    let root = temp.path().join(package);
+    copy_tree(&fixtures().join("osctest").join(package), &root);
+    let wc = PackageWc::open(&root).expect("open upstream fixture");
+    (temp, wc)
+}
+
+fn transaction_options<'a>(files: &'a [&'a str]) -> CommitOptions<'a> {
+    CommitOptions {
+        files,
+        user: Some("Admin"),
+        display_path: Some(Path::new("")),
+        ..CommitOptions::default()
+    }
+}
+
 struct Transaction<'a> {
     package: &'a str,
     steps: Vec<ScriptedStep>,
@@ -80,6 +106,15 @@ impl<'a> Transaction<'a> {
     }
 
     fn filelist(&mut self, extra: &str, body: &str, status: u16, reply: &str) {
+        let reply = if status == 200 {
+            response(reply)
+        } else {
+            reply.as_bytes().to_vec()
+        };
+        self.filelist_response(extra, body, status, reply);
+    }
+
+    fn filelist_response(&mut self, extra: &str, body: &str, status: u16, reply: impl AsRef<[u8]>) {
         self.steps.push(
             ScriptedStep::new(
                 "POST",
@@ -88,11 +123,7 @@ impl<'a> Transaction<'a> {
                     self.package
                 ),
                 status,
-                if status == 200 {
-                    response(reply)
-                } else {
-                    reply.as_bytes().to_vec()
-                },
+                reply,
             )
             .with_body(response(body), true),
         );
@@ -116,24 +147,31 @@ impl<'a> Transaction<'a> {
         self,
         files: &[&str],
     ) -> (TempDir, PackageWc, Result<CommitOutcome, WcError>, String) {
-        let temp = tempfile::tempdir().expect("test directory");
-        let root = temp.path().join(self.package);
-        copy_tree(&fixtures().join("osctest").join(self.package), &root);
-        let wc = PackageWc::open(&root).expect("open upstream fixture");
+        let (temp, wc) = checkout(self.package);
+        let (result, output) = self
+            .run_in(
+                &temp,
+                &wc,
+                transaction_options(files),
+                &GeneralOptions::default(),
+            )
+            .await;
+        (temp, wc, result, output)
+    }
+
+    async fn run_in(
+        self,
+        temp: &TempDir,
+        wc: &PackageWc,
+        options: CommitOptions<'_>,
+        general: &GeneralOptions,
+    ) -> (Result<CommitOutcome, WcError>, String) {
         let server = ScriptedServer::start(self.steps).await;
-        let (client, url) = client(&temp, &server.uri());
+        let (client, url) = client(temp, &server.uri());
         let remote = Remote::new(&client, &url).expect("remote");
-        let options = CommitOptions {
-            files,
-            user: Some("Admin"),
-            display_path: Some(Path::new("")),
-            ..CommitOptions::default()
-        };
         let mut output = String::new();
         let result = wc
-            .commit(&remote, options, &GeneralOptions::default(), |line| {
-                output.push_str(line)
-            })
+            .commit(&remote, options, general, |line| output.push_str(line))
             .await;
         server.verify().expect("upstream HTTP transcript");
         assert!(
@@ -141,16 +179,21 @@ impl<'a> Transaction<'a> {
                 .exists("_in_commit")
                 .expect("check transaction cleanup")
         );
-        (temp, wc, result, output)
+        (result, output)
     }
 }
 
 fn assert_manifest(wc: &PackageWc, expected: &str) {
+    assert_manifest_raw(wc, &response(expected));
+}
+
+fn assert_manifest_raw(wc: &PackageWc, expected: &[u8]) {
     let actual = wc.store.files_raw().expect("working manifest");
     assert!(
-        xml_equal(&actual, &response(expected)),
-        "{expected} differs from actual manifest:\n{}",
-        String::from_utf8_lossy(&actual)
+        xml_equal(&actual, expected),
+        "expected manifest:\n{}\nactual manifest:\n{}",
+        String::from_utf8_lossy(expected),
+        String::from_utf8_lossy(&actual),
     );
     let manifest = wc.store.files().expect("typed working manifest");
     for item in manifest.items {
@@ -406,19 +449,39 @@ async fn allstates() {
     for name in ["add", "missing", "nochange"] {
         tx.upload(name, 200);
     }
-    tx.filelist(
+    let service_entries = r#"
+  <entry name="_service:generated" md5="ffffffffffffffffffffffffffffffff" mtime="1" size="4" />
+  <entry name="_service_generated" md5="ffffffffffffffffffffffffffffffff" mtime="1" size="4" />
+"#;
+    tx.filelist_response(
         "",
         "testAllStates_lfilelist",
         200,
-        "testAllStates_cfilesremote",
+        extra_listing("testAllStates_cfilesremote", service_entries),
     );
-    let (_temp, wc, result, output) = tx.run(&[]).await;
+    let (temp, wc) = checkout(tx.package);
+    wc.store
+        .set_size_limit(Some(1))
+        .expect("checkout size limit");
+    let mut general = GeneralOptions::default();
+    general.include_files.push("*.txt".into());
+    general.exclude_files.push("add".into());
+    let (result, output) = tx
+        .run_in(&temp, &wc, transaction_options(&[]), &general)
+        .await;
     assert_eq!(result.expect("commit"), CommitOutcome::Committed);
     assert_eq!(
         output,
         "Deleting    foo\nSending    missing\nSending    nochange\nSending    add\nTransmitting file data ...\nCommitted revision 2.\n"
     );
-    assert_manifest(&wc, "testAllStates_expfiles");
+    assert_manifest_raw(
+        &wc,
+        extra_listing(
+            "testAllStates_expfiles",
+            &service_entries.replace("size=\"4\"", "size=\"4\" skipped=\"true\""),
+        )
+        .as_bytes(),
+    );
     assert!(!wc.store.exists("_to_be_added").expect("addition list"));
     assert!(!wc.store.exists("_to_be_deleted").expect("deletion list"));
     assert!(!wc.store.sources_is_file("foo").expect("pristine path"));
@@ -431,6 +494,8 @@ async fn allstates() {
             ("missing", Unchanged),
             ("skipped", Skipped),
             ("test", Unchanged),
+            ("_service:generated", Skipped),
+            ("_service_generated", Skipped),
         ],
     );
 }
@@ -543,6 +608,61 @@ async fn commitfilelist_error() {
     assert_eq!(output, "Sending    nochange\nTransmitting file data .");
     assert_manifest(&wc, "testSimple_filesremote");
     assert_states(&wc, &[("nochange", Modified)]);
+}
+
+#[tokio::test]
+async fn empty_missing_reply_does_not_accept_a_commit() {
+    let mut tx = simple_transaction();
+    tx.upload("nochange", 200);
+    tx.filelist_response(
+        "",
+        "testSimple_lfilelist",
+        200,
+        r#"<directory rev="2" error="missing" />"#,
+    );
+    let (_temp, wc, result, output) = tx.run(&[]).await;
+    assert!(
+        result
+            .expect_err("the server still reports an error")
+            .to_string()
+            .starts_with("server does not accept filelist:")
+    );
+    assert_eq!(output, "Sending    nochange\nTransmitting file data .");
+    let old_manifest = fixtures().join("osctest/simple/.osc/_files");
+    assert_eq!(
+        wc.store.files_raw().expect("manifest after failed commit"),
+        fs::read(old_manifest).expect("manifest before commit")
+    );
+    assert_manifest(&wc, "testSimple_filesremote");
+    assert_states(&wc, &[("nochange", Modified)]);
+}
+
+#[tokio::test]
+async fn staging_failure_stops_before_sending_a_filelist() {
+    let (temp, wc) = checkout("simple");
+    let tx = Transaction::new("simple", "testSimple_filesremote");
+    let server = ScriptedServer::start(tx.steps).await;
+    let (client, url) = client(&temp, &server.uri());
+    let remote = Remote::new(&client, &url).expect("remote");
+    let result = wc
+        .commit(
+            &remote,
+            transaction_options(&[]),
+            &GeneralOptions::default(),
+            |line| {
+                if line == "Sending    nochange\n" {
+                    fs::remove_file(wc.store.root().join("nochange"))
+                        .expect("remove working file after selection");
+                }
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, Err(WcError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound)
+    );
+    server.verify().expect("no commitfilelist was submitted");
+    assert_manifest(&wc, "testSimple_filesremote");
+    assert!(!wc.store.exists("_in_commit").expect("staging cleanup"));
 }
 
 #[tokio::test]
@@ -666,6 +786,93 @@ async fn retries_at_most_three_missing_upload_rounds() {
     assert_eq!(output, "Sending    nochange\nTransmitting file data ...");
     assert_manifest(&wc, "testSimple_filesremote");
     assert_states(&wc, &[("nochange", Modified)]);
+}
+
+fn pending_service_transaction() -> (Transaction<'static>, String) {
+    let mut tx = simple_transaction();
+    tx.upload("nochange", 200);
+    let running = extra_listing(
+        "testSimple_cfilesremote",
+        r#"<serviceinfo code="running" />"#,
+    );
+    tx.filelist_response("", "testSimple_lfilelist", 200, &running);
+    (tx, running)
+}
+
+fn service_poll_options() -> CommitOptions<'static> {
+    CommitOptions {
+        service_poll: ServicePoll {
+            interval: Duration::ZERO,
+            attempts: 3,
+        },
+        ..transaction_options(&[])
+    }
+}
+
+#[tokio::test]
+async fn ongoing_service_warns_without_updating_after_the_poll_limit() {
+    let (mut tx, running) = pending_service_transaction();
+    for _ in 0..3 {
+        tx.steps.push(ScriptedStep::new(
+            "GET",
+            "/source/osctest/simple",
+            200,
+            &running,
+        ));
+    }
+    let (temp, wc) = checkout(tx.package);
+    let (result, output) = tx
+        .run_in(
+            &temp,
+            &wc,
+            service_poll_options(),
+            &GeneralOptions::default(),
+        )
+        .await;
+    assert_eq!(
+        result.expect("service wait limit is not a commit failure"),
+        CommitOutcome::Committed
+    );
+    assert!(output.contains("Committed revision 2."));
+    assert!(output.contains("Warning: server-side source services are still running"));
+    assert_manifest_raw(&wc, running.as_bytes());
+    assert_states(&wc, &[("nochange", Unchanged)]);
+}
+
+#[tokio::test]
+async fn completed_service_triggers_a_follow_up_update() {
+    let (mut tx, running) = pending_service_transaction();
+    let succeeded = running.replace(r#"code="running""#, r#"code="succeeded""#);
+    let updated = succeeded.replacen(r#"rev="2""#, r#"rev="3""#, 1);
+    tx.steps.extend([
+        ScriptedStep::new("GET", "/source/osctest/simple", 200, running),
+        ScriptedStep::new("GET", "/source/osctest/simple", 200, &updated),
+        ScriptedStep::new("GET", "/source/osctest/simple?rev=latest", 200, &updated),
+        ScriptedStep::new("GET", "/source/osctest/simple?rev=3", 200, &updated),
+        ScriptedStep::new(
+            "GET",
+            "/source/osctest/simple/_meta",
+            200,
+            r#"<package name="simple" project="osctest" />"#,
+        ),
+    ]);
+    let (temp, wc) = checkout(tx.package);
+    let (result, output) = tx
+        .run_in(
+            &temp,
+            &wc,
+            service_poll_options(),
+            &GeneralOptions::default(),
+        )
+        .await;
+    assert_eq!(
+        result.expect("commit and service update"),
+        CommitOutcome::Committed
+    );
+    assert!(!output.contains("still running"));
+    assert!(output.contains("At revision 3."));
+    assert_manifest_raw(&wc, updated.as_bytes());
+    assert_states(&wc, &[("nochange", Unchanged)]);
 }
 
 #[tokio::test]
@@ -818,16 +1025,12 @@ async fn project_commits_creates_and_deletes_packages() {
 #[tokio::test]
 async fn stop_waits_for_an_accepted_expanded_commit() {
     use std::sync::Arc;
-    use std::time::Duration;
 
     use tokio::sync::Notify;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-    let temp = tempfile::tempdir().expect("sandbox");
-    let root = temp.path().join("branch");
-    copy_tree(&fixtures().join("osctest/branch"), &root);
-    let wc = PackageWc::open(&root).expect("branch working copy");
+    let (temp, wc) = checkout("branch");
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/source/osctest/branch"))
@@ -836,12 +1039,22 @@ async fn stop_waits_for_an_accepted_expanded_commit() {
         .expect(1)
         .mount(&server)
         .await;
+    let staged = wc
+        .store
+        .path("_in_commit")
+        .expect("staging path")
+        .join("simple");
+    let expected_snapshot = fs::read(wc.store.root().join("simple")).expect("working snapshot");
     Mock::given(method("POST"))
         .and(path("/source/osctest/branch"))
         .and(query_param("cmd", "commitfilelist"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_bytes(response("testExpand_cfilesremote")),
-        )
+        .respond_with(move |_: &Request| {
+            assert_eq!(
+                fs::read(&staged).expect("snapshot at the first commitfilelist POST"),
+                expected_snapshot,
+            );
+            ResponseTemplate::new(200).set_body_bytes(response("testExpand_cfilesremote"))
+        })
         .expect(1)
         .mount(&server)
         .await;

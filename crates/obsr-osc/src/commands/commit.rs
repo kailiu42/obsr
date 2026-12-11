@@ -381,6 +381,7 @@ fn options<'a>(
         skip_local_services: args.skip_local_service_run,
         display_path: Some(display),
         critical: Some(context.commit_critical()),
+        ..CommitOptions::default()
     }
 }
 

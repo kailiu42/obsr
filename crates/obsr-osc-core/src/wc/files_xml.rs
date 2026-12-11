@@ -48,14 +48,25 @@ pub fn annotate_with_skips(
     .map(String::into_bytes)
 }
 
+/// Keep existing skips without applying checkout filters to newly committed files.
+pub(super) fn annotate_commit(raw: &[u8], skipped: &[&str]) -> Result<Vec<u8>, WcError> {
+    rewrite(raw, false, |name, _| {
+        is_service_file(name) || skipped.contains(&name)
+    })
+    .map(String::into_bytes)
+}
+
+pub(super) fn is_service_file(name: &str) -> bool {
+    name.starts_with("_service:") || name.starts_with("_service_")
+}
+
 pub(super) fn should_skip(
     name: &str,
     size: Option<u64>,
     options: &GeneralOptions,
     size_limit: Option<u64>,
 ) -> bool {
-    name.starts_with("_service:")
-        || name.starts_with("_service_")
+    is_service_file(name)
         || size_limit.is_some_and(|limit| limit != 0 && size.is_some_and(|size| size > limit))
         || options
             .exclude_files
