@@ -14,8 +14,9 @@ routing:
         sectionName: obsr-worker
 
 database:
+  url: postgresql://obsr@obsr-pg-rw.obsr-deps.svc.cluster.local/obsr
   existingSecret: obsr-pg-app
-  uriKey: fqdn-uri
+  passwordKey: password
   tls:
     caSecret: obsr-pg-ca
 

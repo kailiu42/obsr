@@ -31,8 +31,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends jq python3-yaml
           deploy/helm/obsr/hack/install-check-tools.sh "$RUNNER_TEMP/obsr-helm-check-tools"
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --locked -p obsr-admin
       - name: Verify Helm chart
         run: deploy/helm/obsr/hack/verify.sh "$RUNNER_TEMP/obsr-helm-check-tools"
+        env:
+          OBSR_ADMIN_BIN: target/debug/obsr-admin
 
   fmt:
     runs-on: ubuntu-24.04
@@ -193,7 +198,8 @@ jobs:
       - run: cargo install sqlx-cli --version 0.9.1 --locked --no-default-features --features postgres,rustls
       - run: cargo run --locked -p obsr-admin -- migrate
         env:
-          OBSR__DATABASE__URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/obsr?sslmode=disable
+          OBSR__DATABASE__URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/obsr
+          OBSR__DATABASE__SSL_MODE: disable
       - run: cargo sqlx prepare --workspace --check -- --all-targets --all-features --locked
         env:
           SQLX_OFFLINE: 'false'

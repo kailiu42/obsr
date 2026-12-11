@@ -19,15 +19,22 @@ tmp_dir=$(mktemp -d)
 trap 'rm -rf -- "$tmp_dir"' EXIT
 
 schema_error="$tmp_dir/schema-error"
-if "$helm" template check "$chart_dir" --set routing.mode=unsupported > "$schema_error" 2>&1; then
-  printf 'Helm accepted an unsupported routing.mode.\n' >&2
-  exit 1
-fi
-if ! grep -Fq "values don't meet the specifications of the schema" "$schema_error" ||
-   ! grep -Fq '/routing/mode' "$schema_error"; then
-  cat "$schema_error" >&2
-  exit 1
-fi
+expect_schema_error() {
+  local path=$1 setting=$2
+  if "$helm" template check "$chart_dir" --set-string "$setting" > "$schema_error" 2>&1; then
+    printf 'Helm accepted invalid values at %s.\n' "$path" >&2
+    exit 1
+  fi
+  if ! grep -Fq "values don't meet the specifications of the schema" "$schema_error" ||
+     ! grep -Fq "$path" "$schema_error"; then
+    cat "$schema_error" >&2
+    exit 1
+  fi
+}
+expect_schema_error /routing/mode routing.mode=unsupported
+expect_schema_error /database database.uriKey=uri
+expect_schema_error /database/url 'database.url=https://db.example.test/obsr'
+expect_schema_error /database/url 'database.url=postgres://obsr:bad-example@db.example.test/obsr'
 
 # Use the schema of each served v1 route in the checksum-verified Gateway API CRDs.
 python3 - "$tools_dir/standard-install.yaml" > "$tmp_dir/gateway-crds.json" <<'PY'
@@ -69,6 +76,25 @@ render_case() {
     > "$render_dir/$name.yaml"
 }
 
+validate_migration_config() {
+  local rendered=$1 config_file="$tmp_dir/admin.yaml"
+  python3 - "$rendered" > "$config_file" <<'PY'
+import sys
+
+import yaml
+
+with open(sys.argv[1], encoding="utf-8") as manifests:
+    config, = (
+        doc["data"]["admin.yaml"]
+        for doc in yaml.safe_load_all(manifests)
+        if doc and doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "check-migrate-config"
+    )
+sys.stdout.write(config)
+PY
+  "$OBSR_ADMIN_BIN" config validate --component admin --file "$config_file" \
+    --no-env --skip-secret-files
+}
+
 for version in 1.34.0 1.37.0; do
   render_dir="$tmp_dir/$version"
   mkdir -p "$render_dir"
@@ -80,7 +106,16 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" networkpolicy-off "${gateway_values[@]}" --values "$fixtures/networkpolicy-off-values.yaml"
   render_case "$version" "$render_dir" dev --values "$chart_dir/../../kind/values-dev.yaml"
 
+  if [[ -n ${OBSR_ADMIN_BIN:-} ]]; then
+    printf '\n==> Validate migration configuration (Kubernetes %s)\n' "$version"
+    validate_migration_config "$render_dir/gateway.yaml"
+  fi
+
   printf '\n==> kubeconform (Kubernetes %s)\n' "$version"
   "$tools_dir/bin/kubeconform" -strict -summary -kubernetes-version "$version" \
     -schema-location "$gateway_schemas" -schema-location "$kubernetes_schemas" "$render_dir"
 done
+
+if [[ -z ${OBSR_ADMIN_BIN:-} ]]; then
+  printf '\nSkipped validation of rendered migration configuration; set OBSR_ADMIN_BIN to the obsr-admin binary.\n'
+fi

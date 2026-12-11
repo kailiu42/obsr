@@ -9,23 +9,27 @@ repository.workspace = true
 
 [features]
 redis = ["dep:redis"]
-testing = ["dep:testcontainers-modules", "dep:url"]
+testing = ["dep:rcgen", "dep:tempfile", "dep:testcontainers-modules", "dep:url"]
 
 [dependencies]
 futures-util.workspace = true
 metrics.workspace = true
+obsr-config.workspace = true
+rcgen = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
 serde_json.workspace = true
 sqlx.workspace = true
+tempfile = { workspace = true, optional = true }
 testcontainers-modules = { workspace = true, optional = true }
 thiserror.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["fs", "sync"] }
 tokio-util.workspace = true
 tracing.workspace = true
 url = { workspace = true, optional = true }
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 
 [lints]

@@ -70,7 +70,7 @@ fn env_overrides_file_which_overrides_serde_defaults() {
     .expect("load environment overrides");
     assert_eq!(env.log.format, LogFormat::Json);
     assert_eq!(env.log.filter.as_deref(), Some("warn"));
-    assert_eq!(env.database.max_connections, 24);
+    assert_eq!(env.database.max_connections.get(), 24);
     assert_eq!(env.database.min_connections, 2);
 }
 
@@ -115,7 +115,7 @@ fn environment_cannot_repair_malformed_optional_log_section() {
 #[test]
 fn environment_can_supply_a_null_database_section() {
     let config = load_admin("database: null\n", DATABASE_ENV).expect("load database from env");
-    assert_eq!(config.database.max_connections, 12);
+    assert_eq!(config.database.max_connections.get(), 12);
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn empty_and_null_file_roots_behave_like_an_empty_mapping() {
         assert_eq!(error, missing, "input {yaml:?}");
 
         let config = load_admin(yaml, DATABASE_ENV).expect("load database from env");
-        assert_eq!(config.database.max_connections, 12, "input {yaml:?}");
+        assert_eq!(config.database.max_connections.get(), 12, "input {yaml:?}");
     }
 }
 
@@ -141,9 +141,12 @@ fn errors_identify_full_unknown_and_missing_paths() {
     ));
     assert!(unknown.issues()[0].reason().contains("unknown field"));
 
-    let missing = load_admin(&ADMIN.replace("  max_connections: 12\n", ""), &[])
-        .expect_err("missing nested field");
-    assert_eq!(missing.issues()[0].path(), "database.max_connections");
+    let missing = load_admin(
+        &ADMIN.replace("  url: postgres://obsr@localhost/obsr\n", ""),
+        &[],
+    )
+    .expect_err("missing nested field");
+    assert_eq!(missing.issues()[0].path(), "database.url");
     assert_eq!(missing.issues()[0].source(), &ConfigSource::Default);
 }
 

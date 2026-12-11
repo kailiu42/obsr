@@ -9,7 +9,7 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-clap = { workspace = true, features = ["env"] }
+clap.workspace = true
 obsr-config.workspace = true
 obsr-db.workspace = true
 obsr-telemetry.workspace = true
@@ -19,7 +19,9 @@ tokio.workspace = true
 [dev-dependencies]
 # Enable both real-service harnesses for the workspace integration test run.
 obsr-db = { workspace = true, features = ["testing", "redis"] }
+percent-encoding = "2.3"
 tempfile.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true

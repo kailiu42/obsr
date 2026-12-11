@@ -28,7 +28,7 @@ spec:
           image: {{ include "obsr.image" $context | quote }}
           imagePullPolicy: {{ default "IfNotPresent" .Values.migrations.image.pullPolicy }}
           command: [obsr-admin]
-          args: [migrate]
+          args: [migrate, --config, /etc/obsr/admin.yaml]
           {{- include "obsr.containerSecurity" $context | nindent 10 }}
           {{- include "obsr.volumeMounts" $context | nindent 10 }}
           {{- with .Values.migrations.resources }}

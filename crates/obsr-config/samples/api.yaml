@@ -6,6 +6,8 @@ probes:
 database:
   url: postgres://obsr@postgres.example.test/obsr
   password_file: /run/secrets/obsr/database-password
+  ssl_mode: verify-full
+  ssl_root_cert_file: /etc/obsr/ca/postgres-ca.crt
   max_connections: 16
   min_connections: 1
   acquire_timeout: "5s"

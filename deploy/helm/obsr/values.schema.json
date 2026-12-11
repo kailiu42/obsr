@@ -33,8 +33,13 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "url": {
+          "type": "string",
+          "pattern": "^(postgres(ql)?://[^\\s]+)?$",
+          "not": { "pattern": "^postgres(ql)?://[^/?#]*:[^/?#]*@" }
+        },
         "existingSecret": { "$ref": "#/$defs/optionalReference" },
-        "uriKey": { "$ref": "#/$defs/secretKey" },
+        "passwordKey": { "$ref": "#/$defs/secretKey" },
         "config": { "type": "object" },
         "tls": {
           "type": "object",

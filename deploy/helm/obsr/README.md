@@ -31,11 +31,15 @@ will integrate the schemas exported by `obsr-admin config schema`.
   config (component values win), mount `/etc/obsr/<component>.yaml`, and
   roll Pods when the configuration changes. Do not put secrets in config.
 - Supply database, Valkey/Redis, and OIDC credentials with existing
-  Kubernetes Secrets, not Helm values. Credential keys are configurable;
-  mounts use `/etc/obsr/secrets/<name>/<key>`. `global.trustedCA` names an
-  existing ConfigMap with `ca.crt`, mounted at `/etc/obsr/ca/ca.crt`.
-  `database.tls.caSecret` provides `ca.crt` at
-  `/etc/obsr/secrets/database-ca/ca.crt` for database TLS.
+  Kubernetes Secrets, not Helm values. `global.trustedCA` names an existing
+  ConfigMap with `ca.crt`, mounted at `/etc/obsr/ca/ca.crt`.
+- Set `database.url` to a `postgres://` or `postgresql://` URL with the
+  username, host, and database name, but without a password or TLS
+  query parameters. Set `database.existingSecret` to a Secret containing
+  the password; `database.passwordKey` defaults to `password`, projected
+  read-only to `/etc/obsr/secrets/database/password`. To trust a private CA,
+  set `database.tls.caSecret`; the chart sets `ssl_mode: verify-full` and
+  points `ssl_root_cert_file` at `/etc/obsr/secrets/database-ca/ca.crt`.
 - Image names default to `<global.image.registry>/obsr-<image>` with the
   chart's `appVersion` tag; set the actual registry and tag for deployment.
 
@@ -72,20 +76,19 @@ controller before deploying workers.
 
 ## Migration and traffic policies
 
-When enabled, the `obsr-admin migrate` Job runs on install and before
-upgrade. Prepare its image and database Secret *before* Helm starts; the
-Job cannot use ordinary chart resources at this point. A separate hook
-ConfigMap supplies its configuration. Helm replaces that ConfigMap on the
-next attempt but does not remove it on uninstall. Successful Jobs are
-cleaned up by Helm. Failed Jobs remain until the next migration attempt or
-their configured TTL. Set `migrations.enabled: false` only when migration
-is unavailable (the P0 kind skeleton) or managed separately.
+When enabled, the `obsr-admin migrate --config /etc/obsr/admin.yaml` Job
+runs before install and upgrade. Prepare its image and referenced Secrets
+*before* Helm starts; the Job cannot use ordinary chart resources at this
+point. A separate hook ConfigMap supplies its configuration. Helm replaces
+that ConfigMap on the next attempt but does not remove it on uninstall.
+Successful Jobs are cleaned up by Helm. Failed Jobs remain until the next
+migration attempt or their configured TTL. Set `migrations.enabled: false`
+only when migration is unavailable (the P0 kind skeleton) or managed separately.
 
 Migrations must keep running replicas compatible with the schema during
 an upgrade (expand/contract). Keep the database migration advisory lock
-enabled. The database options in the chart's `database.config` are mappings
-for the runtime configuration, not the runtime schema itself; adjust them
-to the `obsr-config` version shipped in the image.
+enabled. For runtime database settings, `global.config` overrides chart
+defaults and `migrations.config` overrides both for the migration Job.
 
 Ingress is denied by default for the release's Pods. Declare allowed
 component, Gateway and metrics sources in `networkPolicy.allow` and

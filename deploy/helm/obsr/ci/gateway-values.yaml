@@ -7,8 +7,9 @@ webui:
 dispatcher:
   enabled: true
 database:
+  url: postgresql://obsr@ci-postgres.obsr.svc.cluster.local/obsr
   existingSecret: ci-database
-  uriKey: dsn
+  passwordKey: pg-password
   tls:
     caSecret: ci-db-ca
     caKey: bundle.pem
