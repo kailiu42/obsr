@@ -2,6 +2,7 @@
 {{- $routing := .Values.routing -}}
 {{- if ne $routing.mode "none" -}}
 {{- $hostKinds := dict -}}
+{{- $rootOwners := dict -}}
 {{- range $name, $route := $routing.routes -}}
 {{- $owner := get $root.Values $route.component -}}
 {{- if and $owner $owner.enabled -}}
@@ -33,6 +34,19 @@
   {{- $paths = list $prefix -}}
 {{- else if not $grpc -}}
   {{- $paths = default $paths $route.paths -}}
+  {{- if eq $routing.layout "single" -}}
+    {{- if and (eq $route.component "api") (not $route.paths) -}}
+      {{- fail (printf "routing.routes.%s.paths must explicitly list API path prefixes in single layout" $name) -}}
+    {{- end -}}
+    {{- if and (has "/" $paths) (or (eq $route.component "api") (eq $route.component "webui")) -}}
+      {{- range $otherHost, $otherOwner := $rootOwners -}}
+        {{- if and (ne $route.component $otherOwner) (include "obsr.routeHostnamesOverlap" (list $hostname $otherHost)) -}}
+          {{- fail "API and Web UI routes cannot both claim / on the same hostname in single layout" -}}
+        {{- end -}}
+      {{- end -}}
+      {{- $_ := set $rootOwners $hostname $route.component -}}
+    {{- end -}}
+  {{- end -}}
 {{- end }}
 ---
 {{- if eq $routing.mode "gateway" }}

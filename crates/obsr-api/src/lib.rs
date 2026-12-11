@@ -4,3 +4,14 @@
 //! authorization, request and review workflows, background tasks, and SSE.
 //!
 //! RFC-0001 §§4, 12–13; OBSR-11 and OBSR-24 through OBSR-28.
+
+mod app;
+pub mod auth;
+mod client_ip;
+mod cmd;
+mod error;
+mod middleware;
+mod routes;
+mod xml;
+
+pub use app::Api;

@@ -107,6 +107,29 @@ tests:
                 - protocol: TCP
                   port: 443
 
+  - it: allows the gateway to reach API HTTP by default without opening the admin port
+    set:
+      api.enabled: true
+      global.domain: ci.example.test
+    documentSelector:
+      path: metadata.name
+      value: check-api
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: kube-system
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: rke2-traefik
+                      app.kubernetes.io/instance: rke2-traefik-kube-system
+              ports:
+                - protocol: TCP
+                  port: 8080
+
   - it: does not block an upgrade migration with policies from the previous release
     values: [../ci/gateway-values.yaml]
     documentSelector:

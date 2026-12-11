@@ -36,10 +36,13 @@ tests:
             matches:
               - path:
                   type: PathPrefix
-                  value: /source
+                  value: /person
               - path:
                   type: PathPrefix
-                  value: /build
+                  value: /group
+              - path:
+                  type: PathPrefix
+                  value: /.well-known/oauth-protected-resource
             timeouts:
               request: 35s
 
@@ -110,7 +113,7 @@ tests:
       - contains:
           path: spec.rules[0].http.paths
           content:
-            path: /source
+            path: /person
             pathType: Prefix
             backend:
               service:

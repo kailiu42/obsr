@@ -1,8 +1,8 @@
 # OBSR Helm chart
 
-This chart supplies the deployment conventions for OBSR and runs source
-and repository storage shards. Kubernetes 1.34 or newer and Helm 3.18
-or newer are required. For a local cluster see the
+This chart supplies the deployment conventions for OBSR and runs the
+OBS-compatible API and source and repository storage shards. Kubernetes 1.34
+or newer and Helm 3.18 or newer are required. For a local cluster see the
 [kind guide](../../kind/); for production see the [RKE2 example](docs/rke2.md).
 
 ## Values and component conventions
@@ -145,12 +145,28 @@ networkPolicy:
 ## Routing
 
 `routing.mode` selects `gateway` (default), `ingress`, or `none`.
-Add entries to `routing.routes` and enable the owning component to render
-them. A route's `host` names one of `api`, `build`, `worker`, `storage`, or
-`download`. Hostnames default to `<host>.<global.domain>` and can be changed
-in `routing.hosts`. Under `routing.layout: single`, the `build` route uses
-the API hostname; give API and UI distinct path prefixes (or `/` for the UI
-fallback). The gRPC worker hostname must remain distinct from HTTP hosts.
+The chart includes an HTTP route for `api` when `api.enabled=true`. Add
+other entries to `routing.routes` and enable each owning component to
+render its routes. A route's `host` names one of `api`, `build`, `worker`,
+`storage`, or `download`. Hostnames default to `<host>.<global.domain>`
+and can be changed in `routing.hosts`. Under `routing.layout: single`,
+the `build` route uses the API hostname. API routes must list their
+path prefixes explicitly. For the current API, use:
+
+```yaml
+routing:
+  layout: single
+  routes:
+    api:
+      paths:
+        - /person
+        - /group
+        - /.well-known/oauth-protected-resource
+```
+
+Use `/` as the UI fallback; the chart rejects an API route and UI route
+that both claim `/` on the same hostname. The gRPC worker hostname must
+remain distinct from HTTP hosts.
 
 Storage routes select `shard` by name, or the role's default shard when
 omitted. Only HTTP routes on `/<component>/<shard>/` are exposed; routes
@@ -184,6 +200,38 @@ streaming routes, support URLs of at least 20,000 bytes, and allow SSE and
 logs to run for at least an hour. These are controller settings, not
 portable Ingress fields. Test h2c and long-lived streams through the actual
 controller before deploying workers.
+
+## OBS-compatible API
+
+Set `api.enabled: true` and `api.config.oidc.issuer` to the issuer URL
+advertised by the identity provider. The API Pods must be able to reach
+that URL and validate its TLS certificate. For a private IdP CA, set
+`global.trustedCA`; the chart will point `oidc.ca_file` at the mounted
+bundle. The default audience is `obsr-api`. To enable token introspection,
+set `api.config.oidc.introspection.client_id` and
+`api.introspection.existingSecret`. Set `api.introspection.key` if that
+Secret uses a key other than `client-secret`.
+
+The API starts with two replicas. Its Service and the default gateway
+policy allow HTTP on port 8080. Health checks and metrics use Pod port
+9464; the Service does not publish that port. Keep any listener
+overrides aligned with these ports and reachable on the Pod IP. In kind,
+use `deploy/kind/obsr-kind.sh deploy --set migrations.enabled=true`
+with available API and admin images to initialize the database before
+authenticated API requests.
+
+The API advertises HTTPS URLs using the hosts of `routing.routes.api`
+and `routing.routes.ui` (default host keys `api` and `build`).
+The UI URL is omitted in single layout. Set `routing.publicPort`
+for a nonstandard external HTTPS port, or override `api.config.public`
+when the external URLs differ (for example, a non-root path). Configure
+`api.config.api.trusted_proxies` with the actual proxy CIDRs when using
+forwarded client IPs; otherwise unauthenticated traffic through the same
+gateway shares that gateway's IP rate limit. Identity changes may take up
+to `oidc.identity_cache_ttl` (60 seconds by default) to take effect.
+Positive introspection results are cached for at most
+`oidc.introspection.cache_ttl` (60 seconds by default), and no longer than
+the token's remaining lifetime when it has an expiry.
 
 ## Migration and traffic policies
 

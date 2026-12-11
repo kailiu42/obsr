@@ -47,6 +47,7 @@ expect_schema_error /database database.uriKey=uri
 expect_schema_error /database/url 'database.url=https://db.example.test/obsr'
 expect_schema_error /database/url 'database.url=postgres://obsr:bad-example@db.example.test/obsr'
 expect_schema_error /migrations/image/digest migrations.image.digest=sha256:abc
+expect_schema_error /api/introspection/key 'api.introspection.key=bad/key'
 
 expect_schema_error /redis redis.uriKey=uri
 expect_schema_error /redis/url 'redis.url=https://cache.example.test'
@@ -166,8 +167,11 @@ for version in 1.34.0 1.37.0; do
     --values "$chart_dir/../../kind/values-storage.yaml"
 
   if [[ -n ${OBSR_ADMIN_BIN:-} ]]; then
-    printf '\n==> Validate migration configuration (Kubernetes %s)\n' "$version"
+    printf '\n==> Validate migration and API configuration (Kubernetes %s)\n' "$version"
     validate_config "$render_dir/gateway.yaml" admin check-migrate-config
+    for profile in gateway single dev; do
+      validate_config "$render_dir/$profile.yaml" api check-api-config
+    done
     printf '\n==> Validate storage configuration (Kubernetes %s)\n' "$version"
     validate_config "$render_dir/storage-gateway.yaml" srcstore check-srcstore-primary-config
     validate_config "$render_dir/storage-gateway.yaml" srcstore check-srcstore-archive-config

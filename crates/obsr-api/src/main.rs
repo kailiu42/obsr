@@ -23,7 +23,7 @@ enum Role {
     Tasks(roles::tasks::Args),
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match Cli::parse().role {
         Role::Serve(args) => roles::serve::run(args).await,

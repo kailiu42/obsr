@@ -64,6 +64,8 @@ routing:
   mode: gateway
   layout: split
   hosts: {}
+  # External HTTPS port advertised in generated public URLs.
+  publicPort: 443
   gateway:
     parentRefs:
       - name: obsr
@@ -75,7 +77,13 @@ routing:
     preset: generic
     className: ""
     tlsSecret: ""
-  routes: {}
+  routes:
+    api:
+      component: api
+      kind: http
+      host: api
+      backend:
+        port: 8080
 
 networkPolicy:
   enabled: true
@@ -93,7 +101,10 @@ networkPolicy:
     enabled: false
   # Per component: components (source names), gateway, metrics, ports (TCP
   # destination ports for component/Gateway traffic), and native egress rules.
-  allow: {}
+  allow:
+    api:
+      gateway: true
+      ports: [8080]
 
 rbac:
   # Grant TokenReview only to chart-managed srcstore/repostore ServiceAccounts.
@@ -106,6 +117,12 @@ storageAuth:
 
 api:
   enabled: false
+  replicas: 2
+  image: {}
+  config: {}
+  introspection:
+    existingSecret: ""
+    key: client-secret
 webui:
   enabled: false
 srcstore:
