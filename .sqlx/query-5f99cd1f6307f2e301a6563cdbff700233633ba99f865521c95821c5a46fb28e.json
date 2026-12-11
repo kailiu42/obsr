@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO build_job_history (\n               project_name, repository_name, arch, package_name, job_id, attempt, rev,\n               srcmd5, verifymd5, versrel, bcnt, reason, ready_at, started_at, finished_at,\n               code, worker_id, host_arch\n           )\n           SELECT p.name, r.name, j.arch, j.package_name, j.id, j.attempt, j.rev,\n                  j.srcmd5, j.verifymd5, j.versrel, j.bcnt, j.reason, j.ready_at,\n                  j.started_at, j.finished_at, j.result, j.worker_id, j.host_arch\n           FROM build_jobs j JOIN repositories r ON r.id = j.repository_id\n           JOIN projects p ON p.id = r.project_id\n           WHERE j.id = $1 AND j.attempt = $2 AND j.state = 'done'\n           RETURNING project_name, repository_name, arch, package_name, code",
+  "query": "INSERT INTO build_job_history (\n               project_name, repository_name, arch, package_name, job_id, attempt, rev,\n               srcmd5, verifymd5, versrel, bcnt, reason, ready_at, started_at, finished_at,\n               code, worker_id, host_arch\n           )\n           SELECT p.name, r.name, j.arch, j.package_name, j.id, j.attempt, j.rev,\n                  j.srcmd5, j.verifymd5, j.versrel, j.bcnt, j.reason, j.ready_at,\n                  j.started_at, j.finished_at, coalesce($4::text, j.result), j.worker_id, j.host_arch\n           FROM build_jobs j JOIN repositories r ON r.id = j.repository_id\n           JOIN projects p ON p.id = r.project_id\n           WHERE j.id = $1 AND j.attempt = $2 AND j.state = $3\n           RETURNING project_name, repository_name, arch, package_name, code",
   "describe": {
     "columns": [
       {
@@ -62,7 +62,9 @@
     "parameters": {
       "Left": [
         "Int8",
-        "Int4"
+        "Int4",
+        "Text",
+        "Text"
       ]
     },
     "nullable": [
@@ -73,5 +75,5 @@
       false
     ]
   },
-  "hash": "f30fdded9aea6811f590621b465bfad8059d2a35f33bbaa0f79ceec2185c561d"
+  "hash": "5f99cd1f6307f2e301a6563cdbff700233633ba99f865521c95821c5a46fb28e"
 }

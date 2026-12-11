@@ -224,12 +224,22 @@ pub async fn maintain_partitions(
     tx.commit().await
 }
 
-/// Called only after the same transaction has transitioned this attempt to `done`.
-pub(super) async fn record_import(
+pub(super) enum Settlement {
+    Imported,
+    ImportFailed,
+}
+
+/// Records a settlement after the same transaction has advanced the attempt.
+pub(super) async fn record_settlement(
     tx: &mut PgTransaction<'_>,
     job: i64,
     attempt: i32,
+    settlement: Settlement,
 ) -> Result<(), BuildError> {
+    let (state, code_override) = match settlement {
+        Settlement::Imported => ("done", None),
+        Settlement::ImportFailed => ("failed", Some("failed")),
+    };
     let row = sqlx::query!(
         r#"INSERT INTO build_job_history (
                project_name, repository_name, arch, package_name, job_id, attempt, rev,
@@ -238,13 +248,15 @@ pub(super) async fn record_import(
            )
            SELECT p.name, r.name, j.arch, j.package_name, j.id, j.attempt, j.rev,
                   j.srcmd5, j.verifymd5, j.versrel, j.bcnt, j.reason, j.ready_at,
-                  j.started_at, j.finished_at, j.result, j.worker_id, j.host_arch
+                  j.started_at, j.finished_at, coalesce($4::text, j.result), j.worker_id, j.host_arch
            FROM build_jobs j JOIN repositories r ON r.id = j.repository_id
            JOIN projects p ON p.id = r.project_id
-           WHERE j.id = $1 AND j.attempt = $2 AND j.state = 'done'
+           WHERE j.id = $1 AND j.attempt = $2 AND j.state = $3
            RETURNING project_name, repository_name, arch, package_name, code"#,
         job,
         attempt,
+        state,
+        code_override,
     )
     .fetch_one(&mut **tx)
     .await?;
