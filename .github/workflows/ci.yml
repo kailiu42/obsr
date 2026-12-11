@@ -64,6 +64,37 @@ jobs:
       - run: sudo apt-get install -y --no-install-recommends libxml2-utils
       - run: cargo test --workspace --locked
 
+  fuzz-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: crates/obsr-buildrecipe
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+      - run: cargo clippy --manifest-path fuzz/Cargo.toml --locked -- -D warnings
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Run fuzz targets on stable without a sanitizer
+        shell: bash
+        run: |
+          for target in expr macro_expand prjconf rich_dep verscmp expand; do
+            mkdir -p "fuzz/corpus/$target"
+            cargo fuzz run --sanitizer none "$target" \
+              "fuzz/corpus/$target" "fuzz/regressions/$target" \
+              -- -max_total_time=60 -seed=1 -timeout=10 -rss_limit_mb=2048
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: failure()
+        with:
+          name: recipe-fuzz-inputs
+          path: crates/obsr-buildrecipe/fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 7
+
   arch:
     runs-on: ubuntu-24.04
     steps:

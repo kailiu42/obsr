@@ -1,0 +1,2 @@
+arches = ["noarch"]
+probe_macros = true

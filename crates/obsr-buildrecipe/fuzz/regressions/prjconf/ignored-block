@@ -1,0 +1,10 @@
+%if 0
+%ifarch ppc64le
+Macros:
+%literal %endif
+:Macros
+%endif
+%elifarch x86_64
+Preinstall: rpm
+%endif
+Substitute: old old= new

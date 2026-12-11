@@ -1,0 +1,5 @@
+main	enabled	--dosupplements--
+P:main.noarch-0/0/0: main = 1-1
+R:main.noarch-0/0/0: (virtual if enabled)
+P:tool.noarch-0/0/0: tool = 1-1 virtual = 1-1
+P:enabled.noarch-0/0/0: enabled = 1-1

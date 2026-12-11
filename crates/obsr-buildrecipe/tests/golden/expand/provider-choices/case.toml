@@ -1,0 +1,11 @@
+arches = ["noarch"]
+configs = ["config.conf"]
+requests = [
+    ["app"],
+    ["app", "extras"],
+    ["app", "extras", "--dorecommends--", "--dosupplements--"],
+    ["app", "rich-tool"],
+    ["(provider-b if extras)", "extras"],
+    ["app", "!provider-b"],
+    ["does-not-exist"],
+]

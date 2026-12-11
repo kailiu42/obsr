@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+oracle=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+if [[ -n ${OBS_BUILD_CHECKOUT:-} ]]; then
+    # Explicit local opt-in for golden generation without a container runtime.
+    # Do not enable in CI: Perl executes on the host in this mode.
+    upstream=$(cd -- "$OBS_BUILD_CHECKOUT" && pwd)
+    read -r tag commit < "$oracle/OBS_BUILD_REF"
+    if [[ $(git -C "$upstream" rev-parse "refs/tags/$tag^{commit}") != "$commit" ||
+          $(git -C "$upstream" rev-parse HEAD) != "$commit" ||
+          -n $(git -C "$upstream" status --porcelain --untracked-files=all) ]]; then
+        echo "OBS_BUILD_CHECKOUT must be an unchanged checkout of $tag ($commit)" >&2
+        exit 1
+    fi
+    if [[ ${1:-} == --build ]]; then
+        echo "Using explicit host Perl oracle ($tag)" >&2
+        exit
+    fi
+    [[ $# == 2 ]] || { echo "Usage: $0 KIND CASE_DIR" >&2; exit 2; }
+    python3 "$oracle/case-input.py" "$1" "$2" |
+        env -i "PATH=$PATH" LC_ALL=C PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0 \
+            perl -I "$upstream" "$oracle/dump.pl" "$1"
+    exit
+fi
+
+if [[ -n ${CONTAINER_RUNTIME:-} ]]; then
+    runtime=$CONTAINER_RUNTIME
+elif command -v docker >/dev/null; then
+    runtime=docker
+else
+    runtime=podman
+fi
+if [[ ${1:-} == --build ]]; then
+    idfile=$(mktemp)
+    trap 'rm -f -- "$idfile"' EXIT
+    rm -- "$idfile" # Some builders require that the path not exist yet.
+    "$runtime" build --iidfile "$idfile" --file "$oracle/Containerfile" "$oracle" >&2
+    cat -- "$idfile"
+    exit
+fi
+[[ $# == 2 ]] || { echo "Usage: $0 KIND CASE_DIR" >&2; exit 2; }
+image=${ORACLE_IMAGE:-$("$oracle/run.sh" --build)}
+[[ $image =~ ^(sha256:)?[a-f0-9]{64}$ ]] || { echo "Oracle image ID required" >&2; exit 2; }
+python3 "$oracle/case-input.py" "$1" "$2" |
+    timeout --foreground 45s "$runtime" run --rm --pull=never -i --network=none --read-only --cap-drop=ALL \
+        --security-opt=no-new-privileges --pids-limit=32 --memory=512m --cpus=1 \
+        --user 65534:65534 "$image" "$1"

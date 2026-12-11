@@ -1,0 +1,8 @@
+%define inner() "inner %#: %{?1} %{?2}"
+%define outer(f:) "outer %#: %{?1} %{?-f*}" %inner arg
+%outer -f flag foo bar
+%{?1}/%{!?1:outer restored}
+%define word classic
+%{expand:%%{word}}/%{defined:word}/%{undefined:missing}
+%[1 + %[2 * 3]]/%[7/2]/%[0 && %does_not_exist]
+%{shrink: a  b c }

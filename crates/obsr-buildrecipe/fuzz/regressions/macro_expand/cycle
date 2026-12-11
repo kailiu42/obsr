@@ -1,0 +1,4 @@
+%define left %{right}
+%define right %{left}
+%{left}
+%{expand:ok}

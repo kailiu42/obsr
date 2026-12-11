@@ -1,0 +1,7 @@
+arches = ["x86_64"]
+configs = ["config.conf"]
+requests = [
+    ["with-file"],
+    ["without-file"],
+    ["without-file", "provider"],
+]
