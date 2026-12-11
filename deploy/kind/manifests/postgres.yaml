@@ -1,0 +1,16 @@
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: obsr-pg
+  namespace: obsr-deps
+spec:
+  instances: 1
+  imageName: "@@POSTGRES_IMAGE@@"
+  enableSuperuserAccess: false
+  bootstrap:
+    initdb:
+      database: obsr
+      owner: obsr
+  storage:
+    storageClass: standard
+    size: 2Gi

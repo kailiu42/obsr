@@ -1,0 +1,37 @@
+global:
+  domain: obsr.localhost
+  trustedCA: obsr-dev-ca
+
+routing:
+  gateway:
+    parentRefs:
+      - name: obsr
+        namespace: kube-system
+        sectionName: obsr-web
+    grpcParentRefs:
+      - name: obsr
+        namespace: kube-system
+        sectionName: obsr-worker
+
+database:
+  existingSecret: obsr-pg-app
+  uriKey: fqdn-uri
+  tls:
+    caSecret: obsr-pg-ca
+
+redis:
+  existingSecret: obsr-valkey
+
+api:
+  config:
+    oidc:
+      issuer: https://id.obsr.localhost:8443/realms/obsr
+      web_client:
+        client_id: obsr-webui
+
+oidc:
+  existingSecret: obsr-oidc
+  clientSecretKey: client-secret
+
+migrations:
+  enabled: false

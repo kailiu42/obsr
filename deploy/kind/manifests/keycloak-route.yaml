@@ -1,0 +1,23 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: obsr-keycloak
+  namespace: obsr-deps
+spec:
+  parentRefs:
+    - name: obsr
+      namespace: kube-system
+      sectionName: obsr-web
+  hostnames:
+    - "id.@@DOMAIN@@"
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /realms/obsr
+        - path:
+            type: PathPrefix
+            value: /resources
+      backendRefs:
+        - name: obsr-keycloak
+          port: 8080

@@ -1,0 +1,155 @@
+suite: public routing
+templates:
+  - templates/routes.yaml
+release:
+  name: check
+  namespace: obsr
+tests:
+  - it: does not expose any component by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: sends API paths to the API Service through the HTTP listener
+    values: [../ci/gateway-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-api
+    asserts:
+      - isKind:
+          of: HTTPRoute
+      - equal:
+          path: spec.hostnames
+          value: [api.ci.example.test]
+      - equal:
+          path: spec.parentRefs
+          value:
+            - name: ci-edge
+              namespace: edge
+              sectionName: ci-http
+      - equal:
+          path: spec.rules[0]
+          value:
+            backendRefs:
+              - name: check-api
+                port: 8080
+            matches:
+              - path:
+                  type: PathPrefix
+                  value: /source
+              - path:
+                  type: PathPrefix
+                  value: /build
+            timeouts:
+              request: 35s
+
+  - it: sends the distinct worker host to the dispatcher through the gRPC listener
+    values: [../ci/gateway-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-worker
+    asserts:
+      - isKind:
+          of: GRPCRoute
+      - equal:
+          path: spec.hostnames
+          value: [worker.ci.example.test]
+      - equal:
+          path: spec.parentRefs
+          value:
+            - name: ci-worker-edge
+              namespace: edge
+              sectionName: ci-grpc
+      - equal:
+          path: spec.rules[0].backendRefs
+          value:
+            - name: check-dispatcher
+              port: 9090
+
+  - it: suppresses routes whose backend component is disabled
+    values: [../ci/gateway-values.yaml]
+    set:
+      dispatcher.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 2
+
+  - it: shares the API host with the UI catch-all in single layout
+    values: [../ci/gateway-values.yaml, ../ci/single-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-ui
+    asserts:
+      - equal:
+          path: spec.hostnames
+          value: [api.ci.example.test]
+      - equal:
+          path: spec.rules[0]
+          value:
+            matches:
+              - path:
+                  type: PathPrefix
+                  value: /
+            backendRefs:
+              - name: check-webui
+                port: 3000
+
+  - it: renders a controller-neutral Ingress for the generic preset
+    values: [../ci/gateway-values.yaml, ../ci/ingress-generic-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-api
+    asserts:
+      - isKind:
+          of: Ingress
+      - equal:
+          path: spec.ingressClassName
+          value: ci-ingress
+      - notExists:
+          path: metadata.annotations
+      - contains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /source
+            pathType: Prefix
+            backend:
+              service:
+                name: check-api
+                port:
+                  number: 8080
+
+  - it: puts Traefik worker traffic on the dedicated TLS entrypoint
+    values: [../ci/gateway-values.yaml, ../ci/ingress-traefik-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-worker
+    asserts:
+      - equal:
+          path: metadata.annotations["traefik.ingress.kubernetes.io/router.entrypoints"]
+          value: obsr-grpc
+      - equal:
+          path: metadata.annotations["traefik.ingress.kubernetes.io/router.tls"]
+          value: "true"
+      - equal:
+          path: spec.tls
+          value:
+            - hosts: [worker.ci.example.test]
+              secretName: ci-ingress-tls
+      - equal:
+          path: spec.rules[0].http.paths[0]
+          value:
+            path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: check-dispatcher
+                port:
+                  number: 9090
+
+  - it: rejects an HTTP and gRPC hostname collision
+    values: [../ci/gateway-values.yaml]
+    set:
+      routing.hosts.worker: api.ci.example.test
+    asserts:
+      - failedTemplate:
+          errorPattern: HTTP and gRPC routes must use distinct hostnames

@@ -1,0 +1,171 @@
+{
+  "realm": "obsr",
+  "enabled": true,
+  "sslRequired": "all",
+  "roles": {
+    "realm": [
+      { "name": "obsr-worker" }
+    ]
+  },
+  "groups": [
+    { "name": "obsr-admins" },
+    { "name": "obsr-users" },
+    { "name": "obsr-bots" }
+  ],
+  "clientScopes": [
+    {
+      "name": "obsr-token",
+      "protocol": "openid-connect",
+      "protocolMappers": [
+        {
+          "name": "obsr-api audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "obsr-api",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        },
+        {
+          "name": "OBSR groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "claim.name": "groups",
+            "full.path": "false",
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        },
+        {
+          "name": "OBSR realm roles",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "config": {
+            "claim.name": "roles",
+            "jsonType.label": "String",
+            "multivalued": "true",
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "obsr-webui",
+      "protocol": "openid-connect",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "${OBSR_WEBUI_SECRET}",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": [
+        "https://build.@@DOMAIN@@:8443/*",
+        "https://api.@@DOMAIN@@:8443/*"
+      ],
+      "webOrigins": [
+        "https://build.@@DOMAIN@@:8443",
+        "https://api.@@DOMAIN@@:8443"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      },
+      "defaultClientScopes": ["profile", "email", "obsr-token"]
+    },
+    {
+      "clientId": "obsr-osc",
+      "protocol": "openid-connect",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "attributes": {
+        "oauth2.device.authorization.grant.enabled": "true"
+      },
+      "defaultClientScopes": ["profile", "email", "obsr-token"]
+    },
+    {
+      "clientId": "obsr-worker-default",
+      "protocol": "openid-connect",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "${OBSR_WORKER_SECRET}",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "defaultClientScopes": ["obsr-token"]
+    },
+    {
+      "clientId": "obsr-ci",
+      "protocol": "openid-connect",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "${OBSR_CI_SECRET}",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "defaultClientScopes": ["obsr-token"]
+    }
+  ],
+  "users": [
+    {
+      "username": "admin",
+      "enabled": true,
+      "firstName": "OBSR",
+      "lastName": "Admin",
+      "email": "admin@example.test",
+      "emailVerified": true,
+      "credentials": [
+        { "type": "password", "value": "${OBSR_ADMIN_PASSWORD}" }
+      ],
+      "groups": ["/obsr-admins"]
+    },
+    {
+      "username": "alice",
+      "enabled": true,
+      "firstName": "Alice",
+      "lastName": "Developer",
+      "email": "alice@example.test",
+      "emailVerified": true,
+      "credentials": [
+        { "type": "password", "value": "${OBSR_ALICE_PASSWORD}" }
+      ],
+      "groups": ["/obsr-users"]
+    },
+    {
+      "username": "bob",
+      "enabled": true,
+      "firstName": "Bob",
+      "lastName": "Developer",
+      "email": "bob@example.test",
+      "emailVerified": true,
+      "credentials": [
+        { "type": "password", "value": "${OBSR_BOB_PASSWORD}" }
+      ],
+      "groups": ["/obsr-users"]
+    },
+    {
+      "username": "service-account-obsr-worker-default",
+      "enabled": true,
+      "serviceAccountClientId": "obsr-worker-default",
+      "realmRoles": ["obsr-worker"]
+    },
+    {
+      "username": "service-account-obsr-ci",
+      "enabled": true,
+      "serviceAccountClientId": "obsr-ci",
+      "groups": ["/obsr-bots"]
+    }
+  ]
+}

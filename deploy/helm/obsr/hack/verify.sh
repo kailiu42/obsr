@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+chart_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+tools_dir="${1:-${XDG_CACHE_HOME:-$HOME/.cache}/obsr/helm-check-tools}"
+if [[ ! -x "$tools_dir/bin/helm" || ! -x "$tools_dir/bin/kubeconform" || ! -x "$tools_dir/bin/shellcheck" ||
+      ! -d "$tools_dir/plugins/helm-unittest" || ! -r "$tools_dir/standard-install.yaml" ]]; then
+  printf 'Run %s/hack/install-check-tools.sh to populate %s first.\n' "$chart_dir" "$tools_dir" >&2
+  exit 1
+fi
+tools_dir=$(cd -- "$tools_dir" && pwd)
+helm="$tools_dir/bin/helm"
+export HELM_PLUGINS="$tools_dir/plugins"
+
+"$tools_dir/bin/shellcheck" -x -P SCRIPTDIR "$chart_dir"/hack/*.sh "$chart_dir"/../../kind/*.sh
+"$helm" unittest --strict "$chart_dir"
+
+tmp_dir=$(mktemp -d)
+trap 'rm -rf -- "$tmp_dir"' EXIT
+
+schema_error="$tmp_dir/schema-error"
+if "$helm" template check "$chart_dir" --set routing.mode=unsupported > "$schema_error" 2>&1; then
+  printf 'Helm accepted an unsupported routing.mode.\n' >&2
+  exit 1
+fi
+if ! grep -Fq "values don't meet the specifications of the schema" "$schema_error" ||
+   ! grep -Fq '/routing/mode' "$schema_error"; then
+  cat "$schema_error" >&2
+  exit 1
+fi
+
+# Use the schema of each served v1 route in the checksum-verified Gateway API CRDs.
+python3 - "$tools_dir/standard-install.yaml" > "$tmp_dir/gateway-crds.json" <<'PY'
+import json
+import sys
+
+import yaml
+
+with open(sys.argv[1], encoding="utf-8") as bundle:
+    for crd in yaml.safe_load_all(bundle):
+        print(json.dumps(crd))
+PY
+
+gateway_group=gateway.networking.k8s.io
+mkdir -p "$tmp_dir/schemas/$gateway_group"
+for kind in HTTPRoute GRPCRoute; do
+  jq --exit-status --arg group "$gateway_group" --arg kind "$kind" '
+    select(.kind == "CustomResourceDefinition" and .spec.group == $group and .spec.names.kind == $kind)
+    | .spec.versions[]
+    | select(.name == "v1" and .served)
+    | .schema.openAPIV3Schema
+    | walk(if type == "object" and has("properties") and
+              (has("additionalProperties") | not) and (.["x-kubernetes-preserve-unknown-fields"] != true)
+           then .additionalProperties = false else . end)
+  ' "$tmp_dir/gateway-crds.json" > "$tmp_dir/schemas/$gateway_group/${kind,,}_v1.json"
+done
+
+gateway_schemas="$tmp_dir/schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
+kubernetes_schemas='https://raw.githubusercontent.com/yannh/kubernetes-json-schema/8f3a9bddccbbf525cf0ec3580f752659011e1fa8/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json'
+fixtures="$chart_dir/ci"
+gateway_values=(--values "$fixtures/gateway-values.yaml")
+
+render_case() {
+  local version=$1 render_dir=$2 name=$3
+  shift 3
+  printf '\n==> Helm %s (Kubernetes %s)\n' "$name" "$version"
+  "$helm" lint --strict "$chart_dir" --namespace obsr --kube-version "$version" "$@"
+  "$helm" template check "$chart_dir" --namespace obsr --kube-version "$version" "$@" \
+    > "$render_dir/$name.yaml"
+}
+
+for version in 1.34.0 1.37.0; do
+  render_dir="$tmp_dir/$version"
+  mkdir -p "$render_dir"
+  render_case "$version" "$render_dir" default
+  render_case "$version" "$render_dir" gateway "${gateway_values[@]}"
+  render_case "$version" "$render_dir" ingress-generic "${gateway_values[@]}" --values "$fixtures/ingress-generic-values.yaml"
+  render_case "$version" "$render_dir" ingress-traefik "${gateway_values[@]}" --values "$fixtures/ingress-traefik-values.yaml"
+  render_case "$version" "$render_dir" single "${gateway_values[@]}" --values "$fixtures/single-values.yaml"
+  render_case "$version" "$render_dir" networkpolicy-off "${gateway_values[@]}" --values "$fixtures/networkpolicy-off-values.yaml"
+  render_case "$version" "$render_dir" dev --values "$chart_dir/../../kind/values-dev.yaml"
+
+  printf '\n==> kubeconform (Kubernetes %s)\n' "$version"
+  "$tools_dir/bin/kubeconform" -strict -summary -kubernetes-version "$version" \
+    -schema-location "$gateway_schemas" -schema-location "$kubernetes_schemas" "$render_dir"
+done

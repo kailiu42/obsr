@@ -1,0 +1,6 @@
+routing:
+  mode: ingress
+  ingress:
+    preset: traefik
+    className: traefik
+    tlsSecret: ci-ingress-tls

@@ -1,0 +1,104 @@
+fullnameOverride: ""
+
+global:
+  domain: ""
+  image:
+    registry: ghcr.io/kailiu42
+  # Existing ConfigMap in the release namespace, with key ca.crt.
+  trustedCA: ""
+  # Only non-secret settings accepted by every consuming OBSR role belong here.
+  config: {}
+
+# Existing Secret references resolve in the release namespace. Values under
+# each dependency's config map are defaults for roles that use that dependency.
+# Use global.config or a role's config to override these runtime mappings.
+database:
+  existingSecret: ""
+  uriKey: uri
+  config:
+    database:
+      url_file: /etc/obsr/secrets/database/uri
+  tls:
+    caSecret: ""
+    caKey: ca.crt
+    config:
+      database:
+        ssl_mode: verify-full
+        ssl_root_cert_file: /etc/obsr/secrets/database-ca/ca.crt
+redis:
+  existingSecret: ""
+  uriKey: uri
+  config:
+    redis:
+      url_file: /etc/obsr/secrets/redis/uri
+oidc:
+  existingSecret: ""
+  clientSecretKey: client-secret
+  config:
+    oidc:
+      web_client:
+        client_secret_file: /etc/obsr/secrets/oidc/client-secret
+
+migrations:
+  enabled: true
+  image: {}
+  config: {}
+  resources: {}
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 86400
+
+routing:
+  mode: gateway
+  layout: split
+  hosts: {}
+  gateway:
+    parentRefs:
+      - name: obsr
+        sectionName: obsr-web
+    grpcParentRefs:
+      - name: obsr
+        sectionName: obsr-worker
+  ingress:
+    preset: generic
+    className: ""
+    tlsSecret: ""
+  routes: {}
+
+networkPolicy:
+  enabled: true
+  gatewayFrom:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: kube-system
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: rke2-traefik
+        app.kubernetes.io/instance: rke2-traefik-kube-system
+  # Set a specific peer before enabling a component's metrics ingress.
+  metricsFrom: {}
+  egress:
+    enabled: false
+  # Per component: components (source names), gateway, metrics, ports (TCP
+  # destination ports for component/Gateway traffic), and native egress rules.
+  allow: {}
+
+api:
+  enabled: false
+webui:
+  enabled: false
+srcstore:
+  enabled: false
+repostore:
+  enabled: false
+scheduler:
+  enabled: false
+dispatcher:
+  enabled: false
+signer:
+  enabled: false
+publisher:
+  enabled: false
+worker:
+  enabled: false
+serviceRunner:
+  enabled: false

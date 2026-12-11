@@ -1,0 +1,7 @@
+apiVersion: v2
+name: obsr
+description: Deployment chart for OBSR, the Rust rewrite of openSUSE Build Service
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.34.0-0"

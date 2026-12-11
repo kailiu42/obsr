@@ -1,0 +1,91 @@
+suite: networking isolation
+templates:
+  - templates/networkpolicy.yaml
+release:
+  name: check
+  namespace: obsr
+tests:
+  - it: denies unapproved ingress for release pods without cutting off their egress
+    documentSelector:
+      path: metadata.name
+      value: check-default-deny
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: spec.podSelector.matchLabels
+          value:
+            app.kubernetes.io/instance: check
+            app.kubernetes.io/part-of: obsr
+      - equal:
+          path: spec.policyTypes
+          value: [Ingress]
+      - isNullOrEmpty:
+          path: spec.ingress
+
+  - it: permits Gateway and metrics traffic only from their respective peers and ports
+    values: [../ci/gateway-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-api
+    asserts:
+      - equal:
+          path: spec.podSelector.matchLabels["app.kubernetes.io/component"]
+          value: api
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: edge
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: ci-gateway
+                      app.kubernetes.io/instance: ci-edge
+              ports:
+                - protocol: TCP
+                  port: 8080
+            - from:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: monitoring
+                  podSelector:
+                    matchLabels:
+                      app: ci-scraper
+              ports:
+                - protocol: TCP
+                  port: 9464
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - ipBlock:
+                    cidr: 192.0.2.0/24
+              ports:
+                - protocol: TCP
+                  port: 443
+
+  - it: does not block an upgrade migration with policies from the previous release
+    values: [../ci/gateway-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-default-deny-egress
+    asserts:
+      - contains:
+          path: spec.podSelector.matchExpressions
+          content:
+            key: app.kubernetes.io/component
+            operator: NotIn
+            values: [migrate]
+      - equal:
+          path: spec.policyTypes
+          value: [Egress]
+      - isNullOrEmpty:
+          path: spec.egress
+
+  - it: does not enforce any policy when disabled, even with rules configured
+    values: [../ci/gateway-values.yaml, ../ci/networkpolicy-off-values.yaml]
+    asserts:
+      - hasDocuments:
+          count: 0

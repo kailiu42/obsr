@@ -11,7 +11,8 @@ not available to deploy yet.
   compatibility test crates.
 - `xtask/`: development tools, including the dependency boundary check.
 - `webui/`: Web UI.
-- `deploy/helm/obsr/`: Helm chart.
+- [`deploy/helm/obsr/`](deploy/helm/obsr/): Helm chart.
+- [`deploy/kind/`](deploy/kind/): local Kubernetes development environment.
 
 With [rustup](https://rustup.rs/), run `cargo build --workspace --locked` and
 `cargo test --workspace --locked`. See [CONTRIBUTING.md](CONTRIBUTING.md) for

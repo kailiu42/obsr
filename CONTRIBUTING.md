@@ -47,6 +47,18 @@ cargo deny --locked check
 Install `cargo-deny` 0.22.3 for the same dependency checks as CI. Report
 verification results in the PR; CI also checks commit sign-offs.
 
+For changes under `deploy/`, install Python 3 with PyYAML and `jq`, then run:
+
+```sh
+bash deploy/helm/obsr/hack/install-check-tools.sh
+bash deploy/helm/obsr/hack/verify.sh
+```
+
+Use `deploy/helm/obsr/templates/<component>/` for component resources. Keep
+the values schema and the render matrix in step with any new values.
+Run the [kind smoke checks](deploy/kind/) separately; the PR CI job does not
+start a cluster.
+
 ## Observability
 
 Initialize stderr logging once per process through `obsr-telemetry`. Explicit

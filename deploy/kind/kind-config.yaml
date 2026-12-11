@@ -1,0 +1,15 @@
+apiVersion: kind.x-k8s.io/v1alpha4
+kind: Cluster
+networking:
+  apiServerAddress: 127.0.0.1
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: 8443
+        hostPort: 8443
+        listenAddress: 127.0.0.1
+        protocol: TCP
+      - containerPort: 9443
+        hostPort: 9443
+        listenAddress: 127.0.0.1
+        protocol: TCP

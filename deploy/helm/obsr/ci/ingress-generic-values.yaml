@@ -1,0 +1,5 @@
+routing:
+  mode: ingress
+  ingress:
+    preset: generic
+    className: ci-ingress

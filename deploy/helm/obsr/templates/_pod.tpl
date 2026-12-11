@@ -1,0 +1,157 @@
+{{/*
+Pod/config helpers accept root, component, and a dependencies list (database,
+redis, oidc) chosen by the role. For component=migrate the runtime role is admin.
+*/}}
+{{- define "obsr.podSecurity" -}}
+automountServiceAccountToken: false
+securityContext:
+  runAsNonRoot: true
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+{{- end -}}
+
+{{- define "obsr.containerSecurity" -}}
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+{{- end -}}
+
+{{- define "obsr.adminPort" -}}9464{{- end -}}
+
+{{- define "obsr.adminContainerPort" -}}
+- name: admin
+  containerPort: {{ include "obsr.adminPort" . }}
+  protocol: TCP
+{{- end -}}
+
+{{- define "obsr.adminProbes" -}}
+livenessProbe:
+  httpGet:
+    path: /livez
+    port: admin
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: admin
+{{- end -}}
+
+{{- define "obsr.configFilename" -}}
+{{- if eq .component "migrate" -}}admin.yaml
+{{- else -}}{{ include "obsr.componentName" . }}.yaml
+{{- end -}}
+{{- end -}}
+
+{{- define "obsr.configName" -}}
+{{- include "obsr.suffixedName" (dict "root" .root "suffix" (printf "%s-config" (include "obsr.componentName" .))) -}}
+{{- end -}}
+
+{{- define "obsr.configData" -}}
+{{- $config := dict -}}
+{{- range $dependency := .dependencies -}}
+  {{- $values := get $.root.Values $dependency -}}
+  {{- if $values.existingSecret -}}
+    {{- $config = mustMergeOverwrite $config (deepCopy $values.config) -}}
+  {{- end -}}
+  {{- if and (eq $dependency "database") $values.tls.caSecret -}}
+    {{- $config = mustMergeOverwrite $config (deepCopy $values.tls.config) -}}
+  {{- end -}}
+{{- end -}}
+{{- $values := get .root.Values (include "obsr.valuesKey" .) | default dict -}}
+{{- mustMergeOverwrite $config (deepCopy .root.Values.global.config) ($values.config | default dict) | toYaml -}}
+{{- end -}}
+
+{{- define "obsr.configMap" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "obsr.configName" . }}
+  labels:
+    {{- include "obsr.labels" . | nindent 4 }}
+  {{- with .annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  {{ include "obsr.configFilename" . }}: |
+    {{- include "obsr.configData" . | nindent 4 }}
+{{- end -}}
+
+{{- define "obsr.podAnnotations" -}}
+{{- $values := get .root.Values (include "obsr.valuesKey" .) | default dict -}}
+{{- $annotations := deepCopy ($values.podAnnotations | default dict) -}}
+{{- $_ := set $annotations "checksum/config" (include "obsr.configData" . | sha256sum) -}}
+{{- toYaml $annotations -}}
+{{- end -}}
+
+{{/*
+Projection keys are normalized so operators can use Secrets with different
+key names without changing the in-container paths or the runtime mappings.
+*/}}
+{{- define "obsr.secretFiles" -}}
+{{- $refs := dict -}}
+{{- $dependencies := default list .dependencies -}}
+{{- $values := .root.Values -}}
+{{- if has "database" $dependencies -}}
+  {{- with $values.database -}}
+    {{- if .existingSecret -}}
+      {{- $_ := set $refs "database" (dict "name" .existingSecret "key" .uriKey "file" "uri") -}}
+    {{- end -}}
+    {{- if .tls.caSecret -}}
+      {{- $_ := set $refs "database-ca" (dict "name" .tls.caSecret "key" .tls.caKey "file" "ca.crt") -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (has "redis" $dependencies) $values.redis.existingSecret -}}
+  {{- $_ := set $refs "redis" (dict "name" $values.redis.existingSecret "key" $values.redis.uriKey "file" "uri") -}}
+{{- end -}}
+{{- if and (has "oidc" $dependencies) $values.oidc.existingSecret -}}
+  {{- $_ := set $refs "oidc" (dict "name" $values.oidc.existingSecret "key" $values.oidc.clientSecretKey "file" "client-secret") -}}
+{{- end -}}
+{{- toYaml $refs -}}
+{{- end -}}
+
+{{- define "obsr.volumeMounts" -}}
+volumeMounts:
+  - name: config
+    mountPath: /etc/obsr/{{ include "obsr.configFilename" . }}
+    subPath: {{ include "obsr.configFilename" . }}
+    readOnly: true
+  {{- range $type, $_ := include "obsr.secretFiles" . | fromYaml }}
+  - name: {{ $type }}
+    mountPath: /etc/obsr/secrets/{{ $type }}
+    readOnly: true
+  {{- end }}
+  {{- if and (ne .component "migrate") .root.Values.global.trustedCA }}
+  - name: trusted-ca
+    mountPath: /etc/obsr/ca
+    readOnly: true
+  {{- end }}
+{{- end -}}
+
+{{- define "obsr.volumes" -}}
+volumes:
+  - name: config
+    configMap:
+      name: {{ include "obsr.configName" . }}
+  {{- range $type, $ref := include "obsr.secretFiles" . | fromYaml }}
+  - name: {{ $type }}
+    secret:
+      secretName: {{ $ref.name | quote }}
+      defaultMode: 288 # 0440: root and the pod's fsGroup
+      items:
+        - key: {{ $ref.key | quote }}
+          path: {{ $ref.file }}
+  {{- end }}
+  {{- if and (ne .component "migrate") .root.Values.global.trustedCA }}
+  - name: trusted-ca
+    configMap:
+      name: {{ .root.Values.global.trustedCA | quote }}
+      items:
+        - key: ca.crt
+          path: ca.crt
+  {{- end }}
+{{- end -}}
+

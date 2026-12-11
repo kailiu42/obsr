@@ -1,0 +1,57 @@
+nameOverride: rke2-traefik
+versionOverride: v3.8.1
+
+deployment:
+  kind: DaemonSet
+
+tolerations:
+  - key: node-role.kubernetes.io/control-plane
+    operator: Exists
+    effect: NoSchedule
+
+ingressClass:
+  enabled: false
+
+gatewayClass:
+  enabled: false
+
+gateway:
+  enabled: false
+
+providers:
+  kubernetesCRD:
+    enabled: false
+  kubernetesIngress:
+    enabled: false
+  kubernetesGateway:
+    enabled: true
+    gatewayClass: obsr
+    statusAddress:
+      ip: "127.0.0.1"
+      service:
+        enabled: false
+
+api:
+  dashboard: false
+
+ports:
+  web:
+    enabled: false
+  websecure:
+    asDefault: true
+    hostPort: 8443
+    exposedPort: 8443
+  obsr-grpc:
+    port: 9443
+    hostPort: 9443
+    exposedPort: 9443
+    protocol: TCP
+    expose:
+      default: true
+    transport:
+      respondingTimeouts:
+        readTimeout: "0"
+
+service:
+  spec:
+    type: ClusterIP
