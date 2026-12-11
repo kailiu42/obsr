@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, num::NonZeroU64, path::PathBuf};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -6,7 +6,11 @@ use url::Url;
 
 use crate::{
     Component, ComponentConfig, Validate, ValidationIssues,
-    sections::{DatabaseConfig, Duration, LogConfig, ProbesConfig, validate_http_endpoint},
+    sections::{
+        CapabilityPublicKeyConfig, DatabaseConfig, Duration, LogConfig, ProbesConfig,
+        ServiceAuthConfig, names, validate_base_url, validate_capability_keys,
+        validate_http_endpoint,
+    },
 };
 
 /// Configuration for a source storage shard.
@@ -68,30 +72,64 @@ impl Validate for RepostoreConfig {
     }
 }
 
-/// Bind address and local filesystem settings for a storage shard.
+/// Routing, local filesystem, and authentication settings for a storage shard.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct StorageConfig {
     /// Address for storage requests.
     pub listen: SocketAddr,
-    /// Shard identifier used by storage routing.
-    pub shard: u32,
+    /// Stable shard name used by storage routing and registration.
+    #[schemars(pattern(names::DNS_LABEL_PATTERN))]
+    pub shard: String,
+    /// Base URL advertised to in-cluster callers.
+    pub internal_url: Url,
+    /// Gateway base URL advertised to workers.
+    pub external_url: Url,
+    /// Whether this is the default shard for its storage kind.
+    #[serde(default)]
+    pub default_shard: bool,
     /// Directory on the shard's persistent volume.
     pub data_dir: PathBuf,
     /// Time that unreferenced objects remain eligible for recovery before GC.
     #[serde(default = "min_gc_grace")]
     pub gc_grace: Duration,
+    /// Maximum size of a single object in bytes.
+    #[serde(default = "default_max_object_bytes")]
+    pub max_object_bytes: NonZeroU64,
+    /// Number of bytes to keep free on the shard's volume.
+    #[serde(default = "default_reserve_free_bytes")]
+    pub reserve_free_bytes: u64,
+    /// Worker capability verification keys; an empty list authorizes no workers.
+    #[serde(default)]
+    pub capability_keys: Vec<CapabilityPublicKeyConfig>,
+    /// Identity verification settings for in-cluster callers.
+    pub service_auth: ServiceAuthConfig,
 }
 
 impl Validate for StorageConfig {
     fn validate(&self, issues: &mut ValidationIssues) {
+        if !names::is_dns_label(&self.shard) {
+            issues.add("storage.shard", "must be a lowercase DNS label");
+        }
+        validate_base_url(&self.internal_url, "storage.internal_url", false, issues);
+        validate_base_url(&self.external_url, "storage.external_url", false, issues);
         if self.gc_grace < min_gc_grace() {
             issues.add("storage.gc_grace", "must be at least 24h");
         }
+        validate_capability_keys(&self.capability_keys, "storage.capability_keys", issues);
+        self.service_auth.validate("storage.service_auth", issues);
     }
 }
 
 fn min_gc_grace() -> Duration {
     Duration::from_secs(24 * 60 * 60)
+}
+
+const fn default_max_object_bytes() -> NonZeroU64 {
+    NonZeroU64::new(64 * 1024 * 1024 * 1024).expect("64 GiB is nonzero")
+}
+
+const fn default_reserve_free_bytes() -> u64 {
+    1024 * 1024 * 1024
 }

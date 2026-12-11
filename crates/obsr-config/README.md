@@ -94,6 +94,67 @@ bundle, set `redis.tls_ca_cert_file` with a `rediss://` or `valkeys://` URL.
 Mount the bundle where the client can read it. Override the connection URL
 and CA path with `OBSR__REDIS__URL` and `OBSR__REDIS__TLS_CA_CERT_FILE`.
 
+## Storage shards
+
+[`srcstore`](samples/srcstore.yaml) and [`repostore`](samples/repostore.yaml)
+share the `storage` settings. `storage.listen` is the required bind address,
+and `storage.data_dir` is the required directory on the persistent volume.
+`repostore` also requires the top-level `signer_endpoint` for artifact signing.
+
+- `storage.shard` is a required, stable name. Use a YAML string containing one
+  DNS label (1–63 lowercase ASCII letters, digits, or hyphens, starting and
+  ending with a letter or digit). Changing the name registers a new database
+  row rather than renaming the existing shard.
+- `storage.internal_url` is the required base URL for in-cluster callers
+  (typically a Kubernetes Service). `storage.external_url` is the required
+  base URL for workers (typically a Gateway). Both must use `http://` or
+  `https://`, end with `/`, and omit credentials, queries, and fragments.
+- `storage.default_shard` defaults to `false`. Set it to `true` on exactly one
+  shard of each kind: one `srcstore` and one `repostore`. Ensuring there is
+  exactly one default per kind is the deployment's responsibility.
+- `storage.max_object_bytes` is a positive size limit per object in bytes
+  (default 64 GiB). `storage.reserve_free_bytes` is the amount of free space
+  to keep on the storage volume in bytes (default 1 GiB).
+- `storage.gc_grace` is the time unreferenced objects remain recoverable before
+  garbage collection. It defaults to `24h` and must be at least `24h`.
+
+### Worker capability keys
+
+`storage.capability_keys` lists the public keys used to verify worker
+capabilities. Each entry needs a unique `kid` of 1–64 ASCII letters, digits,
+underscores, or hyphens, and a nonempty `public_key_file` path to the
+dispatcher's Ed25519 SubjectPublicKeyInfo (SPKI) PEM (`BEGIN PUBLIC KEY`).
+An omitted or empty list rejects all worker requests.
+
+### Service account authentication
+
+`storage.service_auth` is required. Its `audience` defaults to `obsr-storage`.
+Set `allowed_service_accounts` to a nonempty list of explicit
+`system:serviceaccount:<namespace>:<name>` identities. The namespace must be
+a DNS label and the name a DNS subdomain; wildcards are not accepted.
+
+TokenReview uses `storage.service_auth.token_review`. If the block or any of
+its fields is omitted, the in-cluster defaults apply:
+
+| Field | Default |
+| --- | --- |
+| `api_server` | `https://kubernetes.default.svc/` |
+| `ca_file` | `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` |
+| `token_file` | `/var/run/secrets/kubernetes.io/serviceaccount/token` |
+
+The API server URL must use HTTPS, end with `/`, and omit credentials,
+queries, and fragments. The CA file verifies the API server certificate, and
+the token file authenticates the storage service's TokenReview calls.
+`storage.service_auth.cache_ttl` defaults to `5m`; use `0s` to disable caching.
+The maximum is `10m`.
+
+To replace the service account list through the environment, quote each
+identity inside a YAML flow array:
+
+```sh
+export OBSR__STORAGE__SERVICE_AUTH__ALLOWED_SERVICE_ACCOUNTS='["system:serviceaccount:obsr:obsr-api", "system:serviceaccount:obsr:obsr-publisher"]'
+```
+
 ## Validation and schemas
 
 ```sh

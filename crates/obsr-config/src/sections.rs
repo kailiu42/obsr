@@ -1,13 +1,17 @@
 //! Shared configuration sections for deployed services.
 
+mod capability;
 mod database;
 mod log;
+pub(crate) mod names;
 mod oidc;
 mod probes;
 mod public;
 mod redis;
+mod service_auth;
 
 pub use crate::duration::Duration;
+pub use capability::CapabilityPublicKeyConfig;
 pub use database::{DatabaseConfig, DatabaseSslMode};
 pub use log::{LogConfig, LogFormat};
 pub use oidc::{
@@ -17,8 +21,10 @@ pub use oidc::{
 pub use probes::ProbesConfig;
 pub use public::{DomainMode, PublicConfig};
 pub use redis::RedisConfig;
+pub use service_auth::{ServiceAuthConfig, TokenReviewConfig};
 
-pub(crate) use public::validate_http_endpoint;
+pub(crate) use capability::validate_capability_keys;
+pub(crate) use public::{validate_base_url, validate_http_endpoint};
 
 fn has_password_parameter(url: &url::Url) -> bool {
     url.query_pairs().any(|(key, _)| {
