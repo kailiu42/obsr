@@ -1,0 +1,17 @@
+# obs-build 20261204 (a1d70618b41ab5bc2f31985ae20d9af106060745), GPL-2.0-only OR GPL-3.0-only
+# Source: t/recommendsforchoices.t; repository, configurations, then expected results.
+P: a = 1-1
+R: p
+P: b = 1-1 p
+P: c = 1-1 p
+P: d = 1-1
+r: b
+P: e = 1-1
+r: c
+---
+
+---
+0	error	a	have choice for p needed by a: b c
+0	ok	a ; d	a ; b ; d
+0	ok	a ; e	a ; c ; e
+0	error	a ; d ; e	have choice for p needed by a: b c

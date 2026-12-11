@@ -1,0 +1,51 @@
+# obs-build 20261204 (a1d70618b41ab5bc2f31985ae20d9af106060745), GPL-2.0-only OR GPL-3.0-only
+# Source: t/conflicts.t; repository, configurations, then expected results.
+P: a = 1-1
+R: p
+P: b = 1-1 p
+P: c = 1-1 p
+P: d = 1-1
+C: b
+P: e = 1-1
+C: c
+P: f = 1-1
+C: p
+P: g = 1-1
+C: b c
+P: h = 1-1
+R: f
+P: i = 1-1
+P: j = 1-1
+P: k = 1-1
+R: j
+P: l = 1-1
+R: b d
+P: m = 1-1
+C: m
+P: x = 1-1
+P: y = 1-1
+R: x
+P: z = 1-1 z1
+P: z2 = 1-1 z
+P: z3 = 1-1
+P: z4 = 1-1 z3
+---
+Conflict: i:j ; Conflict: x ; Conflict: z3
+---
+0	error	a	have choice for p needed by a: b c
+0	ok	a ; d	a ; c ; d
+0	ok	a ; e	a ; b ; e
+0	error	a ; d ; e	(provider b is in conflict with d) ; (provider c is in conflict with e) ; conflict for providers of p needed by a
+0	error	a ; f	(provider b is in conflict with f) ; (provider c is in conflict with f) ; conflict for providers of p needed by a
+0	error	b ; f	f conflicts with b
+0	error	b ; h	(provider f conflicts with b) ; conflict for providers of f needed by h
+0	error	i ; !i	i is in conflict
+0	error	k ; !j	(provider j is in conflict) ; conflict for providers of j needed by k
+0	error	i ; j	i conflicts with j ; j conflicts with i
+0	error	i ; k	(provider j is in conflict with i) ; conflict for providers of j needed by k
+0	error	l	d conflicts with b
+0	ok	m	m
+0	error	x	x is in conflict
+0	error	y	(provider x is in conflict) ; conflict for providers of x needed by y
+0	ok	z ; !z1	z2
+0	ok	z3	z4

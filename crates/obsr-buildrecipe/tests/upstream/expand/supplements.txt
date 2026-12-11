@@ -1,0 +1,32 @@
+# obs-build 20261204 (a1d70618b41ab5bc2f31985ae20d9af106060745), GPL-2.0-only OR GPL-3.0-only
+# Source: t/supplements.t; repository, configurations, then expected results.
+P: a = 1-1
+P: a1 = 1-1
+P: b = 1-1 p
+s: a a1
+P: c = 1-1 p
+C: b
+s: a1
+P: d = 1-1
+C: c
+P: e = 1-1
+P: x = 1-1
+R: y
+P: y1 = 1-1 y
+P: y2 = 1-1 y
+s: e
+P: f = 1-1
+s: (a and d)
+P: n1 = 1-1
+P: n2 = 1-1
+s: (n1 unless (n3 if foo))
+---
+Expandflags: dosupplements
+---
+0	ok	a	a ; b
+0	error	a1	c conflicts with b
+0	ok	a1 ; d	a1 ; b ; d
+0	error	x	have choice for y needed by x: y1 y2
+0	ok	x ; e	e ; x ; y2
+0	ok	a ; d	a ; b ; d ; f
+0	ok	n1	n1

@@ -1,0 +1,28 @@
+# obs-build 20261204 (a1d70618b41ab5bc2f31985ae20d9af106060745), GPL-2.0-only OR GPL-3.0-only
+# Source: t/obsoletes.t; repository, configurations, then expected results.
+P: a = 1-1
+R: p
+P: b = 1-1 p
+P: c = 1-1 p
+P: d = 1-1
+O: b
+P: e = 1-1
+O: c
+P: f = 1-1
+O: p
+P: g = 1-1
+O: b c
+P: h = 1-1
+R: b d
+---
+
+---
+0	error	a	have choice for p needed by a: b c
+0	ok	a ; d	a ; c ; d
+0	ok	a ; e	a ; b ; e
+0	error	a ; d ; e	(provider b is obsoleted by d) ; (provider c is obsoleted by e) ; conflict for providers of p needed by a
+0	error	a ; f	have choice for p needed by a: b c
+0	error	b ; d	d obsoletes b
+0	error	h	d obsoletes b
+0	error	h ; d	(provider b is obsoleted by d) ; conflict for providers of b needed by h
+0	error	h ; b	(provider d obsoletes b) ; conflict for providers of d needed by h

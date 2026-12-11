@@ -1,0 +1,47 @@
+# obs-build 20261204 (a1d70618b41ab5bc2f31985ae20d9af106060745), GPL-2.0-only OR GPL-3.0-only
+# Source: t/requires.t; repository, configurations, then expected results.
+P: a = 1-1
+R: b
+P: b = 1-1
+P: c = 1-1
+R: p
+P: d = 1-1 p
+P: e = 1-1 p
+P: f = 1-1
+R: n
+P: ign2 = 1-1
+R: ign1
+P: ign3 = 1-1
+R: ign4
+P: ign5 = 1-1 ign4
+P: ign6 = 1-1
+R: ign7
+P: ign8 = 1-1
+R: ign7
+P: g = 1-1 h
+P: h = 1-1
+---
+Ignore: ign1 ign5 ign6:ign7
+Prefer: d
+Prefer: -d
+---
+0	ok		
+0	error	n	nothing provides n
+0	error	f	nothing provides n needed by f
+0	ok	a	a ; b
+0	error	c	have choice for p needed by c: d e
+1	ok	c	c ; d
+2	ok	c	c ; e
+0	error	ign1	nothing provides ign1
+0	ok	ign2	ign2
+0	ok	ign3	ign3
+0	ok	ign6	ign6
+0	error	ign8	nothing provides ign7 needed by ign8
+0	ok	ign2 ; -ign2	ign2
+0	ok	ign8 ; -ign7	ign8
+1	ok	ign5 ; -ign5	ign5
+1	ok	ign4 ; -ign5	ign5
+0	ok	ign5	ign5
+0	ok	ign4	ign5
+0	ok	h	h
+0	error	--directdepsend-- ; h	have choice for h: g h

@@ -1,0 +1,20 @@
+# obs-build 20261204 (a1d70618b41ab5bc2f31985ae20d9af106060745), GPL-2.0-only OR GPL-3.0-only
+# Source: t/recommends.t; repository, configurations, then expected results.
+P: a = 1-1
+r: b
+P: a1 = 1-1
+r: p
+P: a2 = 1-1
+r: (b or c)
+P: a3 = 1-1
+r: (b if c)
+P: b = 1-1 p
+P: c = 1-1 p
+---
+Expandflags: dorecommends
+---
+0	ok	a	a ; b
+0	error	a1	have choice for p needed by a1: b c
+0	error	a2	have choice for (b or c) needed by a2: b c
+0	ok	a3	a3
+0	ok	a3 ; c	a3 ; b ; c

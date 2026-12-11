@@ -1,0 +1,13 @@
+# obs-build 20261204 (a1d70618b41ab5bc2f31985ae20d9af106060745), GPL-2.0-only OR GPL-3.0-only
+# Source: t/determinism.t; repository, configurations, then expected results.
+P: a = 1-1
+R: b c
+P: b1 = 1-1 b
+C: c1
+P: b2 = 1-1 b
+P: c1 = 1-1 c
+P: c2 = 1-1 c
+---
+Prefer: b1 c1
+---
+0	error	a	b1 conflicts with c1

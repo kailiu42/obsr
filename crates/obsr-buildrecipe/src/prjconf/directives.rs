@@ -1,0 +1,506 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
+
+use bstr::BString;
+
+use super::{BuildConfig, FlagValue, default_substitute, define_macro, trim_space_start, truthy};
+use crate::macros::{MacroTable, add_raw_macros};
+use crate::perl::{lc_ascii, split_ws, unify};
+use crate::preprocess::{Diagnostic, LineKind, Mode, Preprocessor};
+
+// Standard architecture definitions used by obs-build 20261204 (Build.pm).
+const STANDARD_MACROS: &[u8] = b"
+%define nil
+%define ix86    i386 i486 i586 i686 pentium3 pentium4 athlon geode
+%define x86_64  x86_64 x86_64_v2 x86_64_v3 x86_64_v4 amd64 em64t
+%define arm32   armv3l armv4b armv4l armv4tl armv5tl armv5tel armv5tejl armv6l armv6hl armv7l armv7hl armv7hnl armv8l armv8hl armv8hnl armv8hcnl
+%define arm     %{arm32}
+%define arml    armv3l armv4l armv5l armv5tel armv6l armv6hl armv7l armv7hl armv7hnl
+%define armb    armv4b armv5b armv5teb
+%define arm64   aarch64
+%define mips32  mips mipsel mipsr6 mipsr6el
+%define mips64  mips64 mips64el mips64r6 mips64r6el
+%define mipseb  mips mipsr6 mips64 mips64r6
+%define mipsel  mipsel mipsr6el mips64el mips64r6el
+%define mips    %{mips32} %{mips64}
+%define loongarch64 loongarch64
+%define sparc   sparc sparcv8 sparcv9 sparcv9v sparc64 sparc64v
+%define alpha   alpha alphaev56 alphaev6 alphaev67
+%define power64 ppc64 ppc64p7 ppc64le
+%define riscv32 riscv32
+%define riscv64 riscv64
+%define riscv128 riscv128
+%define riscv   %{riscv32} %{riscv64} %{riscv128}";
+
+/// Parses an in-memory project config, retaining compatibility diagnostics.
+///
+/// Only the standard architecture macros are available initially. `DistMacro:`,
+/// `Target:` and `Macros:` contribute to the returned recipe macros, not to
+/// preprocessing the config itself.
+#[must_use]
+pub fn read_config(arch: &[u8], config: &[u8]) -> BuildConfig {
+    let mut result = initial_config(arch);
+    if !config.is_empty() {
+        read_directives(&mut result, config);
+    }
+    finalize(&mut result);
+    result
+}
+
+fn read_directives(result: &mut BuildConfig, config: &[u8]) {
+    let macros = MacroTable::from_definitions(&result.macros);
+    let mut lines = Preprocessor::new(config, macros, Mode::Config);
+    let mut seen_directive = false;
+    for line in lines.by_ref() {
+        if let LineKind::Active(expanded) = line.kind {
+            read_directive(result, expanded.as_ref(), &mut seen_directive);
+        }
+    }
+    if result.parse_error.is_none() {
+        result.parse_error = lines.diagnostics().first().map(config_diagnostic);
+    }
+}
+
+fn config_diagnostic(diagnostic: &Diagnostic) -> BString {
+    // Diagnostic Display is human-facing; keep original bytes for the file name here.
+    let file = diagnostic
+        .file
+        .as_deref()
+        .map(|file| file.as_slice())
+        .filter(|file| truthy(file));
+    let mut message = Vec::new();
+    if diagnostic.line != 0 {
+        message.extend_from_slice(b"line ");
+        if let Some(file) = file {
+            message.extend_from_slice(file);
+            message.push(b':');
+        }
+        message.extend_from_slice(diagnostic.line.to_string().as_bytes());
+    } else if let Some(file) = file {
+        message.extend_from_slice(file);
+    }
+    if !message.is_empty() {
+        message.extend_from_slice(b": ");
+    }
+    message.extend_from_slice(diagnostic.error.to_string().as_bytes());
+    message.into()
+}
+
+fn initial_config(arch: &[u8]) -> BuildConfig {
+    let mut macros: Vec<_> = STANDARD_MACROS
+        .split(|&b| b == b'\n')
+        .map(BString::from)
+        .collect();
+    macros.push(define_macro(b"_target_cpu ", arch));
+    macros.push(define_macro(b"_target_os ", b"linux"));
+    BuildConfig {
+        arch: arch.into(),
+        preinstall: Vec::new(),
+        vminstall: Vec::new(),
+        required: Vec::new(),
+        support: Vec::new(),
+        keep: Vec::new(),
+        prefer: Vec::new(),
+        ignore: Vec::new(),
+        conflict: Vec::new(),
+        runscripts: Vec::new(),
+        ignorerebuild: Vec::new(),
+        alsonative: Vec::new(),
+        onlynative: Vec::new(),
+        repotype: Vec::new(),
+        patterntype: Vec::new(),
+        constraint: Vec::new(),
+        expandflags: Vec::new(),
+        buildflags: Vec::new(),
+        publishflags: Vec::new(),
+        repourl: Vec::new(),
+        registryurl: Vec::new(),
+        assetsurl: Vec::new(),
+        publishfilter: Vec::new(),
+        substitute: BTreeMap::new(),
+        substitute_vers: BTreeMap::new(),
+        fileprovides: BTreeMap::new(),
+        exportfilter: BTreeMap::new(),
+        optflags: BTreeMap::new(),
+        order: BTreeMap::new(),
+        preferh: BTreeSet::new(),
+        ignoreh: BTreeSet::new(),
+        conflicth: BTreeMap::new(),
+        recipe_type: BString::default(),
+        binarytype: BString::default(),
+        buildengine: None,
+        release: Some("<CI_CNT>.<B_CNT>".into()),
+        release_templates: None,
+        cicntstart: None,
+        releaseprg: None,
+        releasesuffix: None,
+        target: None,
+        hostarch: None,
+        singleexport: Some(BString::default()),
+        rawmacros: BString::default(),
+        macros,
+        modules: None,
+        parse_error: None,
+        warnings: Vec::new(),
+        expandflag_values: BTreeMap::new(),
+        buildflag_values: BTreeMap::new(),
+        publishflag_values: BTreeMap::new(),
+    }
+}
+
+fn read_directive(config: &mut BuildConfig, line: &[u8], seen_directive: &mut bool) {
+    let mut args = split_ws(line);
+    let Some(keyword) = args.next() else { return };
+    let lower;
+    let keyword = if keyword.iter().any(u8::is_ascii_uppercase) {
+        lower = lc_ascii(keyword);
+        lower.as_slice()
+    } else {
+        keyword
+    };
+    if let Some(values) = list_field(config, keyword) {
+        update_list(values, args);
+        *seen_directive = true;
+        return;
+    }
+
+    match keyword {
+        b"macros:" => {
+            let body = line
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(line, |offset| &line[offset + 1..]);
+            if let Some(body) = body.strip_prefix(b"!\n") {
+                config.rawmacros.clear();
+                config.rawmacros.extend_from_slice(body);
+            } else {
+                config.rawmacros.extend_from_slice(body);
+            }
+        }
+        b"distmacro:" => {
+            // Awk's `split(' ', $line, 2)` keeps all trailing bytes of the second field.
+            let definition = trim_space_start(&trim_space_start(line)[keyword.len()..]);
+            if !definition.is_empty() {
+                config.macros.push(define_macro(b"", definition));
+            }
+        }
+        b"substitute:" => {
+            let Some(key) = args.next() else { return };
+            update_map(&mut config.substitute, key, args);
+        }
+        b"fileprovides:" => {
+            let Some(key) = args.next() else { return };
+            update_map(&mut config.fileprovides, key, args);
+        }
+        b"exportfilter:" => {
+            let Some(key) = args.next() else { return };
+            config
+                .exportfilter
+                .insert(key.into(), args.map(BString::from).collect());
+        }
+        b"optflags:" => {
+            let Some(key) = args.next() else { return };
+            config.optflags.insert(key.into(), join_words(args));
+        }
+        b"order:" => {
+            for key in args {
+                if key == b"!*" {
+                    config.order.clear();
+                } else if let Some(key) = key.strip_prefix(b"!") {
+                    config.order.remove(key);
+                } else if !config.order.contains_key(key) {
+                    config.order.insert(key.into(), 1);
+                }
+            }
+        }
+        b"publishfilter:" => config.publishfilter = args.map(BString::from).collect(),
+        b"repotype:" => config.repotype = unify(args).into_iter().map(BString::from).collect(),
+        b"patterntype:" => {
+            config.patterntype = unify(args).into_iter().map(BString::from).collect()
+        }
+        b"type:" => config.recipe_type = args.next().map_or_else(BString::default, BString::from),
+        b"binarytype:" => {
+            config.binarytype = args.next().map_or_else(BString::default, BString::from);
+        }
+        b"buildengine:" => config.buildengine = args.next().map(BString::from),
+        b"release:" => {
+            let templates: Vec<_> = args.map(BString::from).collect();
+            config.release = templates.first().cloned();
+            config.release_templates = Some(templates);
+        }
+        b"cicntstart:" => config.cicntstart = args.next().map(BString::from),
+        b"releaseprg:" => config.releaseprg = args.next().map(BString::from),
+        b"releasesuffix:" => config.releasesuffix = Some(join_words(args)),
+        b"changetarget:" | b"target:" => {
+            let target = join_words(args);
+            if truthy(target.as_ref()) {
+                let cpu = target.split(|&b| b == b'-').next().unwrap_or_default();
+                config.macros.push(define_macro(b"_target_cpu ", cpu));
+            }
+            config.target = Some(target);
+        }
+        b"hostarch:" => config.hostarch = Some(join_words(args)),
+        b"constraint:" => {
+            let value = join_words(args);
+            if value.as_slice() == b"!*" {
+                config.constraint.clear();
+            } else {
+                config.constraint.push(value);
+            }
+        }
+        b"singleexport:" => config.singleexport = args.next().map(BString::from),
+        b"fromscratch:" => {
+            if *seen_directive {
+                config.parse_error = Some("FromScratch directive must come first".into());
+            }
+            return;
+        }
+        [b'#' | b'%', ..] => return,
+        other => {
+            let mut warning = b"unknown keyword in config: ".to_vec();
+            warning.extend_from_slice(other);
+            config.warnings.push(warning.into());
+        }
+    }
+    *seen_directive = true;
+}
+
+fn list_field<'cfg>(
+    config: &'cfg mut BuildConfig,
+    keyword: &[u8],
+) -> Option<&'cfg mut Vec<BString>> {
+    Some(match keyword {
+        b"preinstall:" => &mut config.preinstall,
+        b"vminstall:" => &mut config.vminstall,
+        b"required:" => &mut config.required,
+        b"support:" => &mut config.support,
+        b"keep:" => &mut config.keep,
+        b"prefer:" => &mut config.prefer,
+        b"ignore:" => &mut config.ignore,
+        b"conflict:" => &mut config.conflict,
+        b"runscripts:" => &mut config.runscripts,
+        b"ignorerebuild:" => &mut config.ignorerebuild,
+        b"alsonative:" => &mut config.alsonative,
+        b"onlynative:" => &mut config.onlynative,
+        b"expandflags:" => &mut config.expandflags,
+        b"buildflags:" => &mut config.buildflags,
+        b"publishflags:" => &mut config.publishflags,
+        b"repourl:" => &mut config.repourl,
+        b"registryurl:" => &mut config.registryurl,
+        b"assetsurl:" => &mut config.assetsurl,
+        _ => return None,
+    })
+}
+
+fn join_words<'bytes>(words: impl Iterator<Item = &'bytes [u8]>) -> BString {
+    let mut result = Vec::new();
+    for word in words {
+        if !result.is_empty() {
+            result.push(b' ');
+        }
+        result.extend_from_slice(word);
+    }
+    result.into()
+}
+
+fn update_list<'bytes>(list: &mut Vec<BString>, args: impl Iterator<Item = &'bytes [u8]>) {
+    for value in args {
+        if value == b"!*" {
+            list.clear();
+        } else if let Some(value) = value.strip_prefix(b"!") {
+            list.retain(|item| item.as_slice() != value);
+        } else {
+            list.push(value.into());
+        }
+    }
+}
+
+fn update_map<'bytes>(
+    map: &mut BTreeMap<BString, Vec<BString>>,
+    key: &[u8],
+    args: impl Iterator<Item = &'bytes [u8]>,
+) {
+    if key == b"!*" {
+        map.clear();
+    } else if let Some(key) = key.strip_prefix(b"!") {
+        map.remove(key);
+    } else {
+        let values = args.map(BString::from).collect();
+        if let Some(existing) = map.get_mut(key) {
+            *existing = values;
+        } else {
+            map.insert(key.into(), values);
+        }
+    }
+}
+
+fn finalize(config: &mut BuildConfig) {
+    for list in [
+        &mut config.preinstall,
+        &mut config.vminstall,
+        &mut config.required,
+        &mut config.support,
+        &mut config.keep,
+        &mut config.runscripts,
+        &mut config.ignorerebuild,
+    ] {
+        *list = unify(mem::take(list));
+    }
+    infer_types(config);
+    init_helper_maps(config);
+
+    let key = b"system-packages:repo-creation";
+    if !config.substitute.contains_key(key.as_slice()) {
+        let defaults = match config.binarytype.as_slice() {
+            b"rpm" => default_substitute(b"system-packages:repo-creation:rpm"),
+            b"deb" => default_substitute(b"system-packages:repo-creation:deb"),
+            b"arch" => default_substitute(b"system-packages:repo-creation:arch"),
+            b"apk" => default_substitute(b"system-packages:repo-creation:apk"),
+            _ => &[],
+        };
+        if !defaults.is_empty() {
+            config.substitute.insert(
+                key.as_slice().into(),
+                defaults.iter().copied().map(BString::from).collect(),
+            );
+        }
+    }
+    for (key, replacements) in &mut config.substitute {
+        *replacements = unify(mem::take(replacements));
+        let versioned = replacements
+            .iter_mut()
+            .map(|name| {
+                let inherit_version = name.last() == Some(&b'=');
+                if inherit_version {
+                    name.pop();
+                }
+                (name.clone(), inherit_version)
+            })
+            .collect();
+        config.substitute_vers.insert(key.clone(), versioned);
+    }
+    add_raw_macros(&mut config.macros, config.rawmacros.as_ref());
+}
+
+fn infer_types(config: &mut BuildConfig) {
+    if truthy(config.recipe_type.as_ref()) && truthy(config.binarytype.as_ref()) {
+        return;
+    }
+    let has_package = |package: &[u8]| {
+        config
+            .preinstall
+            .iter()
+            .any(|pkg| pkg.as_slice() == package)
+    };
+    let (guessed_recipe, guessed_binary): (&[u8], &[u8]) = if has_package(b"rpm") {
+        (b"spec", b"rpm")
+    } else if has_package(b"debianutils") {
+        (b"dsc", b"deb")
+    } else if has_package(b"pacman") {
+        (b"arch", b"arch")
+    } else if has_package(b"apk-tools") {
+        (b"apk", b"UNDEFINED")
+    } else {
+        (b"UNDEFINED", b"UNDEFINED")
+    };
+    if !truthy(config.recipe_type.as_ref()) {
+        config.recipe_type = guessed_recipe.into();
+    }
+    if !truthy(config.binarytype.as_ref()) {
+        config.binarytype = match config.recipe_type.as_slice() {
+            b"spec" => "rpm".into(),
+            b"dsc" | b"collax" | b"livebuild" => "deb".into(),
+            b"arch" => "arch".into(),
+            b"apk" => "apk".into(),
+            b"snapcraft" | b"appimage" | b"docker" | b"fissile" | b"kiwi" | b"mkosi" => {
+                guessed_binary.into()
+            }
+            _ => "UNDEFINED".into(),
+        };
+    }
+}
+
+fn init_helper_maps(config: &mut BuildConfig) {
+    config.preferh.extend(config.prefer.iter().cloned());
+    for value in &config.ignore {
+        if !value.contains(&b':') {
+            config.ignoreh.insert(value.clone());
+            continue;
+        }
+        let mut parts = split_pair_list(value.as_ref());
+        if let Some(package) = parts.next() {
+            for dependency in parts {
+                let mut entry = Vec::with_capacity(package.len() + 1 + dependency.len());
+                entry.extend_from_slice(package);
+                entry.push(b':');
+                entry.extend_from_slice(dependency);
+                config.ignoreh.insert(entry.into());
+            }
+        }
+    }
+    for value in &config.conflict {
+        let mut parts = split_pair_list(value.as_ref()).peekable();
+        if let Some(package) = parts.next() {
+            if parts.peek().is_none() && truthy(package) {
+                config
+                    .conflicth
+                    .entry(":".into())
+                    .or_default()
+                    .push(package.into());
+            }
+            for other in parts {
+                config
+                    .conflicth
+                    .entry(package.into())
+                    .or_default()
+                    .push(other.into());
+                config
+                    .conflicth
+                    .entry(other.into())
+                    .or_default()
+                    .push(package.into());
+            }
+        }
+    }
+    for values in config.conflicth.values_mut() {
+        *values = unify(mem::take(values));
+    }
+
+    let modules: BTreeSet<_> = config
+        .expandflags
+        .iter()
+        .filter_map(|flag| flag.strip_prefix(b"module:"))
+        .collect();
+    if !modules.is_empty() {
+        config.modules = Some(modules.into_iter().map(BString::from).collect());
+    }
+    config.expandflag_values = flag_values(&config.expandflags);
+    config.buildflag_values = flag_values(&config.buildflags);
+    config.publishflag_values = flag_values(&config.publishflags);
+}
+
+fn split_pair_list(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let separator = |&byte: &u8| matches!(byte, b':' | b',');
+    // Perl retains empty internal fields but discards all empty trailing fields.
+    let end = bytes
+        .iter()
+        .rposition(|b| !separator(b))
+        .map_or(0, |i| i + 1);
+    bytes[..end].split(separator)
+}
+
+fn flag_values(flags: &[BString]) -> BTreeMap<BString, FlagValue> {
+    flags
+        .iter()
+        .map(|flag| {
+            if let Some(colon) = flag.iter().position(|&b| b == b':').filter(|&i| i > 0) {
+                (
+                    flag[..colon].into(),
+                    FlagValue::Value(flag[colon + 1..].into()),
+                )
+            } else {
+                (flag.clone(), FlagValue::Enabled)
+            }
+        })
+        .collect()
+}
