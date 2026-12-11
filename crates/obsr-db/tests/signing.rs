@@ -150,6 +150,13 @@ async fn signing_keys_inherit_only_from_live_projects_and_rotate_per_scope() {
     };
     for id in [global.id, concurrent_retired] {
         assert!(
+            keys.load_secret(&mut conn, id)
+                .await
+                .expect("look up previously resolved key after rotation")
+                .is_none(),
+            "retired key {id} must not expose its envelope"
+        );
+        assert!(
             keys.public_key(&mut conn, id)
                 .await
                 .expect("read prior public key")
@@ -254,6 +261,10 @@ async fn completion_finishes_live_jobs_and_cancels_tasks_for_cancelled_jobs() {
         .subscribe(&[Topic::Dispatch])
         .await
         .expect("subscribe to dispatch");
+    assert!(matches!(
+        queue.claim(&repo.shard, 3, LEASE, "signer\0other").await,
+        Err(SignTaskError::InvalidLeaseOwner)
+    ));
     let [success, failed, cancelled]: [_; 3] = queue
         .claim(&repo.shard, 3, LEASE, "signer")
         .await
@@ -261,17 +272,14 @@ async fn completion_finishes_live_jobs_and_cancels_tasks_for_cancelled_jobs() {
         .try_into()
         .expect("three pending tasks");
 
-    assert!(matches!(
-        queue
-            .complete(
-                &success,
-                SignOutcome::Succeeded {
-                    key_fingerprint: "invalid"
-                }
-            )
-            .await,
-        Err(SignTaskError::InvalidFingerprint)
-    ));
+    for key_fingerprint in ["invalid", "key\0fingerprint"] {
+        assert!(matches!(
+            queue
+                .complete(&success, SignOutcome::Succeeded { key_fingerprint })
+                .await,
+            Err(SignTaskError::InvalidFingerprint)
+        ));
+    }
     let done = SignOutcome::Succeeded {
         key_fingerprint: V6,
     };
@@ -294,6 +302,20 @@ async fn completion_finishes_live_jobs_and_cancels_tasks_for_cancelled_jobs() {
         Err(SignTaskError::LeaseLost(_))
     ));
 
+    assert!(matches!(
+        queue
+            .complete(
+                &failed,
+                SignOutcome::Failed {
+                    error: "signing\0refused"
+                }
+            )
+            .await,
+        Err(SignTaskError::InvalidDiagnostic)
+    ));
+    let still_running = settled(pool, failed.id).await;
+    assert_eq!(still_running.task_state, "running");
+    assert_eq!(still_running.job_state, "signing");
     assert_eq!(
         queue
             .complete(

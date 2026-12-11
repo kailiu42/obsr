@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH retired AS (\n                 UPDATE signing_keys SET retired_at = clock_timestamp()\n                 WHERE (project_id = $1 OR (project_id IS NULL AND $1 IS NULL)) AND retired_at IS NULL\n                 RETURNING id\n             )\n             DELETE FROM signing_key_secrets USING retired WHERE key_id = retired.id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "efce1a2749e729ce0cdc803303dd8be01135c87095ebc04c21abc91f143d0fbb"
+}

@@ -92,6 +92,12 @@ async fn stale_publishers_cannot_switch_fail_or_unpublish_a_newer_snapshot() {
         .begin(&mut tx, repo)
         .await
         .expect("start next publish");
+    assert!(matches!(
+        PgPublishedRepos
+            .mark_failed(&mut tx, repo, retry, "metadata\0write failed")
+            .await,
+        Err(PublishError::InvalidDiagnostic)
+    ));
     let failed_generation = PgPublishedRepos
         .mark_failed(&mut tx, repo, retry, "metadata write failed")
         .await

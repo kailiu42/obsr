@@ -61,9 +61,15 @@ pub enum SignTaskError {
     /// Lease duration cannot be represented in positive PostgreSQL microseconds.
     #[error("lease duration must be between one and {max} microseconds", max = i64::MAX)]
     InvalidLease,
+    /// The provided lease owner contains a NUL byte.
+    #[error("signing lease owner must not contain a NUL byte")]
+    InvalidLeaseOwner,
     /// The fingerprint is not a supported OpenPGP fingerprint.
     #[error("signing key fingerprint must contain 40 or 64 hexadecimal digits")]
     InvalidFingerprint,
+    /// The failure diagnostic contains a NUL byte.
+    #[error("signing failure diagnostic must not contain a NUL byte")]
+    InvalidDiagnostic,
     /// A database operation failed.
     #[error(transparent)]
     Database(sqlx::Error),
@@ -98,15 +104,25 @@ impl PgSignTaskQueue {
     /// # Errors
     ///
     /// Returns [`SignTaskError::LeaseLost`] if the claim is stale or expired, or an error if
-    /// the signing fingerprint is invalid or the database cannot settle the task.
+    /// the fingerprint is invalid, the diagnostic contains a NUL byte, or storage fails.
     pub async fn complete(
         &self,
         claim: &Claim<SignTask>,
         outcome: SignOutcome<'_>,
     ) -> Result<SignCompletion, SignTaskError> {
         let (fingerprint, error) = match outcome {
-            SignOutcome::Succeeded { key_fingerprint } => (Some(key_fingerprint), None),
-            SignOutcome::Failed { error } => (None, Some(error)),
+            SignOutcome::Succeeded { key_fingerprint } => {
+                if key_fingerprint.contains('\0') {
+                    return Err(SignTaskError::InvalidFingerprint);
+                }
+                (Some(key_fingerprint), None)
+            }
+            SignOutcome::Failed { error } => {
+                if error.contains('\0') {
+                    return Err(SignTaskError::InvalidDiagnostic);
+                }
+                (None, Some(error))
+            }
         };
         let mut tx = self.pool.begin().await?;
 
@@ -189,6 +205,9 @@ impl DispatchQueue for PgSignTaskQueue {
         owner: &str,
     ) -> Result<Vec<Claim<SignTask>>, SignTaskError> {
         let lease = lease_micros(lease)?;
+        if owner.contains('\0') {
+            return Err(SignTaskError::InvalidLeaseOwner);
+        }
         Ok(sqlx::query!(
             r#"
             WITH ready AS (

@@ -202,3 +202,101 @@ async fn updated_hello_preserves_admin_disable_and_first_seen() {
     drop(conn);
     test.close().await;
 }
+
+#[tokio::test]
+async fn worker_writes_reject_nul_without_aborting_the_transaction() {
+    let test = TestDb::start().await;
+    let mut tx = test.db().pool().begin().await.expect("begin worker writes");
+    let worker_id = "builder:1";
+    let original = hello(worker_id);
+    let nul = "bad\0value";
+    let invalid_hellos = [
+        WorkerHello {
+            worker_id: nul.to_owned(),
+            ..hello(worker_id)
+        },
+        WorkerHello {
+            pool: nul.to_owned(),
+            ..hello(worker_id)
+        },
+        WorkerHello {
+            sandbox: nul.to_owned(),
+            ..hello(worker_id)
+        },
+        WorkerHello {
+            worker_version: nul.to_owned(),
+            ..hello(worker_id)
+        },
+        WorkerHello {
+            host_labels: vec!["fast".to_owned(), nul.to_owned()],
+            ..hello(worker_id)
+        },
+        WorkerHello {
+            hardware: Some(WorkerHardware {
+                cpu_flags: vec!["avx".to_owned(), nul.to_owned()],
+                ..WorkerHardware::default()
+            }),
+            ..hello(worker_id)
+        },
+        WorkerHello {
+            linux: Some(WorkerLinux {
+                version: nul.to_owned(),
+                flavor: "default".to_owned(),
+            }),
+            ..hello(worker_id)
+        },
+        WorkerHello {
+            linux: Some(WorkerLinux {
+                version: "6.12.0".to_owned(),
+                flavor: nul.to_owned(),
+            }),
+            ..hello(worker_id)
+        },
+    ];
+    for invalid in invalid_hellos {
+        assert!(
+            matches!(
+                PgWorkers.register(&mut tx, &invalid, OWNER).await,
+                Err(BuildError::InvalidInput)
+            ),
+            "expected invalid input for {invalid:?}"
+        );
+    }
+    assert!(matches!(
+        PgWorkers.register(&mut tx, &original, nul).await,
+        Err(BuildError::InvalidInput)
+    ));
+    assert!(
+        PgWorkers
+            .register(&mut tx, &original, OWNER)
+            .await
+            .expect("register worker after invalid attempts")
+    );
+
+    assert!(matches!(
+        PgWorkers
+            .set_disabled(
+                &mut tx,
+                worker_id,
+                WorkerAvailability::Disabled { reason: Some(nul) },
+            )
+            .await,
+        Err(BuildError::InvalidInput)
+    ));
+    assert!(matches!(
+        PgWorkers
+            .set_disabled(&mut tx, "builder:1\0", WorkerAvailability::Enabled)
+            .await,
+        Err(BuildError::InvalidInput)
+    ));
+    let stored = PgWorkers
+        .get(&mut tx, worker_id)
+        .await
+        .expect("read worker after invalid writes")
+        .expect("worker exists");
+    assert_eq!(stored.hello, original);
+    assert_eq!(stored.disabled_at, None);
+    assert_eq!(stored.disabled_reason, None);
+    tx.commit().await.expect("commit valid worker registration");
+    test.close().await;
+}

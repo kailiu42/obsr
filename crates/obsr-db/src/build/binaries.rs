@@ -54,6 +54,35 @@ pub struct BinaryPackage {
     pub deps: BinaryDeps,
 }
 
+impl BinaryPackage {
+    fn validate(&self) -> Result<(), BuildError> {
+        let deps = &self.deps;
+        let capabilities = [
+            &deps.provides,
+            &deps.requires,
+            &deps.conflicts,
+            &deps.obsoletes,
+            &deps.recommends,
+            &deps.suggests,
+            &deps.supplements,
+            &deps.enhances,
+        ];
+        let mut strings = [
+            self.name.as_str(),
+            self.version.as_str(),
+            self.release.as_str(),
+        ]
+        .into_iter()
+        .chain(deps.source.as_deref())
+        .chain(capabilities.into_iter().flatten().map(String::as_str));
+        // PostgreSQL cannot store NUL in either text or JSONB strings.
+        if strings.any(|value| value.contains('\0')) {
+            return Err(BuildError::InvalidInput);
+        }
+        Ok(())
+    }
+}
+
 /// Fields describing the kind of result file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BinaryKind {
@@ -120,8 +149,11 @@ pub struct FullBinary {
 pub trait BinaryRepository: Send + Sync {
     /// Replaces every file for the package and returns the new target generation.
     ///
-    /// Existing `:full` entries for removed files are removed. Call
-    /// [`Self::set_full_entries`] in the same transaction when reselecting `:full`.
+    /// This invalidates every previous binary ID for the package and removes
+    /// all `:full` entries selecting those IDs, even for files that are still
+    /// present in the replacement. To preserve or rebuild membership, call
+    /// [`Self::set_full_entries`] in the same transaction with the complete
+    /// desired membership, using the new IDs for the replaced files.
     ///
     /// # Errors
     ///
@@ -138,7 +170,10 @@ pub trait BinaryRepository: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Rejects duplicate names, files outside the target, or a database failure.
+    /// Returns [`BuildError::Conflict`] for duplicate names or IDs that do not
+    /// identify a current binary on this target. The foreign key does not
+    /// distinguish stale IDs from IDs belonging to another target.
+    /// Also rejects invalid names or targets and returns database failures.
     fn set_full_entries(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -393,10 +428,12 @@ fn validate_filename(filename: &FileName) -> Result<(), BuildError> {
 
 fn mutation_error(error: sqlx::Error) -> BuildError {
     match constraint(&error) {
-        Some("binaries_target_filename_key" | "binary_full_entries_pkey") => BuildError::Conflict,
         Some(
-            "binary_full_entries_binary_fkey" | "prpa_full_state_arch_fkey" | "binaries_name_check",
-        ) => BuildError::InvalidInput,
+            "binaries_target_filename_key"
+            | "binary_full_entries_pkey"
+            | "binary_full_entries_binary_fkey",
+        ) => BuildError::Conflict,
+        Some("prpa_full_state_arch_fkey" | "binaries_name_check") => BuildError::InvalidInput,
         _ => BuildError::Database(error),
     }
 }
@@ -451,7 +488,10 @@ impl<'a> BinaryBatch<'a> {
                 .attempts
                 .push(i32::try_from(file.job_attempt.get()).map_err(|_| BuildError::InvalidInput)?);
             let package = match &file.kind {
-                BinaryKind::Package(package) => Some(package),
+                BinaryKind::Package(package) => {
+                    package.validate()?;
+                    Some(package)
+                }
                 BinaryKind::Other => None,
             };
             batch.names.push(package.map(|p| p.name.as_str()));
