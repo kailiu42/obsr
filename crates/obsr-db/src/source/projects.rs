@@ -211,6 +211,9 @@ pub trait ProjectRepository: Sync {
     ) -> impl Future<Output = Result<Project, ProjectError>> + Send;
 
     /// Replaces project metadata atomically with the caller's transaction.
+    ///
+    /// When updating `_meta`, also append its XML snapshot with
+    /// [`super::meta_revisions::MetaRevisionRepository::commit`] in the same transaction.
     fn replace_meta(
         &self,
         tx: &mut PgTransaction<'_>,

@@ -1,0 +1,65 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT content, md5, size, mtime FROM meta_revision_files\n             WHERE meta_revision_id = $1 AND name = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "content",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "meta_revision_files",
+            "name": "content"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "md5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "meta_revision_files",
+            "name": "md5"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "size",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "meta_revision_files",
+            "name": "size"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "mtime",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "meta_revision_files",
+            "name": "mtime"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "3545678ed3b6e6432cf172a2e840e79646818984021e455bd8a3cd9011a6c50f"
+}

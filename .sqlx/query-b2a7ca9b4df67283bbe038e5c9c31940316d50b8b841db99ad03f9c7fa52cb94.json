@@ -1,0 +1,80 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id!\", project_id AS \"project_id!\", package_id, rev AS \"rev!\",\n                    srcmd5 AS \"srcmd5!\", time AS \"time!\", user_login AS \"user_login!\", comment, requestid\n             FROM (\n                 SELECT r.* FROM meta_revisions r\n                 JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL\n                 WHERE r.project_id = $1 AND r.package_id IS NULL\n                 UNION ALL\n                 SELECT r.* FROM meta_revisions r\n                 JOIN packages k ON k.id = r.package_id AND k.deleted_at IS NULL\n                 JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL\n                 WHERE r.package_id = $2\n             ) AS revisions ORDER BY rev",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "project_id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "package_id",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "rev!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "srcmd5!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "time!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "user_login!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "comment",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "requestid",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "b2a7ca9b4df67283bbe038e5c9c31940316d50b8b841db99ad03f9c7fa52cb94"
+}

@@ -146,6 +146,8 @@ async fn schema_checks_do_not_migrate_and_allow_newer_versions() {
         "source_tree_entries",
         "source_revisions",
         "source_uploads",
+        "meta_revisions",
+        "meta_revision_files",
         "project_config_revisions",
         "users",
         "user_identities",

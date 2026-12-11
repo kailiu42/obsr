@@ -1,6 +1,7 @@
 //! Projects, packages, normalized metadata and source history.
 
 pub mod meta;
+pub mod meta_revisions;
 pub mod packages;
 pub mod prjconf;
 pub mod projects;
