@@ -1,4 +1,5 @@
 use std::{
+    cmp::Ordering,
     collections::BTreeSet,
     ffi::{CStr, CString, c_char},
     mem::MaybeUninit,
@@ -59,6 +60,26 @@ impl Pool {
             // SAFETY: The pool is live and exclusively borrowed; the distribution is supported.
             unsafe { ffi::obsr_set_disttype(self.raw(), dist.raw()) };
         }
+    }
+
+    /// Compares two epoch-version-release strings under the pool's distribution semantics.
+    ///
+    /// # Errors
+    /// Returns an error for an interior NUL in either string.
+    pub fn evrcmp(&self, left: &str, right: &str) -> Result<Ordering, Error> {
+        let left = CString::new(left)?;
+        let right = CString::new(right)?;
+        // SAFETY: The pool and both C strings remain live. The comparison reads their
+        // contents without retaining pointers or modifying the pool.
+        let order = unsafe {
+            ffi::pool_evrcmp_str(
+                self.raw(),
+                left.as_ptr(),
+                right.as_ptr(),
+                ffi::EVRCMP_COMPARE as std::ffi::c_int,
+            )
+        };
+        Ok(order.cmp(&0))
     }
 
     /// Applies a native architecture policy and discards the previous provider index.

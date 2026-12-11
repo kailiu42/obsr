@@ -1,0 +1,199 @@
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, ensure};
+use obsr_db::build::Target;
+use obsr_db::build::jobs::{BuildJobRepository as _, BuildJobState, JobAttempt, PgBuildJobs};
+use obsr_filestore::layout::RepoLayout;
+use obsr_filestore::tree::TreeDirectory;
+use obsr_filestore::{StoreError, Volume, VolumePath};
+use obsr_model::types::{Attempt, JobId};
+
+use crate::{full, state::RepostoreState, upload};
+
+use super::journal::Journal;
+
+// WriteIncoming capabilities last at most 24 hours. Leave an extra hour for skew.
+const INCOMING_GRACE: Duration = Duration::from_secs(25 * 60 * 60);
+
+pub(super) async fn recover(state: &RepostoreState) -> Result<()> {
+    let volume = &state.volume;
+    let build = "build".parse::<VolumePath>()?;
+    for repo in directories(volume, &build).await? {
+        let repository_id =
+            positive_id(&repo.name).context("invalid repository volume directory")?;
+        let repo_path = build.join(&repo.name)?;
+        for arch in directories(volume, &repo_path).await? {
+            let target = Target {
+                repository_id,
+                arch: arch.name.try_into()?,
+            };
+            let lock = state.target_lock(&target);
+            let _guard = lock.lock().await;
+            repair_target(state, &target).await?;
+        }
+    }
+    sweep_jobs(state).await?;
+    sweep_incoming(state, SystemTime::now()).await
+}
+
+pub(super) async fn repair_target(state: &RepostoreState, target: &Target) -> Result<()> {
+    let pending = journals(state, target).await?;
+    replay(state, target, pending).await
+}
+
+pub(super) async fn journals(state: &RepostoreState, target: &Target) -> Result<Vec<Journal>> {
+    let tmp = RepoLayout::tmp(target.repository_id, &target.arch)?;
+    directories(&state.volume, &tmp)
+        .await?
+        .into_iter()
+        .map(|entry| {
+            let (job, attempt) = entry
+                .name
+                .split_once('.')
+                .context("invalid import journal directory")?;
+            Ok(Journal {
+                path: tmp.join(&entry.name)?,
+                job: job_attempt(job, attempt)?,
+            })
+        })
+        .collect()
+}
+
+pub(super) async fn replay(
+    state: &RepostoreState,
+    target: &Target,
+    pending: Vec<Journal>,
+) -> Result<()> {
+    for journal in pending {
+        let Some(publish) = journal.read(&state.volume).await? else {
+            state.volume.remove_tree(&journal.path).await?;
+            continue;
+        };
+        let location = {
+            let mut conn = state.db.pool().acquire().await?;
+            PgBuildJobs.locate(&mut conn, journal.job.id).await?
+        };
+        if let Some(location) = location
+            .filter(|location| location.job == journal.job && location.state == BuildJobState::Done)
+        {
+            ensure!(
+                location.target == *target
+                    && location.package_name == publish.package
+                    && location.repo_shard_id == state.shard.id.0,
+                "committed build import does not match its volume journal",
+            );
+            journal.apply(state, target, &publish).await?;
+            if publish.is_success() {
+                full::ensure(state, target).await?;
+            }
+            journal.finish(state).await?;
+        } else {
+            // PG rolled back or the job no longer exists. Never touch the
+            // sealed input here: the same attempt may be reclaimed.
+            state.volume.remove_tree(&journal.path).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn sweep_jobs(state: &RepostoreState) -> Result<()> {
+    let volume = &state.volume;
+    let jobs = "jobs".parse::<VolumePath>()?;
+    for job in directories(volume, &jobs).await? {
+        let dir = jobs.join(&job.name)?;
+        for attempt in directories(volume, &dir).await? {
+            let job_id = &job.name;
+            if let Some(attempt) = attempt.name.strip_suffix(".tmp") {
+                let job = job_attempt(job_id, attempt)?;
+                let lock = state.attempt_lock(job.id, job.attempt);
+                let _guard = lock.write().await;
+                upload::restore_incomplete_seal(volume, job.id, job.attempt).await?;
+                continue;
+            }
+            let job = job_attempt(job_id, &attempt.name)?;
+            let lock = state.attempt_lock(job.id, job.attempt);
+            let _guard = lock.write().await;
+            let sealed = RepoLayout::job_attempt(job.id, job.attempt)?;
+            let location = {
+                let mut conn = state.db.pool().acquire().await?;
+                PgBuildJobs.locate(&mut conn, job.id).await?
+            };
+            if let Some(location) = location.filter(|location| {
+                location.job == job && location.repo_shard_id == state.shard.id.0
+            }) {
+                match location.state {
+                    BuildJobState::Signing | BuildJobState::Finished => continue,
+                    BuildJobState::Dispatched | BuildJobState::Building => {
+                        // The seal rename was durable but PG had not committed.
+                        // Return the upload to the resumable namespace.
+                        let files = RepoLayout::job_files(job.id, job.attempt)?;
+                        let incoming = RepoLayout::incoming_attempt(job.id, job.attempt)?;
+                        match volume.rename_tree(&files, &incoming).await {
+                            Ok(()) | Err(StoreError::NotFound | StoreError::AlreadyExists) => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            volume.remove_tree(&sealed).await?;
+        }
+        volume.remove_empty_tree(&dir).await?;
+    }
+    Ok(())
+}
+
+async fn sweep_incoming(state: &RepostoreState, now: SystemTime) -> Result<()> {
+    let volume = &state.volume;
+    let incoming = "incoming".parse::<VolumePath>()?;
+    for job in directories(volume, &incoming).await? {
+        let dir = incoming.join(&job.name)?;
+        for entry in directories(volume, &dir).await? {
+            let old = |mtime| {
+                now.duration_since(mtime)
+                    .is_ok_and(|age| age > INCOMING_GRACE)
+            };
+            if !old(entry.mtime) {
+                continue;
+            }
+            let job = job_attempt(&job.name, &entry.name)?;
+            let lock = state.attempt_lock(job.id, job.attempt);
+            let _guard = lock.write().await;
+            let path = RepoLayout::incoming_attempt(job.id, job.attempt)?;
+            if volume.tree_mtime(&path).await?.is_some_and(old) {
+                volume.remove_tree(&path).await?;
+            }
+        }
+        volume.remove_empty_tree(&dir).await?;
+    }
+    Ok(())
+}
+
+async fn directories(volume: &Volume, dir: &VolumePath) -> Result<Vec<TreeDirectory>> {
+    match volume.list_directories(dir).await {
+        Ok(entries) => Ok(entries),
+        Err(StoreError::NotFound) => Ok(Vec::new()),
+        Err(error) => Err(error).with_context(|| format!("listing {dir}")),
+    }
+}
+
+fn job_attempt(job: &str, attempt: &str) -> Result<JobAttempt> {
+    let id = positive_id(job).context("invalid job volume directory")?;
+    let number: u32 = attempt
+        .parse()
+        .context("invalid attempt volume directory")?;
+    ensure!(
+        number > 0 && number.to_string() == attempt,
+        "invalid attempt volume directory"
+    );
+    Ok(JobAttempt {
+        id: JobId::new(id),
+        attempt: Attempt::new(number),
+    })
+}
+
+fn positive_id(name: &str) -> Option<i64> {
+    name.parse::<i64>()
+        .ok()
+        .filter(|&id| id > 0 && id.to_string() == name)
+}

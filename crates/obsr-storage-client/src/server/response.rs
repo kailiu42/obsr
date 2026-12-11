@@ -98,7 +98,27 @@ impl BlobRead {
         md5: &Md5,
         digest: Option<&Sha256>,
     ) -> Result<Self, ApiError> {
-        let etag = protocol_value(format!("\"{md5}\""));
+        Self::with_etag(
+            method,
+            request_headers,
+            length,
+            protocol_value(format!("\"{md5}\"")),
+            digest,
+        )
+    }
+
+    /// Selects a range using the supplied quoted strong ETag instead of an OBS MD5.
+    ///
+    /// # Errors
+    ///
+    /// Returns an HTTP `416` with `Content-Range` when a valid range selects no bytes.
+    pub fn with_etag(
+        method: ReadMethod,
+        request_headers: &HeaderMap,
+        length: u64,
+        etag: HeaderValue,
+        digest: Option<&Sha256>,
+    ) -> Result<Self, ApiError> {
         let parsed_range = single_header(request_headers, header::RANGE)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<ByteRange>().ok())

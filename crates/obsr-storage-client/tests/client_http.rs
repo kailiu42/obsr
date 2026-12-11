@@ -6,8 +6,12 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use futures_util::{TryStreamExt as _, stream};
-use obsr_model::types::{FileName, Md5, PackageName, ProjectName, Sha256};
-use obsr_storage_client::v1::{ByteRange, ContentRange};
+use obsr_model::types::{
+    Attempt, BuildOutcome, FileName, JobId, LeaseId, Md5, PackageName, ProjectName, Prpa, Sha256,
+};
+use obsr_storage_client::v1::{
+    ByteRange, CommitFile, CommitRequest, CommitResponse, ContentRange, OBSR_FULL_GENERATION,
+};
 use obsr_storage_client::{
     BlobInfo, CatalogFuture, ClientError, ProjectPlacement, ServiceToken, ShardCatalog,
     ShardEndpoint, ShardId, ShardKind, ShardRouter, StorageClient,
@@ -17,13 +21,86 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::net::TcpSocket;
 use url::Url;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const MD5: &str = "5d41402abc4b2a76b9719d911017c592";
 const SHA256: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 const PUT_PATH: &str = "/v1/src/home:alice/pkg/file";
 const READ_PATH: &str = "/v1/src/home:alice/pkg/5d41402abc4b2a76b9719d911017c592/file";
+
+#[tokio::test]
+async fn commit_can_return_all_mismatches_beyond_the_normal_metadata_limit() {
+    let repo = MockServer::start().await;
+    let mut shard = endpoint(100, &repo.uri());
+    shard.kind = ShardKind::Repository;
+    let fixture = Fixture::new([vec![shard]]);
+    let names: Vec<_> = (0..256)
+        .map(|index| format!("logs/{:0>48}.log", index))
+        .collect();
+    let files: Vec<_> = names
+        .iter()
+        .map(|name| CommitFile {
+            name: name.clone(),
+            size: 5,
+            md5: MD5.parse().expect("md5"),
+            sha256: SHA256.parse().expect("sha256"),
+        })
+        .collect();
+    let submitted = CommitRequest {
+        lease_id: LeaseId::new(91),
+        outcome: BuildOutcome::Failed,
+        files,
+    };
+    Mock::given(method("POST"))
+        .and(path("/v1/jobs/45/2/commit"))
+        .and(header("authorization", "Bearer first-token"))
+        .and(body_json(json!({
+            "lease_id": 91,
+            "outcome": "failed",
+            "files": names.iter().map(|name| json!({
+                "name": name, "size": 5, "md5": MD5, "sha256": SHA256
+            })).collect::<Vec<_>>()
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "mismatch",
+            "mismatched": names
+        })))
+        .expect(1)
+        .mount(&repo)
+        .await;
+    let response = fixture
+        .client
+        .commit_result(ShardId(100), JobId::new(45), Attempt::new(2), &submitted)
+        .await
+        .expect("commit response");
+    assert_eq!(response, CommitResponse::Mismatch { mismatched: names });
+}
+
+#[tokio::test]
+async fn conditional_solver_read_uses_repository_placement_and_returns_not_modified() {
+    let source = MockServer::start().await;
+    let repository = MockServer::start().await;
+    let mut shard = endpoint(100, &repository.uri());
+    shard.kind = ShardKind::Repository;
+    let fixture = Fixture::new([vec![endpoint(1, &source.uri()), shard]]);
+    let target: Prpa = "home:alice/standard/x86_64".parse().expect("build target");
+    Mock::given(method("GET"))
+        .and(path("/v1/repo/home:alice/standard/x86_64/_full.solv"))
+        .and(header("authorization", "Bearer first-token"))
+        .and(header("if-none-match", "\"17\""))
+        .respond_with(ResponseTemplate::new(304).insert_header(OBSR_FULL_GENERATION, "17"))
+        .expect(1)
+        .mount(&repository)
+        .await;
+    let response = fixture
+        .client
+        .get_full_solv(&target, Some(17))
+        .await
+        .expect("conditional repository read");
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(response.headers()[OBSR_FULL_GENERATION], "17");
+}
 
 struct Catalog {
     snapshots: Mutex<VecDeque<Vec<ShardEndpoint>>>,

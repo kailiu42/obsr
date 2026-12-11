@@ -68,19 +68,18 @@ impl VolumePath {
             .rsplit_once('/')
             .map_or((None, self.as_str()), |(parent, name)| (Some(parent), name))
     }
+
+    pub(crate) fn from_owned(path: String) -> Result<Self, StoreError> {
+        validate_path(&path)?;
+        Ok(Self(path))
+    }
 }
 
 impl FromStr for VolumePath {
     type Err = StoreError;
 
     fn from_str(path: &str) -> Result<Self, Self::Err> {
-        let mut components = path.split('/');
-        if components.next().is_none_or(|first| {
-            !valid_component(first) || matches!(first, STAGING | LOCK | IDENTITY)
-        }) || !components.all(valid_component)
-        {
-            return Err(StoreError::InvalidPath);
-        }
+        validate_path(path)?;
         Ok(Self(path.to_owned()))
     }
 }
@@ -89,6 +88,18 @@ impl fmt::Display for VolumePath {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.write_str(&self.0)
     }
+}
+
+fn validate_path(path: &str) -> Result<(), StoreError> {
+    let mut components = path.split('/');
+    if components
+        .next()
+        .is_none_or(|first| !valid_component(first) || matches!(first, STAGING | LOCK | IDENTITY))
+        || !components.all(valid_component)
+    {
+        return Err(StoreError::InvalidPath);
+    }
+    Ok(())
 }
 
 fn valid_component(name: &str) -> bool {

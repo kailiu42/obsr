@@ -1,0 +1,290 @@
+use std::io;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
+use futures_util::TryStreamExt;
+use obsr_db::build::Target;
+use obsr_db::build::binaries::{BinaryRepository, FullBinary, PgBinaries};
+use obsr_filestore::{ObjectReader, StoreError, Volume, VolumePath, layout::RepoLayout};
+use obsr_model::types::{FileName, MultibuildName};
+use obsr_solv::{BinRef, Pool, SolvError};
+
+use super::Delta;
+use crate::RepostoreState;
+
+const REPOSITORY: &str = ":full";
+const MAX_GENERATION_BYTES: u64 = 20;
+
+pub(super) async fn materialize(
+    state: &RepostoreState,
+    target: &Target,
+    delta: Option<Delta>,
+) -> Result<u64> {
+    let volume = &state.volume;
+    let directory = RepoLayout::full(target.repository_id, &target.arch)?;
+    let marker_path = RepoLayout::full_generation(target.repository_id, &target.arch)?;
+    let solv_path = RepoLayout::full_solv(target.repository_id, &target.arch)?;
+    let current = read_generation(volume, &marker_path).await?;
+    let old_solv = open_if_present(volume, &solv_path).await?;
+
+    let mut tx = state
+        .db
+        .pool()
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let latest = PgBinaries.full_generation(&mut tx, target).await?;
+    let generation = u64::try_from(latest)?;
+    if Some(latest) == current && old_solv.is_some() {
+        tx.commit().await?;
+        return Ok(generation);
+    }
+    let delta = delta.filter(|delta| {
+        old_solv.is_some() && Some(delta.before) == current && delta.after == latest
+    });
+    if delta
+        .as_ref()
+        .is_some_and(|delta| delta.removed.is_empty() && delta.selected.is_empty())
+    {
+        tx.commit().await?;
+        write_object(volume, &marker_path, generation.to_string().into()).await?;
+        return Ok(generation);
+    }
+    let entries = PgBinaries.list_full(&mut tx, target).await?;
+    tx.commit().await?;
+    if let Some(delta) = delta {
+        for name in delta.removed {
+            volume.remove_file(&directory.join(name.as_str())?).await?;
+        }
+        for selection in delta.selected {
+            link(
+                volume,
+                target,
+                &directory,
+                &selection.name,
+                &selection.producer,
+                &selection.filename,
+                selection.size,
+            )
+            .await?;
+        }
+    } else {
+        reconcile_links(volume, target, &directory, &entries).await?;
+    }
+
+    let old = match old_solv {
+        Some(reader) => Some(read_object(reader).await?),
+        None => None,
+    };
+    let paths = entries
+        .into_iter()
+        .map(|entry| (entry.name, entry.binary.id.to_string()))
+        .collect();
+    let bytes = tokio::task::spawn_blocking({
+        let directory = state.root.join(directory.as_str());
+        move || update_solv(old, directory, paths)
+    })
+    .await??;
+    write_object(volume, &solv_path, bytes).await?;
+    // A stale or missing marker means interruption at any earlier step is replayable.
+    write_object(volume, &marker_path, generation.to_string().into()).await?;
+    Ok(generation)
+}
+
+async fn reconcile_links(
+    volume: &Volume,
+    target: &Target,
+    directory: &VolumePath,
+    entries: &[FullBinary],
+) -> Result<()> {
+    volume.ensure_tree(directory).await?;
+    for present in volume.list_tree(directory, usize::MAX).await? {
+        // `list_full` returns entries in bytewise name order.
+        if entries
+            .binary_search_by(|entry| entry.name.as_str().cmp(&present))
+            .is_err()
+        {
+            let path = format!("{directory}/{present}").parse()?;
+            volume.remove_file(&path).await?;
+        }
+    }
+    for entry in entries {
+        let binary = &entry.binary;
+        link(
+            volume,
+            target,
+            directory,
+            &entry.name,
+            &binary.package,
+            &binary.file.filename,
+            binary.file.size,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn link(
+    volume: &Volume,
+    target: &Target,
+    directory: &VolumePath,
+    name: &FileName,
+    producer: &MultibuildName,
+    filename: &FileName,
+    size: u64,
+) -> Result<()> {
+    let source = RepoLayout::package(target.repository_id, &target.arch, producer)?
+        .join(filename.as_str())?;
+    let reader = volume
+        .open_object(&source)
+        .await
+        .with_context(|| format!("opening selected binary {source}"))?;
+    ensure!(reader.len() == size, "view has incorrect size for {source}");
+    volume
+        .link_replace(&source, &directory.join(name.as_str())?)
+        .await
+        .with_context(|| format!("materializing :full entry {name}"))?;
+    Ok(())
+}
+
+async fn read_generation(volume: &Volume, marker: &VolumePath) -> Result<Option<i64>> {
+    let Some(reader) = open_if_present(volume, marker).await? else {
+        return Ok(None);
+    };
+    if reader.len() > MAX_GENERATION_BYTES {
+        return Ok(None);
+    }
+    let bytes = read_object(reader).await?;
+    Ok(str::from_utf8(&bytes)
+        .ok()
+        .and_then(|generation| generation.parse().ok()))
+}
+
+async fn open_if_present(volume: &Volume, path: &VolumePath) -> Result<Option<ObjectReader>> {
+    match volume.open_object(path).await {
+        Ok(reader) => Ok(Some(reader)),
+        Err(StoreError::NotFound) => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("opening {path}")),
+    }
+}
+
+async fn read_object(reader: ObjectReader) -> io::Result<Vec<u8>> {
+    let len = reader.len();
+    let capacity = usize::try_from(len).map_err(io::Error::other)?;
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(capacity)
+        .map_err(io::Error::other)?;
+    let mut stream = reader.range(0, len).await.map_err(io::Error::other)?;
+    while let Some(bytes) = stream.try_next().await? {
+        buffer.extend_from_slice(&bytes);
+    }
+    Ok(buffer)
+}
+
+async fn write_object(volume: &Volume, path: &VolumePath, bytes: Bytes) -> Result<()> {
+    let mut writer = volume.writer().await?;
+    writer.write_bytes(bytes).await?;
+    writer.commit_replace(path).await?;
+    Ok(())
+}
+
+fn update_solv(
+    old: Option<Vec<u8>>,
+    path: PathBuf,
+    entries: Vec<(FileName, String)>,
+) -> Result<Bytes> {
+    let bins: Vec<_> = entries
+        .iter()
+        .map(|(name, id)| BinRef {
+            path: Path::new(name.as_str()),
+            id,
+        })
+        .collect();
+    let mut pool = Pool::new();
+    if let Some(old) = old {
+        match pool.repo_from_solv(REPOSITORY, &old) {
+            Ok(repo) => match pool.update_from_bins(repo, &path, &bins) {
+                Ok(true) => return Ok(pool.solv_bytes(repo)?.into()),
+                // Republish under the volume's path lock even if the snapshot is reusable:
+                // a cancelled repair may still be finishing an earlier atomic replacement.
+                Ok(false) => return Ok(old.into()),
+                Err(SolvError::Unsupported(reason)) => {
+                    tracing::warn!(reason, "rebuilding unsupported :full cache");
+                }
+                Err(err) => return Err(err).context("updating :full solv"),
+            },
+            Err(err) => tracing::warn!(%err, "rebuilding unreadable :full cache"),
+        }
+        pool = Pool::new();
+    }
+    let repo = pool
+        .repo_from_bins(REPOSITORY, &path, &bins)
+        .context("generating :full solv")?;
+    Ok(pool.solv_bytes(repo)?.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use obsr_solv::BinaryInfo;
+
+    use super::*;
+
+    #[test]
+    fn incremental_solver_update_reuses_existing_header_and_removes_old_winner() {
+        let mut pool = Pool::new();
+        let binary = |name: &str, id: &str| BinaryInfo {
+            name: name.into(),
+            arch: "noarch".into(),
+            version: "1".into(),
+            provides: vec![format!("{name}-capability")],
+            path: Some(format!("{name}.rpm")),
+            id: Some(id.into()),
+            ..BinaryInfo::default()
+        };
+        let repo = pool
+            .repo_from_data(REPOSITORY, &[binary("keep", "10"), binary("drop", "11")])
+            .expect("create previous repository");
+        let old = pool
+            .solv_bytes(repo)
+            .expect("serialize previous repository");
+        let empty = tempfile::tempdir().expect("create empty binary directory");
+        let current = update_solv(
+            Some(old),
+            empty.path().into(),
+            vec![("keep.rpm".parse().expect("valid full name"), "10".into())],
+        )
+        .expect("reuse cached metadata instead of reopening the unchanged binary");
+        let mut pool = Pool::new();
+        let repo = pool
+            .repo_from_solv(REPOSITORY, &current)
+            .expect("open updated cache");
+        let mut packages = pool.packages(repo);
+        let kept = pool
+            .pkg(packages.next().expect("unchanged binary retained"))
+            .expect("read cached package");
+        assert_eq!(kept.name(), "keep");
+        assert!(
+            kept.data()
+                .provides
+                .iter()
+                .any(|dep| dep == "keep-capability")
+        );
+        assert!(
+            packages.next().is_none(),
+            "removed winner must not be cached"
+        );
+    }
+
+    #[test]
+    fn corrupt_cache_is_rebuilt_from_current_empty_index() {
+        let empty = tempfile::tempdir().expect("create empty binary directory");
+        let bytes = update_solv(Some(b"SOLV".to_vec()), empty.path().into(), Vec::new())
+            .expect("replace corrupt cache");
+        let mut pool = Pool::new();
+        let repo = pool
+            .repo_from_solv(REPOSITORY, &bytes)
+            .expect("load rebuilt empty repository");
+        assert!(pool.packages(repo).next().is_none());
+    }
+}

@@ -201,16 +201,18 @@ async fn chunks_compute_both_hashes_and_readers_keep_the_original_inode() -> Tes
             .is_empty()
     );
 
-    replace(&volume, &target, b"abc").await?;
+    replace(&volume, &target, b"abcdefghij").await?;
     let current = volume.open_object(&target).await?;
     assert_ne!(current.ino(), ino);
     assert_eq!(
         read_range(current, 0, 3).await.expect("current object"),
         b"abc"
     );
+    let (original, digest) = original.sha256().await?;
+    assert_eq!(digest, info.sha256);
     assert_eq!(
-        read_range(original, 2, 4).await.expect("original range"),
-        b"2345"
+        read_range(original, 0, 4).await.expect("original range"),
+        b"0123"
     );
     Ok(())
 }

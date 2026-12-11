@@ -1,0 +1,107 @@
+use std::future::Future;
+
+use obsr_db::build::binaries::{Binary, BinaryRepository, FullBinary, PgBinaries};
+use obsr_db::build::{self, BuildError};
+use obsr_model::types::{FileName, MultibuildName, Prpa};
+
+use crate::{Backend, BackendError, ByteRange, Download};
+
+/// Lists indexed build results and opens package files or repository-wide selections.
+pub trait BuildResults: Send + Sync {
+    /// Lists a package or multibuild flavor's indexed results in filename order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the target does not exist or the index cannot be read.
+    fn list_binaries(
+        &self,
+        prpa: &Prpa,
+        package: &MultibuildName,
+    ) -> impl Future<Output = Result<Vec<Binary>, BackendError>> + Send;
+
+    /// Lists the repository-wide `:full` selections in filename order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the target does not exist or the index cannot be read.
+    fn list_repository(
+        &self,
+        prpa: &Prpa,
+    ) -> impl Future<Output = Result<Vec<FullBinary>, BackendError>> + Send;
+
+    /// Opens a file produced by one package or flavor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file is absent, the range is unsatisfiable, or storage fails.
+    fn open_binary(
+        &self,
+        prpa: &Prpa,
+        package: &MultibuildName,
+        name: &FileName,
+        range: Option<ByteRange>,
+    ) -> impl Future<Output = Result<Download, BackendError>> + Send;
+
+    /// Opens the file selected under a repository-wide `:full` name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file is absent, the range is unsatisfiable, or storage fails.
+    fn open_repository_binary(
+        &self,
+        prpa: &Prpa,
+        name: &FileName,
+        range: Option<ByteRange>,
+    ) -> impl Future<Output = Result<Download, BackendError>> + Send;
+}
+
+impl BuildResults for Backend {
+    async fn list_binaries(
+        &self,
+        prpa: &Prpa,
+        package: &MultibuildName,
+    ) -> Result<Vec<Binary>, BackendError> {
+        let mut conn = self.db.pool().acquire().await.map_err(BuildError::from)?;
+        let target = build::resolve_target(&mut conn, prpa)
+            .await?
+            .ok_or_else(BackendError::not_found)?;
+        Ok(PgBinaries.list_package(&mut conn, &target, package).await?)
+    }
+
+    async fn list_repository(&self, prpa: &Prpa) -> Result<Vec<FullBinary>, BackendError> {
+        let mut conn = self.db.pool().acquire().await.map_err(BuildError::from)?;
+        let target = build::resolve_target(&mut conn, prpa)
+            .await?
+            .ok_or_else(BackendError::not_found)?;
+        Ok(PgBinaries.list_full(&mut conn, &target).await?)
+    }
+
+    async fn open_binary(
+        &self,
+        prpa: &Prpa,
+        package: &MultibuildName,
+        name: &FileName,
+        range: Option<ByteRange>,
+    ) -> Result<Download, BackendError> {
+        let response = self
+            .storage
+            .get_binary(prpa, package, name, range.map(ByteRange::into_storage))
+            .await
+            .map_err(BackendError::storage)?;
+        Download::from_response(response)
+    }
+
+    async fn open_repository_binary(
+        &self,
+        prpa: &Prpa,
+        name: &FileName,
+        range: Option<ByteRange>,
+    ) -> Result<Download, BackendError> {
+        let response = self
+            .storage
+            .get_repository_binary(prpa, name, range.map(ByteRange::into_storage))
+            .await
+            .map_err(BackendError::storage)?;
+        Download::from_response(response)
+    }
+}

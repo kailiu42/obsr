@@ -19,6 +19,7 @@ use obsr_db::storage::{
 };
 use obsr_filestore::{StoreError, Volume, VolumeIdentity, VolumeOptions};
 use obsr_proto::capability::CapabilityKeyring;
+use obsr_repostore::{Repostore, VolumeSettings};
 use obsr_source::srcstore::SrcstoreState;
 use obsr_storage_client::server::auth::CallerAuthenticator;
 use obsr_storage_client::server::token_review::{TokenReviewOptions, TokenReviewVerifier};
@@ -109,7 +110,8 @@ impl Checks {
             &storage.data_dir,
             VolumeIdentity::new(kind.to_string(), &storage.shard),
             VolumeOptions {
-                max_object_bytes: Some(storage.max_object_bytes.get()),
+                max_object_bytes: (kind == ShardKind::Source)
+                    .then(|| storage.max_object_bytes.get()),
                 reserve_free_bytes: storage.reserve_free_bytes,
             },
         )
@@ -240,6 +242,7 @@ async fn serve(
         listener,
         router,
         dependencies,
+        repository,
     } = tokio::select! {
         biased;
         () = shutdown.cancelled() => return Ok(()),
@@ -250,17 +253,28 @@ async fn serve(
         .with_graceful_shutdown(shutdown.clone().cancelled_owned())
         .into_future();
     tokio::pin!(server);
-    tokio::select! {
-        result = &mut server => result,
-        () = checks.monitor(&dependencies, metrics, shutdown) => server.await,
-    }
-    .context("serve storage data listener")
+    let service_shutdown = shutdown.child_token();
+    let (result, (), ()) = tokio::join!(
+        async {
+            let result = server.await;
+            service_shutdown.cancel();
+            result
+        },
+        checks.monitor(&dependencies, metrics, &service_shutdown),
+        async {
+            if let Some(repository) = repository {
+                repository.run(&service_shutdown).await;
+            }
+        },
+    );
+    result.context("serve storage data listener")
 }
 
 struct RunningStorage {
     listener: TcpListener,
     router: Router,
     dependencies: Dependencies,
+    repository: Option<Repostore>,
 }
 
 struct Dependencies {
@@ -310,33 +324,48 @@ async fn initialize(
         .register_shard(&mut transaction, registration)
         .await
         .context("register storage shard")?;
-    let id = ShardId(registered.id);
-    let router = match kind {
-        ShardKind::Source => {
-            let endpoint = ShardEndpoint {
-                kind,
-                id,
-                name: registered.name,
-                internal_url: storage.internal_url,
-                external_url: storage.external_url,
-            };
-            let state = SrcstoreState::new(volume.clone(), &endpoint, db.clone(), auth)
-                .context("configure source storage routes")?;
-            obsr_source::srcstore::router(state)
-        }
-        ShardKind::Repository => repostore::router(
-            auth,
-            ShardDescription {
-                kind,
-                id,
-                name: registered.name,
-            },
-        ),
-    };
     transaction
         .commit()
         .await
         .context("commit storage shard registration")?;
+    let id = ShardId(registered.id);
+    let endpoint = ShardEndpoint {
+        kind,
+        id,
+        name: registered.name,
+        internal_url: storage.internal_url,
+        external_url: storage.external_url,
+    };
+    let (router, repository) = match kind {
+        ShardKind::Source => {
+            let state = SrcstoreState::new(volume.clone(), &endpoint, db.clone(), auth)
+                .context("configure source storage routes")?;
+            (obsr_source::srcstore::router(state), None)
+        }
+        ShardKind::Repository => {
+            let repository = Repostore::open(
+                volume.clone(),
+                &endpoint,
+                db.clone(),
+                auth.clone(),
+                VolumeSettings {
+                    root: storage.data_dir,
+                    max_object_bytes: storage.max_object_bytes.get(),
+                },
+            )
+            .await
+            .context("initialize repository storage")?;
+            let identity = repostore::router(
+                auth,
+                ShardDescription {
+                    kind,
+                    id,
+                    name: endpoint.name,
+                },
+            );
+            (repository.router().merge(identity), Some(repository))
+        }
+    };
     checks.registration.set(true);
     tracing::info!(
         shard = storage.shard,
@@ -351,6 +380,7 @@ async fn initialize(
             volume,
             reserve_free_bytes: storage.reserve_free_bytes,
         },
+        repository,
     })
 }
 

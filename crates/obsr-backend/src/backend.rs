@@ -1,0 +1,104 @@
+use obsr_db::build::BuildError;
+use obsr_db::pool::Db;
+use obsr_storage_client::v1::ContentRange;
+use obsr_storage_client::{ClientError, RoutingError, StorageClient};
+use reqwest::StatusCode;
+use reqwest::header::HeaderName;
+use thiserror::Error;
+
+/// Reads the build index from PostgreSQL and downloads bytes from repository shards.
+#[derive(Debug, Clone)]
+pub struct Backend {
+    pub(crate) db: Db,
+    pub(crate) storage: StorageClient,
+}
+
+impl Backend {
+    /// Uses the supplied database and service-authenticated storage client.
+    #[must_use]
+    pub fn new(db: Db, storage: StorageClient) -> Self {
+        Self { db, storage }
+    }
+}
+
+/// A build index or storage read failed before its download body was opened.
+#[derive(Debug, Error)]
+#[error(transparent)]
+pub struct BackendError(Failure);
+
+/// Failure classes callers can act on without depending on the storage protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BackendErrorKind {
+    /// The requested build target or file does not exist.
+    NotFound,
+    /// The requested byte range did not select any bytes.
+    RangeNotSatisfiable {
+        /// The representation length, if provided by the shard.
+        complete_length: Option<u64>,
+    },
+    /// The shard is temporarily unavailable or its materialized view is not ready.
+    Unavailable,
+    /// The index, service configuration, or storage response failed unexpectedly.
+    Internal,
+}
+
+impl BackendError {
+    /// Classifies the failure for a public API response.
+    #[must_use]
+    pub fn kind(&self) -> BackendErrorKind {
+        match &self.0 {
+            Failure::NotFound
+            | Failure::Storage(ClientError::Routing(RoutingError::UnknownProject)) => {
+                BackendErrorKind::NotFound
+            }
+            Failure::Storage(ClientError::Http(error)) => match error.status() {
+                StatusCode::NOT_FOUND => BackendErrorKind::NotFound,
+                StatusCode::RANGE_NOT_SATISFIABLE => BackendErrorKind::RangeNotSatisfiable {
+                    complete_length: match error.content_range() {
+                        Some(ContentRange::Unsatisfied { complete_length }) => {
+                            Some(complete_length)
+                        }
+                        _ => None,
+                    },
+                },
+                StatusCode::SERVICE_UNAVAILABLE => BackendErrorKind::Unavailable,
+                _ => BackendErrorKind::Internal,
+            },
+            Failure::Storage(ClientError::Misdirected | ClientError::Transport(_)) => {
+                BackendErrorKind::Unavailable
+            }
+            _ => BackendErrorKind::Internal,
+        }
+    }
+
+    pub(crate) fn not_found() -> Self {
+        Self(Failure::NotFound)
+    }
+
+    pub(crate) fn storage(error: ClientError) -> Self {
+        Self(Failure::Storage(error))
+    }
+
+    pub(crate) fn invalid_header(name: HeaderName) -> Self {
+        Self(Failure::InvalidHeader(name))
+    }
+}
+
+impl From<BuildError> for BackendError {
+    fn from(error: BuildError) -> Self {
+        Self(Failure::Database(error))
+    }
+}
+
+#[derive(Debug, Error)]
+enum Failure {
+    #[error("build target not found")]
+    NotFound,
+    #[error("build index query failed")]
+    Database(#[source] BuildError),
+    #[error("storage read failed")]
+    Storage(#[source] ClientError),
+    #[error("invalid storage {0} header")]
+    InvalidHeader(HeaderName),
+}

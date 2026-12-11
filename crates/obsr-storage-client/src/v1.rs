@@ -5,10 +5,70 @@ use std::ops::RangeInclusive;
 use std::str::FromStr;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use obsr_model::types::{Md5, Sha256};
+use obsr_model::types::{BuildOutcome, LeaseId, Md5, Sha256};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
+
+/// Maximum number of request-body bytes in one result upload PATCH.
+pub const MAX_UPLOAD_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Current `:full` index generation on a solver cache response.
+pub const OBSR_FULL_GENERATION: &str = "obsr-full-generation";
+
+/// Selects an archived package logfile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LogSelect {
+    /// The latest imported package logfile.
+    #[default]
+    #[serde(rename = "last")]
+    Last,
+    /// The most recent successful build's archived logfile.
+    #[serde(rename = "succeeded")]
+    LastSucceeded,
+}
+
+/// A result file that the service must verify against the staging volume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitFile {
+    /// Relative result path, including any nested directories.
+    pub name: String,
+    /// Exact size in bytes.
+    pub size: u64,
+    /// Expected full-file SHA-256.
+    pub sha256: Sha256,
+    /// Expected full-file MD5.
+    pub md5: Md5,
+}
+
+/// A dispatcher request to settle the attempt identified by the commit URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommitRequest {
+    /// The lease generation authorized to settle the attempt.
+    pub lease_id: LeaseId,
+    /// The worker-reported outcome.
+    pub outcome: BuildOutcome,
+    /// Complete manifest of staged results, including the uploaded log.
+    pub files: Vec<CommitFile>,
+}
+
+/// The result of checking and accepting a commit. Fencing and conflicts are HTTP errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CommitResponse {
+    /// The service accepted the result for this attempt.
+    Accepted,
+    /// The same result was previously accepted.
+    AlreadyCommitted,
+    /// No result was accepted because some staged files did not match the manifest.
+    Mismatch {
+        /// Relative paths whose file size or digest did not match, or that were missing.
+        mismatched: Vec<String>,
+    },
+}
 
 /// The service that owns a registered shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

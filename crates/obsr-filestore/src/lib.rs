@@ -5,14 +5,19 @@
 //!
 //! RFC-0001 §§4–6; OBSR-10.
 
+mod append;
+mod digest;
 mod error;
 mod gc;
+pub mod layout;
 mod path;
 mod read;
 mod snapshot;
+pub mod tree;
 mod volume;
 mod write;
 
+pub use append::AppendOutcome;
 pub use error::StoreError;
 pub use gc::{MIN_GC_GRACE, SweepStats};
 pub use path::VolumePath;

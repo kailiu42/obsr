@@ -1,0 +1,541 @@
+use std::fmt::Display;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response, Result};
+use axum::routing::get;
+use obsr_db::build::binaries::{BinaryRepository, PgBinaries};
+use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, PgBuildJobs};
+use obsr_db::build::{Target, describe_target, resolve_target};
+use obsr_db::source::projects::{PgProjects, ProjectRepository};
+use obsr_filestore::layout::RepoLayout;
+use obsr_filestore::{ObjectReader, StoreError, VolumePath};
+use obsr_model::types::{
+    Arch, Attempt, FileName, JobId, MultibuildName, ProjectName, Prpa, RepoName, Sha256,
+};
+use obsr_proto::capability::StorageAccess;
+use obsr_storage_client::routes::{
+    FULL_SOLV_PATH, GENBUILDREQS_PATH, JOB_LOG_PATH, PACKAGE_LOG_PATH, REPO_BINARY_PATH,
+    REPOSITORY_BINARY_PATH, WORKER_BINARY_PATH,
+};
+use obsr_storage_client::server::auth::{AuthError, ServiceCaller, WorkerCaller};
+use obsr_storage_client::server::response::{ApiError, BlobRead, ReadMethod, ReadSelection};
+use obsr_storage_client::v1::{LogSelect, OBSR_FULL_GENERATION};
+use serde::Deserialize;
+
+use crate::state::{RepostoreHandle, RepostoreState};
+
+type BinaryRoute = std::result::Result<
+    Path<(ProjectName, RepoName, Arch, MultibuildName, FileName)>,
+    PathRejection,
+>;
+type FullBinaryRoute =
+    std::result::Result<Path<(ProjectName, RepoName, Arch, FileName)>, PathRejection>;
+type TargetRoute = std::result::Result<Path<(ProjectName, RepoName, Arch)>, PathRejection>;
+type PackageRoute =
+    std::result::Result<Path<(ProjectName, RepoName, Arch, MultibuildName)>, PathRejection>;
+type JobRoute = std::result::Result<Path<(JobId, Attempt)>, PathRejection>;
+
+pub(crate) fn routes() -> Router<RepostoreHandle> {
+    Router::new()
+        .route(REPO_BINARY_PATH, get(package_binary).head(package_binary))
+        .route(REPOSITORY_BINARY_PATH, get(full_binary).head(full_binary))
+        .route(FULL_SOLV_PATH, get(full_solv))
+        .route(PACKAGE_LOG_PATH, get(package_log).head(package_log))
+        .route(JOB_LOG_PATH, get(job_log).head(job_log))
+        .route(GENBUILDREQS_PATH, get(generated_buildreqs))
+}
+
+pub(crate) fn worker_routes() -> Router<RepostoreHandle> {
+    Router::new().route(WORKER_BINARY_PATH, get(worker_binary).head(worker_binary))
+}
+
+async fn package_binary(
+    _caller: ServiceCaller,
+    State(state): State<RepostoreHandle>,
+    path: BinaryRoute,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let Path((project, repository, arch, package, name)) = path.map_err(invalid_path)?;
+    let prpa = Prpa::new(project, repository, arch);
+    indexed_binary(
+        &state,
+        &prpa,
+        BinaryView::Package(&package),
+        name,
+        &method,
+        &headers,
+    )
+    .await
+}
+
+async fn worker_binary(
+    WorkerCaller(capability): WorkerCaller,
+    State(state): State<RepostoreHandle>,
+    path: BinaryRoute,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let Path((project, repository, arch, package, name)) = path.map_err(invalid_path)?;
+    capability
+        .authorize(&StorageAccess::ReadBinary {
+            project: project.as_str(),
+            repository: repository.as_str(),
+            arch: arch.as_str(),
+        })
+        .map_err(|_| AuthError::Forbidden)?;
+    let prpa = Prpa::new(project, repository, arch);
+    indexed_binary(
+        &state,
+        &prpa,
+        BinaryView::Package(&package),
+        name,
+        &method,
+        &headers,
+    )
+    .await
+}
+
+async fn full_binary(
+    _caller: ServiceCaller,
+    State(state): State<RepostoreHandle>,
+    path: FullBinaryRoute,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let Path((project, repository, arch, name)) = path.map_err(invalid_path)?;
+    let prpa = Prpa::new(project, repository, arch);
+    indexed_binary(&state, &prpa, BinaryView::Full, name, &method, &headers).await
+}
+
+enum BinaryView<'a> {
+    Package(&'a MultibuildName),
+    Full,
+}
+
+async fn indexed_binary(
+    state: &RepostoreState,
+    prpa: &Prpa,
+    view: BinaryView<'_>,
+    name: FileName,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Result<Response> {
+    let target = local_target(state, prpa).await?;
+    let (binary, reader) = {
+        let lock = state.target_lock(&target);
+        let _guard = lock.lock().await;
+        repair_target(state, &target).await?;
+        if matches!(view, BinaryView::Full) {
+            ensure_full(state, &target).await?;
+        }
+        let mut conn = state.db.pool().acquire().await.map_err(internal_error)?;
+        let (binary, dir, name) = match view {
+            BinaryView::Package(package) => {
+                let binary = PgBinaries
+                    .list_package(&mut conn, &target, package)
+                    .await
+                    .map_err(internal_error)?
+                    .into_iter()
+                    .find(|binary| binary.file.filename == name)
+                    .ok_or_else(not_found)?;
+                let dir = RepoLayout::package(target.repository_id, &target.arch, package);
+                (binary, dir, name)
+            }
+            BinaryView::Full => {
+                let entry = PgBinaries
+                    .resolve_full(&mut conn, &target, std::slice::from_ref(&name))
+                    .await
+                    .map_err(internal_error)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(not_found)?;
+                let dir = RepoLayout::full(target.repository_id, &target.arch);
+                (entry.binary, dir, name)
+            }
+        };
+        drop(conn);
+        let path = dir
+            .and_then(|dir| dir.join(name.as_str()))
+            .map_err(store_error)?;
+        let reader = match state.volume.open_object(&path).await {
+            Err(StoreError::NotFound) => {
+                tracing::warn!(binary_id = binary.id, "indexed repository file is absent");
+                return Err(view_unavailable().into());
+            }
+            result => result.map_err(store_error)?,
+        };
+        (binary, reader)
+    };
+
+    // The lock only protects selecting and opening the view. A published file is immutable;
+    // verifying and streaming this same descriptor cannot race a pathname replacement.
+    if reader.len() != binary.file.size {
+        tracing::warn!(
+            binary_id = binary.id,
+            "indexed repository file size differs"
+        );
+        return Err(view_unavailable().into());
+    }
+    let (reader, digest) = read_digest(reader).await?;
+    if digest != binary.file.sha256 {
+        tracing::warn!(
+            binary_id = binary.id,
+            "indexed repository file digest differs"
+        );
+        return Err(view_unavailable().into());
+    }
+    serve_file(
+        reader,
+        method,
+        headers,
+        strong_etag(&binary.file.sha256),
+        Some(&binary.file.sha256),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    #[serde(default)]
+    which: LogSelect,
+}
+
+async fn package_log(
+    _caller: ServiceCaller,
+    State(state): State<RepostoreHandle>,
+    path: PackageRoute,
+    query: std::result::Result<Query<LogQuery>, QueryRejection>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let Path((project, repository, arch, package)) = path.map_err(invalid_path)?;
+    let Query(query) = query.map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_log_selection",
+            "expected which=last or which=succeeded",
+        )
+    })?;
+    let prpa = Prpa::new(project, repository, arch);
+    let reader = open_repository_file(&state, &prpa, |target| match query.which {
+        LogSelect::Last => {
+            RepoLayout::package_logfile(target.repository_id, &target.arch, &package)
+        }
+        LogSelect::LastSucceeded => {
+            RepoLayout::success_log(target.repository_id, &target.arch, &package)
+        }
+    })
+    .await?;
+    serve_unindexed(reader, &method, &headers).await
+}
+
+async fn job_log(
+    _caller: ServiceCaller,
+    State(state): State<RepostoreHandle>,
+    path: JobRoute,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let Path((job, attempt)) = path.map_err(invalid_path)?;
+    let reader = {
+        let lock = state.attempt_lock(job, attempt);
+        let _guard = lock.read().await;
+        let mut conn = state.db.pool().acquire().await.map_err(internal_error)?;
+        let location = PgBuildJobs
+            .locate(&mut conn, job)
+            .await
+            .map_err(internal_error)?
+            .ok_or_else(not_found)?;
+        drop(conn);
+        if location.repo_shard_id != state.shard.id.0 {
+            return Err(misdirected().into());
+        }
+        if location.job.attempt != attempt
+            || location.committed_lease_id.is_none()
+            || !matches!(
+                location.state,
+                BuildJobState::Signing | BuildJobState::Finished
+            )
+        {
+            return Err(not_found().into());
+        }
+        let path = RepoLayout::job_file(job, attempt, "logfile").map_err(store_error)?;
+        state.volume.open_object(&path).await.map_err(store_error)?
+    };
+    serve_unindexed(reader, &method, &headers).await
+}
+
+async fn generated_buildreqs(
+    _caller: ServiceCaller,
+    State(state): State<RepostoreHandle>,
+    path: PackageRoute,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let Path((project, repository, arch, package)) = path.map_err(invalid_path)?;
+    let prpa = Prpa::new(project, repository, arch);
+    let reader = open_repository_file(&state, &prpa, |target| {
+        RepoLayout::genbuildreqs(target.repository_id, &target.arch, &package)
+    })
+    .await?;
+    serve_unindexed(reader, &method, &headers).await
+}
+
+async fn full_solv(
+    _caller: ServiceCaller,
+    State(state): State<RepostoreHandle>,
+    path: TargetRoute,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let Path((project, repository, arch)) = path.map_err(invalid_path)?;
+    let prpa = Prpa::new(project, repository, arch);
+    let target = local_target(&state, &prpa).await?;
+    let (generation, reader) = {
+        let lock = state.target_lock(&target);
+        let _guard = lock.lock().await;
+        repair_target(&state, &target).await?;
+        let generation = ensure_full(&state, &target).await?;
+        let path =
+            RepoLayout::full_solv(target.repository_id, &target.arch).map_err(store_error)?;
+        let reader = state.volume.open_object(&path).await.map_err(store_error)?;
+        (generation, reader)
+    };
+    let etag = strong_etag(generation);
+    let mut response = if if_none_match(&headers, &etag) {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        response.headers_mut().insert(header::ETAG, etag);
+        response
+    } else {
+        serve_file(reader, &method, &headers, etag, None).await?
+    };
+    response
+        .headers_mut()
+        .insert(OBSR_FULL_GENERATION, HeaderValue::from(generation));
+    Ok(response)
+}
+
+async fn local_target(state: &RepostoreState, prpa: &Prpa) -> Result<Target> {
+    let mut conn = state.db.pool().acquire().await.map_err(internal_error)?;
+    let project = PgProjects
+        .get_by_name(&mut conn, prpa.project())
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(not_found)?;
+    if project.repo_shard_id != state.shard.id.0 {
+        return Err(misdirected().into());
+    }
+    let target = resolve_target(&mut conn, prpa)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(not_found)?;
+    // The name may have been deleted and recreated since the shard assignment lookup.
+    let owner = describe_target(&mut conn, &target)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(not_found)?;
+    if owner.project_id != project.id || owner.prpa != *prpa {
+        return Err(not_found().into());
+    }
+    Ok(target)
+}
+
+async fn open_repository_file(
+    state: &RepostoreState,
+    prpa: &Prpa,
+    path: impl FnOnce(&Target) -> std::result::Result<VolumePath, StoreError>,
+) -> Result<ObjectReader> {
+    let target = local_target(state, prpa).await?;
+    let lock = state.target_lock(&target);
+    let _guard = lock.lock().await;
+    repair_target(state, &target).await?;
+    let path = path(&target).map_err(store_error)?;
+    Ok(state.volume.open_object(&path).await.map_err(store_error)?)
+}
+
+async fn repair_target(state: &RepostoreState, target: &Target) -> Result<()> {
+    crate::importer::repair_target(state, target)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, ?target, "repository view could not be repaired");
+            view_unavailable().into()
+        })
+}
+
+async fn ensure_full(state: &RepostoreState, target: &Target) -> Result<u64> {
+    crate::full::ensure(state, target).await.map_err(|error| {
+        tracing::warn!(%error, ?target, "full repository index could not be reconciled");
+        view_unavailable().into()
+    })
+}
+
+async fn serve_unindexed(
+    reader: ObjectReader,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Result<Response> {
+    let modified = reader.mtime();
+    let (reader, sha256) = read_digest(reader).await?;
+    let mut response =
+        serve_file(reader, method, headers, strong_etag(&sha256), Some(&sha256)).await?;
+    response.headers_mut().insert(
+        header::LAST_MODIFIED,
+        HeaderValue::try_from(httpdate::fmt_http_date(modified)).expect("HTTP dates are ASCII"),
+    );
+    Ok(response)
+}
+
+async fn read_digest(reader: ObjectReader) -> Result<(ObjectReader, Sha256)> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let (reader, digest) = reader.sha256().await.map_err(store_error)?;
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push(char::from(HEX[usize::from(byte >> 4)]));
+        hex.push(char::from(HEX[usize::from(byte & 0xf)]));
+    }
+    Ok((
+        reader,
+        hex.try_into().expect("32 bytes form a valid SHA-256"),
+    ))
+}
+
+async fn serve_file(
+    reader: ObjectReader,
+    method: &Method,
+    headers: &HeaderMap,
+    etag: HeaderValue,
+    digest: Option<&Sha256>,
+) -> Result<Response> {
+    let method = if *method == Method::HEAD {
+        ReadMethod::Head
+    } else {
+        ReadMethod::Get
+    };
+    let read = BlobRead::with_etag(method, headers, reader.len(), etag, digest)?;
+    let body = match read.selection() {
+        ReadSelection::Head => Body::empty(),
+        ReadSelection::Body { offset, length } => {
+            Body::from_stream(reader.range(offset, length).await.map_err(store_error)?)
+        }
+    };
+    Ok(read.into_response(body))
+}
+
+fn if_none_match(headers: &HeaderMap, etag: &HeaderValue) -> bool {
+    let values = headers.get_all(header::IF_NONE_MATCH);
+    let mut values = values.iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    if first.as_bytes().trim_ascii() == b"*" {
+        return values.next().is_none();
+    }
+    std::iter::once(first)
+        .chain(values)
+        .any(|value| tag_list_matches(value.as_bytes(), etag.as_bytes()))
+}
+
+fn tag_list_matches(value: &[u8], etag: &[u8]) -> bool {
+    let matches = |candidate: &[u8]| {
+        let candidate = candidate.trim_ascii();
+        candidate.strip_prefix(b"W/").unwrap_or(candidate) == etag
+    };
+    let mut quoted = false;
+    let mut start = 0;
+    for (index, byte) in value.iter().copied().enumerate() {
+        match byte {
+            b'"' => quoted = !quoted,
+            b',' if !quoted => {
+                if matches(&value[start..index]) {
+                    return true;
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    matches(&value[start..])
+}
+
+fn strong_etag(token: impl Display) -> HeaderValue {
+    HeaderValue::try_from(format!("\"{token}\"")).expect("digest and generation tags are ASCII")
+}
+
+fn invalid_path(_: PathRejection) -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "invalid_path",
+        "invalid repository download path",
+    )
+}
+
+fn not_found() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "repository download not found",
+    )
+}
+
+fn misdirected() -> ApiError {
+    ApiError::new(
+        StatusCode::MISDIRECTED_REQUEST,
+        "misdirected",
+        "request belongs to a different repository shard",
+    )
+}
+
+fn view_unavailable() -> Response {
+    let mut response = ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "view_unavailable",
+        "repository view is not ready",
+    )
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+}
+
+fn store_error(error: StoreError) -> ApiError {
+    match error {
+        StoreError::NotFound => not_found(),
+        _ => internal_error(error),
+    }
+}
+
+fn internal_error(error: impl Display) -> ApiError {
+    tracing::error!(%error, "repository download failed");
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "download_failed",
+        "repository download failed",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HeaderMap, HeaderValue, header, if_none_match, strong_etag};
+
+    #[test]
+    fn full_generation_cache_uses_entity_tags_not_comma_delimited_tokens() {
+        let current = strong_etag(17);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static(r#""old,*,not-wildcard", W/"16""#),
+        );
+        assert!(!if_none_match(&headers, &current));
+        headers.append(header::IF_NONE_MATCH, HeaderValue::from_static(r#"W/"17""#));
+        assert!(if_none_match(&headers, &current));
+        headers.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        assert!(if_none_match(&headers, &current));
+    }
+}

@@ -4,4 +4,14 @@
 //! results, logs, and published repositories. `obsr-storage-client` owns the
 //! shared sharded storage and signing clients.
 //!
-//! RFC-0001 §§3–4; OBSR-10 and OBSR-17.
+//! RFC-0001 §§3–4; OBSR-10, OBSR-17, and OBSR-18.
+
+mod backend;
+mod build_results;
+mod download;
+mod logs;
+
+pub use backend::{Backend, BackendError, BackendErrorKind};
+pub use build_results::BuildResults;
+pub use download::{ByteRange, ContentRange, Download, DownloadBody, ParseRangeError};
+pub use logs::{LogEntry, LogSelect, LogService};

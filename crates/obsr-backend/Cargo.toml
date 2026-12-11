@@ -7,5 +7,23 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[dependencies]
+bytes.workspace = true
+futures-util.workspace = true
+httpdate = "1"
+obsr-db.workspace = true
+obsr-model.workspace = true
+obsr-storage-client.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+obsr-db = { workspace = true, features = ["testing"] }
+obsr-source.workspace = true
+tempfile.workspace = true
+time.workspace = true
+tokio.workspace = true
+wiremock.workspace = true
+
 [lints]
 workspace = true
