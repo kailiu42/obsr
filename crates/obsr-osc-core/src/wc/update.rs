@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use md5::{Digest as _, Md5 as ManifestHash};
 use obsr_model::types::Md5;
 use obsr_model::xml::directory::{
     DirectoryEntry, DirectoryItem, DirectoryRevision, DirectorySource, LinkInfo,
@@ -29,6 +30,8 @@ use crate::util::fnmatch;
 
 const JOURNAL: &str = "_in_update";
 const MANIFEST: &str = "_in_update/_files";
+// Keep Rust's completion record outside the journal parsed by Python osc.
+const MERGE_MARKER: &str = "_in_update_merge";
 const BACKUP_TEMP_PREFIX: &str = ".in_update-";
 // `_files` is also a valid source name, so its backup cannot use the ordinary slot.
 const FILES_BACKUP: &str = ".files-update.copy";
@@ -300,6 +303,8 @@ pub async fn update_package(
         }
         update.clean_transaction()?;
         current = target;
+    } else {
+        wc.store.write_file(MERGE_MARKER, None)?;
     }
 
     let revision = update.select_revision(&current, options).await?;
@@ -545,6 +550,17 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
         let store = &self.wc.store;
         let general = self.general;
         let state = PackageState::load(store)?;
+        let committed = match pass {
+            Pass::Resume { active: None } => store.read_file(MERGE_MARKER)?,
+            Pass::Resume { active: Some(_) } => {
+                store.write_file(MERGE_MARKER, None)?;
+                None
+            }
+            Pass::New => None,
+        };
+        let committed = committed
+            .as_deref()
+            .and_then(|marker| marker.strip_prefix(&ManifestHash::digest(raw)[..]));
         let states = state.index();
         let status = |name: &str| {
             states
@@ -554,6 +570,34 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
                 .status(store, name, general)
         };
         let mut changes = Changes::new(local, target, &prior);
+        let revision = revision_text(target);
+        if let Some(index) = changes
+            .kept
+            .iter()
+            .position(|(name, _)| committed == Some(name.as_bytes()))
+        {
+            // Finish the committed merge before another file can replace its marker.
+            let (name, entry) = changes.kept.remove(index);
+            let paths = self.merge_paths(name)?;
+            if !self.cache_matches(name, entry.md5.as_ref())? {
+                if let Some(md5) = &entry.md5
+                    && download::matches_file(&paths.theirs, md5)?
+                {
+                    download::copy(&paths.theirs, &paths.pristine, entry.mtime)?;
+                } else {
+                    self.source
+                        .download(entry, revision, self.meta, &paths.pristine)
+                        .await?;
+                }
+            }
+            let outcome = if state.conflicts.iter().any(|item| item == name) {
+                Outcome::Conflict
+            } else {
+                Outcome::Clean
+            };
+            let status = self.finish_merge(name, &paths, outcome)?;
+            self.stat(status, name);
+        }
         if let Pass::Resume { active } = pass {
             let mut complete = Vec::new();
             for (index, (name, entry)) in changes.added.iter().enumerate() {
@@ -587,7 +631,6 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
             }
         }
 
-        let revision = revision_text(target);
         for (name, entry) in changes.added {
             self.replace_file(name, entry, revision).await?;
             self.stat('A', name);
@@ -611,22 +654,14 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
             if let Pass::Resume { active } = pass
                 && active != Some(name)
                 && store.root().join(name).is_file()
+                && self.cache_matches(name, entry.md5.as_ref())?
             {
-                if self.cache_matches(name, entry.md5.as_ref())? {
-                    continue;
-                }
-                if active.is_none() && changed {
-                    let conflict = state.conflicts.iter().any(|item| item == name);
-                    if let Some(status) = self.resume_committed_merge(name, entry, conflict)? {
-                        self.stat(status, name);
-                        continue;
-                    }
-                }
+                continue;
             }
             let state = status(name)?;
             match state {
                 FileState::Modified if changed => {
-                    let status = self.merge_file(name, entry, revision).await?;
+                    let status = self.merge_file(name, entry, revision, raw).await?;
                     self.stat(status, name);
                 }
                 FileState::Missing => {
@@ -644,7 +679,7 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
                     (self.output)(&format!("skipping '{name}' (this is due to conflicts)\n"));
                 }
                 FileState::Deleted if changed && self.wc.store.root().join(name).exists() => {
-                    let status = self.merge_file(name, entry, revision).await?;
+                    let status = self.merge_file(name, entry, revision, raw).await?;
                     self.stat(status, name);
                 }
                 FileState::Unchanged | FileState::Deleted if changed => {
@@ -774,6 +809,7 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
         name: &str,
         entry: &DirectoryEntry,
         revision: Option<&str>,
+        manifest: &[u8],
     ) -> Result<char, WcError> {
         let paths = self.merge_paths(name)?;
         let backup = self.backup(name, &paths.working)?;
@@ -801,11 +837,15 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
             }
         }
         // Dropping the backup commits the working result. Until then replay
-        // needs the old pristine as the merge base.
+        // needs the old pristine as the merge base. The matching marker proves
+        // that the sibling files belong to this update, not to the user.
+        let marker = [&ManifestHash::digest(manifest)[..], name.as_bytes()].concat();
+        self.wc.store.write_file(MERGE_MARKER, Some(&marker))?;
         if let Some(backup) = backup {
             download::unlink(&backup)?;
         }
-        self.finish_merge(name, entry, &paths, outcome)
+        download::copy(&paths.theirs, &paths.pristine, entry.mtime)?;
+        self.finish_merge(name, &paths, outcome)
     }
 
     fn merge_paths(&self, name: &str) -> Result<MergePaths, WcError> {
@@ -818,54 +858,29 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
         })
     }
 
-    fn resume_committed_merge(
-        &self,
-        name: &str,
-        entry: &DirectoryEntry,
-        conflict: bool,
-    ) -> Result<Option<char>, WcError> {
-        let Some(md5) = &entry.md5 else {
-            return Ok(None);
-        };
-        let paths = self.merge_paths(name)?;
-        if !paths.mine.is_file()
-            || !paths.theirs.is_file()
-            || !download::matches_file(&paths.theirs, md5)?
-        {
-            return Ok(None);
-        }
-        // Both merge inputs remain because the pristine copy precedes cleanup.
-        // Finalize it without remerging (or overwriting a committed conflict).
-        let outcome = if conflict {
-            Outcome::Conflict
-        } else {
-            Outcome::Clean
-        };
-        self.finish_merge(name, entry, &paths, outcome).map(Some)
-    }
-
     fn finish_merge(
         &self,
         name: &str,
-        entry: &DirectoryEntry,
         paths: &MergePaths,
         outcome: Outcome,
     ) -> Result<char, WcError> {
-        if let Outcome::Conflict = outcome {
-            self.remove_tracking("_to_be_deleted", name)?;
-        }
-        download::copy(&paths.theirs, &paths.pristine, entry.mtime)?;
-        Ok(match outcome {
+        let status = match outcome {
             Outcome::Clean => {
                 download::unlink(&paths.mine)?;
                 download::unlink(&paths.theirs)?;
                 'G'
             }
-            Outcome::Conflict => 'C',
-        })
+            Outcome::Conflict => {
+                self.remove_tracking("_to_be_deleted", name)?;
+                'C'
+            }
+        };
+        self.wc.store.write_file(MERGE_MARKER, None)?;
+        Ok(status)
     }
 
     fn clean_transaction(&self) -> Result<(), WcError> {
+        self.wc.store.write_file(MERGE_MARKER, None)?;
         download::unlink(&self.wc.store.path(MANIFEST)?)?;
         match fs::remove_dir(self.wc.store.path(JOURNAL)?) {
             Ok(()) => Ok(()),
