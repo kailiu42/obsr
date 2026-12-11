@@ -128,7 +128,10 @@ impl ObjectWriter {
         // will unlink it when it stops; the caller cannot publish partial data.
         let mut staged = self.staged.take().ok_or(StoreError::IncompleteWrite)?;
         let offset = self.size;
-        let (staged, bytes) = blocking(move || {
+        // Keep the last accepted checksums in the writer until this chunk succeeds.
+        let mut md5 = self.md5.clone();
+        let mut sha256 = self.sha256.clone();
+        let (staged, md5, sha256) = blocking(move || {
             let volume = &staged.entry.volume;
             {
                 let _space = (volume.0.options.reserve_free_bytes > 0)
@@ -136,11 +139,13 @@ impl ObjectWriter {
                 volume.check_free_space(offset, size - offset)?;
                 staged.file.write_all(&bytes)?;
             }
-            Ok((staged, bytes))
+            md5.update(&bytes);
+            sha256.update(&bytes);
+            Ok((staged, md5, sha256))
         })
         .await?;
-        self.md5.update(&bytes);
-        self.sha256.update(&bytes);
+        self.md5 = md5;
+        self.sha256 = sha256;
         self.size = size;
         self.staged = Some(staged);
         Ok(())

@@ -298,6 +298,10 @@ fn a_cancelled_pending_chunk_cannot_be_published() -> TestResult {
             let mut chunk = Box::pin(writer.write_chunk(b"cancelled"));
             assert!(poll!(&mut chunk).is_pending());
             drop(chunk);
+            let info = writer.info();
+            assert_eq!(info.size, 8);
+            assert_eq!(info.md5, <[u8; 16]>::from(Md5::digest(b"accepted")));
+            assert_eq!(info.sha256, <[u8; 32]>::from(Sha256::digest(b"accepted")));
             assert!(matches!(
                 writer.commit_replace(&target).await,
                 Err(StoreError::IncompleteWrite)
