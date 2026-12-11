@@ -150,9 +150,13 @@ impl Remote<'_> {
 
     /// Fetch the result page for a project or package.
     ///
+    /// When `filters.old_state` is set, HTTP 502 and 504 responses that exhaust the
+    /// request retry budget restart the long poll after backoff.
+    ///
     /// # Errors
     ///
-    /// Returns transport or XML decoding errors. OBS gateway timeouts restart the poll.
+    /// Returns request or XML decoding errors. Without `filters.old_state`, exhausted
+    /// gateway errors are returned like other request errors.
     pub async fn results(
         &self,
         project: &str,
@@ -161,6 +165,7 @@ impl Remote<'_> {
         use QueryValue::{Bool, Repeated, Text};
 
         let mut multibuild = filters.multibuild;
+        let mut restarts = 0_u32;
         let mut query = Vec::with_capacity(8);
         let xml = loop {
             query.clear();
@@ -195,9 +200,15 @@ impl Remote<'_> {
             {
                 Ok(response) => break response.bytes().await?,
                 Err(ApiError::Http {
-                    code: StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT,
+                    code: code @ (StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT),
                     ..
-                }) => continue,
+                }) if filters.old_state.is_some() => {
+                    restarts = restarts.saturating_add(1);
+                    self.client
+                        .retry_policy()
+                        .backoff(restarts, None, Some(code))
+                        .await;
+                }
                 Err(
                     error @ ApiError::Http {
                         code: StatusCode::BAD_REQUEST,
