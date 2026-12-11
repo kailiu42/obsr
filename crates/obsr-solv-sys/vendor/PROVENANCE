@@ -1,0 +1,15 @@
+libsolv
+=======
+Upstream: https://github.com/openSUSE/libsolv
+Release: 0.7.41 (tag 0.7.41)
+Commit: fa356d93545033a9962dfa99c4685e6299932922
+License: BSD-3-Clause; see libsolv/LICENSE.BSD and upstream file notices.
+
+The libsolv directory is the unmodified git archive of the pinned commit.
+The crate builds it offline; the updater is only for intentional refreshes.
+
+The native shim follows the Build Service conventions from Perl-BSSolv
+(https://github.com/openSUSE/perl-BSSolv, commit
+9c0a99d71b50760f4375f6d6a3066b9e13089895), which is a reference for
+repository cookies, package import flags, filtering and selection only.
+No Perl source or runtime is part of the production build.
