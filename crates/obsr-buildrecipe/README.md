@@ -27,6 +27,39 @@ case without fetching the corpus.
 
 See [the canonical format](oracle/CANONICAL.md) for inputs and comparison rules.
 
+## Generative differences
+
+`oracle/gen-diff.sh` generates inputs with the strategies in
+`tests/strategies/`, evaluates them in one long-running oracle process and in
+Rust, and compares the canonical output. It needs Docker or Podman (or
+`OBS_BUILD_CHECKOUT`, as above). From the workspace root:
+
+```sh
+crates/obsr-buildrecipe/oracle/gen-diff.sh --seed 1 --out target/recipe-gen-diff
+crates/obsr-buildrecipe/oracle/gen-diff.sh --seed 1 --cases 500 --inject-difference rpm-tilde
+```
+
+Each run first checks the oracle on every golden case. It writes `report.md`,
+`report.json`, `oracle-stderr.log` and one case directory per new difference
+under `cases/`. Differences with the same signature form one group; the first
+input of a group is shrunk while it keeps that signature and is then checked
+again in a new oracle process. The exit status is 0 if every difference is
+registered, 1 for new differences, and 2 if the run is unreliable: the
+self-check fails, more than 1% of oracle calls fail, a new process disagrees,
+or fewer than 25% of the inputs run within `--time-budget`.
+
+To triage a group, rerun it with the `--replay KIND:INDEX` command from the
+report. Then either
+- fix the Rust code, or open an issue and add a `tracked` `[[generated]]`
+  entry naming it, or
+- for an intended difference, add a fixture under `oracle/limits/` with a
+  `[[difference]]` and an `intended` `[[generated]]` entry that refers to it.
+
+A useful case can become a golden test: move `cases/<group>/` without
+`perl.json` and `rust.json` to `tests/golden/<kind>/<name>/` and run
+`oracle/regen-golden.sh`. `cargo run --example recipe-gen-diff -- --in-process`
+runs the harness without Perl, which only checks the protocol and generators.
+
 ## Fuzzing
 
 From this crate directory, with `cargo-fuzz` 0.13.2 installed:

@@ -145,3 +145,27 @@ pub fn render_chained(dep: &RichDep) -> Vec<u8> {
     }
     out
 }
+
+const RICH_BYTES: &[u8] = b"ab1 ()<=>.:-andorifwithoutunlesselse,";
+
+/// One line of dependency text for `parse_rich_dep` and `testcase_format`:
+/// a rendered tree, a raw byte mix, or an obs-build pseudo dependency.
+///
+/// The text never contains an LF.
+pub fn rich_text() -> impl Strategy<Value = Vec<u8>> {
+    let word = "[a-z][a-z0-9]{0,3}";
+    prop_oneof![
+        3 => rich_dep().prop_map(|dep| render_parenthesized(&dep)),
+        3 => rich_dep().prop_map(|dep| render_chained(&dep)),
+        2 => super::bytes_from(RICH_BYTES, 24),
+        1 => prop::collection::vec(prop_oneof![word.prop_map(|w| w), Just(String::new()), Just("pattern".to_owned())], 0..4)
+            .prop_map(|parts| format!("packageand({})", parts.join(":")).into_bytes()),
+        1 => (word, any::<bool>()).prop_map(|(name, close)| {
+            format!("otherproviders({name}{}", if close { ")" } else { "" }).into_bytes()
+        }),
+    ]
+    .prop_map(|mut text| {
+        text.retain(|&b| b != b'\n');
+        text
+    })
+}

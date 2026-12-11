@@ -1,0 +1,415 @@
+//! Known-difference registry and canonical JSON comparison shared by
+//! `recipe-diff` and `recipe-gen-diff`; see `oracle/CANONICAL.md`.
+#![allow(dead_code, reason = "each target uses a different subset")]
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::Value;
+
+/// `known-differences.toml`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Registry {
+    pub(crate) difference: Vec<KnownDifference>,
+    /// Rules for generated inputs; each rule refers to a `difference`.
+    #[serde(default)]
+    pub(crate) generated: Vec<GeneratedRule>,
+}
+
+/// A difference on one fixed case, with the exact outcomes on both sides.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct KnownDifference {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) selector: Selector,
+    pub(crate) reason: String,
+    pub(crate) upstream: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Selector {
+    pub(crate) case: String,
+    pub(crate) field: String,
+    /// Only match errors with this exact Rust diagnostic.
+    pub(crate) rust_error: String,
+    pub(crate) perl_output: Option<String>,
+    pub(crate) perl_packages: Option<Vec<String>>,
+}
+
+/// Classifies differences on generated inputs.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GeneratedRule {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    /// JSON Pointer in which `*` matches any one segment.
+    pub(crate) field: String,
+    pub(crate) status: RuleStatus,
+    /// Required for `tracked`: the issue that fixes the defect.
+    pub(crate) issue: Option<String>,
+    /// The `difference` whose fixture shows this behavior; required for
+    /// `intended`.
+    pub(crate) see: Option<String>,
+    pub(crate) reason: String,
+    /// Match a Rust error or a single expansion diagnostic with this exact text.
+    pub(crate) rust_error: Option<String>,
+    /// Match with a matcher defined in `MATCHERS`.
+    pub(crate) matcher: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RuleStatus {
+    /// An intentional, documented difference.
+    Intended,
+    /// A defect with an open issue.
+    Tracked,
+}
+
+/// One differing field of a document pair.
+#[derive(Clone, Debug)]
+pub(crate) struct Field<'doc> {
+    pub(crate) pointer: &'doc str,
+    pub(crate) perl: Option<&'doc Value>,
+    pub(crate) rust: Option<&'doc Value>,
+    pub(crate) perl_document: &'doc Value,
+    pub(crate) rust_document: &'doc Value,
+    /// The main input of the case.
+    pub(crate) input: &'doc [u8],
+}
+
+type Matcher = fn(&Field<'_>) -> bool;
+
+/// Named matchers for differences that an exact Rust error cannot describe.
+const MATCHERS: &[(&str, Matcher)] = &[
+    ("rich_empty_version", rich_empty_version),
+    ("expr_version_literal", expr_version_literal),
+    ("prjconf_inline_if", prjconf_inline_if),
+];
+
+impl Registry {
+    pub(crate) fn load(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path).with_context(|| path.display().to_string())?;
+        let registry: Self = toml::from_str(&text).with_context(|| path.display().to_string())?;
+        registry
+            .validate()
+            .with_context(|| path.display().to_string())?;
+        Ok(registry)
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        let mut ids = BTreeSet::new();
+        for item in &self.difference {
+            ensure!(
+                ids.insert(&item.id),
+                "duplicate known difference {}",
+                item.id
+            );
+            ensure!(
+                item.selector.perl_output.is_some() != item.selector.perl_packages.is_some(),
+                "known difference {} must have exactly one Perl outcome",
+                item.id,
+            );
+        }
+        let fixtures: BTreeSet<_> = self.difference.iter().map(|item| &item.id).collect();
+        for rule in &self.generated {
+            ensure!(ids.insert(&rule.id), "duplicate rule {}", rule.id);
+            match (&rule.see, rule.status) {
+                (Some(see), _) => ensure!(
+                    fixtures.contains(see),
+                    "rule {} refers to unknown difference {see}",
+                    rule.id,
+                ),
+                (None, RuleStatus::Intended) => {
+                    bail!("intended rule {} needs a difference to see", rule.id)
+                }
+                (None, RuleStatus::Tracked) => {}
+            }
+            ensure!(
+                (rule.status == RuleStatus::Tracked) == rule.issue.is_some(),
+                "rule {} must have an issue exactly when it is tracked",
+                rule.id,
+            );
+            ensure!(
+                rule.field.starts_with('/'),
+                "rule {} field must be a JSON Pointer",
+                rule.id
+            );
+            match (&rule.rust_error, &rule.matcher) {
+                (Some(_), None) => {}
+                (None, Some(name)) => ensure!(
+                    MATCHERS.iter().any(|(known, _)| known == name),
+                    "rule {} uses unknown matcher {name}",
+                    rule.id,
+                ),
+                _ => bail!(
+                    "rule {} must have exactly one of rust_error and matcher",
+                    rule.id
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    /// The first generated rule that explains a differing field of `kind`.
+    pub(crate) fn classify(&self, kind: &str, field: &Field<'_>) -> Option<&GeneratedRule> {
+        self.generated
+            .iter()
+            .find(|rule| rule.kind == kind && rule.matches(field))
+    }
+}
+
+impl GeneratedRule {
+    fn matches(&self, field: &Field<'_>) -> bool {
+        if !pointer_matches(&self.field, field.pointer) {
+            return false;
+        }
+        if let Some(error) = &self.rust_error {
+            let value = field.rust.and_then(|rust| {
+                rust.get("error").or_else(|| {
+                    rust.get("diagnostics").and_then(Value::as_array).and_then(
+                        |values| match values.as_slice() {
+                            [diagnostic] => Some(diagnostic),
+                            _ => None,
+                        },
+                    )
+                })
+            });
+            return canonical_text(value, error);
+        }
+        self.matcher.as_deref().is_some_and(|name| {
+            MATCHERS
+                .iter()
+                .any(|(known, matcher)| *known == name && matcher(field))
+        })
+    }
+}
+
+/// Matches a JSON Pointer against a pattern in which `*` is any one segment.
+pub(crate) fn pointer_matches(pattern: &str, pointer: &str) -> bool {
+    let mut pattern = pattern.split('/');
+    let mut pointer = pointer.split('/');
+    loop {
+        match (pattern.next(), pointer.next()) {
+            (None, None) => return true,
+            (Some(expected), Some(actual)) if expected == "*" || expected == actual => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Perl accepts a relational operand with an empty version, Rust rejects it.
+///
+/// Matches either field of a `rich` entry when Rust has no tree and the Perl
+/// tree contains an atom ending in an operator and a space.
+fn rich_empty_version(field: &Field<'_>) -> bool {
+    let Some(entry) = field.pointer.rsplit_once('/').map(|(parent, _)| parent) else {
+        return false;
+    };
+    let (Some(perl), Some(rust)) = (
+        field.perl_document.pointer(entry),
+        field.rust_document.pointer(entry),
+    ) else {
+        return false;
+    };
+    fn empty_version(tree: &Value) -> bool {
+        if let Some(atom) = tree.get("atom") {
+            let bytes: Vec<u8> = atom
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|byte| byte.as_u64().and_then(|byte| u8::try_from(byte).ok()))
+                .collect();
+            return bytes.ends_with(b" ")
+                && bytes.strip_suffix(b" ").is_some_and(|rest| {
+                    rest.ends_with(b"<") || rest.ends_with(b"=") || rest.ends_with(b">")
+                });
+        }
+        tree.get("args")
+            .and_then(Value::as_array)
+            .is_some_and(|args| args.iter().any(empty_version))
+    }
+    rust.get("tree").is_some_and(Value::is_null) && perl.get("tree").is_some_and(empty_version)
+}
+
+/// The LF-separated line of the input that a `/ARCH/lines/N` pointer names.
+fn input_line<'a>(field: &Field<'a>) -> Option<&'a [u8]> {
+    let index: usize = field.pointer.rsplit('/').next()?.parse().ok()?;
+    field.input.split(|&b| b == b'\n').nth(index)
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// obs-build drops the first two bytes of a `v"..."` literal in `%[...]`
+/// (`substr("$1$2", 2)` in `Build::Rpm::expr`); Rust compares the whole literal.
+///
+/// Matches a macro line that uses a version literal in an expression.
+fn expr_version_literal(field: &Field<'_>) -> bool {
+    input_line(field).is_some_and(|line| contains(line, b"%[") && contains(line, b"v\""))
+}
+
+/// After `syntax error in expression` for a `%if` that does not start a line,
+/// obs-build still parses the rest of the line as a directive and warns about
+/// an unknown keyword; Rust drops the line.
+///
+/// Matches a warning when both sides report that error and the input has
+/// such a line.
+fn prjconf_inline_if(field: &Field<'_>) -> bool {
+    let Some(arch) = field.pointer.split('/').nth(1) else {
+        return false;
+    };
+    let error = format!("/{arch}/config/parse_error");
+    let syntax = |document: &Value| {
+        document
+            .pointer(&error)
+            .and_then(Value::as_array)
+            .is_some_and(|bytes| {
+                let bytes: Vec<u8> = bytes
+                    .iter()
+                    .filter_map(|byte| byte.as_u64().and_then(|byte| u8::try_from(byte).ok()))
+                    .collect();
+                bytes.ends_with(b": syntax error in expression")
+            })
+    };
+    let inline_if = field.input.split(|&b| b == b'\n').any(|line| {
+        let start = line
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(line.len());
+        line.get(start..)
+            .and_then(|rest| rest.get(1..))
+            .is_some_and(|rest| contains(rest, b"%if"))
+    });
+    field.perl.is_some()
+        && syntax(field.perl_document)
+        && field.perl_document.pointer(&error) == field.rust_document.pointer(&error)
+        && inline_if
+}
+
+/// Calls `emit` for each differing field of two canonical documents.
+///
+/// An expansion request, a macro outcome and a byte string are compared as
+/// one value; other objects and arrays are compared member by member.
+pub(crate) fn compare<'doc>(
+    path: &mut String,
+    left: Option<&'doc Value>,
+    right: Option<&'doc Value>,
+    emit: &mut impl FnMut(&str, Option<&'doc Value>, Option<&'doc Value>) -> Result<()>,
+) -> Result<()> {
+    if left == right {
+        return Ok(());
+    }
+    match (left, right) {
+        (Some(Value::Object(a)), Some(Value::Object(b))) if !outcome(a) || !outcome(b) => {
+            let fields: BTreeSet<_> = a.keys().chain(b.keys()).collect();
+            for field in fields {
+                let start = path.len();
+                path.push('/');
+                for c in field.chars() {
+                    match c {
+                        '~' => path.push_str("~0"),
+                        '/' => path.push_str("~1"),
+                        _ => path.push(c),
+                    }
+                }
+                compare(path, a.get(field), b.get(field), emit)?;
+                path.truncate(start);
+            }
+        }
+        (Some(Value::Array(a)), Some(Value::Array(b))) if !byte_string(a) || !byte_string(b) => {
+            for index in 0..a.len().max(b.len()) {
+                let start = path.len();
+                path.push('/');
+                path.push_str(&index.to_string());
+                compare(path, a.get(index), b.get(index), emit)?;
+                path.truncate(start);
+            }
+        }
+        _ => emit(path, left, right)?,
+    }
+    Ok(())
+}
+
+/// Whether an object is one outcome that is compared as a unit.
+pub(crate) fn outcome(object: &serde_json::Map<String, Value>) -> bool {
+    match object.len() {
+        1 => ["output", "error", "diagnostics"]
+            .iter()
+            .any(|&key| object.contains_key(key)),
+        2 => object.contains_key("packages") && object.contains_key("native"),
+        _ => false,
+    }
+}
+
+/// Whether an array is a byte string.
+pub(crate) fn byte_string(values: &[Value]) -> bool {
+    values.iter().all(|value| {
+        value
+            .as_u64()
+            .is_some_and(|byte| u8::try_from(byte).is_ok())
+    })
+}
+
+pub(crate) fn display(value: Option<&Value>) -> String {
+    value.map_or_else(|| "(absent)".to_owned(), Value::to_string)
+}
+
+impl Selector {
+    pub(crate) fn matches(&self, left: Option<&Value>, right: Option<&Value>) -> bool {
+        let (Some(left), Some(right)) = (left, right) else {
+            return false;
+        };
+        let (expected, error) = if let Some(output) = &self.perl_output {
+            (
+                canonical_text(left.get("output"), output),
+                right.get("error"),
+            )
+        } else if let Some(packages) = &self.perl_packages {
+            let installed = left.get("packages").and_then(Value::as_array);
+            (
+                installed.is_some_and(|names| {
+                    names.len() == packages.len()
+                        && names
+                            .iter()
+                            .zip(packages)
+                            .all(|(name, text)| canonical_text(Some(name), text))
+                        && left
+                            .get("native")
+                            .and_then(Value::as_array)
+                            .is_some_and(Vec::is_empty)
+                }),
+                right
+                    .get("diagnostics")
+                    .and_then(Value::as_array)
+                    .and_then(|values| match values.as_slice() {
+                        [diagnostic] => Some(diagnostic),
+                        _ => None,
+                    }),
+            )
+        } else {
+            return false;
+        };
+        expected && canonical_text(error, &self.rust_error)
+    }
+}
+
+/// Whether a canonical byte string equals `text`.
+pub(crate) fn canonical_text(value: Option<&Value>, text: &str) -> bool {
+    value.and_then(Value::as_array).is_some_and(|bytes| {
+        bytes.len() == text.len()
+            && bytes
+                .iter()
+                .zip(text.bytes())
+                .all(|(a, b)| a.as_u64() == Some(u64::from(b)))
+    })
+}

@@ -63,3 +63,20 @@ through a private copy of standard output, so prints from obs-build go to
 standard error. The container runs with the same limits as for single cases;
 `ORACLE_BATCH_TIMEOUT` (default `1200s`) bounds the whole batch.
 
+## Generated inputs
+
+`recipe-gen-diff` compares generated `prjconf`, `macros`, `version` and `rich`
+cases. A differing field has the signature `KIND POINTER PERL/RUST`, where the
+architecture, array indexes and macro probe names in the pointer are `*` and
+each side is its outcome class (`output`, `error`, `bytes`, `number`, `absent`,
+...). Generated inputs never contain the TAB or LF that would split a `version`
+or `rich` line.
+
+`[[generated]]` entries in `known-differences.toml` explain such fields. Each
+has an `id`, a `kind`, a pointer pattern `field` (`*` matches one segment), a
+`reason`, and either `rust_error` (the exact Rust error or single expansion
+diagnostic) or a `matcher` named in `tests/oracle_diff/mod.rs`. An `intended`
+entry must `see` a `[[difference]]` with a fixture; a `tracked` entry names the
+`issue` that will remove it. An input is new if any of its differing fields
+has no matching entry. `recipe-diff` validates these entries but does not use
+them.
