@@ -44,8 +44,10 @@ cargo xtask check-arch
 cargo deny --locked check
 ```
 
-Install `cargo-deny` 0.22.3 for the same dependency checks as CI. Report
-verification results in the PR; CI also checks commit sign-offs.
+Install `cargo-deny` 0.22.3 for the same dependency checks as CI. The
+`obsr-model` XML contract tests require `xmllint` on `PATH` (`libxml2-utils`
+on Ubuntu/Debian, `libxml2-tools` on openSUSE). Report verification results in
+the PR; CI also checks commit sign-offs.
 
 ## Observability
 

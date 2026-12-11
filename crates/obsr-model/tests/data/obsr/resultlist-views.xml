@@ -1,0 +1,17 @@
+<resultlist state="d41d8cd98f00b204e9800998ecf8427e">
+  <result project="tools" repository="standard" arch="x86_64" code="published" state="published" dirty="false">
+    <status package="hammer" code="succeeded"/>
+    <binarylist package="hammer">
+      <binary filename="hammer-1.0-1.x86_64.rpm" size="12428" mtime="1741880605"/>
+    </binarylist>
+    <summary>
+      <statuscount code="succeeded" count="1"/>
+      <statuscount code="failed" count="1"/>
+    </summary>
+    <status package="nail:tests" code="failed">
+      <details>Test suite failed</details>
+      <details/>
+    </status>
+    <binarylist package="nail:tests"/>
+  </result>
+</resultlist>

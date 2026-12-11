@@ -1,0 +1,4 @@
+<directory name="test_package" rev="1" vrev="1" srcmd5="e3adf4aab58a4a6f27974d4a9fb88e5f">
+  <linkinfo project="BaseDistro:Update" package="test_package" srcmd5="d41d8cd98f00b204e9800998ecf8427e" baserev="d41d8cd98f00b204e9800998ecf8427e" missingok="true" xsrcmd5="add4a945697eee927c39061d8a0ab589" lsrcmd5="e3adf4aab58a4a6f27974d4a9fb88e5f" />
+  <entry name="_link" md5="463447c51c7a017092296988331b6862" size="142" mtime="1513343048" />
+</directory>

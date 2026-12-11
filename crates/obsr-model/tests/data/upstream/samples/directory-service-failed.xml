@@ -1,0 +1,6 @@
+<directory name="package_with_broken_service" rev="2" vrev="2" srcmd5="3d441b635e81b2e6f44b91e812f46033">
+  <serviceinfo code="failed" xsrcmd5="28b79506a7fa86b6c73556a0b5132a20">
+    <error>service error:  400 remote error: unknown element 'service' (http://backend:5152/sourceupdate/home:tom/package_with_broken_service)</error>
+  </serviceinfo>
+  <entry name="_service" md5="27a21c968dc9fadcab4da63af004add0" size="25" mtime="1591356599"/>
+</directory>

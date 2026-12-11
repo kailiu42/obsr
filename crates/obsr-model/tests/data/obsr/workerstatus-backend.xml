@@ -1,0 +1,15 @@
+<workerstatus clients="2">
+  <idle uri="http://builder.example.org:4200" workerid="builder:1" hostarch="x86_64"/>
+  <building uri="http://builder.example.org:4201" workerid="builder:2" hostarch="x86_64" project="tools" repository="standard" package="hammer:tests" arch="aarch64" starttime="1741880605"/>
+  <down workerid="builder:3" hostarch="aarch64"/>
+  <dead workerid="builder:4" hostarch="aarch64"/>
+  <away workerid="builder:5" hostarch="x86_64"/>
+  <partition name="primary">
+    <daemon type="scheduler" arch="aarch64" state="booting">
+      <queue high="1" med="2" low="3" next="4"/>
+    </daemon>
+  </partition>
+  <partition name="secondary">
+    <daemon type="repserver" state="dead"/>
+  </partition>
+</workerstatus>

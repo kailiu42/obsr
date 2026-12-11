@@ -1,0 +1,36 @@
+<resultlist retryafter="15">
+  <result project="tools" repository="standard" arch="x86_64" code="blocked" state="blocked" details="suspendproject" dirty="true">
+    <scmsync>https://example.org/git/tools</scmsync>
+    <scminfo/>
+    <status package="hammer:tests" code="succeeded" status="done" error="" dirty="false" versrel="1.0-1" reproduciblecheck="failed">
+      <details>last completed build</details>
+      <workerid>builder:2</workerid>
+      <hostarch>x86_64</hostarch>
+      <readytime>1741880605</readytime>
+      <starttime>1741880615</starttime>
+      <endtime>1741880700</endtime>
+      <buildid>ab12-inprogress</buildid>
+      <job>tools::standard::hammer:tests</job>
+      <uri>http://builder.example.org:4200</uri>
+      <arch>x86_64</arch>
+    </status>
+    <binarylist package="hammer:tests">
+      <binary filename="hammer-1.0-1.x86_64.rpm" md5="d41d8cd98f00b204e9800998ecf8427e" size="12428" mtime="1741880700"/>
+    </binarylist>
+    <info package="hammer:tests">
+      <workerid>builder:2</workerid>
+      <hostarch>x86_64</hostarch>
+      <srcmd5>0123456789abcdef0123456789abcdef01234567</srcmd5>
+      <verifymd5>d41d8cd98f00b204e9800998ecf8427e</verifymd5>
+      <rev>0123456789abcdef0123456789abcdef01234567</rev>
+      <vcs>https://example.org/git/hammer</vcs>
+      <file>hammer.spec</file>
+      <buildtype>spec</buildtype>
+      <readytime>1741880605</readytime>
+      <starttime>1741880615</starttime>
+      <endtime>1741880700</endtime>
+      <jobid>d41d8cd98f00b204e9800998ecf8427e</jobid>
+    </info>
+    <stats lastchecked="1741880605" checktime="3" lastfinished="1741880700" lastpublished="1741880715"/>
+  </result>
+</resultlist>

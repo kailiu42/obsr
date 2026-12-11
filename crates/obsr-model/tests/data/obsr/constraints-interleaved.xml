@@ -1,0 +1,23 @@
+<constraints>
+  <sandbox>kvm</sandbox>
+  <hostlabel exclude="false">dedicated</hostlabel>
+  <hardware>
+    <memoryperjob><size unit="G">1.25e0</size></memoryperjob>
+    <jobs>+08</jobs>
+    <cpu><flag exclude="false">x86-64-v3</flag></cpu>
+    <disk><size unit="K">2048</size></disk>
+    <processors>4294967297</processors>
+  </hardware>
+  <hostlabel exclude="true">shared</hostlabel>
+  <sandbox exclude="true">lxc</sandbox>
+  <overwrite>
+    <conditions><arch>aarch64</arch></conditions>
+    <linux><version><min>5.14</min></version></linux>
+    <sandbox>xen</sandbox>
+  </overwrite>
+  <overwrite>
+    <conditions><package>example</package></conditions>
+    <sandbox>secure</sandbox>
+    <hardware><memory><size unit="M">1536</size></memory></hardware>
+  </overwrite>
+</constraints>

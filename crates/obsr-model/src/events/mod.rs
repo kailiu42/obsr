@@ -1,0 +1,117 @@
+//! Versioned JSON payloads for the OBSR outbox.
+//!
+//! The outbox stores the type, version, and JSON payload in separate columns:
+//! `event_type`, `version`, and `payload`. Payloads identify changed objects;
+//! consumers read the current documents from the database when needed.
+//!
+//! # Compatibility
+//!
+//! 1. Adding an optional field with `#[serde(default)]` does not require a new
+//!    version. Consumers ignore fields they do not recognize.
+//! 2. Removing or renaming a field, or changing its meaning, requires a new
+//!    versioned payload struct. Deploy consumers that can decode the new version
+//!    before switching producers. Keep decoding old versions for at least the
+//!    outbox retention period.
+//! 3. Type strings are permanent: never rename or reuse one.
+//! 4. Each `(type, version)` has a frozen golden JSON fixture. Changing it is a
+//!    breaking change.
+//! 5. Delivery is at least once. Consumers must be idempotent; for example,
+//!    deduplicate job completions by job ID and attempt, or source commits by
+//!    package and revision. Do not rely on ordering across aggregates.
+
+mod build;
+mod project;
+mod repo;
+mod source;
+
+use serde::Serialize;
+use serde::de::{DeserializeOwned, Error as _};
+use serde_json::Value;
+
+pub use self::build::BuildFinishedV1;
+pub use self::project::{ProjectChange, ProjectChangedV1};
+pub use self::repo::{RepoFinishedV1, RepoRebuildV1, RepoWipeV1};
+pub use self::source::{SourceChange, SourceChangedV1};
+
+/// A typed payload stored with its permanent event name and encoding version.
+pub trait EventPayload: Serialize + DeserializeOwned {
+    /// Permanent type string written to `event_type`.
+    const TYPE: &'static str;
+    /// Payload version written to `version`.
+    const VERSION: u16;
+}
+
+/// Decoded outbox event, including envelopes this consumer does not recognize.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Event {
+    /// Project change sent by the API to the scheduler.
+    ProjectChangedV1(ProjectChangedV1),
+    /// Source change sent by the source service to the scheduler.
+    SourceChangedV1(SourceChangedV1),
+    /// Rebuild request sent by the API to the scheduler.
+    RepoRebuildV1(RepoRebuildV1),
+    /// Wipe request sent by the API to the scheduler and repository store.
+    RepoWipeV1(RepoWipeV1),
+    /// Build completion sent by the repository store to the scheduler.
+    BuildFinishedV1(BuildFinishedV1),
+    /// Repository completion sent by the scheduler to the publisher.
+    RepoFinishedV1(RepoFinishedV1),
+    /// Unknown type or version. Consumers should log and skip this event.
+    Unknown {
+        /// Type string received from the outbox.
+        event_type: String,
+        /// Version received from the outbox.
+        version: u16,
+        /// Original JSON payload, left uninterpreted.
+        payload: Value,
+    },
+}
+
+impl Event {
+    /// Decodes an outbox payload according to its type and version.
+    ///
+    /// Unknown pairs are returned as [`Self::Unknown`] without inspecting the
+    /// payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the JSON does not match the schema of a known pair.
+    pub fn decode(event_type: &str, version: u16, payload: Value) -> serde_json::Result<Self> {
+        match (event_type, version) {
+            (ProjectChangedV1::TYPE, ProjectChangedV1::VERSION) => {
+                decode_payload(payload).map(Self::ProjectChangedV1)
+            }
+            (SourceChangedV1::TYPE, SourceChangedV1::VERSION) => {
+                decode_payload(payload).map(Self::SourceChangedV1)
+            }
+            (RepoRebuildV1::TYPE, RepoRebuildV1::VERSION) => {
+                decode_payload(payload).map(Self::RepoRebuildV1)
+            }
+            (RepoWipeV1::TYPE, RepoWipeV1::VERSION) => {
+                decode_payload(payload).map(Self::RepoWipeV1)
+            }
+            (BuildFinishedV1::TYPE, BuildFinishedV1::VERSION) => {
+                decode_payload(payload).map(Self::BuildFinishedV1)
+            }
+            (RepoFinishedV1::TYPE, RepoFinishedV1::VERSION) => {
+                decode_payload(payload).map(Self::RepoFinishedV1)
+            }
+            _ => Ok(Self::Unknown {
+                event_type: event_type.to_owned(),
+                version,
+                payload,
+            }),
+        }
+    }
+}
+
+fn decode_payload<T: EventPayload>(payload: Value) -> serde_json::Result<T> {
+    // The outbox payload has named fields, not a positional struct sequence.
+    if !payload.is_object() {
+        return Err(serde_json::Error::custom(
+            "expected a JSON object for the event payload",
+        ));
+    }
+    serde_json::from_value(payload)
+}

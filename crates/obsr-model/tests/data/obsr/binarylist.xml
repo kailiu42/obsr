@@ -1,0 +1,5 @@
+<binarylist>
+  <binary filename="image-x86_64.iso" md5="d41d8cd98f00b204e9800998ecf8427e" size="5368709120" mtime="1741880605"/>
+  <binary filename="remote-package.rpm" size="" mtime=""/>
+  <binary filename="missing-package.rpm" size="0"/>
+</binarylist>
