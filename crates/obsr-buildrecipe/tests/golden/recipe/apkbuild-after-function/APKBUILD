@@ -1,0 +1,10 @@
+pkgname=fn
+pkgver=1
+depends="before"
+prepare() {
+	default_prepare
+}
+depends="after"
+sha256sums="7777777777777777  x"
+source="https://example.invalid/fn.tgz"
+pkgver=2

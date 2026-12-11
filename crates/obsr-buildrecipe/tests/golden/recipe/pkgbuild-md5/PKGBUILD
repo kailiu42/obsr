@@ -1,0 +1,5 @@
+pkgname=md5
+pkgver=1
+source=(https://example.invalid/a.tgz https://example.invalid/b.tgz)
+sha1sums=()
+md5sums=(m1)

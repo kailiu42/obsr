@@ -1,0 +1,2 @@
+arches = ["x86_64", "armv7l"]
+input = "al.dsc"

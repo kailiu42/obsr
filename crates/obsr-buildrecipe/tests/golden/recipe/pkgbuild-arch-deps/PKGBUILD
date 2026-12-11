@@ -1,0 +1,8 @@
+pkgname=archdeps
+pkgver=1
+arch=(i686 x86_64)
+depends=(common)
+depends_x86_64=(lib64)
+depends_i686=(lib32)
+makedepends_i686=(nasm)
+checkdepends_x86_64=(valgrind)

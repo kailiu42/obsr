@@ -1,0 +1,8 @@
+pkgname=tests
+pkgver=1
+[ "$CARCH" = "x86_64" ] && makedepends="$makedepends x86-only"
+[ "$CARCH" != "x86_64" ] && makedepends="$makedepends not-x86"
+test -n "$pkgver" && depends="has-ver"
+[ -z "$pkgver" ] && depends="never"
+[ "$CARCH" = "x86_64" ] && [ -n "$pkgver" ] && checkdepends="chained"
+[ 10 -gt 9 ] && options="numeric"

@@ -1,0 +1,16 @@
+pkgname=src
+pkgver=4
+source="renamed-$pkgver.tar.gz::https://example.invalid/v$pkgver.tar.gz
+	https://example.invalid/plain.tar.gz
+	local.patch
+	https://example.invalid/.dotfile
+	dir/name::https://example.invalid/x.tgz
+	"
+sha256sums="1111111111111111111111111111111111111111111111111111111111111111  a
+2222222222222222222222222222222222222222222222222222222222222222  b"
+sha512sums="short  a
+3333333333333333  a
+4444444444444444  b
+5555555555555555  c
+6666666666666666  d
+"

@@ -1,0 +1,10 @@
+pkgname=assets
+pkgver=3
+source=("https://example.invalid/assets-$pkgver.tar.xz"{,.sig}
+        "renamed.tar.gz::https://example.invalid/upstream.tar.gz"
+        "https://example.invalid/.hidden"
+        "https://example.invalid/dir/"
+        "http://example.invalid/skip-me.tgz"
+        "local.conf")
+sha512sums=('aaaa' 'SKIP' 'bbbb' 'cccc' 'dddd' 'SKIP' 'eeee')
+sha256sums=('ignored')

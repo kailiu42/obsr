@@ -1,0 +1,13 @@
+pkgname=loop
+pkgver=1
+_mods="a b c"
+for _m in $_mods; do
+	subpackages="$subpackages $pkgname-$_m"
+	makedepends="$makedepends mod-$_m"
+done
+for _x in ; do
+	depends="never"
+done
+for _y in one two; do
+done
+depends="after"

@@ -1,0 +1,7 @@
+pkgname=lm
+pkgver=1
+for _i in 1 2; do
+	depends="$depends
+	d$_i"
+done
+makedepends="after"

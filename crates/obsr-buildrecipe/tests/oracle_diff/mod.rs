@@ -44,6 +44,10 @@ pub(crate) struct Selector {
     perl_spec_json: Option<Value>,
     #[serde(default, deserialize_with = "spec_json")]
     rust_spec_json: Option<Value>,
+    #[serde(default, deserialize_with = "spec_json")]
+    perl_json: Option<Value>,
+    #[serde(default, deserialize_with = "spec_json")]
+    rust_json: Option<Value>,
 }
 
 fn spec_json<'de, D: Deserializer<'de>>(
@@ -125,6 +129,24 @@ impl Registry {
                 item.id
             );
             let selector = &item.selector;
+            if item.kind == "recipe" {
+                ensure!(
+                    selector.perl_json.is_some()
+                        && selector.rust_json.is_some()
+                        && !selector.has_spec_outcomes()
+                        && selector.rust_error.is_none()
+                        && selector.perl_output.is_none()
+                        && selector.perl_packages.is_none(),
+                    "known recipe difference {} needs exactly perl_json and rust_json",
+                    item.id,
+                );
+                continue;
+            }
+            ensure!(
+                selector.perl_json.is_none() && selector.rust_json.is_none(),
+                "known difference {} uses a recipe selector for a non-recipe case",
+                item.id,
+            );
             if item.kind == "spec" {
                 ensure!(
                     selector.rust_error.is_none()
@@ -377,7 +399,13 @@ pub(crate) fn outcome(object: &serde_json::Map<String, Value>) -> bool {
         1 => ["output", "error", "diagnostics"]
             .iter()
             .any(|&key| object.contains_key(key)),
-        2 => object.contains_key("packages") && object.contains_key("native"),
+        2 => {
+            (object.contains_key("packages") && object.contains_key("native"))
+                || (object.contains_key("buildtype")
+                    && ["result", "died", "error"]
+                        .iter()
+                        .any(|&key| object.contains_key(key)))
+        }
         _ => false,
     }
 }
@@ -401,6 +429,9 @@ impl Selector {
     }
 
     pub(crate) fn matches(&self, left: Option<&Value>, right: Option<&Value>) -> bool {
+        if self.perl_json.is_some() {
+            return left == self.perl_json.as_ref() && right == self.rust_json.as_ref();
+        }
         if self.has_spec_outcomes() {
             return left == self.perl_spec_json.as_ref() && right == self.rust_spec_json.as_ref();
         }

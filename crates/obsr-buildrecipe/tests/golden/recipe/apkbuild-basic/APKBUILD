@@ -1,0 +1,25 @@
+# Contributor: Example <example@example.invalid>
+# Maintainer: Example <example@example.invalid>
+pkgname=demo
+pkgver=1.2.3
+pkgrel=2
+pkgdesc="Demo package"
+url="https://example.invalid"
+arch="all"
+license="MIT"
+depends="so:libc.musl-x86_64.so.1 zlib"
+makedepends="cmake samurai"
+checkdepends="py3-pytest"
+subpackages="$pkgname-doc $pkgname-dev:dev:noarch py3-$pkgname:_py"
+source="https://example.invalid/demo-$pkgver.tar.gz
+	fix-build.patch
+	"
+
+build() {
+	cmake -B build
+}
+
+sha512sums="
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  demo-1.2.3.tar.gz
+fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210  fix-build.patch
+"

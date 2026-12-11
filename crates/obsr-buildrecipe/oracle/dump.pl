@@ -23,6 +23,8 @@ my %spec_profiles = (
 my $spec_case_seconds = 5;
 my $spec_cache_configs = 16;
 my $spec_max_include_bytes = 100_000;
+my $recipe_case_seconds = 10;
+my $batch_case_timeout = "oracle case timed out\n";
 my %spec_configs;
 my %registered_configs;
 
@@ -284,6 +286,50 @@ sub fork_spec {
   return $json->decode($output);
 }
 
+sub canonical_recipe_value {
+  my ($value) = @_;
+  return undef unless defined($value);
+  return [map { canonical_recipe_value($_) } @$value] if ref($value) eq 'ARRAY';
+  return {map { $_ => canonical_recipe_value($value->{$_}) }
+    grep { defined($value->{$_}) } keys %$value} if ref($value) eq 'HASH';
+  die "unexpected recipe value type: " . ref($value) . "\n" if ref($value);
+  return bytes($value);
+}
+
+sub parse_recipe {
+  my ($config, $path, $input, $batch) = @_;
+  my $buildtype = Build::recipe2buildtype($path);
+  my $value = {buildtype => $buildtype};
+  # In --batch the existing alarm bounds the whole request, not each recipe.
+  my $timeout = $batch ? $batch_case_timeout : "recipe case timed out\n";
+  my $parsed = eval {
+    local $SIG{__WARN__} = sub {};
+    local $SIG{ALRM} = sub { die $timeout };
+    alarm($recipe_case_seconds) unless $batch;
+    my $copy = $input;
+    my $parsed = Build::parse_typed($config, \$copy, $buildtype);
+    alarm(0) unless $batch;
+    $parsed;
+  };
+  alarm(0) unless $batch;
+  if ($@) {
+    die $@ if $@ eq $timeout;
+    $value->{died} = JSON::PP::true;
+  } else {
+    $value->{result} = canonical_recipe($parsed);
+  }
+  return $value;
+}
+
+# Undefined top-level values and asset fields are omitted; array elements keep
+# their position as null. Every other upstream key is preserved.
+sub canonical_recipe {
+  my ($parsed) = @_;
+  return undef unless defined($parsed);
+  return {map { $_ => canonical_recipe_value($parsed->{$_}) }
+    grep { defined($parsed->{$_}) } keys %$parsed};
+}
+
 sub canonical_config {
   my ($conf, $warnings) = @_;
   my %out = (warnings => $warnings);
@@ -359,6 +405,18 @@ sub compare_versions {
   };
 }
 
+sub compare_binary_versions {
+  my ($line) = @_;
+  my ($binarytype, $left, $right) = split(/\t/, $line, 3);
+  die "invalid version line: $line\n" unless defined $right;
+  # Match Build.pm's dispatch for dependency comparisons.
+  return sign(
+    $binarytype eq 'deb' ? Build::Deb::verscmp($left, $right, 1)
+    : $binarytype eq 'apk' ? Build::Apk::verscmp($left, $right, 1)
+    : Build::Rpm::verscmp($left, $right, 1)
+  );
+}
+
 my @rich_ops = (undef, 'and', 'or', 'if', 'unless', 'else', 'with', 'without');
 
 sub rich_tree {
@@ -379,9 +437,11 @@ sub rich_dep {
 }
 
 sub evaluate {
-  my ($kind, $case) = @_;
-  my $input = decode_base64($case->{input});
+  my ($kind, $case, $batch) = @_;
+  my $input = defined($case->{input}) ? decode_base64($case->{input}) : undef;
   my @layers = map { decode_base64($_) } @{$case->{configs} || []};
+  my $recipe_paths = $kind eq 'recipe' ? $case->{recipe_paths} : undef;
+  my @recipe_inputs = $recipe_paths ? map { decode_base64($_) } @{$case->{inputs}} : ();
   my %result;
   die "at least one architecture is required\n" unless @{$case->{arches} || []};
   for my $arch (@{$case->{arches}}) {
@@ -423,8 +483,16 @@ sub evaluate {
           : {diagnostics => bytes_list(\@result)};
       }
       $result{$arch} = {requests => \@responses};
+    } elsif ($kind eq 'recipe') {
+      my ($config) = read_config($arch, Build::combine_configs(@layers));
+      $result{$arch} = $recipe_paths
+        ? {recipes => [map { parse_recipe($config, $recipe_paths->[$_], $recipe_inputs[$_], $batch) }
+            0 .. $#$recipe_paths]}
+        : parse_recipe($config, $case->{recipe_path}, $input, $batch);
     } elsif ($kind eq 'version') {
-      $result{$arch} = {comparisons => [map { compare_versions($_) } lines($input)]};
+      $result{$arch} = $case->{binary_versions}
+        ? {results => [map { compare_binary_versions($_) } lines($input)]}
+        : {comparisons => [map { compare_versions($_) } lines($input)]};
     } elsif ($kind eq 'rich') {
       $result{$arch} = {deps => [map { rich_dep($_) } lines($input)]};
     } else {
@@ -450,9 +518,9 @@ if ($kind eq '--batch') {
       $answer = {id => undef, failure => bytes("bad request: $@")};
     } else {
       my $result = eval {
-        local $SIG{ALRM} = sub { die "oracle case timed out\n" };
+        local $SIG{ALRM} = sub { die $batch_case_timeout };
         alarm 5;
-        my $value = evaluate($request->{kind}, $request);
+        my $value = evaluate($request->{kind}, $request, 1);
         alarm 0;
         $value;
       };

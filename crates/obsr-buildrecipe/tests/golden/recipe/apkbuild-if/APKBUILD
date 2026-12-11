@@ -1,0 +1,15 @@
+pkgname=iffy
+pkgver=2
+if [ "$CARCH" = "x86_64" ]; then
+	makedepends="x86"
+elif [ "$CARCH" = "aarch64" ]; then
+	makedepends="arm"
+else
+	makedepends="other"
+fi
+if [ "$pkgver" -ge 2 ] && [ "$pkgver" -lt 3 ]; then
+	depends="range"
+fi
+if test -z "$_unset"; then
+	checkdepends="unset"
+fi

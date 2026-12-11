@@ -1,0 +1,29 @@
+pkgname=cond
+pkgver=1
+_flag=yes
+_empty=
+if [ -n "$_flag" ]; then
+  depends=(flag-set)
+elif [ -n "$_other" ]; then
+  depends=(never)
+else
+  depends=(never-else)
+fi
+if test -z "$_empty" ; then
+  makedepends=(empty-ok)
+fi
+if [ -z "$_flag" ]; then
+  checkdepends=(not-here)
+  if [ -n "$_flag" ]; then
+    checkdepends=(nested-not-here)
+  fi
+elif [ -n "$_empty" ]; then
+  checkdepends=(not-elif)
+elif test -n "$_flag"; then
+  checkdepends=(third-branch)
+else
+  checkdepends=(not-else)
+fi
+if $_flag; then
+  optdepends=(bare)
+fi

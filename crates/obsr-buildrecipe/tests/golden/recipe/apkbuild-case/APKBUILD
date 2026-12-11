@@ -1,0 +1,14 @@
+pkgname=casey
+pkgver=1
+case "$CARCH" in
+x86_64) makedepends="nasm" ;;
+aarch64|armv7)
+	makedepends="arm-tools"
+	depends="neon"
+	;;
+x86)	makedepends="i386-tools";;
+*) makedepends="generic" ;;
+esac
+case $CARCH in
+	x86*|[ab]arch64) checkdepends="glob-match" ;;
+esac

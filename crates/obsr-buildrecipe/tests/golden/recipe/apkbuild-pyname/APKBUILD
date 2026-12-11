@@ -1,0 +1,5 @@
+pkgname=py3-foo
+_pyname=Foo
+pkgver=0.5
+source="https://files.pythonhosted.org/packages/source/${_pyname%${_pyname#?}}/$_pyname/$_pyname-$pkgver.tar.gz"
+sha512sums="abcdefabcdefabcdef  Foo-0.5.tar.gz"

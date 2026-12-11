@@ -1,0 +1,6 @@
+pkgname=quotes
+pkgver=1.0
+_list=(a 'b c')
+depends=('$pkgver' "$pkgver" ${pkgver} $_list "${_list}" "x$_list" '50%' "%41" ${0} $missing end)
+makedepends=("it's" 'say "hi"' "tab	x")
+checkdepends=('unterminated

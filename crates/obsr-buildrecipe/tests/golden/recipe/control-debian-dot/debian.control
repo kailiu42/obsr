@@ -1,0 +1,3 @@
+Source: dot
+Build-Depends: cmake (>= 3.20), ninja-build
+Build-Conflicts: autoconf2.13

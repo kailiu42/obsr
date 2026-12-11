@@ -1,0 +1,5 @@
+pkgname=empty
+pkgver=1
+_a=${pkgver//}
+_b=${pkgname///z}
+depends="a$_a b$_b"

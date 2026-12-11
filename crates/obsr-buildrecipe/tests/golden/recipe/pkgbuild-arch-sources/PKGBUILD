@@ -1,0 +1,10 @@
+pkgname=archsrc
+pkgver=1
+arch=(i686 x86_64 aarch64)
+source=(https://example.invalid/common.tgz)
+source_i686=(https://example.invalid/i686.tgz)
+source_x86_64=(https://example.invalid/x86_64.tgz)
+source_aarch64=(https://example.invalid/aarch64.tgz)
+sha256sums=(c0)
+sha256sums_x86_64=(x0)
+b2sums_aarch64=(ignored)

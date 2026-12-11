@@ -30,6 +30,11 @@ fn spec() -> Result<()> {
 }
 
 #[test]
+fn recipe() -> Result<()> {
+    check_kind(Kind::Recipe, "recipe")
+}
+
+#[test]
 fn spec_batch_keeps_config_and_package_context_separate() -> Result<()> {
     let configs = |choice| vec![STANDARD.encode(format!("Macros:\n%choice {choice}\n:Macros\n"))];
     let spec = concat!(

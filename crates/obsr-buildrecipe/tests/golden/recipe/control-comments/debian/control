@@ -1,0 +1,7 @@
+Source: cmt
+Build-Depends: a,
+# b,
+ c,
+ d
+#Build-Depends: commented
+Build-Depends-Arch: e

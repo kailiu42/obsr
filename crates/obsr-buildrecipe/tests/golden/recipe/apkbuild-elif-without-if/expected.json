@@ -1,0 +1,7 @@
+{
+  "obs_build": "20261204",
+  "commit": "a1d70618b41ab5bc2f31985ae20d9af106060745",
+  "result": {
+    "x86_64": {"buildtype":"apk","died":true}
+  }
+}

@@ -1,0 +1,8 @@
+pkgname=indent
+pkgver=1
+case "$CARCH" in
+	x86_64) depends="x86" ;;
+	esac
+makedepends="after-indented-esac"
+esac
+checkdepends="after-esac"

@@ -1,0 +1,16 @@
+pkgname=params
+pkgver=1.2.3_rc4
+_major=${pkgver%%.*}
+_minor=${pkgver%.*}
+_tail=${pkgver#*.}
+_last=${pkgver##*.}
+_under=${pkgver//./_}
+_dash=${pkgver/./-}
+_sub=${pkgver:0:3}
+_from=${pkgver:2}
+_past=${pkgver:99}
+_def=${_unset:-fallback}
+_rc=${pkgver%_rc*}
+_cls=${pkgver//[0-9]/N}
+_q=${pkgver//?/x}
+depends="$_major $_minor $_tail $_last $_under $_dash $_sub $_from x$_past $_def $_rc $_cls $_q ${pkgver%%[._]*} ${_unset//a/b}y"

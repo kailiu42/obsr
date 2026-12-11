@@ -1,0 +1,2 @@
+arches = ["x86_64"]
+input = "aa.dsc"

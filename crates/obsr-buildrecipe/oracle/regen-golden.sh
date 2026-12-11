@@ -3,7 +3,7 @@ set -euo pipefail
 oracle=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 read -r tag commit < "$oracle/OBS_BUILD_REF"
 case ${1:-} in
-    ''|prjconf|macros|expand|spec) ;;
+    ''|prjconf|macros|expand|spec|recipe|version|rich) ;;
     *) echo "Usage: $0 [KIND]" >&2; exit 2 ;;
 esac
 [[ $# -le 1 ]] || { echo "Usage: $0 [KIND]" >&2; exit 2; }

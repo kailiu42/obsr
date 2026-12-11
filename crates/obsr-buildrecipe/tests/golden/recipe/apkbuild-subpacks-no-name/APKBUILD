@@ -1,0 +1,2 @@
+pkgver=1
+subpackages="nameless-doc nameless-dev:dev"

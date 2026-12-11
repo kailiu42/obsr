@@ -1,0 +1,2 @@
+arches = ["x86_64", "i586", "aarch64"]
+input = "PKGBUILD"

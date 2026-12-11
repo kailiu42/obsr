@@ -49,6 +49,7 @@ pub(crate) fn tag(kind: Kind) -> u64 {
         Kind::Version => 4,
         Kind::Rich => 5,
         Kind::Spec => 6,
+        Kind::Recipe => 7,
     }
 }
 
@@ -97,7 +98,7 @@ fn strategy(kind: Kind) -> Result<BoxedStrategy<Generated>> {
                 Generated::new("noarch", text)
             })
             .boxed(),
-        Kind::Expand | Kind::Spec => {
+        Kind::Expand | Kind::Spec | Kind::Recipe => {
             return Err(anyhow!("no generator for {} cases", kind.name()));
         }
     })
