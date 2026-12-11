@@ -2,7 +2,9 @@ use std::{io::Write, net::SocketAddr, time::Duration};
 
 use obsr_config::{
     Component, ConfigError, EnvSource, FileSource, LoadOptions, SecretFiles, check,
-    components::{ApiConfig, DispatcherConfig, KeyBackend, SignerConfig, SrcstoreConfig},
+    components::{
+        AdminConfig, ApiConfig, DispatcherConfig, KeyBackend, SignerConfig, SrcstoreConfig,
+    },
     load,
     sections::{DomainMode, LogFormat},
 };
@@ -228,6 +230,67 @@ fn pool_minimum_cannot_exceed_the_maximum() {
         check_yaml(Component::Admin, &invalid),
         "database.min_connections",
     );
+}
+
+#[test]
+fn durations_accept_yaml_and_typed_environment_overrides() {
+    let (_file, mut options) = write_config(&DATABASE.replace("5s", "'24h'"));
+    let config = load::<AdminConfig>(&options).expect("load a YAML duration");
+    assert_eq!(
+        config.database.acquire_timeout.as_std(),
+        Duration::from_secs(86_400)
+    );
+
+    for (input, expected) in [
+        ("30s", Duration::from_secs(30)),
+        ("1h30min 4.2s 3µs", Duration::new(5_404, 200_003_000)),
+        ("1month 1y", Duration::from_secs(34_187_616)),
+        ("0", Duration::ZERO),
+        ("18446744073709551615s 999999999ns", Duration::MAX),
+    ] {
+        options.env = EnvSource::Vars(vec![(
+            "OBSR__DATABASE__ACQUIRE_TIMEOUT".into(),
+            input.into(),
+        )]);
+        let config = load::<AdminConfig>(&options).expect("load a valid duration override");
+        assert_eq!(
+            config.database.acquire_timeout.as_std(),
+            expected,
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn invalid_durations_report_the_field_without_echoing_input() {
+    let (_file, mut options) = write_config(DATABASE);
+    for input in [
+        "",
+        "30",
+        "-1s",
+        "1.s",
+        "0.1ns",
+        "1fortnight",
+        "1ms must-not-echo",
+        "18446744073709551616s",
+        "18446744073709551615s 1s",
+    ] {
+        options.env = EnvSource::Vars(vec![(
+            "OBSR__DATABASE__ACQUIRE_TIMEOUT".into(),
+            input.into(),
+        )]);
+        let error = assert_failure(
+            check(Component::Admin, &options),
+            "database.acquire_timeout",
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("OBSR__DATABASE__ACQUIRE_TIMEOUT"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("must-not-echo"), "{error}");
+    }
 }
 
 #[test]
