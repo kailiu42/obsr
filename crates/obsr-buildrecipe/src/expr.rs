@@ -13,6 +13,9 @@ use crate::{
     version::{self, VersionMode},
 };
 
+#[cfg(kani)]
+mod verification;
+
 pub(crate) const MAX_BYTES: usize = 1024 * 1024;
 const MAX_DEPTH: usize = 64;
 
