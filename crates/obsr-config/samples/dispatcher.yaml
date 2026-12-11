@@ -13,6 +13,8 @@ oidc:
   audiences: [obsr-dispatcher]
   clock_skew: "30s"
   jwks_cache_ttl: "10m"
+  # Set only if the IdP requires a private CA.
+  # ca_file: /etc/obsr/ca/ca.crt
   worker_role: obsr-worker
   roles_claim: roles
 dispatcher:

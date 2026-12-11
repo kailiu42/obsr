@@ -22,11 +22,21 @@ public:
   ui_url: https://ui.obsr.example.test
 api:
   listen: "0.0.0.0:8080"
+  max_body_size: 16777216
+  # Set only to the networks of proxies you trust, e.g. [10.0.0.0/8, "fd00::/8"].
+  trusted_proxies: []
+  rate_limit:
+    enabled: true
+    authenticated: { per_second: 50, burst: 200 }
+    anonymous: { per_second: 10, burst: 50 }
 oidc:
   issuer: https://idp.example.test/realms/obsr
   audiences: [obsr-api]
   clock_skew: "30s"
   jwks_cache_ttl: "10m"
+  identity_cache_ttl: "60s"
+  # Set only if the IdP requires a private CA.
+  # ca_file: /etc/obsr/ca/ca.crt
   claims:
     login: preferred_username
     groups: groups
@@ -39,6 +49,7 @@ oidc:
   introspection:
     client_id: obsr-introspection
     client_secret_file: /run/secrets/obsr/introspection-client-secret
+    cache_ttl: "60s"
   web_client:
     client_id: obsr-web
     client_secret_file: /run/secrets/obsr/web-client-secret

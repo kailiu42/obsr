@@ -155,6 +155,38 @@ identity inside a YAML flow array:
 export OBSR__STORAGE__SERVICE_AUTH__ALLOWED_SERVICE_ACCOUNTS='["system:serviceaccount:obsr:obsr-api", "system:serviceaccount:obsr:obsr-publisher"]'
 ```
 
+## API server
+
+`api.max_body_size` sets the default XML request body limit in bytes. It must
+be positive and defaults to `16777216` (16 MiB).
+
+`api.trusted_proxies` defaults to `[]`, so only the peer address is used for
+rate limiting and audit logs. List only networks used by your trusted
+gateways or load balancers. Use IPv4 or IPv6 CIDR notation with all host bits
+zero; `/0` is not allowed. Quote IPv6 CIDRs in environment flow lists, for
+example `OBSR__API__TRUSTED_PROXIES='[10.0.0.0/8, "fd00::/8"]'`.
+
+`api.rate_limit.enabled` defaults to `true`. The per-replica authenticated
+bucket is keyed by login and defaults to 50 requests per second with a burst
+of 200. The anonymous bucket is keyed by client IP and defaults to 10 requests
+per second with a burst of 50. To override a bucket, supply both `per_second`
+and `burst` as positive integers in the effective configuration.
+
+## Identity provider
+
+For API and dispatcher, `oidc.ca_file` optionally adds a PEM CA to the system
+trust roots for HTTPS requests to the IdP. Mount the file where the component
+can read it.
+
+For API, `oidc.identity_cache_ttl` defaults to `60s` and accepts `1s` through
+`1h`. Suspension, group membership, and global role changes can take up to
+that long to take effect for cached identities.
+
+For API and dispatcher, `oidc.introspection.cache_ttl` defaults to `60s` and
+must be positive and at most `1h`. A cached positive result expires no later
+than the token's `exp`. Revocation can take up to the configured TTL to be
+observed for cached tokens.
+
 ## Validation and schemas
 
 ```sh
