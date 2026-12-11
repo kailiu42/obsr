@@ -42,6 +42,10 @@ fn rejection(result: Result<Principal, ApiError>, code: &str) {
     assert_eq!(response.headers()["x-opensuse-errorcode"], code);
 }
 
+fn uncached_identity(pool: &PgPool, config: &ApiOidcConfig) -> Identity {
+    Identity::new(pool.clone(), config, Authz::new(pool.clone(), None))
+}
+
 async fn user(pool: &PgPool, name: &str) -> Option<User> {
     let login = name.parse().expect("valid repository login");
     let mut conn = pool.acquire().await.expect("acquire repository connection");
@@ -66,7 +70,7 @@ async fn memberships(pool: &PgPool, id: i64) -> Vec<GroupTitle> {
 async fn human_profile_and_privileges_sync_without_renaming_account() {
     let db = TestDb::start().await;
     let pool = db.db().pool();
-    let identity = Identity::new(pool.clone(), &oidc_config());
+    let identity = uncached_identity(pool, &oidc_config());
     let initial = json!({
         "account": "alice",
         "name": "Alice",
@@ -181,7 +185,7 @@ async fn human_profile_and_privileges_sync_without_renaming_account() {
 async fn human_conflicts_cannot_claim_or_modify_reserved_accounts() {
     let db = TestDb::start().await;
     let pool = db.db().pool();
-    let identity = Identity::new(pool.clone(), &oidc_config());
+    let identity = uncached_identity(pool, &oidc_config());
     for claims in [json!({}), json!({"account": "bad/login"})] {
         rejection(
             identity.resolve(verified("invalid", None, claims)).await,
@@ -253,7 +257,7 @@ async fn machines_bind_one_subject_and_leave_local_roles_and_groups_unchanged() 
     let db = TestDb::start().await;
     let pool = db.db().pool();
     let config = oidc_config();
-    let identity = Identity::new(pool.clone(), &config);
+    let identity = uncached_identity(pool, &config);
     let machine_claims = json!({"account": "ignored", "name": "ignored", "teams": ["/ops/admins"]});
     let (first, second) = tokio::join!(
         identity.resolve(verified(
@@ -307,7 +311,7 @@ async fn machines_bind_one_subject_and_leave_local_roles_and_groups_unchanged() 
         .expect("assign local machine role");
     tx.commit().await.expect("commit machine role assignment");
 
-    let uncached = Identity::new(pool.clone(), &config);
+    let uncached = uncached_identity(pool, &config);
     let Principal::User {
         user_id,
         global_roles,
@@ -329,7 +333,7 @@ async fn machines_bind_one_subject_and_leave_local_roles_and_groups_unchanged() 
         .expect("suspend machine");
     tx.commit().await.expect("commit machine suspension");
     rejection(
-        Identity::new(pool.clone(), &config)
+        uncached_identity(pool, &config)
             .resolve(verified(subject, Some("builder"), machine_claims))
             .await,
         "inactive_user",
@@ -341,7 +345,7 @@ async fn machines_bind_one_subject_and_leave_local_roles_and_groups_unchanged() 
 async fn explicit_unverified_email_is_not_stored_and_suspension_rolls_back_sync() {
     let db = TestDb::start().await;
     let pool = db.db().pool();
-    let identity = Identity::new(pool.clone(), &oidc_config());
+    let identity = uncached_identity(pool, &oidc_config());
     identity
         .resolve(verified(
             "alice",

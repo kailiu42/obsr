@@ -1,4 +1,4 @@
-use std::fmt::Display;
+use std::{borrow::Cow, fmt::Display};
 
 use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
@@ -13,16 +13,20 @@ pub(crate) const XML_CONTENT_TYPE: &str = "application/xml; charset=utf-8";
 pub(crate) struct ApiError {
     status: StatusCode,
     code: &'static str,
-    summary: &'static str,
+    summary: Cow<'static, str>,
     headers: HeaderMap,
 }
 
 impl ApiError {
-    pub(crate) fn new(status: StatusCode, code: &'static str, summary: &'static str) -> Self {
+    pub(crate) fn new(
+        status: StatusCode,
+        code: &'static str,
+        summary: impl Into<Cow<'static, str>>,
+    ) -> Self {
         Self {
             status,
             code,
-            summary,
+            summary: summary.into(),
             headers: HeaderMap::new(),
         }
     }

@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 use super::principal::{Principal, PrincipalKind};
+use crate::authz::{Authz, Denial};
 use crate::error::ApiError;
 
 const MAX_CACHED_IDENTITIES: u64 = 10_000;
@@ -25,6 +26,7 @@ const MAX_DB_RETRIES: usize = 2;
 /// Resolves verified OIDC identities through the local users and groups repositories.
 pub(crate) struct Identity {
     pool: PgPool,
+    authz: Authz,
     claims: ClaimsConfig,
     roles: GlobalRolesConfig,
     client_logins: BTreeMap<String, String>,
@@ -57,9 +59,10 @@ enum Mapping<'a> {
 
 impl Identity {
     /// Configures account mapping and the maximum staleness of cached local privileges.
-    pub(crate) fn new(pool: PgPool, config: &ApiOidcConfig) -> Self {
+    pub(crate) fn new(pool: PgPool, config: &ApiOidcConfig, authz: Authz) -> Self {
         Self {
             pool,
+            authz,
             claims: config.claims.clone(),
             roles: config.global_roles.clone(),
             client_logins: config.client_logins.clone(),
@@ -204,6 +207,8 @@ impl Identity {
         self.reject_reserved_login(&user.login)
             .map_err(SyncError::Rejected)?;
         require_active(&user)?;
+        let previous_groups = PgGroups.groups_of(&mut tx, user.id).await?;
+        let previous_roles = PgUsers.global_roles(&mut tx, user.id).await?;
         for title in groups {
             match PgGroups.sync_from_idp(&mut tx, title, None).await {
                 // `sync_memberships` ignores these same conflicts using byte-exact matching;
@@ -216,7 +221,18 @@ impl Identity {
         PgUsers
             .replace_global_roles(&mut tx, user.id, roles)
             .await?;
-        tx.commit().await?;
+        let current_groups = PgGroups.groups_of(&mut tx, user.id).await?;
+        let current_roles = PgUsers.global_roles(&mut tx, user.id).await?;
+        if !previous_groups
+            .iter()
+            .map(|g| g.id)
+            .eq(current_groups.iter().map(|g| g.id))
+            || previous_roles != current_roles
+        {
+            self.authz.commit_and_invalidate(tx).await?;
+        } else {
+            tx.commit().await?;
+        }
         Ok(user)
     }
 
@@ -357,11 +373,7 @@ fn login_conflict() -> ApiError {
 
 fn require_active(user: &User) -> Result<(), SyncError> {
     if user.suspended_at.is_some() {
-        Err(SyncError::Rejected(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "inactive_user",
-            "Your account is not active. Talk to your OBS Admin.",
-        )))
+        Err(SyncError::Rejected(Denial::InactiveUser.into()))
     } else {
         Ok(())
     }

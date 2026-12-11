@@ -104,6 +104,7 @@ tower-http = { version = "0.6", features = ["limit", "request-id", "sensitive-he
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 url = { version = "2.5", features = ["serde"] }
+uuid = { version = "1.29", features = ["v4"] }
 windows-native-keyring-store = "1"
 wiremock = "0.6"
 zbus-secret-service-keyring-store = { version = "1", features = ["rt-tokio-crypto-rust"] }

@@ -1,0 +1,59 @@
+use obsr_model::types::{PackageName, ProjectName};
+
+/// Authorization for a specific write and its target.
+#[derive(Debug)]
+#[must_use]
+pub struct Authorized<Op> {
+    target: Op,
+}
+
+impl<Op> Authorized<Op> {
+    pub(super) fn new(target: Op) -> Self {
+        Self { target }
+    }
+
+    /// Returns the exact target that a write must use.
+    pub fn target(&self) -> &Op {
+        &self.target
+    }
+}
+
+/// Target of an authorized project creation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CreateProject {
+    /// Name of the project to create.
+    pub name: ProjectName,
+}
+
+/// Target of an authorized project modification.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ModifyProject {
+    /// ID of the existing project.
+    pub id: i64,
+    /// Name of the existing project.
+    pub name: ProjectName,
+}
+
+/// Target of an authorized package creation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CreatePackage {
+    /// ID of the existing project in which to create the package.
+    pub project_id: i64,
+    /// Name of that project.
+    pub project: ProjectName,
+    /// Name of the package to create.
+    pub package: PackageName,
+}
+
+/// Target of an authorized package modification.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ModifyPackage {
+    /// ID of the existing package.
+    pub id: i64,
+    /// ID of the existing project containing the package.
+    pub project_id: i64,
+    /// Name of that project.
+    pub project: ProjectName,
+    /// Name of the existing package.
+    pub package: PackageName,
+}

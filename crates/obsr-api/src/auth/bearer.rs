@@ -1,18 +1,15 @@
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use moka::future::Cache;
 use obsr_config::sections::ApiOidcConfig;
-use obsr_db::config::{ConfigurationRepository, PgConfiguration};
 use obsr_oidc::{IntrospectionConfig, Verifier, VerifierConfig};
 use sqlx::PgPool;
-use std::time::Duration;
 
 use super::{AuthPolicy, Principal, identity::Identity};
+use crate::authz::Authz;
 use crate::error::ApiError;
 
 pub(crate) struct Bearer {
     pub(crate) verifier: Verifier,
     identity: Identity,
-    anonymous: Cache<(), bool>,
     challenge: HeaderValue,
 }
 
@@ -20,6 +17,7 @@ impl Bearer {
     pub(crate) fn new(
         config: &ApiOidcConfig,
         pool: PgPool,
+        authz: &Authz,
         metadata_url: &url::Url,
     ) -> anyhow::Result<Self> {
         let challenge = HeaderValue::from_str(&format!(
@@ -43,11 +41,7 @@ impl Bearer {
         })?;
         Ok(Self {
             verifier,
-            identity: Identity::new(pool, config),
-            anonymous: Cache::builder()
-                .max_capacity(1)
-                .time_to_live(Duration::from_secs(30))
-                .build(),
+            identity: Identity::new(pool, config, authz.clone()),
             challenge,
         })
     }
@@ -56,15 +50,22 @@ impl Bearer {
         &self,
         policy: AuthPolicy,
         headers: &HeaderMap,
-        pool: &PgPool,
+        authz: &Authz,
     ) -> Result<Principal, ApiError> {
         if policy == AuthPolicy::Public {
             return Ok(Principal::Anonymous);
         }
+        if policy == AuthPolicy::AnonymousOnly {
+            return if authz.settings().await?.anonymous {
+                Ok(Principal::Anonymous)
+            } else {
+                Err(self.unauthorized(None))
+            };
+        }
 
         let mut values = headers.get_all(header::AUTHORIZATION).iter();
         let Some(value) = values.next() else {
-            if policy == AuthPolicy::AnonymousIfAllowed && self.anonymous_allowed(pool).await? {
+            if policy == AuthPolicy::AnonymousIfAllowed && authz.settings().await?.anonymous {
                 return Ok(Principal::Anonymous);
             }
             return Err(self.unauthorized(None));
@@ -91,17 +92,6 @@ impl Bearer {
             }
         })?;
         self.identity.resolve(token).await
-    }
-
-    async fn anonymous_allowed(&self, pool: &PgPool) -> Result<bool, ApiError> {
-        self.anonymous
-            .try_get_with((), async {
-                let mut connection = pool.acquire().await.map_err(anyhow::Error::from)?;
-                let config = PgConfiguration.get(&mut connection).await?;
-                Ok::<_, anyhow::Error>(config.anonymous)
-            })
-            .await
-            .map_err(ApiError::internal)
     }
 
     fn unauthorized(&self, description: Option<&'static str>) -> ApiError {

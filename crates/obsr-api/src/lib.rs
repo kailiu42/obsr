@@ -7,6 +7,7 @@
 
 mod app;
 pub mod auth;
+pub mod authz;
 mod client_ip;
 mod cmd;
 mod error;

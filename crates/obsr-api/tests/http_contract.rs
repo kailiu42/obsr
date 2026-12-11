@@ -14,11 +14,12 @@ use axum::{
     http::{Method, Request, StatusCode, header},
     response::Response,
 };
-use obsr_api::{Api, auth::AuthPolicy};
+use obsr_api::{Api, auth::AuthPolicy, authz::Authz};
 use obsr_config::{EnvSource, FileSource, LoadOptions, components::ApiConfig};
 use obsr_db::{
+    auth::users::{PgUsers, Suspension, UserRepository},
     config::{ConfigurationRepository, PgConfiguration},
-    testing::TestDb,
+    testing::{TestDb, TestRedis},
 };
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
@@ -71,7 +72,7 @@ fn idle_api(config: &ApiConfig) -> Api {
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://unused@localhost/unused")
         .expect("test database options");
-    Api::new(config, pool).expect("assemble API")
+    Api::new(config, pool, None).expect("assemble API")
 }
 
 async fn idp() -> (MockServer, String) {
@@ -352,7 +353,7 @@ async fn authenticated_identity_routes_and_unsupported_operations_match_obs_xml(
         .await;
     let mut config = config(&issuer, "https://api.example.test");
     config.api.max_body_size = NonZeroUsize::new(512).expect("nonzero limit");
-    let router = Api::new(&config, db.db().pool().clone())
+    let router = Api::new(&config, db.db().pool().clone(), None)
         .expect("configure API")
         .router();
 
@@ -478,9 +479,11 @@ async fn anonymous_policy_depends_on_persisted_configuration() {
             .await
             .expect("set anonymous policy");
         tx.commit().await.expect("commit settings");
-        let response = Api::new(&config, pool.clone())
+        let router = Api::new(&config, pool.clone(), None)
             .expect("configure API")
-            .router()
+            .router();
+        let response = router
+            .clone()
             .oneshot(
                 Request::get("/group")
                     .extension(AuthPolicy::AnonymousIfAllowed)
@@ -500,5 +503,86 @@ async fn anonymous_policy_depends_on_persisted_configuration() {
             )
             .await;
         }
+        for uri in ["/public", "/public/source/example"] {
+            let response = request(
+                &router,
+                Method::GET,
+                uri,
+                Some("Bearer ignored"),
+                Body::empty(),
+            )
+            .await;
+            if anonymous {
+                // No public content handler is installed yet, but no credential was verified.
+                assert_status(response, StatusCode::NOT_FOUND, "not_found").await;
+            } else {
+                assert_status(
+                    response,
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_required",
+                )
+                .await;
+            }
+        }
+        for uri in ["/publicity", "/group"] {
+            let response = request(&router, Method::GET, uri, None, Body::empty()).await;
+            assert_status(
+                response,
+                StatusCode::UNAUTHORIZED,
+                "authentication_required",
+            )
+            .await;
+        }
     }
+}
+
+#[tokio::test]
+async fn suspension_invalidates_a_previously_authenticated_request() {
+    let db = TestDb::start().await;
+    let cache = TestRedis::start().await;
+    let pool = db.db().pool();
+    let (server, issuer) = idp().await;
+    Mock::given(method("POST"))
+        .and(path("/introspect"))
+        .and(body_string_contains("token=active"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "active": true,
+            "sub": "alice-id",
+            "preferred_username": "alice",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let config = config(&issuer, "https://api.example.test");
+    let router = Api::new(&config, pool.clone(), Some(cache.redis().clone()))
+        .expect("configure cached API")
+        .router();
+    let get_group = || {
+        request(
+            &router,
+            Method::GET,
+            "/group",
+            Some("Bearer active"),
+            Body::empty(),
+        )
+    };
+    assert_eq!(get_group().await.status(), StatusCode::OK);
+
+    let mut tx = pool.begin().await.expect("begin suspension");
+    let alice = PgUsers
+        .get_by_login(&mut tx, &"alice".parse().expect("valid login"))
+        .await
+        .expect("load user")
+        .expect("provisioned by authentication");
+    PgUsers
+        .set_suspended(&mut tx, alice.id, Suspension::Suspend)
+        .await
+        .expect("suspend user");
+    let writer = Authz::new(pool.clone(), Some(cache.redis().clone()));
+    writer
+        .commit_and_invalidate(tx)
+        .await
+        .expect("commit suspension");
+
+    assert_status(get_group().await, StatusCode::FORBIDDEN, "inactive_user").await;
 }
