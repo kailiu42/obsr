@@ -219,15 +219,7 @@ impl StorageClient {
             .await?;
         let response = self.check_misdirected(None, response).await?;
         let response = expect_status(response, &[StatusCode::OK]).await?;
-        // Each valid result path is ASCII with no JSON escape characters. Allow the
-        // server to report every submitted file, even when the list exceeds 8 KiB.
-        let limit = result
-            .files
-            .iter()
-            .fold(MAX_RESPONSE_JSON_BYTES, |limit, file| {
-                limit.saturating_add(file.name.len()).saturating_add(3)
-            });
-        decode_json(response, limit).await
+        decode_json(response, crate::v1::MAX_COMMIT_RESPONSE_BYTES).await
     }
 
     /// Opens a source blob for streaming reads; consume the returned response incrementally.

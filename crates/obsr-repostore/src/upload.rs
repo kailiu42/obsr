@@ -21,11 +21,12 @@ use obsr_proto::dataplane::{UPLOAD_CONTENT_TYPE, UPLOAD_OFFSET, validate_result_
 use obsr_storage_client::routes::{COMMIT_PATH, WORKER_UPLOAD_PATH};
 use obsr_storage_client::server::auth::{AuthError, ServiceCaller, WorkerCaller};
 use obsr_storage_client::server::response::ApiError;
-use obsr_storage_client::v1::{CommitFile, CommitRequest, CommitResponse, MAX_UPLOAD_CHUNK_BYTES};
+use obsr_storage_client::v1::{
+    CommitFile, CommitRequest, CommitResponse, MAX_RESULT_FILES, MAX_UPLOAD_CHUNK_BYTES,
+};
 
 use crate::{RepostoreHandle, RepostoreState};
 
-const MAX_FILES: usize = 4096;
 // 4096 names of up to 1024 ASCII bytes, plus digests, sizes and JSON framing.
 const MAX_MANIFEST_BYTES: usize = 6 * 1024 * 1024;
 // Coalesce HTTP transport frames so each durable append covers multiple frames.
@@ -175,7 +176,7 @@ async fn patch_locked(
     }
 
     let incoming = RepoLayout::incoming_attempt(job.id, job.attempt).map_err(store_error)?;
-    let (files, bytes) = match volume.tree_usage(&incoming, MAX_FILES).await {
+    let (files, bytes) = match volume.tree_usage(&incoming, MAX_RESULT_FILES).await {
         Ok(usage) => (usage.files, usage.bytes),
         Err(StoreError::NotFound) => {
             // Import removes the sealed files. Their absence is not permission to
@@ -210,7 +211,7 @@ async fn patch_locked(
         }
         Err(error) => return Err(store_error(error).into()),
     };
-    if existing.is_none() && files >= MAX_FILES {
+    if existing.is_none() && files >= MAX_RESULT_FILES {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "too_many_files",
@@ -323,7 +324,7 @@ fn validate_manifest(request: &mut CommitRequest) -> Result<(), ApiError> {
             "expected a supported outcome and unique valid file names including logfile",
         )
     };
-    if request.files.len() > MAX_FILES {
+    if request.files.len() > MAX_RESULT_FILES {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "too_many_files",
@@ -485,7 +486,7 @@ async fn verify_manifest(
     incoming: &VolumePath,
     files: &[CommitFile],
 ) -> Result<Vec<String>, ApiError> {
-    let staged = match volume.list_tree(incoming, MAX_FILES).await {
+    let staged = match volume.list_tree(incoming, MAX_RESULT_FILES).await {
         Ok(staged) => staged,
         Err(StoreError::NotFound) => Vec::new(),
         Err(error) => return Err(store_error(error)),

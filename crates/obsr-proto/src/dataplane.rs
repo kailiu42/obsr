@@ -24,7 +24,8 @@ pub const CONTENT_TYPE: &str = "content-type";
 pub const UPLOAD_CONTENT_TYPE: &str = "application/offset+octet-stream";
 
 const MAX_SEGMENT_BYTES: usize = 255;
-const MAX_NAME_BYTES: usize = 1024;
+/// Maximum byte length of a result path, including its `/` separators.
+pub const MAX_RESULT_NAME_BYTES: usize = 1024;
 
 /// A result name is not a valid relative path in the v1 storage protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +67,7 @@ impl std::error::Error for InvalidResultName {}
 /// Returns [`InvalidResultName`] if the name exceeds 1024 bytes or contains an
 /// empty, dot, dot-dot, oversized, or disallowed-character path segment.
 pub fn validate_result_name(name: &str) -> Result<(), InvalidResultName> {
-    if name.len() > MAX_NAME_BYTES {
+    if name.len() > MAX_RESULT_NAME_BYTES {
         return Err(InvalidResultName::NameTooLong);
     }
     for segment in name.split('/') {
