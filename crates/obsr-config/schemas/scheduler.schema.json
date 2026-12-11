@@ -151,13 +151,20 @@
           ],
           "description": "Optional Redis password supplied separately from the URL."
         },
+        "tls_ca_cert_file": {
+          "description": "PEM CA bundle for a `rediss` or `valkeys` connection.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "url": {
-          "description": "Redis URL without embedded credentials.",
+          "description": "Redis or Valkey URL with a host and optional database index, without credentials or options.",
           "format": "uri",
           "type": "string"
         },
         "username": {
-          "description": "Optional Redis ACL username.",
+          "description": "Optional Redis ACL username; requires a password when set.",
           "type": [
             "string",
             "null"

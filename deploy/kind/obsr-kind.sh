@@ -204,8 +204,7 @@ up() {
     jq -n --rawfile env "$state/credentials.env" '
         ($env | split("\n") | map(select(length > 0) | split("=") | {key: .[0], value: .[1]}) | from_entries) as $creds
         | {apiVersion: "v1", kind: "Secret", metadata: {name: "obsr-valkey", namespace: "obsr-deps"},
-           data: {password: ($creds.OBSR_VALKEY_PASSWORD | @base64),
-                  uri: ("redis://:" + $creds.OBSR_VALKEY_PASSWORD + "@obsr-valkey.obsr-deps.svc.cluster.local:6379/0" | @base64)}},
+           data: {password: ($creds.OBSR_VALKEY_PASSWORD | @base64)}},
           {apiVersion: "v1", kind: "Secret", metadata: {name: "obsr-oidc", namespace: "obsr"},
            data: {"client-secret": ($creds.OBSR_WEBUI_SECRET | @base64)}}
     ' | secret_stream

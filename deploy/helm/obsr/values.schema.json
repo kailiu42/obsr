@@ -56,9 +56,38 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "url": {
+          "type": "string",
+          "pattern": "^((redis|valkey)s?://[^@/?#\\s\\\\]+(/[0-9]*)?)?$"
+        },
+        "username": { "type": "string" },
         "existingSecret": { "$ref": "#/$defs/optionalReference" },
-        "uriKey": { "$ref": "#/$defs/secretKey" },
-        "config": { "type": "object" }
+        "passwordKey": { "$ref": "#/$defs/secretKey" },
+        "config": { "type": "object" },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "caSecret": { "$ref": "#/$defs/optionalReference" },
+            "caKey": { "$ref": "#/$defs/secretKey" },
+            "config": { "type": "object" }
+          }
+        }
+      },
+      "if": {
+        "required": ["url", "tls"],
+        "properties": {
+          "url": { "minLength": 1 },
+          "tls": {
+            "required": ["caSecret"],
+            "properties": { "caSecret": { "minLength": 1 } }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "url": { "pattern": "^(redis|valkey)s://" }
+        }
       }
     },
     "oidc": {

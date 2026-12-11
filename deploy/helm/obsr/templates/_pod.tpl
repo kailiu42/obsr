@@ -52,13 +52,17 @@ readinessProbe:
 {{- $config := dict -}}
 {{- range $dependency := .dependencies -}}
   {{- $values := get $.root.Values $dependency -}}
-  {{- if and (eq $dependency "database") $values.url -}}
-    {{- $config = mustMergeOverwrite $config (dict "database" (dict "url" $values.url)) -}}
+  {{- $isEndpoint := or (eq $dependency "database") (eq $dependency "redis") -}}
+  {{- if and $isEndpoint $values.url -}}
+    {{- $config = mustMergeOverwrite $config (dict $dependency (dict "url" $values.url)) -}}
+  {{- end -}}
+  {{- if and (eq $dependency "redis") $values.username -}}
+    {{- $config = mustMergeOverwrite $config (dict "redis" (dict "username" $values.username)) -}}
   {{- end -}}
   {{- if $values.existingSecret -}}
     {{- $config = mustMergeOverwrite $config (deepCopy $values.config) -}}
   {{- end -}}
-  {{- if and (eq $dependency "database") $values.tls.caSecret -}}
+  {{- if and $isEndpoint $values.tls.caSecret -}}
     {{- $config = mustMergeOverwrite $config (deepCopy $values.tls.config) -}}
   {{- end -}}
 {{- end -}}
@@ -97,18 +101,17 @@ key names without changing the in-container paths or the runtime mappings.
 {{- $refs := dict -}}
 {{- $dependencies := default list .dependencies -}}
 {{- $values := .root.Values -}}
-{{- if has "database" $dependencies -}}
-  {{- with $values.database -}}
-    {{- if .existingSecret -}}
-      {{- $_ := set $refs "database" (dict "name" .existingSecret "key" .passwordKey "file" "password") -}}
-    {{- end -}}
-    {{- if .tls.caSecret -}}
-      {{- $_ := set $refs "database-ca" (dict "name" .tls.caSecret "key" .tls.caKey "file" "ca.crt") -}}
+{{- range $dependency := list "database" "redis" -}}
+  {{- if has $dependency $dependencies -}}
+    {{- with get $values $dependency -}}
+      {{- if .existingSecret -}}
+        {{- $_ := set $refs $dependency (dict "name" .existingSecret "key" .passwordKey "file" "password") -}}
+      {{- end -}}
+      {{- if .tls.caSecret -}}
+        {{- $_ := set $refs (printf "%s-ca" $dependency) (dict "name" .tls.caSecret "key" .tls.caKey "file" "ca.crt") -}}
+      {{- end -}}
     {{- end -}}
   {{- end -}}
-{{- end -}}
-{{- if and (has "redis" $dependencies) $values.redis.existingSecret -}}
-  {{- $_ := set $refs "redis" (dict "name" $values.redis.existingSecret "key" $values.redis.uriKey "file" "uri") -}}
 {{- end -}}
 {{- if and (has "oidc" $dependencies) $values.oidc.existingSecret -}}
   {{- $_ := set $refs "oidc" (dict "name" $values.oidc.existingSecret "key" $values.oidc.clientSecretKey "file" "client-secret") -}}

@@ -88,7 +88,10 @@ Docker. Without Docker, set `OBSR_TEST_DATABASE_URL` to a PostgreSQL test role
 with `CREATEDB` and access to the `postgres` maintenance database, and set
 `OBSR_TEST_REDIS_URL` to a Valkey test service. Do not use production services.
 When testing `obsr-db` by itself, enable `--features testing,redis`.
-The TLS fixtures require Docker and skip when `OBSR_TEST_DATABASE_URL` is set.
+The TLS fixtures require Docker to control the server's CA and authentication.
+The PostgreSQL TLS test skips when `OBSR_TEST_DATABASE_URL` is set; the Valkey
+TLS test skips when `OBSR_TEST_REDIS_URL` is set. With Docker enabled, run the
+Valkey TLS test using `cargo test -p obsr-db --features testing,redis --test redis_tls`.
 
 After adding a migration or changing a checked SQL query, install `sqlx-cli`
 0.9.1 and point `DATABASE_URL` at a disposable PostgreSQL 17 database:

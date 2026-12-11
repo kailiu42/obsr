@@ -12,9 +12,10 @@ database:
   min_connections: 1
   acquire_timeout: "5s"
 redis:
-  url: redis://valkey.example.test:6379
+  url: rediss://valkey.example.test:6379
   username: obsr
   password_file: /run/secrets/obsr/redis-password
+  tls_ca_cert_file: /etc/obsr/ca/redis-ca.crt
 public:
   domain_mode: split
   api_url: https://api.obsr.example.test

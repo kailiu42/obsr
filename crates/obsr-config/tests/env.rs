@@ -41,6 +41,7 @@ fn typed_numbers_booleans_and_raw_numeric_looking_strings() {
             ("OBSR__Database__MAX_CONNECTIONS", "0021"),
             ("OBSR__OIDC__INSECURE_ALLOW_HTTP_ISSUER", "true"),
             ("OBSR__REDIS__USERNAME", "0007"),
+            ("OBSR__REDIS__PASSWORD", "test-password"),
             ("OBSR__OIDC__INTROSPECTION__CLIENT_ID", "00123"),
             ("OBSR__OIDC__INTROSPECTION__CLIENT_SECRET", "[literal"),
             ("UNRELATED_ENV", "ignored"),
@@ -79,6 +80,21 @@ fn database_tls_overrides_and_removed_url_file_use_config_paths() {
     assert_eq!(error.issues()[0].path(), "database.url_file");
     assert!(error.issues()[0].reason().contains("unknown field"));
     assert!(!error.to_string().contains("not-echoed"));
+}
+
+#[test]
+fn redis_tls_overrides_accept_a_private_ca_only_with_tls() {
+    let ca = ("OBSR__REDIS__TLS_CA_CERT_FILE", "/example/redis-ca.crt");
+    let config = load_api(API, &[("OBSR__REDIS__URL", "valkeys://localhost"), ca])
+        .expect("load Redis TLS overrides");
+    assert_eq!(
+        config.redis.tls_ca_cert_file.as_deref(),
+        Some(Path::new(ca.1))
+    );
+
+    let error = load_api(API, &[ca]).expect_err("plaintext Redis does not use a CA bundle");
+    assert_eq!(error.issues()[0].path(), "redis.tls_ca_cert_file");
+    assert_eq!(error.issues()[0].source(), &ConfigSource::Env(ca.0.into()));
 }
 
 #[test]

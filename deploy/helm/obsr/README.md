@@ -43,6 +43,17 @@ will integrate the schemas exported by `obsr-admin config schema`.
   read-only to `/etc/obsr/secrets/database/password`. To trust a private CA,
   set `database.tls.caSecret`; the chart sets `ssl_mode: verify-full` and
   points `ssl_root_cert_file` at `/etc/obsr/secrets/database-ca/ca.crt`.
+- Set `redis.url` to a credential-free `rediss://` or `valkeys://` endpoint
+  for TLS (`redis://` or `valkey://` for plaintext). Use an optional `/<db>`
+  path, without userinfo, query parameters or fragments. Set
+  `redis.username` only for a named ACL user and `redis.existingSecret` to
+  the password Secret. `redis.passwordKey` defaults to `password`, projected
+  read-only to `/etc/obsr/secrets/redis/password`. For a private CA, set
+  `redis.tls.caSecret`; `redis.tls.caKey` defaults to `ca.crt`, projected
+  read-only to `/etc/obsr/secrets/redis-ca/ca.crt`. The Redis TLS certificate
+  must cover the hostname used in the URL. If upgrading from the URI
+  Secret configuration, remove `redis.uriKey` and any `redis.url_file`
+  runtime override, and put only the password in the new Secret key.
 - Image names follow the executable, not the workload:
   `<global.image.registry>/obsr-<binary>` (for example, `obsr-api`).
   Backend role templates (`srcstore`, `repostore`, `scheduler`, `dispatcher`,

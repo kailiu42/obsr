@@ -1,0 +1,12 @@
+obsr:
+  database:
+    url: postgres://obsr@postgres.example.test/obsr
+    existingSecret: ci-database
+  migrations:
+    enabled: false
+  scheduler:
+    enabled: true
+    config:
+      scheduler:
+        arch: x86_64
+        solv_cache_dir: /var/cache/obsr/solv

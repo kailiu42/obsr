@@ -7,6 +7,10 @@ release:
   namespace: obsr
 tests:
   - it: creates the runtime config before running the blocking migration hook
+    set:
+      redis.url: rediss://valkey.example.test:6380
+      redis.existingSecret: ci-redis
+      redis.tls.caSecret: ci-redis-ca
     asserts:
       - isSubset:
           path: metadata.annotations
@@ -14,6 +18,11 @@ tests:
             helm.sh/hook: pre-install,pre-upgrade
             helm.sh/hook-weight: "-10"
             helm.sh/hook-delete-policy: before-hook-creation
+        template: templates/migrate/configmap.yaml
+      - notExists:
+          path: data["admin.yaml"]
+          parse: yaml
+          innerPath: redis
         template: templates/migrate/configmap.yaml
       - isSubset:
           path: metadata.annotations

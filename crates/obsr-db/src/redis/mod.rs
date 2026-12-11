@@ -5,6 +5,7 @@
 //! when notification delivery is unavailable. Read archived logs from repostore.
 //! Do not depend on Valkey for readiness. A timed-out write may have been applied.
 
+mod connection;
 mod keys;
 #[cfg(feature = "testing")]
 pub(crate) mod testing;
@@ -23,6 +24,7 @@ use ::redis::{self as client, Client, Cmd, ErrorKind, FromRedisValue, IntoConnec
 use futures_util::StreamExt;
 
 pub use ::redis::{RedisError, RedisResult};
+pub use connection::RedisConnection;
 
 use keys::Keys;
 
@@ -99,6 +101,27 @@ impl Redis {
     ///
     /// Panics if called outside a Tokio runtime.
     pub fn new(connection: impl IntoConnectionInfo, options: RedisOptions) -> RedisResult<Self> {
+        Self::build(Client::open(connection)?, options)
+    }
+
+    /// Configure lazy Valkey connections using separate credentials and optional TLS trust roots.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid connection settings, CA files, timeouts, or TTLs.
+    /// Network, TLS handshake, and authentication errors are reported on use.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime.
+    pub fn with_connection(
+        connection: &RedisConnection,
+        options: RedisOptions,
+    ) -> RedisResult<Self> {
+        Self::build(connection.client()?, options)
+    }
+
+    fn build(client: Client, options: RedisOptions) -> RedisResult<Self> {
         if options.key_prefix.is_empty() || options.command_timeout.is_zero() {
             return Err((
                 ErrorKind::InvalidClientConfig,
@@ -109,7 +132,7 @@ impl Redis {
         let worker_ttl = options.heartbeat_interval.saturating_mul(3);
         let worker_ttl_ms = ttl_ms(worker_ttl)?;
         let log_ttl_ms = ttl_ms(options.log_ttl)?;
-        let client = Client::open(connection)?;
+        connection::prepare_tls(client.get_connection_info().addr())?;
         let config = ConnectionManagerConfig::new()
             .set_connection_timeout(Some(options.command_timeout))
             .set_response_timeout(Some(options.command_timeout));

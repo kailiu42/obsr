@@ -21,6 +21,7 @@ database:
     caSecret: obsr-pg-ca
 
 redis:
+  url: redis://obsr-valkey.obsr-deps.svc.cluster.local:6379/0
   existingSecret: obsr-valkey
 
 api:

@@ -21,8 +21,13 @@ trap 'rm -rf -- "$tmp_dir"' EXIT
 
 schema_error="$tmp_dir/schema-error"
 expect_schema_error() {
-  local path=$1 setting=$2
-  if "$helm" template check "$chart_dir" --set-string "$setting" > "$schema_error" 2>&1; then
+  local path=$1
+  shift
+  local args=() setting
+  for setting in "$@"; do
+    args+=(--set-string "$setting")
+  done
+  if "$helm" template check "$chart_dir" "${args[@]}" > "$schema_error" 2>&1; then
     printf 'Helm accepted invalid values at %s.\n' "$path" >&2
     exit 1
   fi
@@ -57,6 +62,20 @@ if [[ $(<"$tmp_dir/backend-image") != ghcr.io/kailiu42/obsr-backend:dev ]]; then
   printf 'Unexpected backend image: %s\n' "$(<"$tmp_dir/backend-image")" >&2
   exit 1
 fi
+
+expect_schema_error /redis redis.uriKey=uri
+expect_schema_error /redis/url 'redis.url=https://cache.example.test'
+expect_schema_error /redis/url 'redis.url=redis://default:bad-example@cache.example.test'
+expect_schema_error /redis/url 'redis.url=redis://default@cache.example.test'
+expect_schema_error /redis/url 'redis.url=redis://cache.example.test?password=bad-example'
+expect_schema_error /redis/url 'redis.url=rediss://cache.example.test#insecure'
+expect_schema_error /redis/url 'redis.url=redis://cache.example.test' redis.tls.caSecret=ci-redis-ca
+
+consumer_chart="$tmp_dir/consumer"
+cp -R "$chart_dir/tests/consumer" "$consumer_chart"
+mkdir "$consumer_chart/charts"
+"$helm" package "$chart_dir" --destination "$consumer_chart/charts"
+"$helm" unittest --strict "$consumer_chart"
 
 # Use the schema of each served v1 route in the checksum-verified Gateway API CRDs.
 python3 - "$tools_dir/standard-install.yaml" > "$tmp_dir/gateway-crds.json" <<'PY'
@@ -99,24 +118,36 @@ render_case() {
     > "$render_dir/$name.yaml"
 }
 
-validate_migration_config() {
-  local rendered=$1 config_file="$tmp_dir/admin.yaml"
-  python3 - "$rendered" > "$config_file" <<'PY'
+validate_config() {
+  local rendered=$1 component=$2 config_map=$3
+  local filename="$component.yaml" config_file="$tmp_dir/$component.yaml"
+  python3 - "$rendered" "$config_map" "$filename" > "$config_file" <<'PY'
 import sys
 
 import yaml
 
-with open(sys.argv[1], encoding="utf-8") as manifests:
+rendered, config_map, filename = sys.argv[1:]
+with open(rendered, encoding="utf-8") as manifests:
     config, = (
-        doc["data"]["admin.yaml"]
+        doc["data"][filename]
         for doc in yaml.safe_load_all(manifests)
-        if doc and doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "check-migrate-config"
+        if doc and doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == config_map
     )
 sys.stdout.write(config)
 PY
-  "$OBSR_ADMIN_BIN" config validate --component admin --file "$config_file" \
+  "$OBSR_ADMIN_BIN" config validate --component "$component" --file "$config_file" \
     --no-env --skip-secret-files
 }
+
+for mode in plain tls; do
+  printf '\n==> Helm Redis consumer (%s)\n' "$mode"
+  rendered="$tmp_dir/redis-$mode.yaml"
+  "$helm" template check "$consumer_chart" --namespace obsr --kube-version 1.34.0 \
+    --values "$consumer_chart/values-$mode.yaml" > "$rendered"
+  if [[ -n ${OBSR_ADMIN_BIN:-} ]]; then
+    validate_config "$rendered" scheduler check-scheduler-config
+  fi
+done
 
 for version in 1.34.0 1.37.0; do
   render_dir="$tmp_dir/$version"
@@ -132,7 +163,7 @@ for version in 1.34.0 1.37.0; do
 
   if [[ -n ${OBSR_ADMIN_BIN:-} ]]; then
     printf '\n==> Validate migration configuration (Kubernetes %s)\n' "$version"
-    validate_migration_config "$render_dir/gateway.yaml"
+    validate_config "$render_dir/gateway.yaml" admin check-migrate-config
   fi
 
   printf '\n==> kubeconform (Kubernetes %s)\n' "$version"
@@ -141,5 +172,5 @@ for version in 1.34.0 1.37.0; do
 done
 
 if [[ -z ${OBSR_ADMIN_BIN:-} ]]; then
-  printf '\nSkipped validation of rendered migration configuration; set OBSR_ADMIN_BIN to the obsr-admin binary.\n'
+  printf '\nSkipped validation of rendered migration and scheduler configuration; set OBSR_ADMIN_BIN to the obsr-admin binary.\n'
 fi
