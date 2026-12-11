@@ -1,6 +1,6 @@
 {{- $root := .Subcharts.obsr -}}
 {{- if $root.Values.scheduler.enabled -}}
-{{- $context := dict "root" $root "component" "scheduler" "dependencies" (list "database" "redis") -}}
+{{- $context := dict "root" $root "component" "scheduler" "imageName" "backend" "dependencies" (list "database" "redis") -}}
 apiVersion: v1
 kind: Pod
 metadata:

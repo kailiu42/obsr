@@ -70,6 +70,7 @@ expect_schema_error /redis/url 'redis.url=redis://default@cache.example.test'
 expect_schema_error /redis/url 'redis.url=redis://cache.example.test?password=bad-example'
 expect_schema_error /redis/url 'redis.url=rediss://cache.example.test#insecure'
 expect_schema_error /redis/url 'redis.url=redis://cache.example.test' redis.tls.caSecret=ci-redis-ca
+expect_schema_error /redis/existingSecret redis.username=ci-scheduler
 
 consumer_chart="$tmp_dir/consumer"
 cp -R "$chart_dir/tests/consumer" "$consumer_chart"
