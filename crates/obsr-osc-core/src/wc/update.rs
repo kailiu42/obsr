@@ -29,6 +29,7 @@ use crate::util::fnmatch;
 
 const JOURNAL: &str = "_in_update";
 const MANIFEST: &str = "_in_update/_files";
+const BACKUP_TEMP_PREFIX: &str = ".in_update-";
 // `_files` is also a valid source name, so its backup cannot use the ordinary slot.
 const FILES_BACKUP: &str = ".files-update.copy";
 
@@ -277,6 +278,7 @@ pub async fn update_package(
         output: &mut output,
     };
 
+    update.clean_backup_temps()?;
     if let Some(pending) = wc.store.read_file(MANIFEST)?.filter(|raw| !raw.is_empty()) {
         (update.output)("resuming broken update...\n");
         let target = files_xml::pending(&pending)?;
@@ -293,6 +295,9 @@ pub async fn update_package(
                 },
             )
             .await?;
+        if let Some(active) = active {
+            download::unlink(&update.backup_path(&active)?)?;
+        }
         update.clean_transaction()?;
         current = target;
     }
@@ -332,6 +337,13 @@ struct PackageUpdate<'a, F> {
 enum Pass<'a> {
     New,
     Resume { active: Option<&'a str> },
+}
+
+struct MergePaths {
+    working: PathBuf,
+    mine: PathBuf,
+    theirs: PathBuf,
+    pristine: PathBuf,
 }
 
 impl<F: FnMut(&str)> PackageUpdate<'_, F> {
@@ -470,48 +482,53 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
                 self.package_error("PackageInternalError", "too many files in '_in_update' dir")
             );
         }
-        let name = entry
+        let filename = entry
             .file_name()
             .into_string()
             .map_err(|_| WcError::Invalid("invalid update backup name".into()))?;
         let backup = entry.path();
-        let name = if name == FILES_BACKUP {
-            "_files".to_owned()
-        } else if name.ends_with(".copy") {
-            file_name(&name)?;
-            download::unlink(&backup)?;
-            return Ok(None);
+        let tracked = |name| entries(local).any(|entry| entry.name.as_deref() == Some(name));
+        let name = if filename == FILES_BACKUP {
+            "_files"
         } else {
-            file_name(&name)?;
-            name
+            filename.as_str()
         };
-        if !entries(local).any(|entry| entry.name.as_deref() == Some(name.as_str())) {
+        if !tracked(name) {
+            if name.strip_suffix(".copy").is_some_and(tracked) {
+                download::unlink(&backup)?;
+                return Ok(None);
+            }
             return Err(self.package_error(
                 "PackageInternalError",
-                "'%s' is not known by meta but exists in '_in_update' dir",
+                &format!("'{filename}' is not known by meta but exists in '_in_update' dir"),
             ));
         }
-        let working = self.wc.store.root().join(&name);
+        file_name(name)?;
+        // A file already in conflict never creates a backup. Clear any entry written
+        // by the interrupted merge so that we replay it against the old pristine.
+        self.remove_tracking("_in_conflict", name)?;
+        let working = self.wc.store.root().join(name);
         if working.is_file() {
             if download::same_contents(&working, &backup)? {
-                download::unlink(&backup)?;
-            } else {
-                let saved = tempfile::Builder::new()
-                    .prefix(&format!("{name}."))
-                    .tempfile_in(self.wc.store.root())?;
-                let (_, saved) = saved.keep().map_err(|error| error.error)?;
-                fs::rename(&working, &saved)?;
-                fs::rename(&backup, &working)?;
-                (self.output)(&format!(
-                    "warning: it seems you modified '{}' after the broken update. Restored original file and saved modified version to '{}'.\n",
-                    working.display(),
-                    saved.display()
-                ));
+                return Ok(Some(name.to_owned()));
             }
+            let saved = tempfile::Builder::new()
+                .prefix(&format!("{name}."))
+                .tempfile_in(self.wc.store.root())?;
+            let (_, saved) = saved.keep().map_err(|error| error.error)?;
+            fs::rename(&working, &saved)?;
+            self.copy_backup(&backup, &working)?;
+            (self.output)(&format!(
+                "warning: it seems you modified '{}' after the broken update. Restored original file and saved modified version to '{}'.\n",
+                working.display(),
+                saved.display()
+            ));
         } else {
-            fs::rename(&backup, &working)?;
+            self.copy_backup(&backup, &working)?;
         }
-        Ok(Some(name))
+        // Keep the backup until replay commits; another interruption must still
+        // distinguish the restored original from a completed merge.
+        Ok(Some(name.to_owned()))
     }
 
     async fn apply(
@@ -538,19 +555,17 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
         };
         let mut changes = Changes::new(local, target, &prior);
         if let Pass::Resume { active } = pass {
-            for group in [&mut changes.added, &mut changes.kept] {
-                let mut complete = Vec::new();
-                for (index, (name, entry)) in group.iter().enumerate() {
-                    if active != Some(*name)
-                        && self.wc.store.root().join(name).is_file()
-                        && self.cache_matches(name, entry.md5.as_ref())?
-                    {
-                        complete.push(index);
-                    }
+            let mut complete = Vec::new();
+            for (index, (name, entry)) in changes.added.iter().enumerate() {
+                if active != Some(*name)
+                    && store.root().join(name).is_file()
+                    && self.cache_matches(name, entry.md5.as_ref())?
+                {
+                    complete.push(index);
                 }
-                for index in complete.into_iter().rev() {
-                    group.remove(index);
-                }
+            }
+            for index in complete.into_iter().rev() {
+                changes.added.remove(index);
             }
         }
         for (name, _) in &changes.added {
@@ -590,10 +605,25 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
             }
         }
         for (name, entry) in changes.kept {
-            let state = status(name)?;
             let changed = prior
                 .get(name)
                 .is_some_and(|before| before.md5 != entry.md5);
+            if let Pass::Resume { active } = pass
+                && active != Some(name)
+                && store.root().join(name).is_file()
+            {
+                if self.cache_matches(name, entry.md5.as_ref())? {
+                    continue;
+                }
+                if active.is_none() && changed {
+                    let conflict = state.conflicts.iter().any(|item| item == name);
+                    if let Some(status) = self.resume_committed_merge(name, entry, conflict)? {
+                        self.stat(status, name);
+                        continue;
+                    }
+                }
+            }
+            let state = status(name)?;
             match state {
                 FileState::Modified if changed => {
                     let status = self.merge_file(name, entry, revision).await?;
@@ -616,9 +646,6 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
                 FileState::Deleted if changed && self.wc.store.root().join(name).exists() => {
                     let status = self.merge_file(name, entry, revision).await?;
                     self.stat(status, name);
-                    if status == 'C' {
-                        self.remove_tracking("_to_be_deleted", name)?;
-                    }
                 }
                 FileState::Unchanged | FileState::Deleted if changed => {
                     self.replace_file(name, entry, revision).await?;
@@ -672,27 +699,52 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
 
     fn remove_tracking(&self, list: &str, name: &str) -> Result<bool, WcError> {
         let mut names = self.wc.store.read_list(list)?.unwrap_or_default();
-        let Some(position) = names.iter().position(|entry| entry == name) else {
+        let before = names.len();
+        names.retain(|entry| entry != name);
+        if before == names.len() {
             return Ok(false);
-        };
-        names.remove(position);
+        }
         self.wc
             .store
             .write_list(list, (!names.is_empty()).then_some(&names))?;
         Ok(true)
     }
 
+    fn clean_backup_temps(&self) -> Result<(), WcError> {
+        for entry in fs::read_dir(self.wc.store.root().join(".osc"))? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(BACKUP_TEMP_PREFIX.as_bytes())
+            {
+                download::unlink(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn backup_path(&self, name: &str) -> Result<PathBuf, WcError> {
+        let name = if name == "_files" { FILES_BACKUP } else { name };
+        Ok(self.wc.store.path(Path::new(JOURNAL).join(name))?)
+    }
+
+    fn copy_backup(&self, source: &Path, target: &Path) -> Result<(), WcError> {
+        let mut staged = tempfile::Builder::new()
+            .prefix(BACKUP_TEMP_PREFIX)
+            .tempfile_in(self.wc.store.root().join(".osc"))?;
+        io::copy(&mut File::open(source)?, &mut staged)?;
+        download::publish(staged, target, None, source)
+    }
+
     fn backup(&self, name: &str, source: &Path) -> Result<Option<PathBuf>, WcError> {
         if !source.is_file() {
             return Ok(None);
         }
-        let journal = self.wc.store.path(JOURNAL)?;
-        let temp = journal.join(format!("{name}.copy"));
-        let backup = journal.join(if name == "_files" { FILES_BACKUP } else { name });
-        let mut staged = File::create_new(&temp)?;
-        io::copy(&mut File::open(source)?, &mut staged)?;
-        drop(staged);
-        fs::rename(temp, &backup)?;
+        let backup = self.backup_path(name)?;
+        if !backup.try_exists()? {
+            self.copy_backup(source, &backup)?;
+        }
         Ok(Some(backup))
     }
 
@@ -723,40 +775,94 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
         entry: &DirectoryEntry,
         revision: Option<&str>,
     ) -> Result<char, WcError> {
-        let root = self.wc.store.root();
-        let working = root.join(name);
-        let mine = root.join(format!("{name}.mine"));
-        let theirs = root.join(format!("{name}.new"));
-        let pristine = self.wc.store.sources_get_path(name)?;
-        let backup = self.backup(name, &working)?;
-        fs::rename(&working, &mine)?;
+        let paths = self.merge_paths(name)?;
+        let backup = self.backup(name, &paths.working)?;
+        fs::rename(&paths.working, &paths.mine)?;
         self.source
-            .download(entry, revision, self.meta, &theirs)
+            .download(entry, revision, self.meta, &paths.theirs)
             .await?;
         let display = if self.display_path.as_os_str().is_empty() {
             Path::new(".")
         } else {
             self.display_path
         };
-        let outcome = merge::merge(&working, &mine, &pristine, &theirs, display)?;
-        download::copy(&theirs, &pristine, entry.mtime)?;
-        let status = match outcome {
-            Outcome::Clean => {
-                download::unlink(&mine)?;
-                download::unlink(&theirs)?;
-                'G'
-            }
-            Outcome::Conflict => {
-                let mut conflicts = self.wc.store.in_conflict()?;
+        let outcome = merge::merge(
+            &paths.working,
+            &paths.mine,
+            &paths.pristine,
+            &paths.theirs,
+            display,
+        )?;
+        if let Outcome::Conflict = outcome {
+            let mut conflicts = self.wc.store.in_conflict()?;
+            if !conflicts.iter().any(|item| item == name) {
                 conflicts.push(name.to_owned());
                 self.wc.store.set_in_conflict(Some(&conflicts))?;
-                'C'
             }
-        };
+        }
+        // Dropping the backup commits the working result. Until then replay
+        // needs the old pristine as the merge base.
         if let Some(backup) = backup {
             download::unlink(&backup)?;
         }
-        Ok(status)
+        self.finish_merge(name, entry, &paths, outcome)
+    }
+
+    fn merge_paths(&self, name: &str) -> Result<MergePaths, WcError> {
+        let root = self.wc.store.root();
+        Ok(MergePaths {
+            working: root.join(name),
+            mine: root.join(format!("{name}.mine")),
+            theirs: root.join(format!("{name}.new")),
+            pristine: self.wc.store.sources_get_path(name)?,
+        })
+    }
+
+    fn resume_committed_merge(
+        &self,
+        name: &str,
+        entry: &DirectoryEntry,
+        conflict: bool,
+    ) -> Result<Option<char>, WcError> {
+        let Some(md5) = &entry.md5 else {
+            return Ok(None);
+        };
+        let paths = self.merge_paths(name)?;
+        if !paths.mine.is_file()
+            || !paths.theirs.is_file()
+            || !download::matches_file(&paths.theirs, md5)?
+        {
+            return Ok(None);
+        }
+        // Both merge inputs remain because the pristine copy precedes cleanup.
+        // Finalize it without remerging (or overwriting a committed conflict).
+        let outcome = if conflict {
+            Outcome::Conflict
+        } else {
+            Outcome::Clean
+        };
+        self.finish_merge(name, entry, &paths, outcome).map(Some)
+    }
+
+    fn finish_merge(
+        &self,
+        name: &str,
+        entry: &DirectoryEntry,
+        paths: &MergePaths,
+        outcome: Outcome,
+    ) -> Result<char, WcError> {
+        if let Outcome::Conflict = outcome {
+            self.remove_tracking("_to_be_deleted", name)?;
+        }
+        download::copy(&paths.theirs, &paths.pristine, entry.mtime)?;
+        Ok(match outcome {
+            Outcome::Clean => {
+                download::unlink(&paths.mine)?;
+                download::unlink(&paths.theirs)?;
+                'G'
+            }
+            Outcome::Conflict => 'C',
+        })
     }
 
     fn clean_transaction(&self) -> Result<(), WcError> {
@@ -839,7 +945,12 @@ pub async fn update_project(
         let mut packages = Vec::new();
         for name in &available {
             let local = Store::open_unchecked(&wc.store.root().join(name))?;
-            if local.root().is_dir() && local.kind()? == Some(StoreKind::Package) {
+            if local
+                .root()
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir())
+                && local.kind()? == Some(StoreKind::Package)
+            {
                 packages.push(crate::store::TrackedPackage {
                     name: name.clone(),
                     state: " ".into(),
@@ -1047,12 +1158,12 @@ async fn update_project_packages(
     }
     for name in missing {
         let actual = root.join(name);
-        if general.do_package_tracking
-            && actual.symlink_metadata().is_ok()
-            && !general
-                .exclude_glob
-                .iter()
-                .any(|pattern| fnmatch(pattern, name))
+        if actual.symlink_metadata().is_ok()
+            && (!general.do_package_tracking
+                || !general
+                    .exclude_glob
+                    .iter()
+                    .any(|pattern| fnmatch(pattern, name)))
         {
             return Err(package_exists(&project, name));
         }

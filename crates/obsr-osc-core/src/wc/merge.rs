@@ -21,12 +21,24 @@ pub(super) fn merge(
     theirs: &Path,
     display: &Path,
 ) -> Result<Outcome, WcError> {
-    if binary(mine)? || binary(theirs)? {
-        download::copy(theirs, working, None)?;
-        return Ok(Outcome::Conflict);
-    }
+    let mut staged = download::stage(working)?;
+    let outcome = if binary(mine)? || binary(theirs)? {
+        io::copy(&mut File::open(theirs)?, &mut staged)?;
+        Outcome::Conflict
+    } else {
+        diff3(mine, older, theirs, display, staged.as_file().try_clone()?)?
+    };
+    download::publish(staged, working, None, mine)?;
+    Ok(outcome)
+}
 
-    let staged = download::stage(working)?;
+fn diff3(
+    mine: &Path,
+    older: &Path,
+    theirs: &Path,
+    display: &Path,
+    stdout: File,
+) -> Result<Outcome, WcError> {
     let label = |path: &Path| display.join(path.file_name().unwrap_or_default());
     let result = Command::new("diff3")
         .args(["-m", "-E"])
@@ -37,7 +49,7 @@ pub(super) fn merge(
         .arg("-L")
         .arg(label(theirs))
         .args([mine, older, theirs])
-        .stdout(staged.as_file().try_clone()?)
+        .stdout(stdout)
         .status()
         .map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
@@ -46,18 +58,14 @@ pub(super) fn merge(
                 error.into()
             }
         })?;
-    let outcome = match result.code() {
-        Some(0) => Outcome::Clean,
-        Some(1) => Outcome::Conflict,
-        Some(code) => {
-            return Err(WcError::Invalid(format!(
-                "diff3 failed with exit code: {code}"
-            )));
-        }
-        None => return Err(WcError::Invalid("diff3 was terminated by a signal".into())),
-    };
-    download::publish(staged, working, None)?;
-    Ok(outcome)
+    match result.code() {
+        Some(0) => Ok(Outcome::Clean),
+        Some(1) => Ok(Outcome::Conflict),
+        Some(code) => Err(WcError::Invalid(format!(
+            "diff3 failed with exit code: {code}"
+        ))),
+        None => Err(WcError::Invalid("diff3 was terminated by a signal".into())),
+    }
 }
 
 fn binary(path: &Path) -> io::Result<bool> {
