@@ -88,6 +88,48 @@ against the base commit. Follow the
 [worker protocol versioning rules](crates/obsr-proto/proto/obsr/worker/v1/README.md)
 when evolving an existing schema.
 
+## Verification (RFC-0002)
+
+In `architecture.toml`, a crate's `verification` table declares a `level`
+(`required` or `advisory`), `modules`, and `fuzz-targets`. Module paths are
+relative to the crate, such as `src/version/evr`: this covers the corresponding
+`.rs` or `mod.rs` and its Rust module subtree. Do not use globs or `.rs`
+suffixes. Each required module needs a PR-visible Kani proof, and each
+required crate that lists modules needs at least one proptest property. Fuzz
+targets must match the crate's `fuzz/Cargo.toml` and have nonempty directories
+under `fuzz/regressions/`.
+
+Declare harness modules with `#[cfg(kani)] mod verification;`. Gate deep-only
+harnesses with `#[cfg(all(kani, obsr_kani_deep))]`; they do not count toward
+the PR requirement. The static check counts literal `#[kani::proof]` free
+functions, not macro-generated harnesses. Feature gating is treated as
+potentially reachable: reviewers must confirm required harnesses and
+properties run with default features. `#[path]` inside inline modules is
+not supported by the check. Use `cfg(loom)`-specific dependencies for loom.
+
+Run these from the repository root, substituting the crate and harness names:
+
+```sh
+source .github/verify-tools.env
+cargo install --locked kani-verifier --version "$KANI_VERSION"
+cargo kani setup
+cargo kani -p <crate> --harness <name>
+PROPTEST_RNG_SEED=1 PROPTEST_CASES=2000 cargo test -p <crate>
+RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 cargo test --release -p <crate> loom_
+cargo xtask verify-plan --json
+```
+
+For a fuzz target, install `cargo-fuzz` with
+`cargo install --locked cargo-fuzz --version "$CARGO_FUZZ_VERSION"`, install
+the pinned nightly with `rustup toolchain install "$KANI_TOOLCHAIN"`, then
+run `cargo +"$KANI_TOOLCHAIN" fuzz run <target>` from the crate directory.
+Avoid `ProptestConfig::with_cases(n)` in properties expected to honor
+`PROPTEST_CASES`: it overrides the nightly case count.
+
+If a verification tool found the defect your commit fixes, add
+`Found-by: <tool>` alongside `Issue:`, before `Signed-off-by`. Use one of
+`kani`, `proptest`, `fuzz`, `quint`, `mbt`, `loom`, `miri`, `asan`, or `diff`.
+
 ## Database development
 
 Integration tests start isolated PostgreSQL 17 and Valkey 8.1 containers via
