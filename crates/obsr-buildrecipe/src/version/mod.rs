@@ -3,6 +3,8 @@
 mod apk;
 mod deb;
 mod rpm;
+#[cfg(kani)]
+mod verification;
 
 use std::cmp::Ordering;
 

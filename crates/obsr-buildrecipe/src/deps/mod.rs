@@ -1,6 +1,8 @@
 //! Dependency names, version predicates and RPM rich expressions.
 
 mod rich;
+#[cfg(kani)]
+mod verification;
 
 use std::cmp::Ordering;
 
