@@ -72,6 +72,9 @@ fn forbidden_normal_edges() -> Result<()> {
     let forbidden = [
         ("obsr-worker", "obsr-db"),
         ("obsr-api", "obsr-scheduler"),
+        ("obsr-backend", "obsr-scheduler"),
+        ("obsr-api", "obsr-backend-server"),
+        ("obsr-storage-client", "obsr-config"),
         ("obsr-compat-qa", "obsr-model"),
     ];
     for (from, to) in forbidden {
@@ -211,9 +214,11 @@ fn legal_edges_and_external_dependencies_are_allowed() -> Result<()> {
     let (architecture, mut workspace) = fixture()?;
     for (from, to) in [
         ("obsr-api", "obsr-backend"),
-        ("obsr-backend", "obsr-scheduler"),
+        ("obsr-backend", "obsr-storage-client"),
+        ("obsr-backend-server", "obsr-scheduler"),
+        ("obsr-storage-client", "obsr-proto"),
         ("obsr-service-runner", "obsr-db"),
-        ("obsr-worker", "obsr-proto"),
+        ("obsr-worker", "obsr-storage-client"),
         ("xtask", "cargo_metadata"),
     ] {
         krate(&mut workspace, from)?

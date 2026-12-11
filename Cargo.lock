@@ -626,6 +626,10 @@ dependencies = [
 [[package]]
 name = "obsr-backend"
 version = "0.1.0"
+
+[[package]]
+name = "obsr-backend-server"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -708,6 +712,10 @@ version = "0.1.0"
 
 [[package]]
 name = "obsr-source"
+version = "0.1.0"
+
+[[package]]
+name = "obsr-storage-client"
 version = "0.1.0"
 
 [[package]]

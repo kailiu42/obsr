@@ -14,6 +14,7 @@ repository = "https://github.com/kailiu42/obsr"
 obsr-admin = { path = "crates/obsr-admin" }
 obsr-api = { path = "crates/obsr-api" }
 obsr-backend = { path = "crates/obsr-backend" }
+obsr-backend-server = { path = "crates/obsr-backend-server" }
 obsr-buildrecipe = { path = "crates/obsr-buildrecipe" }
 obsr-compat-qa = { path = "crates/obsr-compat-qa" }
 obsr-config = { path = "crates/obsr-config" }
@@ -32,6 +33,7 @@ obsr-signer = { path = "crates/obsr-signer" }
 obsr-solv = { path = "crates/obsr-solv" }
 obsr-solv-sys = { path = "crates/obsr-solv-sys" }
 obsr-source = { path = "crates/obsr-source" }
+obsr-storage-client = { path = "crates/obsr-storage-client" }
 obsr-telemetry = { path = "crates/obsr-telemetry" }
 obsr-worker = { path = "crates/obsr-worker" }
 

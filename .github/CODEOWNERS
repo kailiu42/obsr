@@ -1,0 +1,7 @@
+# Repository policy files, including this CODEOWNERS file.
+/architecture.toml @kailiu42
+/deny.toml @kailiu42
+/.github/ @kailiu42
+/rust-toolchain.toml @kailiu42
+/clippy.toml @kailiu42
+/CODEOWNERS @kailiu42
