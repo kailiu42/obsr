@@ -13,9 +13,9 @@ use obsr_model::types::{GlobalRole, GroupTitle, Login};
 use obsr_oidc::VerifiedToken;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{Connection, PgPool, PgTransaction};
 
-use super::principal::{Principal, PrincipalKind};
+use super::principal::{Credential, Principal, PrincipalKind};
 use crate::authz::{Authz, Denial};
 use crate::error::ApiError;
 
@@ -117,8 +117,65 @@ impl Identity {
             login: account.login.clone(),
             global_roles: account.global_roles.clone(),
             kind: account.kind,
-            token,
+            credential: Credential::Bearer(token),
         })
+    }
+
+    /// Synchronizes a refresh inside the session transaction. Roll back profile and
+    /// group changes if the new OAuth identity does not match the existing session.
+    /// On match, returns whether authorization facts changed.
+    pub(crate) async fn refresh_session(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        token: &VerifiedToken,
+        expected_user: i64,
+    ) -> Result<Option<bool>, ApiError> {
+        let Mapping::Human {
+            login,
+            profile,
+            groups,
+        } = self.mapping(token)?
+        else {
+            return Ok(None);
+        };
+        let login = login.parse::<Login>().map_err(|_| invalid_login())?;
+        self.reject_reserved_login(&login)?;
+        let oidc = OidcIdentity {
+            issuer: &token.issuer,
+            subject: &token.subject,
+        };
+        let mut savepoint = tx.begin().await.map_err(ApiError::internal)?;
+        let user = match PgUsers
+            .login_upsert(&mut savepoint, oidc, &login, profile)
+            .await
+        {
+            Ok(user) => user,
+            Err(error) => {
+                savepoint.rollback().await.map_err(ApiError::internal)?;
+                return Err(SyncError::from(error).into_api_error());
+            }
+        };
+        if user.id != expected_user {
+            savepoint.rollback().await.map_err(ApiError::internal)?;
+            return Ok(None);
+        }
+        let roles = self.global_roles(groups);
+        let changed = match self
+            .sync_human_privileges(&mut savepoint, &user, &group_titles(groups), &roles)
+            .await
+        {
+            Ok(changed) => changed,
+            Err(error) => {
+                savepoint.rollback().await.map_err(ApiError::internal)?;
+                return Err(error.into_api_error());
+            }
+        };
+        savepoint.commit().await.map_err(ApiError::internal)?;
+        Ok(Some(changed))
+    }
+
+    pub(crate) async fn invalidate(&self, token: VerifiedToken) {
+        self.cache.invalidate(&(token.issuer, token.subject)).await;
     }
 
     fn mapping<'a>(&'a self, token: &'a VerifiedToken) -> Result<Mapping<'a>, ApiError> {
@@ -203,37 +260,47 @@ impl Identity {
     ) -> Result<User, SyncError> {
         let mut tx = self.pool.begin().await?;
         let user = PgUsers.login_upsert(&mut tx, oidc, login, profile).await?;
-        // A changed claim does not rename the bound account. Check its immutable login too.
-        self.reject_reserved_login(&user.login)
-            .map_err(SyncError::Rejected)?;
-        require_active(&user)?;
-        let previous_groups = PgGroups.groups_of(&mut tx, user.id).await?;
-        let previous_roles = PgUsers.global_roles(&mut tx, user.id).await?;
-        for title in groups {
-            match PgGroups.sync_from_idp(&mut tx, title, None).await {
-                // `sync_memberships` ignores these same conflicts using byte-exact matching;
-                // it also reports mismatches and removes stale memberships in one operation.
-                Ok(_) | Err(GroupError::TitleConflict) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        PgGroups.sync_memberships(&mut tx, user.id, groups).await?;
-        PgUsers
-            .replace_global_roles(&mut tx, user.id, roles)
-            .await?;
-        let current_groups = PgGroups.groups_of(&mut tx, user.id).await?;
-        let current_roles = PgUsers.global_roles(&mut tx, user.id).await?;
-        if !previous_groups
-            .iter()
-            .map(|g| g.id)
-            .eq(current_groups.iter().map(|g| g.id))
-            || previous_roles != current_roles
+        if self
+            .sync_human_privileges(&mut tx, &user, groups, roles)
+            .await?
         {
             self.authz.commit_and_invalidate(tx).await?;
         } else {
             tx.commit().await?;
         }
         Ok(user)
+    }
+
+    async fn sync_human_privileges(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        user: &User,
+        groups: &[GroupTitle],
+        roles: &[GlobalRole],
+    ) -> Result<bool, SyncError> {
+        // A changed claim does not rename the bound account. Check its immutable login too.
+        self.reject_reserved_login(&user.login)
+            .map_err(SyncError::Rejected)?;
+        require_active(user)?;
+        let previous_groups = PgGroups.groups_of(tx, user.id).await?;
+        let previous_roles = PgUsers.global_roles(tx, user.id).await?;
+        for title in groups {
+            match PgGroups.sync_from_idp(tx, title, None).await {
+                // `sync_memberships` ignores these same conflicts using byte-exact matching;
+                // it also reports mismatches and removes stale memberships in one operation.
+                Ok(_) | Err(GroupError::TitleConflict) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        PgGroups.sync_memberships(tx, user.id, groups).await?;
+        PgUsers.replace_global_roles(tx, user.id, roles).await?;
+        let current_groups = PgGroups.groups_of(tx, user.id).await?;
+        let current_roles = PgUsers.global_roles(tx, user.id).await?;
+        Ok(!previous_groups
+            .iter()
+            .map(|g| g.id)
+            .eq(current_groups.iter().map(|g| g.id))
+            || previous_roles != current_roles)
     }
 
     async fn sync_machine(

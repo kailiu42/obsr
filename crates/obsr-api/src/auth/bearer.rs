@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use obsr_config::sections::ApiOidcConfig;
 use obsr_oidc::{IntrospectionConfig, Verifier, VerifierConfig};
@@ -8,8 +10,8 @@ use crate::authz::Authz;
 use crate::error::ApiError;
 
 pub(crate) struct Bearer {
-    pub(crate) verifier: Verifier,
-    identity: Identity,
+    pub(crate) verifier: Arc<Verifier>,
+    pub(crate) identity: Identity,
     challenge: HeaderValue,
 }
 
@@ -40,7 +42,7 @@ impl Bearer {
                 }),
         })?;
         Ok(Self {
-            verifier,
+            verifier: Arc::new(verifier),
             identity: Identity::new(pool, config, authz.clone()),
             challenge,
         })

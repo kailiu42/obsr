@@ -117,7 +117,10 @@ async fn human_profile_and_privileges_sync_without_renaming_account() {
     tx.commit().await.expect("commit local profile edit");
     let mut current = verified("alice-sub", None, initial);
     current.scopes.push("current-request-scope".into());
-    let Principal::User { token, .. } = identity
+    let Principal::User {
+        credential: Credential::Bearer(token),
+        ..
+    } = identity
         .resolve(current)
         .await
         .expect("reuse unchanged mapping")

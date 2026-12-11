@@ -13,6 +13,7 @@ mod cmd;
 mod error;
 mod middleware;
 mod routes;
+mod ui;
 mod xml;
 
 pub use app::Api;

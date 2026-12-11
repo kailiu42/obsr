@@ -5,14 +5,20 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::error::{ApiError, ERROR_CODE};
+use crate::error::{ApiError, ErrorCode};
 
 pub(crate) async fn normalize(request: Request, next: Next) -> Response {
+    let ui = crate::ui::is_ui_path(request.uri().path());
     let response = next.run(request).await;
     if response.status() == StatusCode::PAYLOAD_TOO_LARGE
-        && !response.headers().contains_key(&ERROR_CODE)
+        && response.extensions().get::<ErrorCode>().is_none()
     {
-        return ApiError::body_too_large().into_response();
+        let error = ApiError::body_too_large();
+        return if ui {
+            crate::ui::no_store(error.into_problem())
+        } else {
+            error.into_response()
+        };
     }
     response
 }
