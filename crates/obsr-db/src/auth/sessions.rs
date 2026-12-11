@@ -27,11 +27,13 @@ impl fmt::Debug for LoginStateHash {
     }
 }
 
-/// The refresh credential and metadata that were issued together.
+/// Sealed tokens and metadata that were issued together.
 #[derive(Clone, Copy)]
 pub struct SessionTokens<'a> {
     /// Optional refresh token already sealed by the API; never a plaintext token.
     pub refresh_token_sealed: Option<&'a [u8]>,
+    /// Optional ID token already sealed by the API, used as an `id_token_hint` at logout.
+    pub id_token_sealed: Option<&'a [u8]>,
     /// Expiry time of the access token, which is not stored.
     pub access_expires_at: OffsetDateTime,
     /// Opaque IdP session identifier used for back-channel logout.
@@ -52,7 +54,7 @@ pub struct NewSession<'a> {
     pub user_id: i64,
     /// Secret used by the API for CSRF protection.
     pub csrf_secret: &'a [u8],
-    /// The issued refresh credential and metadata.
+    /// The issued tokens and metadata.
     pub tokens: SessionTokens<'a>,
     /// Absolute expiry of the BFF session, independent of access-token expiry.
     pub expires_at: OffsetDateTime,
@@ -76,6 +78,8 @@ pub struct Session {
     pub csrf_secret: Vec<u8>,
     /// Optional refresh token sealed by the API.
     pub refresh_token_sealed: Option<Vec<u8>>,
+    /// Optional ID token sealed by the API for RP-Initiated Logout.
+    pub id_token_sealed: Option<Vec<u8>>,
     /// Expiry time of the access token, which is not stored.
     pub access_expires_at: OffsetDateTime,
     /// Opaque IdP session identifier for back-channel logout.
@@ -214,8 +218,10 @@ pub trait SessionRepository {
         min_interval: Duration,
     ) -> impl Future<Output = Result<bool, SessionError>> + Send;
 
-    /// Replaces the sealed credential and its metadata, but only in a live session.
+    /// Replaces all token fields, but only in a live session.
     ///
+    /// Passing `None` clears a sealed token. If the IdP did not issue a new ID token,
+    /// pass the previous sealed ID token to retain it.
     /// Returns `true` if the session was updated.
     ///
     /// # Errors
@@ -309,8 +315,9 @@ impl SessionRepository for PgSessions {
     ) -> Result<(), SessionError> {
         sqlx::query!(
             "INSERT INTO ui_sessions
-             (id_hash, user_id, csrf_secret, refresh_token_sealed, access_expires_at, idp_sid, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+             (id_hash, user_id, csrf_secret, refresh_token_sealed, access_expires_at, idp_sid,
+              expires_at, id_token_sealed)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
             &session.id_hash.0[..],
             session.user_id,
             session.csrf_secret,
@@ -318,6 +325,7 @@ impl SessionRepository for PgSessions {
             session.tokens.access_expires_at,
             session.tokens.idp_sid,
             session.expires_at,
+            session.tokens.id_token_sealed,
         )
         .execute(&mut **tx)
         .await?;
@@ -332,7 +340,7 @@ impl SessionRepository for PgSessions {
         Ok(sqlx::query_as!(
             Session,
             "SELECT user_id, csrf_secret, refresh_token_sealed, access_expires_at, idp_sid,
-                    created_at, last_seen_at, expires_at
+                    created_at, last_seen_at, expires_at, id_token_sealed
              FROM ui_sessions WHERE id_hash = $1 AND expires_at > clock_timestamp()",
             &id_hash.0[..],
         )
@@ -382,13 +390,15 @@ impl SessionRepository for PgSessions {
                 WHERE id_hash = $1 AND expires_at > clock_timestamp()
                 FOR NO KEY UPDATE
             )
-            UPDATE ui_sessions s SET refresh_token_sealed = $2, access_expires_at = $3, idp_sid = $4
+            UPDATE ui_sessions s
+            SET refresh_token_sealed = $2, access_expires_at = $3, idp_sid = $4, id_token_sealed = $5
             FROM locked WHERE s.id_hash = locked.id_hash AND locked.expires_at > clock_timestamp()
             ",
             &id_hash.0[..],
             tokens.refresh_token_sealed,
             tokens.access_expires_at,
             tokens.idp_sid,
+            tokens.id_token_sealed,
         )
         .execute(&mut **tx)
         .await?;

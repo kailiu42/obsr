@@ -38,6 +38,7 @@ fn session(
         csrf_secret: b"csrf-secret",
         tokens: SessionTokens {
             refresh_token_sealed: Some(b"sealed-refresh"),
+            id_token_sealed: Some(b"sealed-id-token"),
             access_expires_at: expires_at - time::Duration::hours(2),
             idp_sid,
         },
@@ -64,8 +65,11 @@ async fn live_sessions_refresh_and_throttle_but_an_expired_session_never_updates
     let future = now + time::Duration::hours(1);
     let id = SessionHash([1; 32]);
     let mut tx = pool.begin().await.expect("begin session writes");
+    let new_session = session(id, user, future, Some("sid"));
+    assert_sealed_id_token_redacted(&new_session, b"sealed-id-token");
+    assert_sealed_id_token_redacted(&new_session.tokens, b"sealed-id-token");
     PgSessions
-        .create(&mut tx, session(id, user, future, Some("sid")))
+        .create(&mut tx, new_session)
         .await
         .expect("create refreshable session");
     let created = PgSessions
@@ -76,6 +80,11 @@ async fn live_sessions_refresh_and_throttle_but_an_expired_session_never_updates
     assert_eq!(created.user_id, user);
     assert_eq!(created.csrf_secret.as_slice(), b"csrf-secret");
     assert_eq!(created.expires_at, future);
+    assert_eq!(
+        created.id_token_sealed.as_deref(),
+        Some(b"sealed-id-token".as_slice())
+    );
+    assert_sealed_id_token_redacted(&created, b"sealed-id-token");
     let min_interval = Duration::from_secs(60);
     assert!(
         !PgSessions
@@ -102,6 +111,7 @@ async fn live_sessions_refresh_and_throttle_but_an_expired_session_never_updates
 
     let replacement = SessionTokens {
         refresh_token_sealed: Some(b"replacement"),
+        id_token_sealed: Some(b"replacement-id-token"),
         access_expires_at: future,
         idp_sid: Some("replacement-sid"),
     };
@@ -123,6 +133,29 @@ async fn live_sessions_refresh_and_throttle_but_an_expired_session_never_updates
     );
     assert_eq!(rotated.access_expires_at, future);
     assert_eq!(rotated.idp_sid.as_deref(), Some("replacement-sid"));
+    assert_eq!(
+        rotated.id_token_sealed.as_deref(),
+        Some(b"replacement-id-token".as_slice())
+    );
+    assert!(
+        PgSessions
+            .update_tokens(
+                &mut tx,
+                id,
+                SessionTokens {
+                    id_token_sealed: None,
+                    ..replacement
+                },
+            )
+            .await
+            .expect("clear the ID token")
+    );
+    let cleared = PgSessions
+        .get_live(&mut tx, id)
+        .await
+        .expect("read session after clearing token")
+        .expect("clearing the token does not expire the session");
+    assert!(cleared.id_token_sealed.is_none());
 
     // Set expiry after this transaction started, to catch checks against transaction time.
     sqlx::query("UPDATE ui_sessions SET expires_at = clock_timestamp()")
@@ -156,6 +189,62 @@ async fn live_sessions_refresh_and_throttle_but_an_expired_session_never_updates
             .expect("deny expired token rotation")
     );
     tx.commit().await.expect("commit session changes");
+    fixture.close().await;
+}
+
+fn assert_sealed_id_token_redacted(value: &impl std::fmt::Debug, sealed: &[u8]) {
+    let debug = format!("{value:?}");
+    assert!(!debug.contains("id_token_sealed"));
+    assert!(!debug.contains(&format!("{sealed:?}")));
+    assert!(!debug.contains(String::from_utf8_lossy(sealed).as_ref()));
+}
+
+#[tokio::test]
+async fn legacy_session_insert_can_be_read_and_updated_without_an_id_token() {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let user = seed_user(pool, "legacy").await;
+    let expires_at = db_time(pool).await + time::Duration::hours(1);
+    let id = SessionHash([1; 32]);
+    let mut tx = pool.begin().await.expect("begin legacy session writes");
+    sqlx::query(
+        "INSERT INTO ui_sessions
+         (id_hash, user_id, csrf_secret, refresh_token_sealed, access_expires_at, idp_sid, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(id.0.as_slice())
+    .bind(user)
+    .bind(b"legacy-csrf".as_slice())
+    .bind(b"legacy-refresh".as_slice())
+    .bind(expires_at)
+    .bind("legacy-sid")
+    .bind(expires_at)
+    .execute(&mut *tx)
+    .await
+    .expect("insert using the previous version's column list");
+
+    let legacy = PgSessions
+        .get_live(&mut tx, id)
+        .await
+        .expect("read legacy session")
+        .expect("legacy session is live");
+    assert!(legacy.id_token_sealed.is_none());
+    assert!(
+        PgSessions
+            .update_tokens(&mut tx, id, session(id, user, expires_at, None).tokens)
+            .await
+            .expect("update legacy session")
+    );
+    let updated = PgSessions
+        .get_live(&mut tx, id)
+        .await
+        .expect("read updated legacy session")
+        .expect("legacy session remains live");
+    assert_eq!(
+        updated.id_token_sealed.as_deref(),
+        Some(b"sealed-id-token".as_slice())
+    );
+    tx.commit().await.expect("commit legacy session writes");
     fixture.close().await;
 }
 

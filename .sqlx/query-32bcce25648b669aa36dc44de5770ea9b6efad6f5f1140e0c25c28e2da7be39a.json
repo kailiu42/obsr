@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT user_id, csrf_secret, refresh_token_sealed, access_expires_at, idp_sid,\n                    created_at, last_seen_at, expires_at\n             FROM ui_sessions WHERE id_hash = $1 AND expires_at > clock_timestamp()",
+  "query": "SELECT user_id, csrf_secret, refresh_token_sealed, access_expires_at, idp_sid,\n                    created_at, last_seen_at, expires_at, id_token_sealed\n             FROM ui_sessions WHERE id_hash = $1 AND expires_at > clock_timestamp()",
   "describe": {
     "columns": [
       {
@@ -90,6 +90,17 @@
             "name": "expires_at"
           }
         }
+      },
+      {
+        "ordinal": 8,
+        "name": "id_token_sealed",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "ui_sessions",
+            "name": "id_token_sealed"
+          }
+        }
       }
     ],
     "parameters": {
@@ -105,8 +116,9 @@
       true,
       false,
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "325a555abff2c619dded54e6fc44449f57bc859fdbc9d0ff88c5378b8a3d4f17"
+  "hash": "32bcce25648b669aa36dc44de5770ea9b6efad6f5f1140e0c25c28e2da7be39a"
 }

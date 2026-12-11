@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use obsr_config::components::{AdminConfig, KeyBackend, SchedulerConfig, SignerConfig};
+use obsr_config::components::{AdminConfig, ApiConfig, KeyBackend, SchedulerConfig, SignerConfig};
 use obsr_config::sections::DatabaseSslMode;
 use obsr_config::{
     Component, ConfigSource, EnvSource, FileSource, LoadOptions, SecretFiles, check, load,
@@ -22,6 +22,26 @@ redis:
   url: redis://localhost
   username: obsr
 ";
+
+const WEB_API: &str = "\
+public:
+  domain_mode: single
+  api_url: https://api.example.test
+redis:
+  url: redis://localhost
+oidc:
+  issuer: https://idp.example.test
+  audiences: [obsr]
+  clock_skew: 15s
+  jwks_cache_ttl: 10m
+  web_client:
+    client_id: obsr-web
+    scopes: [openid]
+";
+
+const WEB_CLIENT_SECRET: (&str, &str) = ("OBSR__OIDC__WEB_CLIENT__CLIENT_SECRET", "test-secret");
+const SESSION_KEYS: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n\
+    AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
 
 fn options(dir: &Path, yaml: &str, vars: &[(&str, &str)]) -> LoadOptions {
     let config = dir.join("component.yaml");
@@ -121,6 +141,50 @@ fn direct_env_values_override_a_file_path_without_reading_it() {
         );
         assert!(!format!("{opts:?}").contains("0042"));
     }
+}
+
+#[test]
+fn web_session_key_file_retains_the_separator_between_keys() {
+    let dir = tempdir().expect("temporary secret directory");
+    let path = dir.path().join("session-keys");
+    fs::write(&path, format!("{SESSION_KEYS}\n")).expect("write session key file");
+    let yaml = format!(
+        "{DATABASE}{WEB_API}    session_keys_file: '{}'\n",
+        path.display()
+    );
+    let config = load::<ApiConfig>(&options(dir.path(), &yaml, &[WEB_CLIENT_SECRET]))
+        .expect("load mounted session key file");
+    let web_client = config.oidc.web_client.expect("configured Web UI client");
+    assert_eq!(
+        web_client.session_keys.expect("session keys").expose(),
+        SESSION_KEYS
+    );
+}
+
+#[test]
+fn web_session_keys_accept_direct_environment_text_but_not_plaintext_yaml() {
+    let dir = tempdir().expect("temporary secret directory");
+    let vars = [
+        WEB_CLIENT_SECRET,
+        ("OBSR__OIDC__WEB_CLIENT__SESSION_KEYS", SESSION_KEYS),
+    ];
+    let config = load::<ApiConfig>(&options(dir.path(), &format!("{DATABASE}{WEB_API}"), &vars))
+        .expect("load session keys from the environment");
+    let web_client = config.oidc.web_client.expect("configured Web UI client");
+    assert_eq!(
+        web_client.session_keys.expect("session keys").expose(),
+        SESSION_KEYS
+    );
+
+    let yaml = format!("{DATABASE}{WEB_API}    session_keys: plaintext-key-marker\n");
+    let error = load::<ApiConfig>(&options(dir.path(), &yaml, &[WEB_CLIENT_SECRET]))
+        .expect_err("reject plaintext session keys in YAML");
+    assert_eq!(error.issues()[0].path(), "oidc.web_client.session_keys");
+    assert_eq!(
+        error.issues()[0].reason(),
+        "plaintext secrets are not allowed in YAML"
+    );
+    assert!(!error.to_string().contains("plaintext-key-marker"));
 }
 
 #[test]

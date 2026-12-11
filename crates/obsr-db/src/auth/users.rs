@@ -167,6 +167,17 @@ pub trait UserRepository {
         login: &Login,
     ) -> impl Future<Output = Result<Option<User>, UserError>> + Send;
 
+    /// Reads an account by its stable ID, including suspended accounts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if PostgreSQL fails or the stored login is invalid.
+    fn get_by_id(
+        &self,
+        conn: &mut PgConnection,
+        user_id: i64,
+    ) -> impl Future<Output = Result<Option<User>, UserError>> + Send;
+
     /// Finds all users with a case-insensitively matching contact address, in login order.
     ///
     /// # Errors
@@ -282,6 +293,22 @@ impl UserRepository for PgUsers {
             UserRow,
             "SELECT id, login, realname, email, suspended_at FROM users WHERE login = $1",
             login.as_str(),
+        )
+        .fetch_optional(conn)
+        .await?
+        .map(User::try_from)
+        .transpose()?)
+    }
+
+    async fn get_by_id(
+        &self,
+        conn: &mut PgConnection,
+        user_id: i64,
+    ) -> Result<Option<User>, UserError> {
+        Ok(sqlx::query_as!(
+            UserRow,
+            "SELECT id, login, realname, email, suspended_at FROM users WHERE id = $1",
+            user_id,
         )
         .fetch_optional(conn)
         .await?
