@@ -41,10 +41,13 @@ anyhow = "1"
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
 axum = "0.8.9"
 base64 = "0.23.1"
+bindgen = "0.73.2"
 bstr = { version = "1.14", default-features = false, features = ["std"] }
 bytes = "1"
 cargo_metadata = "0.23"
+cc = "1"
 clap = { version = "4.6", features = ["derive"] }
+cmake = "0.1.58"
 ed25519-dalek = { version = "3.0.0", features = ["pem"] }
 futures-util = "0.3"
 http-body-util = "0.1"
