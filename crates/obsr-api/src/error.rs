@@ -57,7 +57,7 @@ impl ApiError {
     }
 
     pub(crate) fn into_problem(self) -> Response {
-        let mut response = crate::ui::problem::response(self.status, self.code, self.summary);
+        let mut response = crate::ui::problem::response(self.status, self.code, &self.summary);
         response.headers_mut().extend(self.headers);
         response
     }
