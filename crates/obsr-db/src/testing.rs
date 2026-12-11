@@ -1,0 +1,167 @@
+//! Isolated real-service fixtures for integration tests.
+
+use std::env;
+use std::fmt;
+use std::time::Duration;
+
+use sqlx::Postgres;
+use sqlx::migrate::MigrateDatabase;
+use testcontainers_modules::postgres::Postgres as PostgresImage;
+use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
+use url::Url;
+
+use crate::migrate;
+use crate::pool::{Db, DbOptions};
+
+#[cfg(feature = "redis")]
+pub use crate::redis::testing::TestRedis;
+
+/// A PostgreSQL database owned by one test.
+pub struct TestDb {
+    db: Db,
+    url: String,
+    resource: Resource,
+}
+
+enum Resource {
+    Container(Box<ContainerAsync<PostgresImage>>),
+    External(ExternalDatabase),
+}
+
+struct ExternalDatabase(Option<String>);
+
+impl fmt::Debug for TestDb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestDb").finish_non_exhaustive()
+    }
+}
+
+impl TestDb {
+    /// Starts a fresh database and applies all embedded migrations.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the real service cannot be started or migrated.
+    pub async fn start() -> Self {
+        let fixture = Self::empty().await;
+        migrate::run(fixture.db())
+            .await
+            .expect("apply migrations to isolated test database");
+        fixture
+    }
+
+    /// Starts an unmigrated database in Docker or on `OBSR_TEST_DATABASE_URL`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the external URL is invalid, the role cannot create a database,
+    /// or, without an external URL, Docker is unavailable.
+    pub async fn empty() -> Self {
+        let (url, resource) = match env::var("OBSR_TEST_DATABASE_URL") {
+            Ok(base) => {
+                let mut url = Url::parse(&base).expect("OBSR_TEST_DATABASE_URL must be a URL");
+                let base = Db::connect(&DbOptions::new(base))
+                    .await
+                    .expect("connect to external PostgreSQL test server");
+                let name = sqlx::query_scalar!(
+                    r#"SELECT 'obsr_test_' || replace(gen_random_uuid()::text, '-', '') AS "name!""#
+                )
+                .fetch_one(base.pool())
+                .await
+                .expect("generate isolated database name");
+                url.set_path(&name);
+                // SQLx applies the last `dbname` parameter after the path.
+                // Override any database specified in the original test URL.
+                url.query_pairs_mut().append_pair("dbname", &name);
+                let url: String = url.into();
+                Postgres::create_database(&url)
+                    .await
+                    .expect("OBSR_TEST_DATABASE_URL role must have CREATEDB");
+                let resource = Resource::External(ExternalDatabase(Some(url.clone())));
+                (url, resource)
+            }
+            Err(env::VarError::NotPresent) => {
+                let container = PostgresImage::default()
+                    .with_tag("17")
+                    .start()
+                    .await
+                    .expect("start postgres:17; enable Docker or set OBSR_TEST_DATABASE_URL");
+                let host = container.get_host().await.expect("resolve PostgreSQL host");
+                let port = container
+                    .get_host_port_ipv4(5432)
+                    .await
+                    .expect("resolve PostgreSQL port");
+                let url =
+                    format!("postgres://postgres:postgres@{host}:{port}/postgres?sslmode=disable");
+                (url, Resource::Container(Box::new(container)))
+            }
+            Err(env::VarError::NotUnicode(_)) => {
+                panic!("OBSR_TEST_DATABASE_URL is not valid UTF-8")
+            }
+        };
+        let db =
+            Db::connect(&DbOptions::new(url.as_str()).startup_timeout(Duration::from_secs(30)))
+                .await
+                .expect("connect to isolated test database");
+        Self { db, url, resource }
+    }
+
+    /// Borrows the database handle.
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
+    /// Returns the test URL for opening additional sessions or running a CLI.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Awaits removal of the fixture.
+    ///
+    /// # Panics
+    ///
+    /// Panics if PostgreSQL or Docker fails to remove the fixture.
+    pub async fn close(self) {
+        self.db.pool().close().await;
+        match self.resource {
+            Resource::Container(container) => {
+                container.rm().await.expect("remove PostgreSQL container")
+            }
+            Resource::External(mut database) => {
+                let url = database.0.as_deref().expect("external database is owned");
+                Postgres::force_drop_database(url)
+                    .await
+                    .expect("remove external PostgreSQL test database");
+                database.0 = None;
+            }
+        }
+    }
+}
+
+impl Drop for ExternalDatabase {
+    fn drop(&mut self) {
+        // Tests may unwind before close(). Don't queue the cleanup on the
+        // test's runtime, which may be shutting down.
+        if let Some(url) = self.0.take() {
+            let _ = std::thread::Builder::new()
+                .name("obsr-test-db-cleanup".into())
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build();
+                    if let Ok(runtime) = runtime {
+                        let removed = runtime.block_on(async {
+                            tokio::time::timeout(
+                                Duration::from_secs(5),
+                                Postgres::force_drop_database(&url),
+                            )
+                            .await
+                        });
+                        if !matches!(removed, Ok(Ok(()))) {
+                            tracing::warn!("failed to remove external PostgreSQL test database");
+                        }
+                    }
+                });
+        }
+    }
+}

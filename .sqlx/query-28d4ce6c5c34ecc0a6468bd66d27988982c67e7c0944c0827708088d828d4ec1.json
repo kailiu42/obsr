@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO leader_epochs (name, epoch, holder, acquired_at)\n             VALUES ($1, 1, $2, clock_timestamp())\n             ON CONFLICT (name) DO UPDATE\n             SET epoch = leader_epochs.epoch + 1,\n                 holder = EXCLUDED.holder,\n                 acquired_at = clock_timestamp()\n             RETURNING epoch AS \"epoch!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "epoch!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "leader_epochs",
+            "name": "epoch"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "28d4ce6c5c34ecc0a6468bd66d27988982c67e7c0944c0827708088d828d4ec1"
+}

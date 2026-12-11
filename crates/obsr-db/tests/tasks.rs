@@ -1,0 +1,533 @@
+#![cfg(feature = "testing")]
+
+use std::collections::HashSet;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::Duration;
+
+use obsr_db::dispatch::DispatchQueue;
+use obsr_db::lease::Claim;
+use obsr_db::tasks::{
+    NewTask, PgTaskQueue, Task, TaskError, TaskFailure, TaskHandler, TaskRunner, TaskRunnerOptions,
+    enqueue,
+};
+use obsr_db::testing::TestDb;
+use obsr_db::wakeup::{PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
+use serde_json::{Value, json};
+use tokio::sync::{Barrier, Notify};
+use tokio::task::JoinSet;
+use tokio::time::{self, timeout};
+use tokio_util::sync::CancellationToken;
+
+const LEASE: Duration = Duration::from_secs(15);
+const WAIT: Duration = Duration::from_secs(5);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_claimers_complete_each_task_once() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let expected: HashSet<i64> = sqlx::query_scalar(
+        "INSERT INTO tasks (queue, kind, payload, state)
+         SELECT 'batch', 'item', to_jsonb(n), 'pending' FROM generate_series(1, 1000) AS n
+         RETURNING id",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("seed tasks")
+    .into_iter()
+    .collect();
+    let queue = PgTaskQueue::new(test.db());
+    let start = Arc::new(Barrier::new(8));
+    let mut workers = JoinSet::new();
+
+    for worker in 0..8 {
+        let queue = queue.clone();
+        let start = start.clone();
+        workers.spawn(async move {
+            let owner = format!("worker-{worker}");
+            let mut completed = Vec::new();
+            start.wait().await;
+            loop {
+                let claims = DispatchQueue::claim(&queue, "batch", 16, LEASE, &owner)
+                    .await
+                    .expect("claim a batch");
+                if claims.is_empty() {
+                    break;
+                }
+                for claim in claims {
+                    assert_eq!(claim.attempt.number(), 1);
+                    queue.complete(&claim).await.expect("complete claimed task");
+                    completed.push(claim.id);
+                }
+            }
+            completed
+        });
+    }
+
+    let mut completed = HashSet::new();
+    while let Some(worker) = workers.join_next().await {
+        for id in worker.expect("claimer task") {
+            assert!(completed.insert(id), "task {id} was claimed twice");
+        }
+    }
+    assert_eq!(completed, expected);
+    let succeeded: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE state = 'succeeded'")
+        .fetch_one(pool)
+        .await
+        .expect("count completed tasks");
+    assert_eq!(succeeded, 1_000);
+    assert!(
+        queue
+            .claim("batch", 1, LEASE, "probe")
+            .await
+            .expect("claim")
+            .is_empty(),
+        "completed tasks cannot be claimed again"
+    );
+    test.close().await;
+}
+
+#[tokio::test]
+async fn expiry_fences_and_retries_only_until_the_attempt_limit() {
+    let test = TestDb::start().await;
+    let queue = PgTaskQueue::new(test.db());
+    let mut task = NewTask::new("recovery", "job", &Value::Null);
+    task.max_attempts = 2;
+    let id = queue.enqueue(&task).await.expect("enqueue");
+    let original = claim_one(&queue, "recovery").await;
+    assert_eq!(original.id, id);
+
+    let renewed = DispatchQueue::renew(&queue, &original, Duration::from_secs(60))
+        .await
+        .expect("extend the live lease");
+    assert!(renewed > original.lease_expires_at);
+    assert_eq!(queue.requeue_expired(1).await.expect("reap live task"), 0);
+
+    expire(&test, id).await;
+    assert!(matches!(
+        queue.renew(&original, LEASE).await,
+        Err(TaskError::LeaseLost(_))
+    ));
+    assert!(matches!(
+        queue.complete(&original).await,
+        Err(TaskError::LeaseLost(_))
+    ));
+    assert!(matches!(
+        queue
+            .fail(&original, &TaskFailure::Permanent("stale failure".into()))
+            .await,
+        Err(TaskError::LeaseLost(_))
+    ));
+    assert_eq!(
+        DispatchQueue::requeue_expired(&queue, 1)
+            .await
+            .expect("reap expired"),
+        1
+    );
+    assert_first_backoff(&test, id).await;
+
+    make_due(&test, id).await;
+    let retried = claim_one(&queue, "recovery").await;
+    assert_eq!(retried.id, id);
+    assert_eq!(retried.attempt.number(), original.attempt.number() + 1);
+    assert!(matches!(
+        queue.complete(&original).await,
+        Err(TaskError::LeaseLost(_))
+    ));
+
+    expire(&test, id).await;
+    assert_eq!(
+        queue
+            .requeue_expired(1)
+            .await
+            .expect("reap exhausted attempts"),
+        1
+    );
+    assert_eq!(
+        state(&test, id).await,
+        ("failed".into(), Some("lease expired".into()))
+    );
+    assert!(
+        queue
+            .claim("recovery", 1, LEASE, "probe")
+            .await
+            .expect("claim after exhaustion")
+            .is_empty()
+    );
+    test.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unique_pending_work_survives_concurrent_enqueue_and_supersedes_expired_attempts() {
+    let test = TestDb::start().await;
+    let queue = PgTaskQueue::new(test.db());
+    let start = Arc::new(Barrier::new(8));
+    let mut producers = JoinSet::new();
+    for _ in 0..8 {
+        let queue = queue.clone();
+        let start = start.clone();
+        producers.spawn(async move {
+            let payload = json!({"revision": 1});
+            let mut task = NewTask::new("unique", "job", &payload);
+            task.unique_key = Some("one");
+            start.wait().await;
+            queue.enqueue(&task).await.expect("concurrent enqueue")
+        });
+    }
+    let id = producers
+        .join_next()
+        .await
+        .expect("producer")
+        .expect("joined");
+    while let Some(producer) = producers.join_next().await {
+        assert_eq!(
+            producer.expect("joined"),
+            id,
+            "deduplication must return the existing ID"
+        );
+    }
+
+    let original = claim_one(&queue, "unique").await;
+    assert_eq!(original.id, id);
+    assert_eq!(original.item.payload, json!({"revision": 1}));
+    expire(&test, id).await;
+    let next_payload = json!({"revision": 2});
+    let mut task = NewTask::new("unique", "job", &next_payload);
+    task.unique_key = Some("one");
+    let mut producer = test.db().pool().begin().await.expect("begin producer");
+    let next = enqueue(&mut producer, &task)
+        .await
+        .expect("enqueue replacement");
+    assert_ne!(next, id);
+
+    // While the enqueue transaction owns the pending key, the reaper must not
+    // race the insertion or wait on the producer.
+    let reaped = timeout(WAIT, queue.requeue_expired(1))
+        .await
+        .expect("reaper must not wait for the producer")
+        .expect("reaper must not violate pending uniqueness");
+    assert_eq!(reaped, 0);
+    producer.commit().await.expect("commit replacement");
+    assert_eq!(queue.requeue_expired(1).await.expect("reap superseded"), 1);
+    assert_eq!(
+        state(&test, id).await,
+        ("cancelled".into(), Some("superseded".into()))
+    );
+
+    let replacement = claim_one(&queue, "unique").await;
+    assert_eq!(replacement.id, next);
+    assert_eq!(replacement.item.payload, next_payload);
+    let later = queue
+        .enqueue(&task)
+        .await
+        .expect("enqueue while replacement runs");
+    assert_ne!(later, next);
+    queue
+        .fail(&replacement, &TaskFailure::Retry("transient".into()))
+        .await
+        .expect("settle superseded retry");
+    assert_eq!(
+        state(&test, next).await,
+        ("cancelled".into(), Some("superseded".into()))
+    );
+    assert_eq!(claim_one(&queue, "unique").await.id, later);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn respects_schedule_priority_retry_and_terminal_retention() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let queue = PgTaskQueue::new(test.db());
+    let mut task = NewTask::new("schedule", "job", &Value::Null);
+    let mut rolled_back = pool.begin().await.expect("begin transactional enqueue");
+    enqueue(&mut rolled_back, &task)
+        .await
+        .expect("enqueue in caller transaction");
+    rolled_back
+        .rollback()
+        .await
+        .expect("roll back caller transaction");
+
+    let low = queue.enqueue(&task).await.expect("enqueue lower priority");
+    task.priority = 10;
+    let high = queue.enqueue(&task).await.expect("enqueue higher priority");
+    task.priority = 100;
+    task.run_at = Some(
+        sqlx::query_scalar("SELECT now() + interval '1 day'")
+            .fetch_one(pool)
+            .await
+            .expect("read database clock"),
+    );
+    let delayed = queue.enqueue(&task).await.expect("enqueue delayed task");
+    let claimed = queue
+        .claim("schedule", 3, LEASE, "worker")
+        .await
+        .expect("claim due tasks");
+    assert_eq!(
+        claimed.iter().map(|claim| claim.id).collect::<Vec<_>>(),
+        [high, low]
+    );
+
+    queue
+        .complete(&claimed[0])
+        .await
+        .expect("complete high priority");
+    queue
+        .fail(&claimed[1], &TaskFailure::Retry("temporary".into()))
+        .await
+        .expect("retry low priority");
+    assert_first_backoff(&test, low).await;
+    make_due(&test, delayed).await;
+    let delayed_claim = claim_one(&queue, "schedule").await;
+    assert_eq!(delayed_claim.id, delayed);
+    queue
+        .fail(&delayed_claim, &TaskFailure::Permanent("invalid".into()))
+        .await
+        .expect("fail permanently");
+    assert_eq!(
+        state(&test, delayed).await,
+        ("failed".into(), Some("invalid".into()))
+    );
+
+    sqlx::query("UPDATE tasks SET finished_at = now() - interval '8 days' WHERE id IN ($1, $2)")
+        .bind(high)
+        .bind(delayed)
+        .execute(pool)
+        .await
+        .expect("age terminal tasks by eight days");
+    assert_eq!(queue.purge().await.expect("purge succeeded"), 1);
+    assert_eq!(state(&test, delayed).await.0, "failed");
+    sqlx::query("UPDATE tasks SET finished_at = now() - interval '31 days' WHERE id = $1")
+        .bind(delayed)
+        .execute(pool)
+        .await
+        .expect("age failed task past retention");
+    assert_eq!(queue.purge().await.expect("purge failed"), 1);
+    assert_eq!(state(&test, low).await.0, "pending");
+    test.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runner_wakes_renews_recovers_from_panic_and_drains() {
+    let test = TestDb::start().await;
+    let queue = PgTaskQueue::new(test.db());
+    let wakeups = PgWakeupBus::connect(test.db())
+        .await
+        .expect("listen for task wakeups");
+    let slow = queue
+        .enqueue(&NewTask::new("runner", "slow", &Value::Null))
+        .await
+        .expect("enqueue slow task");
+    let mut options = TaskRunnerOptions::new("runner", "worker");
+    options.concurrency = NonZeroU32::new(2).expect("two workers");
+    options.lease = Duration::from_secs(2);
+    // Keep the default 30-second poll so the second task must be picked up by its wakeup.
+    let runner = TaskRunner::new(queue.clone(), options).expect("construct runner");
+    let shutdown = CancellationToken::new();
+    let handler = RunnerHandler::default();
+    let run = tokio::spawn({
+        let shutdown = shutdown.clone();
+        let handler = handler.clone();
+        async move { runner.run(&wakeups, handler, shutdown).await }
+    });
+
+    timeout(WAIT, handler.started.notified())
+        .await
+        .expect("runner started slow work");
+    let original_expiry = lease_expiry(&test, slow).await;
+    let crash = queue
+        .enqueue(&NewTask::new("runner", "panic", &Value::Null))
+        .await
+        .expect("enqueue panic task");
+    timeout(WAIT, async {
+        loop {
+            let (state, error) = state(&test, crash).await;
+            if state == "pending" && error.as_deref() == Some("task handler panicked") {
+                break;
+            }
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("runner woke and scheduled a retry after the panic");
+    timeout(WAIT, async {
+        while lease_expiry(&test, slow).await <= original_expiry {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("runner renewed the slow attempt without handler cooperation");
+
+    shutdown.cancel();
+    let unclaimed = queue
+        .enqueue(&NewTask::new("runner", "unclaimed", &Value::Null))
+        .await
+        .expect("enqueue during drain");
+    handler.release.notify_one();
+    timeout(WAIT, run)
+        .await
+        .expect("runner drained")
+        .expect("runner joined");
+    assert_eq!(state(&test, slow).await.0, "succeeded");
+    assert_eq!(state(&test, unclaimed).await.0, "pending");
+    test.close().await;
+}
+
+#[tokio::test]
+async fn runner_polls_for_work_that_becomes_ready_without_a_hint() {
+    let test = TestDb::start().await;
+    let queue = PgTaskQueue::new(test.db());
+    let mut task = NewTask::new("poll", "slow", &Value::Null);
+    task.run_at = Some(
+        sqlx::query_scalar("SELECT now() + interval '1 day'")
+            .fetch_one(test.db().pool())
+            .await
+            .expect("read database clock"),
+    );
+    let id = queue.enqueue(&task).await.expect("enqueue delayed task");
+    let idle = Arc::new(Notify::new());
+    let wakeups = ObservedBus {
+        inner: PgWakeupBus::connect(test.db())
+            .await
+            .expect("listen for task wakeups"),
+        idle: idle.clone(),
+    };
+    let mut options = TaskRunnerOptions::new("poll", "worker");
+    options.poll_interval = Duration::from_millis(40);
+    let runner = TaskRunner::new(queue, options).expect("construct runner");
+    let shutdown = CancellationToken::new();
+    let handler = RunnerHandler::default();
+    let run = tokio::spawn({
+        let shutdown = shutdown.clone();
+        let handler = handler.clone();
+        async move { runner.run(&wakeups, handler, shutdown).await }
+    });
+    timeout(WAIT, idle.notified())
+        .await
+        .expect("runner began waiting for work");
+    assert_eq!(state(&test, id).await.0, "pending");
+    make_due(&test, id).await;
+    timeout(WAIT, handler.started.notified())
+        .await
+        .expect("poll found due task");
+    shutdown.cancel();
+    handler.release.notify_one();
+    timeout(WAIT, run)
+        .await
+        .expect("runner drained")
+        .expect("runner joined");
+    assert_eq!(state(&test, id).await.0, "succeeded");
+    test.close().await;
+}
+
+struct ObservedBus {
+    inner: PgWakeupBus,
+    idle: Arc<Notify>,
+}
+
+struct ObservedSubscription<S> {
+    inner: S,
+    idle: Arc<Notify>,
+}
+
+impl WakeupBus for ObservedBus {
+    type Subscription = ObservedSubscription<<PgWakeupBus as WakeupBus>::Subscription>;
+
+    async fn notify(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        topic: Topic,
+        hint: &str,
+    ) -> Result<(), sqlx::Error> {
+        self.inner.notify(connection, topic, hint).await
+    }
+
+    async fn subscribe(&self, topics: &[Topic]) -> Result<Self::Subscription, sqlx::Error> {
+        Ok(ObservedSubscription {
+            inner: self.inner.subscribe(topics).await?,
+            idle: self.idle.clone(),
+        })
+    }
+}
+
+impl<S: Subscription> Subscription for ObservedSubscription<S> {
+    async fn recv(&mut self) -> Option<Wakeup> {
+        self.idle.notify_one();
+        self.inner.recv().await
+    }
+}
+
+#[derive(Default, Clone)]
+struct RunnerHandler {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl TaskHandler for RunnerHandler {
+    async fn handle(&self, claim: &Claim<Task>) -> Result<(), TaskFailure> {
+        match claim.item.kind.as_str() {
+            "slow" => {
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(())
+            }
+            "panic" => panic!("intentional task handler panic"),
+            other => panic!("unexpected task {other}"),
+        }
+    }
+}
+
+async fn claim_one(queue: &PgTaskQueue, name: &str) -> Claim<Task> {
+    queue
+        .claim(name, 1, LEASE, "worker")
+        .await
+        .expect("claim task")
+        .pop()
+        .expect("one task ready")
+}
+
+async fn state(test: &TestDb, id: i64) -> (String, Option<String>) {
+    sqlx::query_as("SELECT state, last_error FROM tasks WHERE id = $1")
+        .bind(id)
+        .fetch_one(test.db().pool())
+        .await
+        .expect("read task state")
+}
+
+async fn lease_expiry(test: &TestDb, id: i64) -> ::time::OffsetDateTime {
+    sqlx::query_scalar("SELECT lease_expires_at FROM tasks WHERE id = $1")
+        .bind(id)
+        .fetch_one(test.db().pool())
+        .await
+        .expect("read running task lease")
+}
+
+async fn expire(test: &TestDb, id: i64) {
+    sqlx::query("UPDATE tasks SET lease_expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(id)
+        .execute(test.db().pool())
+        .await
+        .expect("simulate expired lease");
+}
+
+async fn make_due(test: &TestDb, id: i64) {
+    sqlx::query("UPDATE tasks SET run_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(test.db().pool())
+        .await
+        .expect("make delayed task ready without sleeping");
+}
+
+async fn assert_first_backoff(test: &TestDb, id: i64) {
+    let backed_off: bool = sqlx::query_scalar(
+        "SELECT state = 'pending'
+         AND run_at - updated_at BETWEEN interval '2.5 seconds' AND interval '5 seconds'
+         FROM tasks WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(test.db().pool())
+    .await
+    .expect("read backed-off task");
+    assert!(backed_off, "task {id} must wait for jittered first backoff");
+}

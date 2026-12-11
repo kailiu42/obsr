@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH locked AS MATERIALIZED (\n                SELECT id, lease_expires_at FROM tasks\n                WHERE id = $1 AND attempt = $2 AND state = 'running' AND lease_expires_at > now()\n                FOR UPDATE\n            )\n            UPDATE tasks AS t\n            SET state = 'succeeded', lease_owner = NULL, lease_expires_at = NULL, last_error = NULL,\n                finished_at = clock_timestamp(), updated_at = clock_timestamp()\n            FROM locked WHERE t.id = locked.id AND locked.lease_expires_at > clock_timestamp()\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a2343cac460c6adca63afd574ef6f2dfbe94d23da83b1c31728c9512bdd68e00"
+}
