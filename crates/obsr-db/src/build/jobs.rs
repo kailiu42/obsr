@@ -7,6 +7,7 @@ use obsr_model::types::{
     Arch, Attempt, BuildOutcome, JobId, LeaseId, Md5, MultibuildName, RevSpec, Sha256, SrcMd5,
 };
 use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
 use sqlx::postgres::PgTransaction;
 use sqlx::types::Json;
 use time::OffsetDateTime;
@@ -150,6 +151,24 @@ impl JobAttempt {
     }
 }
 
+/// Current routing, state, and staging reference for a durable job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct JobLocation {
+    /// Job identity and current attempt.
+    pub job: JobAttempt,
+    /// State when the job was read.
+    pub state: BuildJobState,
+    /// Destination repository and architecture.
+    pub target: Target,
+    /// Source package, with its flavor if applicable.
+    pub package_name: MultibuildName,
+    /// Repository shard assigned at scheduling time.
+    pub repo_shard_id: i64,
+    /// Lease that committed the recorded submission, if any.
+    pub committed_lease_id: Option<LeaseId>,
+}
+
 /// Fencing token for writes from one assignment generation of a worker attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct JobLease {
@@ -268,11 +287,37 @@ pub struct BuildImport {
     pub manifest: Vec<ResultFile>,
 }
 
-/// Typed writes use the caller's PostgreSQL transaction.
+/// Read and write durable job state. Writes use the caller's PostgreSQL transaction.
 ///
 /// Roll back the transaction on error. Lease checks use the database clock after acquiring
 /// the row lock, so these methods do not renew or settle a lease that expired while waiting.
 pub trait BuildJobRepository: Sync {
+    /// Reads a job without locking it. Use the write methods to fence changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lookup fails or the stored job cannot be decoded.
+    fn locate(
+        &self,
+        connection: &mut PgConnection,
+        id: JobId,
+    ) -> impl Future<Output = Result<Option<JobLocation>, BuildError>> + Send;
+
+    /// Finds the highest-ID attempt for the package awaiting signing or import.
+    ///
+    /// The job may settle after this read. If its staged log disappears, retry
+    /// against the archived log.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lookup fails or the stored attempt cannot be decoded.
+    fn committed_for_package(
+        &self,
+        connection: &mut PgConnection,
+        target: &Target,
+        package: &MultibuildName,
+    ) -> impl Future<Output = Result<Option<JobAttempt>, BuildError>> + Send;
+
     /// Creates a runnable job and queues its dispatch notification in the same transaction.
     fn create(
         &self,
@@ -375,6 +420,56 @@ pub trait BuildJobRepository: Sync {
 pub struct PgBuildJobs;
 
 impl BuildJobRepository for PgBuildJobs {
+    async fn locate(
+        &self,
+        connection: &mut PgConnection,
+        id: JobId,
+    ) -> Result<Option<JobLocation>, BuildError> {
+        let row = sqlx::query!(
+            "SELECT attempt, state, repository_id, arch, package_name, repo_shard_id,
+                    committed_lease_id
+             FROM build_jobs WHERE id = $1",
+            id.get(),
+        )
+        .fetch_optional(connection)
+        .await?;
+        row.map(|row| {
+            Ok(JobLocation {
+                job: from_db_attempt(id.get(), row.attempt)?,
+                state: BuildJobState::parse(&row.state)?,
+                target: Target {
+                    repository_id: row.repository_id,
+                    arch: row.arch.try_into()?,
+                },
+                package_name: row.package_name.try_into()?,
+                repo_shard_id: row.repo_shard_id,
+                committed_lease_id: row.committed_lease_id.map(from_db_lease).transpose()?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn committed_for_package(
+        &self,
+        connection: &mut PgConnection,
+        target: &Target,
+        package: &MultibuildName,
+    ) -> Result<Option<JobAttempt>, BuildError> {
+        let row = sqlx::query!(
+            "SELECT id, attempt FROM build_jobs
+             WHERE repository_id = $1 AND arch = $2 AND package_name = $3
+                 AND state IN ('signing', 'finished')
+             ORDER BY id DESC LIMIT 1",
+            target.repository_id,
+            target.arch.as_str(),
+            package.as_str(),
+        )
+        .fetch_optional(connection)
+        .await?;
+        row.map(|row| from_db_attempt(row.id, row.attempt))
+            .transpose()
+    }
+
     async fn create(
         &self,
         tx: &mut PgTransaction<'_>,
