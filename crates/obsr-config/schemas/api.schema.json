@@ -12,6 +12,13 @@
           "minItems": 1,
           "type": "array"
         },
+        "ca_file": {
+          "description": "PEM CA file to trust for identity provider HTTPS in addition to system roots.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "claims": {
           "$ref": "#/$defs/ClaimsConfig",
           "default": {
@@ -40,6 +47,11 @@
             "staff": []
           },
           "description": "Identity provider group mappings for global roles."
+        },
+        "identity_cache_ttl": {
+          "$ref": "#/$defs/Duration",
+          "default": "1m",
+          "description": "Lifetime of cached identities, including suspension, groups, and global roles."
         },
         "insecure_allow_http_issuer": {
           "default": false,
@@ -88,12 +100,42 @@
     },
     "ApiSettings": {
       "additionalProperties": false,
-      "description": "API server listener settings.",
+      "description": "API listener and request settings.",
       "properties": {
         "listen": {
           "default": "0.0.0.0:8080",
           "description": "Address for the API listener.",
           "type": "string"
+        },
+        "max_body_size": {
+          "default": 16777216,
+          "description": "Default request body limit for XML API routes, in bytes.",
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "rate_limit": {
+          "$ref": "#/$defs/RateLimitConfig",
+          "default": {
+            "anonymous": {
+              "burst": 50,
+              "per_second": 10
+            },
+            "authenticated": {
+              "burst": 200,
+              "per_second": 50
+            },
+            "enabled": true
+          },
+          "description": "Per-replica token bucket settings."
+        },
+        "trusted_proxies": {
+          "default": [],
+          "description": "CIDRs of peers allowed to supply forwarded client addresses.\n\nWhen empty, use only the peer address. Canonicalize peer addresses with\n`IpAddr::to_canonical` before matching so IPv4-mapped IPv6 addresses\nmatch IPv4 networks on dual-stack listeners.",
+          "items": {
+            "$ref": "#/$defs/IpNet"
+          },
+          "type": "array"
         }
       },
       "type": "object"
@@ -248,8 +290,13 @@
     },
     "IntrospectionConfig": {
       "additionalProperties": false,
-      "description": "Client credentials for the RFC 7662 token introspection fallback.",
+      "description": "Settings for the RFC 7662 token introspection fallback.",
       "properties": {
+        "cache_ttl": {
+          "$ref": "#/$defs/Duration",
+          "default": "1m",
+          "description": "Maximum lifetime of a positive result, also bounded by the token's `exp`."
+        },
         "client_id": {
           "description": "Introspection client identifier at the identity provider.",
           "type": "string"
@@ -264,6 +311,44 @@
         "client_secret_file"
       ],
       "type": "object"
+    },
+    "IpNet": {
+      "description": "An IPv4 or IPv6 address with prefix length",
+      "examples": [
+        "192.168.0.0/24",
+        "fd00::/32"
+      ],
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Ipv4Net"
+        },
+        {
+          "$ref": "#/$defs/Ipv6Net"
+        }
+      ],
+      "title": "IP network"
+    },
+    "Ipv4Net": {
+      "description": "An IPv4 address with prefix length",
+      "examples": [
+        "0.0.0.0/0",
+        "192.168.0.0/24"
+      ],
+      "maxLength": 18,
+      "pattern": "^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\\/(?:3[0-2]|[1-2][0-9]|[0-9])$",
+      "title": "IPv4 network",
+      "type": "string"
+    },
+    "Ipv6Net": {
+      "description": "An IPv6 address with prefix length",
+      "examples": [
+        "::/0",
+        "fd00::/32"
+      ],
+      "maxLength": 43,
+      "pattern": "^[0-9A-Fa-f]*:[0-9A-Fa-f:\\.]+\\/(?:[0-9]|[1-9][0-9]|1[0-1][0-9]|12[0-8])$",
+      "title": "IPv6 network",
+      "type": "string"
     },
     "LogConfig": {
       "additionalProperties": false,
@@ -341,6 +426,57 @@
       },
       "required": [
         "api_url"
+      ],
+      "type": "object"
+    },
+    "RateLimitConfig": {
+      "additionalProperties": false,
+      "description": "Request quotas for authenticated and anonymous clients.",
+      "properties": {
+        "anonymous": {
+          "$ref": "#/$defs/RateLimitQuota",
+          "default": {
+            "burst": 50,
+            "per_second": 10
+          },
+          "description": "Quota for anonymous clients, keyed by client IP address."
+        },
+        "authenticated": {
+          "$ref": "#/$defs/RateLimitQuota",
+          "default": {
+            "burst": 200,
+            "per_second": 50
+          },
+          "description": "Quota for authenticated clients, keyed by login."
+        },
+        "enabled": {
+          "default": true,
+          "description": "Enable request rate limiting.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "RateLimitQuota": {
+      "additionalProperties": false,
+      "description": "Refill rate and burst capacity of one client's token bucket.",
+      "properties": {
+        "burst": {
+          "description": "Maximum tokens held in the bucket.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "per_second": {
+          "description": "Tokens replenished per second.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "per_second",
+        "burst"
       ],
       "type": "object"
     },
@@ -423,9 +559,22 @@
     "api": {
       "$ref": "#/$defs/ApiSettings",
       "default": {
-        "listen": "0.0.0.0:8080"
+        "listen": "0.0.0.0:8080",
+        "max_body_size": 16777216,
+        "rate_limit": {
+          "anonymous": {
+            "burst": 50,
+            "per_second": 10
+          },
+          "authenticated": {
+            "burst": 200,
+            "per_second": 50
+          },
+          "enabled": true
+        },
+        "trusted_proxies": []
       },
-      "description": "API listener settings."
+      "description": "API listener and request settings."
     },
     "database": {
       "$ref": "#/$defs/DatabaseConfig",

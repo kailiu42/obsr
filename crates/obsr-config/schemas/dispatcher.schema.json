@@ -93,6 +93,13 @@
           "minItems": 1,
           "type": "array"
         },
+        "ca_file": {
+          "description": "PEM CA file to trust for identity provider HTTPS in addition to system roots.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "clock_skew": {
           "$ref": "#/$defs/Duration",
           "description": "Tolerance for clock differences when verifying tokens."
@@ -176,8 +183,13 @@
     },
     "IntrospectionConfig": {
       "additionalProperties": false,
-      "description": "Client credentials for the RFC 7662 token introspection fallback.",
+      "description": "Settings for the RFC 7662 token introspection fallback.",
       "properties": {
+        "cache_ttl": {
+          "$ref": "#/$defs/Duration",
+          "default": "1m",
+          "description": "Maximum lifetime of a positive result, also bounded by the token's `exp`."
+        },
         "client_id": {
           "description": "Introspection client identifier at the identity provider.",
           "type": "string"

@@ -54,6 +54,22 @@ fn mount_secrets(document: &mut Value, mount: &Path) {
 }
 
 #[test]
+fn pre_obsr_47_samples_still_validate() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pre-obsr-47");
+    for component in [Component::Api, Component::Dispatcher] {
+        check(
+            component,
+            &LoadOptions {
+                file: FileSource::Path(fixtures.join(format!("{component}.yaml"))),
+                env: EnvSource::None,
+                secret_files: SecretFiles::PathOnly,
+            },
+        )
+        .unwrap_or_else(|err| panic!("{component} pre-OBSR-47 sample: {err}"));
+    }
+}
+
+#[test]
 fn samples_load_with_mounted_secret_files() {
     let dir = tempfile::tempdir().expect("create a temporary directory for the samples");
     let root = dir
