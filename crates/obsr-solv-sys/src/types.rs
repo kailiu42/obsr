@@ -388,3 +388,53 @@ impl From<std::str::Utf8Error> for Error {
         Self::Utf8(error)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Relation, ffi};
+    use Relation::*;
+
+    #[test]
+    fn known_relation_flags_round_trip() {
+        for (relation, flags) in [
+            (Greater, ffi::REL_GT),
+            (Equal, ffi::REL_EQ),
+            (Less, ffi::REL_LT),
+            (GreaterEqual, ffi::REL_GT | ffi::REL_EQ),
+            (LessEqual, ffi::REL_LT | ffi::REL_EQ),
+            (NotEqual, ffi::REL_GT | ffi::REL_LT),
+            (AnyVersion, ffi::REL_GT | ffi::REL_EQ | ffi::REL_LT),
+            (And, ffi::REL_AND),
+            (Or, ffi::REL_OR),
+            (With, ffi::REL_WITH),
+            (Without, ffi::REL_WITHOUT),
+            (If, ffi::REL_COND),
+            (Unless, ffi::REL_UNLESS),
+            (Else, ffi::REL_ELSE),
+            (Namespace, ffi::REL_NAMESPACE),
+            (Arch, ffi::REL_ARCH),
+            (FileConflict, ffi::REL_FILECONFLICT),
+            (Compat, ffi::REL_COMPAT),
+            (Kind, ffi::REL_KIND),
+            (Multiarch, ffi::REL_MULTIARCH),
+            (Error, ffi::REL_ERROR),
+            (Conda, ffi::REL_CONDA),
+        ] {
+            assert_eq!(relation.flags(), flags as i32, "{relation:?}");
+            assert_eq!(
+                Relation::from_flags(flags as i32),
+                relation,
+                "flags {flags}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_relation_flags_round_trip_without_losing_bits() {
+        for flags in [0, -1, i32::MIN, i32::MAX] {
+            let relation = Relation::from_flags(flags);
+            assert_eq!(relation, Other(flags));
+            assert_eq!(relation.flags(), flags);
+        }
+    }
+}
