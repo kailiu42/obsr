@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO binary_full_entries (repository_id, arch, name, binary_id)\n                 SELECT $1, $2, f.name, f.binary_id\n                 FROM unnest($3::text[], $4::bigint[]) AS f(name, binary_id)\n                 ON CONFLICT (repository_id, arch, name) DO UPDATE\n                 SET binary_id = EXCLUDED.binary_id\n                 WHERE binary_full_entries.binary_id <> EXCLUDED.binary_id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3e2354a5752393af1fafe086ed8958efd0b453764d542e986bbc55201bc30d8a"
+}

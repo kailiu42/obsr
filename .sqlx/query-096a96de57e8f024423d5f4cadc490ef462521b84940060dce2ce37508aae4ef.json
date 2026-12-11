@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM binary_full_entries e WHERE e.repository_id = $1 AND e.arch = $2\n               AND NOT EXISTS (\n                   SELECT FROM unnest($3::text[], $4::bigint[]) AS f(name, binary_id)\n                   WHERE (e.name, e.binary_id) = (f.name, f.binary_id)\n               )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "096a96de57e8f024423d5f4cadc490ef462521b84940060dce2ce37508aae4ef"
+}

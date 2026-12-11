@@ -1,5 +1,11 @@
 //! Package result files and the per-target `:full` binary index.
+//!
+//! The generation versions both the package results and the `:full` entries
+//! for a target. Each successful write call increments it once, even when its
+//! batch changes nothing. Every writer acquires the generation lock before
+//! modifying either table; the increment commits with the index changes.
 
+use std::collections::HashSet;
 use std::future::Future;
 
 use obsr_model::types::{Arch, Attempt, FileName, JobId, Md5, MultibuildName, Sha256};
@@ -115,7 +121,7 @@ pub struct BinaryFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Binary {
-    /// Identity of this exact stored file.
+    /// Identity of an immutable row. Reimporting identical stored values preserves it.
     pub id: i64,
     /// Package or multibuild flavor that produced the file.
     pub package: MultibuildName,
@@ -132,6 +138,16 @@ pub struct FullEntry {
     pub binary_id: i64,
 }
 
+/// One name-level change to the `:full` membership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FullChange {
+    /// Selects a binary for a name, replacing any previous selection.
+    Select(FullEntry),
+    /// Removes a name, doing nothing if it is absent.
+    Remove(FileName),
+}
+
 /// A `:full` directory entry resolved to its stored binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -142,48 +158,86 @@ pub struct FullBinary {
     pub binary: Binary,
 }
 
-/// Reads and replaces binary index data using caller-owned transactions.
+/// Reads and writes binary index data using caller-owned transactions.
+///
+/// To import a package under `READ COMMITTED`, read [`Self::full_generation`]
+/// **before** reading its current package files and relevant `:full` entries.
+/// Pass that generation to [`Self::replace_package_results`], read the new
+/// package files, then pass the returned generation to
+/// [`Self::update_full_entries`] with changes for the affected old and new
+/// names. Commit both writes together.
+///
+/// On [`BuildError::Conflict`], roll back, reread the index, and recompute the
+/// changes. A generation mismatch does not modify the index or abort the
+/// transaction, but a foreign-key conflict does abort it. In repeatable read,
+/// concurrent writes can instead raise SQLSTATE `40001`; use
+/// [`crate::error::is_retryable`] on the database error.
 ///
 /// When changing multiple targets in one transaction, visit them in ascending
 /// `(repository_id, arch)` order.
 pub trait BinaryRepository: Send + Sync {
-    /// Replaces every file for the package and returns the new target generation.
+    /// Reconciles the package results and returns the new target generation.
     ///
-    /// This invalidates every previous binary ID for the package and removes
-    /// all `:full` entries selecting those IDs, even for files that are still
-    /// present in the replacement. To preserve or rebuild membership, call
-    /// [`Self::set_full_entries`] in the same transaction with the complete
-    /// desired membership, using the new IDs for the replaced files.
+    /// Files with identical stored values keep their IDs and selections.
+    /// Changed and removed files lose their previous IDs and any `:full`
+    /// entries selecting them. Use [`Self::update_full_entries`] in the same
+    /// transaction to restore the affected selections. Pass `None` to replace
+    /// results without checking the generation.
     ///
     /// # Errors
     ///
-    /// Rejects invalid files, duplicate filenames, or a database failure.
+    /// Rejects invalid files or duplicate filenames with
+    /// [`BuildError::InvalidInput`] and a stale generation with
+    /// [`BuildError::Conflict`]. Also returns database failures.
     fn replace_package_results(
         &self,
         tx: &mut PgTransaction<'_>,
         target: &Target,
         package: &MultibuildName,
         files: &[BinaryFile],
+        expected_generation: Option<i64>,
     ) -> impl Future<Output = Result<i64, BuildError>> + Send;
 
-    /// Replaces the entire `:full` membership and returns the new target generation.
+    /// Reconciles the entire `:full` membership and returns the new target generation.
+    ///
+    /// Use this for a full rebuild. Unchanged selections are not rewritten.
     ///
     /// # Errors
     ///
-    /// Returns [`BuildError::Conflict`] for duplicate names or IDs that do not
-    /// identify a current binary on this target. The foreign key does not
-    /// distinguish stale IDs from IDs belonging to another target.
-    /// Also rejects invalid names or targets and returns database failures.
+    /// Returns [`BuildError::InvalidInput`] for invalid or duplicate names and
+    /// [`BuildError::Conflict`] for a stale generation or a selection that
+    /// does not identify a current binary on this target.
+    /// Also returns database failures.
     fn set_full_entries(
         &self,
         tx: &mut PgTransaction<'_>,
         target: &Target,
         entries: &[FullEntry],
+        expected_generation: i64,
+    ) -> impl Future<Output = Result<i64, BuildError>> + Send;
+
+    /// Changes only the given `:full` names and returns the new target generation.
+    ///
+    /// An empty batch still checks and advances the generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::InvalidInput`] for invalid or duplicate names and
+    /// [`BuildError::Conflict`] for a stale generation or a selection that
+    /// does not identify a current binary on this target.
+    /// Also returns database failures.
+    fn update_full_entries(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        target: &Target,
+        changes: &[FullChange],
+        expected_generation: i64,
     ) -> impl Future<Output = Result<i64, BuildError>> + Send;
 
     /// Reads the target's index generation, or zero if it has never been changed.
     ///
-    /// Use a repeatable-read transaction to pair this with a consistent index read.
+    /// Use a repeatable-read transaction for a consistent index snapshot, or
+    /// read the generation first when preparing a conditional write.
     ///
     /// # Errors
     ///
@@ -230,14 +284,43 @@ impl BinaryRepository for PgBinaries {
         target: &Target,
         package: &MultibuildName,
         files: &[BinaryFile],
+        expected_generation: Option<i64>,
     ) -> Result<i64, BuildError> {
         let batch = BinaryBatch::new(files)?;
-        let generation = advance_generation(tx, target).await?;
+        let generation = advance_generation(tx, target, expected_generation).await?;
         sqlx::query!(
-            "DELETE FROM binaries WHERE repository_id = $1 AND arch = $2 AND package_name = $3",
+            "DELETE FROM binaries b
+             WHERE b.repository_id = $1 AND b.arch = $2 AND b.package_name = $3
+               AND NOT EXISTS (
+                   SELECT FROM unnest(
+                       $4::text[], $5::text[], $6::bigint[], $7::timestamptz[], $8::bigint[], $9::integer[],
+                       $10::text[], $11::bigint[], $12::text[], $13::text[], $14::text[], $15::text[], $16::jsonb[]
+                   ) AS f(filename, sha256, size, mtime, job_id, job_attempt,
+                          name, epoch, version, release, binary_arch, hdrmd5, deps)
+                   WHERE b.filename = f.filename
+                     AND (b.sha256, b.size, b.mtime, b.job_id, b.job_attempt, b.kind,
+                          b.name, b.epoch, b.version, b.release, b.binary_arch, b.hdrmd5, b.deps)
+                         IS NOT DISTINCT FROM
+                         (f.sha256, f.size, f.mtime, f.job_id, f.job_attempt,
+                          CASE WHEN f.name IS NULL THEN 'other' ELSE 'package' END,
+                          f.name, f.epoch, f.version, f.release, f.binary_arch, f.hdrmd5, f.deps)
+               )",
             target.repository_id,
             target.arch.as_str(),
             package.as_str(),
+            &batch.filenames as _,
+            &batch.sha256s as _,
+            &batch.sizes,
+            &batch.mtimes,
+            &batch.job_ids,
+            &batch.attempts,
+            &batch.names as _,
+            &batch.epochs as _,
+            &batch.versions as _,
+            &batch.releases as _,
+            &batch.arches as _,
+            &batch.hdrmd5s as _,
+            &batch.deps as _,
         )
         .execute(&mut **tx)
         .await?;
@@ -255,7 +338,8 @@ impl BinaryRepository for PgBinaries {
                      $4::text[], $5::text[], $6::bigint[], $7::timestamptz[], $8::bigint[], $9::integer[],
                      $10::text[], $11::bigint[], $12::text[], $13::text[], $14::text[], $15::text[], $16::jsonb[]
                  ) AS f(filename, sha256, size, mtime, job_id, job_attempt,
-                        name, epoch, version, release, binary_arch, hdrmd5, deps)",
+                        name, epoch, version, release, binary_arch, hdrmd5, deps)
+                 ON CONFLICT (repository_id, arch, package_name, filename) DO NOTHING",
                 target.repository_id,
                 target.arch.as_str(),
                 package.as_str(),
@@ -285,19 +369,27 @@ impl BinaryRepository for PgBinaries {
         tx: &mut PgTransaction<'_>,
         target: &Target,
         entries: &[FullEntry],
+        expected_generation: i64,
     ) -> Result<i64, BuildError> {
+        let mut seen = HashSet::with_capacity(entries.len());
         let mut names = Vec::with_capacity(entries.len());
         let mut binary_ids = Vec::with_capacity(entries.len());
         for entry in entries {
-            validate_filename(&entry.name)?;
+            validate_unique_filename(&entry.name, &mut seen)?;
             names.push(entry.name.as_str());
             binary_ids.push(entry.binary_id);
         }
-        let generation = advance_generation(tx, target).await?;
+        let generation = advance_generation(tx, target, Some(expected_generation)).await?;
         sqlx::query!(
-            "DELETE FROM binary_full_entries WHERE repository_id = $1 AND arch = $2",
+            "DELETE FROM binary_full_entries e WHERE e.repository_id = $1 AND e.arch = $2
+               AND NOT EXISTS (
+                   SELECT FROM unnest($3::text[], $4::bigint[]) AS f(name, binary_id)
+                   WHERE (e.name, e.binary_id) = (f.name, f.binary_id)
+               )",
             target.repository_id,
             target.arch.as_str(),
+            &names as _,
+            &binary_ids,
         )
         .execute(&mut **tx)
         .await?;
@@ -305,7 +397,64 @@ impl BinaryRepository for PgBinaries {
             sqlx::query!(
                 "INSERT INTO binary_full_entries (repository_id, arch, name, binary_id)
                  SELECT $1, $2, f.name, f.binary_id
-                 FROM unnest($3::text[], $4::bigint[]) AS f(name, binary_id)",
+                 FROM unnest($3::text[], $4::bigint[]) AS f(name, binary_id)
+                 ON CONFLICT (repository_id, arch, name) DO NOTHING",
+                target.repository_id,
+                target.arch.as_str(),
+                &names as _,
+                &binary_ids,
+            )
+            .execute(&mut **tx)
+            .await
+            .map_err(mutation_error)?;
+        }
+        Ok(generation)
+    }
+
+    async fn update_full_entries(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        target: &Target,
+        changes: &[FullChange],
+        expected_generation: i64,
+    ) -> Result<i64, BuildError> {
+        let mut seen = HashSet::with_capacity(changes.len());
+        let mut removals = Vec::new();
+        let mut names = Vec::new();
+        let mut binary_ids = Vec::new();
+        for change in changes {
+            match change {
+                FullChange::Select(entry) => {
+                    validate_unique_filename(&entry.name, &mut seen)?;
+                    names.push(entry.name.as_str());
+                    binary_ids.push(entry.binary_id);
+                }
+                FullChange::Remove(name) => {
+                    validate_unique_filename(name, &mut seen)?;
+                    removals.push(name.as_str());
+                }
+            }
+        }
+        let generation = advance_generation(tx, target, Some(expected_generation)).await?;
+        if !removals.is_empty() {
+            sqlx::query!(
+                "DELETE FROM binary_full_entries
+                 WHERE repository_id = $1 AND arch = $2 AND name = ANY($3::text[])",
+                target.repository_id,
+                target.arch.as_str(),
+                &removals as _,
+            )
+            .execute(&mut **tx)
+            .await?;
+        }
+        if !names.is_empty() {
+            sqlx::query!(
+                "INSERT INTO binary_full_entries (repository_id, arch, name, binary_id)
+                 SELECT $1, $2, f.name, f.binary_id
+                 FROM unnest($3::text[], $4::bigint[]) AS f(name, binary_id)
+                 ON CONFLICT (repository_id, arch, name) DO UPDATE
+                 SET binary_id = EXCLUDED.binary_id
+                 WHERE binary_full_entries.binary_id <> EXCLUDED.binary_id",
                 target.repository_id,
                 target.arch.as_str(),
                 &names as _,
@@ -396,31 +545,48 @@ impl BinaryRepository for PgBinaries {
 async fn advance_generation(
     tx: &mut PgTransaction<'_>,
     target: &Target,
+    expected: Option<i64>,
 ) -> Result<i64, BuildError> {
-    // Match the repository deletion lock order, then serialize writers for this
-    // target before reading or changing any binary/full row. A waiting writer's
-    // later DELETE takes a fresh snapshot that includes the preceding replacement.
-    sqlx::query_scalar!(
-        "WITH repository AS MATERIALIZED (
+    // Lock the repository first, matching the repository deletion lock order.
+    // An existing-generation UPDATE rechecks its predicate after waiting in
+    // READ COMMITTED; initialization races are resolved by the unique index.
+    let generation = sqlx::query_scalar!(
+        r#"WITH repository AS MATERIALIZED (
              SELECT id FROM repositories WHERE id = $1 FOR KEY SHARE
+         ), bumped AS (
+             UPDATE prpa_full_state s SET generation = s.generation + 1
+             FROM repository r
+             WHERE s.repository_id = r.id AND s.arch = $2
+               AND $3::bigint > 0 AND s.generation = $3
+             RETURNING s.generation
+         ), initialized AS (
+             INSERT INTO prpa_full_state (repository_id, arch, generation)
+             SELECT id, $2, 1 FROM repository WHERE $3 IS NULL OR $3 = 0
+             ON CONFLICT (repository_id, arch)
+             DO UPDATE SET generation = prpa_full_state.generation + 1 WHERE $3 IS NULL
+             RETURNING generation
          )
-         INSERT INTO prpa_full_state (repository_id, arch, generation)
-         SELECT id, $2, 1 FROM repository
-         ON CONFLICT (repository_id, arch)
-         DO UPDATE SET generation = prpa_full_state.generation + 1
-         RETURNING generation",
+         SELECT COALESCE((SELECT generation FROM bumped),
+                         (SELECT generation FROM initialized)) AS "next_generation?"
+         FROM repository"#,
         target.repository_id,
         target.arch.as_str(),
+        expected,
     )
     .fetch_optional(&mut **tx)
     .await
-    .map_err(mutation_error)?
-    .ok_or(BuildError::InvalidInput)
+    .map_err(mutation_error)?;
+    generation
+        .ok_or(BuildError::InvalidInput)?
+        .ok_or(BuildError::Conflict)
 }
 
-fn validate_filename(filename: &FileName) -> Result<(), BuildError> {
+fn validate_unique_filename<'a>(
+    filename: &'a FileName,
+    seen: &mut HashSet<&'a str>,
+) -> Result<(), BuildError> {
     let name = filename.as_str();
-    if name.len() > 255 || name.contains(['\\', '\x7f']) {
+    if name.len() > 255 || name.contains(['\\', '\x7f']) || !seen.insert(name) {
         return Err(BuildError::InvalidInput);
     }
     Ok(())
@@ -428,11 +594,7 @@ fn validate_filename(filename: &FileName) -> Result<(), BuildError> {
 
 fn mutation_error(error: sqlx::Error) -> BuildError {
     match constraint(&error) {
-        Some(
-            "binaries_target_filename_key"
-            | "binary_full_entries_pkey"
-            | "binary_full_entries_binary_fkey",
-        ) => BuildError::Conflict,
+        Some("binary_full_entries_binary_fkey") => BuildError::Conflict,
         Some("prpa_full_state_arch_fkey" | "binaries_name_check") => BuildError::InvalidInput,
         _ => BuildError::Database(error),
     }
@@ -457,6 +619,7 @@ struct BinaryBatch<'a> {
 impl<'a> BinaryBatch<'a> {
     fn new(files: &'a [BinaryFile]) -> Result<Self, BuildError> {
         let n = files.len();
+        let mut seen = HashSet::with_capacity(n);
         let mut batch = Self {
             filenames: Vec::with_capacity(n),
             sha256s: Vec::with_capacity(n),
@@ -473,7 +636,7 @@ impl<'a> BinaryBatch<'a> {
             deps: Vec::with_capacity(n),
         };
         for file in files {
-            validate_filename(&file.filename)?;
+            validate_unique_filename(&file.filename, &mut seen)?;
             if file.job_id.get() <= 0 || file.job_attempt.get() == 0 {
                 return Err(BuildError::InvalidInput);
             }
