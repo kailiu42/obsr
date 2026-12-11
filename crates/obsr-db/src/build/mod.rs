@@ -21,6 +21,16 @@ pub struct Target {
     pub arch: Arch,
 }
 
+/// The owning project and OBS names of a currently configured build target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TargetInfo {
+    /// ID of the project that owns the repository.
+    pub project_id: i64,
+    /// Current project, repository, and architecture names.
+    pub prpa: Prpa,
+}
+
 /// Identifies the scheduler leadership generation for an architecture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchedulerEpoch {
@@ -104,4 +114,41 @@ pub async fn resolve_target(
         repository_id,
         arch: prpa.arch().clone(),
     }))
+}
+
+/// Looks up the current project and OBS names for a durable build target.
+///
+/// Returns `None` if the repository no longer exists, the architecture is not
+/// configured for it, or the owning project is deleted.
+///
+/// # Errors
+///
+/// Returns [`BuildError::Database`] if the lookup fails or [`BuildError::Name`]
+/// if a stored project or repository name is invalid.
+pub async fn describe_target(
+    connection: &mut PgConnection,
+    target: &Target,
+) -> Result<Option<TargetInfo>, BuildError> {
+    let row = sqlx::query!(
+        "SELECT p.id AS project_id, p.name AS project_name, r.name AS repository_name
+         FROM repositories r
+         JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL
+         JOIN repository_architectures ra ON ra.repository_id = r.id AND ra.arch = $2
+         WHERE r.id = $1",
+        target.repository_id,
+        target.arch.as_str(),
+    )
+    .fetch_optional(connection)
+    .await?;
+    row.map(|row| {
+        Ok(TargetInfo {
+            project_id: row.project_id,
+            prpa: Prpa::new(
+                row.project_name.try_into()?,
+                row.repository_name.try_into()?,
+                target.arch.clone(),
+            ),
+        })
+    })
+    .transpose()
 }
