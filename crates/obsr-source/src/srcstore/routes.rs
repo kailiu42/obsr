@@ -1,0 +1,277 @@
+use std::sync::LazyLock;
+
+use axum::body::Body;
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, put};
+use axum::{Json, Router};
+use futures_util::StreamExt as _;
+use obsr_filestore::{StoreError, Volume, VolumePath, WriteOutcome};
+use obsr_model::types::{FileName, Md5, PackageName, ProjectName, Sha256, SrcMd5};
+use obsr_proto::capability::StorageAccess;
+use obsr_proto::dataplane::REPR_DIGEST;
+use obsr_storage_client::BlobInfo;
+use obsr_storage_client::routes::{
+    SHARD_PATH, SOURCE_PUT_PATH, SOURCE_READ_PATH, WORKER_SOURCE_READ_PATH,
+};
+use obsr_storage_client::server::auth::{AuthError, ServiceCaller, WorkerCaller};
+use obsr_storage_client::server::response::{ApiError, BlobRead, ReadMethod, ReadSelection};
+use obsr_storage_client::v1::decode_repr_digest;
+
+use super::SrcstoreState;
+
+type UploadPath = Result<Path<(ProjectName, PackageName, FileName)>, PathRejection>;
+type ServiceReadPath = Result<Path<(ProjectName, PackageName, Md5, FileName)>, PathRejection>;
+type WorkerReadPath = Result<Path<(ProjectName, PackageName, SrcMd5, FileName)>, PathRejection>;
+
+static SOURCE_ROOT: LazyLock<VolumePath> = LazyLock::new(|| {
+    "sources"
+        .parse()
+        .expect("the source directory is a valid volume path")
+});
+
+/// Mounts the v1 routes and, when configured, a worker-only external prefix.
+pub fn router(state: SrcstoreState) -> Router {
+    let worker_reads = get(worker_read).head(worker_read);
+    let mut routes = Router::new()
+        .without_v07_checks()
+        .route(SHARD_PATH, get(shard_info))
+        .route(SOURCE_PUT_PATH, put(put_blob))
+        .route(SOURCE_READ_PATH, get(service_read).head(service_read))
+        .route(WORKER_SOURCE_READ_PATH, worker_reads.clone());
+    if !state.external_prefix().is_empty() {
+        routes = routes.route(
+            &format!("{}{WORKER_SOURCE_READ_PATH}", state.external_prefix()),
+            worker_reads,
+        );
+    }
+    routes.with_state(state)
+}
+
+async fn shard_info(_caller: ServiceCaller, State(state): State<SrcstoreState>) -> Response {
+    Json(state.shard()).into_response()
+}
+
+async fn put_blob(
+    _caller: ServiceCaller,
+    State(state): State<SrcstoreState>,
+    route: UploadPath,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, ApiError> {
+    let Path((project, package, name)) = route.map_err(invalid_path)?;
+    let expected = expected_digest(&headers)?;
+    VolumePath::validate_content_addressed_name(name.as_str()).map_err(store_error)?;
+    let dir = package_dir(&package)?;
+    state.check_project(&project).await?;
+
+    let mut writer = state.volume().writer().await.map_err(store_error)?;
+    let mut chunks = body.into_data_stream();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "source upload body could not be read",
+            )
+        })?;
+        writer.write_bytes(chunk).await.map_err(store_error)?;
+    }
+    let info = writer.info();
+    if expected.is_some_and(|expected| expected != info.sha256) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "digest_mismatch",
+            "source upload does not match Repr-Digest",
+        ));
+    }
+    let status = match writer
+        .commit_content_addressed(&dir, name.as_str())
+        .await
+        .map_err(store_error)?
+    {
+        WriteOutcome::Created => StatusCode::CREATED,
+        WriteOutcome::Deduplicated => StatusCode::OK,
+    };
+    let response = BlobInfo {
+        md5: lower_hex(&info.md5)
+            .try_into()
+            .expect("16 digest bytes form a valid MD5"),
+        sha256: lower_hex(&info.sha256)
+            .try_into()
+            .expect("32 digest bytes form a valid SHA-256"),
+        size: info.size,
+    };
+    Ok((status, Json(response)).into_response())
+}
+
+async fn service_read(
+    _caller: ServiceCaller,
+    State(state): State<SrcstoreState>,
+    route: ServiceReadPath,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let Path((project, package, md5, name)) = route.map_err(invalid_path)?;
+    let path = blob_path(&package, &md5, &name)?;
+    state.check_project(&project).await?;
+    serve_blob(state.volume(), &path, &md5, None, method, &headers).await
+}
+
+async fn worker_read(
+    WorkerCaller(capability): WorkerCaller,
+    State(state): State<SrcstoreState>,
+    route: WorkerReadPath,
+    method: Method,
+    headers: HeaderMap,
+) -> axum::response::Result<Response> {
+    let Path((project, package, srcmd5, name)) = route.map_err(invalid_path)?;
+    capability
+        .authorize(&StorageAccess::ReadSource {
+            project: project.as_str(),
+            package: package.as_str(),
+            srcmd5: srcmd5.as_str(),
+        })
+        .map_err(|_| AuthError::Forbidden)?;
+    VolumePath::validate_content_addressed_name(name.as_str()).map_err(store_error)?;
+    let blob = state.worker_blob(&project, &package, srcmd5, &name).await?;
+    let path = blob_path(&package, &blob.md5, &name)?;
+    serve_blob(
+        state.volume(),
+        &path,
+        &blob.md5,
+        Some((&blob.sha256, blob.size)),
+        method,
+        &headers,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+async fn serve_blob(
+    volume: &Volume,
+    path: &VolumePath,
+    md5: &Md5,
+    expected: Option<(&Sha256, u64)>,
+    method: Method,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let reader = volume.open_object(path).await.map_err(store_error)?;
+    if let Some((_, size)) = expected
+        && reader.len() != size
+    {
+        tracing::error!(%md5, expected_size = size, actual_size = reader.len(), "source blob size differs from persisted tree");
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "size_mismatch",
+            "stored source file disagrees with source metadata",
+        ));
+    }
+    let read = BlobRead::new(
+        if method == Method::HEAD {
+            ReadMethod::Head
+        } else {
+            ReadMethod::Get
+        },
+        headers,
+        reader.len(),
+        md5,
+        expected.map(|(digest, _)| digest),
+    )?;
+    let body = match read.selection() {
+        ReadSelection::Head => Body::empty(),
+        ReadSelection::Body { offset, length } => {
+            Body::from_stream(reader.range(offset, length).await.map_err(store_error)?)
+        }
+    };
+    Ok(read.into_response(body))
+}
+
+fn package_dir(package: &PackageName) -> Result<VolumePath, ApiError> {
+    SOURCE_ROOT.join(package.as_str()).map_err(store_error)
+}
+
+fn blob_path(package: &PackageName, md5: &Md5, name: &FileName) -> Result<VolumePath, ApiError> {
+    let md5 = u128::from_str_radix(md5.as_str(), 16).expect("model MD5 is exactly 32 hex digits");
+    package_dir(package)?
+        .content_addressed(md5.to_be_bytes(), name.as_str())
+        .map_err(store_error)
+}
+
+fn expected_digest(headers: &HeaderMap) -> Result<Option<[u8; 32]>, ApiError> {
+    let mut values = headers.get_all(REPR_DIGEST).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let invalid = || {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_repr_digest",
+            "expected one sha-256 Repr-Digest value",
+        )
+    };
+    if values.next().is_some() {
+        return Err(invalid());
+    }
+    let value = value.to_str().map_err(|_| invalid())?;
+    decode_repr_digest(value).map(Some).map_err(|_| invalid())
+}
+
+fn lower_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        hex.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        hex.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    hex
+}
+
+fn invalid_path(_: PathRejection) -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "invalid_path",
+        "invalid source path",
+    )
+}
+
+fn store_error(error: StoreError) -> ApiError {
+    let (status, code, message) = match error {
+        StoreError::NotFound => (
+            StatusCode::NOT_FOUND,
+            "blob_not_found",
+            "source blob not found",
+        ),
+        StoreError::InvalidPath => (
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "invalid source path",
+        ),
+        StoreError::ObjectTooLarge => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "object_too_large",
+            "source blob exceeds the size limit",
+        ),
+        StoreError::InsufficientSpace => (
+            StatusCode::INSUFFICIENT_STORAGE,
+            "insufficient_space",
+            "source volume has insufficient space",
+        ),
+        StoreError::Collision => (
+            StatusCode::CONFLICT,
+            "md5_collision",
+            "different content already uses this MD5 address",
+        ),
+        _ => {
+            tracing::error!(%error, "source volume operation failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_error",
+                "source volume operation failed",
+            )
+        }
+    };
+    ApiError::new(status, code, message)
+}
