@@ -26,6 +26,23 @@ pub struct Project {
     pub deleted_at: Option<OffsetDateTime>,
 }
 
+/// Authorization context for listing live projects.
+///
+/// The caller's authorization layer must select the viewer and reject suspended
+/// users first. Staff and moderators are represented as ordinary users.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectViewer {
+    /// A viewer without an authenticated identity.
+    Anonymous,
+    /// An authenticated viewer without global administrator privileges.
+    User {
+        /// The authenticated user's database ID.
+        user_id: i64,
+    },
+    /// A viewer authorized as a global administrator by the caller.
+    Admin,
+}
+
 struct ProjectRow {
     id: i64,
     name: String,
@@ -203,6 +220,26 @@ pub trait ProjectRepository: Sync {
         visibility: Visibility,
     ) -> impl Future<Output = Result<Vec<Project>, ProjectError>> + Send;
 
+    /// Lists live projects visible to the viewer in bytewise name and ID order.
+    ///
+    /// Any project-level `access` disable hides the project, even if scoped to
+    /// a repository or architecture. Admins and holders of any role on that
+    /// project (directly or through a group) can see it. Neither package scope
+    /// nor parent projects affect visibility.
+    ///
+    /// This follows upstream OBS `RelationshipsFinder#disabled_projects_query`
+    /// and `Relationship.forbidden_project_ids`, except that a hidden project
+    /// with no role assignments remains hidden from non-admins.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails or a stored row is invalid.
+    fn list_visible(
+        &self,
+        conn: &mut PgConnection,
+        viewer: ProjectViewer,
+    ) -> impl Future<Output = Result<Vec<Project>, ProjectError>> + Send;
+
     /// Locks a live project for changes until the caller ends the transaction.
     fn lock(
         &self,
@@ -300,6 +337,44 @@ impl ProjectRepository for PgProjects {
             "SELECT id, name, src_shard_id, repo_shard_id, deleted_at FROM projects
              WHERE $1 OR deleted_at IS NULL ORDER BY name, id",
             visibility == Visibility::IncludeDeleted,
+        )
+        .fetch_all(conn)
+        .await?
+        .into_iter()
+        .map(|row| Ok(row.try_into()?))
+        .collect()
+    }
+
+    async fn list_visible(
+        &self,
+        conn: &mut PgConnection,
+        viewer: ProjectViewer,
+    ) -> Result<Vec<Project>, ProjectError> {
+        let user_id = match viewer {
+            ProjectViewer::Anonymous => None,
+            ProjectViewer::User { user_id } => Some(user_id),
+            ProjectViewer::Admin => return self.list(conn, Visibility::Live).await,
+        };
+
+        sqlx::query_as!(
+            ProjectRow,
+            "SELECT p.id, p.name, p.src_shard_id, p.repo_shard_id, p.deleted_at
+             FROM projects p
+             WHERE p.deleted_at IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM flags f
+                   WHERE f.project_id = p.id AND f.package_id IS NULL
+                     AND f.kind = 'access' AND f.state = 'disable'
+                     AND NOT EXISTS (
+                         SELECT 1 FROM role_assignments ra
+                         WHERE ra.project_id = f.project_id AND ra.package_id IS NULL
+                           AND (ra.user_id = $1 OR ra.group_id IN (
+                               SELECT gm.group_id FROM group_members gm WHERE gm.user_id = $1
+                           ))
+                     )
+               )
+             ORDER BY p.name, p.id",
+            user_id,
         )
         .fetch_all(conn)
         .await?
