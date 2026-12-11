@@ -95,14 +95,34 @@ networkPolicy:
   # destination ports for component/Gateway traffic), and native egress rules.
   allow: {}
 
+rbac:
+  # Grant TokenReview only to chart-managed srcstore/repostore ServiceAccounts.
+  # Disable only when these accounts already have this grant.
+  create: true
+
+storageAuth:
+  # Both the storage client token projection and storage servers use this audience.
+  audience: obsr-storage
+
 api:
   enabled: false
 webui:
   enabled: false
 srcstore:
   enabled: false
+  # Each entry needs a name and persistence.size; exactly one is default: true.
+  shards: []
+  serviceAuth:
+    # Kubernetes usernames: system:serviceaccount:<namespace>:<name>
+    allowedServiceAccounts: []
+  # Each entry selects an Ed25519 public PEM with kid, existingSecret, publicKeyKey.
+  capabilityKeys: []
 repostore:
   enabled: false
+  shards: []
+  serviceAuth:
+    allowedServiceAccounts: []
+  capabilityKeys: []
 scheduler:
   enabled: false
 dispatcher:

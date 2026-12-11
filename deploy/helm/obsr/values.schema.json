@@ -188,10 +188,22 @@
         }
       }
     },
+    "rbac": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["create"],
+      "properties": { "create": { "type": "boolean" } }
+    },
+    "storageAuth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["audience"],
+      "properties": { "audience": { "type": "string", "minLength": 1, "pattern": "^\\S+$" } }
+    },
     "api": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
     "webui": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
-    "srcstore": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
-    "repostore": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
+    "srcstore": { "$ref": "#/$defs/storageRole" },
+    "repostore": { "$ref": "#/$defs/storageRole" },
     "scheduler": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
     "dispatcher": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
     "signer": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
@@ -200,6 +212,11 @@
     "serviceRunner": { "allOf": [{ "$ref": "#/$defs/componentBase" }] }
   },
   "$defs": {
+    "dnsLabel": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    },
     "dnsSubdomain": {
       "type": "string",
       "maxLength": 253,
@@ -253,6 +270,89 @@
         "podAnnotations": { "$ref": "#/$defs/stringMap" }
       }
     },
+    "storageRole": {
+      "type": "object",
+      "allOf": [{ "$ref": "#/$defs/componentBase" }],
+      "unevaluatedProperties": false,
+      "required": ["shards", "serviceAuth", "capabilityKeys"],
+      "properties": {
+        "replicas": { "const": 1 },
+        "shards": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/storageShard" },
+          "if": { "minItems": 1 },
+          "then": {
+            "contains": {
+              "required": ["default"],
+              "properties": { "default": { "const": true } }
+            },
+            "minContains": 1,
+            "maxContains": 1
+          }
+        },
+        "serviceAuth": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["allowedServiceAccounts"],
+          "properties": {
+            "allowedServiceAccounts": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "maxLength": 339,
+                "pattern": "^system:serviceaccount:[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?:[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$"
+              }
+            }
+          }
+        },
+        "capabilityKeys": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kid", "existingSecret", "publicKeyKey"],
+            "properties": {
+              "kid": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+              "existingSecret": { "$ref": "#/$defs/dnsSubdomain" },
+              "publicKeyKey": { "$ref": "#/$defs/secretKey" }
+            }
+          }
+        }
+      },
+      "if": { "properties": { "enabled": { "const": true } } },
+      "then": {
+        "properties": {
+          "shards": { "minItems": 1 },
+          "serviceAuth": { "properties": { "allowedServiceAccounts": { "minItems": 1 } } }
+        }
+      }
+    },
+    "storageShard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "persistence"],
+      "properties": {
+        "name": { "$ref": "#/$defs/dnsLabel" },
+        "default": { "type": "boolean" },
+        "externalOrigin": {
+          "type": "string",
+          "pattern": "^https?://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:[0-9]{1,5})?$",
+          "maxLength": 267
+        },
+        "persistence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["size"],
+          "properties": {
+            "size": { "type": "string", "pattern": "^[1-9][0-9]*(Ei|Pi|Ti|Gi|Mi|Ki|E|P|T|G|M|k)?$" },
+            "storageClassName": { "$ref": "#/$defs/optionalReference" }
+          }
+        },
+        "resources": { "type": "object" }
+      }
+    },
     "hostKey": { "enum": ["api", "build", "worker", "storage", "download"] },
     "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
     "appPort": { "$ref": "#/$defs/port", "not": { "const": 9464 } },
@@ -277,9 +377,10 @@
     "route": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["component", "kind", "host", "backend"],
+      "required": ["component", "kind", "host"],
       "properties": {
         "component": { "$ref": "#/$defs/componentKey" },
+        "shard": { "$ref": "#/$defs/dnsLabel" },
         "kind": { "enum": ["http", "grpc"] },
         "host": { "$ref": "#/$defs/hostKey" },
         "paths": {
@@ -306,6 +407,19 @@
           "additionalProperties": false,
           "properties": { "annotations": { "$ref": "#/$defs/stringMap" } }
         }
+      },
+      "if": { "properties": { "component": { "enum": ["srcstore", "repostore"] } } },
+      "then": {
+        "properties": {
+          "kind": { "const": "http" },
+          "paths": { "maxItems": 1 },
+          "backend": { "properties": { "port": { "const": 8080 } } },
+          "ingress": { "properties": { "annotations": { "maxProperties": 0 } } }
+        }
+      },
+      "else": {
+        "required": ["backend"],
+        "not": { "required": ["shard"] }
       }
     },
     "selector": {

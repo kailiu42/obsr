@@ -1,0 +1,46 @@
+{{- $root := . -}}
+{{- $subjects := list -}}
+{{- range $component := list "srcstore" "repostore" -}}
+{{- if (get $root.Values $component).enabled -}}
+{{- $context := dict "root" $root "component" $component -}}
+{{- $name := include "obsr.componentFullname" $context -}}
+{{- $subjects = append $subjects (dict "kind" "ServiceAccount" "name" $name "namespace" $root.Release.Namespace) }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+automountServiceAccountToken: false
+{{- end -}}
+{{- end -}}
+{{- if and $subjects .Values.rbac.create -}}
+{{- /* An RBAC name must be unique even for two releases with the same name across namespaces. */ -}}
+{{- $identity := printf "%s/%s" .Release.Namespace .Release.Name -}}
+{{- $name := printf "%s-token-review-%s" (include "obsr.fullname" . | trunc 41 | trimSuffix "-") (sha256sum $identity | trunc 8) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "obsr.labels" (dict "root" . "component" "storage-auth") | nindent 4 }}
+rules:
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "obsr.labels" (dict "root" . "component" "storage-auth") | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}
+subjects:
+  {{- toYaml $subjects | nindent 2 }}
+{{- end -}}

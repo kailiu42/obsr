@@ -5,6 +5,47 @@ release:
   name: check
   namespace: obsr
 tests:
+  - it: allows storage data from callers and the Gateway but admin only from monitoring
+    values: [../ci/storage-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-srcstore
+    asserts:
+      - equal:
+          path: spec.ingress[0].ports
+          value:
+            - protocol: TCP
+              port: 8080
+      - contains:
+          path: spec.ingress[0].from
+          content:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/component: api
+                app.kubernetes.io/instance: check
+                app.kubernetes.io/part-of: obsr
+      - equal:
+          path: spec.ingress[1]
+          value:
+            from:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: monitoring
+                podSelector:
+                  matchLabels:
+                    app: scraper
+            ports:
+              - protocol: TCP
+                port: 9464
+
+  - it: rejects a non-data port in a storage app allowlist
+    values: [../ci/storage-values.yaml]
+    set:
+      networkPolicy.allow.srcstore.ports: [9090]
+    asserts:
+      - failedTemplate:
+          errorPattern: may only list storage port 8080
+
   - it: denies unapproved ingress for release pods without cutting off their egress
     documentSelector:
       path: metadata.name

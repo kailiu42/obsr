@@ -1,0 +1,177 @@
+{{- define "obsr.isStorage" -}}
+{{- if or (eq . "srcstore") (eq . "repostore") -}}true{{- end -}}
+{{- end -}}
+
+{{- define "obsr.storagePort" -}}8080{{- end -}}
+
+{{- define "obsr.storageDataDir" -}}/var/lib/obsr/data{{- end -}}
+
+{{- define "obsr.storageName" -}}
+{{- /* Leave room in StatefulSet pod hostnames for the only ordinal, -0. */ -}}
+{{- include "obsr.suffixedName" (dict "root" .root "suffix" (printf "%s-%s" .component .shard.name) "maxLength" 61) -}}
+{{- end -}}
+
+{{- define "obsr.storageGoverningService" -}}
+{{- include "obsr.suffixedName" (dict "root" .root "suffix" (printf "pods-%s-%s" .component .shard.name)) -}}
+{{- end -}}
+
+{{- define "obsr.storagePrefix" -}}
+{{- printf "/%s/%s/" .component .shard.name -}}
+{{- end -}}
+
+{{/* Routes default to the one default shard; no cross-kind lookup. */}}
+{{- define "obsr.storageRouteShard" -}}
+{{- $name := "" -}}
+{{- range .shards -}}
+  {{- if or (and $.requested (eq .name $.requested)) (and (not $.requested) .default) -}}
+    {{- $name = .name -}}
+  {{- end -}}
+{{- end -}}
+{{- required (printf "routing.routes.%s has no matching %s shard (%s)" .route .component (default "default" .requested)) $name -}}
+{{- end -}}
+
+{{- define "obsr.storageExternalOrigin" -}}
+{{- if .shard.externalOrigin -}}
+  {{- .shard.externalOrigin -}}
+{{- else -}}
+  {{- $hostname := "" -}}
+  {{- if ne .root.Values.routing.mode "none" -}}
+    {{- range $name, $route := .root.Values.routing.routes -}}
+      {{- if eq $route.component $.component -}}
+        {{- $target := include "obsr.storageRouteShard" (dict "shards" (get $.root.Values $.component).shards "requested" $route.shard "component" $.component "route" $name) -}}
+        {{- if eq $target $.shard.name -}}
+          {{- $host := include "obsr.routeHostname" (dict "root" $.root "host" $route.host "name" $name) -}}
+          {{- if and $hostname (ne $hostname $host) -}}
+            {{- fail (printf "%s shard %q has routes on multiple hosts; set its externalOrigin" $.component $.shard.name) -}}
+          {{- end -}}
+          {{- $hostname = $host -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not $hostname -}}
+    {{- $hostname = get .root.Values.routing.hosts "storage" -}}
+    {{- if and (not $hostname) .root.Values.global.domain -}}
+      {{- $hostname = printf "storage.%s" .root.Values.global.domain -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if or (not $hostname) (hasPrefix "*." $hostname) -}}
+    {{- fail (printf "%s shard %q needs externalOrigin or a concrete storage hostname" .component .shard.name) -}}
+  {{- end -}}
+  {{- printf "https://%s" $hostname -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "obsr.storageReviewerDirectory" -}}/var/run/secrets/obsr/kubernetes{{- end -}}
+
+{{- define "obsr.storageKeyDirectory" -}}/etc/obsr/keys{{- end -}}
+
+{{- define "obsr.storageConfigData" -}}
+{{- $config := include "obsr.configData" . | fromYaml -}}
+{{- $role := get .root.Values .component -}}
+{{- $database := $config.database | default dict -}}
+{{- if not $database.url -}}
+  {{- fail (printf "%s requires database.url or a database URL in its runtime config" .component) -}}
+{{- end -}}
+{{- if and (eq .component "repostore") (not $config.signer_endpoint) -}}
+  {{- fail "repostore requires repostore.config.signer_endpoint" -}}
+{{- end -}}
+{{- $keys := list -}}
+{{- $kids := dict -}}
+{{- range $role.capabilityKeys -}}
+  {{- if hasKey $kids .kid -}}
+    {{- fail (printf "%s.capabilityKeys repeats kid %q" $.component .kid) -}}
+  {{- end -}}
+  {{- $_ := set $kids .kid true -}}
+  {{- $keys = append $keys (dict "kid" .kid "public_key_file" (printf "%s/%s.pem" (include "obsr.storageKeyDirectory" $) .kid)) -}}
+{{- end -}}
+{{- $probes := $config.probes | default dict -}}
+{{- $_ := set $probes "listen" (printf "0.0.0.0:%s" (include "obsr.adminPort" .)) -}}
+{{- $_ := set $config "probes" $probes -}}
+{{- $reviewer := include "obsr.storageReviewerDirectory" . -}}
+{{- $storage := $config.storage | default dict -}}
+{{- $auth := $storage.service_auth | default dict -}}
+{{- $_ := set $auth "audience" .root.Values.storageAuth.audience -}}
+{{- $_ := set $auth "allowed_service_accounts" $role.serviceAuth.allowedServiceAccounts -}}
+{{- $_ := set $auth "token_review" (dict "api_server" "https://kubernetes.default.svc/" "ca_file" (printf "%s/ca.crt" $reviewer) "token_file" (printf "%s/token" $reviewer)) -}}
+{{- $_ := set $storage "service_auth" $auth -}}
+{{- $_ := set $storage "capability_keys" $keys -}}
+{{- $_ := set $storage "listen" (printf "0.0.0.0:%s" (include "obsr.storagePort" .)) -}}
+{{- $_ := set $storage "data_dir" (include "obsr.storageDataDir" .) -}}
+{{- $_ := set $storage "shard" .shard.name -}}
+{{- $_ := set $storage "default_shard" (default false .shard.default) -}}
+{{- $_ := set $storage "internal_url" (printf "http://%s.%s.svc:%s/" (include "obsr.storageName" .) .root.Release.Namespace (include "obsr.storagePort" .)) -}}
+{{- $_ := set $storage "external_url" (printf "%s%s" (include "obsr.storageExternalOrigin" .) (include "obsr.storagePrefix" .)) -}}
+{{- $_ := set $config "storage" $storage -}}
+{{- toYaml $config -}}
+{{- end -}}
+
+{{- define "obsr.storageVolumes" -}}
+{{- include "obsr.volumes" . }}
+  - name: reviewer
+    projected:
+      defaultMode: 288 # 0440
+      sources:
+        # Omit audience: the reviewer credential must be for the Kubernetes API.
+        - serviceAccountToken:
+            path: token
+            expirationSeconds: 3600
+        - configMap:
+            name: kube-root-ca.crt
+            items:
+              - key: ca.crt
+                path: ca.crt
+  {{- with (get .root.Values .component).capabilityKeys }}
+  - name: capability-keys
+    projected:
+      sources:
+        {{- range . }}
+        - secret:
+            name: {{ .existingSecret | quote }}
+            items:
+              - key: {{ .publicKeyKey | quote }}
+                path: {{ printf "%s.pem" .kid | quote }}
+        {{- end }}
+  {{- end }}
+{{- end -}}
+
+{{- define "obsr.storageVolumeMounts" -}}
+{{- include "obsr.volumeMounts" . }}
+  - name: data
+    mountPath: {{ include "obsr.storageDataDir" . }}
+  - name: reviewer
+    mountPath: {{ include "obsr.storageReviewerDirectory" . }}
+    readOnly: true
+  {{- if (get .root.Values .component).capabilityKeys }}
+  - name: capability-keys
+    mountPath: {{ include "obsr.storageKeyDirectory" . }}
+    readOnly: true
+  {{- end }}
+{{- end -}}
+
+{{/*
+Client roles opt in by adding these entries to volumes and volumeMounts.
+Read the projected token as needed, rather than caching it for process lifetime.
+*/}}
+{{- define "obsr.storageClientTokenDirectory" -}}/var/run/secrets/obsr/storage{{- end -}}
+
+{{- define "obsr.storageClientTokenPath" -}}
+{{- printf "%s/token" (include "obsr.storageClientTokenDirectory" .) -}}
+{{- end -}}
+
+{{- define "obsr.storageClientTokenVolume" -}}
+- name: storage-client-token
+  projected:
+    defaultMode: 288 # 0440
+    sources:
+      - serviceAccountToken:
+          audience: {{ .root.Values.storageAuth.audience | quote }}
+          path: token
+          expirationSeconds: 3600
+{{- end -}}
+
+{{- define "obsr.storageClientTokenMount" -}}
+- name: storage-client-token
+  mountPath: {{ include "obsr.storageClientTokenDirectory" . }}
+  readOnly: true
+{{- end -}}

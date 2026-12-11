@@ -9,8 +9,9 @@
 
 {{- define "obsr.suffixedName" -}}
 {{- $name := printf "%s-%s" (include "obsr.fullname" .root) .suffix -}}
-{{- if gt (len $name) 63 -}}
-{{- printf "%s-%s" ($name | trunc 54 | trimSuffix "-") (sha256sum $name | trunc 8) -}}
+{{- $maxLength := int (default 63 .maxLength) -}}
+{{- if gt (len $name) $maxLength -}}
+{{- printf "%s-%s" ($name | trunc (int (sub $maxLength 9)) | trimSuffix "-") (sha256sum $name | trunc 8) -}}
 {{- else -}}
 {{- $name -}}
 {{- end -}}
@@ -42,6 +43,9 @@ app.kubernetes.io/part-of: obsr
 {{- define "obsr.selectorLabels" -}}
 {{ include "obsr.releaseSelectorLabels" .root }}
 app.kubernetes.io/component: {{ include "obsr.componentName" . | quote }}
+{{- with .shard }}
+obsr.io/storage-shard: {{ .name | quote }}
+{{- end }}
 {{- end -}}
 
 {{- define "obsr.labels" -}}

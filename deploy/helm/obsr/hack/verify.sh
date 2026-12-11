@@ -20,14 +20,10 @@ tmp_dir=$(mktemp -d)
 trap 'rm -rf -- "$tmp_dir"' EXIT
 
 schema_error="$tmp_dir/schema-error"
-expect_schema_error() {
+expect_schema_error_args() {
   local path=$1
   shift
-  local args=() setting
-  for setting in "$@"; do
-    args+=(--set-string "$setting")
-  done
-  if "$helm" template check "$chart_dir" "${args[@]}" > "$schema_error" 2>&1; then
+  if "$helm" template check "$chart_dir" "$@" > "$schema_error" 2>&1; then
     printf 'Helm accepted invalid values at %s.\n' "$path" >&2
     exit 1
   fi
@@ -37,31 +33,20 @@ expect_schema_error() {
     exit 1
   fi
 }
+expect_schema_error() {
+  local path=$1
+  shift
+  local args=() setting
+  for setting in "$@"; do
+    args+=(--set-string "$setting")
+  done
+  expect_schema_error_args "$path" "${args[@]}"
+}
 expect_schema_error /routing/mode routing.mode=unsupported
 expect_schema_error /database database.uriKey=uri
 expect_schema_error /database/url 'database.url=https://db.example.test/obsr'
 expect_schema_error /database/url 'database.url=postgres://obsr:bad-example@db.example.test/obsr'
 expect_schema_error /migrations/image/digest migrations.image.digest=sha256:abc
-
-# Exercise a backend role's imageName before the chart ships backend workloads.
-image_chart="$tmp_dir/image-chart"
-mkdir -p "$image_chart/templates"
-cp "$chart_dir"/{Chart.yaml,values.yaml,values.schema.json} "$image_chart"
-cp "$chart_dir/templates/_helpers.tpl" "$image_chart/templates"
-cat > "$image_chart/templates/image-check.yaml" <<'YAML'
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: image-check
-data:
-  image: {{ include "obsr.image" (dict "root" . "component" "scheduler" "imageName" "backend") | quote }}
-YAML
-"$helm" template check "$image_chart" --show-only templates/image-check.yaml --set-string scheduler.image.tag=dev |
-  python3 -c 'import sys, yaml; print(yaml.safe_load(sys.stdin)["data"]["image"])' > "$tmp_dir/backend-image"
-if [[ $(<"$tmp_dir/backend-image") != ghcr.io/kailiu42/obsr-backend:dev ]]; then
-  printf 'Unexpected backend image: %s\n' "$(<"$tmp_dir/backend-image")" >&2
-  exit 1
-fi
 
 expect_schema_error /redis redis.uriKey=uri
 expect_schema_error /redis/url 'redis.url=https://cache.example.test'
@@ -71,6 +56,20 @@ expect_schema_error /redis/url 'redis.url=redis://cache.example.test?password=ba
 expect_schema_error /redis/url 'redis.url=rediss://cache.example.test#insecure'
 expect_schema_error /redis/url 'redis.url=redis://cache.example.test' redis.tls.caSecret=ci-redis-ca
 expect_schema_error /redis/existingSecret redis.username=ci-scheduler
+
+fixtures="$chart_dir/ci"
+storage_values=(--values "$fixtures/storage-values.yaml")
+expect_schema_error_args /srcstore/shards/0/name "${storage_values[@]}" --set-string 'srcstore.shards[0].name=BAD'
+expect_schema_error_args /srcstore/shards "${storage_values[@]}" \
+  --set 'srcstore.shards[0].default=false'
+expect_schema_error_args /srcstore/shards "${storage_values[@]}" \
+  --set 'srcstore.shards[1].default=true'
+expect_schema_error_args /srcstore/serviceAuth/allowedServiceAccounts "${storage_values[@]}" \
+  --set-json 'srcstore.serviceAuth.allowedServiceAccounts=[]'
+expect_schema_error_args /routing/routes/storage-source/backend/port "${storage_values[@]}" \
+  --set routing.routes.storage-source.backend.port=9464
+expect_schema_error_args /routing/routes/storage-source/ingress/annotations "${storage_values[@]}" \
+  --set-json 'routing.routes.storage-source.ingress.annotations={"nginx.ingress.kubernetes.io/rewrite-target":"/v1/shard"}'
 
 consumer_chart="$tmp_dir/consumer"
 cp -R "$chart_dir/tests/consumer" "$consumer_chart"
@@ -106,7 +105,6 @@ done
 
 gateway_schemas="$tmp_dir/schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
 kubernetes_schemas='https://raw.githubusercontent.com/yannh/kubernetes-json-schema/8f3a9bddccbbf525cf0ec3580f752659011e1fa8/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json'
-fixtures="$chart_dir/ci"
 gateway_values=(--values "$fixtures/gateway-values.yaml")
 image_digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 
@@ -160,11 +158,20 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" ingress-traefik "${gateway_values[@]}" --values "$fixtures/ingress-traefik-values.yaml"
   render_case "$version" "$render_dir" single "${gateway_values[@]}" --values "$fixtures/single-values.yaml"
   render_case "$version" "$render_dir" networkpolicy-off "${gateway_values[@]}" --values "$fixtures/networkpolicy-off-values.yaml"
+  render_case "$version" "$render_dir" storage-gateway "${storage_values[@]}"
+  render_case "$version" "$render_dir" storage-ingress "${storage_values[@]}" \
+    --values "$fixtures/ingress-traefik-values.yaml" --set rbac.create=false
   render_case "$version" "$render_dir" dev --values "$chart_dir/../../kind/values-dev.yaml"
+  render_case "$version" "$render_dir" dev-storage --values "$chart_dir/../../kind/values-dev.yaml" \
+    --values "$chart_dir/../../kind/values-storage.yaml"
 
   if [[ -n ${OBSR_ADMIN_BIN:-} ]]; then
     printf '\n==> Validate migration configuration (Kubernetes %s)\n' "$version"
     validate_config "$render_dir/gateway.yaml" admin check-migrate-config
+    printf '\n==> Validate storage configuration (Kubernetes %s)\n' "$version"
+    validate_config "$render_dir/storage-gateway.yaml" srcstore check-srcstore-primary-config
+    validate_config "$render_dir/storage-gateway.yaml" srcstore check-srcstore-archive-config
+    validate_config "$render_dir/storage-gateway.yaml" repostore check-repostore-main-config
   fi
 
   printf '\n==> kubeconform (Kubernetes %s)\n' "$version"
@@ -173,5 +180,5 @@ for version in 1.34.0 1.37.0; do
 done
 
 if [[ -z ${OBSR_ADMIN_BIN:-} ]]; then
-  printf '\nSkipped validation of rendered migration and scheduler configuration; set OBSR_ADMIN_BIN to the obsr-admin binary.\n'
+  printf '\nSkipped validation of rendered runtime configuration; set OBSR_ADMIN_BIN to the obsr-admin binary.\n'
 fi

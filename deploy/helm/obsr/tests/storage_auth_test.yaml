@@ -1,0 +1,44 @@
+suite: storage TokenReview authorization
+templates:
+  - templates/storage/auth.yaml
+release:
+  name: check
+  namespace: obsr
+tests:
+  - it: grants exactly tokenreviews create
+    values: [../ci/storage-values.yaml]
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [authentication.k8s.io]
+              resources: [tokenreviews]
+              verbs: [create]
+
+  - it: binds only the enabled storage role accounts in the release namespace
+    values: [../ci/storage-values.yaml]
+    set:
+      repostore.enabled: false
+    documentSelector:
+      path: kind
+      value: ClusterRoleBinding
+    asserts:
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: check-srcstore
+              namespace: obsr
+
+  - it: keeps storage identities but no grants when RBAC is managed externally
+    values: [../ci/storage-values.yaml]
+    set:
+      rbac.create: false
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: ServiceAccount

@@ -2716,8 +2716,24 @@ name = "obsr-backend-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "obsr-config",
+ "obsr-db",
+ "obsr-filestore",
+ "obsr-proto",
+ "obsr-source",
+ "obsr-storage-client",
+ "obsr-telemetry",
+ "serde_json",
+ "sqlx",
+ "tempfile",
  "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
 ]
 
 [[package]]

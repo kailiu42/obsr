@@ -26,7 +26,7 @@ use obsr_proto::capability::{CapabilityKeyring, CapabilitySigner, CapabilityToke
 use obsr_proto::dataplane::{INVALID_TOKEN_CHALLENGE, REPR_DIGEST};
 use obsr_proto::worker::v1::{CapabilityClaims, SourceGrant};
 use obsr_source::placement::PgShardCatalog;
-use obsr_source::srcstore::{SrcstoreState, router};
+use obsr_source::srcstore::{BytesWritten, SrcstoreState, router};
 use obsr_storage_client::{BlobInfo, ShardCatalog, ShardDescription, ShardId, ShardKind};
 use tower::ServiceExt as _;
 
@@ -291,6 +291,13 @@ async fn authenticated_source_routes_preserve_blob_and_tree_boundaries() {
     let mut statuses = [first.status(), second.status()];
     statuses.sort_unstable();
     assert_eq!(statuses, [StatusCode::OK, StatusCode::CREATED]);
+    for response in [&first, &second] {
+        let written = response.extensions().get::<BytesWritten>();
+        match response.status() {
+            StatusCode::CREATED => assert_eq!(written, Some(&BytesWritten(PAYLOAD.len() as u64))),
+            _ => assert_eq!(written, None, "deduplication must not count as a write"),
+        }
+    }
     let info: BlobInfo = serde_json::from_slice(&body(first).await).expect("upload metadata JSON");
     assert_eq!(info.md5.as_str(), MD5);
     assert_eq!(info.sha256.as_str(), SHA256);

@@ -153,3 +153,53 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: HTTP and gRPC routes must use distinct hostnames
+
+  - it: exposes the default shard on the canonical worker prefix only
+    values: [../ci/storage-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-storage-source
+    asserts:
+      - equal:
+          path: spec.rules[0]
+          value:
+            matches:
+              - path:
+                  type: PathPrefix
+                  value: /srcstore/primary/
+            backendRefs:
+              - name: check-srcstore-primary
+                port: 8080
+
+  - it: exposes an explicitly selected non-default shard through Ingress
+    values: [../ci/storage-values.yaml, ../ci/ingress-generic-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-storage-archive
+    asserts:
+      - equal:
+          path: spec.rules[0].http.paths
+          value:
+            - path: /srcstore/archive/
+              pathType: Prefix
+              backend:
+                service:
+                  name: check-srcstore-archive
+                  port:
+                    number: 8080
+
+  - it: rejects storage paths that could expose an internal route
+    values: [../ci/storage-values.yaml]
+    set:
+      routing.routes.storage-source.paths: [/v1/shard]
+    asserts:
+      - failedTemplate:
+          errorPattern: must match only its worker storage prefix
+
+  - it: rejects a storage route to an unknown shard
+    values: [../ci/storage-values.yaml]
+    set:
+      routing.routes.storage-source.shard: unknown
+    asserts:
+      - failedTemplate:
+          errorPattern: has no matching srcstore shard

@@ -1,0 +1,43 @@
+migrations:
+  enabled: true
+
+srcstore:
+  enabled: true
+  serviceAuth:
+    allowedServiceAccounts:
+      - system:serviceaccount:obsr:obsr-storage-smoke
+  shards:
+    - name: main
+      default: true
+      persistence:
+        size: 2Gi
+        storageClassName: standard
+
+repostore:
+  enabled: true
+  config:
+    signer_endpoint: http://obsr-signer.obsr.svc.cluster.local:8080/
+  serviceAuth:
+    allowedServiceAccounts:
+      - system:serviceaccount:obsr:obsr-storage-smoke
+  shards:
+    - name: main
+      default: true
+      persistence:
+        size: 2Gi
+        storageClassName: standard
+
+routing:
+  routes:
+    source-storage:
+      component: srcstore
+      shard: main
+      kind: http
+      host: storage
+      backend:
+        port: 8080
+
+networkPolicy:
+  allow:
+    srcstore:
+      gateway: true

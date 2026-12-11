@@ -195,20 +195,34 @@ impl Volume {
         })
     }
 
+    /// Reports the bytes available to unprivileged writers on this volume.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the filesystem cannot report available space.
+    pub async fn available_bytes(&self) -> Result<u64, StoreError> {
+        let volume = self.clone();
+        blocking(move || volume.space_info().map(|(_, available)| available)).await
+    }
+
     pub(crate) fn check_free_space(&self, offset: u64, length: u64) -> Result<(), StoreError> {
         let reserve = self.0.options.reserve_free_bytes;
         if reserve == 0 {
             return Ok(());
         }
-        let stats = fs::fstatvfs(&self.0.stage)?;
-        let block = allocation_unit(&stats);
-        let available = stats.f_bavail.saturating_mul(block);
+        let (block, available) = self.space_info()?;
         let new_blocks = (offset + length).div_ceil(block) - offset.div_ceil(block);
         let needed = new_blocks.saturating_mul(block);
         if available.saturating_sub(reserve) < needed || available < reserve {
             return Err(StoreError::InsufficientSpace);
         }
         Ok(())
+    }
+
+    fn space_info(&self) -> Result<(u64, u64), StoreError> {
+        let stats = fs::fstatvfs(&self.0.stage)?;
+        let block = allocation_unit(&stats);
+        Ok((block, stats.f_bavail.saturating_mul(block)))
     }
 
     pub(crate) fn next_stage_name(&self) -> String {

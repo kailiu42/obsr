@@ -1,8 +1,8 @@
 # OBSR Helm chart
 
-This chart supplies the deployment conventions for OBSR. It does not yet
-create application Deployments or StatefulSets. Kubernetes 1.34 or newer
-and Helm 3.18 or newer are required. For a local cluster see the
+This chart supplies the deployment conventions for OBSR and runs source
+and repository storage shards. Kubernetes 1.34 or newer and Helm 3.18
+or newer are required. For a local cluster see the
 [kind guide](../../kind/); for production see the [RKE2 example](docs/rke2.md).
 
 ## Values and component conventions
@@ -64,6 +64,84 @@ will integrate the schemas exported by `obsr-admin config schema`.
   `<role>.image.digest` to `sha256:<64 lowercase hex characters>` to pin
   the image; the chart renders `repository:tag@sha256:…`.
 
+## Storage shards
+
+Enable `srcstore`, `repostore`, or both. Each enabled role requires a
+nonempty `shards` list with distinct lowercase DNS label names and
+exactly one `default: true`. For example:
+
+```yaml
+global:
+  domain: obsr.example.test
+database:
+  url: postgresql://obsr@postgres.obsr.svc/obsr
+  existingSecret: obsr-database
+srcstore:
+  enabled: true
+  shards:
+    - name: main
+      default: true
+      persistence:
+        size: 50Gi
+        storageClassName: fast
+  serviceAuth:
+    allowedServiceAccounts:
+      - system:serviceaccount:obsr:obsr-api
+  capabilityKeys:
+    - kid: dispatcher-main
+      existingSecret: dispatcher-public-keys
+      publicKeyKey: dispatcher-main.pem
+routing:
+  routes:
+    source-storage:
+      component: srcstore
+      kind: http
+      host: storage
+networkPolicy:
+  allow:
+    srcstore:
+      components: [api]
+      gateway: true
+```
+
+- Give repository storage its own `repostore.shards` and
+  `repostore.serviceAuth.allowedServiceAccounts`, and set
+  `repostore.config.signer_endpoint` to the signer HTTP(S) URL without
+  credentials. Both stores use the shared PostgreSQL values above.
+- Each shard has a single-replica StatefulSet and a `ReadWriteOnce`
+  claim for `/var/lib/obsr/data`; add shards instead of scaling replicas.
+  Omit `persistence.storageClassName` to use the cluster default or set it
+  to `""` to request an unclassified volume. A shard may override role
+  container `resources`. Kubernetes retains the claim when the
+  StatefulSet is removed; back up the volume and database before managing
+  or renaming persistent shards.
+- Each shard has an in-cluster ClusterIP Service on port 8080 named
+  `<release>-<component>-<shard>` (long names are shortened).
+  Internal callers use the Service at base path `/`. Probes and metrics
+  use the pod's separate admin port 9464, not the data Service.
+- Only the listed Kubernetes usernames can authenticate to internal
+  storage APIs. Client pods use their own ServiceAccount and request a
+  projected token for `storageAuth.audience` (`obsr-storage` by default),
+  not the API-server audience. In component templates, helpers
+  `obsr.storageClientTokenVolume` and `obsr.storageClientTokenMount`
+  provide the entries for `volumes` and `volumeMounts`, and
+  `obsr.storageClientTokenPath` gives the file to read. Pass the chart
+  context as `root`. Keep automatic ServiceAccount mounts disabled.
+- Storage server pods get a separate projected API-server token and the
+  namespace's `kube-root-ca.crt` to call Kubernetes TokenReview. By
+  default the chart grants `create` on `tokenreviews` only to enabled
+  storage role ServiceAccounts. Set `rbac.create: false` if that grant
+  is managed separately; the pods still require it.
+- Workers need signed job capabilities. Reference existing Secrets with
+  the dispatcher Ed25519 **public** PEMs in `<role>.capabilityKeys`.
+  There is no capability access when no keys are listed. Do not mount the
+  dispatcher's private key on storage or put PEMs or passwords in values.
+- For storage, `networkPolicy.allow.<role>.components` and `gateway`
+  allow data traffic only on 8080. Metrics require a separate
+  `metricsFrom` peer and `<role>.metrics: true`. With default-deny egress
+  enabled, explicitly allow DNS, PostgreSQL, the Kubernetes API for
+  TokenReview, and any other configured upstream such as the signer.
+
 ## Routing
 
 `routing.mode` selects `gateway` (default), `ingress`, or `none`.
@@ -73,6 +151,18 @@ them. A route's `host` names one of `api`, `build`, `worker`, `storage`, or
 in `routing.hosts`. Under `routing.layout: single`, the `build` route uses
 the API hostname; give API and UI distinct path prefixes (or `/` for the UI
 fallback). The gRPC worker hostname must remain distinct from HTTP hosts.
+
+Storage routes select `shard` by name, or the role's default shard when
+omitted. Only HTTP routes on `/<component>/<shard>/` are exposed; routes
+cannot use an alternate prefix, backend port, or Ingress rewrite annotation
+to publish the internal storage API. Omit `paths` and `backend` for storage
+routes. The URL advertised to workers defaults to the route's hostname
+with HTTPS, or `routing.hosts.storage` / `storage.<global.domain>` when no
+route selects that shard. Set `shards[].externalOrigin` to an HTTP(S)
+origin without a path for a nonstandard port or an externally managed
+endpoint. The chart appends the worker prefix in both cases. A public URL
+in the configuration does not itself create a route. Use HTTPS when
+deploying workers outside a local development environment.
 
 In Gateway mode, provide `routing.gateway.parentRefs` and `grpcParentRefs`.
 The platform installs Standard Gateway API CRDs, the controller, listeners

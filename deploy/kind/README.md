@@ -2,7 +2,7 @@
 
 This development cluster runs Traefik with Gateway API, single-instance
 CloudNativePG, authenticated Valkey, Keycloak and the kind `standard`
-local-path StorageClass. It does not deploy OBSR business services.
+local-path StorageClass. It does not deploy OBSR business services by default.
 Keycloak's development database and the node-local volumes are disposable.
 Do not use this setup in production.
 
@@ -76,6 +76,51 @@ command checks that `--help` succeeds and prints usage in the restricted
 It verifies that the migration container starts. The smoke test does not
 configure a database or require migrations to succeed. The command removes
 its own resources without installing or modifying a Helm release.
+
+## Smoke-test storage shards
+
+Enable the storage overlay after `up`. It runs migrations and starts one
+srcstore and one repostore shard on separate `standard` PVCs. Load
+`obsr-admin:dev-1` and `obsr-backend:dev-1` first, or use the registry and
+tags for images built with storage support. Replace `obsr.localhost` in the
+origin if the cluster was created with a different development domain.
+
+```sh
+deploy/kind/obsr-kind.sh load-image obsr-admin:dev-1 obsr-backend:dev-1
+deploy/kind/obsr-kind.sh deploy -f deploy/kind/values-storage.yaml \
+  --set-string global.image.registry= \
+  --set-string migrations.image.tag=dev-1 \
+  --set-string srcstore.image.tag=dev-1 \
+  --set-string repostore.image.tag=dev-1 \
+  --set-string 'srcstore.shards[0].externalOrigin=https://storage.obsr.localhost:8443' \
+  --set-string 'repostore.shards[0].externalOrigin=https://storage.obsr.localhost:8443'
+
+export KUBECONFIG="$PWD/deploy/kind/.state/kubeconfig"
+kubectl -n obsr rollout status statefulset/obsr-srcstore-main --timeout=180s
+kubectl -n obsr rollout status statefulset/obsr-repostore-main --timeout=180s
+kubectl -n obsr get pvc
+kubectl -n obsr create serviceaccount obsr-storage-smoke
+# Keep this running in a separate terminal using the same isolated kubeconfig.
+kubectl -n obsr port-forward svc/obsr-srcstore-main 18080:8080
+```
+
+Both storage PVCs should be `Bound`. Check that the service rejects an
+anonymous call and accepts an audience-bound token issued for the allowlisted
+ServiceAccount. Pass the credential via stdin, not as a command-line argument.
+Repeat against repostore by forwarding `svc/obsr-repostore-main` instead.
+
+```sh
+set -o pipefail
+test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/v1/shard)" = 401
+kubectl -n obsr create token obsr-storage-smoke --audience=obsr-storage --duration=10m |
+  sed 's/.*/header = "Authorization: Bearer &"/' |
+  curl --fail --silent --show-error --config - http://127.0.0.1:18080/v1/shard |
+  jq -e '.name == "main" and .id > 0'
+kubectl -n obsr delete serviceaccount obsr-storage-smoke
+```
+
+The overlay does not provision worker capability keys or a signer. It checks
+storage startup and internal authentication, not builds or artifact signing.
 
 ## Deploy and tear down
 
