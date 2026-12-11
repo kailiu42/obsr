@@ -20,6 +20,7 @@ obsr-config.workspace = true
 obsr-db.workspace = true
 obsr-filestore.workspace = true
 obsr-proto.workspace = true
+obsr-repostore.workspace = true
 obsr-source.workspace = true
 obsr-storage-client = { workspace = true, features = ["server"] }
 obsr-telemetry.workspace = true

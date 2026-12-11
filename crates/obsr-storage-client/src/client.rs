@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::TryStream;
-use obsr_model::types::{FileName, Md5, PackageName, ProjectName, Sha256};
+use obsr_model::types::{
+    Attempt, FileName, JobId, Md5, MultibuildName, PackageName, ProjectName, Prpa, Sha256,
+};
 use obsr_proto::dataplane::REPR_DIGEST;
 use reqwest::header;
 use reqwest::{Body, Method, RequestBuilder, Response, StatusCode};
@@ -13,13 +15,16 @@ use thiserror::Error;
 use url::Url;
 
 use crate::routes::{self, RouteError};
-use crate::v1::{ByteRange, ContentRange, ErrorBody, repr_digest_header};
+use crate::v1::{
+    ByteRange, CommitRequest, CommitResponse, ContentRange, ErrorBody, LogSelect,
+    repr_digest_header,
+};
 use crate::{
     BlobInfo, RoutingError, ServiceToken, ServiceTokenError, ShardDescription, ShardEndpoint,
     ShardId, ShardKind, ShardRouter,
 };
 
-// Unlike blobs, all v1 success and error documents are small.
+// Standard metadata and errors are small; commit mismatch lists have a separate limit.
 const MAX_RESPONSE_JSON_BYTES: usize = 8 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -144,10 +149,11 @@ impl StorageClient {
                 Method::GET,
                 routes::shard_url,
                 None,
+                None,
             )
             .await?;
         let response = expect_status(response, &[StatusCode::OK]).await?;
-        let description: ShardDescription = decode_json(response).await?;
+        let description: ShardDescription = decode_json(response, MAX_RESPONSE_JSON_BYTES).await?;
         if description.kind != endpoint.kind
             || description.id != endpoint.id
             || description.name != endpoint.name
@@ -188,7 +194,40 @@ impl StorageClient {
         let response = request.send().await?;
         let response = self.check_misdirected(Some(project), response).await?;
         let response = expect_status(response, &[StatusCode::OK, StatusCode::CREATED]).await?;
-        decode_json(response).await
+        decode_json(response, MAX_RESPONSE_JSON_BYTES).await
+    }
+
+    /// Settles a staged attempt on its job's repository shard without retrying the POST.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] for routing, transport, fencing, conflicts, or invalid metadata.
+    pub async fn commit_result(
+        &self,
+        shard: ShardId,
+        job: JobId,
+        attempt: Attempt,
+        result: &CommitRequest,
+    ) -> Result<CommitResponse, ClientError> {
+        let endpoint = self.router.endpoint(ShardKind::Repository, shard).await?;
+        let url = routes::commit_url(&endpoint.internal_url, job, attempt)?;
+        let response = self
+            .request(Method::POST, url)
+            .await?
+            .json(result)
+            .send()
+            .await?;
+        let response = self.check_misdirected(None, response).await?;
+        let response = expect_status(response, &[StatusCode::OK]).await?;
+        // Each valid result path is ASCII with no JSON escape characters. Allow the
+        // server to report every submitted file, even when the list exceeds 8 KiB.
+        let limit = result
+            .files
+            .iter()
+            .fold(MAX_RESPONSE_JSON_BYTES, |limit, file| {
+                limit.saturating_add(file.name.len()).saturating_add(3)
+            });
+        decode_json(response, limit).await
     }
 
     /// Opens a source blob for streaming reads; consume the returned response incrementally.
@@ -238,12 +277,195 @@ impl StorageClient {
     ) -> Result<Response, ClientError> {
         let (_, response) = self
             .send_read(
-                ReadTarget::Project(project),
+                ReadTarget::Project(project, ShardKind::Source),
                 method,
                 |base| routes::source_read_url(base, project, package, md5, name),
                 range,
+                None,
             )
             .await?;
+        expect_status(response, &[StatusCode::OK, StatusCode::PARTIAL_CONTENT]).await
+    }
+
+    /// Opens a repository package result file for streaming download.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the result cannot be located or read.
+    pub async fn get_binary(
+        &self,
+        target: &Prpa,
+        package: &MultibuildName,
+        name: &FileName,
+        range: Option<ByteRange>,
+    ) -> Result<Response, ClientError> {
+        self.read_repo(
+            ReadTarget::Project(target.project(), ShardKind::Repository),
+            Method::GET,
+            |base| routes::binary_url(base, target, package, name),
+            range,
+        )
+        .await
+    }
+
+    /// Opens the result selected by a `:full` name for streaming download.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the result cannot be located or read.
+    pub async fn get_repository_binary(
+        &self,
+        target: &Prpa,
+        name: &FileName,
+        range: Option<ByteRange>,
+    ) -> Result<Response, ClientError> {
+        self.read_repo(
+            ReadTarget::Project(target.project(), ShardKind::Repository),
+            Method::GET,
+            |base| routes::repository_binary_url(base, target, name),
+            range,
+        )
+        .await
+    }
+
+    /// Opens the solver cache, accepting `304` if the caller already has the given generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the target cannot be routed or the solver cache cannot be read.
+    pub async fn get_full_solv(
+        &self,
+        target: &Prpa,
+        known_generation: Option<u64>,
+    ) -> Result<Response, ClientError> {
+        let etag = known_generation.map(|generation| format!("\"{generation}\""));
+        let (_, response) = self
+            .send_read(
+                ReadTarget::Project(target.project(), ShardKind::Repository),
+                Method::GET,
+                |base| routes::full_solv_url(base, target),
+                None,
+                etag.as_deref(),
+            )
+            .await?;
+        expect_status(response, &[StatusCode::OK, StatusCode::NOT_MODIFIED]).await
+    }
+
+    /// Opens the selected archived package logfile for streaming download.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the logfile cannot be located or read.
+    pub async fn get_package_log(
+        &self,
+        target: &Prpa,
+        package: &MultibuildName,
+        which: LogSelect,
+        range: Option<ByteRange>,
+    ) -> Result<Response, ClientError> {
+        self.read_repo(
+            ReadTarget::Project(target.project(), ShardKind::Repository),
+            Method::GET,
+            |base| routes::package_log_url(base, target, package, which),
+            range,
+        )
+        .await
+    }
+
+    /// Reads archived package logfile metadata without downloading the logfile.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the logfile cannot be located or read.
+    pub async fn head_package_log(
+        &self,
+        target: &Prpa,
+        package: &MultibuildName,
+        which: LogSelect,
+    ) -> Result<Response, ClientError> {
+        self.read_repo(
+            ReadTarget::Project(target.project(), ShardKind::Repository),
+            Method::HEAD,
+            |base| routes::package_log_url(base, target, package, which),
+            None,
+        )
+        .await
+    }
+
+    /// Opens the sealed logfile for an attempt still awaiting signing or import.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the attempt or logfile is not available on the shard.
+    pub async fn get_job_log(
+        &self,
+        shard: ShardId,
+        job: JobId,
+        attempt: Attempt,
+        range: Option<ByteRange>,
+    ) -> Result<Response, ClientError> {
+        self.read_repo(
+            ReadTarget::Shard {
+                kind: ShardKind::Repository,
+                id: shard,
+            },
+            Method::GET,
+            |base| routes::job_log_url(base, job, attempt),
+            range,
+        )
+        .await
+    }
+
+    /// Reads sealed logfile metadata for an attempt still awaiting signing or import.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the attempt or logfile is not available on the shard.
+    pub async fn head_job_log(
+        &self,
+        shard: ShardId,
+        job: JobId,
+        attempt: Attempt,
+    ) -> Result<Response, ClientError> {
+        self.read_repo(
+            ReadTarget::Shard {
+                kind: ShardKind::Repository,
+                id: shard,
+            },
+            Method::HEAD,
+            |base| routes::job_log_url(base, job, attempt),
+            None,
+        )
+        .await
+    }
+
+    /// Opens the package's generated build requirements for streaming download.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if no generated requirements are available.
+    pub async fn get_generated_buildreqs(
+        &self,
+        target: &Prpa,
+        package: &MultibuildName,
+    ) -> Result<Response, ClientError> {
+        self.read_repo(
+            ReadTarget::Project(target.project(), ShardKind::Repository),
+            Method::GET,
+            |base| routes::genbuildreqs_url(base, target, package),
+            None,
+        )
+        .await
+    }
+
+    async fn read_repo(
+        &self,
+        target: ReadTarget<'_>,
+        method: Method,
+        url: impl Fn(&Url) -> Result<Url, RouteError>,
+        range: Option<ByteRange>,
+    ) -> Result<Response, ClientError> {
+        let (_, response) = self.send_read(target, method, url, range, None).await?;
         expect_status(response, &[StatusCode::OK, StatusCode::PARTIAL_CONTENT]).await
     }
 
@@ -262,13 +484,12 @@ impl StorageClient {
         method: Method,
         url: impl Fn(&Url) -> Result<Url, RouteError>,
         range: Option<ByteRange>,
+        if_none_match: Option<&str>,
     ) -> Result<(std::sync::Arc<ShardEndpoint>, Response), ClientError> {
         let mut retry_available = true;
         loop {
             let endpoint = match target {
-                ReadTarget::Project(project) => {
-                    self.router.route(project, ShardKind::Source).await?
-                }
+                ReadTarget::Project(project, kind) => self.router.route(project, kind).await?,
                 ReadTarget::Shard { kind, id } => self.router.endpoint(kind, id).await?,
             };
             let mut request = self
@@ -277,6 +498,9 @@ impl StorageClient {
             if let Some(range) = range {
                 request = request.header(header::RANGE, range.to_string());
             }
+            if let Some(etag) = if_none_match {
+                request = request.header(header::IF_NONE_MATCH, etag);
+            }
             match request.send().await {
                 Err(error) if error.is_connect() && retry_available => {
                     retry_available = false;
@@ -284,7 +508,7 @@ impl StorageClient {
                 }
                 result => {
                     let project = match target {
-                        ReadTarget::Project(project) => Some(project),
+                        ReadTarget::Project(project, _) => Some(project),
                         ReadTarget::Shard { .. } => None,
                     };
                     let response = self.check_misdirected(project, result?).await?;
@@ -312,7 +536,7 @@ impl StorageClient {
 
 #[derive(Clone, Copy)]
 enum ReadTarget<'a> {
-    Project(&'a ProjectName),
+    Project(&'a ProjectName, ShardKind),
     Shard { kind: ShardKind, id: ShardId },
 }
 
@@ -330,7 +554,7 @@ async fn expect_status(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse().ok());
     // Some errors originate at intermediaries, and HEAD errors have no body.
-    let body = decode_json(response).await.ok();
+    let body = decode_json(response, MAX_RESPONSE_JSON_BYTES).await.ok();
     Err(ClientError::Http(HttpError {
         status,
         body,
@@ -338,10 +562,13 @@ async fn expect_status(
     }))
 }
 
-async fn decode_json<T: DeserializeOwned>(mut response: Response) -> Result<T, ClientError> {
+async fn decode_json<T: DeserializeOwned>(
+    mut response: Response,
+    limit: usize,
+) -> Result<T, ClientError> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        if chunk.len() > MAX_RESPONSE_JSON_BYTES - bytes.len() {
+        if chunk.len() > limit - bytes.len() {
             return Err(ClientError::MetadataTooLarge);
         }
         bytes.extend_from_slice(&chunk);

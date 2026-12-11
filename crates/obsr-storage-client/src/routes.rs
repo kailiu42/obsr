@@ -1,8 +1,13 @@
 //! Route templates and safe URL construction for `obsr.storage.v1`.
 
-use obsr_model::types::{FileName, Md5, PackageName, ProjectName, SrcMd5};
+use obsr_model::types::{
+    Attempt, FileName, JobId, Md5, MultibuildName, PackageName, ProjectName, Prpa, SrcMd5,
+};
+use obsr_proto::dataplane::{InvalidResultName, validate_result_name};
 use thiserror::Error;
 use url::Url;
+
+use crate::v1::LogSelect;
 
 /// Service shard identity.
 pub const SHARD_PATH: &str = "/v1/shard";
@@ -12,11 +17,42 @@ pub const SOURCE_PUT_PATH: &str = "/v1/src/{project}/{package}/{name}";
 pub const SOURCE_READ_PATH: &str = "/v1/src/{project}/{package}/{md5}/{name}";
 /// Capability-authenticated source input access.
 pub const WORKER_SOURCE_READ_PATH: &str = "/v1/worker/src/{project}/{package}/{srcmd5}/{name}";
+/// Worker-facing resumable upload of one result file.
+pub const WORKER_UPLOAD_PATH: &str = "/v1/worker/incoming/{job}/{attempt}/{*name}";
+/// Worker-facing read of a build dependency.
+pub const WORKER_BINARY_PATH: &str = "/v1/worker/repo/{project}/{repo}/{arch}/{package}/{name}";
+/// Service-facing package result file.
+pub const REPO_BINARY_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}/{name}";
+/// Service-facing binary selected by its `:full` name.
+pub const REPOSITORY_BINARY_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_repository/{name}";
+/// Service-facing solver cache for a build target.
+pub const FULL_SOLV_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_full.solv";
+/// Service-facing archived package logfile.
+pub const PACKAGE_LOG_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}/_log";
+/// Service-facing logfile staged by a committed job attempt.
+pub const JOB_LOG_PATH: &str = "/v1/jobs/{job}/{attempt}/_log";
+/// Service-facing generated build requirements for a package.
+pub const GENBUILDREQS_PATH: &str =
+    "/v1/repo/{project}/{repo}/{arch}/{package}/_generated_buildreqs";
+/// Service-facing settlement of staged result files.
+pub const COMMIT_PATH: &str = "/v1/jobs/{job}/{attempt}/commit";
 
 /// A shard endpoint is not a valid HTTP base URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("storage base URL must be HTTP(S) with a host and without credentials, query or fragment")]
 pub struct RouteError;
+
+/// An invalid upload base URL or result path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum UploadRouteError {
+    /// A result path cannot be represented in the staging protocol.
+    #[error(transparent)]
+    Name(#[from] InvalidResultName),
+    /// The upload endpoint is not a valid HTTP base URL.
+    #[error(transparent)]
+    Route(#[from] RouteError),
+}
 
 /// Appends the shard identity route to a service endpoint.
 ///
@@ -98,6 +134,179 @@ pub fn worker_source_url(
             srcmd5.as_str(),
             name.as_str(),
         ],
+    )
+}
+
+/// Builds the attempt base returned to the worker by `BeginUpload`.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `external_url` is not a valid HTTP base URL.
+pub fn worker_upload_url(
+    external_url: &Url,
+    job: JobId,
+    attempt: Attempt,
+) -> Result<Url, RouteError> {
+    append(
+        external_url,
+        [
+            "v1",
+            "worker",
+            "incoming",
+            &job.to_string(),
+            &attempt.to_string(),
+        ],
+    )
+}
+
+/// Appends a result path segment by segment to a `BeginUpload` URL.
+///
+/// # Errors
+///
+/// Returns an error for an invalid base URL or result name.
+pub fn worker_result_url(upload_url: &Url, name: &str) -> Result<Url, UploadRouteError> {
+    validate_result_name(name)?;
+    Ok(append(upload_url, name.split('/'))?)
+}
+
+/// Builds a worker dependency URL under the shard's external gateway prefix.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `external_url` is not a valid HTTP base URL.
+pub fn worker_binary_url(
+    external_url: &Url,
+    target: &Prpa,
+    package: &MultibuildName,
+    name: &FileName,
+) -> Result<Url, RouteError> {
+    append(
+        external_url,
+        [
+            "v1",
+            "worker",
+            "repo",
+            target.project().as_str(),
+            target.repository().as_str(),
+            target.arch().as_str(),
+            package.as_str(),
+            name.as_str(),
+        ],
+    )
+}
+
+/// Builds the service URL for one package result file.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn binary_url(
+    base: &Url,
+    target: &Prpa,
+    package: &MultibuildName,
+    name: &FileName,
+) -> Result<Url, RouteError> {
+    repo_url(base, target, [package.as_str(), name.as_str()])
+}
+
+/// Builds the service URL for a binary selected by its `:full` name.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn repository_binary_url(
+    base: &Url,
+    target: &Prpa,
+    name: &FileName,
+) -> Result<Url, RouteError> {
+    repo_url(base, target, ["_repository", name.as_str()])
+}
+
+/// Builds the service URL for a target's solver cache.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn full_solv_url(base: &Url, target: &Prpa) -> Result<Url, RouteError> {
+    repo_url(base, target, ["_full.solv"])
+}
+
+/// Builds the service URL for the selected archived package logfile.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn package_log_url(
+    base: &Url,
+    target: &Prpa,
+    package: &MultibuildName,
+    which: LogSelect,
+) -> Result<Url, RouteError> {
+    let mut url = repo_url(base, target, [package.as_str(), "_log"])?;
+    url.query_pairs_mut().append_pair(
+        "which",
+        match which {
+            LogSelect::Last => "last",
+            LogSelect::LastSucceeded => "succeeded",
+        },
+    );
+    Ok(url)
+}
+
+/// Builds the service URL for one committed job attempt's staged logfile.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn job_log_url(base: &Url, job: JobId, attempt: Attempt) -> Result<Url, RouteError> {
+    job_url(base, job, attempt, "_log")
+}
+
+/// Builds the service URL for a package's generated build requirements.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn genbuildreqs_url(
+    base: &Url,
+    target: &Prpa,
+    package: &MultibuildName,
+) -> Result<Url, RouteError> {
+    repo_url(base, target, [package.as_str(), "_generated_buildreqs"])
+}
+
+/// Builds the internal result-commit URL for a particular attempt.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn commit_url(base: &Url, job: JobId, attempt: Attempt) -> Result<Url, RouteError> {
+    job_url(base, job, attempt, "commit")
+}
+
+fn job_url(base: &Url, job: JobId, attempt: Attempt, name: &str) -> Result<Url, RouteError> {
+    append(
+        base,
+        ["v1", "jobs", &job.to_string(), &attempt.to_string(), name],
+    )
+}
+
+fn repo_url<'a>(
+    base: &Url,
+    target: &'a Prpa,
+    tail: impl IntoIterator<Item = &'a str>,
+) -> Result<Url, RouteError> {
+    append(
+        base,
+        [
+            "v1",
+            "repo",
+            target.project().as_str(),
+            target.repository().as_str(),
+            target.arch().as_str(),
+        ]
+        .into_iter()
+        .chain(tail),
     )
 }
 

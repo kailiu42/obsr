@@ -1,10 +1,4 @@
-use std::{
-    fmt,
-    fs::File,
-    io::{Read, Write},
-    os::fd::OwnedFd,
-    time::SystemTime,
-};
+use std::{fmt, fs::File, io::Write, os::fd::OwnedFd, time::SystemTime};
 
 use bytes::Bytes;
 use md5::{Digest, Md5};
@@ -16,6 +10,7 @@ use sha2::Sha256;
 
 use crate::{
     StoreError, Volume, VolumePath,
+    read::hash_file,
     volume::{StageEntry, StageKind, blocking, check_destination, new_file, open_regular},
 };
 
@@ -255,7 +250,7 @@ fn publish_content_address(
         }
         Err(error) => return Err(error),
     };
-    if existing.metadata()?.len() != info.size || hash_existing(&existing)? != info.sha256 {
+    if existing.metadata()?.len() != info.size || hash_file(&existing)? != info.sha256 {
         return Err(StoreError::Collision);
     }
     refresh(&existing)?;
@@ -267,16 +262,4 @@ fn refresh(file: &File) -> Result<(), StoreError> {
     file.set_modified(SystemTime::now())?;
     file.sync_all()?;
     Ok(())
-}
-
-fn hash_existing(mut file: &File) -> Result<[u8; 32], StoreError> {
-    let mut sha256 = Sha256::new();
-    let mut buffer = vec![0; 64 * 1024];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            return Ok(sha256.finalize().into());
-        }
-        sha256.update(&buffer[..n]);
-    }
 }

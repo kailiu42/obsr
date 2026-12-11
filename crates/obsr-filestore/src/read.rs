@@ -1,5 +1,11 @@
-use std::{fs::File, os::unix::fs::MetadataExt, time::SystemTime};
+use std::{
+    fs::File,
+    io::{Read, Seek as _},
+    os::unix::fs::MetadataExt,
+    time::SystemTime,
+};
 
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom, Take};
 use tokio_util::io::ReaderStream;
 
@@ -66,6 +72,20 @@ impl ObjectReader {
         self.ino
     }
 
+    /// Hashes the pinned descriptor and returns it rewound for a subsequent range read.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the open file cannot be read or rewound.
+    pub async fn sha256(mut self) -> Result<(Self, [u8; 32]), StoreError> {
+        blocking(move || {
+            let digest = hash_file(&mut self.file)?;
+            self.file.rewind()?;
+            Ok((self, digest))
+        })
+        .await
+    }
+
     /// Streams exactly `length` bytes starting at `offset`.
     ///
     /// # Errors
@@ -80,5 +100,17 @@ impl ObjectReader {
             file.seek(SeekFrom::Start(offset)).await?;
         }
         Ok(ReaderStream::new(file.take(length)))
+    }
+}
+
+pub(crate) fn hash_file(mut file: impl Read) -> Result<[u8; 32], StoreError> {
+    let mut sha256 = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            return Ok(sha256.finalize().into());
+        }
+        sha256.update(&buffer[..n]);
     }
 }

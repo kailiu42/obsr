@@ -3,8 +3,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use obsr_model::types::{FileName, PackageName, ProjectName, SrcMd5};
-use obsr_storage_client::routes::{source_put_url, worker_source_url};
+use obsr_model::types::{Attempt, FileName, JobId, PackageName, ProjectName, SrcMd5};
+use obsr_storage_client::routes::{
+    commit_url, source_put_url, worker_binary_url, worker_result_url, worker_source_url,
+    worker_upload_url,
+};
 use obsr_storage_client::{
     CatalogFuture, ProjectPlacement, RoutingError, RoutingOptions, ShardCatalog, ShardEndpoint,
     ShardId, ShardKind, ShardRouter,
@@ -250,4 +253,46 @@ fn route_append_preserves_authority_prefix_and_literal_file_segment() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn worker_upload_routes_preserve_nested_names_without_resolving_url_references() {
+    let job = JobId::from(45);
+    let attempt = Attempt::from(2);
+    let gateway = Url::parse("https://gateway.example:9443/repo%20store/main/").expect("gateway");
+    let upload = worker_upload_url(&gateway, job, attempt).expect("upload base");
+    let result = worker_result_url(&upload, "http:node.example/out/pkg+extra.rpm").expect("result");
+    assert_eq!(
+        result.as_str(),
+        "https://gateway.example:9443/repo%20store/main/v1/worker/incoming/45/2/http:node.example/out/pkg+extra.rpm",
+    );
+    for invalid in [
+        "../logfile",
+        "logs/./logfile",
+        "//node.example/path",
+        "logs/%2f",
+    ] {
+        assert!(worker_result_url(&upload, invalid).is_err(), "{invalid}");
+    }
+    let internal = Url::parse("http://repostore.test:8080").expect("internal endpoint");
+    assert_eq!(
+        commit_url(&internal, job, attempt)
+            .expect("commit")
+            .as_str(),
+        "http://repostore.test:8080/v1/jobs/45/2/commit"
+    );
+}
+
+#[test]
+fn worker_binary_url_uses_the_dependency_target_and_keeps_the_filename_literal() {
+    let gateway = Url::parse("https://gateway.example/repo/other/").expect("gateway");
+    let target = "home:source/standard/x86_64".parse().expect("target");
+    let package = "pkg:flavor".parse().expect("package");
+    let name = "example#1.rpm".parse().expect("filename");
+    assert_eq!(
+        worker_binary_url(&gateway, &target, &package, &name)
+            .expect("dependency URL")
+            .as_str(),
+        "https://gateway.example/repo/other/v1/worker/repo/home:source/standard/x86_64/pkg:flavor/example%231.rpm"
+    );
 }

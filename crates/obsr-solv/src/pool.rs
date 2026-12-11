@@ -1,3 +1,4 @@
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::Path;
@@ -228,6 +229,15 @@ impl Pool {
         }
     }
 
+    /// Compares two epoch-version-release strings using the pool's distribution rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either string contains an interior NUL.
+    pub fn evrcmp(&self, left: &str, right: &str) -> Result<CmpOrdering, SolvError> {
+        Ok(self.native.evrcmp(left, right)?)
+    }
+
     /// Set precedence used by the unordered repository selection policy.
     ///
     /// # Errors
@@ -445,9 +455,17 @@ impl Pool {
     ///
     /// Returns an error for an unknown repository or failed serialization or write.
     pub fn write_solv(&self, repo: RepoId, out: &mut impl Write) -> Result<(), SolvError> {
-        let repo = self.local_repo(repo)?;
-        out.write_all(&self.native.serialize_repo(repo)?)
+        out.write_all(&self.solv_bytes(repo)?)
             .map_err(SolvError::Write)
+    }
+
+    /// Serializes the repository as an OBS-compatible `.solv` cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown repository or failed serialization.
+    pub fn solv_bytes(&self, repo: RepoId) -> Result<Vec<u8>, SolvError> {
+        Ok(self.native.serialize_repo(self.local_repo(repo)?)?)
     }
 
     fn reject_unsupported(&self, id: obsr_solv_sys::RepoId) -> Result<(), SolvError> {

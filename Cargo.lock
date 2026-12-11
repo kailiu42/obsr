@@ -2970,6 +2970,21 @@ dependencies = [
 [[package]]
 name = "obsr-backend"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "httpdate",
+ "obsr-db",
+ "obsr-model",
+ "obsr-source",
+ "obsr-storage-client",
+ "reqwest",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "wiremock",
+]
 
 [[package]]
 name = "obsr-backend-server"
@@ -2984,6 +2999,7 @@ dependencies = [
  "obsr-db",
  "obsr-filestore",
  "obsr-proto",
+ "obsr-repostore",
  "obsr-source",
  "obsr-storage-client",
  "obsr-telemetry",
@@ -3080,6 +3096,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "md-5",
+ "obsr-model",
  "rustix",
  "sha2",
  "tempfile",
@@ -3191,6 +3208,32 @@ version = "0.1.0"
 [[package]]
 name = "obsr-repostore"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "httpdate",
+ "md-5",
+ "metrics",
+ "obsr-db",
+ "obsr-filestore",
+ "obsr-model",
+ "obsr-proto",
+ "obsr-solv",
+ "obsr-storage-client",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+]
 
 [[package]]
 name = "obsr-scheduler"
