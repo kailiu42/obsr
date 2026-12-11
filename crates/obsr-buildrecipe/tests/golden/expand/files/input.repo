@@ -1,0 +1,5 @@
+P:with-file.x86_64-0/0/0: with-file = 1-1
+R:with-file.x86_64-0/0/0: /usr/bin/tool
+P:without-file.x86_64-0/0/0: without-file = 1-1
+R:without-file.x86_64-0/0/0: /usr/bin/missing
+P:provider.x86_64-0/0/0: provider = 1-1

@@ -1,0 +1,26 @@
+FROM registry.opensuse.org/opensuse/leap:16.0@sha256:613e8f412410c9e4ea2b11da08ecb27d8e87a05d7fb5d3805ba1366a469075f3 AS leap
+RUN mkdir /oracle-repos /oracle-services && \
+    zypper --non-interactive --reposd-dir /oracle-repos --servicesd-dir /oracle-services \
+      addrepo --check "https://cdn.opensuse.org/distribution/leap/16.0/repo/oss/$(uname -m)/" leap-oss
+
+FROM leap AS upstream
+RUN zypper --non-interactive --reposd-dir /oracle-repos --servicesd-dir /oracle-services \
+      install --no-recommends ca-certificates git-core
+COPY OBS_BUILD_REF /oracle/OBS_BUILD_REF
+RUN set -eu; \
+    read -r tag commit < /oracle/OBS_BUILD_REF; \
+    git init /upstream; \
+    git -C /upstream fetch --depth 1 https://github.com/openSUSE/obs-build.git "refs/tags/$tag"; \
+    test "$(git -C /upstream rev-parse 'FETCH_HEAD^{commit}')" = "$commit"; \
+    git -C /upstream -c advice.detachedHead=false checkout --detach "$commit"; \
+    rm -rf /upstream/.git
+
+FROM leap
+RUN zypper --non-interactive --reposd-dir /oracle-repos --servicesd-dir /oracle-services \
+      install --no-recommends perl && zypper clean --all
+COPY --from=upstream /upstream/Build.pm /upstream/Build.pm
+COPY --from=upstream /upstream/Build /upstream/Build
+COPY dump.pl /oracle/dump.pl
+ENV LC_ALL=C PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0
+USER 65534:65534
+ENTRYPOINT ["/usr/bin/perl", "-I/upstream", "/oracle/dump.pl"]

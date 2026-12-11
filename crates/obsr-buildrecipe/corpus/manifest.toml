@@ -1,0 +1,56 @@
+arches = ["x86_64", "i586", "aarch64", "ppc64le", "s390x", "riscv64", "armv7l", "noarch"]
+upstream_configs = "configs/*.conf" # obs-build version comes from oracle/OBS_BUILD_REF.
+
+[[source]]
+id = "leap-16"
+project = "openSUSE:Leap:16.0"
+revision = 7078
+sha256 = "b2936f42759ccf7aab20e5238a0de3c67bfcdbb41e368bea35533e3ec7909156"
+
+[[source]]
+id = "sle-15-sp7"
+project = "SUSE:SLE-15-SP7:GA"
+revision = 1
+sha256 = "8597f0515e307ae6a970a831c806b4d3cf4a7d22876bdd7901dccd93c7719875"
+
+[[source]]
+id = "debian-12"
+project = "Debian:12"
+revision = 1
+sha256 = "6292d24bc5bfe6fb6605f66a38971fc7d0306cd87897cafef1981a6658f3ed6b"
+
+[[source]]
+id = "fedora-rawhide"
+project = "Fedora:Rawhide"
+revision = 112
+sha256 = "8cf7812913c5d2b70c2675dea779baf3c357c181b15391ca13d433a5d481659e"
+
+[[source]]
+id = "arch-core"
+project = "Arch:Core"
+revision = 1
+sha256 = "c543d7b08b1b31d84e8266ec7f758b03341cd915a806d47dac241938d36157b6"
+
+[[project]]
+id = "leap-16"
+layers = ["obs:leap-16"]
+
+[[project]]
+id = "sle-15-sp7"
+layers = ["obs:sle-15-sp7"]
+
+[[project]]
+id = "debian-12"
+layers = ["obs:debian-12"]
+
+[[project]]
+id = "fedora-rawhide"
+layers = ["obs:fedora-rawhide"]
+
+[[project]]
+id = "arch-core"
+layers = ["obs:arch-core"]
+
+[[project]]
+id = "sle-layered"
+layers = ["build:configs/sle15.7.conf", "obs:sle-15-sp7"]

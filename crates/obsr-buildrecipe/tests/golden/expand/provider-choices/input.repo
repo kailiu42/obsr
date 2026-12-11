@@ -1,0 +1,11 @@
+P:app.noarch-0/0/0: app = 1-1
+R:app.noarch-0/0/0: tool >= 2-1
+r:app.noarch-0/0/0: recommended
+P:extras.noarch-0/0/0: extras = 1-1
+P:provider-a.noarch-0/0/0: provider-a = 1-1 tool = 2-1
+P:provider-b.noarch-0/0/0: provider-b = 1-1 tool = 3-1
+P:recommended.noarch-0/0/0: recommended = 1-1
+P:rich-tool.noarch-0/0/0: rich-tool = 1-1
+R:rich-tool.noarch-0/0/0: (recommended if extras)
+P:supplemental.noarch-0/0/0: supplemental = 1-1
+s:supplemental.noarch-0/0/0: (recommended and app)

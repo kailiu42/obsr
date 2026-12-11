@@ -1,0 +1,39 @@
+[[difference]]
+id = "macro-nesting-budget"
+kind = "macros"
+reason = "Rust also limits nesting and total work, independent of the upstream local step counter."
+upstream = "Build/Rpm.pm: expandmacros restarts the local counter for nested expand builtins"
+selector.case = "macro-nesting"
+selector.field = "/noarch/lines/0"
+selector.perl_output = "safe"
+selector.rust_error = "macro expansion resource limit exceeded"
+
+[[difference]]
+id = "rich-operand-missing-version"
+kind = "expand"
+reason = "Rust rejects a relational operand without a version."
+upstream = "Build/Rpm.pm: parse_rich_rec accepts the empty version returned by getnevr_rich"
+selector.case = "rich-operand"
+selector.field = "/noarch/requests/0"
+selector.perl_packages = ["a"]
+selector.rust_error = "cannot parse dependency (a >= )"
+
+[[difference]]
+id = "rich-grammar-nesting-budget"
+kind = "expand"
+reason = "Rust caps rich-dependency group and chain depth at 128."
+upstream = "Build/Rpm.pm: parse_rich_rec recurses without a depth budget"
+selector.case = "rich-nesting"
+selector.field = "/noarch/requests/0"
+selector.perl_packages = ["a"]
+selector.rust_error = "cannot parse dependency ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))"
+
+[[difference]]
+id = "rich-normalization-budget"
+kind = "expand"
+reason = "Rust bounds the work of distributing rich dependency clauses."
+upstream = "Build/Expand.pm: cplx_mix computes the full Cartesian product"
+selector.case = "rich-normalization"
+selector.field = "/noarch/requests/0"
+selector.perl_packages = ["keep"]
+selector.rust_error = "rich dependency normalization limit exceeded for ((a0 or b0 or c0) and (a1 or b1 or c1) and (a2 or b2 or c2) and (a3 or b3 or c3) and (a4 or b4 or c4) and (a5 or b5 or c5) and (a6 or b6 or c6) and (a7 or b7 or c7) and (a8 or b8 or c8) and (a9 or b9 or c9))"

@@ -1,0 +1,1 @@
+((pkgconfig(x) >= 1) if supported else (not-supported without ))

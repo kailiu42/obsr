@@ -1,0 +1,8 @@
+%bcond_override_default normally_on 0
+%bcond_override_default normally_off 1
+%bcond normally_on 1
+%bcond_with normally_off
+%{with normally_on}/%{with normally_off}
+%{?_target_cpu}
+%{?unknown_macro:unused}/%{!?unknown_macro:alternative}
+%%/%{quote:two words}

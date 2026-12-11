@@ -1,0 +1,61 @@
+[package]
+name = "obsr-buildrecipe-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "GPL-2.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+obsr-buildrecipe = { path = ".." }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[[bin]]
+name = "expr"
+path = "fuzz_targets/expr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "macro_expand"
+path = "fuzz_targets/macro_expand.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prjconf"
+path = "fuzz_targets/prjconf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rich_dep"
+path = "fuzz_targets/rich_dep.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "verscmp"
+path = "fuzz_targets/verscmp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "expand"
+path = "fuzz_targets/expand.rs"
+test = false
+doc = false
+bench = false
