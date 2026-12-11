@@ -1,8 +1,12 @@
 #![cfg(feature = "testing")]
 
+use std::time::Duration;
+
 use obsr_db::migrate::{self, SchemaError};
 use obsr_db::pool::{Db, DbOptions};
 use obsr_db::testing::TestDb;
+use sqlx::migrate::Migrate;
+use tokio::time;
 
 #[tokio::test]
 async fn pooled_and_dedicated_sessions_share_the_operator_policy() {
@@ -10,7 +14,7 @@ async fn pooled_and_dedicated_sessions_share_the_operator_policy() {
     let db = Db::connect(
         &DbOptions::new(fixture.url())
             .application_name("obsr-test-session-policy")
-            .statement_timeout(std::time::Duration::from_secs(2)),
+            .statement_timeout(Duration::from_secs(2)),
     )
     .await
     .expect("connect with custom session policy");
@@ -34,6 +38,60 @@ async fn pooled_and_dedicated_sessions_share_the_operator_policy() {
         );
     }
     drop((pooled, direct));
+    db.pool().close().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn migrate_waits_for_a_concurrent_migrator_beyond_statement_timeout() {
+    let fixture = TestDb::empty().await;
+    let statement_timeout = Duration::from_millis(200);
+    let db = Db::connect(&DbOptions::new(fixture.url()).statement_timeout(statement_timeout))
+        .await
+        .expect("connect with a short statement timeout");
+    let mut first = fixture
+        .db()
+        .connect_direct()
+        .await
+        .expect("connect first migrator");
+    first.lock().await.expect("hold SQLx migration lock");
+
+    let mut migration = std::pin::pin!(migrate::run(&db));
+    tokio::select! {
+        result = &mut migration => panic!("migration returned before waiting for the lock: {result:?}"),
+        waited = time::timeout(Duration::from_secs(5), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                         SELECT FROM pg_locks
+                         WHERE locktype = 'advisory' AND NOT granted
+                           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                     )",
+                )
+                .fetch_one(fixture.db().pool())
+                .await
+                .expect("inspect migration lock wait");
+                if waiting {
+                    break;
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        }) => waited.expect("second migrator did not start waiting"),
+    }
+    assert!(
+        time::timeout(statement_timeout * 3, &mut migration)
+            .await
+            .is_err(),
+        "migration stopped waiting while the first migrator still held the lock",
+    );
+
+    first.unlock().await.expect("release SQLx migration lock");
+    let report = time::timeout(Duration::from_secs(5), migration)
+        .await
+        .expect("migration finishes after lock release")
+        .expect("apply pending migrations");
+    assert!(!report.newly_applied.is_empty());
+    drop(first);
     db.pool().close().await;
     fixture.close().await;
 }

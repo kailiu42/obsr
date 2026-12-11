@@ -1,10 +1,12 @@
-use std::future::{Future, pending};
+use std::future::{Future, pending, poll_fn};
 use std::num::NonZeroU32;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use futures_util::FutureExt;
+use futures_util::future::{Fuse, FusedFuture};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{self, Instant, MissedTickBehavior};
@@ -21,9 +23,11 @@ const REAP_BATCH: u32 = 1_000;
 pub trait TaskHandler: Send + Sync {
     /// Processes the task, which may be delivered again after a crash or retry.
     ///
-    /// The runner drops this future if it cannot renew the lease. Use
-    /// cancellation-safe operations and fence or make externally visible side
-    /// effects idempotent; dropping a future does not undo them.
+    /// The runner retries transient renewal failures while the lease is live. It
+    /// drops this future if PostgreSQL reports lease loss or the local lease
+    /// deadline passes without a confirmed renewal. Use cancellation-safe
+    /// operations and fence or make externally visible side effects idempotent;
+    /// dropping a future does not undo them.
     ///
     /// # Errors
     ///
@@ -42,7 +46,11 @@ pub struct TaskRunnerOptions {
     pub owner: String,
     /// Maximum number of leased attempts processed concurrently.
     pub concurrency: NonZeroU32,
-    /// Initial lease lifetime; the runner renews every third of this duration.
+    /// Lease lifetime, rounded down to whole microseconds.
+    ///
+    /// The runner attempts renewal every third of this duration, allowing one
+    /// such period per renewal. The local deadline is measured from the start
+    /// of the claim or last confirmed renewal, not from its response.
     pub lease: Duration,
     /// Fallback polling and recovery interval even when wakeups are available.
     pub poll_interval: Duration,
@@ -76,8 +84,8 @@ impl TaskRunner {
     ///
     /// Returns an error if the lease or polling interval is invalid or concurrency
     /// exceeds the runtime's semaphore capacity.
-    pub fn new(queue: PgTaskQueue, options: TaskRunnerOptions) -> Result<Self, TaskError> {
-        lease_micros(options.lease)?;
+    pub fn new(queue: PgTaskQueue, mut options: TaskRunnerOptions) -> Result<Self, TaskError> {
+        options.lease = Duration::from_micros(lease_micros(options.lease)?.cast_unsigned());
         if options.poll_interval.is_zero() {
             return Err(TaskError::InvalidPollInterval);
         }
@@ -120,6 +128,7 @@ impl TaskRunner {
             let available = permits.available_permits() as u32;
             if should_claim && available > 0 {
                 // Do not cancel an in-flight claim on shutdown: it may have committed.
+                let sent = Instant::now();
                 let claims = self
                     .queue
                     .claim(
@@ -142,7 +151,7 @@ impl TaskRunner {
                             let lease = self.options.lease;
                             jobs.spawn(async move {
                                 let _permit = permit;
-                                process(&queue, handler.as_ref(), claim, lease).await;
+                                process(&queue, handler.as_ref(), claim, sent, lease).await;
                             });
                         }
                     }
@@ -199,28 +208,91 @@ async fn process(
     queue: &PgTaskQueue,
     handler: &impl TaskHandler,
     claim: Claim<Task>,
+    claim_sent: Instant,
     lease: Duration,
 ) {
+    // PostgreSQL starts the lease no earlier than when we send the operation.
+    let Some(mut deadline) = claim_sent.checked_add(lease) else {
+        tracing::warn!(task_id = claim.id, "task lease deadline is out of range");
+        return;
+    };
     let every = lease / 3;
-    let mut renew = time::interval_at(Instant::now() + every, every);
-    renew.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     let outcome = {
         // Invoke the handler inside the unwind boundary, including synchronous panics
         // constructing the future. No queue transaction is held across handler code.
         let work = AssertUnwindSafe(async { handler.handle(&claim).await }).catch_unwind();
-        tokio::pin!(work);
+        let expires = time::sleep_until(deadline);
+        let tick = time::sleep_until(claim_sent + every);
+        let renewal = Fuse::terminated();
+        let renew = |sent: Instant, until| {
+            let claim = &claim;
+            async move {
+                let result = time::timeout_at(until, queue.renew(claim, lease)).await;
+                (sent, result)
+            }
+        };
+        tokio::pin!(work, expires, tick, renewal);
         loop {
+            let idle = renewal.is_terminated();
             tokio::select! {
-                result = &mut work => break result,
-                _ = renew.tick() => {
-                    if let Err(error) = queue.renew(&claim, lease).await {
-                        tracing::warn!(%error, task_id = claim.id, "stopping handler after lease renewal failed");
-                        return;
+                biased;
+                result = poll_fn(|cx| {
+                    // Sleep rounds to the runtime's timer resolution, so check the
+                    // exact deadline before each poll of the handler.
+                    if expires.as_mut().poll(cx).is_ready() || Instant::now() >= deadline {
+                        Poll::Ready(None)
+                    } else {
+                        work.as_mut().poll(cx).map(Some)
                     }
+                }) => break result,
+                response = &mut renewal, if !idle => {
+                    let (sent, result): (Instant, _) = response;
+                    // A handler poll can itself run past the deadline. Do not
+                    // revive the attempt even if a renewal response is now ready.
+                    if Instant::now() >= deadline {
+                        break None;
+                    }
+                    match result {
+                        Ok(Ok(_)) => {
+                            let Some(extended) = sent.checked_add(lease) else {
+                                tracing::warn!(task_id = claim.id, "task lease deadline is out of range");
+                                return;
+                            };
+                            deadline = extended;
+                            expires.as_mut().reset(deadline);
+                        }
+                        Ok(Err(TaskError::LeaseLost(error))) => {
+                            tracing::warn!(%error, task_id = claim.id, "stopping handler after lease loss");
+                            return;
+                        }
+                        Ok(Err(error)) => {
+                            tracing::warn!(%error, task_id = claim.id, "task lease renewal failed");
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, task_id = claim.id, "task lease renewal timed out");
+                        }
+                    }
+                }
+                () = &mut tick, if idle => {
+                    let sent = Instant::now();
+                    if sent >= deadline {
+                        break None;
+                    }
+                    let next = sent.checked_add(every).unwrap_or(deadline);
+                    tick.as_mut().reset(next);
+                    renewal.as_mut().set(renew(sent, next).fuse());
                 }
             }
         }
+        // Drop any in-flight renewal before settlement needs a pool connection.
+    };
+    let Some(outcome) = outcome else {
+        tracing::warn!(
+            task_id = claim.id,
+            "stopping handler at the local lease deadline"
+        );
+        return;
     };
 
     let result = match outcome {

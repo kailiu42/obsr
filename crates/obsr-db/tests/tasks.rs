@@ -14,13 +14,15 @@ use obsr_db::tasks::{
 use obsr_db::testing::TestDb;
 use obsr_db::wakeup::{PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
 use serde_json::{Value, json};
+use sqlx::{Postgres, Transaction};
 use tokio::sync::{Barrier, Notify};
-use tokio::task::JoinSet;
-use tokio::time::{self, timeout};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{self, Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 const LEASE: Duration = Duration::from_secs(15);
 const WAIT: Duration = Duration::from_secs(5);
+const RUNNER_LEASE: Duration = Duration::from_secs(3);
 
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_claimers_complete_each_task_once() {
@@ -374,6 +376,104 @@ async fn runner_wakes_renews_recovers_from_panic_and_drains() {
     test.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runner_recovers_from_a_transient_renewal_error() {
+    let test = TestDb::start().await;
+    let attempt = RunningTask::start(&test, RUNNER_LEASE).await;
+    let (lock, locker_pid, original_expiry) = lock_task(&test, attempt.id).await;
+    let renewer_pid = blocked_renewal(&test, locker_pid).await;
+    let terminated: bool = timeout(
+        WAIT,
+        sqlx::query_scalar("SELECT pg_terminate_backend($1, 2000)")
+            .bind(renewer_pid)
+            .fetch_one(test.db().pool()),
+    )
+    .await
+    .expect("terminate the blocked backend in time")
+    .expect("terminate the blocked renewal backend");
+    assert!(
+        terminated,
+        "the blocked renewal backend should be terminated"
+    );
+    lock.rollback().await.expect("unlock the running task");
+
+    timeout(WAIT, async {
+        while lease_expiry(&test, attempt.id).await <= original_expiry {
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("runner retried renewal before the lease expired");
+
+    let id = attempt.id;
+    attempt.handler.release.notify_one();
+    attempt.drain().await;
+    let settled: (String, i32) = sqlx::query_as("SELECT state, attempt FROM tasks WHERE id = $1")
+        .bind(id)
+        .fetch_one(test.db().pool())
+        .await
+        .expect("read the settled attempt");
+    assert_eq!(settled, ("succeeded".into(), 1));
+    test.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runner_drops_the_handler_when_renewal_reports_lease_loss() {
+    let test = TestDb::start().await;
+    // Make the observation window shorter than the local lease so a runner that
+    // retries LeaseLost instead of stopping cannot pass at its local deadline.
+    let attempt = RunningTask::start(&test, Duration::from_secs(6)).await;
+    attempt.shutdown.cancel();
+    expire(&test, attempt.id).await;
+    timeout_at(
+        attempt.spawned_at + WAIT,
+        attempt.handler.dropped.notified(),
+    )
+    .await
+    .expect("runner dropped the handler on lease loss");
+    let id = attempt.id;
+    attempt.drain().await;
+    let (status, error) = state(&test, id).await;
+    // A recovery poll already in flight on shutdown may requeue the expired row.
+    assert!(
+        matches!(
+            (status.as_str(), error.as_deref()),
+            ("running", None) | ("pending", Some("lease expired"))
+        ),
+        "the lost handler must not settle the attempt: {status} {error:?}",
+    );
+    test.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runner_drops_the_handler_at_the_local_deadline_with_renewals_blocked() {
+    let test = TestDb::start().await;
+    let attempt = RunningTask::start(&test, RUNNER_LEASE).await;
+    let (lock, locker_pid, _) = lock_task(&test, attempt.id).await;
+    blocked_renewal(&test, locker_pid).await;
+
+    timeout_at(
+        attempt.spawned_at + WAIT,
+        attempt.handler.dropped.notified(),
+    )
+    .await
+    .expect("runner dropped the handler while the task row was still locked");
+    assert!(
+        attempt.spawned_at.elapsed() >= RUNNER_LEASE,
+        "a renewal timeout must not stop the handler before its lease deadline",
+    );
+    let id = attempt.id;
+    attempt.drain().await;
+    lock.rollback().await.expect("unlock the expired task");
+    let stored: (String, i32) = sqlx::query_as("SELECT state, attempt FROM tasks WHERE id = $1")
+        .bind(id)
+        .fetch_one(test.db().pool())
+        .await
+        .expect("read the expired attempt");
+    assert_eq!(stored, ("running".into(), 1));
+    test.close().await;
+}
+
 #[tokio::test]
 async fn runner_polls_for_work_that_becomes_ready_without_a_hint() {
     let test = TestDb::start().await;
@@ -462,12 +562,14 @@ impl<S: Subscription> Subscription for ObservedSubscription<S> {
 struct RunnerHandler {
     started: Arc<Notify>,
     release: Arc<Notify>,
+    dropped: Arc<Notify>,
 }
 
 impl TaskHandler for RunnerHandler {
     async fn handle(&self, claim: &Claim<Task>) -> Result<(), TaskFailure> {
         match claim.item.kind.as_str() {
             "slow" => {
+                let _dropped = NotifyOnDrop(&self.dropped);
                 self.started.notify_one();
                 self.release.notified().await;
                 Ok(())
@@ -476,6 +578,105 @@ impl TaskHandler for RunnerHandler {
             other => panic!("unexpected task {other}"),
         }
     }
+}
+
+struct NotifyOnDrop<'a>(&'a Notify);
+
+impl Drop for NotifyOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+struct RunningTask {
+    id: i64,
+    handler: RunnerHandler,
+    shutdown: CancellationToken,
+    run: JoinHandle<()>,
+    spawned_at: Instant,
+}
+
+impl RunningTask {
+    async fn start(test: &TestDb, lease: Duration) -> Self {
+        let queue = PgTaskQueue::new(test.db());
+        let wakeups = PgWakeupBus::connect(test.db())
+            .await
+            .expect("listen for task wakeups");
+        let id = queue
+            .enqueue(&NewTask::new("runner", "slow", &Value::Null))
+            .await
+            .expect("enqueue slow task");
+        let mut options = TaskRunnerOptions::new("runner", "worker");
+        options.lease = lease;
+        let runner = TaskRunner::new(queue, options).expect("construct runner");
+        let shutdown = CancellationToken::new();
+        let handler = RunnerHandler::default();
+        let spawned_at = Instant::now();
+        let run = tokio::spawn({
+            let shutdown = shutdown.clone();
+            let handler = handler.clone();
+            async move { runner.run(&wakeups, handler, shutdown).await }
+        });
+        timeout_at(spawned_at + WAIT, handler.started.notified())
+            .await
+            .expect("runner started slow work");
+        Self {
+            id,
+            handler,
+            shutdown,
+            run,
+            spawned_at,
+        }
+    }
+
+    async fn drain(self) {
+        self.shutdown.cancel();
+        timeout(WAIT, self.run)
+            .await
+            .expect("runner drained")
+            .expect("runner joined");
+    }
+}
+
+async fn lock_task(
+    test: &TestDb,
+    id: i64,
+) -> (Transaction<'static, Postgres>, i32, ::time::OffsetDateTime) {
+    timeout(WAIT, async {
+        let mut lock = test.db().pool().begin().await.expect("begin task row lock");
+        let (pid, expiry) = sqlx::query_as(
+            "SELECT pg_backend_pid(), lease_expires_at FROM tasks WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_one(&mut *lock)
+        .await
+        .expect("lock task row and read its lease");
+        (lock, pid, expiry)
+    })
+    .await
+    .expect("acquire the task row lock in time")
+}
+
+async fn blocked_renewal(test: &TestDb, locker_pid: i32) -> i32 {
+    timeout(WAIT, async {
+        loop {
+            let waiting = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'
+                     AND $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(locker_pid)
+            .fetch_optional(test.db().pool())
+            .await
+            .expect("inspect the waiting renewal");
+            if let Some(pid) = waiting {
+                return pid;
+            }
+            time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("renewal waited for the task row lock")
 }
 
 async fn claim_one(queue: &PgTaskQueue, name: &str) -> Claim<Task> {

@@ -10,7 +10,7 @@ use obsr_db::tasks::{self, NewTask, PgTaskQueue};
 use obsr_db::testing::TestDb;
 use serde_json::json;
 use sqlx::postgres::PgListener;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tokio::time::{sleep, timeout};
 
 const BATCH: NonZeroU32 = NonZeroU32::new(16).expect("positive batch size");
@@ -174,13 +174,7 @@ async fn maintenance_precreates_months_and_repairs_default_without_redelivery() 
     events::maintain_partitions(pool).await?;
 
     // Four months ahead still falls in DEFAULT even if the admin entry already ran.
-    let deferred = sqlx::query_scalar::<_, i64>(
-        "INSERT INTO events (kind, version, payload, created_at)
-         VALUES ('source.changed', 1, '{\"deferred\":true}', now() + interval '4 months')
-         RETURNING id",
-    )
-    .fetch_one(pool)
-    .await?;
+    let deferred = insert_deferred(&mut *pool.acquire().await?, 4).await?;
     assert_eq!(
         stored_partition(pool, deferred).await?.as_deref(),
         Some("events_default")
@@ -250,6 +244,77 @@ async fn maintenance_precreates_months_and_repairs_default_without_redelivery() 
 }
 
 #[tokio::test]
+async fn idle_maintenance_finishes_with_open_append_and_consumer_transactions() -> TestResult {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    events::maintain_partitions(pool).await?;
+    let consumer = EventConsumer::register(pool, "history", None).await?;
+    let batch = consumer.begin(BATCH).await?;
+    let mut writer = pool.begin().await?;
+    append(&mut writer, "source.changed").await?;
+
+    for run_now in [true, false] {
+        sqlx::query("UPDATE event_partition_maintenance SET last_run = NULL")
+            .execute(pool)
+            .await?;
+        let default_rows = timeout(
+            Duration::from_secs(2),
+            sqlx::query_scalar::<_, Option<i64>>("SELECT events_maintain_partitions($1)")
+                .bind(run_now)
+                .fetch_one(pool),
+        )
+        .await
+        .expect("idle maintenance must finish while both transactions are open")?;
+        assert_eq!(
+            default_rows,
+            Some(0),
+            "an idle pass must run to completion with run_now={run_now}"
+        );
+        let recorded = sqlx::query_scalar::<_, bool>(
+            "SELECT last_run IS NOT NULL FROM event_partition_maintenance",
+        )
+        .fetch_one(pool)
+        .await?;
+        assert!(recorded, "an idle pass must record its completion");
+    }
+
+    writer.rollback().await?;
+    batch.rollback().await?;
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_repair_rechecks_months_after_an_in_flight_writer_commits() -> TestResult {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    events::maintain_partitions(pool).await?;
+    let deferred = insert_deferred(&mut *pool.acquire().await?, 4).await?;
+    assert_eq!(
+        stored_partition(pool, deferred).await?.as_deref(),
+        Some("events_default"),
+        "a committed DEFAULT row must trigger the locked pass"
+    );
+
+    let mut writer = pool.begin().await?;
+    let late = insert_deferred(&mut writer, 5).await?;
+    maintain_after_blocker_commits(pool, writer, "AccessExclusiveLock").await?;
+
+    for id in [deferred, late] {
+        let partition = stored_partition(pool, id)
+            .await?
+            .expect("DEFAULT repair must preserve the event");
+        assert_ne!(
+            partition, "events_default",
+            "DEFAULT repair must reroute event {id}"
+        );
+    }
+
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn retention_accounts_for_lagging_and_concurrently_registered_consumers() -> TestResult {
     let db = TestDb::start().await;
     let pool = db.db().pool();
@@ -282,17 +347,7 @@ async fn retention_accounts_for_lagging_and_concurrently_registered_consumers() 
     sqlx::query("INSERT INTO event_consumers (name) VALUES ('newcomer')")
         .execute(&mut *registration)
         .await?;
-    {
-        let mut maintenance = pin!(events::maintain_partitions(pool));
-        assert!(
-            timeout(Duration::from_millis(100), maintenance.as_mut())
-                .await
-                .is_err(),
-            "retention must wait for the concurrent registration"
-        );
-        registration.commit().await?;
-        maintenance.await?;
-    }
+    maintain_after_blocker_commits(pool, registration, "ExclusiveLock").await?;
 
     let newcomer = EventConsumer::register(pool, "newcomer", None).await?;
     let batch = newcomer.begin(BATCH).await?;
@@ -331,17 +386,7 @@ async fn retention_rechecks_rows_after_an_in_flight_writer_commits() -> TestResu
     .bind(first)
     .fetch_one(&mut *writer)
     .await?;
-    {
-        let mut maintenance = pin!(events::maintain_partitions(pool));
-        assert!(
-            timeout(Duration::from_millis(100), maintenance.as_mut())
-                .await
-                .is_err(),
-            "the retention pass must wait for the writer"
-        );
-        writer.commit().await?;
-        maintenance.await?;
-    }
+    maintain_after_blocker_commits(pool, writer, "AccessExclusiveLock").await?;
 
     let batch = ready_batch(&consumer, BATCH).await?;
     assert_eq!(batch.events().first().map(|event| event.id), Some(late));
@@ -350,6 +395,44 @@ async fn retention_rechecks_rows_after_an_in_flight_writer_commits() -> TestResu
     assert_eq!(stored_partition(pool, late).await?, None);
 
     db.close().await;
+    Ok(())
+}
+
+async fn maintain_after_blocker_commits(
+    pool: &PgPool,
+    mut blocker: Transaction<'_, Postgres>,
+    lock_mode: &str,
+) -> TestResult {
+    let blocker_pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    let mut maintenance = pin!(events::maintain_partitions(pool));
+    tokio::select! {
+        result = &mut maintenance => {
+            panic!("maintenance returned before waiting for {lock_mode}: {result:?}");
+        }
+        waited = timeout(Duration::from_secs(2), async {
+            loop {
+                let blocked = sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (
+                         SELECT FROM pg_locks WHERE NOT granted AND mode = $2
+                           AND $1 = ANY(pg_blocking_pids(pid))
+                     )",
+                )
+                .bind(blocker_pid)
+                .bind(lock_mode)
+                .fetch_one(pool)
+                .await?;
+                if blocked {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }) => waited.expect("must observe maintenance waiting for the blocker")?,
+    }
+
+    blocker.commit().await?;
+    maintenance.await?;
     Ok(())
 }
 
@@ -377,6 +460,22 @@ async fn append(connection: &mut PgConnection, kind: &str) -> Result<i64, sqlx::
             payload: &json!({"example": true}),
         },
     )
+    .await
+}
+
+async fn insert_deferred(
+    connection: &mut PgConnection,
+    months_ahead: i32,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO events (kind, version, payload, created_at)
+         VALUES ('source.changed', 1, '{\"deferred\":true}',
+                 date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+                    + make_interval(months => $1))
+         RETURNING id",
+    )
+    .bind(months_ahead)
+    .fetch_one(connection)
     .await
 }
 

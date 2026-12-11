@@ -2,7 +2,8 @@
 //!
 //! Name migrations `YYYYMMDDHHMMSS_module_description.sql`. Never change an
 //! applied migration: use expand/contract for changes across rolling updates.
-//! Set `SET LOCAL lock_timeout` before transactional DDL. Put
+//! The migration session has no statement timeout. Use `SET LOCAL lock_timeout`
+//! before transactional DDL to limit lock waits. Put
 //! `CREATE INDEX CONCURRENTLY` in a separate `-- no-transaction` migration
 //! with its own session `lock_timeout`.
 
@@ -83,7 +84,7 @@ pub async fn status(db: &Db) -> Result<Status, SchemaError> {
 pub async fn run(db: &Db) -> Result<Report, SchemaError> {
     // SQLx's migration advisory lock is session-scoped. Never let a failed or
     // cancelled migration return a potentially locked connection to the pool.
-    let mut connection = db.connect_direct().await?;
+    let mut connection = migration_session(db).await?;
     connection.lock().await?;
     let state = status_on(&mut connection).await?;
     // SQLx re-acquires this lock on the same session and releases its own hold.
@@ -94,6 +95,14 @@ pub async fn run(db: &Db) -> Result<Report, SchemaError> {
         previously_applied: state.applied,
         newly_applied: state.pending,
     })
+}
+
+async fn migration_session(db: &Db) -> Result<PgConnection, sqlx::Error> {
+    let mut connection = db.connect_direct().await?;
+    sqlx::query_scalar!("SELECT set_config('statement_timeout', '0', false)")
+        .fetch_one(&mut connection)
+        .await?;
+    Ok(connection)
 }
 
 async fn status_on(connection: &mut PgConnection) -> Result<Status, SchemaError> {
@@ -132,6 +141,38 @@ async fn status_on(connection: &mut PgConnection) -> Result<Status, SchemaError>
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "testing")]
+    #[tokio::test]
+    async fn migration_session_disables_statement_timeout() {
+        use super::migration_session;
+        use crate::pool::{Db, DbOptions};
+        use crate::testing::TestDb;
+        use std::time::Duration;
+
+        let fixture = TestDb::empty().await;
+        let db =
+            Db::connect(&DbOptions::new(fixture.url()).statement_timeout(Duration::from_secs(2)))
+                .await
+                .expect("connect with a statement timeout");
+        let mut migration = migration_session(&db)
+            .await
+            .expect("open migration session");
+        let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+            .fetch_one(&mut migration)
+            .await
+            .expect("read migration timeout");
+        assert_eq!(timeout, "0");
+        let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+            .fetch_one(db.pool())
+            .await
+            .expect("read pool timeout");
+        assert_eq!(timeout, "2s");
+
+        drop(migration);
+        db.pool().close().await;
+        fixture.close().await;
+    }
+
     #[test]
     fn migration_files_are_forward_only() -> std::io::Result<()> {
         let entries = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))?;
