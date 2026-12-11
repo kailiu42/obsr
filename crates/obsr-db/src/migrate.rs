@@ -209,6 +209,7 @@ mod tests {
 
     #[test]
     fn migration_files_are_forward_only() -> std::io::Result<()> {
+        let mut versions = std::collections::HashSet::new();
         let entries = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))?;
         for entry in entries {
             let name = entry?.file_name();
@@ -219,6 +220,10 @@ mod tests {
             {
                 Some((version, description)) => {
                     assert!(version.len() == 14 && version.bytes().all(|c| c.is_ascii_digit()));
+                    assert!(
+                        versions.insert(version.to_owned()),
+                        "duplicate migration version {version}: {name}"
+                    );
                     assert!(
                         description.split('_').count() >= 2
                             && description.split('_').all(|word| {
