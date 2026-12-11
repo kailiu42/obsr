@@ -6,6 +6,10 @@ fn fixture() -> Result<(Architecture, Workspace)> {
     let architecture: Architecture = toml::from_str(include_str!("../../../architecture.toml"))?;
     let mut crates = BTreeMap::new();
     for name in architecture.crates.keys() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../crates")
+            .join(name);
+        let (kani_roots, property_roots) = scan_roots(&dir)?;
         let lints = if name == UNSAFE_EXCEPTION {
             toml::from_str::<Manifest>(SOLV_SYS_MANIFEST)?.lints
         } else {
@@ -23,11 +27,9 @@ fn fixture() -> Result<(Architecture, Workspace)> {
                 dependencies: Vec::new(),
                 lib_name: Some(name.replace('-', "_")),
                 sources: BTreeMap::new(),
-                dir: Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../crates")
-                    .join(name),
-                kani_roots: Vec::new(),
-                property_roots: Vec::new(),
+                dir,
+                kani_roots,
+                property_roots,
             },
         );
     }
@@ -39,6 +41,28 @@ fn fixture() -> Result<(Architecture, Workspace)> {
             crates,
         },
     ))
+}
+
+/// Approximates the loader's scan roots from the crate's real sources, so
+/// declared verification modules stay reachable in the fixture.
+fn scan_roots(dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let lib = Some(dir.join("src/lib.rs")).filter(|path| path.is_file());
+    let mut tests = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir.join("tests")) {
+        for entry in entries {
+            let path = entry?.path();
+            let main = path.join("main.rs");
+            if path.extension().is_some_and(|ext| ext == "rs") {
+                tests.push(path);
+            } else if main.is_file() {
+                tests.push(main);
+            }
+        }
+    }
+    tests.sort();
+    let kani_roots = lib.iter().cloned().collect();
+    let property_roots = lib.into_iter().chain(tests).collect();
+    Ok((kani_roots, property_roots))
 }
 
 fn krate<'a>(workspace: &'a mut Workspace, name: &str) -> Result<&'a mut CrateInfo> {
