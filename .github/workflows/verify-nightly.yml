@@ -1,0 +1,166 @@
+name: Verify Nightly
+
+on:
+  schedule:
+    - cron: '7 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-nightly
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_INCREMENTAL: '0'
+  SQLX_OFFLINE: 'true'
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      kani_nightly: ${{ steps.verify-plan.outputs.kani_nightly }}
+      fuzz_matrix: ${{ steps.verify-plan.outputs.fuzz_matrix }}
+      loom: ${{ steps.verify-plan.outputs.loom }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Plan nightly verification
+        id: verify-plan
+        run: |
+          set -euo pipefail
+          cargo xtask verify-plan --json | jq -cesf .github/scripts/verify-plan.jq \
+            | jq -cr '
+                "kani_nightly=\(.kani.nightly | tojson)",
+                "fuzz_matrix=\(.fuzz | map({package, dir, target}) | tojson)",
+                "loom=\(.loom | tojson)"
+              ' >> "$GITHUB_OUTPUT"
+
+  kani-deep:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: ./.github/actions/setup-kani
+      - name: Check Kani installation
+        run: cargo kani --version
+      - name: Verify deep Kani harnesses
+        env:
+          KANI_PACKAGES: ${{ needs.plan.outputs.kani_nightly }}
+          RUSTFLAGS: --cfg obsr_kani_deep
+        run: |
+          set -euo pipefail
+          if [[ "$KANI_PACKAGES" == '[]' ]]; then
+            echo "Skipped: verify-plan lists no nightly Kani packages"
+            exit 0
+          fi
+          package_names=$(jq -er '.[]' <<< "$KANI_PACKAGES")
+          packages=()
+          while IFS= read -r package; do
+            packages+=(-p "$package")
+          done <<< "$package_names"
+          cargo kani "${packages[@]}" -j 2 --output-format terse \
+            -Z unstable-options -Z function-contracts -Z loop-contracts -Z stubbing -Z quantifiers \
+            --harness-timeout 30m
+
+  proptest-deep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      OBSR_REQUIRE_XMLLINT: '1'
+      PROPTEST_CASES: '20000'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: sudo apt-get install -y --no-install-recommends libxml2-utils
+      - name: Run workspace tests with a fresh Proptest seed
+        run: |
+          set -euo pipefail
+          seed=$(od -An -N8 -tu8 /dev/urandom | tr -d '[:space:]')
+          printf 'PROPTEST_RNG_SEED=%s\n' "$seed"
+          PROPTEST_RNG_SEED="$seed" cargo test --workspace --locked
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: failure()
+        with:
+          name: proptest-regressions
+          path: '**/proptest-regressions/**'
+          if-no-files-found: ignore
+          retention-days: 7
+
+  fuzz-long:
+    name: fuzz-long (${{ matrix.package }}/${{ matrix.target }})
+    needs: plan
+    if: needs.plan.outputs.fuzz_matrix != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.fuzz_matrix) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Load verification tool versions
+        run: cat .github/verify-tools.env >> "$GITHUB_ENV"
+      - run: rustup toolchain install
+      - run: rustup toolchain install "$KANI_TOOLCHAIN" --profile minimal
+      - run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ matrix.dir }}/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ runner.os }}-${{ runner.arch }}/${{ matrix.package }}/${{ matrix.target }}/${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-${{ runner.os }}-${{ runner.arch }}/${{ matrix.package }}/${{ matrix.target }}/
+      - name: Run fuzz target with AddressSanitizer
+        env:
+          FUZZ_DIR: ${{ matrix.dir }}
+          FUZZ_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo +"$KANI_TOOLCHAIN" fuzz run --fuzz-dir="$FUZZ_DIR" --sanitizer address "$FUZZ_TARGET" \
+            -- -max_total_time=900
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: failure()
+        with:
+          name: fuzz-crash-${{ matrix.package }}-${{ matrix.target }}-${{ strategy.job-index }}-${{ github.run_attempt }}
+          path: ${{ matrix.dir }}/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 7
+
+  loom-full:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Verify Loom models
+        env:
+          LOOM_PACKAGES: ${{ needs.plan.outputs.loom }}
+          LOOM_MAX_PREEMPTIONS: '3'
+        run: |
+          set -euo pipefail
+          if [[ "$LOOM_PACKAGES" == '[]' ]]; then
+            echo "Skipped: verify-plan lists no Loom packages"
+            exit 0
+          fi
+          packages=$(jq -er '.[]' <<< "$LOOM_PACKAGES")
+          while IFS= read -r package; do
+            RUSTFLAGS="--cfg loom" cargo test --release --locked -p "$package" loom_
+          done <<< "$packages"

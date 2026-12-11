@@ -1,0 +1,57 @@
+name: Verify
+
+on:
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'xtask/**'
+      - 'architecture.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/verify.yml'
+      - '.github/verify-tools.env'
+      - '.github/scripts/verify-plan.jq'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'xtask/**'
+      - 'architecture.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/verify.yml'
+      - '.github/verify-tools.env'
+      - '.github/scripts/verify-plan.jq'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  SQLX_OFFLINE: 'true'
+
+jobs:
+  loom:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Verify Loom models
+        shell: bash
+        env:
+          LOOM_MAX_PREEMPTIONS: '2'
+        run: |
+          set -euo pipefail
+          packages=$(cargo xtask verify-plan --json \
+            | jq -cesf .github/scripts/verify-plan.jq | jq -r '.loom[]')
+          if [[ -z "$packages" ]]; then
+            echo "Skipped: verify-plan lists no Loom packages"
+            exit 0
+          fi
+          while IFS= read -r package; do
+            RUSTFLAGS="--cfg loom" cargo test --release --locked -p "$package" loom_
+          done <<< "$packages"
