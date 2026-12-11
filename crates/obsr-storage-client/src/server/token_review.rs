@@ -3,13 +3,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use reqwest::{Certificate, Client};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, Semaphore};
+use tokio::time::timeout;
 use url::Url;
 
 use crate::credentials::ServiceToken;
@@ -17,7 +18,6 @@ use crate::credentials::ServiceToken;
 use super::auth::{AuthError, ServiceTokenVerifier, Verification};
 
 const MAX_CACHE_ENTRIES: usize = 4096;
-const MAX_IN_FLIGHT: usize = 32;
 const MAX_REVIEW_BYTES: usize = 64 * 1024;
 const MAX_CACHE_TTL: Duration = Duration::from_secs(300);
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(10);
@@ -92,13 +92,33 @@ struct Inner {
     audience: String,
     allowed_service_accounts: HashSet<String>,
     cache_ttl: Duration,
-    cache: Mutex<ReviewCache>,
-    in_flight: Semaphore,
+    state: Mutex<ReviewState>,
+    permits: Semaphore,
+    limits: Limits,
 }
 
-struct ReviewCache {
-    entries: HashMap<[u8; 32], Cached>,
+type TokenKey = [u8; 32];
+type Flight = OnceCell<Result<(), AuthError>>;
+
+struct ReviewState {
+    cache: HashMap<TokenKey, Cached>,
+    flights: HashMap<TokenKey, Weak<Flight>>,
     next_prune: Instant,
+}
+
+struct Limits {
+    max_in_flight: usize,
+    permit_wait: Duration,
+    deadline: Duration,
+}
+
+impl Limits {
+    const DEFAULT: Self = Self {
+        max_in_flight: 32,
+        permit_wait: Duration::from_secs(2),
+        // Leave room for the permit wait and the HTTP client's five-second timeout.
+        deadline: Duration::from_secs(8),
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -151,10 +171,10 @@ impl TokenReviewVerifier {
             .tls_certs_only(roots)
             .build()
             .map_err(TokenReviewSetupError::HttpClient)?;
-        Ok(Self::with_client(client, options))
+        Ok(Self::with_client(client, options, Limits::DEFAULT))
     }
 
-    fn with_client(client: Client, options: TokenReviewOptions) -> Self {
+    fn with_client(client: Client, options: TokenReviewOptions, limits: Limits) -> Self {
         let mut endpoint = options.api_server.clone();
         endpoint.set_path("/apis/authentication.k8s.io/v1/tokenreviews");
         Self {
@@ -165,55 +185,92 @@ impl TokenReviewVerifier {
                 audience: options.audience,
                 allowed_service_accounts: options.allowed_service_accounts,
                 cache_ttl: options.cache_ttl.min(MAX_CACHE_TTL),
-                cache: Mutex::new(ReviewCache {
-                    entries: HashMap::new(),
+                state: Mutex::new(ReviewState {
+                    cache: HashMap::new(),
+                    flights: HashMap::new(),
                     next_prune: Instant::now(),
                 }),
-                in_flight: Semaphore::new(MAX_IN_FLIGHT),
+                permits: Semaphore::new(limits.max_in_flight),
+                limits,
             }),
         }
     }
 
     async fn review(&self, bearer: &str) -> Result<(), AuthError> {
         let inner = &self.inner;
-        let key = Sha256::digest(bearer.as_bytes()).into();
-        if let Some(cached) = inner
-            .cache
-            .lock()
-            .expect("TokenReview cache poisoned")
-            .entries
-            .get(&key)
-            && cached.expires > Instant::now()
-        {
-            return cached.result;
-        }
+        let key: TokenKey = Sha256::digest(bearer.as_bytes()).into();
+        let flight = {
+            let mut state = inner.state.lock().expect("TokenReview state poisoned");
+            let now = Instant::now();
+            if let Some(cached) = state.cache.get(&key)
+                && cached.expires > now
+            {
+                return cached.result;
+            }
+            if state.next_prune <= now {
+                state.cache.retain(|_, entry| entry.expires > now);
+                state.flights.retain(|_, flight| flight.strong_count() != 0);
+                state.next_prune = now + NEGATIVE_CACHE_TTL;
+            }
 
-        let _permit = inner
-            .in_flight
-            .try_acquire()
-            .map_err(|_| AuthError::Unavailable)?;
-        let result = self.request_review(bearer).await;
+            let entry = state.flights.entry(key).or_default();
+            if let Some(flight) = entry.upgrade() {
+                flight
+            } else {
+                let flight = Arc::new(Flight::new());
+                *entry = Arc::downgrade(&flight);
+                flight
+            }
+        };
+
+        // If the initializer is cancelled, another waiter can initialize the cell
+        // with its own bearer. The map itself never owns an in-progress review.
+        timeout(
+            inner.limits.deadline,
+            flight.get_or_init(|| self.review_once(key, &flight, bearer)),
+        )
+        .await
+        .copied()
+        .unwrap_or(Err(AuthError::Unavailable))
+    }
+
+    async fn review_once(
+        &self,
+        key: TokenKey,
+        flight: &Arc<Flight>,
+        bearer: &str,
+    ) -> Result<(), AuthError> {
+        let inner = &self.inner;
+        let result = match timeout(inner.limits.permit_wait, inner.permits.acquire()).await {
+            Ok(Ok(_permit)) => self.request_review(bearer).await,
+            Ok(Err(_)) | Err(_) => Err(AuthError::Unavailable),
+        };
         let ttl = match result {
             Ok(()) => inner.cache_ttl,
             Err(AuthError::InvalidToken | AuthError::Forbidden) => NEGATIVE_CACHE_TTL,
-            Err(AuthError::Unavailable) => return result,
+            Err(AuthError::Unavailable) => Duration::ZERO,
         };
-        if !ttl.is_zero() {
-            let now = Instant::now();
-            let mut cache = inner.cache.lock().expect("TokenReview cache poisoned");
-            if cache.next_prune <= now {
-                cache.entries.retain(|_, entry| entry.expires > now);
-                cache.next_prune = now + NEGATIVE_CACHE_TTL;
-            }
-            if cache.entries.len() < MAX_CACHE_ENTRIES || cache.entries.contains_key(&key) {
-                cache.entries.insert(
-                    key,
-                    Cached {
-                        result,
-                        expires: now + ttl,
-                    },
-                );
-            }
+
+        // Publish the cache entry and retire the flight together, so a new
+        // caller sees either this flight or its authoritative cached result.
+        let mut state = inner.state.lock().expect("TokenReview state poisoned");
+        if !ttl.is_zero()
+            && (state.cache.len() < MAX_CACHE_ENTRIES || state.cache.contains_key(&key))
+        {
+            state.cache.insert(
+                key,
+                Cached {
+                    result,
+                    expires: Instant::now() + ttl,
+                },
+            );
+        }
+        if state
+            .flights
+            .get(&key)
+            .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), Arc::as_ptr(flight)))
+        {
+            state.flights.remove(&key);
         }
         result
     }
@@ -310,35 +367,53 @@ struct ReviewUser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::{future::join_all, poll};
     use serde_json::json;
+    use tokio::sync::Notify;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+
+    const ALLOWED: &str = "system:serviceaccount:obsr:api";
+
+    async fn verifier(
+        server: &MockServer,
+        dir: &tempfile::TempDir,
+        limits: Limits,
+    ) -> TokenReviewVerifier {
+        let token_file = dir.path().join("token");
+        tokio::fs::write(&token_file, "reviewer\n")
+            .await
+            .expect("credential");
+        TokenReviewVerifier::with_client(
+            Client::new(),
+            TokenReviewOptions::new(
+                server.uri().parse().expect("test origin"),
+                dir.path().join("ca"),
+                token_file,
+                "obsr-storage".into(),
+                HashSet::from([ALLOWED.into()]),
+                Duration::from_secs(20),
+            ),
+            limits,
+        )
+    }
+
+    fn reviewed(audience: &str, user: &str) -> ResponseTemplate {
+        ResponseTemplate::new(201).set_body_json(json!({
+            "status": {"authenticated": true, "audiences": [audience], "user": {"username": user}},
+        }))
+    }
 
     #[tokio::test]
     async fn checks_audience_and_allowlist_and_caches_only_authoritative_results() {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().expect("credential directory");
-        let token_file = dir.path().join("token");
-        tokio::fs::write(&token_file, "reviewer\n")
-            .await
-            .expect("credential");
-        let allowed = "system:serviceaccount:obsr:api";
-        let verifier = TokenReviewVerifier::with_client(
-            Client::new(),
-            TokenReviewOptions::new(
-                server.uri().parse().expect("test origin"),
-                dir.path().join("ca"),
-                token_file.clone(),
-                "obsr-storage".into(),
-                HashSet::from([allowed.into()]),
-                Duration::from_secs(20),
-            ),
-        );
+        let verifier = verifier(&server, &dir, Limits::DEFAULT).await;
         for (token, audience, user, outcome) in [
-            ("valid", "obsr-storage", allowed, Ok(())),
+            ("valid", "obsr-storage", ALLOWED, Ok(())),
             (
                 "wrong-audience",
                 "other",
-                allowed,
+                ALLOWED,
                 Err(AuthError::InvalidToken),
             ),
             (
@@ -349,16 +424,16 @@ mod tests {
             ),
         ] {
             Mock::given(matchers::method("POST"))
-                .and(matchers::path("/apis/authentication.k8s.io/v1/tokenreviews"))
+                .and(matchers::path(
+                    "/apis/authentication.k8s.io/v1/tokenreviews",
+                ))
                 .and(matchers::header("authorization", "Bearer reviewer"))
                 .and(matchers::body_json(json!({
                     "apiVersion": "authentication.k8s.io/v1",
                     "kind": "TokenReview",
                     "spec": {"token": token, "audiences": ["obsr-storage"]},
                 })))
-                .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-                    "status": {"authenticated": true, "audiences": [audience], "user": {"username": user}},
-                })))
+                .respond_with(reviewed(audience, user))
                 .expect(1)
                 .mount(&server)
                 .await;
@@ -369,7 +444,7 @@ mod tests {
         tokio::fs::write(&next_token, "rotated")
             .await
             .expect("new credential");
-        tokio::fs::rename(next_token, &token_file)
+        tokio::fs::rename(next_token, dir.path().join("token"))
             .await
             .expect("rotate credential");
         Mock::given(matchers::body_json(json!({
@@ -388,5 +463,181 @@ mod tests {
                 Err(AuthError::Unavailable)
             );
         }
+    }
+
+    async fn assert_shared_result(
+        response: ResponseTemplate,
+        outcome: Result<(), AuthError>,
+        retry: bool,
+    ) {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().expect("credential directory");
+        let verifier = verifier(&server, &dir, Limits::DEFAULT).await;
+        Mock::given(matchers::method("POST"))
+            .respond_with(response)
+            .expect(if retry { 2 } else { 1 })
+            .mount(&server)
+            .await;
+
+        // Drive every caller to its first suspension before letting any review finish.
+        let mut burst = std::pin::pin!(join_all((0..64).map(|_| verifier.verify("same-token"))));
+        assert!(poll!(&mut burst).is_pending());
+        for result in burst.await {
+            assert_eq!(result, outcome);
+        }
+        assert!(
+            verifier
+                .inner
+                .state
+                .lock()
+                .expect("review state")
+                .flights
+                .is_empty()
+        );
+        if retry {
+            assert_eq!(verifier.verify("same-token").await, outcome);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_first_use_reviews_a_token_once() {
+        assert_shared_result(reviewed("obsr-storage", ALLOWED), Ok(()), false).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_rejections_share_one_review() {
+        assert_shared_result(
+            reviewed("other", ALLOWED),
+            Err(AuthError::InvalidToken),
+            false,
+        )
+        .await;
+        assert_shared_result(
+            reviewed("obsr-storage", "other"),
+            Err(AuthError::Forbidden),
+            false,
+        )
+        .await;
+        assert_shared_result(
+            ResponseTemplate::new(503),
+            Err(AuthError::Unavailable),
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn distinct_tokens_queue_for_permits() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().expect("credential directory");
+        let verifier = verifier(
+            &server,
+            &dir,
+            Limits {
+                max_in_flight: 2,
+                permit_wait: Duration::from_secs(1),
+                ..Limits::DEFAULT
+            },
+        )
+        .await;
+        Mock::given(matchers::method("POST"))
+            .respond_with(reviewed("obsr-storage", ALLOWED))
+            .expect(6)
+            .mount(&server)
+            .await;
+        for result in
+            join_all(["a", "b", "c", "d", "e", "f"].map(|token| verifier.verify(token))).await
+        {
+            assert_eq!(result, Ok(()));
+        }
+    }
+
+    #[tokio::test]
+    async fn permit_wait_timeout_is_unavailable_and_uncached() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().expect("credential directory");
+        let verifier = verifier(
+            &server,
+            &dir,
+            Limits {
+                max_in_flight: 1,
+                permit_wait: Duration::from_millis(50),
+                ..Limits::DEFAULT
+            },
+        )
+        .await;
+        Mock::given(matchers::method("POST"))
+            .respond_with(reviewed("obsr-storage", ALLOWED))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let mut first = verifier.verify("a");
+        assert!(poll!(&mut first).is_pending());
+        // The first review holds the only permit but won't advance while unpolled.
+        assert_eq!(verifier.verify("b").await, Err(AuthError::Unavailable));
+        assert_eq!(first.await, Ok(()));
+        assert_eq!(verifier.verify("b").await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn cancelled_initializer_hands_off_to_a_waiter() {
+        for already_waiting in [false, true] {
+            let server = MockServer::start().await;
+            let dir = tempfile::tempdir().expect("credential directory");
+            let verifier = verifier(&server, &dir, Limits::DEFAULT).await;
+            let received = Arc::new(Notify::new());
+            let mock_received = Arc::clone(&received);
+            Mock::given(matchers::method("POST"))
+                .respond_with(move |_: &wiremock::Request| {
+                    mock_received.notify_one();
+                    reviewed("obsr-storage", ALLOWED).set_delay(Duration::from_millis(200))
+                })
+                .expect(2)
+                .mount(&server)
+                .await;
+
+            let mut first = verifier.verify("same-token");
+            tokio::select! {
+                biased;
+                () = received.notified() => {}
+                result = &mut first => panic!("first review completed before cancellation: {result:?}"),
+            }
+            let mut second = verifier.verify("same-token");
+            if already_waiting {
+                assert!(poll!(&mut second).is_pending());
+            }
+            drop(first);
+            assert_eq!(second.await, Ok(()));
+            assert!(
+                verifier
+                    .inner
+                    .state
+                    .lock()
+                    .expect("review state")
+                    .flights
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn deadline_bounds_waiting() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().expect("credential directory");
+        let verifier = verifier(
+            &server,
+            &dir,
+            Limits {
+                deadline: Duration::from_millis(100),
+                ..Limits::DEFAULT
+            },
+        )
+        .await;
+        Mock::given(matchers::method("POST"))
+            .respond_with(reviewed("obsr-storage", ALLOWED).set_delay(Duration::from_secs(1)))
+            .mount(&server)
+            .await;
+        assert_eq!(verifier.verify("slow").await, Err(AuthError::Unavailable));
     }
 }
