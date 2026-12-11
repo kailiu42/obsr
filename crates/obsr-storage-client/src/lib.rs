@@ -1,6 +1,19 @@
-//! Domain: `obsr-backend-core`.
-//!
-//! Owns the shared sharded storage and signing clients used by backend roles,
-//! `obsr-service-runner`, and `obsr-worker`.
+//! Shard-aware clients and shared types for the `obsr.storage.v1` HTTP protocol.
 //!
 //! RFC-0001 §§4, 6, 10.
+
+mod client;
+mod credentials;
+pub mod routes;
+mod routing;
+#[cfg(feature = "server")]
+pub mod server;
+pub mod v1;
+
+pub use client::{ClientError, HttpError, StorageClient};
+pub use credentials::{ServiceToken, ServiceTokenError};
+pub use routing::{
+    CatalogError, CatalogFuture, ProjectPlacement, RoutingError, RoutingOptions, ShardCatalog,
+    ShardRouter,
+};
+pub use v1::{BlobInfo, ShardDescription, ShardEndpoint, ShardId, ShardKind};

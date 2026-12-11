@@ -1,0 +1,277 @@
+use std::{
+    fmt,
+    fs::File,
+    io::{Read, Write},
+    os::fd::OwnedFd,
+    time::SystemTime,
+};
+
+use bytes::Bytes;
+use md5::{Digest, Md5};
+use rustix::{
+    fs::{self, AtFlags, FileType, RenameFlags},
+    io::Errno,
+};
+use sha2::Sha256;
+
+use crate::{
+    StoreError, Volume, VolumePath,
+    volume::{StageEntry, StageKind, blocking, check_destination, new_file, open_regular},
+};
+
+/// Sizes and checksums of the object bytes accepted by a writer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObjectInfo {
+    /// MD5 for OBS-compatible filenames.
+    pub md5: [u8; 16],
+    /// SHA-256 for content verification.
+    pub sha256: [u8; 32],
+    /// Logical object size in bytes.
+    pub size: u64,
+}
+
+/// Result of committing a content-addressed object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteOutcome {
+    /// The object was published at a previously unused address.
+    Created,
+    /// An identical object already occupied the address; its age was renewed.
+    Deduplicated,
+}
+
+/// An unpublished object with incremental checksums and automatic staging cleanup.
+pub struct ObjectWriter {
+    staged: Option<StagedFile>,
+    md5: Md5,
+    sha256: Sha256,
+    size: u64,
+}
+
+struct StagedFile {
+    file: File,
+    entry: StageEntry,
+}
+
+impl Volume {
+    /// Creates a staging file for a new object.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the configured free-space reserve cannot be met or staging cannot be opened.
+    pub async fn writer(&self) -> Result<ObjectWriter, StoreError> {
+        let volume = self.clone();
+        blocking(move || {
+            let name = volume.next_stage_name();
+            let file = {
+                let _space = (volume.0.options.reserve_free_bytes > 0)
+                    .then(|| volume.0.space.lock().expect("volume space mutex poisoned"));
+                volume.check_free_space(0, 0)?;
+                new_file(&volume.0.stage, &name)?
+            };
+            let entry = StageEntry::new(volume, name, StageKind::File);
+            Ok(ObjectWriter {
+                staged: Some(StagedFile { file, entry }),
+                md5: Md5::new(),
+                sha256: Sha256::new(),
+                size: 0,
+            })
+        })
+        .await
+    }
+}
+
+impl ObjectWriter {
+    /// Writes borrowed bytes and updates the size and both checksums.
+    ///
+    /// # Errors
+    ///
+    /// A quota or I/O error aborts the staged write. Cancelling an in-flight
+    /// write also makes the writer unpublishable.
+    pub async fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
+        let size = self.next_size(bytes.len())?;
+        if !bytes.is_empty() {
+            self.append(Bytes::copy_from_slice(bytes), size).await?;
+        }
+        Ok(())
+    }
+
+    /// Writes an owned chunk without copying its contents.
+    ///
+    /// # Errors
+    ///
+    /// The same write, quota and cancellation rules as [`Self::write_chunk`] apply.
+    pub async fn write_bytes(&mut self, bytes: Bytes) -> Result<(), StoreError> {
+        let size = self.next_size(bytes.len())?;
+        if !bytes.is_empty() {
+            self.append(bytes, size).await?;
+        }
+        Ok(())
+    }
+
+    fn next_size(&mut self, length: usize) -> Result<u64, StoreError> {
+        let stage = self.staged.as_ref().ok_or(StoreError::IncompleteWrite)?;
+        let max = stage.entry.volume.0.options.max_object_bytes;
+        let size = self
+            .size
+            .checked_add(length as u64)
+            .filter(|size| max.is_none_or(|max| *size <= max));
+        if let Some(size) = size {
+            Ok(size)
+        } else {
+            self.staged = None;
+            Err(StoreError::ObjectTooLarge)
+        }
+    }
+
+    async fn append(&mut self, bytes: Bytes, size: u64) -> Result<(), StoreError> {
+        // If the caller cancels, the worker still owns the staging file. It
+        // will unlink it when it stops; the caller cannot publish partial data.
+        let mut staged = self.staged.take().ok_or(StoreError::IncompleteWrite)?;
+        let offset = self.size;
+        let (staged, bytes) = blocking(move || {
+            let volume = &staged.entry.volume;
+            {
+                let _space = (volume.0.options.reserve_free_bytes > 0)
+                    .then(|| volume.0.space.lock().expect("volume space mutex poisoned"));
+                volume.check_free_space(offset, size - offset)?;
+                staged.file.write_all(&bytes)?;
+            }
+            Ok((staged, bytes))
+        })
+        .await?;
+        self.md5.update(&bytes);
+        self.sha256.update(&bytes);
+        self.size = size;
+        self.staged = Some(staged);
+        Ok(())
+    }
+
+    /// Returns checksums and size for the bytes successfully written so far.
+    pub fn info(&self) -> ObjectInfo {
+        ObjectInfo {
+            md5: self.md5.clone().finalize().into(),
+            sha256: self.sha256.clone().finalize().into(),
+            size: self.size,
+        }
+    }
+
+    /// Durably replaces a regular file, without changing the inode held by existing readers.
+    ///
+    /// # Errors
+    ///
+    /// Fails on an incomplete upload, unexpected path type or filesystem error.
+    /// Once publication starts, cancelling the future does not stop the atomic operation.
+    pub async fn commit_replace(self, path: &VolumePath) -> Result<(), StoreError> {
+        let mut staged = self.staged.ok_or(StoreError::IncompleteWrite)?;
+        let locks = staged.entry.volume.lock_path(path).await;
+        let path = path.clone();
+        blocking(move || {
+            let _locks = locks;
+            let volume = &staged.entry.volume;
+            let parent = volume.ensure_parent(&path)?;
+            let name = path.split_parent().1;
+            check_destination(&parent, name, volume.0.device, FileType::RegularFile)?;
+            refresh(&staged.file)?;
+            staged.entry.publish(&parent, name, RenameFlags::empty())
+        })
+        .await
+    }
+
+    /// Publishes an object as `<md5>-<name>`, never overwriting an existing address.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the upload was aborted, the name is invalid, the existing
+    /// content differs, or the volume cannot finish the operation. Once
+    /// publication starts, cancelling the future does not stop it.
+    pub async fn commit_content_addressed(
+        self,
+        dir: &VolumePath,
+        name: &str,
+    ) -> Result<WriteOutcome, StoreError> {
+        let Self {
+            staged,
+            md5,
+            sha256,
+            size,
+        } = self;
+        let staged = staged.ok_or(StoreError::IncompleteWrite)?;
+        let info = ObjectInfo {
+            md5: md5.finalize().into(),
+            sha256: sha256.finalize().into(),
+            size,
+        };
+        let path = dir.content_addressed(info.md5, name)?;
+        let locks = staged.entry.volume.lock_path(&path).await;
+        blocking(move || {
+            let _locks = locks;
+            let parent = staged.entry.volume.ensure_parent(&path)?;
+            let name = path.split_parent().1;
+            publish_content_address(&staged, &parent, name, info)
+        })
+        .await
+    }
+}
+
+impl fmt::Debug for ObjectWriter {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_struct("ObjectWriter")
+            .field("size", &self.size)
+            .field("active", &self.staged.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+fn publish_content_address(
+    staged: &StagedFile,
+    parent: &OwnedFd,
+    name: &str,
+    info: ObjectInfo,
+) -> Result<WriteOutcome, StoreError> {
+    let volume = &staged.entry.volume;
+    let existing = match open_regular(parent, name, volume.0.device) {
+        Ok(existing) => existing,
+        Err(StoreError::NotFound) => {
+            refresh(&staged.file)?;
+            match fs::linkat(
+                &volume.0.stage,
+                &staged.entry.name,
+                parent,
+                name,
+                AtFlags::empty(),
+            ) {
+                Ok(()) => {
+                    fs::fsync(parent)?;
+                    return Ok(WriteOutcome::Created);
+                }
+                Err(Errno::EXIST) => open_regular(parent, name, volume.0.device)?,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    if existing.metadata()?.len() != info.size || hash_existing(&existing)? != info.sha256 {
+        return Err(StoreError::Collision);
+    }
+    refresh(&existing)?;
+    fs::fsync(parent)?;
+    Ok(WriteOutcome::Deduplicated)
+}
+
+fn refresh(file: &File) -> Result<(), StoreError> {
+    file.set_modified(SystemTime::now())?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn hash_existing(mut file: &File) -> Result<[u8; 32], StoreError> {
+    let mut sha256 = Sha256::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            return Ok(sha256.finalize().into());
+        }
+        sha256.update(&buffer[..n]);
+    }
+}
