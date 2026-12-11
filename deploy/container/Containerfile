@@ -1,0 +1,74 @@
+# syntax=docker/dockerfile:1
+
+# Update these two BCI indexes together so the build and runtime glibc agree.
+ARG BCI_BASE=registry.suse.com/bci/bci-base:16.1@sha256:ecc6c60b50fb5a18fa939de4360f0e70750abd48f2755dc64df6718761e59766
+ARG BCI_MICRO=registry.suse.com/bci/bci-micro:16.1
+ARG BCI_MICRO_DIGEST=sha256:19585a0ead0982c591cc7d2e65f221789a9df59b00773f927e49c1475f9d5537
+
+FROM ${BCI_MICRO}@${BCI_MICRO_DIGEST} AS micro
+
+FROM ${BCI_BASE} AS builder
+RUN zypper --non-interactive install --no-recommends --download-as-needed \
+      rustup gcc gcc-c++ cmake libclang13 zlib-devel xz-devel libzstd-devel \
+    && zypper clean --all
+ENV PATH="/root/.cargo/bin:${PATH}" \
+    SQLX_OFFLINE=true
+WORKDIR /src
+COPY rust-toolchain.toml .
+RUN rustup toolchain install
+
+FROM builder AS binaries
+ARG TARGETARCH
+COPY . .
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo build --release --locked -p obsr-admin -p obsr-backend-server -p obsr-api \
+    && install -Dm755 -t /out target/release/obsr-admin target/release/obsr-backend target/release/obsr-api
+
+FROM builder AS licenses
+ARG TARGETARCH
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry \
+    cargo install --locked cargo-about --version 0.9.3 --features cli
+COPY . .
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry \
+    install -Dm644 LICENSE /out/GPL-2.0.txt \
+    && install -m644 deploy/container/licenses/GPL-3.0.txt /out/ \
+    && cargo about generate --workspace --locked --fail --config deploy/container/about.toml \
+         --output-file /out/THIRD-PARTY-LICENSES.html deploy/container/about.hbs \
+    && if [ -f crates/obsr-solv-sys/libsolv/LICENSE.BSD ]; then \
+         install -m644 crates/obsr-solv-sys/libsolv/LICENSE.BSD /out/libsolv-LICENSE.BSD; \
+       fi
+
+FROM ${BCI_BASE} AS rootfs
+COPY --from=micro / /target/
+RUN zypper --non-interactive install --no-recommends findutils \
+    && zypper --non-interactive --installroot /target install --no-recommends \
+      libgcc_s1 libz1 liblzma5 libzstd1 \
+    && zypper --installroot /target clean --all \
+    && printf '%s\n' 'obsr:x:10001:10001:OBSR:/nonexistent:/sbin/nologin' >> /target/etc/passwd \
+    && printf '%s\n' 'obsr:x:10001:' >> /target/etc/group \
+    && find /target -type f -perm /6000 -exec chmod a-s {} +
+COPY --from=licenses /out/ /target/usr/share/licenses/obsr/
+
+FROM scratch AS runtime
+ARG BCI_MICRO
+ARG BCI_MICRO_DIGEST
+LABEL org.opencontainers.image.source="https://github.com/kailiu42/obsr" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later" \
+      org.opencontainers.image.base.name="${BCI_MICRO}" \
+      org.opencontainers.image.base.digest="${BCI_MICRO_DIGEST}"
+COPY --from=rootfs /target/ /
+ENV HOME=/nonexistent PATH=/usr/bin:/bin
+USER 10001:10001
+
+FROM runtime AS admin
+COPY --from=binaries /out/obsr-admin /usr/bin/
+ENTRYPOINT ["/usr/bin/obsr-admin"]
+
+FROM runtime AS backend
+COPY --from=binaries /out/obsr-backend /usr/bin/
+ENTRYPOINT ["/usr/bin/obsr-backend"]
+
+FROM runtime AS api
+COPY --from=binaries /out/obsr-api /usr/bin/
+ENTRYPOINT ["/usr/bin/obsr-api"]

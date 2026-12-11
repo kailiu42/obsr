@@ -1,0 +1,271 @@
+name: Images
+
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DOCKER_BUILD_SUMMARY: 'false'
+
+jobs:
+  smoke:
+    name: Smoke test (${{ matrix.target }}, amd64)
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [admin, backend, api]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-image
+        with:
+          target: ${{ matrix.target }}
+          arch: amd64
+          version: sha-${{ github.sha }}
+
+  prepare:
+    name: Validate publication ref
+    if: github.event_name == 'push' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      namespace: ${{ steps.ref.outputs.namespace }}
+      tag: ${{ steps.ref.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: github.ref_type == 'tag'
+        with:
+          persist-credentials: false
+      - name: Determine image tag
+        id: ref
+        shell: bash
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/main)
+              tag="sha-$GITHUB_SHA"
+              ;;
+            refs/tags/*)
+              number='(0|[1-9][0-9]*)'
+              if [[ ! "$GITHUB_REF_NAME" =~ ^v$number\.$number\.$number$ ]]; then
+                echo '::error::Release tag must be vMAJOR.MINOR.PATCH without leading zeros.'
+                exit 1
+              fi
+              tag=${GITHUB_REF_NAME#v}
+              chart_version=$(yq -e '.appVersion' deploy/helm/obsr/Chart.yaml)
+              workspace_version=$(python3 - <<'PY'
+          import tomllib
+
+          with open("Cargo.toml", "rb") as manifest:
+              print(tomllib.load(manifest)["workspace"]["package"]["version"])
+          PY
+              )
+              if ! [[ "$tag" == "$chart_version" && "$tag" == "$workspace_version" ]]; then
+                echo '::error::Release version must match Chart appVersion and the Cargo workspace version.'
+                exit 1
+              fi
+              ;;
+            *)
+              echo '::error::Unexpected publication ref.'
+              exit 1
+              ;;
+          esac
+          printf 'namespace=%s\ntag=%s\n' "${GITHUB_REPOSITORY_OWNER,,}" "$tag" >> "$GITHUB_OUTPUT"
+      - name: Require all release tags to be unused
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          NAMESPACE: ${{ steps.ref.outputs.namespace }}
+          TAG: ${{ steps.ref.outputs.tag }}
+        run: |
+          existing=$(bash deploy/container/check-image-tags.sh "$NAMESPACE" "$TAG")
+          if [[ -n "$existing" ]]; then
+            printf '::error::Release %s already exists in GHCR; refusing to overwrite it.\n%s\n' "$TAG" "$existing"
+            exit 1
+          fi
+
+  publish:
+    name: Publish by digest (${{ matrix.target }}, ${{ matrix.native.arch }})
+    needs: prepare
+    runs-on: ${{ matrix.native.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [admin, backend, api]
+        native:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/build-image
+        id: image
+        with:
+          target: ${{ matrix.target }}
+          arch: ${{ matrix.native.arch }}
+          version: ${{ needs.prepare.outputs.tag }}
+          registry-image: ghcr.io/${{ needs.prepare.outputs.namespace }}/obsr-${{ matrix.target }}
+          registry-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Save platform index digest
+        shell: bash
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo '::error::Platform build did not return a valid digest.'
+            exit 1
+          fi
+          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digest"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: digest-${{ matrix.target }}-${{ matrix.native.arch }}
+          path: ${{ runner.temp }}/digest
+          if-no-files-found: error
+          overwrite: true
+
+  merge:
+    name: Publish multi-platform OCI indexes
+    needs: [prepare, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      NAMESPACE: ${{ needs.prepare.outputs.namespace }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: digest-*
+          path: ${{ runner.temp }}/image-digests
+      - name: Check registry tags before publishing
+        shell: bash
+        env:
+          # Main can bootstrap GHCR packages whose default visibility is private.
+          GHCR_TOKEN: ${{ github.ref_type == 'branch' && secrets.GITHUB_TOKEN || '' }}
+        run: |
+          existing=$(bash deploy/container/check-image-tags.sh "$NAMESPACE" "$TAG")
+          if [[ "$GITHUB_REF_TYPE" == tag && -n "$existing" ]]; then
+            printf '::error::Release %s already exists in GHCR; refusing to overwrite it.\n%s\n' "$TAG" "$existing"
+            exit 1
+          fi
+          printf '%s\n' "$existing" > "$RUNNER_TEMP/existing-image-tags"
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Validate indexes and publish tags
+        shell: bash
+        run: |
+          targets=(admin backend api)
+          declare -A descriptions=(
+            [admin]='OBSR administration and database migrations'
+            [backend]='OBSR backend server'
+            [api]='OBSR API server'
+          )
+          declare -A amd64 arm64 existing
+          while read -r target digest; do
+            if [[ -n "$target" ]]; then
+              existing[$target]=$digest
+            fi
+          done < "$RUNNER_TEMP/existing-image-tags"
+
+          read_digest() {
+            local file=$1 digest
+            digest=$(<"$file") || return
+            if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              echo "::error::Invalid platform digest in $file" >&2
+              return 1
+            fi
+            printf '%s' "$digest"
+          }
+
+          create_index() {
+            local target=$1 image="ghcr.io/$NAMESPACE/obsr-$1"
+            shift
+            docker buildx imagetools create \
+              --annotation "index:org.opencontainers.image.description=${descriptions[$target]}" \
+              "$@" "$image@${amd64[$target]}" "$image@${arm64[$target]}"
+          }
+
+          verify_index() {
+            jq -e --arg description "$1" '
+              def attestation:
+                .annotations["vnd.docker.reference.type"] == "attestation-manifest";
+              [.manifests[] | select(attestation | not)] as $images |
+              [.manifests[] | select(attestation)] as $attestations |
+              .mediaType == "application/vnd.oci.image.index.v1+json" and
+              .annotations["org.opencontainers.image.description"] == $description and
+              ($images | map(.platform | "\(.os)/\(.architecture)") | sort)
+                == ["linux/amd64", "linux/arm64"] and
+              ($attestations | map(.annotations["vnd.docker.reference.digest"]) | sort)
+                == ($images | map(.digest) | sort)
+            ' > /dev/null
+          }
+
+          # Validate every new index before attaching any deployment tag. Pass
+          # each platform index, not just its runnable manifest, to keep
+          # the attestations attached to their corresponding image.
+          artifacts="$RUNNER_TEMP/image-digests"
+          for target in "${targets[@]}"; do
+            image="ghcr.io/$NAMESPACE/obsr-$target"
+            if [[ -n "${existing[$target]:-}" ]]; then
+              docker buildx imagetools inspect --raw "$image@${existing[$target]}" |
+                verify_index "${descriptions[$target]}"
+            else
+              amd64[$target]=$(read_digest "$artifacts/digest-$target-amd64/digest")
+              arm64[$target]=$(read_digest "$artifacts/digest-$target-arm64/digest")
+              create_index "$target" --dry-run | verify_index "${descriptions[$target]}"
+            fi
+          done
+
+          {
+            printf '### OBSR images\n\n'
+            printf '| Image tag | OCI index digest | Helm digest override | Status |\n'
+            printf '| --- | --- | --- | --- |\n'
+            for target in "${targets[@]}"; do
+              ref="ghcr.io/$NAMESPACE/obsr-$target:$TAG"
+              digest=${existing[$target]:-}
+              status='Already published'
+              if [[ -z "$digest" ]]; then
+                metadata="$RUNNER_TEMP/index-$target.json"
+                create_index "$target" --tag "$ref" --metadata-file "$metadata" >&2
+                digest=$(jq -er '.["containerimage.descriptor"].digest | select(test("^sha256:[a-f0-9]{64}$"))' "$metadata")
+                docker buildx imagetools inspect --raw "ghcr.io/$NAMESPACE/obsr-$target@$digest" |
+                  verify_index "${descriptions[$target]}"
+                status='Published'
+              fi
+              case "$target" in
+                admin) flag="--set-string migrations.image.digest=$digest" ;;
+                backend) flag="--set-string srcstore.image.name=backend --set-string srcstore.image.digest=$digest" ;;
+                api) flag="--set-string api.image.digest=$digest" ;;
+              esac
+              printf '| %s | %s | %s | %s |\n' "\`$ref\`" "\`$digest\`" "\`$flag\`" "$status"
+            done
+            printf '\nThe srcstore and API flags are examples for those components.\n'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,20 @@
+*
+!Cargo.*
+!rust-toolchain.toml
+!LICENSE
+!.cargo/
+!.cargo/**
+!crates/
+!crates/**
+!xtask/
+!xtask/**
+!deploy/
+deploy/*
+!deploy/container/
+!deploy/container/**
+deploy/container/*.md
+deploy/container/*.sh
+# Include the workspace's prepared query metadata once it is present.
+!.sqlx/
+!.sqlx/**
+**/target

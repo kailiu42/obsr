@@ -173,6 +173,7 @@
       "properties": {
         "name": { "type": "string", "pattern": "^[a-z0-9]+([._-][a-z0-9]+)*$" },
         "tag": { "type": "string", "pattern": "^[\\w][\\w.-]{0,127}$" },
+        "digest": { "type": "string", "pattern": "^sha256:[a-f0-9]{64}$" },
         "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
       }
     },

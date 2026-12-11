@@ -1,0 +1,58 @@
+# OBSR service images
+
+Build from the repository root with Docker Buildx or Podman:
+
+```sh
+tag=dev-$(git rev-parse --short=12 HEAD)
+for target in admin backend api; do
+  image=ghcr.io/kailiu42/obsr-$target:$tag
+  docker buildx build --load -f deploy/container/Containerfile \
+    --target "$target" -t "$image" .
+  deploy/container/smoke.sh docker "$image" "obsr-$target"
+done
+
+podman build -f deploy/container/Containerfile --target admin \
+  -t "localhost/obsr-admin:$tag" .
+deploy/container/smoke.sh podman "localhost/obsr-admin:$tag" obsr-admin
+```
+
+To load the Docker-built admin image and exercise the migration Job in a
+restricted namespace, follow the [kind setup](../kind/README.md), then run:
+
+```sh
+deploy/kind/obsr-kind.sh load-image "ghcr.io/kailiu42/obsr-admin:$tag"
+deploy/kind/obsr-kind.sh image-smoke "ghcr.io/kailiu42/obsr-admin:$tag"
+```
+
+## Image contract
+
+- Image names follow their binaries: `obsr-admin`, `obsr-backend`, and
+  `obsr-api`. Entrypoints are `/usr/bin/obsr-<name>` with no default arguments.
+  The migrate hook uses `admin`; backend role templates pass
+  `imageName: backend` to the chart's image helper.
+- Images declare numeric `USER 10001:10001` and contain no setuid files.
+  They support a read-only root filesystem and dropped capabilities. Mount
+  an `emptyDir` at `/tmp` in the workload if it requires temporary writes.
+- The chart mounts configuration at `/etc/obsr/<component>.yaml`,
+  credentials at `/etc/obsr/secrets/<name>/<key>`, and CA bundles at
+  `/etc/obsr/ca/ca.crt`. None are baked into the image.
+- Software licenses and third-party notices are in `/usr/share/licenses/obsr`.
+  Update the pinned `bci-base` and `bci-micro` indexes together.
+
+To add an image, include its binary in the build and add a final target named
+after the binary suffix. Add the target to the image workflow and smoke-test it.
+Install any component-specific runtime tools only in the image that uses them.
+
+## GHCR publication
+
+PRs and manual workflow runs build and smoke-test without pushing. A push
+to `main` publishes `ghcr.io/kailiu42/obsr-<name>:sha-<40-character-commit>`.
+A `vX.Y.Z` Git tag publishes `:X.Y.Z` when the Cargo and chart application
+versions agree and none of the version tags already exists. There is no `latest`.
+Each published index includes Linux amd64 and arm64 images, with SBOM and
+build provenance. The workflow summary records the digest for deployment
+with the [chart's image settings](../helm/obsr/README.md).
+
+After the first `main` publish, the repository owner must make the three GHCR
+packages public if they were created private. This enables anonymous pulls and
+the release workflow's check for existing version tags.
