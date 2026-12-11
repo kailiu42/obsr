@@ -44,7 +44,7 @@ pub(super) async fn fetch(
             target.display()
         )));
     }
-    publish(temp, target, mtime)
+    publish(temp, target, mtime, target)
 }
 
 pub(super) fn matches_file(path: &Path, expected: &Checksum) -> io::Result<bool> {
@@ -99,13 +99,22 @@ pub(super) fn publish(
     temp: NamedTempFile,
     target: &Path,
     mtime: Option<u64>,
+    mode_source: &Path,
 ) -> Result<(), WcError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
+        let mode = match mode_source.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => metadata.permissions().mode() & 0o777,
+            Ok(_) => 0o644,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0o644,
+            Err(error) => return Err(error.into()),
+        };
         temp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o644))?;
+            .set_permissions(fs::Permissions::from_mode(mode))?;
     }
+    #[cfg(not(unix))]
+    let _ = mode_source;
     if let Some(mtime) = mtime.filter(|mtime| *mtime != 0) {
         let modified = SystemTime::UNIX_EPOCH
             .checked_add(Duration::from_secs(mtime))
@@ -119,7 +128,7 @@ pub(super) fn publish(
 pub(super) fn copy(from: &Path, to: &Path, mtime: Option<u64>) -> Result<(), WcError> {
     let mut temp = stage(to)?;
     io::copy(&mut File::open(from)?, &mut temp)?;
-    publish(temp, to, mtime)
+    publish(temp, to, mtime, to)
 }
 
 pub(super) fn unlink(path: &Path) -> io::Result<()> {

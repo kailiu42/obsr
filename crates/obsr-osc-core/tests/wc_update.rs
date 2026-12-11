@@ -70,6 +70,39 @@ impl Fixture {
         Self { temp, root }
     }
 
+    fn with_sources(sources: &[(&str, &[u8])]) -> Self {
+        let temp = tempfile::tempdir().expect("working copy directory");
+        let root = temp.path().join("replay");
+        let url = Url::parse("http://localhost").expect("API URL");
+        let wc = checkout::init_package(
+            &root,
+            &url,
+            "osctest",
+            "replay",
+            &CheckoutOptions::default(),
+        )
+        .expect("package init");
+        for &(name, content) in sources {
+            fs::write(root.join(name), content).expect("working file");
+            fs::write(
+                wc.store.sources_get_path(name).expect("pristine path"),
+                content,
+            )
+            .expect("pristine file");
+        }
+        wc.store
+            .set_files_raw(listing(1, sources).as_bytes())
+            .expect("current listing");
+        Self { temp, root }
+    }
+
+    fn pending(&self, manifest: impl AsRef<[u8]>) -> PathBuf {
+        let journal = self.root.join(".osc/_in_update");
+        fs::create_dir(&journal).expect("journal directory");
+        fs::write(journal.join("_files"), manifest).expect("pending manifest");
+        journal
+    }
+
     async fn update(
         &self,
         steps: Vec<ScriptedStep>,
@@ -144,6 +177,40 @@ impl Fixture {
             "{path}"
         );
     }
+
+    #[cfg(unix)]
+    fn set_mode(&self, path: impl AsRef<Path>, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(self.root.join(path), fs::Permissions::from_mode(mode))
+            .expect("set file mode");
+    }
+
+    #[cfg(unix)]
+    fn assert_mode(&self, path: impl AsRef<Path>, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = path.as_ref();
+        let actual = fs::symlink_metadata(self.root.join(path))
+            .expect("file metadata")
+            .permissions()
+            .mode();
+        assert_eq!(actual & 0o7777, mode, "{}", path.display());
+    }
+}
+
+fn listing(revision: u64, sources: &[(&str, &[u8])]) -> String {
+    use std::fmt::Write as _;
+
+    let mut raw = format!("<directory rev=\"{revision}\">");
+    for &(name, content) in sources {
+        write!(raw, r#"<entry name="{name}" md5=""#).expect("directory entry name");
+        for byte in Md5::digest(content) {
+            write!(raw, "{byte:02x}").expect("directory entry checksum");
+        }
+        write!(raw, r#"" size="{}" mtime="1282054323"/>"#, content.len(),)
+            .expect("directory entry");
+    }
+    raw.push_str("</directory>");
+    raw
 }
 
 // Request sequence, progress, and resulting manifests from osc/tests/test_update.py.
@@ -173,6 +240,8 @@ transcript!(new_file, "simple", Some("2"), None, false, [
     "/source/osctest/simple/_meta" => META,
 ], "testUpdateNewFile_files", "A    upstream_added\nAt revision 2.\n", |f: &Fixture| {
     f.assert_file("upstream_added", &fixture("testUpdateNewFile_upstream_added"));
+    #[cfg(unix)]
+    f.assert_mode("upstream_added", 0o644);
 });
 
 #[tokio::test]
@@ -277,6 +346,8 @@ transcript!(restore_from_pristine, "restore", None, None, false, [
     "/source/osctest/restore/_meta" => META,
 ], "testUpdateRestore_files", "Restored 'foo'\nAt revision 1.\n", |f: &Fixture| {
     f.assert_file("foo", &fixture("testUpdateRestore_foo"));
+    #[cfg(unix)]
+    f.assert_mode("foo", 0o644);
 });
 
 transcript!(temporary_size_limit, "limitsize", None, Some(50), false, [
@@ -361,10 +432,227 @@ transcript!(resume_after_remote_deletion, "resume_deleted", Some("1"), None, fal
     assert!(!f.root.join(".osc/sources/added").exists());
 });
 
+async fn resume_clean_merge(active: bool) {
+    const BASE: &[u8] = b"top\none\ntwo\nthree\nbottom\n";
+    const MINE: &[u8] = b"local\none\ntwo\nthree\nbottom\n";
+    const THEIRS: &[u8] = b"top\none\ntwo\nthree\nupstream\n";
+    const MERGED: &[u8] = b"local\none\ntwo\nthree\nupstream\n";
+    let f = Fixture::with_sources(&[("script", BASE)]);
+    let target = listing(2, &[("script", THEIRS)]);
+    let journal = f.pending(&target);
+    fs::write(f.root.join("script"), MERGED).expect("interrupted working result");
+    fs::write(f.root.join("script.mine"), MINE).expect("mine");
+    fs::write(f.root.join("script.new"), THEIRS).expect("theirs");
+    let mut steps = Vec::new();
+    if active {
+        fs::write(journal.join("script"), MINE).expect("original contents");
+        #[cfg(unix)]
+        f.set_mode(".osc/_in_update/script", 0o751);
+        steps.push(ScriptedStep::new(
+            "GET",
+            "/source/osctest/replay/script?rev=2",
+            200,
+            THEIRS,
+        ));
+    } else {
+        #[cfg(unix)]
+        f.set_mode("script", 0o751);
+        // Preserve a post-crash edit too: committed recovery should not run diff3.
+        fs::write(
+            f.root.join("script"),
+            b"local\none\ntwo\nthree\npost-crash\n",
+        )
+        .expect("edit after merge commit");
+    }
+    steps.extend([
+        get("/source/osctest/replay/_meta", META),
+        ScriptedStep::new("GET", "/source/osctest/replay?rev=2", 200, target),
+        get("/source/osctest/replay/_meta", META),
+    ]);
+    let (result, output) = f.update(steps, Some("2"), None, false).await;
+    result.expect("resume merge");
+    assert!(
+        output.starts_with("resuming broken update...\n"),
+        "{output}"
+    );
+    assert_eq!(output.contains("warning:"), active, "{output}");
+    assert!(
+        output.ends_with("G    script\nAt revision 2.\nAt revision 2.\n"),
+        "{output}"
+    );
+    f.assert_file(
+        "script",
+        if active {
+            MERGED
+        } else {
+            b"local\none\ntwo\nthree\npost-crash\n"
+        },
+    );
+    f.assert_file(".osc/sources/script", THEIRS);
+    assert_eq!(f.status("script"), FileState::Modified);
+    for path in ["script.mine", "script.new", ".osc/_in_update"] {
+        assert!(!f.root.join(path).exists(), "{path}");
+    }
+    #[cfg(unix)]
+    f.assert_mode("script", 0o751);
+}
+
+#[tokio::test]
+async fn resume_merge_replays_against_old_pristine_with_backup() {
+    resume_clean_merge(true).await;
+}
+
+#[tokio::test]
+async fn resume_committed_clean_merge_updates_old_pristine_without_remerging() {
+    resume_clean_merge(false).await;
+}
+
+async fn resume_conflict(active: bool) {
+    let f = Fixture::new("conflict");
+    let journal = f.pending(fixture("testUpdateConflict_files"));
+    let mine = fixture("osctest/conflict/merge");
+    let theirs = fixture("testUpdateConflict_merge");
+    let committed = b"<<<<<<< ./merge.mine\nlocal\n=======\nremote\n>>>>>>> ./merge.new\n";
+    fs::write(f.root.join("merge"), committed).expect("interrupted conflict result");
+    fs::write(f.root.join("merge.mine"), &mine).expect("mine");
+    fs::write(f.root.join("merge.new"), &theirs).expect("theirs");
+    fs::write(
+        f.root.join(".osc/_in_conflict"),
+        if active {
+            b"merge\nmerge\n".as_slice()
+        } else {
+            b"merge\n"
+        },
+    )
+    .expect("conflict list");
+    let mut steps = Vec::new();
+    if active {
+        fs::write(journal.join("merge"), &mine).expect("merge backup");
+        steps.push(get(
+            "/source/osctest/conflict/merge?rev=2",
+            "testUpdateConflict_merge",
+        ));
+    }
+    steps.extend([
+        get("/source/osctest/conflict/_meta", META),
+        get("/source/osctest/conflict?rev=2", "testUpdateConflict_files"),
+        get(
+            "/source/osctest/conflict/merge?rev=2",
+            "testUpdateConflict_merge",
+        ),
+        get("/source/osctest/conflict/_meta", META),
+    ]);
+    let (result, output) = f.update(steps, Some("2"), None, false).await;
+    result.expect("resume conflict");
+    assert!(output.contains("C    merge\n"), "{output}");
+    assert_eq!(output.contains("warning:"), active, "{output}");
+    f.assert_file(".osc/_in_conflict", b"merge\n");
+    f.assert_file("merge.mine", &mine);
+    f.assert_file("merge.new", &theirs);
+    if active {
+        let merged = fs::read_to_string(f.root.join("merge")).expect("replayed diff3 result");
+        assert!(merged.contains("<<<<<<< ./merge.mine"), "{merged}");
+        assert!(merged.contains(">>>>>>> ./merge.new"), "{merged}");
+        assert_ne!(merged.as_bytes(), committed);
+    } else {
+        f.assert_file("merge", committed);
+    }
+    assert_eq!(f.status("merge"), FileState::Conflict);
+    f.list_equals("testUpdateConflict_files");
+}
+
+#[tokio::test]
+async fn resume_conflict_with_active_backup_replays_and_deduplicates() {
+    resume_conflict(true).await;
+}
+
+#[tokio::test]
+async fn resume_committed_conflict_updates_old_pristine_without_remerging() {
+    resume_conflict(false).await;
+}
+
+#[tokio::test]
+async fn resume_recognizes_source_backups_before_legacy_copy_suffix() {
+    let sources: &[(&str, &[u8])] = &[
+        ("foo", b"stem\n"),
+        ("foo.copy", b"pristine\n"),
+        ("_files", b"tracked\n"),
+    ];
+    for (name, backup) in [("foo.copy", "foo.copy"), ("_files", ".files-update.copy")] {
+        let f = Fixture::with_sources(sources);
+        let target = listing(2, sources);
+        let journal = f.pending(&target);
+        fs::remove_file(f.root.join(name)).expect("interrupted working file removed");
+        fs::write(journal.join(backup), b"local edits\n").expect("source backup");
+        let (result, _) = f
+            .update(
+                vec![
+                    get("/source/osctest/replay/_meta", META),
+                    ScriptedStep::new("GET", "/source/osctest/replay?rev=2", 200, target),
+                    get("/source/osctest/replay/_meta", META),
+                ],
+                Some("2"),
+                None,
+                false,
+            )
+            .await;
+        result.expect("resume backed up source");
+        f.assert_file(name, b"local edits\n");
+        assert_eq!(f.status(name), FileState::Modified);
+        assert!(!journal.exists());
+    }
+}
+
+#[tokio::test]
+async fn update_discards_interrupted_backup_temps_on_start_and_resume() {
+    for resume in [false, true] {
+        let f = Fixture::new("simple");
+        PackageWc::open(&f.root).expect("migrate fixture before simulating Rust interruption");
+        let mut steps = Vec::new();
+        if resume {
+            let journal = f.pending(fixture("testUpdateNoChanges_files"));
+            fs::write(journal.join("foo.copy"), b"partial legacy backup")
+                .expect("stale Python temp");
+            steps.push(get("/source/osctest/simple/_meta", META));
+        }
+        let temp = f.root.join(".osc/.in_update-partial");
+        fs::write(&temp, b"partial Rust backup").expect("stale Rust temp");
+        steps.extend([
+            get("/source/osctest/simple?rev=1", "testUpdateNoChanges_files"),
+            get("/source/osctest/simple/_meta", META),
+        ]);
+        let (result, _) = f.update(steps, Some("1"), None, false).await;
+        result.expect("ignore partial backups");
+        f.assert_file("foo", &fixture("osctest/simple/foo"));
+        f.list_equals("testUpdateNoChanges_files");
+        assert!(!temp.exists());
+    }
+}
+
+#[tokio::test]
+async fn resume_reports_unknown_journal_filename() {
+    let f = Fixture::new("simple");
+    let journal = f.pending(fixture("testUpdateNoChanges_files"));
+    let unknown = journal.join("not-tracked.copy");
+    fs::write(&unknown, b"unknown contents").expect("unexpected backup");
+    let (result, _) = f.update(vec![], Some("1"), None, false).await;
+    let error = result.expect_err("unknown journal entry").to_string();
+    assert!(
+        error.contains("'not-tracked.copy' is not known by meta"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(unknown).expect("unknown entry"),
+        b"unknown contents"
+    );
+}
+
 #[tokio::test]
 async fn md5_mismatch_leaves_both_working_copy_and_pristine_unmodified() {
     let f = Fixture::new("simple");
     let original = fs::read(f.root.join("foo")).expect("original");
+    #[cfg(unix)]
+    f.set_mode("foo", 0o750);
     let (result, output) = f
         .update(
             vec![
@@ -389,6 +677,8 @@ async fn md5_mismatch_leaves_both_working_copy_and_pristine_unmodified() {
     f.assert_file("foo", &original);
     f.assert_file(".osc/sources/foo", &original);
     f.assert_file(".osc/_in_update/foo", &original);
+    #[cfg(unix)]
+    f.assert_mode(".osc/_in_update/foo", 0o750);
     assert!(
         !fs::read_dir(f.root.join(".osc/sources"))
             .expect("sources")
@@ -408,6 +698,7 @@ async fn updated_working_symlink_is_replaced_without_writing_through_it() {
     let target = f.temp.path().join("external");
     let working = f.root.join("foo");
     fs::rename(&working, &target).expect("move initial content outside the checkout");
+    f.set_mode(&target, 0o750);
     let original = fs::read(&target).expect("original");
     symlink(&target, &working).expect("create working symlink");
     let (result, output) = f
@@ -431,8 +722,153 @@ async fn updated_working_symlink_is_replaced_without_writing_through_it() {
     result.expect("replace working symlink");
     assert_eq!(output, "U    foo\nAt revision 2.\n");
     assert!(!working.is_symlink());
-    assert_eq!(fs::read(target).expect("external file"), original);
+    assert_eq!(fs::read(&target).expect("external file"), original);
+    f.assert_mode(&target, 0o750);
     f.assert_file("foo", &fixture("testUpdateUpstreamModifiedFile_foo"));
+    f.assert_mode("foo", 0o644);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn upstream_update_preserves_regular_mode_without_special_bits() {
+    let f = Fixture::new("simple");
+    f.set_mode("foo", 0o6751);
+    let (result, output) = f
+        .update(
+            vec![
+                get(
+                    "/source/osctest/simple?rev=2",
+                    "testUpdateUpstreamModifiedFile_files",
+                ),
+                get(
+                    "/source/osctest/simple/foo?rev=2",
+                    "testUpdateUpstreamModifiedFile_foo",
+                ),
+                get("/source/osctest/simple/_meta", META),
+            ],
+            Some("2"),
+            None,
+            false,
+        )
+        .await;
+    result.expect("update executable");
+    assert_eq!(output, "U    foo\nAt revision 2.\n");
+    f.assert_file("foo", &fixture("testUpdateUpstreamModifiedFile_foo"));
+    f.assert_mode("foo", 0o751);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn binary_merge_preserves_mine_mode_without_special_bits() {
+    let f = Fixture::with_sources(&[("binary", b"old\0")]);
+    let theirs = b"new\0";
+    let target = listing(2, &[("binary", theirs)]);
+    fs::write(f.root.join("binary"), b"mine\0").expect("local binary edits");
+    f.set_mode("binary", 0o4751);
+    let (result, output) = f
+        .update(
+            vec![
+                ScriptedStep::new("GET", "/source/osctest/replay?rev=2", 200, target),
+                ScriptedStep::new("GET", "/source/osctest/replay/binary?rev=2", 200, theirs),
+                get("/source/osctest/replay/_meta", META),
+            ],
+            Some("2"),
+            None,
+            false,
+        )
+        .await;
+    result.expect("binary conflict");
+    assert_eq!(output, "C    binary\nAt revision 2.\n");
+    f.assert_file("binary", theirs);
+    f.assert_file("binary.mine", b"mine\0");
+    f.assert_mode("binary", 0o751);
+}
+
+async fn refused_untracked_project_path(setup: impl FnOnce(&Path), check: impl FnOnce(&Path)) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let server = ScriptedServer::start([
+        ScriptedStep::new(
+            "GET",
+            "/source/project",
+            200,
+            r#"<directory><entry name="existing"/></directory>"#,
+        ),
+        ScriptedStep::new(
+            "GET",
+            "/source/project?view=info&nofilename=1&package=existing",
+            200,
+            r#"<sourceinfolist><sourceinfo package="existing"/></sourceinfolist>"#,
+        ),
+    ])
+    .await;
+    let (client, url) = client(&server, &temp);
+    let remote = Remote::new(&client, &url).expect("remote");
+    let root = temp.path().join("project");
+    let mut general = GeneralOptions::default();
+    general.do_package_tracking = false;
+    general.exclude_glob = vec!["existing".into(), "*.keep".into()];
+    let wc = checkout::init_project(&root, &url, "project", &general).expect("project init");
+    let existing = root.join("existing");
+    setup(&existing);
+    let mtime = |path: &Path| {
+        fs::symlink_metadata(path)
+            .expect("preexisting path")
+            .modified()
+            .expect("modification time")
+    };
+    let before = mtime(&existing);
+    let result = update::update_project(
+        &remote,
+        &url,
+        &wc,
+        &root,
+        &UpdateOptions::default(),
+        &general,
+        |_| {},
+    )
+    .await;
+    let error = result
+        .expect_err("must not check out over existing path")
+        .to_string();
+    assert!(error.contains("PackageExists: project/existing"), "{error}");
+    assert_eq!(mtime(&existing), before);
+    assert!(!existing.join(".osc").exists());
+    check(&existing);
+    server.verify().expect("no package checkout requests");
+}
+
+#[tokio::test]
+async fn non_tracking_project_update_leaves_existing_directory_untouched() {
+    refused_untracked_project_path(
+        |existing| {
+            fs::create_dir(existing).expect("local directory");
+            fs::write(existing.join("content.keep"), b"local content").expect("local file");
+        },
+        |existing| {
+            assert_eq!(
+                fs::read(existing.join("content.keep")).expect("local file"),
+                b"local content"
+            );
+        },
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn non_tracking_project_update_refuses_dangling_symlink() {
+    use std::os::unix::fs::symlink;
+
+    refused_untracked_project_path(
+        |existing| symlink("missing", existing).expect("dangling symlink"),
+        |existing| {
+            assert_eq!(
+                fs::read_link(existing).expect("original symlink"),
+                Path::new("missing")
+            )
+        },
+    )
+    .await;
 }
 
 #[tokio::test]
