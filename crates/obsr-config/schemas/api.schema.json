@@ -1,0 +1,427 @@
+{
+  "$defs": {
+    "ApiOidcConfig": {
+      "additionalProperties": false,
+      "description": "Identity provider settings for the API and Web UI backend.",
+      "properties": {
+        "audiences": {
+          "description": "Accepted token audiences.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "claims": {
+          "$ref": "#/$defs/ClaimsConfig",
+          "default": {
+            "groups": "groups",
+            "login": "preferred_username"
+          },
+          "description": "Identity provider claims used for logins and groups."
+        },
+        "client_logins": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "OBSR logins keyed by OAuth client identifier.",
+          "type": "object"
+        },
+        "clock_skew": {
+          "$ref": "#/$defs/Duration",
+          "description": "Tolerance for clock differences when verifying tokens."
+        },
+        "global_roles": {
+          "$ref": "#/$defs/GlobalRolesConfig",
+          "default": {
+            "admin": [],
+            "moderator": [],
+            "staff": []
+          },
+          "description": "Identity provider group mappings for global roles."
+        },
+        "insecure_allow_http_issuer": {
+          "default": false,
+          "description": "Allow an HTTP issuer in a development environment.",
+          "type": "boolean"
+        },
+        "introspection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IntrospectionConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional fallback for opaque tokens."
+        },
+        "issuer": {
+          "description": "Token issuer URL.",
+          "format": "uri",
+          "type": "string"
+        },
+        "jwks_cache_ttl": {
+          "$ref": "#/$defs/Duration",
+          "description": "Lifetime of cached JSON Web Key Sets."
+        },
+        "web_client": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WebClientConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional confidential client for the Web UI backend."
+        }
+      },
+      "required": [
+        "issuer",
+        "audiences",
+        "clock_skew",
+        "jwks_cache_ttl"
+      ],
+      "type": "object"
+    },
+    "ApiSettings": {
+      "additionalProperties": false,
+      "description": "API server listener settings.",
+      "properties": {
+        "listen": {
+          "default": "0.0.0.0:8080",
+          "description": "Address for the API listener.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ClaimsConfig": {
+      "additionalProperties": false,
+      "description": "Claims used to map an identity provider's user to an OBSR account.",
+      "properties": {
+        "groups": {
+          "default": "groups",
+          "description": "Claim containing identity provider groups.",
+          "type": "string"
+        },
+        "login": {
+          "default": "preferred_username",
+          "description": "Claim containing the OBSR login name.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "DatabaseConfig": {
+      "additionalProperties": false,
+      "description": "PostgreSQL connection and pool settings.",
+      "properties": {
+        "acquire_timeout": {
+          "$ref": "#/$defs/Duration",
+          "description": "Maximum time to acquire a connection from the pool."
+        },
+        "max_connections": {
+          "description": "Maximum number of pool connections.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min_connections": {
+          "description": "Minimum number of pool connections.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "password_file": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Secret"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Password supplied separately from the PostgreSQL URL."
+        },
+        "url": {
+          "description": "PostgreSQL URL without a password.",
+          "format": "uri",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "max_connections",
+        "min_connections",
+        "acquire_timeout"
+      ],
+      "type": "object"
+    },
+    "DomainMode": {
+      "description": "Whether the public API and Web UI use separate domains.",
+      "oneOf": [
+        {
+          "const": "split",
+          "description": "Serve the API and Web UI under distinct hostnames.",
+          "type": "string"
+        },
+        {
+          "const": "single",
+          "description": "Serve the API and Web UI at the same base URL.",
+          "type": "string"
+        }
+      ]
+    },
+    "Duration": {
+      "description": "A configuration duration written with units, for example `30s` or `24h`.",
+      "type": "string"
+    },
+    "GlobalRolesConfig": {
+      "additionalProperties": false,
+      "description": "Identity provider groups that grant each global OBSR role.",
+      "properties": {
+        "admin": {
+          "default": [],
+          "description": "Groups granted the Admin role.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "moderator": {
+          "default": [],
+          "description": "Groups granted the Moderator role.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "staff": {
+          "default": [],
+          "description": "Groups granted the Staff role.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "IntrospectionConfig": {
+      "additionalProperties": false,
+      "description": "Client credentials for the RFC 7662 token introspection fallback.",
+      "properties": {
+        "client_id": {
+          "description": "Introspection client identifier at the identity provider.",
+          "type": "string"
+        },
+        "client_secret_file": {
+          "$ref": "#/$defs/Secret",
+          "description": "Introspection client secret."
+        }
+      },
+      "required": [
+        "client_id",
+        "client_secret_file"
+      ],
+      "type": "object"
+    },
+    "LogConfig": {
+      "additionalProperties": false,
+      "description": "Process-wide logging settings.",
+      "properties": {
+        "filter": {
+          "description": "Explicit log filter; if absent, use the process logging configuration.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "format": {
+          "$ref": "#/$defs/LogFormat",
+          "default": "auto",
+          "description": "Format of tracing events."
+        }
+      },
+      "type": "object"
+    },
+    "LogFormat": {
+      "description": "Output format for tracing events.",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "Use pretty output on a terminal and JSON otherwise.",
+          "type": "string"
+        },
+        {
+          "const": "json",
+          "description": "Write one JSON object per event.",
+          "type": "string"
+        },
+        {
+          "const": "pretty",
+          "description": "Write human-readable output.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProbesConfig": {
+      "additionalProperties": false,
+      "description": "Bind address for health, readiness, and metrics probes.",
+      "properties": {
+        "listen": {
+          "default": "0.0.0.0:9464",
+          "description": "Address for the probe listener.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "PublicConfig": {
+      "additionalProperties": false,
+      "description": "Public addresses for the OBSR API and Web UI.",
+      "properties": {
+        "api_url": {
+          "description": "Public base URL for the API.",
+          "format": "uri",
+          "type": "string"
+        },
+        "domain_mode": {
+          "$ref": "#/$defs/DomainMode",
+          "default": "split",
+          "description": "Public domain arrangement."
+        },
+        "ui_url": {
+          "description": "Public base URL for the Web UI, set only in split mode.",
+          "format": "uri",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "api_url"
+      ],
+      "type": "object"
+    },
+    "RedisConfig": {
+      "additionalProperties": false,
+      "description": "Settings for the Redis-compatible service.",
+      "properties": {
+        "password_file": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Secret"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional Redis password supplied separately from the URL."
+        },
+        "url": {
+          "description": "Redis URL without embedded credentials.",
+          "format": "uri",
+          "type": "string"
+        },
+        "username": {
+          "description": "Optional Redis ACL username.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "Secret": {
+      "description": "Sensitive text whose debug and display representations never reveal its value.",
+      "type": "string"
+    },
+    "WebClientConfig": {
+      "additionalProperties": false,
+      "description": "Confidential client used by the Web UI backend.",
+      "properties": {
+        "client_id": {
+          "description": "Web client identifier at the identity provider.",
+          "type": "string"
+        },
+        "client_secret_file": {
+          "$ref": "#/$defs/Secret",
+          "description": "Web client secret."
+        },
+        "scopes": {
+          "description": "OAuth scopes requested by the web client.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "client_id",
+        "client_secret_file",
+        "scopes"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Configuration for the API server and its background tasks.",
+  "properties": {
+    "api": {
+      "$ref": "#/$defs/ApiSettings",
+      "default": {
+        "listen": "0.0.0.0:8080"
+      },
+      "description": "API listener settings."
+    },
+    "database": {
+      "$ref": "#/$defs/DatabaseConfig",
+      "description": "PostgreSQL settings."
+    },
+    "log": {
+      "$ref": "#/$defs/LogConfig",
+      "default": {
+        "filter": null,
+        "format": "auto"
+      },
+      "description": "Process-wide logging settings."
+    },
+    "oidc": {
+      "$ref": "#/$defs/ApiOidcConfig",
+      "description": "Authentication and identity settings."
+    },
+    "probes": {
+      "$ref": "#/$defs/ProbesConfig",
+      "default": {
+        "listen": "0.0.0.0:9464"
+      },
+      "description": "Health and metrics listener."
+    },
+    "public": {
+      "$ref": "#/$defs/PublicConfig",
+      "description": "Public API and Web UI addresses."
+    },
+    "redis": {
+      "$ref": "#/$defs/RedisConfig",
+      "description": "Redis-compatible service settings."
+    }
+  },
+  "required": [
+    "database",
+    "redis",
+    "public",
+    "oidc"
+  ],
+  "title": "ApiConfig",
+  "type": "object"
+}

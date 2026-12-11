@@ -1,0 +1,17 @@
+//! Configuration roots for individual OBSR deployment roles.
+
+mod admin;
+mod api;
+mod dispatcher;
+mod publisher;
+mod scheduler;
+mod signer;
+mod storage;
+
+pub use admin::AdminConfig;
+pub use api::{ApiConfig, ApiSettings};
+pub use dispatcher::{DispatcherConfig, DispatcherSettings};
+pub use publisher::{PublisherConfig, PublisherSettings};
+pub use scheduler::{SchedulerConfig, SchedulerSettings};
+pub use signer::{KeyBackend, SignerConfig, SignerSettings};
+pub use storage::{RepostoreConfig, SrcstoreConfig, StorageConfig};

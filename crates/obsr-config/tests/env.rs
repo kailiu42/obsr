@@ -1,0 +1,188 @@
+use std::fs;
+
+use obsr_config::components::ApiConfig;
+use obsr_config::{ConfigError, ConfigSource, EnvSource, FileSource, LoadOptions, load};
+use tempfile::tempdir;
+
+const API: &str = "\
+database: {url: 'postgres://obsr@localhost/obsr', max_connections: 12, min_connections: 2, acquire_timeout: 5s}
+redis: {url: 'redis://localhost:6379'}
+public: {domain_mode: single, api_url: 'https://obsr.example.test'}
+oidc:
+  issuer: https://idp.example.test
+  audiences: [old, remove-me]
+  clock_skew: 30s
+  jwks_cache_ttl: 10m
+  client_logins: {FileClient: file-user}
+";
+
+fn load_api(yaml: &str, vars: &[(&str, &str)]) -> Result<ApiConfig, ConfigError> {
+    let dir = tempdir().expect("temporary config directory");
+    let path = dir.path().join("api.yaml");
+    fs::write(&path, yaml).expect("write config");
+    load(&LoadOptions {
+        file: FileSource::Path(path),
+        env: EnvSource::Vars(
+            vars.iter()
+                .map(|&(key, value)| (key.into(), value.into()))
+                .collect(),
+        ),
+        ..LoadOptions::default()
+    })
+}
+
+#[test]
+fn typed_numbers_booleans_and_raw_numeric_looking_strings() {
+    let config = load_api(
+        API,
+        &[
+            ("OBSR__Database__MAX_CONNECTIONS", "0021"),
+            ("OBSR__OIDC__INSECURE_ALLOW_HTTP_ISSUER", "true"),
+            ("OBSR__REDIS__USERNAME", "0007"),
+            ("OBSR__OIDC__INTROSPECTION__CLIENT_ID", "00123"),
+            ("OBSR__OIDC__INTROSPECTION__CLIENT_SECRET", "[literal"),
+            ("UNRELATED_ENV", "ignored"),
+        ],
+    )
+    .expect("typed env overrides");
+    assert_eq!(config.database.max_connections, 21);
+    assert!(config.oidc.insecure_allow_http_issuer);
+    assert_eq!(config.redis.username.as_deref(), Some("0007"));
+    let introspection = config
+        .oidc
+        .introspection
+        .expect("configured fallback client");
+    assert_eq!(introspection.client_id, "00123");
+    assert_eq!(introspection.client_secret.expose(), "[literal");
+}
+
+#[test]
+fn invalid_numbers_and_boolean_literals_are_not_coerced_or_echoed() {
+    for (name, field, values) in [
+        (
+            "OBSR__DATABASE__MAX_CONNECTIONS",
+            "database.max_connections",
+            &["1.5", " 21", "4294967296", "sensitive-invalid-number"][..],
+        ),
+        (
+            "OBSR__OIDC__INSECURE_ALLOW_HTTP_ISSUER",
+            "oidc.insecure_allow_http_issuer",
+            &["yes", "on", "TRUE", " true "][..],
+        ),
+    ] {
+        for value in values {
+            let error = load_api(API, &[(name, value)]).expect_err("invalid strict env scalar");
+            assert_eq!(error.issues()[0].path(), field);
+            assert_eq!(error.issues()[0].source(), &ConfigSource::Env(name.into()));
+            if value.starts_with("sensitive-") {
+                assert!(!error.to_string().contains(value));
+                assert!(!format!("{error:?}").contains(value));
+            }
+        }
+    }
+
+    for value in ["yes", "on"] {
+        let yaml = format!("{API}  insecure_allow_http_issuer: {value}\n");
+        let error = load_api(&yaml, &[]).expect_err("invalid strict YAML boolean");
+        assert_eq!(error.issues()[0].path(), "oidc.insecure_allow_http_issuer");
+        assert!(error.issues()[0].reason().contains("true or false"));
+    }
+}
+
+#[test]
+fn whole_flow_lists_and_case_sensitive_maps_replace_file_values() {
+    let config = load_api(
+        API,
+        &[
+            ("OBSR__OIDC__AUDIENCES", "[obsr-api]"),
+            ("OBSR__OIDC__CLIENT_LOGINS", "{ExactClientID: service-user}"),
+        ],
+    )
+    .expect("valid flow overrides");
+    assert_eq!(config.oidc.audiences, ["obsr-api"]);
+    assert_eq!(
+        config
+            .oidc
+            .client_logins
+            .get("ExactClientID")
+            .map(String::as_str),
+        Some("service-user")
+    );
+    assert!(!config.oidc.client_logins.contains_key("FileClient"));
+}
+
+#[test]
+fn invalid_paths_report_the_original_env_name() {
+    for (name, path) in [
+        ("OBSR__OIDC__AUDIENCESS", "oidc.audiencess"),
+        (
+            "OBSR__OIDC__AUDIENCESS__SUBFIELD",
+            "oidc.audiencess.subfield",
+        ),
+        ("OBSR__OIDC__AUDIENCES__0", "oidc.audiences.0"),
+        (
+            "OBSR__OIDC__CLIENT_LOGINS__CLIENT",
+            "oidc.client_logins.client",
+        ),
+        ("OBSR__DATABASE__URL__HOST", "database.url.host"),
+        ("OBSR__OIDC__BAD-KEY", "oidc.bad-key"),
+        ("OBSR__OIDC____MISSING", "oidc..missing"),
+    ] {
+        let error = load_api(API, &[(name, "value")]).expect_err("wrong environment path");
+        assert_eq!(error.issues()[0].path(), path);
+        assert_eq!(error.issues()[0].source(), &ConfigSource::Env(name.into()));
+    }
+}
+
+#[test]
+fn conflicts_between_parent_and_child_assignments_are_order_independent() {
+    let parent = ("OBSR__OIDC", "{audiences: [other-api]}");
+    let child = ("OBSR__OIDC__AUDIENCES", "[obsr-api]");
+    for vars in [[parent, child], [child, parent]] {
+        let error = load_api(API, &vars).expect_err("ambiguous whole/child override");
+        assert!(error.issues()[0].reason().contains("child path"));
+    }
+
+    let error = load_api(API, &[child, ("OBSR__oidc__audiences", "[other-api]")])
+        .expect_err("same normalized path");
+    assert!(
+        error.issues()[0]
+            .reason()
+            .contains("duplicate environment assignment")
+    );
+}
+
+#[test]
+fn flow_errors_retain_field_paths_and_indices_but_not_arbitrary_keys_or_values() {
+    let marker = "sensitive-flow-payload";
+    let name = "OBSR__OIDC";
+    for (value, path, reason) in [
+        (
+            format!("{{claims: {{{marker}: bad}}}}"),
+            "oidc.claims.<redacted>",
+            "unknown field",
+        ),
+        (
+            format!("{{audiences: [valid, {{{marker}: bad}}]}}"),
+            "oidc.audiences[1]",
+            "expected a string",
+        ),
+        (
+            format!("{{issuer: 'invalid URL with {marker}'}}"),
+            "oidc.issuer",
+            "invalid value",
+        ),
+        (
+            format!("{{audiences: [valid, {marker}}}"),
+            "oidc",
+            "invalid YAML",
+        ),
+    ] {
+        let error = load_api(API, &[(name, &value)]).expect_err("invalid flow value");
+        assert_eq!(error.issues()[0].path(), path);
+        assert_eq!(error.issues()[0].source(), &ConfigSource::Env(name.into()));
+        assert_eq!(error.issues()[0].reason(), reason);
+        assert!(!error.to_string().contains(marker));
+        assert!(!format!("{error:?}").contains(marker));
+    }
+}

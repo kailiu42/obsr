@@ -1,0 +1,337 @@
+use std::{io::Write, net::SocketAddr, time::Duration};
+
+use obsr_config::{
+    Component, ConfigError, EnvSource, FileSource, LoadOptions, SecretFiles, check,
+    components::{ApiConfig, DispatcherConfig, KeyBackend, SignerConfig, SrcstoreConfig},
+    load,
+    sections::{DomainMode, LogFormat},
+};
+use tempfile::NamedTempFile;
+
+const DATABASE: &str = "\
+database:
+  url: postgresql://obsr@postgres.example.test/obsr?sslmode=require
+  max_connections: 8
+  min_connections: 1
+  acquire_timeout: 5s
+";
+
+const REDIS: &str = "\
+redis:
+  url: rediss://valkey.example.test/0
+  username: obsr
+";
+
+const OIDC: &str = "\
+oidc:
+  issuer: https://idp.example.test/realms/obsr
+  audiences: [obsr]
+  clock_skew: 15s
+  jwks_cache_ttl: 10m
+";
+
+const SINGLE: &str = "\
+public:
+  domain_mode: single
+  api_url: https://api.example.test
+";
+
+const SPLIT: &str = "\
+public:
+  api_url: https://api.example.test
+  ui_url: https://build.example.test
+";
+
+const STORAGE: &str = "\
+storage:
+  listen: '[::]:9100'
+  shard: 1
+  data_dir: /var/lib/obsr/storage
+";
+
+fn write_config(yaml: &str) -> (NamedTempFile, LoadOptions) {
+    let mut file = NamedTempFile::new().expect("create a temporary config file");
+    file.write_all(yaml.as_bytes()).expect("write test config");
+    let options = LoadOptions {
+        file: FileSource::Path(file.path().to_owned()),
+        env: EnvSource::None,
+        secret_files: SecretFiles::Read,
+    };
+    (file, options)
+}
+
+fn check_yaml(component: Component, yaml: &str) -> Result<(), ConfigError> {
+    let (_file, mut options) = write_config(yaml);
+    options.secret_files = SecretFiles::PathOnly;
+    check(component, &options)
+}
+
+fn assert_failure(result: Result<(), ConfigError>, path: &str) -> ConfigError {
+    let error = result.expect_err("invalid configuration should be rejected");
+    assert!(
+        error.to_string().contains(path),
+        "expected error at {path}, got: {error}"
+    );
+    error
+}
+
+#[test]
+fn api_defaults_keep_separate_domains_and_enable_probes() {
+    let (_file, options) = write_config(&format!("{DATABASE}{REDIS}{SPLIT}{OIDC}"));
+    let config = load::<ApiConfig>(&options).expect("load API configuration with omitted defaults");
+    assert_eq!(config.public.domain_mode, DomainMode::Split);
+    assert_eq!(config.api.listen, SocketAddr::from(([0, 0, 0, 0], 8080)));
+    assert_eq!(config.probes.listen, SocketAddr::from(([0, 0, 0, 0], 9464)));
+    assert_eq!(config.log.format, LogFormat::Auto);
+    assert_eq!(config.oidc.claims.login, "preferred_username");
+    assert_eq!(config.oidc.claims.groups, "groups");
+    assert!(config.oidc.global_roles.admin.is_empty());
+}
+
+#[test]
+fn public_web_ui_must_match_the_domain_mode() {
+    for public in [
+        "public:\n  api_url: https://api.example.test\n",
+        "public:\n  api_url: https://api.example.test\n  ui_url: https://API.example.test.:8443/ui\n",
+        "public:\n  domain_mode: single\n  api_url: https://api.example.test\n  ui_url: https://ui.example.test\n",
+    ] {
+        assert_failure(
+            check_yaml(Component::Api, &format!("{DATABASE}{REDIS}{public}{OIDC}")),
+            "public.ui_url",
+        );
+    }
+    check_yaml(Component::Api, &format!("{DATABASE}{REDIS}{SINGLE}{OIDC}"))
+        .expect("single-domain mode needs no separate UI URL");
+}
+
+#[test]
+fn an_http_issuer_requires_an_explicit_opt_in_and_audience() {
+    let http = OIDC.replace("https://", "http://");
+    let no_audience = http.replace("audiences: [obsr]", "audiences: []");
+    let error = assert_failure(
+        check_yaml(
+            Component::Api,
+            &format!("{DATABASE}{REDIS}{SINGLE}{no_audience}"),
+        ),
+        "oidc.issuer",
+    );
+    assert!(error.to_string().contains("oidc.audiences"), "{error}");
+
+    let opt_in = "  insecure_allow_http_issuer: true\n";
+    check_yaml(
+        Component::Api,
+        &format!("{DATABASE}{REDIS}{SINGLE}{http}{opt_in}"),
+    )
+    .expect("HTTP works when deliberately enabled");
+
+    let ftp = OIDC.replace("https://", "ftp://");
+    assert_failure(
+        check_yaml(
+            Component::Api,
+            &format!("{DATABASE}{REDIS}{SINGLE}{ftp}{opt_in}"),
+        ),
+        "oidc.issuer",
+    );
+}
+
+#[test]
+fn dispatcher_auth_uses_the_same_issuer_rules_but_its_own_role_settings() {
+    let settings = "  roles_claim: roles\ndispatcher:\n  listen: 0.0.0.0:9101\n";
+    let http = OIDC.replace("https://", "http://");
+    assert_failure(
+        check_yaml(
+            Component::Dispatcher,
+            &format!("{DATABASE}{REDIS}{http}{settings}"),
+        ),
+        "oidc.issuer",
+    );
+
+    let (_file, options) = write_config(&format!("{DATABASE}{REDIS}{OIDC}{settings}"));
+    let config = load::<DispatcherConfig>(&options).expect("load dispatcher configuration");
+    assert_eq!(config.oidc.worker_role, "obsr-worker");
+    assert_eq!(
+        config.dispatcher.keepalive_interval.as_std(),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        config.dispatcher.max_connection_age.as_std(),
+        Duration::from_secs(45 * 60)
+    );
+    assert_eq!(
+        config.dispatcher.heartbeat_ttl.as_std(),
+        Duration::from_secs(45)
+    );
+
+    let with_api_claims = format!("{DATABASE}{REDIS}{OIDC}  claims: {{}}\n{settings}");
+    assert_failure(
+        check_yaml(Component::Dispatcher, &with_api_claims),
+        "oidc.claims",
+    );
+}
+
+#[test]
+fn embedded_credentials_are_rejected_without_echoing_them() {
+    let prefix = format!("{DATABASE}{REDIS}{SINGLE}{OIDC}");
+    for (original, replacement, path) in [
+        (
+            "postgresql://obsr@",
+            "postgresql://obsr:must-not-echo@",
+            "database.url",
+        ),
+        (
+            "sslmode=require",
+            "p%61sswOrd=must-not-echo",
+            "database.url",
+        ),
+        (
+            "rediss://valkey",
+            "rediss://obsr:must-not-echo@valkey",
+            "redis.url",
+        ),
+        (
+            "valkey.example.test/0",
+            "valkey.example.test/0?password=must-not-echo",
+            "redis.url",
+        ),
+        (
+            "https://idp",
+            "https://client:must-not-echo@idp",
+            "oidc.issuer",
+        ),
+        (
+            "realms/obsr",
+            "realms/obsr?access_token=must-not-echo",
+            "oidc.issuer",
+        ),
+        (
+            "https://api",
+            "https://client:must-not-echo@api",
+            "public.api_url",
+        ),
+    ] {
+        let invalid = prefix.replace(original, replacement);
+        let error = assert_failure(check_yaml(Component::Api, &invalid), path);
+        assert!(
+            !error.to_string().contains("must-not-echo"),
+            "credential leaked: {error}"
+        );
+        assert!(!format!("{error:?}").contains("must-not-echo"));
+    }
+}
+
+#[test]
+fn pool_minimum_cannot_exceed_the_maximum() {
+    let valid = DATABASE.replace("min_connections: 1", "min_connections: 8");
+    check_yaml(Component::Admin, &valid).expect("a fixed-size pool is allowed");
+    let invalid = DATABASE.replace("min_connections: 1", "min_connections: 9");
+    assert_failure(
+        check_yaml(Component::Admin, &invalid),
+        "database.min_connections",
+    );
+}
+
+#[test]
+fn both_storage_roles_enforce_the_gc_grace_threshold() {
+    let (_file, options) = write_config(&format!("{DATABASE}{STORAGE}"));
+    let config =
+        load::<SrcstoreConfig>(&options).expect("storage should default to a safe grace period");
+    assert_eq!(
+        config.storage.gc_grace.as_std(),
+        Duration::from_secs(24 * 60 * 60)
+    );
+
+    for (component, extra) in [
+        (Component::Srcstore, ""),
+        (
+            Component::Repostore,
+            "signer_endpoint: https://signer.example.test\n",
+        ),
+    ] {
+        check_yaml(
+            component,
+            &format!("{DATABASE}{STORAGE}  gc_grace: 24h\n{extra}"),
+        )
+        .expect("an explicit 24h grace period is allowed");
+        assert_failure(
+            check_yaml(
+                component,
+                &format!("{DATABASE}{STORAGE}  gc_grace: 23h 59m 59s\n{extra}"),
+            ),
+            "storage.gc_grace",
+        );
+    }
+}
+
+#[test]
+fn signer_endpoints_cannot_carry_authentication_credentials() {
+    let endpoint = "signer_endpoint: https://signer.example.test?token=must-not-echo\n";
+    let cases = [
+        (
+            Component::Repostore,
+            format!("{DATABASE}{STORAGE}{endpoint}"),
+            "signer_endpoint",
+        ),
+        (
+            Component::Publisher,
+            format!(
+                "{DATABASE}publisher:\n  data_dir: /var/lib/obsr/repo\n  createrepo_c: /usr/bin/createrepo_c\n  \
+                 modifyrepo_c: /usr/bin/modifyrepo_c\n  max_concurrency: 4\n  {endpoint}"
+            ),
+            "publisher.signer_endpoint",
+        ),
+    ];
+    for (component, yaml, path) in cases {
+        let error = assert_failure(check_yaml(component, &yaml), path);
+        assert!(
+            !error.to_string().contains("must-not-echo"),
+            "credential leaked: {error}"
+        );
+    }
+}
+
+#[test]
+fn key_backend_requires_a_known_tag_and_a_secret_reference() {
+    let signer = "\
+signer:
+  listen: 0.0.0.0:9102
+  max_concurrency: 4
+  key_cache_ttl: 10m
+";
+    let config = |backend| format!("{DATABASE}{signer}  key_backend: {backend}\n");
+    check_yaml(
+        Component::Signer,
+        &config("{type: envelope, kek_file: /run/secrets/obsr/signer-kek}"),
+    )
+    .expect("path-only validation accepts an envelope KEK reference");
+
+    let (_file, mut options) = write_config(&config(
+        "{type: envelope, kek_file: /nonexistent/envelope-key}",
+    ));
+    options.env = EnvSource::Vars(vec![(
+        "OBSR__SIGNER__KEY_BACKEND__KEK".to_owned(),
+        "test-envelope-key".to_owned(),
+    )]);
+    let config_from_env =
+        load::<SignerConfig>(&options).expect("environment KEK overrides its file");
+    let KeyBackend::Envelope { kek } = config_from_env.signer.key_backend else {
+        panic!("expected the envelope key backend");
+    };
+    assert_eq!(kek.expose(), "test-envelope-key");
+
+    for backend in [
+        "{kek_file: /run/secrets/obsr/signer-kek}",
+        "{type: vault, kek_file: /run/secrets/obsr/signer-kek}",
+        "{type: envelope}",
+        "{type: envelope, kek_file: /run/secrets/obsr/signer-kek, extra: true}",
+        "{type: envelope, kek: must-not-echo}",
+    ] {
+        let error = assert_failure(
+            check_yaml(Component::Signer, &config(backend)),
+            "signer.key_backend",
+        );
+        assert!(
+            !error.to_string().contains("must-not-echo"),
+            "credential leaked: {error}"
+        );
+    }
+}

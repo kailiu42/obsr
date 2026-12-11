@@ -24,6 +24,10 @@ allow = [
 ]
 unused-allowed-license = "allow"
 
+[[licenses.exceptions]]
+name = "borrow-or-share"
+allow = ["MIT-0"]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

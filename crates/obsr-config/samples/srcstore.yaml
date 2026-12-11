@@ -1,0 +1,11 @@
+database:
+  url: postgres://obsr@postgres.example.test/obsr
+  password_file: /run/secrets/obsr/database-password
+  max_connections: 16
+  min_connections: 1
+  acquire_timeout: "5s"
+storage:
+  listen: "0.0.0.0:9444"
+  shard: 0
+  data_dir: /var/lib/obsr/srcstore
+  gc_grace: "24h"

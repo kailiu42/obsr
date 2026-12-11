@@ -1,0 +1,42 @@
+log:
+  format: json
+  filter: info
+probes:
+  listen: "0.0.0.0:9464"
+database:
+  url: postgres://obsr@postgres.example.test/obsr
+  password_file: /run/secrets/obsr/database-password
+  max_connections: 16
+  min_connections: 1
+  acquire_timeout: "5s"
+redis:
+  url: redis://valkey.example.test:6379
+  username: obsr
+  password_file: /run/secrets/obsr/redis-password
+public:
+  domain_mode: split
+  api_url: https://api.obsr.example.test
+  ui_url: https://ui.obsr.example.test
+api:
+  listen: "0.0.0.0:8080"
+oidc:
+  issuer: https://idp.example.test/realms/obsr
+  audiences: [obsr-api]
+  clock_skew: "30s"
+  jwks_cache_ttl: "10m"
+  claims:
+    login: preferred_username
+    groups: groups
+  global_roles:
+    admin: [obsr-admins]
+    staff: [obsr-staff]
+    moderator: [obsr-moderators]
+  client_logins:
+    obsr-ci: ci-automation
+  introspection:
+    client_id: obsr-introspection
+    client_secret_file: /run/secrets/obsr/introspection-client-secret
+  web_client:
+    client_id: obsr-web
+    client_secret_file: /run/secrets/obsr/web-client-secret
+    scopes: [openid, profile]

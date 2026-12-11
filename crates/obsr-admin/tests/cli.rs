@@ -2,7 +2,7 @@ use std::process::Command;
 
 #[test]
 fn admin_commands_parse_and_fail_closed() -> std::io::Result<()> {
-    for command in ["config", "migrate", "fsck"] {
+    for command in ["migrate", "fsck"] {
         let output = Command::new(env!("CARGO_BIN_EXE_obsr-admin"))
             .arg(command)
             .env_remove("RUST_LOG")

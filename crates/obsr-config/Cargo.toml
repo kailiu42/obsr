@@ -7,5 +7,18 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[dependencies]
+humantime.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true

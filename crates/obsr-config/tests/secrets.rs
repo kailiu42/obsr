@@ -1,0 +1,179 @@
+use std::fs;
+use std::path::Path;
+
+use obsr_config::components::{AdminConfig, KeyBackend, SignerConfig};
+use obsr_config::{
+    Component, ConfigSource, EnvSource, FileSource, LoadOptions, SecretFiles, check, load,
+};
+use tempfile::tempdir;
+
+const DATABASE: &str = "\
+database:
+  url: postgres://obsr@localhost/obsr
+  max_connections: 12
+  min_connections: 2
+  acquire_timeout: 5s
+";
+
+fn options(dir: &Path, yaml: &str, vars: &[(&str, &str)]) -> LoadOptions {
+    let config = dir.join("component.yaml");
+    fs::write(&config, yaml).expect("write config");
+    LoadOptions {
+        file: FileSource::Path(config),
+        env: EnvSource::Vars(
+            vars.iter()
+                .map(|&(key, value)| (key.into(), value.into()))
+                .collect(),
+        ),
+        secret_files: SecretFiles::Read,
+    }
+}
+
+#[test]
+fn secret_file_strips_only_one_line_ending_and_formats_redacted() {
+    let dir = tempdir().expect("temporary secret directory");
+    let path = dir.path().join("password");
+    fs::write(&path, "secret-file-marker\n\n").expect("write secret");
+    let yaml = format!("{DATABASE}  password_file: '{}'\n", path.display());
+    let config = load::<AdminConfig>(&options(dir.path(), &yaml, &[])).expect("valid secret file");
+    let secret = config.database.password.expect("loaded file password");
+    assert_eq!(secret.expose(), "secret-file-marker\n");
+    assert_eq!(format!("{secret}"), "***");
+    assert_eq!(format!("{secret:?}"), "***");
+}
+
+#[test]
+fn missing_empty_or_non_utf8_secret_files_fail_without_revealing_the_path() {
+    let dir = tempdir().expect("temporary secret directory");
+    let path = dir.path().join("sensitive-path-marker");
+    let yaml = format!("{DATABASE}  password_file: '{}'\n", path.display());
+    let opts = options(dir.path(), &yaml, &[]);
+    for (bytes, reason) in [
+        (None, "secret file not found"),
+        (Some(&b""[..]), "secret file is empty"),
+        (Some(&b"\r\n"[..]), "secret file is empty"),
+        (Some(&[0xff][..]), "secret file must contain UTF-8 text"),
+    ] {
+        if let Some(bytes) = bytes {
+            fs::write(&path, bytes).expect("write invalid secret data");
+        }
+        let error = load::<AdminConfig>(&opts).expect_err("invalid secret file");
+        assert_eq!(error.issues()[0].path(), "database.password_file");
+        assert_eq!(error.issues()[0].reason(), reason);
+        assert!(!error.to_string().contains("sensitive-path-marker"));
+        assert!(!format!("{error:?}").contains("sensitive-path-marker"));
+    }
+}
+
+#[test]
+fn plaintext_secret_in_yaml_is_rejected_even_when_shadowed() {
+    let dir = tempdir().expect("temporary secret directory");
+    let yaml = format!("{DATABASE}  password: yaml-secret-marker\n");
+    for vars in [&[][..], &[("OBSR__DATABASE__PASSWORD", "replacement")][..]] {
+        let error = load::<AdminConfig>(&options(dir.path(), &yaml, vars))
+            .expect_err("plaintext YAML secret");
+        assert_eq!(error.issues()[0].path(), "database.password");
+        assert!(matches!(
+            error.issues()[0].source(),
+            ConfigSource::File { .. }
+        ));
+        assert!(error.issues()[0].reason().contains("plaintext secrets"));
+        assert!(!error.to_string().contains("yaml-secret-marker"));
+    }
+}
+
+#[test]
+fn direct_env_values_override_a_file_path_without_reading_it() {
+    let dir = tempdir().expect("temporary secret directory");
+    let missing = dir.path().join("not-mounted");
+    let yaml = format!("{DATABASE}  password_file: '{}'\n", missing.display());
+    for vars in [
+        [("OBSR__DATABASE__PASSWORD", "0042")],
+        [("OBSR__DATABASE", "{password: '0042'}")],
+    ] {
+        let opts = options(dir.path(), &yaml, &vars);
+        let config =
+            load::<AdminConfig>(&opts).expect("higher layer supersedes the unreadable file");
+        assert_eq!(
+            config
+                .database
+                .password
+                .expect("password override")
+                .expose(),
+            "0042"
+        );
+        assert!(!format!("{opts:?}").contains("0042"));
+    }
+}
+
+#[test]
+fn same_layer_secret_aliases_conflict_before_any_file_is_opened() {
+    let dir = tempdir().expect("temporary secret directory");
+    let direct = ("OBSR__DATABASE__PASSWORD", "secret-env-marker");
+    let path = ("OBSR__DATABASE__PASSWORD_FILE", "secret-path-marker");
+    let flow = (
+        "OBSR__DATABASE",
+        "{password: secret-env-marker, password_file: secret-path-marker}",
+    );
+    for vars in [&[direct, path][..], &[path, direct][..], &[flow][..]] {
+        let error = load::<AdminConfig>(&options(dir.path(), DATABASE, vars))
+            .expect_err("both secret aliases set in env");
+        assert_eq!(error.issues()[0].path(), "database.password_file");
+        assert!(error.issues()[0].reason().contains("duplicate field"));
+        for marker in ["secret-env-marker", "secret-path-marker"] {
+            assert!(!error.to_string().contains(marker));
+            assert!(!format!("{error:?}").contains(marker));
+        }
+    }
+
+    let yaml =
+        format!("{DATABASE}  password: secret-value-marker\n  password_file: secret-path-marker\n");
+    let error = load::<AdminConfig>(&options(dir.path(), &yaml, &[]))
+        .expect_err("both secret aliases set in file");
+    assert_eq!(error.issues()[0].path(), "database.password_file");
+    assert!(error.issues()[0].reason().contains("duplicate field"));
+}
+
+#[test]
+fn path_only_check_validates_paths_without_creating_loadable_secrets() {
+    let dir = tempdir().expect("temporary secret directory");
+    let missing = dir.path().join("not-mounted");
+    let yaml = format!("{DATABASE}  password_file: '{}'\n", missing.display());
+    let mut opts = options(dir.path(), &yaml, &[]);
+    opts.secret_files = SecretFiles::PathOnly;
+    check(Component::Admin, &opts).expect("secret mount need not exist in validation mode");
+    let error = load::<AdminConfig>(&opts).expect_err("runtime load must read the secret");
+    assert!(
+        error.issues()[0]
+            .reason()
+            .contains("only supported by check")
+    );
+
+    for path in ["", "nul\0byte"] {
+        opts.env = EnvSource::Vars(vec![("OBSR__DATABASE__PASSWORD_FILE".into(), path.into())]);
+        let error =
+            check(Component::Admin, &opts).expect_err("path must be valid even in validation mode");
+        assert_eq!(error.issues()[0].path(), "database.password_file");
+    }
+}
+
+#[test]
+fn signer_secret_aliases_work_under_the_tagged_backend() {
+    let dir = tempdir().expect("temporary secret directory");
+    let missing = dir.path().join("not-mounted");
+    let yaml = format!(
+        "{DATABASE}signer:\n  listen: '127.0.0.1:9443'\n  key_backend:\n    type: envelope\n    kek_file: '{}'\n  max_concurrency: 4\n  key_cache_ttl: 5m\n",
+        missing.display()
+    );
+    let opts = options(
+        dir.path(),
+        &yaml,
+        &[("OBSR__SIGNER__KEY_BACKEND", "{kek: signer-override}")],
+    );
+    let config =
+        load::<SignerConfig>(&opts).expect("merge tagged backend and replace the file secret");
+    let KeyBackend::Envelope { kek } = config.signer.key_backend else {
+        panic!("expected signer envelope backend");
+    };
+    assert_eq!(kek.expose(), "signer-override");
+}
