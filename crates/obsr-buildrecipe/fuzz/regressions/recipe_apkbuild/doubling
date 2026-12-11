@@ -1,0 +1,4 @@
+x=ab
+while [ 1 -eq 1 ]; do
+x="$x$x"
+done

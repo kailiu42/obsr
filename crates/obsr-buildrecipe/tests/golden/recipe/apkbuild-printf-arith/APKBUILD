@@ -1,0 +1,11 @@
+pkgname=arith
+pkgver=7
+_v=$(printf %03d $pkgver)
+_w=$(printf "%5d" 42)
+_x=$(printf %d 12abc)
+_y=$(echo nope)
+_z=$((pkgver + 10 - 2))
+_big=$((9223372036854775807 + 1))
+_neg=$((3 - 10))
+_str=$((pkgname + 1))
+depends="v$_v w$_w x$_x y$_y z$_z $_big $_neg $_str"

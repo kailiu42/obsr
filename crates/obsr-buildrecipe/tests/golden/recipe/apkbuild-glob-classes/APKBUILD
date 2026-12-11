@@ -1,0 +1,13 @@
+pkgname=globs
+pkgver=1
+case "$CARCH" in
+	[!x]86_64) depends="bang-class" ;;
+	x86_6?) depends="question" ;;
+esac
+case "$pkgname" in
+	g[a-m]obs) makedepends="range" ;;
+	*) makedepends="star" ;;
+esac
+case "a.b" in
+	a?b) checkdepends="dot-literal" ;;
+esac

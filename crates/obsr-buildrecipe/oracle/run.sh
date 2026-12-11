@@ -4,7 +4,7 @@ oracle=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 case ${1:-} in
     --build|--batch|--spec-batch) expected=1 ;;
-    prjconf|macros|expand|spec|version|rich) expected=2 ;;
+    prjconf|macros|expand|spec|recipe|version|rich) expected=2 ;;
     *) expected=0 ;;
 esac
 if [[ $expected == 0 || $# != "$expected" ]]; then
@@ -59,7 +59,7 @@ fi
 image=${ORACLE_IMAGE:-$("$oracle/run.sh" --build)}
 [[ $image =~ ^(sha256:)?[a-f0-9]{64}$ ]] || { echo "Oracle image ID required" >&2; exit 2; }
 sandbox=(--rm --pull=never -i --network=none --read-only --cap-drop=ALL
-    --security-opt=no-new-privileges --pids-limit=32 --memory=512m --cpus=1
+    --security-opt=no-new-privileges --pids-limit=32 --memory="${ORACLE_MEMORY:-512m}" --cpus=1
     --user 65534:65534)
 if [[ $1 == --batch || $1 == --spec-batch ]]; then
     batch_timeout=1200s
@@ -72,4 +72,4 @@ if [[ $1 == --batch || $1 == --spec-batch ]]; then
         "$runtime" run "${sandbox[@]}" --sig-proxy=true "$image" "$1"
 fi
 python3 "$oracle/case-input.py" "$1" "$2" |
-    timeout --foreground 45s "$runtime" run "${sandbox[@]}" "$image" "$1"
+    timeout --foreground -- "${ORACLE_TIMEOUT:-45s}" "$runtime" run "${sandbox[@]}" "$image" "$1"

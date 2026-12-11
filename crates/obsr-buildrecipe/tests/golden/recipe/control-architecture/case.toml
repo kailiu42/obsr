@@ -1,0 +1,2 @@
+arches = ["aarch64"]
+input = "debian/control"

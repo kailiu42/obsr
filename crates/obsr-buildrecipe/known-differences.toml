@@ -127,3 +127,23 @@ status = "tracked"
 issue = "OBSR-82"
 reason = "After a syntax error from a %if that does not start a line, obs-build still warns about the line's keyword; Rust drops the line."
 matcher = "prjconf_inline_if"
+
+[[difference]]
+id = "apk-expansion-depth"
+kind = "recipe"
+reason = "Rust caps nested parameter and command expansion at 64 levels."
+upstream = "Build/Apk.pm: expandvars and expandvars_cplx recurse without a depth limit"
+selector.case = "apk-expansion-depth"
+selector.field = "/x86_64"
+selector.perl_json = '{"buildtype":"apk","result":{"deps":[]}}'
+selector.rust_json = '{"buildtype":"apk","error":"recipe parsing resource limit exceeded"}'
+
+[[difference]]
+id = "pkgbuild-expansion-bytes"
+kind = "recipe"
+reason = "Rust caps the total bytes produced by PKGBUILD and APKBUILD expansion at 32 MiB."
+upstream = "Build/Arch.pm: expandvars and unquotesplit have no output budget"
+selector.case = "pkgbuild-expansion-bytes"
+selector.field = "/x86_64"
+selector.perl_json = '{"buildtype":"arch","result":{"deps":[[111,107]],"name":[98,121,116,101,115]}}'
+selector.rust_json = '{"buildtype":"arch","error":"recipe parsing resource limit exceeded"}'

@@ -1,0 +1,11 @@
+Source: ctl
+Section: misc
+Priority: optional
+Build-Depends: debhelper-compat (= 13),
+               dh-python <!nodoc>,
+               python3-all:any
+Standards-Version: 4.6.2
+
+Package: ctl
+Architecture: all
+Depends: ${misc:Depends}

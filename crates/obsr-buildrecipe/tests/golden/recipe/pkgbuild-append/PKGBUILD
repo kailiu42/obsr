@@ -1,0 +1,14 @@
+pkgname=append
+pkgver=1
+depends=(a)
+depends+=(b c)
+makedepends=(
+  one    # first
+  two
+  'three four'
+)   # trailing comment
+checkdepends=(x) # same-line
+source=(
+  https://example.invalid/a.tar.gz
+)
+=(nameless)

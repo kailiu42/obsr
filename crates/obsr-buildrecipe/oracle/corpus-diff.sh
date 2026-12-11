@@ -4,6 +4,9 @@ oracle=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 crate=$(dirname -- "$oracle")
 repo=$(cd -- "$crate/../.." && pwd)
 out=$repo/target/recipe-oracle
+cache=$repo/target/recipe-corpus-cache
+family=
+limit=
 kind=
 case_dir=
 shard=1/1
@@ -11,6 +14,7 @@ jobs=1
 usage() {
     echo "Usage: $0 [--out DIR] [--kind prjconf|spec|macros|expand] [--shard INDEX/TOTAL] [--jobs N (spec workers)]" >&2
     echo "       $0 [--out DIR] --case KIND CASE_DIR" >&2
+    echo "       $0 [--out DIR] --recipes debian-dsc|debian-control|arch|alpine|versions [--cache DIR] [--limit COUNT]" >&2
     exit 2
 }
 while (($#)); do
@@ -19,13 +23,19 @@ while (($#)); do
         --kind) (($# >= 2)) && [[ -z $kind ]] || usage; kind=$2; shift 2 ;;
         --shard) (($# >= 2)) || usage; shard=$2; shift 2 ;;
         --jobs) (($# >= 2)) || usage; jobs=$2; shift 2 ;;
+        --recipes) (($# >= 2)) && [[ -z $family ]] || usage; family=$2; shift 2 ;;
+        --cache) (($# >= 2)) || usage; cache=$2; shift 2 ;;
+        --limit) (($# >= 2)) || usage; limit=$2; shift 2 ;;
         --case)
             (($# >= 3)) && [[ -z $kind && -n $2 && -n $3 ]] || usage
             kind=$2; case_dir=$3; shift 3 ;;
         *) usage ;;
     esac
 done
-case $kind in ''|prjconf|spec|macros|expand) ;; *) usage ;; esac
+case $kind in ''|prjconf|spec|macros|expand|recipe|version|rich) ;; *) usage ;; esac
+case $family in ''|debian-dsc|debian-control|arch|alpine|versions) ;; *) usage ;; esac
+[[ -z $family || ( -z $kind && $shard == 1/1 ) ]] || usage
+[[ -z $limit || ( -n $family && $limit =~ ^[1-9][0-9]{0,8}$ ) ]] || usage
 [[ $jobs =~ ^[1-9][0-9]{0,5}$ && $shard =~ ^([1-9][0-9]{0,8})/([1-9][0-9]{0,8})$ ]] || usage
 ((BASH_REMATCH[1] <= BASH_REMATCH[2])) || usage
 [[ -z $case_dir || $shard == 1/1 ]] || usage
@@ -39,6 +49,15 @@ run_dir=$(mktemp -d "$out/run.XXXXXX")
 report=$out/report.md
 read -r tag commit < "$oracle/OBS_BUILD_REF"
 printf '# Recipe oracle run\n\nobs-build `%s` (`%s`)\n\n' "$tag" "$commit" > "$report"
+if [[ -n $family ]]; then
+    printf 'Corpus: `%s`.\n' "$family" >> "$report"
+    if [[ -n $limit ]]; then
+        printf 'Sample only: at most %s inputs per source family.\n' "$limit" >> "$report"
+    fi
+    # One oracle container parses a whole shard.
+    export ORACLE_TIMEOUT=${ORACLE_TIMEOUT:-20m}
+    export ORACLE_MEMORY=${ORACLE_MEMORY:-1024m}
+fi
 
 SECONDS=0
 if [[ -z ${ORACLE_IMAGE:-} ]]; then
@@ -56,7 +75,21 @@ compare_case() {
     local kind=$1 path=$2 id
     id=$(basename -- "${path%/}")
     mkdir -p -- "$run_dir"/{perl,rust}/"$kind"
-    if "$oracle/run.sh" "$kind" "$path" > "$run_dir/perl/$kind/$id.json" &&
+    if [[ -f $path/recipe-ids.json ]]; then
+        # Both parsers run once per shard; results are compared per recipe.
+        local stage=$run_dir/stage
+        mkdir -p -- "$stage"/{perl,rust}
+        if "$oracle/run.sh" "$kind" "$path" > "$stage/perl.json" &&
+            "$bin/recipe-dump" "$kind" "$path" > "$stage/rust.json" &&
+            python3 -B "$crate/corpus/recipes" split "$path" "$stage/perl.json" "$stage/perl" &&
+            python3 -B "$crate/corpus/recipes" split "$path" "$stage/rust.json" "$stage/rust"; then
+            find "$stage/perl" -name '*.json' -exec mv -t "$run_dir/perl/$kind/" -- {} +
+            find "$stage/rust" -name '*.json' -exec mv -t "$run_dir/rust/$kind/" -- {} +
+            rm -rf -- "$stage"
+            return
+        fi
+        rm -rf -- "$stage"
+    elif "$oracle/run.sh" "$kind" "$path" > "$run_dir/perl/$kind/$id.json" &&
         "$bin/recipe-dump" "$kind" "$path" > "$run_dir/rust/$kind/$id.json"; then
         return
     fi
@@ -93,7 +126,32 @@ fetch_failed() {
     exit 1
 }
 
-if [[ $kind == spec ]]; then
+if [[ -n $family ]]; then
+    options=()
+    if [[ -n $limit ]]; then
+        options=(--limit "$limit")
+    fi
+    if python3 -B "$crate/corpus/recipes" prepare "$family" "$cache" "$run_dir" "$bin/recipe-dump" \
+        "${options[@]}" > "$run_dir/shards.tsv" 2> "$run_dir/prepare.log"; then
+        printf '%s\n' "$family" > "$run_dir/corpus-ready"
+    else
+        cat -- "$run_dir/prepare.log" >&2
+        fetch_failed
+    fi
+    cat -- "$run_dir/coverage.md" >> "$report"
+    if [[ ! -s $run_dir/shards.tsv ]]; then
+        printf '\nNo runnable corpus shards.\n' | tee -a "$report" >&2
+        exit 1
+    fi
+    while IFS=$'\t' read -r shard_kind shard_dir; do
+        compare_case "$shard_kind" "$shard_dir"
+    done < "$run_dir/shards.tsv"
+    if [[ $family != versions ]]; then
+        for case_dir in "$oracle"/limits/recipe/*/; do
+            compare_case recipe "$case_dir"
+        done
+    fi
+elif [[ $kind == spec ]]; then
     requests=$run_dir/spec.ndjson
     : > "$run_dir/config-sets"
     if [[ -n $case_dir ]]; then
@@ -144,7 +202,7 @@ else
             compare_case prjconf "$case_dir"
         done < "$run_dir/cases"
     fi
-    for limits_kind in macros expand; do
+    for limits_kind in macros expand recipe; do
         if [[ $shard == 1/* && ( -z $kind || $kind == "$limits_kind" ) ]]; then
             for case_dir in "$oracle"/limits/"$limits_kind"/*/; do
                 compare_case "$limits_kind" "$case_dir"

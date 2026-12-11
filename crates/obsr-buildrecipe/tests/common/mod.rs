@@ -14,11 +14,15 @@ use obsr_buildrecipe::deps::{RichDep, parse_rich_dep, testcase_format};
 use obsr_buildrecipe::expand::{BuildExpander, ExpandRequest, IntrepoOptions, MemRepo};
 use obsr_buildrecipe::macros::{ExpansionBudget, MacroError, MacroTable};
 use obsr_buildrecipe::prjconf::{BuildConfig, combine_configs, read_config};
-use obsr_buildrecipe::recipe::{PackageIncludes, RecipeContext, RecipeInfo};
+use obsr_buildrecipe::recipe::{
+    PackageIncludes, RecipeContext, RecipeError, RecipeInfo, RecipeType, apk, arch, deb,
+};
 use obsr_buildrecipe::spec::{SpecError, SpecOptions, SpecParser, SpecUsage};
 use obsr_buildrecipe::version::{self, VersionMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+
+const BINARY_VERSIONS_INPUT: &str = "input.versions";
 
 #[derive(
     Clone,
@@ -41,6 +45,7 @@ pub(crate) enum Kind {
     Version,
     Rich,
     Spec,
+    Recipe,
 }
 
 impl Kind {
@@ -62,10 +67,11 @@ impl Kind {
             Self::Version => "version",
             Self::Rich => "rich",
             Self::Spec => "spec",
+            Self::Recipe => "recipe",
         }
     }
 
-    /// The default case-relative file holding the main input.
+    /// The default main input file for kinds that do not require a name in the manifest.
     pub(crate) fn input_name(self) -> &'static str {
         match self {
             Self::Prjconf => "input.conf",
@@ -73,6 +79,7 @@ impl Kind {
             Self::Expand => "input.repo",
             Self::Version | Self::Rich => "input.txt",
             Self::Spec => "input.spec",
+            Self::Recipe => unreachable!("recipe input names come from the case manifest"),
         }
     }
 }
@@ -90,6 +97,9 @@ pub(crate) struct Case {
     pub(crate) requests: Vec<Vec<String>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) extract_native: bool,
+    /// A version case uses binary types when loaded from `input.versions`.
+    #[serde(skip)]
+    pub(crate) binary_versions: bool,
 }
 
 /// A case manifest with its main input and its config layers, in order.
@@ -102,9 +112,22 @@ pub(crate) struct LoadedCase {
 
 /// Reads a generic batch case and the files its manifest names.
 pub(crate) fn load(kind: Kind, path: &Path) -> Result<LoadedCase> {
-    ensure!(kind != Kind::Spec, "spec uses a separate case format");
-    let case: Case = read_manifest(path)?;
-    let input = read(path, kind.input_name())?;
+    ensure!(
+        Kind::BATCH.contains(&kind),
+        "{} uses a separate case format",
+        kind.name()
+    );
+    let mut case: Case = read_manifest(path)?;
+    case.binary_versions =
+        kind == Kind::Version && path.join(BINARY_VERSIONS_INPUT).try_exists()?;
+    let input = read(
+        path,
+        if case.binary_versions {
+            BINARY_VERSIONS_INPUT
+        } else {
+            kind.input_name()
+        },
+    )?;
     let layers = read_layers(path, &case.configs)?;
     Ok(LoadedCase {
         case,
@@ -114,11 +137,13 @@ pub(crate) fn load(kind: Kind, path: &Path) -> Result<LoadedCase> {
 }
 
 pub(crate) fn dump(kind: Kind, path: &Path) -> Result<Value> {
-    if kind == Kind::Spec {
-        dump_spec_manifest(path)
-    } else {
-        let loaded = load(kind, path)?;
-        evaluate(kind, &loaded.case, &loaded.input, &loaded.layers)
+    match kind {
+        Kind::Spec => dump_spec_manifest(path),
+        Kind::Recipe => dump_recipe_manifest(path),
+        _ => {
+            let loaded = load(kind, path)?;
+            evaluate(kind, &loaded.case, &loaded.input, &loaded.layers)
+        }
     }
     .with_context(|| path.display().to_string())
 }
@@ -198,6 +223,20 @@ pub(crate) fn evaluate(kind: Kind, case: &Case, input: &[u8], layers: &[Vec<u8>]
                 }
                 json!({"requests": outputs})
             }
+            Kind::Version if case.binary_versions => {
+                let results = lines(input)
+                    .map(|line| {
+                        let mut fields = line.splitn(3, |&c| c == b'\t');
+                        let (Some(binarytype), Some(left), Some(right)) =
+                            (fields.next(), fields.next(), fields.next())
+                        else {
+                            anyhow::bail!("invalid version line {line:?}");
+                        };
+                        Ok(sign(version::for_binarytype(binarytype, left, right)))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                json!({"results": results})
+            }
             Kind::Version => {
                 let comparisons = lines(input)
                     .map(|line| {
@@ -225,7 +264,9 @@ pub(crate) fn evaluate(kind: Kind, case: &Case, input: &[u8], layers: &[Vec<u8>]
                 });
                 json!({"deps": deps.collect::<Vec<_>>()})
             }
-            Kind::Spec => anyhow::bail!("spec uses a separate case format"),
+            Kind::Spec | Kind::Recipe => {
+                anyhow::bail!("{} uses a separate case format", kind.name());
+            }
         };
         ensure!(
             arches.insert(arch.clone(), value).is_none(),
@@ -243,6 +284,127 @@ fn read_manifest<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
 
 fn read_layers(path: &Path, configs: &[String]) -> Result<Vec<Vec<u8>>> {
     configs.iter().map(|layer| read(path, layer)).collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecipeManifest {
+    arches: Vec<String>,
+    #[serde(default)]
+    configs: Vec<String>,
+    input: Option<String>,
+    #[serde(default)]
+    recipes: Vec<String>,
+}
+
+fn dump_recipe_manifest(path: &Path) -> Result<Value> {
+    let case: RecipeManifest = read_manifest(path)?;
+    ensure!(!case.arches.is_empty(), "no arches");
+    let batch = !case.recipes.is_empty();
+    let names = match (&case.input, batch) {
+        (Some(input), false) => std::slice::from_ref(input),
+        (None, true) => case.recipes.as_slice(),
+        _ => anyhow::bail!("recipe cases need either input or recipes"),
+    };
+    let inputs = names
+        .iter()
+        .map(|name| read(path, name))
+        .collect::<Result<Vec<_>>>()?;
+    let layers = read_layers(path, &case.configs)?;
+    let parts: Vec<_> = layers.iter().map(Vec::as_slice).collect();
+    let config_input = combine_configs(&parts);
+    let mut arches = Map::new();
+    for arch in &case.arches {
+        let config = read_config(arch.as_bytes(), &config_input);
+        let outcomes = names
+            .iter()
+            .zip(&inputs)
+            .map(|(name, input)| recipe_outcome(&config, name, input));
+        let value = if batch {
+            json!({"recipes": outcomes.collect::<Result<Vec<_>>>()?})
+        } else {
+            recipe_outcome(&config, &names[0], &inputs[0])?
+        };
+        ensure!(
+            arches.insert(arch.clone(), value).is_none(),
+            "duplicate arch {arch}"
+        );
+    }
+    Ok(Value::Object(arches))
+}
+
+fn recipe_outcome(config: &BuildConfig, name: &str, input: &[u8]) -> Result<Value> {
+    let (buildtype, parse): (_, fn(&BuildConfig, &[u8]) -> _) =
+        match RecipeType::from_recipe_name(name.as_bytes()) {
+            Some(RecipeType::Dsc) => ("dsc", deb::parse),
+            Some(RecipeType::Arch) => ("arch", arch::parse),
+            Some(RecipeType::Apk) => ("apk", apk::parse),
+            _ => anyhow::bail!("{name} is not a dsc, PKGBUILD, or APKBUILD recipe"),
+        };
+    Ok(match parse(config, input) {
+        Ok(info) => json!({"buildtype": buildtype, "result": canonical_recipe(&info)}),
+        Err(RecipeError::Malformed(_)) => json!({"buildtype": buildtype, "died": true}),
+        Err(error) => json!({"buildtype": buildtype, "error": error.to_string()}),
+    })
+}
+
+/// Canonical form of a dsc, PKGBUILD, or APKBUILD result; see `oracle/CANONICAL.md`.
+fn canonical_recipe(info: &RecipeInfo) -> Value {
+    let mut result = Map::new();
+    for (key, value) in [
+        ("name", &info.name),
+        ("version", &info.version),
+        ("release", &info.release),
+    ] {
+        if let Some(value) = value {
+            result.insert(key.to_owned(), json!(value.as_slice()));
+        }
+    }
+    result.insert("deps".to_owned(), json!(bytes_list(&info.deps)));
+    if let Some(exclarch) = &info.exclarch {
+        result.insert("exclarch".to_owned(), json!(bytes_list(exclarch)));
+    }
+    if !info.subpacks.is_empty() {
+        // An APKBUILD without `pkgname` yields an undefined main package.
+        let subpacks: Vec<Value> = info
+            .subpacks
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                if index == 0 && info.name.is_none() {
+                    Value::Null
+                } else {
+                    json!(name.as_slice())
+                }
+            })
+            .collect();
+        result.insert("subpacks".to_owned(), Value::Array(subpacks));
+    }
+    for (key, sources) in &info.source_lists {
+        let key = std::str::from_utf8(key).expect("PKGBUILD source variables are ASCII");
+        result.insert(key.to_owned(), json!(bytes_list(sources)));
+    }
+    if !info.remote_assets.is_empty() {
+        let assets: Vec<Map<String, Value>> = info
+            .remote_assets
+            .iter()
+            .map(|asset| {
+                [
+                    ("url", &asset.url),
+                    ("digest", &asset.digest),
+                    ("file", &asset.file),
+                    ("finalfile", &asset.finalfile),
+                ]
+                .into_iter()
+                .filter_map(|(key, value)| {
+                    Some((key.to_owned(), json!(value.as_ref()?.as_slice())))
+                })
+                .collect()
+            })
+            .collect();
+        result.insert("remoteassets".to_owned(), json!(assets));
+    }
+    Value::Object(result)
 }
 
 fn read(case_path: &Path, name: &str) -> Result<Vec<u8>> {

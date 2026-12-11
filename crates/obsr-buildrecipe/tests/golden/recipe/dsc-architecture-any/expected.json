@@ -1,0 +1,7 @@
+{
+  "obs_build": "20261204",
+  "commit": "a1d70618b41ab5bc2f31985ae20d9af106060745",
+  "result": {
+    "x86_64": {"buildtype":"dsc","result":{"deps":[[120]],"exclarch":[[120,56,54,95,54,52]],"name":[97,97],"version":[49]}}
+  }
+}

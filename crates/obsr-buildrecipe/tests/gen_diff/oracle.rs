@@ -31,6 +31,8 @@ pub(crate) struct Record {
     pub(crate) probe_macros: bool,
     pub(crate) requests: Vec<Vec<String>>,
     pub(crate) extract_native: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) binary_versions: bool,
     /// Base64 contents of the main input.
     pub(crate) input: String,
 }
@@ -45,6 +47,7 @@ impl Record {
             probe_macros: case.probe_macros,
             requests: case.requests.clone(),
             extract_native: case.extract_native,
+            binary_versions: case.binary_versions,
             input: STANDARD.encode(input),
         }
     }
@@ -63,6 +66,7 @@ impl Record {
             probe_macros: self.probe_macros,
             requests: self.requests.clone(),
             extract_native: self.extract_native,
+            binary_versions: self.binary_versions,
         };
         Ok((case, STANDARD.decode(&self.input)?, layers))
     }

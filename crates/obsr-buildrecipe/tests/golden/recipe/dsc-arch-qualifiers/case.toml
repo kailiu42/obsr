@@ -1,0 +1,2 @@
+arches = ["x86_64", "aarch64", "i586"]
+input = "archq.dsc"

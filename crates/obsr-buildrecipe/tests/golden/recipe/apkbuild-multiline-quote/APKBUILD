@@ -1,0 +1,12 @@
+pkgname=ml
+pkgver=1
+depends="
+	a
+	b # not a comment
+	"
+makedepends='single
+	quoted $notexpanded'
+checkdepends="x" # trailing comment
+options="o1" # "quoted comment
+_empty=""
+license=

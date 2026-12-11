@@ -1,0 +1,5 @@
+pkgname=badglob
+pkgver=1
+case "$CARCH" in
+	x86_64|[z-a]) depends="x" ;;
+esac

@@ -1,0 +1,7 @@
+pkgname=nocheck
+pkgver=1
+options="net !check"
+checkdepends="skipped"
+makedepends_build="build-tool"
+makedepends_host="host-lib"
+depends=""

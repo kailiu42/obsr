@@ -1,0 +1,7 @@
+pkgbase=split
+pkgname=('split-core' 'split-extra')
+pkgver=2
+pkgrel=1
+arch=(any)
+makedepends=(meson)
+depends=()

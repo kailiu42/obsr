@@ -13,7 +13,6 @@ kinds = {
     "macros": "input.macros",
     "expand": "input.repo",
     "spec": "input.spec",
-    "version": "input.txt",
     "rich": "input.txt",
 }
 with (root / "case.toml").open("rb") as manifest:
@@ -37,7 +36,18 @@ def read(name):
 
 if not case["arches"]:
     raise ValueError("at least one architecture is required")
-case["input"] = read(case.get("input", kinds[kind]) if kind == "spec" else kinds[kind])
+if kind == "recipe" and "recipes" in case:
+    # Corpus batches parse many recipes against one configuration.
+    case["recipe_paths"] = case.pop("recipes")
+    case["inputs"] = [read(path) for path in case["recipe_paths"]]
+elif kind == "recipe":
+    case["recipe_path"] = case["input"]
+    case["input"] = read(case["input"])
+elif kind == "version":
+    case["binary_versions"] = (root / "input.versions").is_file()
+    case["input"] = read("input.versions" if case["binary_versions"] else "input.txt")
+else:
+    case["input"] = read(case.get("input", kinds[kind]) if kind == "spec" else kinds[kind])
 case["configs"] = [read(path) for path in case.get("configs", [])]
 if kind == "spec":
     includes = case.get("includes", {})

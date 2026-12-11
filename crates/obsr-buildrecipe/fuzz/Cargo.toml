@@ -67,3 +67,24 @@ path = "fuzz_targets/spec.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "recipe_dsc"
+path = "fuzz_targets/recipe_dsc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "recipe_pkgbuild"
+path = "fuzz_targets/recipe_pkgbuild.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "recipe_apkbuild"
+path = "fuzz_targets/recipe_apkbuild.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,4 @@
+pkgname=fuzzy
+pkgver=1
+depends="foo~1.2 bar>=2 baz=~3 so:libx.so.1 cmd:sh py3.11-x~2 !conflict"
+makedepends="weird/name~1"

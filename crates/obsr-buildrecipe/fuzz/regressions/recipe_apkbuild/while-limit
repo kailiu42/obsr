@@ -1,0 +1,12 @@
+pkgname=whiley
+pkgver=1
+_n=0
+while [ $_n -lt 3 ]; do
+	_n=$((_n + 1))
+	depends="$depends dep$_n"
+done
+_m=0
+while [ 1 -eq 1 ]; do
+	_m=$((_m+1))
+done
+makedepends="m$_m"

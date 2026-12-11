@@ -20,6 +20,9 @@ fn replay_fuzz_cases() -> Result<()> {
         "verscmp",
         "expand",
         "spec",
+        "recipe_dsc",
+        "recipe_pkgbuild",
+        "recipe_apkbuild",
     ] {
         let directory = root.join(target);
         let mut samples = fs::read_dir(&directory)?

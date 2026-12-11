@@ -10,10 +10,7 @@ one expansion budget across those calls for each architecture; independent
 `prjconf` macro probes still use a fresh per-line budget. An `expand` case reads
 `input.repo` in Build's Intrepo format and combines the `configs` layers. Each
 entry in `requests` is one argument list for expansion; `extract_native` enables
-native dependency extraction for each request. A `version` case reads
-`input.txt` as LF-separated `LEFT<TAB>RIGHT` pairs and gives, for each pair,
-`rpm`, `rpm_dependency` (missing version or release parts match anything),
-`deb` and `apk` comparison results of -1, 0 or 1. A `rich` case reads
+native dependency extraction for each request. A `rich` case reads
 `input.txt` as LF-separated dependencies and gives, for each one, the
 `parse_rich_dep` `tree` and the `testcase_format` bytes. A tree is `null` if
 parsing fails, `{"atom": bytes}`, or `{"op": OP, "args": [...]}` where `OP` is
@@ -52,6 +49,27 @@ warning prefix but omit the terminal LF. Scalar and array values retain their
 upstream keys, including flat tags such as `source0`, `patch`, `url1`, and
 `icon`. Absent fields are omitted, true flags are `1`, and `deps` and `subpacks`
 are present even when empty.
+
+A `recipe` case names its recipe with `input`; the path selects the type as
+`Build::recipe2buildtype` does (`*.dsc`, `debian/control`, `debian.control`,
+`PKGBUILD`, `APKBUILD`, including `_service:*:` prefixes). Its `configs` are
+combined in order and read per architecture. Each architecture maps to
+`{"buildtype": ..., "result": {...}}`, or `"died": true` in place of `result`
+when upstream dies. A Rust resource limit is reported as `"error": "..."`.
+`result` keeps every key upstream sets. Undefined top-level values and
+undefined remote asset fields are omitted; an undefined array element is
+`null`. Corpus batches list several files in `recipes` instead of `input`;
+each architecture then holds `{"recipes": [...]}` in the same order, and
+`corpus/recipes split` turns a batch into one document per recipe.
+
+A `version` case uses `input.versions` if that file is present. It reads one
+`BINARYTYPE<TAB>LEFT<TAB>RIGHT` comparison per line and returns
+`{"results": [...]}` with -1, 0, or 1 for each input line. The comparator is
+chosen as `Build.pm` does: `deb`, `apk`, and the RPM dependency comparison
+for every other binarytype, including `arch`. Without `input.versions`, the
+case reads LF-separated `LEFT<TAB>RIGHT` pairs from `input.txt` and returns
+`{"comparisons": [...]}`. Each entry contains `rpm`, `rpm_dependency` (missing
+version or release parts match anything), `deb`, and `apk` results.
 
 Test output preserves directive, macro definition, input line, diagnostic,
 request and native dependency order. Package sets and upstream module names are
@@ -102,7 +120,9 @@ compared as a unit. A byte string is compared as one value. For specs,
 `selector.perl_spec_json` and `selector.rust_spec_json` store the literal JSON
 values at the selected pointer. Omitting one of those fields requires the
 selected value to be absent on that side; at least one expected side must be
-specified. An empty pointer compares the whole architecture map or a runner
+specified. A recipe outcome (an object with `buildtype`) is compared as a unit; its known
+differences store both sides in `selector.perl_json` and `selector.rust_json`.
+An empty pointer compares the whole architecture map or a runner
 error such as `{"error":"..."}`.
 The Rust batch envelope also carries `usage`, the per-field high-water mark
 across parses in that case. It is reported separately and is not part of the
@@ -117,8 +137,12 @@ layer in base64) with a numeric `id` and a `kind`. Each request gets one answer
 line, `{"id":ID,"result":OUTPUT}` or `{"id":ID,"failure":BYTES}`; a failure
 means that the oracle died on or timed out (5 s) on that case. Answers go
 through a private copy of standard output, so prints from obs-build go to
-standard error. The container runs with the same limits as for single cases;
-`ORACLE_BATCH_TIMEOUT` (default `1200s`) bounds the whole batch.
+standard error. Set `binary_versions: true` on a `version` request to use the
+three-column format; omitting it uses the two-column format.
+`ORACLE_BATCH_TIMEOUT` (default `1200s`) bounds the whole batch. For directory
+cases, including recipe corpus shards, `ORACLE_TIMEOUT` (default `45s`)
+bounds the container run. `ORACLE_MEMORY` sets the container memory limit
+(default `512m`) for both directory cases and batch modes.
 
 ## Generated inputs
 
