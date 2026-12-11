@@ -61,6 +61,27 @@ fn unterminated_quotes_stay_linear() {
 }
 
 #[test]
+fn apkbuild_caps_line_visits_and_glob_compilations() {
+    let config = read_config(b"x86_64", b"");
+    for (budget, input) in [
+        (
+            "line visits",
+            include_bytes!("../oracle/limits/recipe/apk-line-visits/APKBUILD").as_slice(),
+        ),
+        (
+            "glob compilations",
+            include_bytes!("../oracle/limits/recipe/apk-glob-compilations/APKBUILD").as_slice(),
+        ),
+    ] {
+        assert_eq!(
+            apk::parse(&config, input),
+            Err(RecipeError::ResourceLimit),
+            "{budget}"
+        );
+    }
+}
+
+#[test]
 fn upstream_failures_are_reported_as_malformed() {
     let config = read_config(b"x86_64", b"");
     assert!(matches!(

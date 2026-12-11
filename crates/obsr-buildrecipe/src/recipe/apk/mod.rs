@@ -20,7 +20,7 @@ use regex::bytes::{Captures, Regex, RegexBuilder};
 use self::cond::do_test;
 use super::{
     RecipeError, RecipeInfo, RemoteAsset,
-    text::{Budget, check_size, lines, regex, split, truthy},
+    text::{Budget, check_size, regex, split, truthy},
 };
 use crate::{
     perl::{is_space, split_ws},
@@ -52,6 +52,10 @@ static FUZZY_VERSION: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([a-zA-Z0-9._
 const MAX_LOOP_ITERATIONS: u32 = 100;
 /// Compiled glob patterns kept per recipe.
 const MAX_CACHED_GLOBS: usize = 256;
+/// Maximum regex compilations, including recompilation after cache eviction.
+const MAX_GLOB_COMPILATIONS: usize = 512;
+/// Lines read or replayed during one parse, including empty and quoted lines.
+const MAX_LINES: usize = 256 * 1024;
 /// Compiled size limit for one glob pattern.
 const MAX_GLOB_REGEX_BYTES: usize = 1 << 20;
 
@@ -61,6 +65,7 @@ struct Shell {
     vars: HashMap<BString, BString>,
     budget: Budget,
     globs: HashMap<String, Regex>,
+    glob_compilations_left: usize,
 }
 
 impl Shell {
@@ -73,6 +78,7 @@ impl Shell {
             vars,
             budget: Budget::new(),
             globs: HashMap::new(),
+            glob_compilations_left: MAX_GLOB_COMPILATIONS,
         }
     }
 
@@ -95,6 +101,10 @@ impl Shell {
         if let Some(re) = self.globs.get(&pattern) {
             return Ok(re.clone());
         }
+        self.glob_compilations_left = self
+            .glob_compilations_left
+            .checked_sub(1)
+            .ok_or(RecipeError::ResourceLimit)?;
         self.budget.charge(pattern.len())?;
         let re = RegexBuilder::new(&pattern)
             .unicode(false)
@@ -131,29 +141,55 @@ enum LoopKind {
 }
 
 #[derive(Debug)]
-struct Loop {
+struct Loop<'input> {
     iterations: u32,
     kind: LoopKind,
-    body: Vec<Vec<u8>>,
+    body: Vec<&'input [u8]>,
 }
 
 /// Lines from the recipe, with upstream's pushback queue for loop bodies.
-struct Reader<'a> {
-    file: std::vec::IntoIter<&'a [u8]>,
-    pushback: VecDeque<Vec<u8>>,
+struct Reader<'input> {
+    file: &'input [u8],
+    pushback: VecDeque<&'input [u8]>,
+    lines_left: usize,
 }
 
-impl Reader<'_> {
-    fn next_line(&mut self) -> Option<Vec<u8>> {
-        self.pushback
-            .pop_front()
-            .or_else(|| self.file.next().map(<[u8]>::to_vec))
+impl<'input> Reader<'input> {
+    fn file_line(&mut self) -> Option<&'input [u8]> {
+        if self.file.is_empty() {
+            return None;
+        }
+        let end = self
+            .file
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(self.file.len());
+        let line = &self.file[..end];
+        self.file = self.file.get(end + 1..).unwrap_or_default();
+        Some(line)
+    }
+
+    fn charge_line(&mut self, line: &[u8], budget: &mut Budget) -> Result<(), RecipeError> {
+        self.lines_left = self
+            .lines_left
+            .checked_sub(1)
+            .ok_or(RecipeError::ResourceLimit)?;
+        budget.charge(line.len() + 1)
+    }
+
+    fn next_line(&mut self, budget: &mut Budget) -> Result<Option<&'input [u8]>, RecipeError> {
+        let line = self.pushback.pop_front().or_else(|| self.file_line());
+        if let Some(line) = line {
+            self.charge_line(line, budget)?;
+        }
+        Ok(line)
     }
 
     /// Reads a loop body up to `done`, as upstream `readloopbody` does.
-    fn loop_body(&mut self) -> Option<Vec<Vec<u8>>> {
+    fn loop_body(&mut self, budget: &mut Budget) -> Result<Option<Vec<&'input [u8]>>, RecipeError> {
         let mut body = Vec::new();
-        for line in self.file.by_ref() {
+        while let Some(line) = self.file_line() {
+            self.charge_line(line, budget)?;
             if DONE.is_match(line) {
                 break;
             }
@@ -161,13 +197,13 @@ impl Reader<'_> {
                 .iter()
                 .position(|&b| !is_space(b))
                 .unwrap_or(line.len());
-            body.push(line[start..].to_vec());
+            body.push(&line[start..]);
         }
         if body.is_empty() {
-            return None;
+            return Ok(None);
         }
-        body.push(b"done".to_vec());
-        Some(body)
+        body.push(b"done");
+        Ok(Some(body))
     }
 }
 
@@ -224,16 +260,16 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
     });
     let mut shell = Shell::new(carch);
     let mut reader = Reader {
-        file: lines(input).into_iter(),
+        file: input,
         pushback: VecDeque::new(),
+        lines_left: MAX_LINES,
     };
     let mut ifs: Vec<u32> = Vec::new();
     let mut preamble = true;
     let mut case: Option<Case> = None;
-    let mut active_loop: Option<Loop> = None;
+    let mut active_loop: Option<Loop<'_>> = None;
 
-    while let Some(mut line) = reader.next_line() {
-        shell.budget.charge(line.len())?;
+    while let Some(mut line) = reader.next_line(&mut shell.budget)? {
         if reader.pushback.is_empty()
             && let Some(lp) = &mut active_loop
         {
@@ -247,13 +283,13 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
                         }
                         None => false,
                     },
-                    LoopKind::While { condition } => {
-                        let condition = condition.clone();
-                        do_test(shell.unquotesplit(&condition)?)
-                    }
+                    LoopKind::While { condition } => do_test(shell.unquotesplit(condition)?),
                 };
                 if repeat {
-                    reader.pushback.extend(lp.body.iter().cloned());
+                    if lp.body.len() > reader.lines_left {
+                        return Err(RecipeError::ResourceLimit);
+                    }
+                    reader.pushback.extend(lp.body.iter().copied());
                     continue;
                 }
             }
@@ -267,7 +303,6 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
                 continue;
             }
             if let Some(Case::Pending(word)) = &case {
-                let word = word.clone();
                 let Some(close) = line.iter().position(|&b| b == b')') else {
                     continue;
                 };
@@ -276,7 +311,7 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
                 for pattern in patterns.into_iter().filter(|p| !p.is_empty()) {
                     // Every pattern is compiled, so an invalid one dies even after a match.
                     let re = shell.glob(pattern, false, r"\A", r"\n?\z")?;
-                    matched |= re.is_match(&word);
+                    matched |= re.is_match(word);
                 }
                 if !matched {
                     continue;
@@ -285,28 +320,28 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
                     .iter()
                     .position(|&b| !is_space(b))
                     .map_or(line.len(), |offset| close + 1 + offset);
-                line.drain(..rest);
+                line = &line[rest..];
                 case = Some(Case::Matched(true));
             }
             if matches!(case, Some(Case::Matched(false))) {
                 continue;
             }
-            if let Some(end) = CASE_END.find(&line) {
-                line.truncate(end.start());
+            if let Some(end) = CASE_END.find(line) {
+                line = &line[..end.start()];
                 case = Some(Case::Matched(false));
             }
         }
 
-        if BLANK.is_match(&line) || COMMENT.is_match(&line) {
+        if BLANK.is_match(line) || COMMENT.is_match(line) {
             continue;
         }
         let start = line
             .iter()
             .position(|&b| !is_space(b))
             .unwrap_or(line.len());
-        line.drain(..start);
+        line = &line[start..];
 
-        if preamble && let Some(captures) = CONDITION.captures(&line) {
+        if preamble && let Some(captures) = CONDITION.captures(line) {
             if captures.get(1).is_some() {
                 let last = ifs
                     .last_mut()
@@ -322,11 +357,11 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
             continue;
         }
         if !ifs.is_empty() {
-            if FI.is_match(&line) {
+            if FI.is_match(line) {
                 ifs.pop();
                 continue;
             }
-            if ELSE.is_match(&line) {
+            if ELSE.is_match(line) {
                 if let Some(last) = ifs.last_mut() {
                     *last += 1;
                 }
@@ -336,19 +371,16 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
                 continue;
             }
         }
-        if preamble && let Some(captures) = TEST_AND.captures(&line) {
-            let condition = group(&captures, 1).to_vec();
-            let command = group(&captures, 2).to_vec();
-            line = command;
-            if !do_test(shell.unquotesplit(&condition)?) {
+        if preamble && let Some(captures) = TEST_AND.captures(line) {
+            if !do_test(shell.unquotesplit(group(&captures, 1))?) {
                 continue;
             }
+            line = group(&captures, 2);
         }
         if preamble && line.starts_with(b"case ") {
-            if let Some(captures) = CASE.captures(&line) {
-                let subject = group(&captures, 1).to_vec();
+            if let Some(captures) = CASE.captures(line) {
                 case = shell
-                    .unquotesplit(&subject)?
+                    .unquotesplit(group(&captures, 1))?
                     .into_iter()
                     .next()
                     .map(Case::Pending);
@@ -356,10 +388,10 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
             continue;
         }
         if preamble && active_loop.is_none() && reader.pushback.is_empty() {
-            if let Some(captures) = FOR.captures(&line) {
+            if let Some(captures) = FOR.captures(line) {
                 let var = BString::from(group(&captures, 1));
                 let values = shell.unquotesplit(group(&captures, 2))?;
-                if let Some(body) = reader.loop_body()
+                if let Some(body) = reader.loop_body(&mut shell.budget)?
                     && !values.is_empty()
                 {
                     active_loop = Some(Loop {
@@ -370,26 +402,26 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
                         },
                         body,
                     });
-                    reader.pushback.push_back(b"done".to_vec());
+                    reader.pushback.push_back(b"done");
                 }
                 continue;
             }
-            if let Some(captures) = WHILE.captures(&line) {
+            if let Some(captures) = WHILE.captures(line) {
                 let condition = group(&captures, 1).to_vec();
-                if let Some(body) = reader.loop_body() {
+                if let Some(body) = reader.loop_body(&mut shell.budget)? {
                     active_loop = Some(Loop {
                         iterations: 0,
                         kind: LoopKind::While { condition },
                         body,
                     });
-                    reader.pushback.push_back(b"done".to_vec());
+                    reader.pushback.push_back(b"done");
                 }
                 continue;
             }
         }
 
-        let Some(captures) = ASSIGNMENT.captures(&line) else {
-            if FUNCTION.is_match(&line) {
+        let Some(captures) = ASSIGNMENT.captures(line) else {
+            if FUNCTION.is_match(line) {
                 preamble = false;
             }
             continue;
@@ -425,11 +457,11 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
                 shell.set(name, words.into_iter().next());
                 break;
             }
-            let Some(next) = reader.next_line() else {
+            let Some(next) = reader.next_line(&mut shell.budget)? else {
                 break;
             };
             value.push(b'\n');
-            value.extend_from_slice(&next);
+            value.extend_from_slice(next);
         }
     }
     Ok(result(&shell))

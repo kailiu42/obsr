@@ -1,0 +1,2645 @@
+pkgname=example
+i=0
+while [ "$i" -lt 100 ]; do
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+
+# padding
+i=$((i+1))
+done

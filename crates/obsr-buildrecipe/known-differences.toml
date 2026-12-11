@@ -147,3 +147,23 @@ selector.case = "pkgbuild-expansion-bytes"
 selector.field = "/x86_64"
 selector.perl_json = '{"buildtype":"arch","result":{"deps":[[111,107]],"name":[98,121,116,101,115]}}'
 selector.rust_json = '{"buildtype":"arch","error":"recipe parsing resource limit exceeded"}'
+
+[[difference]]
+id = "apk-line-visits"
+kind = "recipe"
+reason = "Rust caps line visits, counting lines consumed from the file and replayed by loops."
+upstream = "Build/Apk.pm: readloopbody and the pushback queue have no total line limit"
+selector.case = "apk-line-visits"
+selector.field = "/x86_64"
+selector.perl_json = '{"buildtype":"apk","result":{"deps":[],"name":[101,120,97,109,112,108,101]}}'
+selector.rust_json = '{"buildtype":"apk","error":"recipe parsing resource limit exceeded"}'
+
+[[difference]]
+id = "apk-glob-compilations"
+kind = "recipe"
+reason = "Rust caps regex compilations per APKBUILD, including after cache eviction."
+upstream = "Build/Apk.pm: glob2re has no total compilation limit"
+selector.case = "apk-glob-compilations"
+selector.field = "/x86_64"
+selector.perl_json = '{"buildtype":"apk","result":{"deps":[],"name":[101,120,97,109,112,108,101]}}'
+selector.rust_json = '{"buildtype":"apk","error":"recipe parsing resource limit exceeded"}'

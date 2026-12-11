@@ -4,6 +4,11 @@
 expands RPM macros, and computes build dependencies without running Perl, RPM,
 or a resolver process. The compatibility reference is obs-build 20261204.
 
+Debian `.dsc` and `debian/control`, Arch `PKGBUILD`, and Alpine `APKBUILD`
+metadata is read by `recipe::deb`, `recipe::arch`, and `recipe::apk` without
+executing any recipe code. These types also stay disabled in `RecipeParser`
+until their full-corpus comparisons pass.
+
 Use `recipe::RecipeParser` for production dispatch. RPM spec dispatch stays
 disabled until the Factory and Rawhide corpus comparison clears the compatibility
 gate. Use `spec::SpecParser` directly for compatibility testing, selecting
@@ -33,6 +38,12 @@ case without fetching the corpus.
 `oracle/corpus-diff.sh --kind spec --jobs 4 --out target/recipe-oracle` compares
 the rolling Factory and Rawhide spec snapshots. Keep the report and snapshot lock
 together; the source sets change over time.
+
+`oracle/corpus-diff.sh --recipes FAMILY` compares the pinned Debian, Arch, or
+Alpine recipe corpus (`debian-dsc`, `debian-control`, `arch`, `alpine`) or the
+version pairs collected from them (`versions`). Sources are pinned in
+`corpus/recipes.toml` and cached by content under `target/recipe-corpus-cache`;
+`--limit COUNT` samples a family for a quick local check.
 
 See [the canonical format](oracle/CANONICAL.md) for inputs and comparison rules.
 
