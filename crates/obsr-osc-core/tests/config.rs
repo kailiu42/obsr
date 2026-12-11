@@ -106,6 +106,51 @@ fn reads_oscrc_values_with_continuations_without_interpolation() {
 }
 
 #[test]
+fn general_options_apply_overrides_without_changing_host_selection() {
+    let temp = tempfile::tempdir().expect("create oscrc directory");
+    let path = temp.path().join("oscrc");
+    fs::write(
+        &path,
+        "[general]\napiurl=https://active.test\nexclude_glob=*.tmp #*#\n\
+         do_package_tracking=yes\nproject_separator=.\n\
+         [https://active.test]\n[https://other.test/prefix]\naliases=other",
+    )
+    .expect("write oscrc");
+    let config = Config::load_with_env(
+        Some(&path),
+        None,
+        &["DO_PACKAGE_TRACKING=on".into(), "include_files=\"\"".into()],
+        None,
+        |name| match name {
+            "OSC_DO_PACKAGE_TRACKING" => Some("0".into()),
+            "OSC_PROJECT_SEPARATOR" => Some("_".into()),
+            "OSC_INCLUDE_FILES" => Some("*.spec".into()),
+            _ => None,
+        },
+    )
+    .expect("load general overrides");
+    assert!(config.general.do_package_tracking);
+    assert!(config.general.include_files.is_empty());
+    assert_eq!(config.general.project_separator, "_");
+    assert_eq!(config.general.exclude_glob, ["*.tmp", "#*#"]);
+    assert_eq!(
+        config
+            .configured_host("other")
+            .expect("alias")
+            .expect("host")
+            .apiurl
+            .as_str(),
+        "https://other.test/prefix"
+    );
+    assert!(
+        config
+            .configured_host("https://unconfigured.test")
+            .expect("valid URL")
+            .is_none()
+    );
+}
+
+#[test]
 fn locates_oscrc_in_order_without_masking_read_errors() {
     let temp = tempfile::tempdir().expect("create temporary home");
     let home = temp.path();

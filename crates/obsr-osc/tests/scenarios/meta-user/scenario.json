@@ -1,0 +1,17 @@
+{
+  "argv": [
+    "meta",
+    "user",
+    "alice"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/person/alice"
+      },
+      "response": {
+        "body": "<person><login>alice</login><email>alice@example.invalid</email><realname>Alice Example</realname></person>"
+      }
+    }
+  ]
+}

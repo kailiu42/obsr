@@ -1,0 +1,23 @@
+{
+  "argv": [
+    "user",
+    "missing"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/search/person?match=%40login%3D%27missing%27"
+      },
+      "response": {
+        "body": "<collection/>"
+      },
+      "rust_request": {
+        "target": "/person/missing"
+      },
+      "rust_response": {
+        "body": "<status code=\"unknown_package\"><summary>Package does not exist</summary></status>",
+        "status": 404
+      }
+    }
+  ]
+}

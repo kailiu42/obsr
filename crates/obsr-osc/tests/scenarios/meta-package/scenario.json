@@ -1,0 +1,18 @@
+{
+  "argv": [
+    "meta",
+    "pkg",
+    "P",
+    "k"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/source/P/k/_meta"
+      },
+      "response": {
+        "body": "<package name=\"k\" project=\"P\"><title>Golden package</title><description/></package>"
+      }
+    }
+  ]
+}

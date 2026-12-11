@@ -1,0 +1,9 @@
+{
+  "argv": [
+    "status"
+  ],
+  "cwd": "P",
+  "before_from": [
+    "06-rm"
+  ]
+}

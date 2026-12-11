@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "add",
+    "new"
+  ],
+  "cwd": "P/k",
+  "before_from": [
+    "01-checkout"
+  ],
+  "files": {
+    "P/k/new": "fresh input\n"
+  }
+}

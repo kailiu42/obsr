@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "diff"
+  ],
+  "git": {
+    "header": {
+      "type": "obs-metadata-store",
+      "version": "1"
+    },
+    "project": "P",
+    "package": "k"
+  }
+}

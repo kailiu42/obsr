@@ -1,0 +1,19 @@
+{
+  "argv": [
+    "blame",
+    "-u",
+    "P",
+    "k",
+    "note"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/source/P/k/note?view=blame"
+      },
+      "response": {
+        "body": "1 alice first line\n2 alice last line\n"
+      }
+    }
+  ]
+}

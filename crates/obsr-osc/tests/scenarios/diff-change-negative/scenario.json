@@ -1,0 +1,17 @@
+{
+  "argv": ["--no-pager", "diff", "-c", "-2", "-u", "-p", "-M", "--missingok", "note"],
+  "cwd": "P/k",
+  "before_from": ["01-checkout"],
+  "requests": [
+    {
+      "request": {
+        "target": "/source/P/k?cmd=diff&oproject=P&opackage=k&orev=2&rev=1&missingok=1&meta=1&filelimit=0&tarlimit=0&file%5B%5D=note",
+        "method": "POST",
+        "body": ""
+      },
+      "response": {
+        "body": "1c1\n< new line\n---\n> old line\n"
+      }
+    }
+  ]
+}

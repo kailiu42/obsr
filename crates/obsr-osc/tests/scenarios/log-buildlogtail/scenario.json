@@ -1,0 +1,37 @@
+{
+  "argv": [
+    "buildlogtail",
+    "-o",
+    "9",
+    "P",
+    "k",
+    "standard",
+    "x86_64"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/build/P/standard/x86_64/k/_log?view=entry"
+      },
+      "response": {
+        "body": "<directory><entry name=\"_log\" size=\"32\"/></directory>"
+      }
+    },
+    {
+      "request": {
+        "target": "/build/P/standard/x86_64/k/_log?nostream=1&start=23"
+      },
+      "response": {
+        "body": "complete\n"
+      }
+    },
+    {
+      "request": {
+        "target": "/build/P/standard/x86_64/k/_log?nostream=1&start=32"
+      },
+      "response": {
+        "body": ""
+      }
+    }
+  ]
+}

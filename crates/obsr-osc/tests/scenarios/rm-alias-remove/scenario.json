@@ -1,0 +1,10 @@
+{
+  "argv": [
+    "remove",
+    "old"
+  ],
+  "cwd": "P/k",
+  "before_from": [
+    "01-checkout"
+  ]
+}

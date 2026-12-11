@@ -60,12 +60,14 @@ async fn api_streams_binary_upload_download_and_redacts_debug() {
     std::fs::write(&input, bytes).expect("write upload");
     Mock::given(method("GET"))
         .and(path("/read"))
+        .and(header("accept", "application/xml"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
         .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("PUT"))
         .and(path("/write"))
+        .and(header("content-type", "application/xml; charset=utf-8"))
         .and(body_bytes(bytes))
         .and(header("x-private", "secret-test-header"))
         .and(header("authorization", "Bearer secret-test-token"))
@@ -292,6 +294,93 @@ async fn global_ci_token_is_not_forwarded_to_a_secondary_configured_origin() {
         .expect("osc API with an absolute URL");
     success(&result);
     assert_eq!(result.stdout, b"anonymous");
+}
+
+#[tokio::test]
+async fn update_resolves_each_working_copy_without_forwarding_the_active_token() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    let unconfigured = MockServer::start().await;
+    let dir = setup(
+        &primary,
+        &format!(
+            "\n[{}]\nallow_http=1\noidc_token_store=file\n",
+            secondary.uri()
+        ),
+    );
+    for (package, api) in [
+        ("first", primary.uri()),
+        ("second", secondary.uri()),
+        ("third", unconfigured.uri()),
+    ] {
+        let store = dir.path().join(package).join(".osc");
+        std::fs::create_dir_all(store.join("sources")).expect("initialize source cache");
+        for (name, contents) in [
+            ("_project", "P\n".into()),
+            ("_package", format!("{package}\n")),
+            ("_apiurl", format!("{api}\n")),
+            ("_osclib_version", "2.0\n".into()),
+            (
+                "_files",
+                format!("<directory name=\"{package}\" rev=\"1\" />\n"),
+            ),
+        ] {
+            std::fs::write(store.join(name), contents).expect("write working copy");
+        }
+    }
+    for (server, package, authorization) in [
+        (&primary, "first", Some("Bearer primary-api-only")),
+        (&secondary, "second", None),
+    ] {
+        let files = format!("/source/P/{package}");
+        let meta = format!("{files}/_meta");
+        let origin = move |request: &wiremock::Request| {
+            request
+                .headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                == authorization
+        };
+        Mock::given(method("GET"))
+            .and(path(files))
+            .and(origin)
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!("<directory name=\"{package}\" rev=\"2\" />")),
+            )
+            .expect(1)
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(meta))
+            .and(origin)
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "<package name=\"{package}\" project=\"P\"><title/><description/></package>"
+            )))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+    let result = osc(&dir)
+        .args(["up", "first", "second", "third"])
+        .env("OSC_ACCESS_TOKEN", "primary-api-only")
+        .output()
+        .await
+        .expect("update three working copies");
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("has no configured oscrc host"));
+    for package in ["first", "second"] {
+        let manifest = std::fs::read_to_string(dir.path().join(package).join(".osc/_files"))
+            .expect("read updated manifest");
+        assert!(manifest.contains("rev=\"2\""), "{manifest}");
+    }
+    assert!(
+        unconfigured
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty()
+    );
 }
 
 #[tokio::test]

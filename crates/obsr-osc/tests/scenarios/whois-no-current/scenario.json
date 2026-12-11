@@ -1,0 +1,19 @@
+{
+  "argv": [
+    "whois"
+  ],
+  "rust_stdout": "",
+  "rust_stderr": "*** Error: cannot determine the current user; run 'osc login' or pass a login\n",
+  "rust_exit_code": 1,
+  "requests": [
+    {
+      "request": {
+        "target": "/search/person?match=%40login%3D%27alice%27"
+      },
+      "response": {
+        "body": "<collection><person><login>alice</login><email>alice@example.invalid</email><realname>Alice Example</realname></person></collection>"
+      },
+      "rust_request": null
+    }
+  ]
+}

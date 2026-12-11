@@ -1,0 +1,403 @@
+use std::fs;
+use std::process::Output;
+
+use obsr_osc_core::testing::{ScriptedServer, ScriptedStep};
+use tempfile::TempDir;
+use tokio::process::Command;
+
+// Used with the corresponding cases from osc/tests/test_results.py at osc@5471c710.
+const CLEAN: &[u8] =
+    include_bytes!("../../obsr-osc-core/tests/data/upstream-wc/results_fixtures/result.xml");
+const DIRTY: &[u8] =
+    include_bytes!("../../obsr-osc-core/tests/data/upstream-wc/results_fixtures/result-dirty.xml");
+const STATE: &str = "c57e2ee592dbbf26ebf19cc4f1bc1e83";
+
+fn get(path: &str, response: impl AsRef<[u8]>) -> ScriptedStep {
+    ScriptedStep::new("GET", path, 200, response)
+}
+
+fn setup(server: &ScriptedServer, general: &str) -> TempDir {
+    let dir = tempfile::tempdir().expect("create test directory");
+    let root = server.uri();
+    fs::write(
+        dir.path().join("oscrc"),
+        format!(
+            "[general]\napiurl={root}\n{general}\n[{root}]\nallow_http=1\noidc_token_store=file\n"
+        ),
+    )
+    .expect("write test oscrc");
+    dir
+}
+
+fn package_checkout(dir: &TempDir, server: &ScriptedServer) {
+    let store = dir.path().join(".osc");
+    fs::create_dir_all(store.join("sources")).expect("create package store");
+    for (name, value) in [
+        ("_project", "P\n".to_owned()),
+        ("_package", "pkg\n".to_owned()),
+        ("_apiurl", format!("{}\n", server.uri())),
+        ("_osclib_version", "2.0\n".to_owned()),
+    ] {
+        fs::write(store.join(name), value).expect("write package marker");
+    }
+}
+
+async fn invoke(server: &ScriptedServer, dir: &TempDir, args: &[&str]) -> Output {
+    let output = Command::new(env!("CARGO_BIN_EXE_osc"))
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("OSC_CONFIG", dir.path().join("oscrc"))
+        .env("XDG_STATE_HOME", dir.path().join("state"))
+        .current_dir(dir.path())
+        .args(args)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("run osc");
+    server.verify().expect("exact API request sequence");
+    output
+}
+
+fn assert_output(output: &Output, code: i32, stdout: &[u8], stderr: &[u8]) {
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.stdout,
+        stdout,
+        "stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(output.stderr, stderr, "stderr");
+}
+
+#[tokio::test]
+async fn upstream_prjresults() {
+    let server = ScriptedServer::start([get("/build/testproject/_result", CLEAN)]).await;
+    let dir = setup(&server, "");
+    let output = invoke(&server, &dir, &["prjresults", "--xml", "testproject"]).await;
+    assert_output(&output, 0, &[CLEAN, b"\n"].concat(), b"");
+}
+
+#[tokio::test]
+async fn upstream_prjresults_watch() {
+    let server = ScriptedServer::start([
+        get("/build/testproject/_result", DIRTY),
+        get(
+            &format!("/build/testproject/_result?oldstate={STATE}"),
+            CLEAN,
+        ),
+    ])
+    .await;
+    let dir = setup(&server, "");
+    let output = invoke(
+        &server,
+        &dir,
+        &["prjresults", "--watch", "--xml", "testproject"],
+    )
+    .await;
+    assert_output(&output, 0, &[DIRTY, b"\n", CLEAN, b"\n"].concat(), b"");
+}
+
+#[tokio::test]
+async fn upstream_results() {
+    let server = ScriptedServer::start([get(
+        "/build/testproject/_result?package=python-MarkupSafe&multibuild=1&locallink=1",
+        CLEAN,
+    )])
+    .await;
+    let dir = setup(&server, "");
+    let output = invoke(
+        &server,
+        &dir,
+        &["results", "--xml", "testproject", "python-MarkupSafe"],
+    )
+    .await;
+    assert_output(&output, 0, CLEAN, b"");
+}
+
+#[tokio::test]
+async fn upstream_results_watch() {
+    let server = ScriptedServer::start([
+        get(
+            "/build/testproject/_result?package=python-MarkupSafe&multibuild=1&locallink=1",
+            DIRTY,
+        ),
+        get(
+            &format!("/build/testproject/_result?package=python-MarkupSafe&oldstate={STATE}&multibuild=1&locallink=1"),
+            CLEAN,
+        ),
+    ])
+    .await;
+    let dir = setup(&server, "");
+    let output = invoke(
+        &server,
+        &dir,
+        &[
+            "results",
+            "--watch",
+            "--xml",
+            "testproject",
+            "python-MarkupSafe",
+        ],
+    )
+    .await;
+    assert_output(&output, 0, &[DIRTY, CLEAN].concat(), b"");
+}
+
+#[tokio::test]
+async fn results_watch_keeps_multibuild_disabled_after_unsupported_response() {
+    let server = ScriptedServer::start([
+        ScriptedStep::new(
+            "GET",
+            "/build/testproject/_result?package=python-MarkupSafe&multibuild=1&locallink=1&repository=one&repository=two&arch=x86_64",
+            400,
+            b"<status code=\"bad_request\"><summary>unsupported multibuild parameter</summary></status>",
+        ),
+        get(
+            "/build/testproject/_result?package=python-MarkupSafe&repository=one&repository=two&arch=x86_64",
+            DIRTY,
+        ),
+        get(
+            &format!("/build/testproject/_result?package=python-MarkupSafe&oldstate={STATE}&repository=one&repository=two&arch=x86_64"),
+            CLEAN,
+        ),
+    ])
+    .await;
+    let dir = setup(&server, "");
+    let output = invoke(
+        &server,
+        &dir,
+        &[
+            "r",
+            "-w",
+            "--xml",
+            "-r",
+            "one",
+            "-r",
+            "two",
+            "-a",
+            "x86_64",
+            "testproject/python-MarkupSafe",
+        ],
+    )
+    .await;
+    assert_output(&output, 0, &[DIRTY, CLEAN].concat(), b"");
+}
+
+#[tokio::test]
+async fn results_reports_verbose_failure_even_when_repository_rows_are_filtered() {
+    let server = ScriptedServer::start([get(
+        "/build/P/_result?package=pkg&lastbuild=1&code=unresolvable",
+        br#"<resultlist>
+              <result project="P" repository="r" arch="x86_64" code="blocked" state="blocked" />
+              <result project="P" repository="z" arch="x86_64" code="published" state="building">
+                <status package="pkg" code="unresolvable"><details>one, two</details></status>
+              </result>
+            </resultlist>"#,
+    )])
+    .await;
+    let dir = setup(&server, "");
+    let output = invoke(
+        &server,
+        &dir,
+        &[
+            "-v",
+            "results",
+            "-F",
+            "-l",
+            "--no-multibuild",
+            "-s",
+            "unresolvable",
+            "--format",
+            "%(repository)-4s %(package)s %(status)s %%",
+            "P",
+            "pkg",
+        ],
+    )
+    .await;
+    assert_output(
+        &output,
+        1,
+        b"z    pkg unresolvable: \n      one\n      two %\n",
+        b"",
+    );
+}
+
+#[tokio::test]
+async fn results_flavor_xml_retains_status_order_and_reformats_filtered_xml() {
+    let server = ScriptedServer::start([
+        get(
+            "/source/P/pkg/_multibuild?expand=1",
+            b"<multibuild><flavor>one</flavor><package>only</package><flavor>two</flavor></multibuild>",
+        ),
+        get(
+            "/build/P/_result?package=pkg&multibuild=1&locallink=1",
+            br#"<resultlist><result project='P' repository='r' arch='x86_64' code='published'>
+              <status package='pkg:only' code='succeeded'/>
+              <status package='pkg:two' code='succeeded'/>
+              <status package='pkg:one' code='failed'><details>&quot;failed&quot;</details></status>
+            </result><result project='P' repository='elsewhere' arch='x86_64' code='published'>
+              <status package='pkg:two' code='disabled'/>
+            </result></resultlist>"#,
+        ),
+    ])
+    .await;
+    let dir = setup(&server, "");
+    let output = invoke(
+        &server,
+        &dir,
+        &["results", "--xml", "-M", "on*", "P", "pkg"],
+    )
+    .await;
+    let expected = b"<resultlist>\n  <result project=\"P\" repository=\"r\" arch=\"x86_64\" code=\"published\">\n    <status package=\"pkg:only\" code=\"succeeded\" />\n    <status package=\"pkg:one\" code=\"failed\">\n      <details>\"failed\"</details>\n    </status>\n  </result>\n</resultlist>";
+    assert_output(&output, 0, expected, b"");
+}
+
+#[tokio::test]
+async fn results_csv_quotes_details_and_retains_repository_only_rows() {
+    let server = ScriptedServer::start([get(
+        "/build/P/_result?package=pkg&multibuild=1&locallink=1",
+        br#"<resultlist>
+          <result project="P" repository="r" arch="x86_64" code="blocked" state="blocked" />
+          <result project="P" repository="z" arch="x86_64" code="published" state="building">
+            <status package="pkg" code="failed"><details>missing "dep", abort</details></status>
+          </result>
+        </resultlist>"#,
+    )])
+    .await;
+    let dir = setup(&server, "");
+    let output = invoke(
+        &server,
+        &dir,
+        &[
+            "results",
+            "--csv",
+            "--format",
+            "package,project,dirty,code,details",
+            "P",
+            "pkg",
+        ],
+    )
+    .await;
+    assert_output(&output, 0, b"\"\",\"P\",\"True\",\"blocked\",\"\"\n\"pkg\",\"P\",\"False\",\"failed\",\"missing \"\"dep\"\", abort\"\n", b"");
+}
+
+#[tokio::test]
+async fn project_watch_without_xml_exits_two_after_its_stdout_diagnostic() {
+    let server = ScriptedServer::start([]).await;
+    let dir = setup(&server, "");
+    let output = invoke(&server, &dir, &["pr", "-w", "P"]).await;
+    assert_output(
+        &output,
+        2,
+        b"Please implement support for osc prjresults --watch without --xml.\n",
+        b"",
+    );
+}
+
+#[tokio::test]
+async fn buildlog_tail_tracks_wire_byte_offsets_across_partial_timestamps() {
+    let server = ScriptedServer::start([
+        get(
+            "/build/P/repo/x86_64/pkg:doc/_log?view=entry&last=1&lastsucceeded=1",
+            b"<directory><entry size=\"9000\" /></directory>",
+        ),
+        get(
+            "/build/P/repo/x86_64/pkg:doc/_log?nostream=1&start=8990&last=1&lastsucceeded=1",
+            b"[  0.",
+        ),
+        get(
+            "/build/P/repo/x86_64/pkg:doc/_log?nostream=1&start=8995&last=1&lastsucceeded=1",
+            b"20] first\x00\n[1] \x1b[2Jsecond\nlast",
+        ),
+        get(
+            "/build/P/repo/x86_64/pkg:doc/_log?nostream=1&start=9025&last=1&lastsucceeded=1",
+            b"",
+        ),
+    ])
+    .await;
+    let dir = setup(&server, "buildlog_strip_time=1");
+    let url = format!("{}/build/P/repo/x86_64/pkg/_log", server.uri());
+    let output = invoke(
+        &server,
+        &dir,
+        &[
+            "rblt",
+            "-o",
+            "10",
+            "-l",
+            "--last-succeeded",
+            "-M",
+            "doc",
+            &url,
+        ],
+    )
+    .await;
+    assert_output(&output, 0, b"first\nsecond\nlast", b"");
+}
+
+#[tokio::test]
+async fn buildlog_missing_arch_shows_only_valid_repositories() {
+    let server = ScriptedServer::start([
+        get(
+            "/source/P/pkg/_meta",
+            b"<package name=\"pkg\" project=\"P\"><build><disable repository=\"skip\" /></build></package>",
+        ),
+        get(
+            "/source/P/_meta",
+            b"<project name=\"P\"><repository name=\"fast\"><arch>x86_64</arch></repository><repository name=\"skip\"><arch>s390x</arch></repository><repository name=\"slowest\"><arch>aarch64</arch></repository></project>",
+        ),
+    ])
+    .await;
+    let dir = setup(&server, "");
+    package_checkout(&dir, &server);
+    let output = invoke(&server, &dir, &["bl", "fast"]).await;
+    assert_output(
+        &output,
+        2,
+        b"Valid arguments for this package are:\n\nfast     x86_64\nslowest  aarch64\n",
+        b"Missing arguments\n",
+    );
+}
+
+#[tokio::test]
+async fn rebuild_infers_package_and_rebuilds_sorted_flavors_with_filters() {
+    let server = ScriptedServer::start([
+        get(
+            "/source/P/pkg/_multibuild?expand=1",
+            b"<multibuild><package>zip</package><flavor>doc</flavor></multibuild>",
+        ),
+        ScriptedStep::new(
+            "POST",
+            "/build/P?cmd=rebuild&package=pkg&repository=repo&arch=x86_64&code=failed",
+            200,
+            b"<status code=\"ok\"/>",
+        ),
+        ScriptedStep::new(
+            "POST",
+            "/build/P?cmd=rebuild&package=pkg:doc&repository=repo&arch=x86_64&code=failed",
+            200,
+            b"<status code=\"done\"/>",
+        ),
+        ScriptedStep::new(
+            "POST",
+            "/build/P?cmd=rebuild&package=pkg:zip&repository=repo&arch=x86_64&code=failed",
+            200,
+            b"<status code=\"ok\"/>",
+        ),
+    ])
+    .await;
+    let dir = setup(&server, "");
+    package_checkout(&dir, &server);
+    let output = invoke(
+        &server,
+        &dir,
+        &["rebuildpac", "-M", "*", "-f", "-r", "repo", "-a", "x86_64"],
+    )
+    .await;
+    assert_output(&output, 0, b"ok\ndone\nok\n", b"");
+}

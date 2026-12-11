@@ -1,0 +1,26 @@
+{
+  "argv": [
+    "r",
+    "--no-multibuild",
+    "-r",
+    "openSUSE_Factory",
+    "-r",
+    "openSUSE_Leap",
+    "-a",
+    "x86_64",
+    "-a",
+    "i586",
+    "P",
+    "k"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/build/P/_result?package=k&repository=openSUSE_Factory&repository=openSUSE_Leap&arch=x86_64&arch=i586"
+      },
+      "response": {
+        "body_file": "fixtures/results-result.xml"
+      }
+    }
+  ]
+}

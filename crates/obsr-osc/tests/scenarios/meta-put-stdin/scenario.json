@@ -1,0 +1,26 @@
+{
+  "argv": [
+    "meta",
+    "prj",
+    "P",
+    "-F",
+    "-",
+    "-m",
+    "change title",
+    "-R",
+    "-f"
+  ],
+  "stdin": "<project name=\"P\"><title>Golden</title><description/><repository name=\"standard\"><arch>x86_64</arch></repository></project>",
+  "requests": [
+    {
+      "request": {
+        "target": "/source/P/_meta?force=1&remove_linking_repositories=1&comment=change+title",
+        "method": "PUT",
+        "body": "<project name=\"P\"><title>Golden</title><description/><repository name=\"standard\"><arch>x86_64</arch></repository></project>"
+      },
+      "response": {
+        "body": "<status code=\"ok\"><summary>Ok</summary></status>"
+      }
+    }
+  ]
+}

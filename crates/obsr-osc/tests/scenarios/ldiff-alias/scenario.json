@@ -1,0 +1,28 @@
+{
+  "argv": [
+    "--no-pager",
+    "ldiff",
+    "P",
+    "k"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/source/P/k?rev=latest"
+      },
+      "response": {
+        "body": "<directory name=\"k\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><linkinfo project=\"Base\" package=\"source\" baserev=\"7\" rev=\"7\" lsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"_link\" md5=\"3779a5119a8764bce4f5441f7d31114c\" size=\"41\" mtime=\"1234567890\"/></directory>"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/k?cmd=diff&expand=1&oproject=Base&opackage=source&orev=7&rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&unified=1&filelimit=0&tarlimit=0",
+        "method": "POST",
+        "body": ""
+      },
+      "response": {
+        "body": "--- old/note\n+++ new/note\n@@ -1 +1 @@\n-old line\n+new line\n"
+      }
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "argv": [
+    "whois"
+  ],
+  "rust_env": {
+    "OSC_ACCESS_TOKEN": "e30.eyJwcmVmZXJyZWRfdXNlcm5hbWUiOiJhbGljZSJ9.signature"
+  },
+  "requests": [
+    {
+      "request": {
+        "target": "/search/person?match=%40login%3D%27alice%27"
+      },
+      "response": {
+        "body": "<collection><person><login>alice</login><email>alice@example.invalid</email><realname>Alice Example</realname></person></collection>"
+      },
+      "rust_request": {
+        "target": "/person/alice"
+      },
+      "rust_response": {
+        "body": "<person><login>alice</login><email>alice@example.invalid</email><realname>Alice Example</realname></person>"
+      }
+    }
+  ]
+}

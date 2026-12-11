@@ -1,0 +1,20 @@
+{
+  "argv": [
+    "cat",
+    "-u",
+    "P",
+    "k",
+    "missing"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/source/P/k/missing"
+      },
+      "response": {
+        "body": "<status code=\"unknown_package\"><summary>Package does not exist</summary></status>",
+        "status": 404
+      }
+    }
+  ]
+}

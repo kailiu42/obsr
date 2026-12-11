@@ -1,0 +1,15 @@
+{
+  "argv": [
+    "add",
+    "-f",
+    ".ignored"
+  ],
+  "cwd": "P/k",
+  "before_from": [
+    "01-checkout"
+  ],
+  "oscrc": "exclude_glob=.ignored",
+  "files": {
+    "P/k/.ignored": "hidden\n"
+  }
+}

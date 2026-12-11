@@ -1,0 +1,28 @@
+{
+  "argv": [
+    "bl",
+    "-s",
+    "P",
+    "k",
+    "standard",
+    "x86_64"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/build/P/standard/x86_64/k/_log?nostream=1&start=0"
+      },
+      "response": {
+        "body": "[    0s] init\n[    2s] complete\n"
+      }
+    },
+    {
+      "request": {
+        "target": "/build/P/standard/x86_64/k/_log?nostream=1&start=32"
+      },
+      "response": {
+        "body": ""
+      }
+    }
+  ]
+}

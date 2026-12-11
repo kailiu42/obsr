@@ -24,3 +24,14 @@ the Rust test asserts their existence separately.
 To regenerate, run `sh regen-v2.sh` with authenticated `gh` and an interpreter
 with osc's Python dependencies installed (`OSC_PYTHON` can name that interpreter).
 The integration tests use only the checked-in files; Python is not used in CI.
+
+The Tier1 command tests also use source trees and HTTP response transcripts in
+`../upstream-wc/`: `addfile_fixtures`, `commit_fixtures`, `deletefile_fixtures`,
+`difffile_fixtures`, `project_package_status_fixtures`, `results_fixtures`, and
+`update_fixtures` come from the corresponding upstream `tests/` directories at
+the same revision under GPL-2.0-or-later. The command-line scenarios under
+`crates/obsr-osc/tests/scenarios/` use this same Python osc revision as their
+oracle.
+
+`commit_fixtures/testAddedMissing_cfileslocal` is the remote response with the
+skip marker preserved, as done by Python osc's `Package.commit`.

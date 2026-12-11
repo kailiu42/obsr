@@ -1,0 +1,18 @@
+{
+  "argv": [
+    "meta",
+    "user",
+    "missing"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/person/missing"
+      },
+      "response": {
+        "body": "<status code=\"unknown_package\"><summary>Package does not exist</summary></status>",
+        "status": 404
+      }
+    }
+  ]
+}

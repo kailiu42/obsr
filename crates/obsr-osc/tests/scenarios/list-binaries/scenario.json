@@ -1,0 +1,20 @@
+{
+  "argv": [
+    "ls",
+    "-b",
+    "P",
+    "k",
+    "standard",
+    "x86_64"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/build/P/standard/x86_64/k"
+      },
+      "response": {
+        "body": "<binarylist><binary filename=\"k-1.noarch.rpm\" size=\"9\" mtime=\"1234567890\"/></binarylist>"
+      }
+    }
+  ]
+}
