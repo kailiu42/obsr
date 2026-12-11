@@ -1,12 +1,18 @@
 use std::{fs, time::Duration};
 
-use reqwest::{Certificate, Client, Response, redirect::Policy};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
+use reqwest::{Certificate, Client, Response, header::HeaderValue, redirect::Policy};
 use serde::de::DeserializeOwned;
-use url::Url;
+use url::{Url, form_urlencoded};
 
 use crate::{ConfigError, VerifierConfig, VerifyError};
 
 const MAX_BODY: usize = 1024 * 1024;
+
+pub(crate) enum JsonError {
+    Unavailable,
+    Invalid,
+}
 
 pub(crate) fn valid_url(url: &Url, allow_http: bool) -> bool {
     (url.scheme() == "https" || (allow_http && url.scheme() == "http"))
@@ -34,24 +40,39 @@ pub(crate) fn client(config: &VerifierConfig) -> Result<Client, ConfigError> {
     builder.build().map_err(ConfigError::HttpClient)
 }
 
-pub(crate) async fn json<T: DeserializeOwned>(mut response: Response) -> Result<T, VerifyError> {
+pub(crate) fn client_secret_basic(client_id: &str, client_secret: &str) -> HeaderValue {
+    // OAuth encodes each credential before doing HTTP Basic encoding (RFC 6749 §2.3.1).
+    let mut credentials: String = form_urlencoded::byte_serialize(client_id.as_bytes()).collect();
+    credentials.push(':');
+    credentials.extend(form_urlencoded::byte_serialize(client_secret.as_bytes()));
+    let mut encoded = String::from("Basic ");
+    BASE64_STANDARD.encode_string(credentials, &mut encoded);
+    let mut auth =
+        HeaderValue::from_str(&encoded).expect("Basic credentials contain visible ASCII");
+    auth.set_sensitive(true);
+    auth
+}
+
+pub(crate) async fn json<T: DeserializeOwned>(response: Response) -> Result<T, VerifyError> {
     if !response.status().is_success() {
         return Err(VerifyError::IdpUnavailable);
     }
+    read_json(response)
+        .await
+        .map_err(|_| VerifyError::IdpUnavailable)
+}
+
+pub(crate) async fn read_json<T: DeserializeOwned>(mut response: Response) -> Result<T, JsonError> {
     let length = response.content_length().unwrap_or_default();
     if length > MAX_BODY as u64 {
-        return Err(VerifyError::IdpUnavailable);
+        return Err(JsonError::Invalid);
     }
     let mut body = Vec::with_capacity(length as usize);
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| VerifyError::IdpUnavailable)?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|_| JsonError::Unavailable)? {
         if chunk.len() > MAX_BODY - body.len() {
-            return Err(VerifyError::IdpUnavailable);
+            return Err(JsonError::Invalid);
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|_| VerifyError::IdpUnavailable)
+    serde_json::from_slice(&body).map_err(|_| JsonError::Invalid)
 }

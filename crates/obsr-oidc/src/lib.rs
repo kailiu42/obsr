@@ -1,4 +1,4 @@
-//! OpenID Connect and OAuth bearer token verification for a single trusted issuer.
+//! OpenID Connect login and OAuth bearer token verification for a single trusted issuer.
 
 mod config;
 mod discovery;
@@ -7,6 +7,7 @@ mod http;
 mod introspection;
 mod jwks;
 mod jwt;
+mod rp;
 mod token;
 
 use std::{fmt, sync::Arc};
@@ -22,6 +23,7 @@ use jwt::Jws;
 
 pub use config::{IntrospectionConfig, VerifierConfig};
 pub use error::{ConfigError, VerifyError};
+pub use rp::{AuthorizationRequest, IdToken, RelyingParty, RelyingPartyConfig, RpError, TokenSet};
 pub use token::{TokenSource, VerifiedToken};
 
 /// Verifies JWTs and, if configured, opaque bearer tokens from one issuer.
@@ -58,7 +60,7 @@ impl Verifier {
             keys: Keys::new(config.jwks_cache_ttl),
             audiences: config.audiences,
             clock_skew: config.clock_skew,
-            introspection: config.introspection.map(Introspection::new).transpose()?,
+            introspection: config.introspection.map(Introspection::new),
         })
     }
 
@@ -107,6 +109,21 @@ impl Verifier {
 
     async fn verify_jws(&self, jws: Jws<'_>) -> Result<VerifiedToken, VerifyError> {
         let metadata = self.metadata().await?;
+        let claims = self.verify_jws_claims(jws, &metadata).await?;
+        VerifiedToken::from_claims(
+            claims,
+            &metadata.issuer,
+            &self.audiences,
+            self.clock_skew,
+            TokenSource::Jwt,
+        )
+    }
+
+    async fn verify_jws_claims(
+        &self,
+        jws: Jws<'_>,
+        metadata: &Arc<Metadata>,
+    ) -> Result<serde_json::Value, VerifyError> {
         let key = self
             .keys
             .key(&jws.kid, jws.algorithm, || async {
@@ -116,19 +133,12 @@ impl Verifier {
                     .ok_or(VerifyError::InvalidMetadata)?;
                 let result = jwks::fetch(&self.client, uri).await;
                 if result.is_err() {
-                    self.discovery.invalidate(&metadata);
+                    self.discovery.invalidate(metadata);
                 }
                 result
             })
             .await?;
-        let claims = jws.verify(&key)?;
-        VerifiedToken::from_claims(
-            claims,
-            &metadata.issuer,
-            &self.audiences,
-            self.clock_skew,
-            TokenSource::Jwt,
-        )
+        jws.verify(&key)
     }
 
     async fn verify_opaque(&self, token: &str) -> Result<VerifiedToken, VerifyError> {

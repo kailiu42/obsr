@@ -81,15 +81,7 @@ impl VerifiedToken {
         }
         let now = SystemTime::now();
         validate_expiration(expires_at, now, clock_skew)?;
-        for claim in ["nbf", "iat"] {
-            if let Some(date) = date_claim(map, claim)?
-                && date
-                    .duration_since(now)
-                    .is_ok_and(|ahead| ahead > clock_skew)
-            {
-                return Err(VerifyError::NotYetValid);
-            }
-        }
+        validate_start_times(map, now, clock_skew)?;
         let client_id = match string_claim(map, "client_id")? {
             Some(id) => Some(id),
             None => string_claim(map, "azp")?,
@@ -128,7 +120,24 @@ pub(crate) fn validate_expiration(
     Ok(())
 }
 
-fn string_claim<'a>(
+pub(crate) fn validate_start_times(
+    claims: &Map<String, Value>,
+    now: SystemTime,
+    clock_skew: Duration,
+) -> Result<(), VerifyError> {
+    for claim in ["nbf", "iat"] {
+        if let Some(date) = date_claim(claims, claim)?
+            && date
+                .duration_since(now)
+                .is_ok_and(|ahead| ahead > clock_skew)
+        {
+            return Err(VerifyError::NotYetValid);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn string_claim<'a>(
     claims: &'a Map<String, Value>,
     name: &str,
 ) -> Result<Option<&'a str>, VerifyError> {
@@ -155,7 +164,10 @@ fn audiences(value: &Value) -> Result<Vec<String>, VerifyError> {
         .collect()
 }
 
-fn date_claim(claims: &Map<String, Value>, name: &str) -> Result<Option<SystemTime>, VerifyError> {
+pub(crate) fn date_claim(
+    claims: &Map<String, Value>,
+    name: &str,
+) -> Result<Option<SystemTime>, VerifyError> {
     let Some(value) = claims.get(name) else {
         return Ok(None);
     };
