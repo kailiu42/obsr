@@ -158,8 +158,8 @@ fn read_directive(config: &mut BuildConfig, line: &[u8], seen_directive: &mut bo
     } else {
         keyword
     };
-    if let Some(values) = list_field(config, keyword) {
-        update_list(values, args);
+    if let Some(field) = ListField::parse(keyword) {
+        update_list(field.get_mut(config), args);
         *seen_directive = true;
         return;
     }
@@ -265,31 +265,124 @@ fn read_directive(config: &mut BuildConfig, line: &[u8], seen_directive: &mut bo
     *seen_directive = true;
 }
 
-fn list_field<'cfg>(
-    config: &'cfg mut BuildConfig,
-    keyword: &[u8],
-) -> Option<&'cfg mut Vec<BString>> {
-    Some(match keyword {
-        b"preinstall:" => &mut config.preinstall,
-        b"vminstall:" => &mut config.vminstall,
-        b"required:" => &mut config.required,
-        b"support:" => &mut config.support,
-        b"keep:" => &mut config.keep,
-        b"prefer:" => &mut config.prefer,
-        b"ignore:" => &mut config.ignore,
-        b"conflict:" => &mut config.conflict,
-        b"runscripts:" => &mut config.runscripts,
-        b"ignorerebuild:" => &mut config.ignorerebuild,
-        b"alsonative:" => &mut config.alsonative,
-        b"onlynative:" => &mut config.onlynative,
-        b"expandflags:" => &mut config.expandflags,
-        b"buildflags:" => &mut config.buildflags,
-        b"publishflags:" => &mut config.publishflags,
-        b"repourl:" => &mut config.repourl,
-        b"registryurl:" => &mut config.registryurl,
-        b"assetsurl:" => &mut config.assetsurl,
-        _ => return None,
-    })
+/// A config directive that edits one list field with [`update_list`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListField {
+    Preinstall,
+    Vminstall,
+    Required,
+    Support,
+    Keep,
+    Prefer,
+    Ignore,
+    Conflict,
+    Runscripts,
+    Ignorerebuild,
+    Alsonative,
+    Onlynative,
+    Expandflags,
+    Buildflags,
+    Publishflags,
+    Repourl,
+    Registryurl,
+    Assetsurl,
+}
+
+impl ListField {
+    #[cfg(any(test, kani))]
+    pub(super) const ALL: [Self; 18] = [
+        Self::Preinstall,
+        Self::Vminstall,
+        Self::Required,
+        Self::Support,
+        Self::Keep,
+        Self::Prefer,
+        Self::Ignore,
+        Self::Conflict,
+        Self::Runscripts,
+        Self::Ignorerebuild,
+        Self::Alsonative,
+        Self::Onlynative,
+        Self::Expandflags,
+        Self::Buildflags,
+        Self::Publishflags,
+        Self::Repourl,
+        Self::Registryurl,
+        Self::Assetsurl,
+    ];
+
+    /// Looks up a lowercased directive keyword, including its colon.
+    pub(super) fn parse(keyword: &[u8]) -> Option<Self> {
+        Some(match keyword {
+            b"preinstall:" => Self::Preinstall,
+            b"vminstall:" => Self::Vminstall,
+            b"required:" => Self::Required,
+            b"support:" => Self::Support,
+            b"keep:" => Self::Keep,
+            b"prefer:" => Self::Prefer,
+            b"ignore:" => Self::Ignore,
+            b"conflict:" => Self::Conflict,
+            b"runscripts:" => Self::Runscripts,
+            b"ignorerebuild:" => Self::Ignorerebuild,
+            b"alsonative:" => Self::Alsonative,
+            b"onlynative:" => Self::Onlynative,
+            b"expandflags:" => Self::Expandflags,
+            b"buildflags:" => Self::Buildflags,
+            b"publishflags:" => Self::Publishflags,
+            b"repourl:" => Self::Repourl,
+            b"registryurl:" => Self::Registryurl,
+            b"assetsurl:" => Self::Assetsurl,
+            _ => return None,
+        })
+    }
+
+    /// The lowercased keyword, including its colon.
+    #[cfg(any(test, kani))]
+    pub(super) fn keyword(self) -> &'static [u8] {
+        match self {
+            Self::Preinstall => b"preinstall:",
+            Self::Vminstall => b"vminstall:",
+            Self::Required => b"required:",
+            Self::Support => b"support:",
+            Self::Keep => b"keep:",
+            Self::Prefer => b"prefer:",
+            Self::Ignore => b"ignore:",
+            Self::Conflict => b"conflict:",
+            Self::Runscripts => b"runscripts:",
+            Self::Ignorerebuild => b"ignorerebuild:",
+            Self::Alsonative => b"alsonative:",
+            Self::Onlynative => b"onlynative:",
+            Self::Expandflags => b"expandflags:",
+            Self::Buildflags => b"buildflags:",
+            Self::Publishflags => b"publishflags:",
+            Self::Repourl => b"repourl:",
+            Self::Registryurl => b"registryurl:",
+            Self::Assetsurl => b"assetsurl:",
+        }
+    }
+
+    pub(super) fn get_mut(self, config: &mut BuildConfig) -> &mut Vec<BString> {
+        match self {
+            Self::Preinstall => &mut config.preinstall,
+            Self::Vminstall => &mut config.vminstall,
+            Self::Required => &mut config.required,
+            Self::Support => &mut config.support,
+            Self::Keep => &mut config.keep,
+            Self::Prefer => &mut config.prefer,
+            Self::Ignore => &mut config.ignore,
+            Self::Conflict => &mut config.conflict,
+            Self::Runscripts => &mut config.runscripts,
+            Self::Ignorerebuild => &mut config.ignorerebuild,
+            Self::Alsonative => &mut config.alsonative,
+            Self::Onlynative => &mut config.onlynative,
+            Self::Expandflags => &mut config.expandflags,
+            Self::Buildflags => &mut config.buildflags,
+            Self::Publishflags => &mut config.publishflags,
+            Self::Repourl => &mut config.repourl,
+            Self::Registryurl => &mut config.registryurl,
+            Self::Assetsurl => &mut config.assetsurl,
+        }
+    }
 }
 
 fn join_words<'bytes>(words: impl Iterator<Item = &'bytes [u8]>) -> BString {
@@ -303,14 +396,35 @@ fn join_words<'bytes>(words: impl Iterator<Item = &'bytes [u8]>) -> BString {
     result.into()
 }
 
-fn update_list<'bytes>(list: &mut Vec<BString>, args: impl Iterator<Item = &'bytes [u8]>) {
-    for value in args {
+/// One list or map edit: `!*` clears, `!name` removes, anything else adds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListOp<'bytes> {
+    Clear,
+    Remove(&'bytes [u8]),
+    Push(&'bytes [u8]),
+}
+
+impl<'bytes> ListOp<'bytes> {
+    pub(super) fn parse(value: &'bytes [u8]) -> Self {
         if value == b"!*" {
-            list.clear();
+            Self::Clear
         } else if let Some(value) = value.strip_prefix(b"!") {
-            list.retain(|item| item.as_slice() != value);
+            Self::Remove(value)
         } else {
-            list.push(value.into());
+            Self::Push(value)
+        }
+    }
+}
+
+pub(super) fn update_list<'bytes>(
+    list: &mut Vec<BString>,
+    args: impl Iterator<Item = &'bytes [u8]>,
+) {
+    for value in args {
+        match ListOp::parse(value) {
+            ListOp::Clear => list.clear(),
+            ListOp::Remove(value) => list.retain(|item| item.as_slice() != value),
+            ListOp::Push(value) => list.push(value.into()),
         }
     }
 }
@@ -320,16 +434,18 @@ fn update_map<'bytes>(
     key: &[u8],
     args: impl Iterator<Item = &'bytes [u8]>,
 ) {
-    if key == b"!*" {
-        map.clear();
-    } else if let Some(key) = key.strip_prefix(b"!") {
-        map.remove(key);
-    } else {
-        let values = args.map(BString::from).collect();
-        if let Some(existing) = map.get_mut(key) {
-            *existing = values;
-        } else {
-            map.insert(key.into(), values);
+    match ListOp::parse(key) {
+        ListOp::Clear => map.clear(),
+        ListOp::Remove(key) => {
+            map.remove(key);
+        }
+        ListOp::Push(key) => {
+            let values = args.map(BString::from).collect();
+            if let Some(existing) = map.get_mut(key) {
+                *existing = values;
+            } else {
+                map.insert(key.into(), values);
+            }
         }
     }
 }
@@ -503,4 +619,16 @@ fn flag_values(flags: &[BString]) -> BTreeMap<BString, FlagValue> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ListField;
+
+    #[test]
+    fn list_field_keywords_round_trip() {
+        for field in ListField::ALL {
+            assert_eq!(ListField::parse(field.keyword()), Some(field));
+        }
+    }
 }

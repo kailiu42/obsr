@@ -97,9 +97,14 @@ impl MacroTable {
             lua_work: limits.lua_work,
         };
         let result = expander.fragment(input, Settings::default());
-        budget.steps -= limits.steps - expander.steps;
-        budget.bytes -= limits.bytes - expander.bytes;
-        budget.lua_work -= limits.lua_work - expander.lua_work;
+        budget.settle(
+            &limits,
+            &ExpansionBudget {
+                steps: expander.steps,
+                bytes: expander.bytes,
+                lua_work: expander.lua_work,
+            },
+        );
         match result {
             Ok(result) => (result, expander.diagnostic),
             Err(error) => (BString::from(b"MACRO"), expander.diagnostic.or(Some(error))),

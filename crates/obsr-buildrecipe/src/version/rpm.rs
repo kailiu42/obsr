@@ -24,49 +24,69 @@ pub fn rpm(left: &[u8], right: &[u8], mode: VersionMode) -> Ordering {
 
 fn segment_cmp(mut left: &[u8], mut right: &[u8]) -> Ordering {
     loop {
-        (_, left) = take(left, separator);
-        (_, right) = take(right, separator);
-        // A snapshot follows the base version but precedes the next ordinary
-        // segment. A prerelease precedes even the end of a version.
-        let order = class(left.first()).cmp(&class(right.first()));
-        if order != Ordering::Equal || left.is_empty() {
+        let (a, l) = next_segment(left);
+        let (b, r) = next_segment(right);
+        let order = segment_order(a, b);
+        if order != Ordering::Equal || a.class == Class::End {
             return order;
         }
-        match left[0] {
-            b'~' | b'^' => {
-                left = &left[1..];
-                right = &right[1..];
-            }
-            _ => {
-                let digits = left[0].is_ascii_digit();
-                let predicate: fn(&u8) -> bool = if digits {
-                    u8::is_ascii_digit
-                } else {
-                    u8::is_ascii_alphabetic
-                };
-                let (a, l) = take(left, predicate);
-                let (b, r) = take(right, predicate);
-                let order = if digits { number(a, b) } else { a.cmp(b) };
-                if order != Ordering::Equal {
-                    return order;
-                }
-                left = l;
-                right = r;
-            }
-        }
+        left = l;
+        right = r;
     }
 }
 
-fn separator(byte: &u8) -> bool {
+/// The kind of an RPM version segment, in ascending sort order.
+///
+/// A snapshot (`^`) follows the base version but precedes the next ordinary
+/// segment. A prerelease (`~`) precedes even the end of a version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Class {
+    Tilde,
+    End,
+    Caret,
+    Alpha,
+    Digits,
+}
+
+/// One comparable unit of an RPM version, after leading separators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Segment<'version> {
+    pub(super) class: Class,
+    pub(super) text: &'version [u8],
+}
+
+/// Splits the next segment from a version, skipping leading separators.
+pub(super) fn next_segment(input: &[u8]) -> (Segment<'_>, &[u8]) {
+    let (_, rest) = take(input, separator);
+    let class = class(rest.first());
+    let (text, rest) = match class {
+        Class::End => (rest, rest),
+        Class::Tilde | Class::Caret => rest.split_at(1),
+        Class::Alpha => take(rest, u8::is_ascii_alphabetic),
+        Class::Digits => take(rest, u8::is_ascii_digit),
+    };
+    (Segment { class, text }, rest)
+}
+
+/// Orders two segments by class, then numerically or by bytes.
+pub(super) fn segment_order(left: Segment<'_>, right: Segment<'_>) -> Ordering {
+    left.class.cmp(&right.class).then_with(|| match left.class {
+        Class::Digits => number(left.text, right.text),
+        Class::Alpha => left.text.cmp(right.text),
+        Class::Tilde | Class::End | Class::Caret => Ordering::Equal,
+    })
+}
+
+pub(super) fn separator(byte: &u8) -> bool {
     !byte.is_ascii_alphanumeric() && !matches!(byte, b'~' | b'^')
 }
 
-fn class(byte: Option<&u8>) -> u8 {
+pub(super) fn class(byte: Option<&u8>) -> Class {
     match byte {
-        Some(b'~') => 0,
-        None => 1,
-        Some(b'^') => 2,
-        Some(b'0'..=b'9') => 4,
-        Some(_) => 3,
+        Some(b'~') => Class::Tilde,
+        None => Class::End,
+        Some(b'^') => Class::Caret,
+        Some(b'0'..=b'9') => Class::Digits,
+        Some(_) => Class::Alpha,
     }
 }

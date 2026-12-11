@@ -51,7 +51,7 @@ fn append_terminated(output: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
-fn from_scratch(config: &[u8]) -> bool {
+pub(super) fn from_scratch(config: &[u8]) -> bool {
     for line in config.split(|&b| b == b'\n') {
         if starts_with_ignore_case(line, b"FromScratch:") {
             return true;
@@ -66,7 +66,7 @@ fn from_scratch(config: &[u8]) -> bool {
     false
 }
 
-fn after_last_macro_close(config: &[u8]) -> Option<&[u8]> {
+pub(super) fn after_last_macro_close(config: &[u8]) -> Option<&[u8]> {
     let mut end = config.len();
     for line in config.split_inclusive(|&b| b == b'\n').rev() {
         if trim_space(line).eq_ignore_ascii_case(b":Macros") {
@@ -84,7 +84,7 @@ fn after_last_macro_close(config: &[u8]) -> Option<&[u8]> {
     None
 }
 
-fn last_open_macro_block(config: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(super) fn last_open_macro_block(config: &[u8]) -> Option<(&[u8], &[u8])> {
     let mut end = config.len();
     for line in config.split_inclusive(|&b| b == b'\n').rev() {
         let start = end - line.len();
@@ -96,13 +96,13 @@ fn last_open_macro_block(config: &[u8]) -> Option<(&[u8], &[u8])> {
     None
 }
 
-fn starts_with_ignore_case(input: &[u8], prefix: &[u8]) -> bool {
+pub(super) fn starts_with_ignore_case(input: &[u8], prefix: &[u8]) -> bool {
     input
         .get(..prefix.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
-fn trim_space(bytes: &[u8]) -> &[u8] {
+pub(super) fn trim_space(bytes: &[u8]) -> &[u8] {
     let bytes = trim_space_start(bytes);
     &bytes[..bytes
         .iter()

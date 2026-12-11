@@ -48,6 +48,15 @@ impl ExpansionBudget {
         }
     }
 
+    /// Charges the work a line spent: `limits` is what the line started with,
+    /// `remaining` what it has left. Requires `remaining <= limits <= self`
+    /// fieldwise, as when `limits` comes from [`Self::line_limits`].
+    pub(super) fn settle(&mut self, limits: &Self, remaining: &Self) {
+        self.steps -= limits.steps - remaining.steps;
+        self.bytes -= limits.bytes - remaining.bytes;
+        self.lua_work -= limits.lua_work - remaining.lua_work;
+    }
+
     pub(crate) fn charge_bytes(&mut self, bytes: usize) -> Result<(), MacroError> {
         charge_materialized_bytes(&mut self.bytes, bytes)
     }

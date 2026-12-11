@@ -97,7 +97,7 @@ pub struct Preprocessor<'input> {
     macros: MacroTable,
     budget: ExpansionBudget,
     mode: Mode,
-    skip: usize,
+    skip: Skip,
     source: Source,
     pending: VecDeque<Pending>,
     diagnostics: Vec<Diagnostic>,
@@ -157,7 +157,7 @@ impl<'input> Preprocessor<'input> {
             macros,
             budget: ExpansionBudget::for_document(input.len()),
             mode,
-            skip: 0,
+            skip: Skip::ACTIVE,
             source: Source::default(),
             pending: VecDeque::new(),
             diagnostics: Vec::new(),
@@ -232,7 +232,7 @@ impl<'input> Preprocessor<'input> {
             }
             size += consumed;
         }
-        if self.skip != 0 {
+        if !self.skip.is_active() {
             return BString::default();
         }
         let mut blob = Vec::with_capacity(b"macros:\n".len() + size);
@@ -370,7 +370,7 @@ impl<'input> Preprocessor<'input> {
                         false
                     }
                 };
-                self.skip = if active { 0 } else { 2 };
+                self.skip = Skip::opened(active);
                 return true;
             }
             b"ifarch" | b"elifarch" => (b"_target_cpu".as_slice(), false),
@@ -385,7 +385,7 @@ impl<'input> Preprocessor<'input> {
             .filter(|t| !matches!(*t, b"" | b"0"))
             .unwrap_or(b"unknown");
         let matches = split_ws(arg).any(|arg| arg == target);
-        self.skip = if matches ^ invert { 0 } else { 2 };
+        self.skip = Skip::opened(matches ^ invert);
         true
     }
 
@@ -455,7 +455,7 @@ impl Iterator for Preprocessor<'_> {
                 && trim(&line.bytes).eq_ignore_ascii_case(b"macros:")
             {
                 let blob = self.macro_blob();
-                return Some(line.finish(if self.skip == 0 {
+                return Some(line.finish(if self.skip.is_active() {
                     LineKind::Active(blob)
                 } else {
                     LineKind::Skipped
@@ -476,7 +476,7 @@ impl Iterator for Preprocessor<'_> {
                 }
                 continue;
             }
-            let skipped = self.skip != 0;
+            let skipped = !self.skip.is_active();
             let mut expanded = if !skipped && !line.generated && line.bytes.contains(&b'%') {
                 self.expand(&line.bytes, &line.source)
             } else {
@@ -487,17 +487,15 @@ impl Iterator for Preprocessor<'_> {
             {
                 match keyword {
                     b"else" => {
-                        if self.skip <= 2 {
-                            self.skip = 2 - self.skip;
-                        }
+                        self.skip.on_else();
                         return Some(line.finish(LineKind::Conditional));
                     }
                     b"endif" => {
-                        self.skip = self.skip.saturating_sub(2);
+                        self.skip.on_endif();
                         return Some(line.finish(LineKind::Conditional));
                     }
                     b"elif" | b"elifarch" | b"elifos" => {
-                        if self.skip == 2 {
+                        if self.skip.on_elif() {
                             // An expansion that replaces the directive with an error
                             // marker must not make the following branch active.
                             let percent = expanded.len() - trim_start(&expanded).len();
@@ -507,8 +505,6 @@ impl Iterator for Preprocessor<'_> {
                             if let Some((keyword, args)) = directive(&expanded) {
                                 self.open_conditional(keyword, args, &line.source);
                             }
-                        } else if self.skip == 0 {
-                            self.skip = 1;
                         }
                         return Some(line.finish(LineKind::Conditional));
                     }
@@ -517,7 +513,7 @@ impl Iterator for Preprocessor<'_> {
             }
             if skipped {
                 if !line.generated && trim_start(&line.bytes).starts_with(b"%if") {
-                    self.skip = self.skip.saturating_add(2);
+                    self.skip.on_skipped_if();
                 }
                 return Some(line.finish(LineKind::Skipped));
             }
@@ -544,7 +540,7 @@ impl Iterator for Preprocessor<'_> {
             }
             return Some(line.finish(LineKind::Active(expanded)));
         }
-        if !self.done && self.skip != 0 && self.mode == Mode::Config {
+        if !self.done && !self.skip.is_active() && self.mode == Mode::Config {
             self.diagnostics.push(
                 self.source
                     .diagnostic(PreprocessError::UnterminatedConditional),
@@ -556,6 +552,55 @@ impl Iterator for Preprocessor<'_> {
 }
 
 impl FusedIterator for Preprocessor<'_> {}
+
+/// The conditional state as obs-build's skip counter encodes it.
+///
+/// Zero means the current line is active. Inside the innermost conditional,
+/// one means a branch was already taken and two means none has been taken yet;
+/// each skipped nested `%if` adds two. Like upstream, `%else` after an active
+/// branch sets the counter to two, so a malformed later `%elif` is evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Skip(usize);
+
+impl Skip {
+    const ACTIVE: Self = Self(0);
+
+    /// The state after an evaluated `%if` or `%elif` condition.
+    fn opened(active: bool) -> Self {
+        Self(if active { 0 } else { 2 })
+    }
+
+    fn is_active(self) -> bool {
+        self.0 == 0
+    }
+
+    fn on_else(&mut self) {
+        if self.0 <= 2 {
+            self.0 = 2 - self.0;
+        }
+    }
+
+    fn on_endif(&mut self) {
+        self.0 = self.0.saturating_sub(2);
+    }
+
+    /// Applies `%elif`, returning whether its condition must be evaluated.
+    fn on_elif(&mut self) -> bool {
+        match self.0 {
+            0 => {
+                self.0 = 1;
+                false
+            }
+            2 => true,
+            _ => false,
+        }
+    }
+
+    /// Records a nested `%if` inside a skipped region.
+    fn on_skipped_if(&mut self) {
+        self.0 = self.0.saturating_add(2);
+    }
+}
 
 fn pull_line<'a>(input: &mut &'a [u8]) -> Option<(&'a [u8], usize)> {
     if input.is_empty() {
