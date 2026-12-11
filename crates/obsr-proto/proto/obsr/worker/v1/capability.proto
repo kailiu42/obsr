@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+package obsr.worker.v1;
+
+// The signed protobuf payload of an obsrcap.v1 token. Unknown fields are
+// ignored by older verifiers, so new fields may grant permissions only.
+// A restriction on existing permissions requires a new token version.
+message CapabilityClaims {
+  // The job and attempt also grant writes to that attempt's incoming storage.
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+  uint64 lease_id = 3;
+  string worker_id = 4;
+  // Unix seconds.
+  uint64 issued_at = 5;
+  uint64 not_after = 6;
+  repeated SourceGrant sources = 7;
+  repeated BinaryGrant binaries = 8;
+}
+
+// Grants reads for exactly one source snapshot.
+message SourceGrant {
+  string project = 1;
+  string package = 2;
+  string srcmd5 = 3;
+}
+
+// Grants binary reads from exactly one project, repository and architecture.
+message BinaryGrant {
+  string project = 1;
+  string repository = 2;
+  string arch = 3;
+}
