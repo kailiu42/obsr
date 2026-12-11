@@ -6,6 +6,7 @@ on:
       - 'crates/obsr-solv*/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.github/verify-tools.env'
       - '.github/workflows/solv.yml'
   schedule:
     - cron: '31 2 * * *'
@@ -15,7 +16,6 @@ permissions:
   contents: read
 
 env:
-  SOLV_NIGHTLY: nightly-2026-12-01
   CARGO_INCREMENTAL: '0'
 
 jobs:
@@ -27,13 +27,16 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y clang cmake libclang-dev libclang-rt-dev zlib1g-dev liblzma-dev libzstd-dev
-      - run: rustup toolchain install "$SOLV_NIGHTLY" --profile minimal
+      - name: Load verification tool versions
+        run: cat .github/verify-tools.env >> "$GITHUB_ENV"
+      - run: rustup toolchain install "$KANI_TOOLCHAIN" --profile minimal
       - name: AddressSanitizer for Rust and C; UndefinedBehaviorSanitizer for C
         env:
           CC: clang
           OBSR_SOLV_SANITIZE: address,undefined
+          PROPTEST_RNG_SEED: '1'
           RUSTFLAGS: -Zsanitizer=address
-        run: cargo "+$SOLV_NIGHTLY" test --locked -p obsr-solv-sys -p obsr-solv --target x86_64-unknown-linux-gnu
+        run: cargo "+$KANI_TOOLCHAIN" test --locked -p obsr-solv-sys -p obsr-solv --target x86_64-unknown-linux-gnu
 
   fuzz:
     if: github.event_name != 'schedule'
@@ -43,8 +46,10 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y clang cmake libclang-dev libclang-rt-dev zlib1g-dev liblzma-dev libzstd-dev
-      - run: rustup toolchain install "$SOLV_NIGHTLY" --profile minimal --component rust-src
-      - run: cargo install cargo-fuzz --locked --version 0.13.2
+      - name: Load verification tool versions
+        run: cat .github/verify-tools.env >> "$GITHUB_ENV"
+      - run: rustup toolchain install "$KANI_TOOLCHAIN" --profile minimal --component rust-src
+      - run: cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
       # solv_read is not part of the merge gate: libsolv 0.7.41's .solv reader has
       # parser defects on malformed input (see crates/obsr-solv-sys/README.md), so it
       # runs in the report-only nightly job below.
@@ -54,9 +59,9 @@ jobs:
           CC: clang
           OBSR_SOLV_SANITIZE: address,undefined
         run: |
-          cargo "+$SOLV_NIGHTLY" fetch --locked --manifest-path fuzz/Cargo.toml
+          cargo "+$KANI_TOOLCHAIN" fetch --locked --manifest-path fuzz/Cargo.toml
           for target in pkg_header dep_parse expand_small meta_lines; do
-            cargo "+$SOLV_NIGHTLY" fuzz run "$target" -- -max_total_time=60 -max_len=2048
+            cargo "+$KANI_TOOLCHAIN" fuzz run "$target" -- -max_total_time=60 -max_len=2048
           done
           git diff --exit-code -- fuzz/Cargo.lock
 
@@ -70,14 +75,16 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y clang cmake libclang-dev libclang-rt-dev zlib1g-dev liblzma-dev libzstd-dev
-      - run: rustup toolchain install "$SOLV_NIGHTLY" --profile minimal --component rust-src
-      - run: cargo install cargo-fuzz --locked --version 0.13.2
+      - name: Load verification tool versions
+        run: cat .github/verify-tools.env >> "$GITHUB_ENV"
+      - run: rustup toolchain install "$KANI_TOOLCHAIN" --profile minimal --component rust-src
+      - run: cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
       - name: Fuzz the .solv reader and writer
         working-directory: crates/obsr-solv
         env:
           CC: clang
           OBSR_SOLV_SANITIZE: address,undefined
-        run: cargo "+$SOLV_NIGHTLY" fuzz run solv_read -- -max_total_time=600 -max_len=2048
+        run: cargo "+$KANI_TOOLCHAIN" fuzz run solv_read -- -max_total_time=600 -max_len=2048
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
