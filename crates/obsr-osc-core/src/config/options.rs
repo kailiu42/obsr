@@ -99,7 +99,7 @@ pub(super) fn overrides(setopts: &[String]) -> Result<Overrides<'_>, ConfigError
         if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
             return Err(ConfigError::Setopt);
         }
-        if !is_known(&key) || key == "aliases" {
+        if (!is_known(&key) && !super::general::is_known(&key)) || key == "aliases" {
             return Err(ConfigError::UnknownOption(key));
         }
         values.insert(key, ini::empty_quotes(value.trim()));

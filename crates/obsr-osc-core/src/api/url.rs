@@ -47,6 +47,8 @@ pub enum QueryValue<'a> {
     Bool(bool),
     /// A decimal integer.
     Number(i64),
+    /// Repeated unbracketed parameters, in the order given.
+    Repeated(&'a [&'a str]),
     /// Repeated `key[]` parameters, in the order given.
     List(&'a [&'a str]),
 }
@@ -95,6 +97,11 @@ impl ApiUrl {
                     push_pair(&mut encoded, key, if value { "1" } else { "0" }, "")
                 }
                 QueryValue::Number(value) => push_pair(&mut encoded, key, &value.to_string(), ""),
+                QueryValue::Repeated(values) => {
+                    for value in values {
+                        push_pair(&mut encoded, key, value, "");
+                    }
+                }
                 QueryValue::List(_) => {}
             }
         }

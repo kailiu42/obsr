@@ -1,0 +1,344 @@
+//! Build result, artifact, log, and rebuild endpoints.
+
+use std::io;
+
+use bytes::Bytes;
+use obsr_model::xml::{self, ApiStatus, BinaryList, ResultList};
+use reqwest::{Method, Response, StatusCode};
+use serde::Deserialize;
+
+use super::Remote;
+use crate::api::{ApiClient, ApiError, QueryValue, RequestBody};
+
+/// Filters shared by the package and project result endpoints.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct ResultsQuery<'a> {
+    /// Package or flavor, or all packages when absent.
+    pub package: Option<&'a str>,
+    /// Fingerprint of the previous response for long polling.
+    pub old_state: Option<&'a str>,
+    /// Request last-build rather than current scheduler status.
+    pub last_build: bool,
+    /// Include multibuild flavors and local links.
+    pub multibuild: bool,
+    /// Package status code to filter on.
+    pub code: Option<&'a str>,
+    /// Repository filters in request order.
+    pub repositories: &'a [&'a str],
+    /// Architecture filters in request order.
+    pub arches: &'a [&'a str],
+}
+
+/// A parsed result page and the unmodified response for XML output.
+#[derive(Debug)]
+pub struct ResultsPage {
+    /// Repository and package statuses.
+    pub results: ResultList,
+    /// Original XML response bytes.
+    pub xml: Bytes,
+    /// Whether the server accepted multibuild and local-link expansion.
+    pub multibuild: bool,
+}
+
+/// Coordinates of a single package build.
+#[derive(Debug, Clone, Copy)]
+pub struct LogTarget<'a> {
+    /// Build project.
+    pub project: &'a str,
+    /// Repository where the package was built.
+    pub repository: &'a str,
+    /// Build architecture.
+    pub arch: &'a str,
+    /// Package or multibuild flavor.
+    pub package: &'a str,
+}
+
+impl<'a> LogTarget<'a> {
+    fn path(self) -> [&'a str; 6] {
+        [
+            "build",
+            self.project,
+            self.repository,
+            self.arch,
+            self.package,
+            "_log",
+        ]
+    }
+}
+
+/// Historical log selectors, independent of the byte range or entry view.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LogSelection {
+    /// Select the last finished build log.
+    pub last: bool,
+    /// Select the last successful build log.
+    pub last_succeeded: bool,
+}
+
+impl LogSelection {
+    fn append(self, suffix: &mut [(&str, QueryValue<'_>)]) -> usize {
+        let mut len = 0;
+        for (key, enabled) in [("last", self.last), ("lastsucceeded", self.last_succeeded)] {
+            if enabled {
+                suffix[len] = (key, QueryValue::Bool(true));
+                len += 1;
+            }
+        }
+        len
+    }
+}
+
+/// Restrict a rebuild to packages with the selected coordinates and build status.
+#[derive(Debug, Default, Clone, Copy)]
+#[non_exhaustive]
+pub struct RebuildQuery<'a> {
+    /// Package or flavor, or all packages when absent.
+    pub package: Option<&'a str>,
+    /// Repository to rebuild, or all repositories when absent.
+    pub repository: Option<&'a str>,
+    /// Architecture to rebuild, or all architectures when absent.
+    pub arch: Option<&'a str>,
+    /// Rebuild only failed packages.
+    pub failed: bool,
+}
+
+#[derive(Deserialize)]
+struct LogListing {
+    entry: LogEntry,
+}
+
+#[derive(Deserialize)]
+struct LogEntry {
+    #[serde(rename = "@size")]
+    size: i64,
+}
+
+#[derive(Default, Deserialize)]
+struct Multibuild {
+    #[serde(rename = "flavor", default)]
+    flavors: Vec<String>,
+    #[serde(rename = "package", default)]
+    legacy_flavors: Vec<String>,
+}
+
+impl Remote<'_> {
+    /// List the built binaries for a package, or the repository itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns transport or XML decoding errors.
+    pub async fn binary_list(
+        &self,
+        project: &str,
+        repository: &str,
+        arch: &str,
+        package: Option<&str>,
+    ) -> Result<BinaryList, ApiError> {
+        let path = [
+            "build",
+            project,
+            repository,
+            arch,
+            package.unwrap_or("_repository"),
+        ];
+        let response = self
+            .send(Method::GET, &path, &[], RequestBody::Empty)
+            .await?;
+        ApiClient::decode_xml(response).await
+    }
+
+    /// Fetch the result page for a project or package.
+    ///
+    /// # Errors
+    ///
+    /// Returns transport or XML decoding errors. OBS gateway timeouts restart the poll.
+    pub async fn results(
+        &self,
+        project: &str,
+        filters: &ResultsQuery<'_>,
+    ) -> Result<ResultsPage, ApiError> {
+        use QueryValue::{Bool, Repeated, Text};
+
+        let mut multibuild = filters.multibuild;
+        let mut query = Vec::with_capacity(8);
+        let xml = loop {
+            query.clear();
+            if let Some(package) = filters.package {
+                query.push(("package", Text(package)));
+            }
+            if let Some(old_state) = filters.old_state {
+                query.push(("oldstate", Text(old_state)));
+            }
+            if filters.last_build {
+                query.push(("lastbuild", Bool(true)));
+            }
+            if multibuild {
+                query.extend([("multibuild", Bool(true)), ("locallink", Bool(true))]);
+            }
+            if let Some(code) = filters.code {
+                query.push(("code", Text(code)));
+            }
+            query.extend([
+                ("repository", Repeated(filters.repositories)),
+                ("arch", Repeated(filters.arches)),
+            ]);
+
+            match self
+                .send(
+                    Method::GET,
+                    &["build", project, "_result"],
+                    &query,
+                    RequestBody::Empty,
+                )
+                .await
+            {
+                Ok(response) => break response.bytes().await?,
+                Err(ApiError::Http {
+                    code: StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT,
+                    ..
+                }) => continue,
+                Err(
+                    error @ ApiError::Http {
+                        code: StatusCode::BAD_REQUEST,
+                        ..
+                    },
+                ) if multibuild
+                    && error
+                        .summary()
+                        .is_some_and(|summary| summary.contains("multibuild")) =>
+                {
+                    multibuild = false;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let text = std::str::from_utf8(&xml)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let results = xml::from_str(text)?;
+        Ok(ResultsPage {
+            results,
+            xml,
+            multibuild,
+        })
+    }
+
+    /// Resolve the on-server multibuild configuration to its declared flavor names.
+    ///
+    /// # Errors
+    ///
+    /// Returns request or XML decoding errors, except absent configuration (HTTP 404).
+    pub async fn multibuild_flavors(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<Vec<String>, ApiError> {
+        let response = self
+            .send(
+                Method::GET,
+                &["source", project, package, "_multibuild"],
+                &[("expand", QueryValue::Bool(true))],
+                RequestBody::Empty,
+            )
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(ApiError::Http {
+                code: StatusCode::NOT_FOUND,
+                ..
+            }) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let bytes = response.bytes().await?;
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let config: Multibuild = xml::from_str(text)?;
+        let mut flavors = config.flavors;
+        flavors.extend(config.legacy_flavors);
+        Ok(flavors)
+    }
+
+    /// Fetch the size of a build log without requesting log content.
+    ///
+    /// # Errors
+    ///
+    /// Returns transport or XML decoding errors.
+    pub async fn log_entry(
+        &self,
+        target: LogTarget<'_>,
+        selection: LogSelection,
+    ) -> Result<i64, ApiError> {
+        let mut query = [("view", QueryValue::Text("entry")); 3];
+        let len = 1 + selection.append(&mut query[1..]);
+        let response = self
+            .send(
+                Method::GET,
+                &target.path(),
+                &query[..len],
+                RequestBody::Empty,
+            )
+            .await?;
+        let listing: LogListing = ApiClient::decode_xml(response).await?;
+        Ok(listing.entry.size)
+    }
+
+    /// Open the next nonblocking slice of a build log for streaming.
+    ///
+    /// # Errors
+    ///
+    /// Returns request errors before the start of the response body.
+    pub async fn log_chunk(
+        &self,
+        target: LogTarget<'_>,
+        offset: i64,
+        selection: LogSelection,
+    ) -> Result<Response, ApiError> {
+        let mut query = [("nostream", QueryValue::Bool(true)); 4];
+        query[1] = ("start", QueryValue::Number(offset));
+        let len = 2 + selection.append(&mut query[2..]);
+        self.send(
+            Method::GET,
+            &target.path(),
+            &query[..len],
+            RequestBody::Empty,
+        )
+        .await
+    }
+
+    /// Trigger a rebuild and return the server operation status.
+    ///
+    /// # Errors
+    ///
+    /// Returns transport or XML decoding errors.
+    pub async fn rebuild(
+        &self,
+        project: &str,
+        filters: &RebuildQuery<'_>,
+    ) -> Result<ApiStatus, ApiError> {
+        use QueryValue::Text;
+
+        let mut query = vec![("cmd", Text("rebuild"))];
+        for (key, value) in [
+            ("package", filters.package),
+            ("repository", filters.repository),
+            ("arch", filters.arch),
+            ("code", filters.failed.then_some("failed")),
+        ] {
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                query.push((key, Text(value)));
+            }
+        }
+        let response = self
+            .send(
+                Method::POST,
+                &["build", project],
+                &query,
+                RequestBody::Empty,
+            )
+            .await?;
+        ApiClient::decode_xml(response).await
+    }
+}

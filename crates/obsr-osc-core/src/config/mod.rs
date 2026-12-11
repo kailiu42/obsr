@@ -1,5 +1,6 @@
 //! Read-only `oscrc` configuration and effective host selection.
 
+mod general;
 mod ini;
 mod options;
 mod paths;
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use url::Url;
 
+pub use general::GeneralOptions;
 pub use options::{Host, TokenMode};
 
 /// A configuration file or override could not be used.
@@ -79,6 +81,10 @@ pub struct Config {
     pub hosts: Vec<Host>,
     /// User-facing diagnostics that do not prevent using the configuration.
     pub warnings: Vec<String>,
+    /// Effective settings shared by all hosts.
+    pub general: GeneralOptions,
+    configured_count: usize,
+    aliases: BTreeMap<String, usize>,
     extra: BTreeMap<String, BTreeMap<String, String>>,
 }
 
@@ -88,6 +94,7 @@ impl fmt::Debug for Config {
             .field("active", &self.active)
             .field("hosts", &self.hosts)
             .field("warnings", &self.warnings)
+            .field("general", &self.general)
             .finish_non_exhaustive()
     }
 }
@@ -96,7 +103,7 @@ impl Config {
     /// Load configuration using the supplied overrides and the process environment.
     ///
     /// URL precedence is `-A`, `--setopt apiurl`, working copy, `OSC_APIURL`, then
-    /// `[general] apiurl`. Other `--setopt` entries apply only to the selected host.
+    /// `[general] apiurl`. Host-specific `--setopt` entries apply only to the selected host.
     ///
     /// # Errors
     ///
@@ -186,6 +193,7 @@ impl Config {
                 index
             }
         };
+        let configured_count = urls.len();
 
         let env_retries = paths::env_text(&get_env, "OSC_HTTP_RETRIES");
         let hosts: Vec<Host> = hosts
@@ -224,6 +232,11 @@ impl Config {
         if active.apiurl.scheme() == "http" && !active.allow_http {
             return Err(ConfigError::PlainHttp(active.apiurl.clone()));
         }
+        let general = GeneralOptions::load(general, &overrides, &get_env)?;
+        let aliases = aliases
+            .into_iter()
+            .map(|(key, index)| (key.to_owned(), index))
+            .collect();
         let extra = sections
             .into_iter()
             .filter_map(|section| {
@@ -240,6 +253,9 @@ impl Config {
             active: active.clone(),
             hosts,
             warnings,
+            general,
+            configured_count,
+            aliases,
             extra,
         })
     }
@@ -249,6 +265,20 @@ impl Config {
     #[must_use]
     pub fn extra(&self, section: &str, key: &str) -> Option<&str> {
         self.extra.get(section)?.get(key).map(String::as_str)
+    }
+
+    /// Find an explicitly configured API host for a working copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `selector` is neither a configured alias nor a valid HTTP(S) base.
+    pub fn configured_host(&self, selector: &str) -> Result<Option<&Host>, ConfigError> {
+        let hosts = &self.hosts[..self.configured_count];
+        if let Some(&index) = self.aliases.get(selector) {
+            return Ok(Some(&hosts[index]));
+        }
+        let url = options::api_url(selector)?;
+        Ok(hosts.iter().find(|host| host.apiurl == url))
     }
 }
 

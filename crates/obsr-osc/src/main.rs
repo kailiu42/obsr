@@ -4,16 +4,23 @@
 //!
 //! RFC-0001 §§4, 15; OBSR-31 and OBSR-32.
 
+mod args;
 mod cli;
 mod commands;
 mod context;
+mod editor;
+mod errors;
+mod message;
 mod output;
+mod pager;
 
+use std::cell::Cell;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
 use cli::Cli;
+use context::Context;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -29,19 +36,33 @@ fn main() -> ExitCode {
         }
     };
     let traceback = cli.traceback;
+    let tier_one = cli.command.is_tier_one();
     let result = runtime.block_on(async move {
-        tokio::select! {
-            result = commands::run(cli) => result.map(|()| ExitCode::SUCCESS),
-            signal = tokio::signal::ctrl_c() => signal.map(|()| {
-                eprintln!("interrupted!");
-                ExitCode::from(130)
-            }).map_err(Into::into),
+        let context = Context::load(&cli)?;
+        let interrupted = Cell::new(false);
+        let interrupt = async {
+            tokio::signal::ctrl_c().await?;
+            interrupted.set(true);
+            // The command future must keep running while a confirmed commit needs its refetch.
+            context.commit_critical().wait_for_safe_stop().await;
+            Ok::<_, std::io::Error>(())
+        };
+        let result = tokio::select! {
+            biased;
+            signal = interrupt => signal.map_err(Into::into),
+            result = commands::run(cli, &context) => result,
+        };
+        if interrupted.get() {
+            eprintln!("interrupted!");
+            Ok(ExitCode::from(130))
+        } else {
+            result.map(|()| ExitCode::SUCCESS)
         }
     });
     // Native keyrings may still be waiting for an unlock prompt after cancellation.
     runtime.shutdown_timeout(Duration::ZERO);
     match result {
         Ok(code) => code,
-        Err(error) => output::report(&error, traceback),
+        Err(error) => output::report(&error, traceback, tier_one),
     }
 }

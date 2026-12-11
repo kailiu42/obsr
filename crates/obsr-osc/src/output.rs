@@ -4,11 +4,13 @@ use std::process::ExitCode;
 use anyhow::Error;
 use obsr_osc_core::api::ApiError;
 use obsr_osc_core::auth::DeviceFlowUi;
+use obsr_osc_core::wc::WcError;
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 use url::Url;
 
 use crate::cli::Cli;
+use crate::errors::CliError;
 
 pub(crate) fn init_logs(cli: &Cli) {
     let directives = if cli.debug {
@@ -17,7 +19,7 @@ pub(crate) fn init_logs(cli: &Cli) {
         "off,obsr_osc_core=warn,obsr_osc_core::api=trace"
     } else if cli.http_debug {
         "off,obsr_osc_core=warn,obsr_osc_core::api=debug"
-    } else if cli.verbose {
+    } else if cli.verbose && !cli.command.is_tier_one() {
         "off,obsr_osc_core=info"
     } else {
         "off,obsr_osc_core=warn"
@@ -31,19 +33,52 @@ pub(crate) fn init_logs(cli: &Cli) {
         .init();
 }
 
-pub(crate) fn report(error: &Error, traceback: bool) -> ExitCode {
-    if let Some(http @ ApiError::Http { code, .. }) = error.downcast_ref::<ApiError>() {
+pub(crate) fn report(error: &Error, traceback: bool, tier_one: bool) -> ExitCode {
+    if let Some(cli) = error.downcast_ref::<CliError>() {
+        if !cli.message.is_empty() {
+            eprintln!("{}", cli.message);
+        }
+        if cli.code != 2 {
+            crate::message::report_backups();
+        }
+        return ExitCode::from(cli.code);
+    }
+    let wc = error.downcast_ref::<WcError>();
+    let api = error.downcast_ref::<ApiError>().or(match wc {
+        Some(WcError::Api(error)) => Some(error),
+        _ => None,
+    });
+    if let Some(http @ ApiError::Http { code, .. }) = api {
         eprintln!("Server returned an error: {http}");
+        let context = error.to_string();
+        if context != http.to_string() {
+            eprintln!("{}", visible(&context));
+        }
         if matches!(code.as_u16(), 400 | 403 | 404 | 500)
             && let Some(summary) = http.summary()
         {
             eprintln!("{}", visible(summary));
         }
+    } else if matches!(
+        wc,
+        Some(
+            WcError::Io(_)
+                | WcError::NotWorkingCopy { .. }
+                | WcError::Unversioned(_)
+                | WcError::Inconsistent { .. }
+        )
+    ) {
+        eprintln!("{error:#}");
+    } else if tier_one {
+        eprintln!("*** Error: {error:#}");
     } else {
         eprintln!("osc: {error:#}");
     }
     if traceback {
         eprintln!("{}", std::backtrace::Backtrace::force_capture());
+    }
+    if tier_one {
+        crate::message::report_backups();
     }
     ExitCode::FAILURE
 }
