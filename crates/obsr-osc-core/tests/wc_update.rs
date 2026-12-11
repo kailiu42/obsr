@@ -432,7 +432,22 @@ transcript!(resume_after_remote_deletion, "resume_deleted", Some("1"), None, fal
     assert!(!f.root.join(".osc/sources/added").exists());
 });
 
-async fn resume_clean_merge(active: bool) {
+fn mark_merge(f: &Fixture, manifest: impl AsRef<[u8]>, name: &str) {
+    fs::write(
+        f.root.join(".osc/_in_update_merge"),
+        [&Md5::digest(manifest.as_ref())[..], name.as_bytes()].concat(),
+    )
+    .expect("record merge completion");
+}
+
+enum MergeReplay {
+    Backup,
+    Committed,
+    EditedSidecar,
+    MissingSidecar,
+}
+
+async fn resume_clean_merge(replay: MergeReplay) {
     const BASE: &[u8] = b"top\none\ntwo\nthree\nbottom\n";
     const MINE: &[u8] = b"local\none\ntwo\nthree\nbottom\n";
     const THEIRS: &[u8] = b"top\none\ntwo\nthree\nupstream\n";
@@ -442,18 +457,22 @@ async fn resume_clean_merge(active: bool) {
     let journal = f.pending(&target);
     fs::write(f.root.join("script"), MERGED).expect("interrupted working result");
     fs::write(f.root.join("script.mine"), MINE).expect("mine");
-    fs::write(f.root.join("script.new"), THEIRS).expect("theirs");
+    match replay {
+        MergeReplay::Backup | MergeReplay::Committed => {
+            fs::write(f.root.join("script.new"), THEIRS).expect("theirs");
+        }
+        MergeReplay::EditedSidecar => {
+            fs::write(f.root.join("script.new"), b"edited after merge\n").expect("edited theirs");
+        }
+        MergeReplay::MissingSidecar => {}
+    }
+    mark_merge(&f, &target, "script");
     let mut steps = Vec::new();
+    let active = matches!(replay, MergeReplay::Backup);
     if active {
         fs::write(journal.join("script"), MINE).expect("original contents");
         #[cfg(unix)]
         f.set_mode(".osc/_in_update/script", 0o751);
-        steps.push(ScriptedStep::new(
-            "GET",
-            "/source/osctest/replay/script?rev=2",
-            200,
-            THEIRS,
-        ));
     } else {
         #[cfg(unix)]
         f.set_mode("script", 0o751);
@@ -463,6 +482,14 @@ async fn resume_clean_merge(active: bool) {
             b"local\none\ntwo\nthree\npost-crash\n",
         )
         .expect("edit after merge commit");
+    }
+    if !matches!(replay, MergeReplay::Committed) {
+        steps.push(ScriptedStep::new(
+            "GET",
+            "/source/osctest/replay/script?rev=2",
+            200,
+            THEIRS,
+        ));
     }
     steps.extend([
         get("/source/osctest/replay/_meta", META),
@@ -490,7 +517,12 @@ async fn resume_clean_merge(active: bool) {
     );
     f.assert_file(".osc/sources/script", THEIRS);
     assert_eq!(f.status("script"), FileState::Modified);
-    for path in ["script.mine", "script.new", ".osc/_in_update"] {
+    for path in [
+        "script.mine",
+        "script.new",
+        ".osc/_in_update",
+        ".osc/_in_update_merge",
+    ] {
         assert!(!f.root.join(path).exists(), "{path}");
     }
     #[cfg(unix)]
@@ -499,17 +531,55 @@ async fn resume_clean_merge(active: bool) {
 
 #[tokio::test]
 async fn resume_merge_replays_against_old_pristine_with_backup() {
-    resume_clean_merge(true).await;
+    resume_clean_merge(MergeReplay::Backup).await;
 }
 
 #[tokio::test]
 async fn resume_committed_clean_merge_updates_old_pristine_without_remerging() {
-    resume_clean_merge(false).await;
+    resume_clean_merge(MergeReplay::Committed).await;
+}
+
+#[tokio::test]
+async fn resume_committed_merge_refetches_when_the_new_sidecar_was_edited_or_removed() {
+    resume_clean_merge(MergeReplay::EditedSidecar).await;
+    resume_clean_merge(MergeReplay::MissingSidecar).await;
+}
+
+#[tokio::test]
+async fn resume_before_merge_leaves_unrelated_working_files_untouched() {
+    const BASE: &[u8] = b"local base\n";
+    const THEIRS: &[u8] = b"upstream update\n";
+    let f = Fixture::with_sources(&[("script", BASE)]);
+    let target = listing(2, &[("script", THEIRS)]);
+    f.pending(&target);
+    fs::write(f.root.join("script.mine"), b"user's file\n").expect("sibling file");
+    fs::write(f.root.join("script.new"), THEIRS).expect("other sibling file");
+    let (result, output) = f
+        .update(
+            vec![
+                ScriptedStep::new("GET", "/source/osctest/replay/script?rev=2", 200, THEIRS),
+                get("/source/osctest/replay/_meta", META),
+                ScriptedStep::new("GET", "/source/osctest/replay?rev=2", 200, target),
+                get("/source/osctest/replay/_meta", META),
+            ],
+            Some("2"),
+            None,
+            false,
+        )
+        .await;
+    result.expect("resume before touching the working file");
+    assert!(output.contains("U    script\n"), "{output}");
+    f.assert_file("script", THEIRS);
+    f.assert_file(".osc/sources/script", THEIRS);
+    f.assert_file("script.mine", b"user's file\n");
+    f.assert_file("script.new", THEIRS);
 }
 
 async fn resume_conflict(active: bool) {
     let f = Fixture::new("conflict");
-    let journal = f.pending(fixture("testUpdateConflict_files"));
+    let target = fixture("testUpdateConflict_files");
+    let journal = f.pending(&target);
+    mark_merge(&f, &target, "merge");
     let mine = fixture("osctest/conflict/merge");
     let theirs = fixture("testUpdateConflict_merge");
     let committed = b"<<<<<<< ./merge.mine\nlocal\n=======\nremote\n>>>>>>> ./merge.new\n";
