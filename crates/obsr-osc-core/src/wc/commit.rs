@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use md5::{Digest, Md5};
@@ -41,6 +42,26 @@ pub struct CommitOptions<'a> {
     pub display_path: Option<&'a Path>,
     /// Signal coordination shared with the command runner, if any.
     pub critical: Option<&'a CommitCritical>,
+    /// How long to wait for server-side source services after committing.
+    pub service_poll: ServicePoll,
+}
+
+/// Polling policy for server-side source services after a commit.
+#[derive(Debug, Clone, Copy)]
+pub struct ServicePoll {
+    /// Delay before each status request.
+    pub interval: Duration,
+    /// Maximum number of status requests while the service is running.
+    pub attempts: usize,
+}
+
+impl Default for ServicePoll {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(2),
+            attempts: 300,
+        }
+    }
 }
 
 /// Allows cancellation to wait until an accepted revision has reached its working copy.
@@ -143,16 +164,13 @@ impl PackageWc {
             return Ok(CommitOutcome::Skipped);
         }
 
-        output("Transmitting file data ");
+        let stage = Stage::new(&self.store)?;
+        changes.stage_changed(&self.store, &stage)?;
         let mut body = changes.body();
+        output("Transmitting file data ");
         let mut response = names
             .send_filelist(remote, &link, options, &body, true)
             .await?;
-        let stage = Stage::new(&self.store)?;
-        for name in &changes.changed {
-            let entry = &changes.entries[name];
-            stage.copy(name, &self.store.root().join(name), &entry.md5)?;
-        }
         if response.directory.error.is_some() {
             let mut hashed = false;
             for entry in entries(&response.directory).filter(|entry| entry.hash.is_some()) {
@@ -195,8 +213,12 @@ impl PackageWc {
                     WcError::Invalid(format!("server requested unlisted file '{name}'"))
                 })?;
                 let path = stage.path(name);
-                if !path.try_exists()? {
-                    stage.copy(name, &self.store.sources_get_path(name)?, &entry.md5)?;
+                if !path.try_exists()?
+                    && stage.copy(name, &self.store.sources_get_path(name)?)? != entry.md5
+                {
+                    return Err(WcError::Invalid(format!(
+                        "cached file '{name}' does not match the commit checksum"
+                    )));
                 }
                 output(".");
                 remote
@@ -213,7 +235,7 @@ impl PackageWc {
                 .await?;
             missing = response.missing()?;
         }
-        if !missing.is_empty() {
+        if response.directory.error.is_some() {
             return Err(WcError::Invalid(format!(
                 "server does not accept filelist:\n{}\nmissing:\n{}",
                 String::from_utf8_lossy(&body),
@@ -235,9 +257,14 @@ impl PackageWc {
             response = names
                 .files(remote, revision.as_str(), None, false, &link)
                 .await?;
+            if let Some(error) = &response.directory.error {
+                return Err(WcError::Invalid(format!(
+                    "could not load committed files: {error}"
+                )));
+            }
         }
         // No await from the final response through updating the pristine cache and metadata.
-        changes.finish(self, &stage, &state, &response, general)?;
+        changes.finish(self, &stage, &state, &response, &link, general)?;
         self.store.write_file("_pulled", None)?;
         self.store.write_file("_linkrepair", None)?;
         drop(stage);
@@ -249,15 +276,26 @@ impl PackageWc {
 
         if service_info(&response.directory).is_some() {
             output("Waiting for server side source service run\n");
-            while service_info(&response.directory).and_then(|info| info.code.as_deref())
-                == Some("running")
-            {
+            for _ in 0..options.service_poll.attempts {
+                if !response.service_running() {
+                    break;
+                }
+                let interval = options.service_poll.interval;
+                if !interval.is_zero() {
+                    tokio::time::sleep(interval).await;
+                }
                 output(".");
                 response =
                     Reply::receive(remote, Method::GET, &names.path(), &[], RequestBody::Empty)
                         .await?;
             }
             output("\n");
+            if response.service_running() {
+                output(
+                    "Warning: server-side source services are still running; run 'osc update' once they finish.\n",
+                );
+                return Ok(CommitOutcome::Committed);
+            }
             let mut link = Link::new(&self.store, &self.store.files()?, general)?;
             let revision = link
                 .latest(remote, &names, &self.store, &mut output)
@@ -682,6 +720,10 @@ impl Reply {
             ))),
         }
     }
+
+    fn service_running(&self) -> bool {
+        service_info(&self.directory).and_then(|info| info.code.as_deref()) == Some("running")
+    }
 }
 
 struct Link {
@@ -966,7 +1008,7 @@ impl<'a> Changes<'a> {
             .chain(new)
             .map(String::as_str)
         {
-            if name.starts_with("_service:") || name.starts_with("_service_") {
+            if files_xml::is_service_file(name) {
                 continue;
             }
             let entry = index[name];
@@ -997,16 +1039,7 @@ impl<'a> Changes<'a> {
                     FileState::Added | FileState::Replaced | FileState::Modified
                 )
             {
-                let md5 = digest::<Md5>(&wc.store.root().join(name))?;
                 changes.changed.push(name);
-                changes.entries.insert(
-                    name,
-                    CommitEntry {
-                        source: FileSource::Working,
-                        md5,
-                        hash: None,
-                    },
-                );
                 output(&format!("Sending    {}\n", display.join(name).display()));
             } else if selected && state == FileState::Deleted {
                 changes.deleted.insert(name);
@@ -1028,6 +1061,22 @@ impl<'a> Changes<'a> {
             }
         }
         Ok(Some(changes))
+    }
+
+    fn stage_changed(&mut self, store: &Store, stage: &Stage) -> Result<(), WcError> {
+        for &name in &self.changed {
+            // Hash the same snapshot that will be uploaded and moved into the pristine cache.
+            let md5 = stage.copy(name, &store.root().join(name))?;
+            self.entries.insert(
+                name,
+                CommitEntry {
+                    source: FileSource::Working,
+                    md5,
+                    hash: None,
+                },
+            );
+        }
+        Ok(())
     }
 
     fn body(&self) -> Bytes {
@@ -1056,6 +1105,7 @@ impl<'a> Changes<'a> {
         stage: &Stage,
         old: &PackageState,
         reply: &Reply,
+        link: &Link,
         general: &GeneralOptions,
     ) -> Result<(), WcError> {
         let skipped: Vec<_> = old
@@ -1064,8 +1114,11 @@ impl<'a> Changes<'a> {
             .filter(|(_, entry)| entry.skipped.is_some())
             .map(|(name, _)| name.as_str())
             .collect();
-        let files =
-            files_xml::annotate_with_skips(&reply.raw, general, wc.store.size_limit()?, &skipped)?;
+        let files = if link.expanded {
+            files_xml::annotate_with_skips(&reply.raw, general, wc.store.size_limit()?, &skipped)?
+        } else {
+            files_xml::annotate_commit(&reply.raw, &skipped)?
+        };
         let manifest: Directory = xml::from_str(xml_text(&files)?)?;
         let omitted = entries(&manifest)
             .filter(|entry| entry.skipped.is_some())
@@ -1126,16 +1179,10 @@ impl Stage {
         self.0.join(name)
     }
 
-    fn copy(&self, name: &str, source: &Path, expected_md5: &str) -> Result<(), WcError> {
+    fn copy(&self, name: &str, source: &Path) -> io::Result<String> {
         let mut reader = File::open(source)?;
         let mut writer = File::create_new(self.path(name))?;
-        let md5 = digest_reader::<Md5>(&mut reader, &mut writer)?;
-        if md5 != expected_md5 {
-            return Err(WcError::Invalid(format!(
-                "file '{name}' changed while preparing the commit; try again"
-            )));
-        }
-        Ok(())
+        digest_reader::<Md5>(&mut reader, &mut writer)
     }
 }
 
