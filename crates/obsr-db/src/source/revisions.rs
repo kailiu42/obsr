@@ -15,6 +15,8 @@ use crate::error::constraint;
 pub enum PseudoEntry {
     /// `/LINK`, the tree linked into this tree.
     Link,
+    /// `/LOCAL`, the unexpanded link tree's `lsrcmd5` in an expanded tree.
+    Local,
     /// `/SERVICE`, the service-run marker.
     Service,
     /// `/LSERVICE`, the source tree used as input to service expansion.
@@ -29,6 +31,7 @@ impl PseudoEntry {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Link => "/LINK",
+            Self::Local => "/LOCAL",
             Self::Service => "/SERVICE",
             Self::LService => "/LSERVICE",
             Self::LxService => "/LXSERVICE",
@@ -687,6 +690,7 @@ fn decode_entry(
 
     let kind = match name.as_str() {
         "/LINK" => PseudoEntry::Link,
+        "/LOCAL" => PseudoEntry::Local,
         "/SERVICE" => PseudoEntry::Service,
         "/LSERVICE" => PseudoEntry::LService,
         "/LXSERVICE" => PseudoEntry::LxService,

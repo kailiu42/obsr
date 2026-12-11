@@ -291,6 +291,7 @@ async fn tree_registration_is_idempotent_and_rejects_conflicting_metadata() {
         PseudoEntry::Service,
         PseudoEntry::LxService,
         PseudoEntry::Link,
+        PseudoEntry::Local,
         PseudoEntry::LService,
     ] {
         entries.push(TreeEntry::Pseudo {
@@ -316,6 +317,7 @@ async fn tree_registration_is_idempotent_and_rejects_conflicting_metadata() {
         .expect("stored tree");
     assert!(stored.iter().map(TreeEntry::name).eq([
         "/LINK",
+        "/LOCAL",
         "/LSERVICE",
         "/LXSERVICE",
         "/SERVICE",
@@ -419,6 +421,14 @@ async fn tree_registration_is_idempotent_and_rejects_conflicting_metadata() {
             Some(7),
             "source_tree_entries_kind_ck",
         ),
+        (
+            "/LOCAL",
+            Some(SHA256),
+            Some(7),
+            "source_tree_entries_kind_ck",
+        ),
+        ("/LOCALX", None, None, "source_tree_entries_kind_ck"),
+        ("/local", None, None, "source_tree_entries_kind_ck"),
         ("/UNKNOWN", None, None, "source_tree_entries_kind_ck"),
         (
             "wrong-size",
@@ -448,6 +458,103 @@ async fn tree_registration_is_idempotent_and_rejects_conflicting_metadata() {
             "entry {name} must fail for the intended reason",
         );
     }
+    test.close().await;
+}
+
+#[tokio::test]
+async fn expanded_link_tree_round_trips_link_and_local() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let (_, package) = fixture(pool).await;
+    let srcmd5 = tree_id(1);
+    let link_md5 = Md5::try_from("cccccccccccccccccccccccccccccccc").expect("linked tree checksum");
+    let local_md5 = Md5::try_from(PSEUDO_MD5).expect("unexpanded link tree checksum");
+    let expected = [
+        TreeEntry::Pseudo {
+            kind: PseudoEntry::Link,
+            md5: link_md5.clone(),
+        },
+        TreeEntry::Pseudo {
+            kind: PseudoEntry::Local,
+            md5: local_md5.clone(),
+        },
+        file("B", SHA256, 7),
+        file("a", SHA256, 7),
+    ];
+    let mut entries = expected.clone();
+    entries.reverse();
+
+    let mut tx = pool.begin().await.expect("begin expanded tree write");
+    PgSources
+        .put_tree(&mut tx, package, &srcmd5, &entries)
+        .await
+        .expect("store expanded tree");
+    tx.commit().await.expect("commit expanded tree");
+
+    let mut tx = pool.begin().await.expect("begin expanded tree retry");
+    PgSources
+        .put_tree(&mut tx, package, &srcmd5, &expected)
+        .await
+        .expect("resubmit reordered expanded tree");
+    entries[2] = TreeEntry::Pseudo {
+        kind: PseudoEntry::Local,
+        md5: link_md5,
+    };
+    entries[3] = TreeEntry::Pseudo {
+        kind: PseudoEntry::Link,
+        md5: local_md5,
+    };
+    assert!(matches!(
+        PgSources
+            .put_tree(&mut tx, package, &srcmd5, &entries)
+            .await,
+        Err(SourceError::TreeMismatch)
+    ));
+    let stored = PgSources
+        .get_tree(&mut tx, package, &srcmd5)
+        .await
+        .expect("read expanded tree");
+    assert_eq!(stored.as_deref(), Some(expected.as_slice()));
+    tx.commit().await.expect("finish expanded tree retry");
+    test.close().await;
+}
+
+#[tokio::test]
+async fn unknown_stored_pseudo_entry_is_reported() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let (_, package) = fixture(pool).await;
+    let srcmd5 = tree_id(1);
+    let mut tx = pool
+        .begin()
+        .await
+        .expect("begin unknown pseudo-entry fixture");
+    PgSources
+        .put_tree(&mut tx, package, &srcmd5, &[])
+        .await
+        .expect("register fixture tree");
+    sqlx::query("ALTER TABLE source_tree_entries DROP CONSTRAINT source_tree_entries_kind_ck")
+        .execute(&mut *tx)
+        .await
+        .expect("allow an unknown entry in the isolated test database");
+    sqlx::query(
+        "INSERT INTO source_tree_entries (package_id, srcmd5, name, md5)
+         VALUES ($1, $2, '/UNKNOWN', $3)",
+    )
+    .bind(package)
+    .bind(srcmd5.as_str())
+    .bind(PSEUDO_MD5)
+    .execute(&mut *tx)
+    .await
+    .expect("insert unknown pseudo-entry");
+
+    assert!(matches!(
+        PgSources.get_tree(&mut tx, package, &srcmd5).await,
+        Err(SourceError::UnknownPseudoEntry(name)) if name == "/UNKNOWN"
+    ));
+    tx.rollback()
+        .await
+        .expect("discard unknown entry and schema change");
     test.close().await;
 }
 
