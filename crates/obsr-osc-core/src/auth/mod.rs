@@ -2,6 +2,7 @@
 
 mod challenge;
 mod discovery;
+mod env;
 mod oauth;
 mod store;
 mod token;
@@ -9,7 +10,7 @@ mod token;
 #[cfg(test)]
 mod tests;
 
-use std::{env, fmt, io, path::PathBuf};
+use std::{fmt, io, path::PathBuf};
 
 use reqwest::{Client, StatusCode, header::HeaderMap};
 use thiserror::Error;
@@ -21,6 +22,7 @@ use crate::config::Host;
 use self::{
     challenge::Challenge,
     discovery::{validate_issuer, validate_url},
+    env::{EnvCredential, ci_env},
     store::Store,
     token::TokenSet,
 };
@@ -38,6 +40,9 @@ pub enum AuthError {
     /// A supplied access token bypasses the login flow.
     #[error("OSC_ACCESS_TOKEN supplies authentication; unset it to run osc login")]
     ExternalToken,
+    /// An environment credential cannot be used as supplied.
+    #[error("{0} is not a valid credential; correct or unset it")]
+    InvalidEnvironmentCredential(&'static str),
     /// A challenge has ambiguous or malformed parameters.
     #[error("invalid authentication challenge")]
     InvalidChallenge,
@@ -168,8 +173,8 @@ pub struct Authenticator {
     http: Client,
     host: Host,
     store: Store,
-    access_token: Option<String>,
-    client_secret: Option<String>,
+    access_token: Option<EnvCredential>,
+    client_secret: Option<EnvCredential>,
     machine: Mutex<Option<TokenSet>>,
     #[cfg(test)]
     test_sleep: Option<Box<dyn Fn(std::time::Duration) + Send + Sync>>,
@@ -188,12 +193,13 @@ impl Authenticator {
     /// POSTs, and must not carry API request headers (particularly credentials).
     #[must_use]
     pub fn new(http: Client, host: Host, state: PathBuf) -> Self {
+        let env = ci_env();
         Self {
             http,
             store: Store::new(state, &host.apiurl, host.token_store),
             host,
-            access_token: env::var("OSC_ACCESS_TOKEN").ok(),
-            client_secret: env::var("OSC_OIDC_CLIENT_SECRET").ok(),
+            access_token: env.access_token.clone(),
+            client_secret: env.client_secret.clone(),
             machine: Mutex::new(None),
             #[cfg(test)]
             test_sleep: None,
@@ -214,8 +220,8 @@ impl Authenticator {
     ///
     /// Returns an error if configured credentials cannot be read, acquired or refreshed.
     pub async fn token(&self) -> Result<Option<String>, AuthError> {
-        if let Some(token) = &self.access_token {
-            return Ok(Some(token.clone()));
+        if let Some(token) = self.env_token()? {
+            return Ok(Some(token.to_owned()));
         }
         if self.is_machine() {
             return self.proactive_machine_token().await;
@@ -235,7 +241,7 @@ impl Authenticator {
         rejected: Option<&str>,
         ui: Option<&(dyn DeviceFlowUi + Sync)>,
     ) -> Result<Option<String>, AuthError> {
-        if self.access_token.is_some() {
+        if self.env_token()?.is_some() {
             return Ok(None);
         }
         let challenge = Challenge::parse(challenge)?;
@@ -272,7 +278,7 @@ impl Authenticator {
         ui: &(dyn DeviceFlowUi + Sync),
         force: bool,
     ) -> Result<Login, AuthError> {
-        if self.access_token.is_some() {
+        if self.env_token()?.is_some() {
             return Err(AuthError::ExternalToken);
         }
         if self.is_machine() {
@@ -349,6 +355,13 @@ impl Authenticator {
             .and_then(|token| token::claim(&token, &self.host.login_claim)))
     }
 
+    pub(crate) fn env_token(&self) -> Result<Option<&str>, AuthError> {
+        self.access_token
+            .as_ref()
+            .map(EnvCredential::get)
+            .transpose()
+    }
+
     fn is_machine(&self) -> bool {
         self.client_secret.is_some() || self.host.client_secret_file.is_some()
     }
@@ -373,16 +386,16 @@ impl Authenticator {
     async fn acquire_machine(&self, challenge: &Challenge) -> Result<TokenSet, AuthError> {
         let file_secret;
         let secret = if let Some(secret) = &self.client_secret {
-            secret
+            secret.get()?
         } else if let Some(path) = &self.host.client_secret_file {
             file_secret = store::read_client_secret(path).await?;
+            if file_secret.is_empty() {
+                return Err(AuthError::EmptySecret);
+            }
             &file_secret
         } else {
             return Err(AuthError::EmptySecret);
         };
-        if secret.is_empty() {
-            return Err(AuthError::EmptySecret);
-        }
         let (issuer, metadata) = self.discover(challenge).await?;
         self.client_credentials(issuer, metadata, secret).await
     }

@@ -121,6 +121,64 @@ async fn api_streams_binary_upload_download_and_redacts_debug() {
 }
 
 #[tokio::test]
+async fn api_ignores_blank_auth_environment_credentials() {
+    let server = MockServer::start().await;
+    let dir = setup(&server, "");
+    Mock::given(method("GET"))
+        .and(path("/public"))
+        .and(|r: &wiremock::Request| !r.headers.contains_key("authorization"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("anonymous"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = osc(&dir)
+        .args(["api", "/public"])
+        .env("OSC_ACCESS_TOKEN", "")
+        .env("OSC_OIDC_CLIENT_SECRET", " ")
+        .output()
+        .await
+        .expect("osc api with blank credentials");
+    success(&output);
+    assert_eq!(output.stdout, b"anonymous");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for warning in [
+        "ignoring empty OSC_ACCESS_TOKEN",
+        "ignoring empty OSC_OIDC_CLIENT_SECRET",
+    ] {
+        assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+    }
+}
+
+#[tokio::test]
+async fn api_and_login_reject_invalid_access_token_without_network_requests() {
+    let server = MockServer::start().await;
+    let dir = setup(&server, "");
+    for args in [&["api", "/x"][..], &["login"][..]] {
+        let output = osc(&dir)
+            .args(args)
+            .env("OSC_ACCESS_TOKEN", "bad token")
+            .output()
+            .await
+            .expect("osc with invalid access token");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("OSC_ACCESS_TOKEN is not a valid credential; correct or unset it"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains("bad token"), "{args:?}: {stderr}");
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("server history")
+                .is_empty(),
+            "{args:?} unexpectedly sent a request"
+        );
+    }
+}
+
+#[tokio::test]
 async fn api_xml_404_uses_upstream_diagnostic_and_exit_code() {
     let server = MockServer::start().await;
     let dir = setup(&server, "");
@@ -288,6 +346,8 @@ async fn noninteractive_login_is_reused_by_api_and_logout_revokes_it() {
         .await;
     let login = osc(&dir)
         .args(["login", "--qr"])
+        .env("OSC_ACCESS_TOKEN", "")
+        .env("OSC_OIDC_CLIENT_SECRET", " ")
         .output()
         .await
         .expect("osc login");
@@ -298,6 +358,8 @@ async fn noninteractive_login_is_reused_by_api_and_logout_revokes_it() {
     assert!(instructions.contains('█'));
     let read = osc(&dir)
         .args(["api", "/authenticated"])
+        .env("OSC_ACCESS_TOKEN", "")
+        .env("OSC_OIDC_CLIENT_SECRET", " ")
         .output()
         .await
         .expect("osc api with stored token");

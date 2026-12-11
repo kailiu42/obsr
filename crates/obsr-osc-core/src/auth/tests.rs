@@ -1,4 +1,5 @@
 use std::{
+    env::VarError,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -27,7 +28,11 @@ use wiremock::{
 };
 
 use super::*;
-use super::{discovery::Metadata, token::TokenResponse};
+use super::{
+    discovery::Metadata,
+    env::{parse_access_token, parse_client_secret},
+    token::TokenResponse,
+};
 use crate::config::{Config, TokenMode};
 
 const CLIENT: &str = "obsr-osc";
@@ -396,7 +401,7 @@ async fn refuses_oauth_post_redirects_without_disclosing_the_location() {
     let dir = tempfile::tempdir().expect("temporary state");
     let mut auth = auth(&issuer_server, dir.path());
     auth.host.issuer = Some(issuer(&issuer_server));
-    auth.client_secret = Some("top-secret-client-secret".to_owned());
+    auth.client_secret = Some(EnvCredential::Valid("top-secret-client-secret".to_owned()));
     let mut metadata = metadata(&issuer_server);
     metadata["token_endpoint"] = json!(endpoint(&issuer_server, "/token?private=secret-url-param"));
     oidc(&issuer_server, metadata).await;
@@ -573,6 +578,124 @@ async fn explicit_login_reuses_the_cache_unless_forced() {
     );
 }
 
+#[test]
+fn access_token_environment_parses_and_validates_bearer_syntax() {
+    for value in [
+        Err(VarError::NotPresent),
+        Ok(String::new()),
+        Ok(" \t\n".into()),
+    ] {
+        assert!(parse_access_token(value).is_none());
+    }
+    let credential = parse_access_token(Ok(" tok\n".into())).expect("trimmed token");
+    assert_eq!(credential.get().expect("valid token"), "tok");
+    for value in [
+        Ok("bad token".into()),
+        Ok("tök".into()),
+        Err(VarError::NotUnicode("undecodable-os-value".into())),
+    ] {
+        let credential = parse_access_token(value).expect("supplied invalid token");
+        assert!(matches!(
+            credential.get(),
+            Err(AuthError::InvalidEnvironmentCredential("OSC_ACCESS_TOKEN"))
+        ));
+    }
+}
+
+#[test]
+fn client_secret_environment_preserves_spaces_but_removes_line_endings() {
+    for value in [
+        Err(VarError::NotPresent),
+        Ok(String::new()),
+        Ok(" \t\n".into()),
+    ] {
+        assert!(parse_client_secret(value).is_none());
+    }
+    let credential = parse_client_secret(Ok(" pass word \r\n".into())).expect("trimmed secret");
+    assert_eq!(credential.get().expect("valid secret"), " pass word ");
+    let credential = parse_client_secret(Err(VarError::NotUnicode("undecodable-os-value".into())))
+        .expect("supplied invalid secret");
+    assert!(matches!(
+        credential.get(),
+        Err(AuthError::InvalidEnvironmentCredential(
+            "OSC_OIDC_CLIENT_SECRET"
+        ))
+    ));
+}
+
+#[test]
+fn environment_credentials_are_redacted_from_diagnostics() {
+    let secret = "private-test-secret";
+    let credential = parse_client_secret(Ok(secret.into())).expect("supplied secret");
+    assert!(!format!("{credential:?}").contains(secret));
+
+    let invalid = "invalid test token";
+    let error = parse_access_token(Ok(invalid.into()))
+        .expect("supplied invalid token")
+        .get()
+        .expect_err("invalid credential");
+    assert!(!error.to_string().contains(invalid));
+}
+
+#[tokio::test]
+async fn invalid_environment_token_stops_all_auth_entry_points() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("temporary state");
+    let state = dir.path().join("tokens");
+    let mut auth = auth(&server, &state);
+    auth.host.issuer = Some(issuer(&server));
+    auth.access_token = parse_access_token(Ok("bad token".into()));
+    let headers = HeaderMap::new();
+    let ui = Ui::default();
+    for error in [
+        auth.token()
+            .await
+            .expect_err("invalid token, not anonymous"),
+        auth.login(&headers, &ui, false)
+            .await
+            .expect_err("invalid token, not a device login"),
+        auth.after_unauthorized(&headers, None, Some(&ui))
+            .await
+            .expect_err("invalid token, not a challenge retry"),
+    ] {
+        assert!(matches!(
+            error,
+            AuthError::InvalidEnvironmentCredential("OSC_ACCESS_TOKEN")
+        ));
+    }
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty()
+    );
+    assert!(!state.exists());
+}
+
+#[tokio::test]
+async fn invalid_environment_secret_does_not_fall_back_to_the_secret_file() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("temporary state");
+    let mut auth = auth(&server, dir.path());
+    auth.host.issuer = Some(issuer(&server));
+    auth.host.client_secret_file = Some(dir.path().join("missing-client-secret"));
+    auth.client_secret = parse_client_secret(Err(VarError::NotUnicode("invalid-secret".into())));
+    assert!(matches!(
+        auth.token().await,
+        Err(AuthError::InvalidEnvironmentCredential(
+            "OSC_OIDC_CLIENT_SECRET"
+        ))
+    ));
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn environment_token_takes_precedence_without_refresh_or_persistence() {
     let server = MockServer::start().await;
@@ -580,15 +703,15 @@ async fn environment_token_takes_precedence_without_refresh_or_persistence() {
     let state = dir.path().join("tokens");
     let mut auth = auth(&server, &state);
     auth.host.issuer = Some(issuer(&server));
-    auth.client_secret = Some("ignored-machine-secret".to_owned());
-    auth.access_token = Some("use-this-token-as-is ".to_owned());
+    auth.client_secret = Some(EnvCredential::Valid("ignored-machine-secret".to_owned()));
+    auth.access_token = parse_access_token(Ok(" use-this-token \n".into()));
     let ui = Ui::default();
     assert_eq!(
         auth.token()
             .await
             .expect("supplied access token")
             .as_deref(),
-        Some("use-this-token-as-is ")
+        Some("use-this-token")
     );
     assert_eq!(
         auth.after_unauthorized(&HeaderMap::new(), Some("rejected"), Some(&ui))
@@ -612,7 +735,7 @@ async fn client_credentials_discover_after_401_and_are_cached_only_in_memory() {
     let dir = tempfile::tempdir().expect("temporary state");
     let state = dir.path().join("tokens");
     let mut auth = auth(&server, &state);
-    auth.client_secret = Some("pass:word".to_owned());
+    auth.client_secret = Some(EnvCredential::Valid("pass:word".to_owned()));
     auth.host.client_secret_file = Some(dir.path().join("must-not-read-this"));
     assert_eq!(
         auth.token().await.expect("anonymous before discovery"),
@@ -670,8 +793,8 @@ async fn restricted_origin_ignores_ci_env_but_uses_private_configured_secret_fil
     fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).expect("overly broad mode");
     auth.host.client_secret_file = Some(secret.clone());
     auth.host.issuer = Some(issuer(&server));
-    auth.client_secret = Some("wrong-ci-secret".to_owned());
-    auth.access_token = Some("wrong-ci-token".to_owned());
+    auth.client_secret = Some(EnvCredential::Valid("wrong-ci-secret".to_owned()));
+    auth.access_token = Some(EnvCredential::Valid("wrong-ci-token".to_owned()));
     let auth = auth.without_ci_env();
     assert!(matches!(
         auth.token().await,
