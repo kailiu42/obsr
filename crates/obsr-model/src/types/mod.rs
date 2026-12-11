@@ -10,7 +10,7 @@ pub use enums::{
     BlockMode, BuildOutcome, FlagKind, FlagState, GlobalRole, LinkedBuildMode, LocalRole,
     PackageCode, ProjectKind, RebuildMode, RepoStateCode,
 };
-pub use hash::{Md5, SrcMd5};
+pub use hash::{Md5, Sha256, SrcMd5};
 pub use name::{
     Arch, FileName, GroupTitle, KNOWN_ARCHS, Login, MultibuildName, NameError, NameKind,
     NameReason, PackageName, ProjectName, RepoName,

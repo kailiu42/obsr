@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH requested AS (\n                SELECT role FROM (VALUES ('Admin', $2::bool), ('Moderator', $3::bool),\n                                         ('Staff', $4::bool)) AS roles(role, assigned)\n                WHERE assigned\n            ), removed AS (\n                DELETE FROM user_global_roles\n                WHERE user_id = $1 AND role NOT IN (SELECT role FROM requested)\n            )\n            INSERT INTO user_global_roles (user_id, role)\n            SELECT $1, role FROM requested\n            ON CONFLICT ON CONSTRAINT user_global_roles_pkey DO NOTHING\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Bool",
+        "Bool",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "07b7ffeed9fe783abda30c69538ac5a584756e77c87d86c296e35fff4067d75d"
+}

@@ -1,0 +1,137 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id, r.package_id, r.rev, r.vrev, r.srcmd5, r.version, r.time,\n                    r.user_login, r.comment, r.requestid\n             FROM source_revisions r\n             JOIN packages k ON k.id = r.package_id AND k.deleted_at IS NULL\n             JOIN projects p ON p.id = k.project_id AND p.deleted_at IS NULL\n             WHERE r.package_id = $1 AND r.version = $2\n             ORDER BY r.rev DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "package_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "package_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "rev",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "rev"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "vrev",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "vrev"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "srcmd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "srcmd5"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "time",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "time"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "user_login",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "user_login"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "comment",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "comment"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "requestid",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "requestid"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "b8093d62d6e345ea487871bc401c053bd569c3df8e9e9f820a9f3878c2404296"
+}

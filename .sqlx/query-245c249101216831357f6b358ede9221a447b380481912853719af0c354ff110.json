@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO role_assignments (project_id, package_id, role, group_id)\n             SELECT $1, $2, $3, id FROM groups WHERE title = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "245c249101216831357f6b358ede9221a447b380481912853719af0c354ff110"
+}

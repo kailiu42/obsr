@@ -1,0 +1,398 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT admin_email, allow_user_to_create_home_project, anonymous, api_url,\n                    bugzilla_url, cleanup_after_days, cleanup_empty_projects, code_of_conduct,\n                    contact_name, contact_url, created_at, default_access_disabled, default_tracker,\n                    description, disable_publish_for_branches, disallow_group_creation,\n                    download_on_demand, download_url, enforce_project_keys, gravatar,\n                    hide_private_options, http_proxy, name, no_proxy, obs_url, theme, title, tos_url,\n                    unlisted_projects_filter, unlisted_projects_filter_description, updated_at,\n                    ymp_url\n             FROM configuration WHERE singleton",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "admin_email",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "admin_email"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "allow_user_to_create_home_project",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "allow_user_to_create_home_project"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "anonymous",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "anonymous"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "api_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "api_url"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "bugzilla_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "bugzilla_url"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "cleanup_after_days",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "cleanup_after_days"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "cleanup_empty_projects",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "cleanup_empty_projects"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "code_of_conduct",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "code_of_conduct"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "contact_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "contact_name"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "contact_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "contact_url"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "default_access_disabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "default_access_disabled"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "default_tracker",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "default_tracker"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "description",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "description"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "disable_publish_for_branches",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "disable_publish_for_branches"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "disallow_group_creation",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "disallow_group_creation"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "download_on_demand",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "download_on_demand"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "download_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "download_url"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "enforce_project_keys",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "enforce_project_keys"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "gravatar",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "gravatar"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "hide_private_options",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "hide_private_options"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "http_proxy",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "http_proxy"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "no_proxy",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "no_proxy"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "obs_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "obs_url"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "theme",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "theme"
+          }
+        }
+      },
+      {
+        "ordinal": 26,
+        "name": "title",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "title"
+          }
+        }
+      },
+      {
+        "ordinal": 27,
+        "name": "tos_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "tos_url"
+          }
+        }
+      },
+      {
+        "ordinal": 28,
+        "name": "unlisted_projects_filter",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "unlisted_projects_filter"
+          }
+        }
+      },
+      {
+        "ordinal": 29,
+        "name": "unlisted_projects_filter_description",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "unlisted_projects_filter_description"
+          }
+        }
+      },
+      {
+        "ordinal": 30,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 31,
+        "name": "ymp_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "configuration",
+            "name": "ymp_url"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "5ce21064ce622debd2b2dcb87459c444405573638e403122984f6158445e67e3"
+}

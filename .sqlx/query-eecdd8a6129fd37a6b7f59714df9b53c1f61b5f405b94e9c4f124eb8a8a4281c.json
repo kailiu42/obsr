@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.id FROM projects j JOIN packages p ON p.project_id = j.id\n         WHERE p.id = $1 AND j.deleted_at IS NULL FOR SHARE OF j",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "eecdd8a6129fd37a6b7f59714df9b53c1f61b5f405b94e9c4f124eb8a8a4281c"
+}

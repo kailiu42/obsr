@@ -120,6 +120,66 @@ async fn schema_checks_do_not_migrate_and_allow_newer_versions() {
     assert_eq!(repeat.previously_applied, first.newly_applied);
     assert!(repeat.newly_applied.is_empty());
 
+    let (case_insensitive, bytewise): (bool, bool) =
+        sqlx::query_as(r#"SELECT 'Foo' COLLATE obsr_ci = 'foo', 'B' COLLATE "C" < 'a'"#)
+            .fetch_one(db.pool())
+            .await
+            .expect("read case and ordering behavior");
+    assert!(case_insensitive && bytewise);
+
+    let tables = [
+        "projects",
+        "packages",
+        "project_links",
+        "repositories",
+        "repository_paths",
+        "repository_architectures",
+        "flags",
+        "role_assignments",
+        "source_blobs",
+        "source_trees",
+        "source_tree_entries",
+        "source_revisions",
+        "source_uploads",
+        "project_config_revisions",
+        "users",
+        "user_identities",
+        "user_global_roles",
+        "groups",
+        "group_members",
+        "ui_sessions",
+        "ui_login_requests",
+        "storage_shards",
+        "storage_shard_rules",
+        "architectures",
+        "configuration",
+    ];
+    let missing: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM unnest($1::text[]) AS t(name) WHERE to_regclass(name) IS NULL",
+    )
+    .bind(&tables[..])
+    .fetch_all(db.pool())
+    .await
+    .expect("read core schema");
+    assert!(missing.is_empty(), "missing core tables: {missing:?}");
+
+    let (count, available): (i64, Vec<String>) = sqlx::query_as(
+        "SELECT count(*), array_agg(name ORDER BY name) FILTER (WHERE available) FROM architectures",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("read architecture seeds");
+    assert_eq!(count, 36);
+    assert_eq!(available, ["armv7l", "i586", "x86_64"]);
+    let config: (String, String) = sqlx::query_as("SELECT name, title FROM configuration")
+        .fetch_one(db.pool())
+        .await
+        .expect("read singleton configuration seed");
+    assert_eq!(
+        (config.0.as_str(), config.1.as_str()),
+        ("private", "Open Build Service")
+    );
+
     sqlx::query("INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (9223372036854775807, 'future release', true, '', 0)")
         .execute(db.pool())
         .await

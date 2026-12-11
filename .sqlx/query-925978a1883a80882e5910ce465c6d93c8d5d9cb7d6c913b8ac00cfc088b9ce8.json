@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO repositories (project_id, name, rebuild, block, linkedbuild)\n             VALUES ($1, $2, $3, $4, $5)\n             ON CONFLICT ON CONSTRAINT repositories_project_name_key\n             DO UPDATE SET rebuild = EXCLUDED.rebuild, block = EXCLUDED.block,\n                           linkedbuild = EXCLUDED.linkedbuild\n             RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "925978a1883a80882e5910ce465c6d93c8d5d9cb7d6c913b8ac00cfc088b9ce8"
+}

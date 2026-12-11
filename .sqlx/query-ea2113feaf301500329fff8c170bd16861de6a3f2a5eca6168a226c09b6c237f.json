@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT kind AS \"kind!: ShardKind\", matcher AS \"matcher!: CandidateMatch\",\n                  pattern AS \"pattern!\", shard_id AS \"shard_id!\"\n           FROM (\n               SELECT kind, position, match AS matcher, pattern, shard_id\n               FROM storage_shard_rules\n               WHERE $1::text IS NULL OR kind = $1\n               UNION ALL\n               SELECT kind, NULL, 'default', '', id\n               FROM storage_shards\n               WHERE is_default AND ($1::text IS NULL OR kind = $1)\n           ) AS candidates\n           ORDER BY kind, position NULLS LAST",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind!: ShardKind",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "matcher!: CandidateMatch",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "pattern!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "shard_id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "ea2113feaf301500329fff8c170bd16861de6a3f2a5eca6168a226c09b6c237f"
+}

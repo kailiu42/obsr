@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT u.srcmd5 FROM source_uploads u\n             JOIN packages k ON k.id = u.package_id AND k.deleted_at IS NULL\n             JOIN projects p ON p.id = k.project_id AND p.deleted_at IS NULL\n             WHERE u.package_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "srcmd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_uploads",
+            "name": "srcmd5"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e34a66dd4b366aaaf274a73fab166ce1b5a945353e44b2f8ec12bc46e2520c3d"
+}

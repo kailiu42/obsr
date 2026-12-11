@@ -1,0 +1,86 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, kind AS \"kind: ShardKind\", name, internal_url, external_url, is_default\n               FROM storage_shards ORDER BY kind, name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "storage_shards",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kind: ShardKind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "storage_shards",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "storage_shards",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "internal_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "storage_shards",
+            "name": "internal_url"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "external_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "storage_shards",
+            "name": "external_url"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "is_default",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "storage_shards",
+            "name": "is_default"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "9411afe5d7d794e7f6aca36c826b0b08a8fbb17ed21e5480f59fb97cfe42e12c"
+}

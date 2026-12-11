@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.id FROM packages p JOIN projects j ON j.id = p.project_id\n                     WHERE j.name = $1 AND p.name = $2 AND p.deleted_at IS NULL AND j.deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b73eb8afc3565f5e8be120e23de777d250c630b2453c98273e97175ce14321f6"
+}

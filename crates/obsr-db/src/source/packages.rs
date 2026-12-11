@@ -1,0 +1,399 @@
+//! Package identity, metadata, and soft deletion within projects.
+
+use std::future::Future;
+
+use obsr_model::types::{NameError, PackageName, ProjectName};
+use sqlx::{PgConnection, PgTransaction};
+use time::OffsetDateTime;
+
+use super::Visibility;
+use super::meta::{self, MetaError, PackageMetaChildren};
+use crate::error::constraint;
+
+/// A stored package; an ID never changes or identifies a recreated package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Package {
+    /// Stable row identity.
+    pub id: i64,
+    /// Owning project.
+    pub project_id: i64,
+    /// Case-sensitive name within its project.
+    pub name: PackageName,
+    /// Deletion time, if this incarnation is archived.
+    pub deleted_at: Option<OffsetDateTime>,
+}
+
+struct PackageRow {
+    id: i64,
+    project_id: i64,
+    name: String,
+    deleted_at: Option<OffsetDateTime>,
+}
+
+impl TryFrom<PackageRow> for Package {
+    type Error = NameError;
+
+    fn try_from(row: PackageRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: row.id,
+            project_id: row.project_id,
+            name: row.name.try_into()?,
+            deleted_at: row.deleted_at,
+        })
+    }
+}
+
+/// Named external reference to the package used for development.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevelopmentPackage {
+    /// Project name.
+    pub project: ProjectName,
+    /// Package name in that project.
+    pub package: PackageName,
+}
+
+/// The mutable fields stored on the package row.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PackageFields {
+    /// Display title.
+    pub title: String,
+    /// Display description.
+    pub description: String,
+    /// Optional package homepage.
+    pub url: Option<String>,
+    /// Optional name used for releases.
+    pub releasename: Option<String>,
+    /// Optional build counter synchronization tag.
+    pub bcntsynctag: Option<String>,
+    /// Named development package.
+    pub devel_package: Option<DevelopmentPackage>,
+}
+
+/// Replaceable package metadata.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PackageMetaSpec {
+    /// Fields on the package row.
+    pub fields: PackageFields,
+    /// Flags and role assignments.
+    pub children: PackageMetaChildren,
+}
+
+/// Errors from package storage.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PackageError {
+    /// The live name is already taken within the project.
+    #[error("package name already exists")]
+    PackageExists,
+    /// The requested state of the package or its live project was not found.
+    #[error("package or live owning project not found")]
+    NotFound,
+    /// The named development target could not be resolved.
+    #[error("development package {project}/{package} not found")]
+    UnknownDevelopmentPackage {
+        /// Target project.
+        project: ProjectName,
+        /// Target package.
+        package: PackageName,
+    },
+    /// `_project` is represented by project configuration, not a package row.
+    #[error("_project is reserved for project configuration")]
+    ReservedProjectPackage,
+    /// An update attempted to rename or move a package.
+    #[error("package name and project are immutable")]
+    Immutable,
+    /// A row contained an invalid domain name.
+    #[error(transparent)]
+    Name(#[from] NameError),
+    /// Replacing or reading the normalized metadata failed.
+    #[error(transparent)]
+    Meta(#[from] MetaError),
+    /// Other database errors.
+    #[error(transparent)]
+    Database(sqlx::Error),
+}
+
+impl From<sqlx::Error> for PackageError {
+    fn from(error: sqlx::Error) -> Self {
+        match constraint(&error) {
+            Some("packages_live_name_key") => Self::PackageExists,
+            Some("packages_name_ck") => Self::ReservedProjectPackage,
+            Some("packages_immutable") => Self::Immutable,
+            _ => Self::Database(error),
+        }
+    }
+}
+
+/// Package storage in a caller-owned transaction.
+///
+/// Roll back the transaction if a write fails. Use a repeatable-read transaction
+/// when metadata loaded in multiple statements must reflect a single snapshot.
+pub trait PackageRepository: Sync {
+    /// Creates a package in a live project.
+    fn create(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        project_id: i64,
+        name: &PackageName,
+    ) -> impl Future<Output = Result<Package, PackageError>> + Send;
+
+    /// Looks up the current live incarnation by project and package name.
+    fn get_by_name(
+        &self,
+        conn: &mut PgConnection,
+        project_id: i64,
+        name: &PackageName,
+    ) -> impl Future<Output = Result<Option<Package>, PackageError>> + Send;
+
+    /// Lists packages by name and then by ID within the project.
+    fn list(
+        &self,
+        conn: &mut PgConnection,
+        project_id: i64,
+        visibility: Visibility,
+    ) -> impl Future<Output = Result<Vec<Package>, PackageError>> + Send;
+
+    /// Locks a live package for writes, after locking its project against deletion.
+    fn lock(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: i64,
+    ) -> impl Future<Output = Result<Package, PackageError>> + Send;
+
+    /// Replaces package metadata atomically with the caller's transaction.
+    fn replace_meta(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: i64,
+        spec: &PackageMetaSpec,
+    ) -> impl Future<Output = Result<(), PackageError>> + Send;
+
+    /// Loads the metadata of a live package.
+    fn load_meta(
+        &self,
+        conn: &mut PgConnection,
+        id: i64,
+    ) -> impl Future<Output = Result<PackageMetaSpec, PackageError>> + Send;
+
+    /// Archives a package without discarding its source history.
+    fn soft_delete(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: i64,
+    ) -> impl Future<Output = Result<(), PackageError>> + Send;
+
+    /// Restores an archived package in a live project.
+    fn undelete(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: i64,
+    ) -> impl Future<Output = Result<(), PackageError>> + Send;
+}
+
+/// Stateless PostgreSQL package repository.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PgPackages;
+
+impl PackageRepository for PgPackages {
+    async fn create(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        project_id: i64,
+        name: &PackageName,
+    ) -> Result<Package, PackageError> {
+        sqlx::query_scalar!(
+            "SELECT id FROM projects WHERE id = $1 AND deleted_at IS NULL FOR SHARE",
+            project_id,
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+        let id = sqlx::query_scalar!(
+            "INSERT INTO packages (project_id, name) VALUES ($1, $2) RETURNING id",
+            project_id,
+            name.as_str(),
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(Package {
+            id,
+            project_id,
+            name: name.clone(),
+            deleted_at: None,
+        })
+    }
+
+    async fn get_by_name(
+        &self,
+        conn: &mut PgConnection,
+        project_id: i64,
+        name: &PackageName,
+    ) -> Result<Option<Package>, PackageError> {
+        Ok(sqlx::query_as!(
+            PackageRow,
+            "SELECT p.id, p.project_id, p.name, p.deleted_at FROM packages p
+             JOIN projects j ON j.id = p.project_id WHERE p.project_id = $1 AND p.name = $2
+               AND p.deleted_at IS NULL AND j.deleted_at IS NULL",
+            project_id,
+            name.as_str(),
+        )
+        .fetch_optional(conn)
+        .await?
+        .map(Package::try_from)
+        .transpose()?)
+    }
+
+    async fn list(
+        &self,
+        conn: &mut PgConnection,
+        project_id: i64,
+        visibility: Visibility,
+    ) -> Result<Vec<Package>, PackageError> {
+        sqlx::query_as!(
+            PackageRow,
+            "SELECT p.id, p.project_id, p.name, p.deleted_at FROM packages p
+             JOIN projects j ON j.id = p.project_id WHERE p.project_id = $1
+               AND ($2 OR (p.deleted_at IS NULL AND j.deleted_at IS NULL)) ORDER BY p.name, p.id",
+            project_id,
+            visibility == Visibility::IncludeDeleted,
+        )
+        .fetch_all(conn)
+        .await?
+        .into_iter()
+        .map(|row| Ok(row.try_into()?))
+        .collect()
+    }
+
+    async fn lock(&self, tx: &mut PgTransaction<'_>, id: i64) -> Result<Package, PackageError> {
+        lock_parent(tx, id).await?;
+        Ok(sqlx::query_as!(
+            PackageRow,
+            "SELECT id, project_id, name, deleted_at FROM packages
+             WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE",
+            id,
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(PackageError::NotFound)?
+        .try_into()?)
+    }
+
+    async fn replace_meta(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: i64,
+        spec: &PackageMetaSpec,
+    ) -> Result<(), PackageError> {
+        let package = self.lock(tx, id).await?;
+        let fields = &spec.fields;
+        let target = match &fields.devel_package {
+            Some(target) => Some(
+                sqlx::query_scalar!(
+                    "SELECT p.id FROM packages p JOIN projects j ON j.id = p.project_id
+                     WHERE j.name = $1 AND p.name = $2 AND p.deleted_at IS NULL AND j.deleted_at IS NULL",
+                    target.project.as_str(),
+                    target.package.as_str(),
+                )
+                .fetch_optional(&mut **tx)
+                .await?
+                .ok_or_else(|| PackageError::UnknownDevelopmentPackage {
+                    project: target.project.clone(),
+                    package: target.package.clone(),
+                })?,
+            ),
+            None => None,
+        };
+        meta::replace_package_children(tx, package.project_id, id, &spec.children).await?;
+        sqlx::query!(
+            "UPDATE packages SET title = $2, description = $3, url = $4, releasename = $5,
+                                 bcntsynctag = $6, devel_package_id = $7, updated_at = now()
+             WHERE id = $1",
+            id,
+            fields.title,
+            fields.description,
+            fields.url.as_deref(),
+            fields.releasename.as_deref(),
+            fields.bcntsynctag.as_deref(),
+            target,
+        )
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn load_meta(
+        &self,
+        conn: &mut PgConnection,
+        id: i64,
+    ) -> Result<PackageMetaSpec, PackageError> {
+        let row = sqlx::query!(
+            r#"SELECT p.project_id, p.title, p.description, p.url, p.releasename, p.bcntsynctag,
+                      dj.name AS "devel_project?", d.name AS "devel_package?"
+               FROM packages p JOIN projects j ON p.project_id = j.id
+               LEFT JOIN packages d ON p.devel_package_id = d.id
+               LEFT JOIN projects dj ON d.project_id = dj.id
+               WHERE p.id = $1 AND p.deleted_at IS NULL AND j.deleted_at IS NULL"#,
+            id,
+        )
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(PackageError::NotFound)?;
+        let devel_package = match row.devel_project.zip(row.devel_package) {
+            Some((project, package)) => Some(DevelopmentPackage {
+                project: project.try_into()?,
+                package: package.try_into()?,
+            }),
+            None => None,
+        };
+        let children = meta::load_package_children(conn, row.project_id, id).await?;
+        Ok(PackageMetaSpec {
+            fields: PackageFields {
+                title: row.title,
+                description: row.description,
+                url: row.url,
+                releasename: row.releasename,
+                bcntsynctag: row.bcntsynctag,
+                devel_package,
+            },
+            children,
+        })
+    }
+
+    async fn soft_delete(&self, tx: &mut PgTransaction<'_>, id: i64) -> Result<(), PackageError> {
+        self.lock(tx, id).await?;
+        sqlx::query!(
+            "UPDATE packages SET deleted_at = now(), updated_at = now() WHERE id = $1",
+            id
+        )
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn undelete(&self, tx: &mut PgTransaction<'_>, id: i64) -> Result<(), PackageError> {
+        lock_parent(tx, id).await?;
+        let result = sqlx::query!(
+            "UPDATE packages SET deleted_at = NULL, deleted_with_project = false, updated_at = now()
+             WHERE id = $1 AND deleted_at IS NOT NULL",
+            id,
+        )
+        .execute(&mut **tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(PackageError::NotFound);
+        }
+        Ok(())
+    }
+}
+
+async fn lock_parent(tx: &mut PgTransaction<'_>, package_id: i64) -> Result<(), PackageError> {
+    sqlx::query_scalar!(
+        "SELECT j.id FROM projects j JOIN packages p ON p.project_id = j.id
+         WHERE p.id = $1 AND j.deleted_at IS NULL FOR SHARE OF j",
+        package_id,
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(PackageError::NotFound)?;
+    Ok(())
+}

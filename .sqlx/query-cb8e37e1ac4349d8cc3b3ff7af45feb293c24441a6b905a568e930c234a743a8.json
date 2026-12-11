@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE packages SET title = $2, description = $3, url = $4, releasename = $5,\n                                 bcntsynctag = $6, devel_package_id = $7, updated_at = now()\n             WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cb8e37e1ac4349d8cc3b3ff7af45feb293c24441a6b905a568e930c234a743a8"
+}

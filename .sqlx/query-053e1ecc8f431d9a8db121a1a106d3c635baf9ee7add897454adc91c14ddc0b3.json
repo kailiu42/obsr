@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE packages SET deleted_at = NULL, deleted_with_project = false, updated_at = now()\n             WHERE id = $1 AND deleted_at IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "053e1ecc8f431d9a8db121a1a106d3c635baf9ee7add897454adc91c14ddc0b3"
+}

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH locked AS MATERIALIZED (\n                SELECT id_hash, expires_at FROM ui_sessions\n                WHERE id_hash = $1 AND expires_at > clock_timestamp()\n                FOR NO KEY UPDATE\n            )\n            UPDATE ui_sessions s SET refresh_token_sealed = $2, access_expires_at = $3, idp_sid = $4\n            FROM locked WHERE s.id_hash = locked.id_hash AND locked.expires_at > clock_timestamp()\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e099d47fef4998fad527f418eac1a775d2d1cc776e9448cb83338871c0ebda83"
+}

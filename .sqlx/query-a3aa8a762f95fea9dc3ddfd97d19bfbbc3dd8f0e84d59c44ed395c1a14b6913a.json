@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH sessions AS (\n                DELETE FROM ui_sessions WHERE id_hash IN (\n                    SELECT id_hash FROM ui_sessions WHERE expires_at <= statement_timestamp()\n                    ORDER BY expires_at, id_hash LIMIT $1 FOR UPDATE SKIP LOCKED\n                ) RETURNING 1\n            ), requests AS (\n                DELETE FROM ui_login_requests WHERE state_hash IN (\n                    SELECT state_hash FROM ui_login_requests WHERE expires_at <= statement_timestamp()\n                    ORDER BY expires_at, state_hash\n                    LIMIT ($1 - (SELECT count(*) FROM sessions)) FOR UPDATE SKIP LOCKED\n                ) RETURNING 1\n            )\n            SELECT (SELECT count(*) FROM sessions) + (SELECT count(*) FROM requests) AS \"deleted!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "deleted!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a3aa8a762f95fea9dc3ddfd97d19bfbbc3dd8f0e84d59c44ed395c1a14b6913a"
+}

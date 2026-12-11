@@ -15,8 +15,10 @@ testing = ["dep:rcgen", "dep:tempfile", "dep:testcontainers-modules", "dep:url"]
 futures-util.workspace = true
 metrics.workspace = true
 obsr-config.workspace = true
+obsr-model.workspace = true
 rcgen = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
+regex.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 tempfile = { workspace = true, optional = true }

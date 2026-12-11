@@ -1,0 +1,43 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE configuration\n             SET admin_email = $1, allow_user_to_create_home_project = $2, anonymous = $3,\n                 api_url = $4, bugzilla_url = $5, cleanup_after_days = $6, cleanup_empty_projects = $7,\n                 code_of_conduct = $8, contact_name = $9, contact_url = $10, default_access_disabled = $11,\n                 default_tracker = $12, description = $13, disable_publish_for_branches = $14,\n                 disallow_group_creation = $15, download_on_demand = $16, download_url = $17,\n                 enforce_project_keys = $18, gravatar = $19, hide_private_options = $20, http_proxy = $21,\n                 name = $22, no_proxy = $23, obs_url = $24, theme = $25, title = $26, tos_url = $27,\n                 unlisted_projects_filter = $28, unlisted_projects_filter_description = $29,\n                 ymp_url = $30, updated_at = now()\n             WHERE singleton",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool",
+        "Bool",
+        "Text",
+        "Text",
+        "Int4",
+        "Bool",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Text",
+        "Text",
+        "Bool",
+        "Bool",
+        "Bool",
+        "Text",
+        "Bool",
+        "Bool",
+        "Bool",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c3dc2502ff6e82a40b470c0d5f66de0cad68532bebdc6e145b6ce623d1703142"
+}

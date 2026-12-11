@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT assignment.role, \"group\".title\n           FROM role_assignments assignment JOIN groups \"group\" ON \"group\".id = assignment.group_id\n           WHERE assignment.project_id = $1 AND assignment.package_id IS NOT DISTINCT FROM $2\n           ORDER BY assignment.role, \"group\".title",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "role",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "role_assignments",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "title",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "groups",
+            "name": "title"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "79018c35660082ec75e729474f6351aa1aaa69dbe95665e4bedf3347b63744b5"
+}

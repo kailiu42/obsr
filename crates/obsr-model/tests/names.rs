@@ -17,6 +17,18 @@ const GIT_ID: &str = "240f1cee336fc58642ecf36a717bfcb7fdc35da4";
 const UPPER_MD5: &str = "dabfc3276eceae1e09f46bbfe41b6bfC";
 const UPPER_GIT_ID: &str = "240f1cee336fc58642ecf36a717bfcb7fdc35dA4";
 
+#[test]
+fn sha256_keeps_the_canonical_lowercase_hex_wire_form() {
+    use obsr_model::types::Sha256;
+
+    let wire = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let uppercase = wire.to_ascii_uppercase();
+    let nonhex = format!("{}g", &wire[..63]);
+    accepts::<Sha256>(&[wire], &[MD5, GIT_ID, &uppercase, &nonhex]);
+    string_wire(&wire.parse::<Sha256>().expect("valid checksum"), wire);
+    assert!(serde_json::from_value::<Sha256>(json!(uppercase)).is_err());
+}
+
 fn accepts<T: FromStr>(valid: &[&str], invalid: &[&str]) {
     for &value in valid {
         assert!(

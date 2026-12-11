@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM repository_paths path USING repositories repo\n         WHERE path.repository_id = repo.id AND repo.project_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c4fbe8b7f078d347ec2d755c6822b017216d8d152aefbac66b8ed3965927ba25"
+}
