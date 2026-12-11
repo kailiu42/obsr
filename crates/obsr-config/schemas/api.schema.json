@@ -121,15 +121,18 @@
       "properties": {
         "acquire_timeout": {
           "$ref": "#/$defs/Duration",
+          "default": "5s",
           "description": "Maximum time to acquire a connection from the pool."
         },
         "max_connections": {
+          "default": 10,
           "description": "Maximum number of pool connections.",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
         },
         "min_connections": {
+          "default": 0,
           "description": "Minimum number of pool connections.",
           "format": "uint32",
           "minimum": 0,
@@ -146,19 +149,52 @@
           ],
           "description": "Password supplied separately from the PostgreSQL URL."
         },
+        "ssl_mode": {
+          "$ref": "#/$defs/DatabaseSslMode",
+          "description": "TLS policy for the PostgreSQL connection."
+        },
+        "ssl_root_cert_file": {
+          "description": "PEM trust bundle for `verify-ca` or `verify-full`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "url": {
-          "description": "PostgreSQL URL without a password.",
+          "description": "PostgreSQL URL without a password or TLS query parameters.",
           "format": "uri",
           "type": "string"
         }
       },
       "required": [
-        "url",
-        "max_connections",
-        "min_connections",
-        "acquire_timeout"
+        "url"
       ],
       "type": "object"
+    },
+    "DatabaseSslMode": {
+      "description": "PostgreSQL TLS policy for connections configured by OBSR.",
+      "oneOf": [
+        {
+          "const": "disable",
+          "description": "Do not use TLS.",
+          "type": "string"
+        },
+        {
+          "const": "require",
+          "description": "Require encryption without verifying the server certificate.",
+          "type": "string"
+        },
+        {
+          "const": "verify-ca",
+          "description": "Require TLS and validate the server certificate chain.",
+          "type": "string"
+        },
+        {
+          "const": "verify-full",
+          "description": "Require TLS and validate both the certificate chain and hostname.",
+          "type": "string"
+        }
+      ]
     },
     "DomainMode": {
       "description": "Whether the public API and Web UI use separate domains.",

@@ -13,11 +13,13 @@ global:
 # each dependency's config map are defaults for roles that use that dependency.
 # Use global.config or a role's config to override these runtime mappings.
 database:
+  # PostgreSQL URL without a password or TLS query parameters.
+  url: ""
   existingSecret: ""
-  uriKey: uri
+  passwordKey: password
   config:
     database:
-      url_file: /etc/obsr/secrets/database/uri
+      password_file: /etc/obsr/secrets/database/password
   tls:
     caSecret: ""
     caKey: ca.crt

@@ -59,6 +59,7 @@ prost = "0.14.6"
 protox = "0.10.0"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 quick-xml = { version = "0.42", features = ["serialize", "overlapped-lists"] }
+rcgen = "0.14"
 redis = { version = "~1.8.4", default-features = false, features = ["tokio-comp", "connection-manager", "streams"] }
 reqwest = { version = "0.13", features = ["form", "json"] }
 roxmltree = "0.21"

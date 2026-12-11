@@ -8,7 +8,7 @@ mod public;
 mod redis;
 
 pub use crate::duration::Duration;
-pub use database::DatabaseConfig;
+pub use database::{DatabaseConfig, DatabaseSslMode};
 pub use log::{LogConfig, LogFormat};
 pub use oidc::{
     ApiOidcConfig, ClaimsConfig, DispatcherOidcConfig, GlobalRolesConfig, IntrospectionConfig,

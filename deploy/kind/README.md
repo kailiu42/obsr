@@ -50,10 +50,12 @@ kubectl -n obsr-deps port-forward svc/obsr-pg-rw 5432:5432
 kubectl -n obsr-deps port-forward svc/obsr-valkey 6379:6379
 ```
 
-PostgreSQL requires its generated app credentials and CA. For local `psql`
-with `verify-full`, use the PostgreSQL Service's DNS name in `host`, the
-loopback address in `hostaddr`, and `ca.crt` from Secret `obsr-pg-ca` as
-`sslrootcert`. Valkey requires the generated password.
+PostgreSQL requires its generated app credentials and CA. The chart uses the
+passwordless URL `postgresql://obsr@obsr-pg-rw.obsr-deps.svc.cluster.local/obsr`
+and reads the password and CA from the copied `obsr-pg-app` and `obsr-pg-ca`
+Secrets. For local `psql` with `verify-full`, use the same Service DNS name
+in `host`, the loopback address in `hostaddr`, and `ca.crt` from Secret
+`obsr-pg-ca` as `sslrootcert`. Valkey requires the generated password.
 
 ## Load images and tear down
 

@@ -85,21 +85,24 @@ Docker. Without Docker, set `OBSR_TEST_DATABASE_URL` to a PostgreSQL test role
 with `CREATEDB` and access to the `postgres` maintenance database, and set
 `OBSR_TEST_REDIS_URL` to a Valkey test service. Do not use production services.
 When testing `obsr-db` by itself, enable `--features testing,redis`.
+The TLS fixtures require Docker and skip when `OBSR_TEST_DATABASE_URL` is set.
 
 After adding a migration or changing a checked SQL query, install `sqlx-cli`
 0.9.1 and point `DATABASE_URL` at a disposable PostgreSQL 17 database:
 
 ```sh
-OBSR__DATABASE__URL="$DATABASE_URL" cargo run --locked -p obsr-admin -- migrate
+OBSR__DATABASE__URL=postgres://postgres@127.0.0.1:5432/obsr \
+  OBSR__DATABASE__SSL_MODE=disable cargo run --locked -p obsr-admin -- migrate
 SQLX_OFFLINE=false cargo sqlx prepare --workspace -- --all-targets --all-features
 SQLX_OFFLINE=false cargo sqlx prepare --workspace --check -- --all-targets --all-features
 ```
 
-Commit the regenerated `.sqlx/` metadata. For a deployment Job, supply
-`OBSR__DATABASE__URL` or `OBSR__DATABASE__URL_FILE` instead of putting a
-credential on the command line. Use `--status` to inspect pending migrations
-without applying them. Use a trusted CA and verified TLS for remote servers;
-only disposable local services should use `sslmode=disable`.
+Commit the regenerated `.sqlx/` metadata. In a deployment, use
+`obsr-admin migrate --config /etc/obsr/admin.yaml` and supply the password via
+`database.password_file`, not in `database.url`. Use `--status` to inspect
+pending migrations without applying them. Keep the default `verify-full` for
+remote servers and set `database.ssl_root_cert_file` for a private CA.
+Only disposable local services should use `database.ssl_mode: disable`.
 PostgreSQL listeners and session advisory locks require a direct connection
 or a session pooler, not a transaction pooler.
 

@@ -6,13 +6,13 @@ use obsr_config::{
         AdminConfig, ApiConfig, DispatcherConfig, KeyBackend, SignerConfig, SrcstoreConfig,
     },
     load,
-    sections::{DomainMode, LogFormat},
+    sections::{DatabaseSslMode, DomainMode, LogFormat},
 };
 use tempfile::NamedTempFile;
 
 const DATABASE: &str = "\
 database:
-  url: postgresql://obsr@postgres.example.test/obsr?sslmode=require
+  url: postgresql://obsr@postgres.example.test/obsr
   max_connections: 8
   min_connections: 1
   acquire_timeout: 5s
@@ -181,8 +181,8 @@ fn embedded_credentials_are_rejected_without_echoing_them() {
             "database.url",
         ),
         (
-            "sslmode=require",
-            "p%61sswOrd=must-not-echo",
+            "postgres.example.test/obsr",
+            "postgres.example.test/obsr?p%61sswOrd=must-not-echo",
             "database.url",
         ),
         (
@@ -222,6 +222,69 @@ fn embedded_credentials_are_rejected_without_echoing_them() {
 }
 
 #[test]
+fn database_defaults_require_verified_tls_and_bound_the_pool() {
+    let (_file, options) = write_config("database: {url: 'postgres://localhost/obsr'}");
+    let config = load::<AdminConfig>(&options).expect("load minimal database config");
+    assert_eq!(config.database.ssl_mode, DatabaseSslMode::VerifyFull);
+    assert!(config.database.ssl_root_cert_file.is_none());
+    assert_eq!(config.database.max_connections.get(), 10);
+    assert_eq!(config.database.min_connections, 0);
+    assert_eq!(
+        config.database.acquire_timeout.as_std(),
+        Duration::from_secs(5)
+    );
+}
+
+#[test]
+fn database_rejects_non_postgres_urls_and_tls_query_options() {
+    let unsupported = DATABASE.replace("postgresql://", "https://");
+    assert_failure(check_yaml(Component::Admin, &unsupported), "database.url");
+
+    for parameter in [
+        "sslmode",
+        "ssl-mode",
+        "sslrootcert",
+        "ssl-root-cert",
+        "ssl-ca",
+        "sslcert",
+        "ssl-cert",
+        "sslkey",
+        "ssl-key",
+        "sslnegotiation",
+        "ssl-negotiation",
+        "SSL%4dODE",
+    ] {
+        let invalid = DATABASE.replace("/obsr\n", &format!("/obsr?{parameter}=must-not-echo\n"));
+        let error = assert_failure(check_yaml(Component::Admin, &invalid), "database.url");
+        let message = error.to_string();
+        assert!(message.contains("ssl_mode") && message.contains("ssl_root_cert_file"));
+        assert!(!message.contains("must-not-echo"));
+    }
+}
+
+#[test]
+fn database_ca_path_requires_a_verifying_mode() {
+    for mode in ["disable", "require", "verify-ca", "verify-full"] {
+        let yaml = format!("{DATABASE}  ssl_mode: {mode}\n  ssl_root_cert_file: /example/ca.crt\n");
+        let result = check_yaml(Component::Admin, &yaml);
+        if mode.starts_with("verify-") {
+            result.expect("verifying modes accept a CA bundle");
+        } else {
+            assert_failure(result, "database.ssl_root_cert_file");
+        }
+    }
+    let empty_path = format!("{DATABASE}  ssl_root_cert_file: ''\n");
+    assert_failure(
+        check_yaml(Component::Admin, &empty_path),
+        "database.ssl_root_cert_file",
+    );
+    for mode in ["allow", "prefer"] {
+        let yaml = format!("{DATABASE}  ssl_mode: {mode}\n");
+        assert_failure(check_yaml(Component::Admin, &yaml), "database.ssl_mode");
+    }
+}
+
+#[test]
 fn pool_minimum_cannot_exceed_the_maximum() {
     let valid = DATABASE.replace("min_connections: 1", "min_connections: 8");
     check_yaml(Component::Admin, &valid).expect("a fixed-size pool is allowed");
@@ -229,6 +292,11 @@ fn pool_minimum_cannot_exceed_the_maximum() {
     assert_failure(
         check_yaml(Component::Admin, &invalid),
         "database.min_connections",
+    );
+    let zero = DATABASE.replace("max_connections: 8", "max_connections: 0");
+    assert_failure(
+        check_yaml(Component::Admin, &zero),
+        "database.max_connections",
     );
 }
 

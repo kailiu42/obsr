@@ -56,6 +56,25 @@ If a deployment must supply a secret through the environment, set either
 `OBSR__DATABASE__PASSWORD` to provide the value directly. Either overrides
 the YAML setting; do not set both.
 
+## PostgreSQL
+
+`database.url` is required and must use `postgres://` or `postgresql://`.
+Do not include a password or TLS options in it. In YAML, point
+`database.password_file` to the mounted password instead.
+
+`database.ssl_mode` defaults to `verify-full` (certificate and hostname
+verification). Use `database.ssl_root_cert_file` to trust a private PEM CA
+bundle with `verify-full` or `verify-ca`. The latter checks the certificate
+chain but not the hostname. `require` encrypts without verifying the server;
+`disable` is intended for disposable local services. The pool defaults to
+10 maximum connections, 0 minimum connections, and a 5-second acquire timeout.
+
+`obsr-admin migrate --config ./admin.yaml` uses the same configuration layers.
+`OBSR__DATABASE__URL` is the standard environment override for `database.url`;
+`OBSR__DATABASE__URL_FILE` is not supported. Explicit password and TLS options
+take precedence over driver defaults. If not supplied, the driver may still
+use libpq-style inputs such as `PGPASSWORD`, `.pgpass`, and `PGSSLROOTCERT`.
+
 ## Validation and schemas
 
 ```sh
@@ -82,3 +101,6 @@ configuration type for your component) at startup and pass the resulting
 configuration to the code that needs it. `Secret` values are redacted in
 `Debug` and `Display`; call `expose()` only when passing the value to its
 consumer.
+
+To open a PostgreSQL pool with this configuration, pass
+`obsr_db::pool::DbOptions::from(&config.database)` to `obsr_db::pool::Db::connect`.

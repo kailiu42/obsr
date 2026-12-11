@@ -1,14 +1,16 @@
 OBSR release {{ .Release.Name }} in namespace {{ .Release.Namespace }}.
 {{- if .Values.migrations.enabled }}
 
-This release runs `obsr-admin migrate` before installation and upgrades. The admin
-image and a working database configuration must already be available. Secret
-references, including the database CA, must exist in {{ .Release.Namespace }}.
-For CloudNativePG, use the read-write Service hostname and `verify-full` with
-`database.tls.caSecret`.
-{{- if not .Values.database.existingSecret }}
-No database Secret is configured; the hook requires database settings from its
-runtime configuration. For an infrastructure-only release, disable the hook with
+This release runs `obsr-admin migrate --config /etc/obsr/admin.yaml` before
+installation and upgrades. Set `database.url` to a PostgreSQL URL without a
+password or TLS query parameters. Provide the password via
+`database.existingSecret` and `database.passwordKey` (default: `password`).
+For CloudNativePG, use the read-write Service hostname and provide the CA in
+`database.tls.caSecret` for `verify-full`. Referenced Secrets must already exist
+in {{ .Release.Namespace }}.
+{{- if not .Values.database.url }}
+If `database.url` is not set, supply it through `global.config` or
+`migrations.config`. For an infrastructure-only release, disable the hook with
 `migrations.enabled=false`.
 {{- end }}
 {{- end }}

@@ -3,6 +3,10 @@
 //! Owns PostgreSQL schema, migrations, and SQL, and exposes repositories, queues,
 //! leases, advisory locks, and outbox primitives.
 //!
+//! Build a service's [`pool::DbOptions`] from its
+//! [`obsr_config::sections::DatabaseConfig`] to configure pool limits and share
+//! credentials and TLS policy between pooled and dedicated connections.
+//!
 //! RFC-0001 §§4–5; OBSR-5, OBSR-9, and OBSR-12.
 
 pub mod advisory;

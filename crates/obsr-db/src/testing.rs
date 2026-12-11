@@ -2,6 +2,7 @@
 
 use std::env;
 use std::fmt;
+use std::path::Path;
 use std::time::Duration;
 
 use sqlx::Postgres;
@@ -12,6 +13,8 @@ use url::Url;
 
 use crate::migrate;
 use crate::pool::{Db, DbOptions};
+
+mod tls;
 
 #[cfg(feature = "redis")]
 pub use crate::redis::testing::TestRedis;
@@ -25,6 +28,7 @@ pub struct TestDb {
 
 enum Resource {
     Container(Box<ContainerAsync<PostgresImage>>),
+    Tls(tls::TlsPostgres),
     External(ExternalDatabase),
 }
 
@@ -99,10 +103,33 @@ impl TestDb {
                 panic!("OBSR_TEST_DATABASE_URL is not valid UTF-8")
             }
         };
-        let db =
-            Db::connect(&DbOptions::new(url.as_str()).startup_timeout(Duration::from_secs(30)))
-                .await
-                .expect("connect to isolated test database");
+        Self::connect(url, resource).await
+    }
+
+    /// Starts an unmigrated PostgreSQL 17 database that requires TLS and SCRAM authentication.
+    ///
+    /// Returns `None` when `OBSR_TEST_DATABASE_URL` selects an external server, whose
+    /// certificates and authentication rules the fixture does not control.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the test certificates cannot be created or the Docker database cannot be started.
+    pub async fn empty_tls() -> Option<Self> {
+        if env::var_os("OBSR_TEST_DATABASE_URL").is_some() {
+            return None;
+        }
+        let (url, resource) = tls::TlsPostgres::start().await;
+        Some(Self::connect(url, Resource::Tls(resource)).await)
+    }
+
+    async fn connect(url: String, resource: Resource) -> Self {
+        let mut options = DbOptions::new(url.as_str()).startup_timeout(Duration::from_secs(30));
+        if let Resource::Tls(resource) = &resource {
+            options = options.ssl_root_cert(resource.ca_cert_path());
+        }
+        let db = Db::connect(&options)
+            .await
+            .expect("connect to isolated test database");
         Self { db, url, resource }
     }
 
@@ -112,8 +139,18 @@ impl TestDb {
     }
 
     /// Returns the test URL for opening additional sessions or running a CLI.
+    ///
+    /// When using [`Self::empty_tls`], configure the CA separately with [`Self::ca_cert_path`].
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// Returns the temporary root certificate path for a TLS fixture.
+    pub fn ca_cert_path(&self) -> Option<&Path> {
+        match &self.resource {
+            Resource::Tls(resource) => Some(resource.ca_cert_path()),
+            _ => None,
+        }
     }
 
     /// Awaits removal of the fixture.
@@ -127,6 +164,7 @@ impl TestDb {
             Resource::Container(container) => {
                 container.rm().await.expect("remove PostgreSQL container")
             }
+            Resource::Tls(resource) => resource.close().await,
             Resource::External(mut database) => {
                 let url = database.0.as_deref().expect("external database is owned");
                 Postgres::force_drop_database(url)

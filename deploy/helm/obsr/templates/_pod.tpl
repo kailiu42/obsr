@@ -52,6 +52,9 @@ readinessProbe:
 {{- $config := dict -}}
 {{- range $dependency := .dependencies -}}
   {{- $values := get $.root.Values $dependency -}}
+  {{- if and (eq $dependency "database") $values.url -}}
+    {{- $config = mustMergeOverwrite $config (dict "database" (dict "url" $values.url)) -}}
+  {{- end -}}
   {{- if $values.existingSecret -}}
     {{- $config = mustMergeOverwrite $config (deepCopy $values.config) -}}
   {{- end -}}
@@ -97,7 +100,7 @@ key names without changing the in-container paths or the runtime mappings.
 {{- if has "database" $dependencies -}}
   {{- with $values.database -}}
     {{- if .existingSecret -}}
-      {{- $_ := set $refs "database" (dict "name" .existingSecret "key" .uriKey "file" "uri") -}}
+      {{- $_ := set $refs "database" (dict "name" .existingSecret "key" .passwordKey "file" "password") -}}
     {{- end -}}
     {{- if .tls.caSecret -}}
       {{- $_ := set $refs "database-ca" (dict "name" .tls.caSecret "key" .tls.caKey "file" "ca.crt") -}}

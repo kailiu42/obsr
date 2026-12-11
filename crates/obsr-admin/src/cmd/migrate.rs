@@ -3,28 +3,16 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::Context;
+use obsr_config::components::AdminConfig;
+use obsr_config::{FileSource, LoadOptions, load};
 use obsr_db::migrate;
 use obsr_db::pool::{Db, DbOptions};
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// PostgreSQL URL. Prefer an environment variable or a mounted secret file.
-    #[arg(
-        long,
-        env = "OBSR__DATABASE__URL",
-        hide_env_values = true,
-        required_unless_present = "database_url_file",
-        conflicts_with = "database_url_file"
-    )]
-    database_url: Option<String>,
-    /// Read the PostgreSQL URL from this file.
-    #[arg(
-        long,
-        env = "OBSR__DATABASE__URL_FILE",
-        required_unless_present = "database_url"
-    )]
-    database_url_file: Option<PathBuf>,
+    /// Load this YAML file instead of /etc/obsr/admin.yaml.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
     /// Report applied and pending migrations without changing the database.
     #[arg(long)]
     status: bool,
@@ -34,14 +22,11 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
-    let url = match (args.database_url, args.database_url_file) {
-        (Some(url), None) => url,
-        (None, Some(path)) => {
-            std::fs::read_to_string(path).context("read the database URL file")?
-        }
-        _ => anyhow::bail!("provide exactly one database URL source"),
-    };
-    let options = DbOptions::new(url.trim())
+    let config = load::<AdminConfig>(&LoadOptions {
+        file: args.config.map_or(FileSource::Default, FileSource::Path),
+        ..LoadOptions::default()
+    })?;
+    let options = DbOptions::from(&config.database)
         .application_name("obsr-admin migrate")
         .startup_timeout(args.wait);
     let db = Db::connect(&options).await?;

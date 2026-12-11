@@ -112,14 +112,24 @@ spec:
     size: 20Gi
 ```
 
-Reference `obsr-pg-app` in `database.existingSecret`, and `obsr-pg-ca` in
-`database.tls.caSecret`. Use the `uri` key or a separately provisioned
-Secret with a connection URI for the `<cluster>-rw` Service. Configure
-`sslmode=verify-full` and the mounted CA path
-`/etc/obsr/secrets/database-ca/ca.crt` using the supported options of the
-deployed `obsr-config`; the DNS name in the URI must match a server
-certificate SAN. For optional egress policies, allow TCP 5432 only to Pods
-labeled `cnpg.io/cluster: obsr-pg` in the database namespace, and allow DNS.
+Use the `<cluster>-rw` Service hostname in `database.url`; the hostname
+must match a server certificate SAN. Do not include a password or TLS
+query parameters in the URL:
+
+```yaml
+database:
+  url: postgresql://obsr@obsr-pg-rw.obsr.svc.cluster.local/obsr
+  existingSecret: obsr-pg-app
+  passwordKey: password
+  tls:
+    caSecret: obsr-pg-ca
+```
+
+Adjust the hostname if your cluster uses a different DNS suffix.
+The chart reads the password from the app Secret and configures `verify-full`
+with the CA from the CA Secret. For optional egress policies, allow TCP 5432
+only to Pods labeled `cnpg.io/cluster: obsr-pg` in the database namespace,
+and allow DNS.
 
 For example, this grants database access to the API only. Add DNS, OIDC,
 Valkey and other required flows before enabling egress isolation:
