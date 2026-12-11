@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use obsr_db::build::jobs::{
-    BuildAssignment, BuildJobRepository, BuildJobSelector, CancelMode, CommitStatus, JobAttempt,
-    JobLease, MatchCursor, NewBuildJob, PgBuildJobQueue, PgBuildJobs, ResultFile,
+    BuildAssignment, BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode, CommitStatus,
+    FailureStage, JobAttempt, JobLease, MatchCursor, NewBuildJob, PgBuildJobQueue, PgBuildJobs,
+    ResultFile,
 };
 use obsr_db::build::{BuildError, SchedulerEpoch, Target};
 use obsr_db::dispatch::DispatchQueue;
@@ -29,6 +30,214 @@ use tokio::time::timeout;
 const LEASE: Duration = Duration::from_secs(30);
 const DEADLINE: Duration = Duration::from_secs(5);
 const SRCMD5: &str = "0123456789abcdef0123456789abcdef";
+
+#[tokio::test]
+async fn job_location_tracks_attempt_routing_and_purge() {
+    let fixture = Fixture::start().await;
+    let mut tx = fixture.begin().await;
+    assert_eq!(
+        PgBuildJobs
+            .locate(&mut tx, JobId::new(1))
+            .await
+            .expect("look up missing job"),
+        None
+    );
+    let id = fixture
+        .create(&mut tx, "pkg:flavor", 0.0, false)
+        .await
+        .expect("create job");
+    let scheduled = PgBuildJobs
+        .locate(&mut tx, id)
+        .await
+        .expect("locate new job")
+        .expect("scheduled job");
+    assert_eq!(scheduled.job, undispatched(id));
+    assert_eq!(scheduled.state, BuildJobState::Scheduled);
+    assert_eq!(scheduled.target, fixture.target);
+    assert_eq!(scheduled.package_name.as_str(), "pkg:flavor");
+    assert_eq!(scheduled.repo_shard_id, fixture.shard);
+    assert_eq!(scheduled.committed_lease_id, None);
+    tx.commit().await.expect("schedule job");
+
+    let lease = fixture.claim_one().await.item.lease;
+    fixture
+        .commit(lease, &BuildOutcome::Succeeded, &[])
+        .await
+        .expect("commit result");
+    let mut tx = fixture.begin().await;
+    let finished = PgBuildJobs
+        .locate(&mut tx, id)
+        .await
+        .expect("locate result")
+        .expect("finished job");
+    assert_eq!(finished.job, lease.job);
+    assert_eq!(finished.state, BuildJobState::Finished);
+    assert_eq!(finished.committed_lease_id, Some(lease.lease_id));
+
+    PgBuildJobs
+        .mark_imported(&mut tx, lease.job)
+        .await
+        .expect("import result");
+    let done = PgBuildJobs
+        .locate(&mut tx, id)
+        .await
+        .expect("locate imported result")
+        .expect("done job");
+    assert_eq!(done.state, BuildJobState::Done);
+    assert_eq!(done.committed_lease_id, Some(lease.lease_id));
+    PgBuildJobs
+        .purge_terminal(
+            &mut tx,
+            time::OffsetDateTime::now_utc() + Duration::from_secs(60),
+        )
+        .await
+        .expect("purge imported job");
+    assert_eq!(
+        PgBuildJobs
+            .locate(&mut tx, id)
+            .await
+            .expect("look up purged job"),
+        None
+    );
+    tx.commit().await.expect("commit import and purge");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn committed_lookup_picks_latest_unimported_attempt_for_exact_target_and_package() {
+    let fixture = Fixture::start().await;
+    let mut conn = fixture.test.db().pool().acquire().await.expect("read jobs");
+    let package = "pkg:flavor".parse().expect("valid package");
+    let target = &fixture.target;
+    assert_eq!(
+        PgBuildJobs
+            .committed_for_package(&mut conn, target, &package)
+            .await
+            .expect("empty target"),
+        None
+    );
+
+    let signed_id = fixture.schedule("pkg:flavor", true).await;
+    let signing = fixture.claim_one().await.item.lease;
+    let mut tx = fixture.begin().await;
+    PgBuildJobs
+        .mark_started(&mut tx, signing)
+        .await
+        .expect("start job");
+    assert_eq!(
+        PgBuildJobs
+            .committed_for_package(&mut tx, target, &package)
+            .await
+            .expect("building is uncommitted"),
+        None
+    );
+    tx.commit().await.expect("commit start");
+    fixture
+        .commit(signing, &BuildOutcome::Succeeded, &[])
+        .await
+        .expect("commit for signing");
+    let location = PgBuildJobs
+        .locate(&mut conn, signed_id)
+        .await
+        .expect("locate signing job")
+        .expect("signing job exists");
+    assert_eq!(location.state, BuildJobState::Signing);
+    assert_eq!(location.committed_lease_id, Some(signing.lease_id));
+    assert_eq!(
+        PgBuildJobs
+            .committed_for_package(&mut conn, target, &package)
+            .await
+            .expect("lookup signing"),
+        Some(signing.job)
+    );
+
+    fixture.schedule("pkg:flavor", false).await;
+    let finished = fixture.claim_one().await.item.lease;
+    fixture
+        .commit(finished, &BuildOutcome::Succeeded, &[])
+        .await
+        .expect("commit for import");
+    assert_eq!(
+        PgBuildJobs
+            .committed_for_package(&mut conn, target, &package)
+            .await
+            .expect("prefer newest of two committed jobs"),
+        Some(finished.job)
+    );
+    for other in [
+        Target {
+            repository_id: target.repository_id + 1,
+            arch: target.arch.clone(),
+        },
+        Target {
+            repository_id: target.repository_id,
+            arch: "aarch64".parse().expect("other arch"),
+        },
+    ] {
+        assert_eq!(
+            PgBuildJobs
+                .committed_for_package(&mut conn, &other, &package)
+                .await
+                .expect("other target"),
+            None
+        );
+    }
+    let other_package = "pkg".parse().expect("unflavored package");
+    assert_eq!(
+        PgBuildJobs
+            .committed_for_package(&mut conn, target, &other_package)
+            .await
+            .expect("other package"),
+        None
+    );
+
+    let mut tx = fixture.begin().await;
+    PgBuildJobs
+        .mark_imported(&mut tx, finished.job)
+        .await
+        .expect("import newer job");
+    assert_eq!(
+        PgBuildJobs
+            .committed_for_package(&mut tx, target, &package)
+            .await
+            .expect("ignore done job"),
+        Some(signing.job)
+    );
+    tx.commit().await.expect("commit import");
+
+    fixture.schedule("pkg:flavor", false).await;
+    let failed = fixture.claim_one().await.item.lease;
+    fixture
+        .commit(failed, &BuildOutcome::Succeeded, &[])
+        .await
+        .expect("commit unimportable result");
+    let mut tx = fixture.begin().await;
+    PgBuildJobs
+        .mark_failed(&mut tx, failed.job, FailureStage::Import, "invalid header")
+        .await
+        .expect("fail import");
+    assert_eq!(
+        PgBuildJobs
+            .committed_for_package(&mut tx, target, &package)
+            .await
+            .expect("ignore failed job"),
+        Some(signing.job)
+    );
+    PgBuildJobs
+        .cancel(&mut tx, &fixture.epoch, signing.job, CancelMode::Discard)
+        .await
+        .expect("cancel signing");
+    assert_eq!(
+        PgBuildJobs
+            .committed_for_package(&mut tx, target, &package)
+            .await
+            .expect("ignore cancelled job"),
+        None
+    );
+    tx.commit().await.expect("commit terminal transitions");
+    drop(conn);
+    fixture.close().await;
+}
 
 #[tokio::test]
 async fn invalid_transitions_are_rejected_by_both_api_and_database() {
