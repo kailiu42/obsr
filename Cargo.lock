@@ -2798,6 +2798,18 @@ version = "0.1.0"
 [[package]]
 name = "obsr-filestore"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "md-5",
+ "rustix",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
 
 [[package]]
 name = "obsr-model"
@@ -2908,10 +2920,44 @@ version = "0.1.0"
 [[package]]
 name = "obsr-source"
 version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "obsr-db",
+ "obsr-filestore",
+ "obsr-model",
+ "obsr-proto",
+ "obsr-storage-client",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+]
 
 [[package]]
 name = "obsr-storage-client"
 version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "obsr-model",
+ "obsr-proto",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "url",
+ "wiremock",
+]
 
 [[package]]
 name = "obsr-telemetry"

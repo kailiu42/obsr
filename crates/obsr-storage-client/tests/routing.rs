@@ -1,0 +1,253 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use obsr_model::types::{FileName, PackageName, ProjectName, SrcMd5};
+use obsr_storage_client::routes::{source_put_url, worker_source_url};
+use obsr_storage_client::{
+    CatalogFuture, ProjectPlacement, RoutingError, RoutingOptions, ShardCatalog, ShardEndpoint,
+    ShardId, ShardKind, ShardRouter,
+};
+use url::Url;
+
+#[derive(Default)]
+struct MemoryCatalog {
+    endpoints: Mutex<Vec<ShardEndpoint>>,
+    placements: Mutex<HashMap<ProjectName, ProjectPlacement>>,
+    endpoint_reads: AtomicUsize,
+    placement_reads: AtomicUsize,
+}
+
+impl ShardCatalog for MemoryCatalog {
+    fn endpoints(&self) -> CatalogFuture<'_, Vec<ShardEndpoint>> {
+        Box::pin(async {
+            self.endpoint_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.endpoints.lock().expect("endpoints").clone())
+        })
+    }
+
+    fn placement<'a>(
+        &'a self,
+        project: &'a ProjectName,
+    ) -> CatalogFuture<'a, Option<ProjectPlacement>> {
+        Box::pin(async move {
+            self.placement_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .placements
+                .lock()
+                .expect("placements")
+                .get(project)
+                .copied())
+        })
+    }
+}
+
+fn endpoint(kind: ShardKind, id: i64, name: &str) -> ShardEndpoint {
+    ShardEndpoint {
+        kind,
+        id: ShardId(id),
+        name: name.to_owned(),
+        internal_url: Url::parse(&format!("http://{name}.internal")).expect("internal URL"),
+        external_url: Url::parse(&format!("https://storage.example/{name}/")).expect("gateway URL"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn placement_and_endpoint_ttls_expire_independently() {
+    let catalog = Arc::new(MemoryCatalog::default());
+    let project: ProjectName = "home:alice".parse().expect("project");
+    *catalog.endpoints.lock().expect("endpoints") = vec![
+        endpoint(ShardKind::Source, 1, "src-original"),
+        endpoint(ShardKind::Repository, 2, "repo-original"),
+    ];
+    catalog.placements.lock().expect("placements").insert(
+        project.clone(),
+        ProjectPlacement {
+            src: ShardId(1),
+            repo: ShardId(2),
+        },
+    );
+    let router = ShardRouter::new(catalog.clone());
+    assert_eq!(
+        router
+            .route(&project, ShardKind::Source)
+            .await
+            .expect("src route")
+            .name,
+        "src-original"
+    );
+    assert_eq!(
+        router
+            .route(&project, ShardKind::Repository)
+            .await
+            .expect("repo route")
+            .name,
+        "repo-original"
+    );
+
+    *catalog.endpoints.lock().expect("endpoints") = vec![
+        endpoint(ShardKind::Source, 1, "src-moved"),
+        endpoint(ShardKind::Source, 3, "src-new"),
+        endpoint(ShardKind::Repository, 2, "repo-original"),
+    ];
+    catalog
+        .placements
+        .lock()
+        .expect("placements")
+        .get_mut(&project)
+        .expect("project")
+        .src = ShardId(3);
+
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert_eq!(
+        router
+            .route(&project, ShardKind::Source)
+            .await
+            .expect("cached route")
+            .name,
+        "src-original"
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        router
+            .route(&project, ShardKind::Source)
+            .await
+            .expect("new address")
+            .name,
+        "src-moved"
+    );
+    assert_eq!(catalog.endpoint_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(catalog.placement_reads.load(Ordering::SeqCst), 1);
+
+    tokio::time::advance(Duration::from_secs(9 * 60)).await;
+    assert_eq!(
+        router
+            .route(&project, ShardKind::Source)
+            .await
+            .expect("new placement")
+            .name,
+        "src-new"
+    );
+    assert_eq!(catalog.placement_reads.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unknown_shard_refreshes_even_while_endpoint_snapshot_is_fresh() {
+    let catalog = Arc::new(MemoryCatalog::default());
+    let router = ShardRouter::new(catalog.clone());
+    assert!(matches!(
+        router.endpoint(ShardKind::Source, ShardId(1)).await,
+        Err(RoutingError::UnknownShard { .. })
+    ));
+    catalog
+        .endpoints
+        .lock()
+        .expect("endpoints")
+        .push(endpoint(ShardKind::Source, 1, "new-shard"));
+    assert_eq!(
+        router
+            .endpoint(ShardKind::Source, ShardId(1))
+            .await
+            .expect("new shard")
+            .name,
+        "new-shard"
+    );
+    assert!(matches!(
+        router.endpoint(ShardKind::Repository, ShardId(1)).await,
+        Err(RoutingError::UnknownShard { .. })
+    ));
+    assert_eq!(catalog.endpoint_reads.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn placement_cache_evicts_when_full_and_does_not_cache_missing_projects() {
+    let catalog = Arc::new(MemoryCatalog::default());
+    let options = RoutingOptions {
+        placement_capacity: 1,
+        ..RoutingOptions::default()
+    };
+    let router = ShardRouter::with_options(catalog.clone(), options);
+    let a: ProjectName = "home:alice".parse().expect("project");
+    let b: ProjectName = "home:bob".parse().expect("project");
+    let placement = ProjectPlacement {
+        src: ShardId(1),
+        repo: ShardId(2),
+    };
+    let kind = ShardKind::Source;
+    catalog
+        .endpoints
+        .lock()
+        .expect("endpoints")
+        .push(endpoint(kind, 1, "src"));
+    assert!(matches!(
+        router.route(&a, kind).await,
+        Err(RoutingError::UnknownProject)
+    ));
+    catalog
+        .placements
+        .lock()
+        .expect("placements")
+        .extend([(a.clone(), placement), (b.clone(), placement)]);
+    router
+        .route(&a, kind)
+        .await
+        .expect("new project is routable");
+    router
+        .route(&b, kind)
+        .await
+        .expect("new placement replaces cached one");
+    router
+        .route(&b, kind)
+        .await
+        .expect("new placement stays cached");
+    router
+        .route(&a, kind)
+        .await
+        .expect("old placement can be loaded again");
+    assert_eq!(catalog.placement_reads.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn route_append_preserves_authority_prefix_and_literal_file_segment() {
+    let project: ProjectName = "home:alice".parse().expect("project");
+    let package: PackageName = "pkg".parse().expect("package");
+    let srcmd5: SrcMd5 = "5d41402abc4b2a76b9719d911017c592"
+        .parse()
+        .expect("source checksum");
+    let name: FileName = "http:\\other?x#%2F café".parse().expect("filename");
+    for base in [
+        "https://gateway.example:9443/src%20store/main/",
+        "https://gateway.example:9443/src%20store/main",
+    ] {
+        let url = worker_source_url(
+            &Url::parse(base).expect("base URL"),
+            &project,
+            &package,
+            &srcmd5,
+            &name,
+        )
+        .expect("worker route");
+        assert_eq!(
+            url.as_str(),
+            "https://gateway.example:9443/src%20store/main/v1/worker/src/home:alice/pkg/5d41402abc4b2a76b9719d911017c592/http:%5Cother%3Fx%23%252F%20caf%C3%A9",
+        );
+    }
+
+    for base in [
+        "file:///data",
+        "https://user:secret@example.test/",
+        "https://example.test/?token=unexpected",
+        "https://example.test/#fragment",
+    ] {
+        assert!(
+            source_put_url(
+                &Url::parse(base).expect("base URL"),
+                &project,
+                &package,
+                &name
+            )
+            .is_err()
+        );
+    }
+}

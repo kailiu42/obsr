@@ -1,0 +1,350 @@
+use std::error::Error as StdError;
+use std::fmt;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::TryStream;
+use obsr_model::types::{FileName, Md5, PackageName, ProjectName, Sha256};
+use obsr_proto::dataplane::REPR_DIGEST;
+use reqwest::header;
+use reqwest::{Body, Method, RequestBuilder, Response, StatusCode};
+use serde::de::DeserializeOwned;
+use thiserror::Error;
+use url::Url;
+
+use crate::routes::{self, RouteError};
+use crate::v1::{ByteRange, ContentRange, ErrorBody, repr_digest_header};
+use crate::{
+    BlobInfo, RoutingError, ServiceToken, ServiceTokenError, ShardDescription, ShardEndpoint,
+    ShardId, ShardKind, ShardRouter,
+};
+
+// Unlike blobs, all v1 success and error documents are small.
+const MAX_RESPONSE_JSON_BYTES: usize = 8 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A storage HTTP request failed before its expected success response.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ClientError {
+    /// The project or requested shard is not routable.
+    #[error(transparent)]
+    Routing(#[from] RoutingError),
+    /// An endpoint URL was not suitable for a v1 request.
+    #[error(transparent)]
+    Route(#[from] RouteError),
+    /// The client could not load its current service token.
+    #[error(transparent)]
+    ServiceToken(#[from] ServiceTokenError),
+    /// Sending a request or reading its metadata failed.
+    #[error("storage transport failed")]
+    Transport(#[source] reqwest::Error),
+    /// The receiving shard rejected the cached route. The next operation resolves it again.
+    #[error("request was misdirected to the wrong storage shard")]
+    Misdirected,
+    /// The shard identity returned by the service did not match the catalog.
+    #[error("storage endpoint reported a different shard identity")]
+    ShardIdentityMismatch,
+    /// The service returned an unexpected HTTP status.
+    #[error(transparent)]
+    Http(HttpError),
+    /// A metadata document exceeded the protocol limit.
+    #[error("storage metadata response is too large")]
+    MetadataTooLarge,
+    /// A success response did not contain the expected v1 JSON document.
+    #[error("invalid storage metadata response")]
+    Metadata(#[source] serde_json::Error),
+}
+
+impl From<reqwest::Error> for ClientError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Transport(error.without_url())
+    }
+}
+
+/// HTTP status and optional v1 error details from the shard.
+#[derive(Error)]
+#[error("unexpected storage HTTP status {status}")]
+pub struct HttpError {
+    status: StatusCode,
+    body: Option<ErrorBody>,
+    content_range: Option<ContentRange>,
+}
+
+impl fmt::Debug for HttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Intermediaries need not honor the v1 contract; do not log their response text.
+        f.debug_struct("HttpError")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpError {
+    /// Returns the status received from the endpoint.
+    #[must_use]
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// Returns the server's v1 error document if it supplied one.
+    #[must_use]
+    pub fn body(&self) -> Option<&ErrorBody> {
+        self.body.as_ref()
+    }
+
+    /// Returns the byte-range description supplied with a rejected range request.
+    #[must_use]
+    pub fn content_range(&self) -> Option<ContentRange> {
+        self.content_range
+    }
+}
+
+/// A service-authenticated streaming client for v1 storage endpoints.
+#[derive(Debug, Clone)]
+pub struct StorageClient {
+    http: reqwest::Client,
+    router: ShardRouter,
+    token: ServiceToken,
+}
+
+impl StorageClient {
+    /// Constructs a client that connects to catalog endpoints directly and never follows redirects.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the HTTP transport cannot be initialized.
+    pub fn new(router: ShardRouter, token: ServiceToken) -> Result<Self, reqwest::Error> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()?;
+        Ok(Self {
+            http,
+            router,
+            token,
+        })
+    }
+
+    /// Reads and checks the identity of a catalog endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the shard cannot be reached or reports a different identity.
+    pub async fn shard_info(
+        &self,
+        kind: ShardKind,
+        id: ShardId,
+    ) -> Result<ShardDescription, ClientError> {
+        let (endpoint, response) = self
+            .send_read(
+                ReadTarget::Shard { kind, id },
+                Method::GET,
+                routes::shard_url,
+                None,
+            )
+            .await?;
+        let response = expect_status(response, &[StatusCode::OK]).await?;
+        let description: ShardDescription = decode_json(response).await?;
+        if description.kind != endpoint.kind
+            || description.id != endpoint.id
+            || description.name != endpoint.name
+        {
+            self.router.invalidate_endpoints().await;
+            return Err(ClientError::ShardIdentityMismatch);
+        }
+        Ok(description)
+    }
+
+    /// Streams a source blob to its assigned shard, without retrying any failed upload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the blob could not be uploaded or validated.
+    pub async fn put_source_blob<S>(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        name: &FileName,
+        stream: S,
+        digest: Option<&Sha256>,
+    ) -> Result<BlobInfo, ClientError>
+    where
+        S: TryStream<Ok = Bytes> + Send + 'static,
+        S::Error: Into<Box<dyn StdError + Send + Sync>>,
+    {
+        let endpoint = self.router.route(project, ShardKind::Source).await?;
+        let url = routes::source_put_url(&endpoint.internal_url, project, package, name)?;
+        let mut request = self
+            .request(Method::PUT, url)
+            .await?
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::wrap_stream(stream));
+        if let Some(digest) = digest {
+            request = request.header(REPR_DIGEST, repr_digest_header(digest));
+        }
+        let response = request.send().await?;
+        let response = self.check_misdirected(Some(project), response).await?;
+        let response = expect_status(response, &[StatusCode::OK, StatusCode::CREATED]).await?;
+        decode_json(response).await
+    }
+
+    /// Opens a source blob for streaming reads; consume the returned response incrementally.
+    ///
+    /// Connection establishment can be retried once. A body error after headers have arrived
+    /// is returned by the stream and is never transparently restarted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] for failures in routing, connection establishment, or response status.
+    pub async fn get_source_blob(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        md5: &Md5,
+        name: &FileName,
+        range: Option<ByteRange>,
+    ) -> Result<Response, ClientError> {
+        self.read_source(Method::GET, project, package, md5, name, range)
+            .await
+    }
+
+    /// Reads a source blob's headers without downloading its bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] for failures in routing, connection establishment, or response status.
+    pub async fn head_source_blob(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        md5: &Md5,
+        name: &FileName,
+    ) -> Result<Response, ClientError> {
+        self.read_source(Method::HEAD, project, package, md5, name, None)
+            .await
+    }
+
+    async fn read_source(
+        &self,
+        method: Method,
+        project: &ProjectName,
+        package: &PackageName,
+        md5: &Md5,
+        name: &FileName,
+        range: Option<ByteRange>,
+    ) -> Result<Response, ClientError> {
+        let (_, response) = self
+            .send_read(
+                ReadTarget::Project(project),
+                method,
+                |base| routes::source_read_url(base, project, package, md5, name),
+                range,
+            )
+            .await?;
+        expect_status(response, &[StatusCode::OK, StatusCode::PARTIAL_CONTENT]).await
+    }
+
+    async fn request(&self, method: Method, url: Url) -> Result<RequestBuilder, ServiceTokenError> {
+        let authorization = self.token.authorization().await?;
+        Ok(self
+            .http
+            .request(method, url)
+            .header(header::AUTHORIZATION, authorization)
+            .header(header::ACCEPT_ENCODING, "identity"))
+    }
+
+    async fn send_read(
+        &self,
+        target: ReadTarget<'_>,
+        method: Method,
+        url: impl Fn(&Url) -> Result<Url, RouteError>,
+        range: Option<ByteRange>,
+    ) -> Result<(std::sync::Arc<ShardEndpoint>, Response), ClientError> {
+        let mut retry_available = true;
+        loop {
+            let endpoint = match target {
+                ReadTarget::Project(project) => {
+                    self.router.route(project, ShardKind::Source).await?
+                }
+                ReadTarget::Shard { kind, id } => self.router.endpoint(kind, id).await?,
+            };
+            let mut request = self
+                .request(method.clone(), url(&endpoint.internal_url)?)
+                .await?;
+            if let Some(range) = range {
+                request = request.header(header::RANGE, range.to_string());
+            }
+            match request.send().await {
+                Err(error) if error.is_connect() && retry_available => {
+                    retry_available = false;
+                    self.router.invalidate_endpoints().await;
+                }
+                result => {
+                    let project = match target {
+                        ReadTarget::Project(project) => Some(project),
+                        ReadTarget::Shard { .. } => None,
+                    };
+                    let response = self.check_misdirected(project, result?).await?;
+                    return Ok((endpoint, response));
+                }
+            }
+        }
+    }
+
+    async fn check_misdirected(
+        &self,
+        project: Option<&ProjectName>,
+        response: Response,
+    ) -> Result<Response, ClientError> {
+        if response.status() == StatusCode::MISDIRECTED_REQUEST {
+            if let Some(project) = project {
+                self.router.invalidate(project).await;
+            }
+            self.router.invalidate_endpoints().await;
+            return Err(ClientError::Misdirected);
+        }
+        Ok(response)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReadTarget<'a> {
+    Project(&'a ProjectName),
+    Shard { kind: ShardKind, id: ShardId },
+}
+
+async fn expect_status(
+    response: Response,
+    expected: &[StatusCode],
+) -> Result<Response, ClientError> {
+    let status = response.status();
+    if expected.contains(&status) {
+        return Ok(response);
+    }
+    let content_range = response
+        .headers()
+        .get(header::CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok());
+    // Some errors originate at intermediaries, and HEAD errors have no body.
+    let body = decode_json(response).await.ok();
+    Err(ClientError::Http(HttpError {
+        status,
+        body,
+        content_range,
+    }))
+}
+
+async fn decode_json<T: DeserializeOwned>(mut response: Response) -> Result<T, ClientError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > MAX_RESPONSE_JSON_BYTES - bytes.len() {
+            return Err(ClientError::MetadataTooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(ClientError::Metadata)
+}
