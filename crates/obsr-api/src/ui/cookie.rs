@@ -9,7 +9,7 @@ use super::seal;
 pub(super) const LOGIN: &str = "__Host-obsr_login";
 pub(super) const SESSION: &str = "__Host-obsr_session";
 
-/// Returns an error for malformed headers or an invalid or repeated named cookie.
+/// Returns an error for an invalid or repeated target cookie.
 pub(super) fn read<'headers>(
     headers: &'headers HeaderMap,
     name: &str,
@@ -28,16 +28,19 @@ pub(super) fn read_raw<'headers>(
 ) -> Result<Option<&'headers str>, ()> {
     let mut value = None;
     for line in headers.get_all(header::COOKIE) {
-        for cookie in Cookie::split_parse(line.to_str().map_err(|_| ())?) {
-            let cookie = cookie.map_err(|_| ())?;
-            if cookie.name() != name {
+        // Other applications can set cookies on this host. Inspect the name
+        // before decoding the value so their cookies cannot break OBSR login.
+        for pair in line.as_bytes().split(|&byte| byte == b';') {
+            let mut parts = pair.splitn(2, |&byte| byte == b'=');
+            let key = parts.next().expect("splitn yields the first segment");
+            if key.trim_ascii() != name.as_bytes() {
                 continue;
             }
-            let token = cookie.value_raw().ok_or(())?;
             if value.is_some() {
                 return Err(());
             }
-            value = Some(token);
+            let token = parts.next().ok_or(())?;
+            value = Some(std::str::from_utf8(token.trim_ascii()).map_err(|_| ())?);
         }
     }
     Ok(value)
@@ -104,12 +107,41 @@ mod tests {
         for value in [
             format!("{SESSION}=bad"),
             format!("{SESSION}={token}; {SESSION}={token}"),
+            format!("{SESSION}; {SESSION}={token}"),
+            format!("{SESSION}={token}; {SESSION}"),
+            format!("{SESSION}=会话"),
         ] {
             headers.insert(
                 header::COOKIE,
-                HeaderValue::try_from(value).expect("cookie line"),
+                HeaderValue::from_bytes(value.as_bytes()).expect("cookie line"),
             );
             assert_eq!(read(&headers, SESSION), Err(()));
+        }
+    }
+
+    #[test]
+    fn ignores_malformed_and_non_ascii_neighbors() {
+        let token = seal::encode(&[4; 32]);
+        for name in [LOGIN, SESSION] {
+            for neighbor in [
+                b"nameless".as_slice(),
+                b"=empty-name",
+                "locale=中文".as_bytes(),
+                b"legacy=\xff",
+            ] {
+                let target = format!("; {name}={token}");
+                let line = [neighbor, target.as_bytes()].concat();
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::COOKIE,
+                    HeaderValue::from_bytes(&line).expect("Cookie header"),
+                );
+                assert_eq!(
+                    read(&headers, name),
+                    Ok(Some(token.as_str())),
+                    "{neighbor:?}"
+                );
+            }
         }
     }
 
