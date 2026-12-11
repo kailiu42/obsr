@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
+use ipnet::IpNet;
 use obsr_config::components::ApiConfig;
 use obsr_config::sections::DatabaseSslMode;
 use obsr_config::{ConfigError, ConfigSource, EnvSource, FileSource, LoadOptions, load};
@@ -150,6 +152,30 @@ fn whole_flow_lists_and_case_sensitive_maps_replace_file_values() {
         Some("service-user")
     );
     assert!(!config.oidc.client_logins.contains_key("FileClient"));
+}
+
+#[test]
+fn api_request_guard_settings_accept_environment_overrides() {
+    let yaml = format!("{API}api:\n  trusted_proxies: [192.0.2.0/24]\n");
+    let config = load_api(
+        &yaml,
+        &[
+            ("OBSR__API__TRUSTED_PROXIES", r#"[10.0.0.0/8, "fd00::/8"]"#),
+            ("OBSR__API__RATE_LIMIT__ENABLED", "false"),
+            ("OBSR__API__MAX_BODY_SIZE", "1048576"),
+            ("OBSR__OIDC__IDENTITY_CACHE_TTL", "5m"),
+        ],
+    )
+    .expect("valid request guard overrides");
+    let expected: [IpNet; 2] =
+        ["10.0.0.0/8", "fd00::/8"].map(|cidr| cidr.parse().expect("valid test CIDR"));
+    assert_eq!(config.api.trusted_proxies, expected);
+    assert!(!config.api.rate_limit.enabled);
+    assert_eq!(config.api.max_body_size.get(), 1_048_576);
+    assert_eq!(
+        config.oidc.identity_cache_ttl.as_std(),
+        Duration::from_secs(300)
+    );
 }
 
 #[test]

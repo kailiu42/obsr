@@ -8,6 +8,7 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+ipnet.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true

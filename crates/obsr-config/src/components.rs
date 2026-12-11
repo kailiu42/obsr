@@ -9,7 +9,7 @@ mod signer;
 mod storage;
 
 pub use admin::AdminConfig;
-pub use api::{ApiConfig, ApiSettings};
+pub use api::{ApiConfig, ApiSettings, RateLimitConfig, RateLimitQuota};
 pub use dispatcher::{DispatcherConfig, DispatcherSettings};
 pub use publisher::{PublisherConfig, PublisherSettings};
 pub use scheduler::{SchedulerConfig, SchedulerSettings};

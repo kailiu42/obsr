@@ -48,6 +48,7 @@ clap = { version = "4.6", features = ["derive"] }
 ed25519-dalek = { version = "3.0.0", features = ["pem"] }
 futures-util = "0.3"
 http-body-util = "0.1"
+ipnet = { version = "2.12", features = ["serde", "schemars1"] }
 jsonschema = { version = "0.65", default-features = false }
 keyring-core = "1"
 md-5 = "0.11"
