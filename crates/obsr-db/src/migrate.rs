@@ -5,7 +5,9 @@
 //! The migration session has no statement timeout. Use `SET LOCAL lock_timeout`
 //! before transactional DDL to limit lock waits. Put
 //! `CREATE INDEX CONCURRENTLY` in a separate `-- no-transaction` migration
-//! with its own session `lock_timeout`.
+//! containing only the index statement.
+
+use std::time::Duration;
 
 use sqlx::PgConnection;
 use sqlx::migrate::{Migrate, MigrateError, Migrator};
@@ -77,6 +79,8 @@ pub async fn status(db: &Db) -> Result<Status, SchemaError> {
 
 /// Applies pending migrations and maintains the outbox and job history partitions.
 ///
+/// Run migrations through this API, not a concurrent SQLx CLI migration.
+///
 /// # Errors
 ///
 /// Fails if another release already applied an unknown migration, a known
@@ -85,7 +89,7 @@ pub async fn run(db: &Db) -> Result<Report, SchemaError> {
     // SQLx's migration advisory lock is session-scoped. Never let a failed or
     // cancelled migration return a potentially locked connection to the pool.
     let mut connection = migration_session(db).await?;
-    connection.lock().await?;
+    lock_migrations(&mut connection).await?;
     let state = status_on(&mut connection).await?;
     // SQLx re-acquires this lock on the same session and releases its own hold.
     MIGRATOR.run(&mut connection).await?;
@@ -96,6 +100,35 @@ pub async fn run(db: &Db) -> Result<Report, SchemaError> {
         previously_applied: state.applied,
         newly_applied: state.pending,
     })
+}
+
+async fn lock_migrations(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+    // A blocking pg_advisory_lock SELECT holds an MVCC snapshot while waiting,
+    // deadlocking with CREATE INDEX CONCURRENTLY in the lock holder's session.
+    // Match SQLx's key but give up each unsuccessful snapshot before waiting.
+    let database = sqlx::query_scalar!(r#"SELECT current_database() AS "name!""#)
+        .fetch_one(&mut *connection)
+        .await?;
+    let key = sqlx_lock_key(&database);
+    while !sqlx::query_scalar!(r#"SELECT pg_try_advisory_lock($1) AS "locked!""#, key)
+        .fetch_one(&mut *connection)
+        .await?
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+fn sqlx_lock_key(database: &str) -> i64 {
+    // SQLx PostgreSQL generate_lock_id: CRC-32/ISO-HDLC times its lock namespace.
+    let mut crc = u32::MAX;
+    for byte in database.bytes() {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    0x3d32_ad9e * i64::from(!crc)
 }
 
 async fn migration_session(db: &Db) -> Result<PgConnection, sqlx::Error> {

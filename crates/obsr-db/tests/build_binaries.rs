@@ -54,10 +54,14 @@ fn file(name: &str, kind: BinaryKind) -> BinaryFile {
 }
 
 fn package_file() -> BinaryFile {
+    named_package_file("example-1.0-2.noarch.rpm", "example")
+}
+
+fn named_package_file(filename: &str, name: &str) -> BinaryFile {
     file(
-        "example-1.0-2.noarch.rpm",
+        filename,
         BinaryKind::Package(Box::new(BinaryPackage {
-            name: "example".to_owned(),
+            name: name.to_owned(),
             epoch: 4,
             version: "1.0".to_owned(),
             release: "2".to_owned(),
@@ -66,9 +70,9 @@ fn package_file() -> BinaryFile {
                 .parse()
                 .expect("valid hdrmd5"),
             deps: BinaryDeps {
-                provides: vec!["example = 4:1.0-2".to_owned()],
+                provides: vec![format!("{name} = 4:1.0-2")],
                 requires: vec!["/bin/sh".to_owned()],
-                source: Some("example-1.0-2.src.rpm".to_owned()),
+                source: Some(format!("{name}-1.0-2.src.rpm")),
                 ..BinaryDeps::default()
             },
         })),
@@ -231,6 +235,178 @@ async fn replacement_invalidates_full_entries_and_advances_generation_atomically
             .expect("read committed removal generation"),
         3
     );
+}
+
+#[tokio::test]
+async fn list_full_returns_only_target_selections_in_bytewise_name_order() {
+    let (db, target, other_repo) = fixture().await;
+    let pool = db.db().pool();
+    let mut reader = pool.acquire().await.expect("open reader");
+    assert!(
+        PgBinaries
+            .list_full(&mut reader, &target)
+            .await
+            .expect("list an empty target")
+            .is_empty()
+    );
+
+    let other_target = Target {
+        repository_id: other_repo,
+        arch: target.arch.clone(),
+    };
+    let package = "source".parse().expect("valid package");
+    let files = [file("_statistics", BinaryKind::Other), package_file()];
+    for (build_target, names) in [
+        (&target, &["a.rpm", "B.rpm"][..]),
+        (&other_target, &["other.rpm"][..]),
+    ] {
+        let mut tx = pool.begin().await.expect("begin import");
+        let generation = PgBinaries
+            .replace_package_results(&mut tx, build_target, &package, &files, Some(0))
+            .await
+            .expect("index package files");
+        let binaries = PgBinaries
+            .list_package(&mut tx, build_target, &package)
+            .await
+            .expect("read indexed files");
+        let entries: Vec<_> = names
+            .iter()
+            .zip(&binaries)
+            .map(|(name, binary)| full_entry(name, binary.id))
+            .collect();
+        PgBinaries
+            .set_full_entries(&mut tx, build_target, &entries, generation)
+            .await
+            .expect("select target entries");
+        tx.commit().await.expect("commit target entries");
+    }
+
+    let listed = PgBinaries
+        .list_full(&mut reader, &target)
+        .await
+        .expect("list selected entries");
+    assert!(
+        listed
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .eq(["B.rpm", "a.rpm"])
+    );
+    let names = ["a.rpm", "B.rpm", "other.rpm"].map(|name| name.parse().expect("valid full name"));
+    assert_eq!(
+        listed,
+        PgBinaries
+            .resolve_full(&mut reader, &target, &names)
+            .await
+            .expect("resolve names against the same target")
+    );
+    drop(reader);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn list_by_names_matches_package_headers_across_source_packages() {
+    let (db, target, other_repo) = fixture().await;
+    let pool = db.db().pool();
+    let valid: bool = sqlx::query_scalar(
+        "SELECT indisvalid FROM pg_index
+         WHERE indexrelid = 'binaries_package_name_idx'::regclass AND indrelid = 'binaries'::regclass",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("find package-name lookup index");
+    assert!(valid, "package-name lookup index must be valid");
+
+    let alpha = "alpha".parse().expect("valid package");
+    let zeta = "zeta:flavor".parse().expect("valid multibuild name");
+    let mut tx = pool.begin().await.expect("begin target import");
+    PgBinaries
+        .replace_package_results(
+            &mut tx,
+            &target,
+            &zeta,
+            &[named_package_file("a.rpm", "example")],
+            None,
+        )
+        .await
+        .expect("index a flavor producing the requested header name");
+    PgBinaries
+        .replace_package_results(
+            &mut tx,
+            &target,
+            &alpha,
+            &[
+                named_package_file("z.rpm", "example"),
+                file("example", BinaryKind::Other),
+                named_package_file("a.rpm", "second"),
+                named_package_file("unrelated.rpm", "unrelated"),
+            ],
+            None,
+        )
+        .await
+        .expect("index a package producing matching and unrelated files");
+    tx.commit().await.expect("commit target results");
+
+    for other_target in [
+        Target {
+            repository_id: other_repo,
+            arch: target.arch.clone(),
+        },
+        Target {
+            repository_id: target.repository_id,
+            arch: "aarch64".parse().expect("valid arch"),
+        },
+    ] {
+        let mut tx = pool.begin().await.expect("begin another target import");
+        PgBinaries
+            .replace_package_results(&mut tx, &other_target, &alpha, &[package_file()], None)
+            .await
+            .expect("index the same header name on another target");
+        tx.commit().await.expect("commit other target results");
+    }
+
+    let mut tx = pool.begin().await.expect("begin lookup");
+    let matches = PgBinaries
+        .list_by_names(&mut tx, &target, &["example", "second", "example", ""])
+        .await
+        .expect("read matching packages without duplicating repeated names");
+    assert!(
+        matches
+            .iter()
+            .map(|binary| (binary.package.as_str(), binary.file.filename.as_str()))
+            .eq([
+                ("alpha", "a.rpm"),
+                ("alpha", "z.rpm"),
+                ("zeta:flavor", "a.rpm")
+            ]),
+        "unexpected matching files: {matches:?}"
+    );
+    assert!(
+        PgBinaries
+            .list_by_names(&mut tx, &target, &["missing"])
+            .await
+            .expect("missing header name is not an error")
+            .is_empty()
+    );
+
+    sqlx::query("SELECT 1 / 0")
+        .execute(&mut *tx)
+        .await
+        .expect_err("abort the transaction to detect unexpected queries");
+    assert!(
+        PgBinaries
+            .list_by_names(&mut tx, &target, &[])
+            .await
+            .expect("an empty request must not query PostgreSQL")
+            .is_empty()
+    );
+    assert!(matches!(
+        PgBinaries
+            .list_by_names(&mut tx, &target, &["example", "bad\0name"])
+            .await,
+        Err(BuildError::InvalidInput)
+    ));
+    tx.rollback().await.expect("finish aborted transaction");
+    db.close().await;
 }
 
 #[tokio::test]

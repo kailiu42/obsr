@@ -1,0 +1,217 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, package_name, filename, kind, name, epoch, version, release, binary_arch,\n                      hdrmd5, sha256, size, mtime, deps, job_id, job_attempt, NULL::text AS \"full_name?\"\n               FROM binaries\n               WHERE repository_id = $1 AND arch = $2 AND kind = 'package' AND name = ANY($3::text[])\n               ORDER BY package_name, filename",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "binaries",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "package_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "binaries",
+            "name": "package_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "filename",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "binaries",
+            "name": "filename"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "binaries",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "binaries",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "epoch",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "binaries",
+            "name": "epoch"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "binaries",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "release",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "binaries",
+            "name": "release"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "binary_arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "binaries",
+            "name": "binary_arch"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "hdrmd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "binaries",
+            "name": "hdrmd5"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "binaries",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "size",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "binaries",
+            "name": "size"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "mtime",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "binaries",
+            "name": "mtime"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "deps",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "binaries",
+            "name": "deps"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "job_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "binaries",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "job_attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "binaries",
+            "name": "job_attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "full_name?",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "5846fde8f4513f4c7700576abfe8bff2695799ac35b3e31aa174a4b43af33bfb"
+}
