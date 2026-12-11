@@ -1,0 +1,72 @@
+use obsr_solv_sys::{Error, Pool};
+
+#[test]
+fn malformed_repository_does_not_leave_a_live_slot() -> Result<(), Error> {
+    let mut pool = Pool::new();
+    let before = pool.add_repo("before")?;
+    assert!(pool.load_repo("bad", b"SOLV").is_err());
+    let after = pool.add_repo("after")?;
+    assert_eq!(pool.repos().collect::<Vec<_>>(), [before, after]);
+    Ok(())
+}
+
+#[test]
+fn testcase_escaped_non_utf8_is_not_a_dependency() -> Result<(), Error> {
+    let mut pool = Pool::new();
+    assert!(matches!(
+        pool.parse_dependency(r"a = \ff"),
+        Err(Error::NonUtf8Dependency(_))
+    ));
+    assert!(matches!(
+        pool.parse_dependency(r"b = \ff"),
+        Err(Error::NonUtf8Dependency(_))
+    ));
+    let good = pool.parse_dependency("a = 1")?;
+    assert_eq!(pool.dependency_string(good)?, "a = 1");
+    Ok(())
+}
+
+fn solv_header(counts: [u32; 6]) -> Vec<u8> {
+    let mut header = Vec::from(*b"SOLV");
+    header.extend_from_slice(&8u32.to_be_bytes());
+    for count in counts {
+        header.extend_from_slice(&count.to_be_bytes());
+    }
+    // Flags, string space size, and padding.
+    header.extend_from_slice(&[0; 72]);
+    header
+}
+
+#[test]
+fn solv_header_without_reserved_key_or_schema_is_rejected() {
+    // Fuzzer reproducers for libsolv 0.7.41: zero ids or schemata made repo_add_solv read
+    // past 1-byte allocations; zero keys made repowriter_write overrun its keymap.
+    let mut pool = Pool::new();
+    for (counts, expected) in [
+        ([0, 0, 0, 0, 8, 3], "ids"),
+        ([2, 0, 0, 0, 1, 0], "schematas"),
+        ([2, 0, 0, 0, 0, 44], "keys"),
+    ] {
+        let error = pool
+            .load_repo("reserved", &solv_header(counts))
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Native { message, .. } if message.contains(expected)),
+            "{error:?}"
+        );
+    }
+    assert_eq!(pool.repos().count(), 0);
+}
+
+#[test]
+fn solv_header_counts_are_bounded_by_the_input() {
+    // Fuzzer reproducer: an 18-byte header claiming ~251M strings made libsolv allocate
+    // 2 GiB before reading the stream.
+    let oom = b"SOLV\0\0\0\x08\x0f\0\x03\0\x03\0OL\xffV";
+    let header = solv_header([0x0f00_0300, 0, 0, 0, 1, 1]);
+    let mut pool = Pool::new();
+    for input in [&oom[..], &header] {
+        assert!(pool.load_repo("oversized", input).is_err());
+    }
+    assert_eq!(pool.repos().count(), 0);
+}

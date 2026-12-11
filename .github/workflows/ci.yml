@@ -55,6 +55,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
+      # obsr-solv-sys builds the vendored libsolv and runs bindgen.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -67,8 +69,9 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
+      # obsr-solv-sys builds the vendored libsolv and runs bindgen.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev libxml2-utils
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: sudo apt-get install -y --no-install-recommends libxml2-utils
       - run: cargo test --workspace --locked
       - run: cargo run -p obsr-compat-qa --locked -- check-recordings
 
@@ -195,6 +198,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
+      # obsr-solv-sys builds the vendored libsolv and runs bindgen.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo install sqlx-cli --version 0.9.1 --locked --no-default-features --features postgres,rustls
       - run: cargo run --locked -p obsr-admin -- migrate

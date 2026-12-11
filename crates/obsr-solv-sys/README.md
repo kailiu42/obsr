@@ -1,0 +1,80 @@
+# obsr-solv-sys
+
+Static build of the vendored libsolv and the only `unsafe` code in the
+workspace. `obsr-solv` builds the Build Service (BSSolv) semantics on top of
+it in safe Rust.
+
+## Building
+
+`build.rs` compiles `vendor/libsolv` (0.7.41, unmodified; see
+[`vendor/PROVENANCE`](vendor/PROVENANCE)) with the same options as
+perl-BSSolv's bundled build, plus libsolv's own `qsort_r`. bindgen generates the
+bindings at build time.
+
+| Needed for | Debian/Ubuntu | openSUSE |
+| --- | --- | --- |
+| build | `cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev` and a C compiler | `cmake libclang13 zlib-devel xz-devel libzstd-devel` and a C compiler |
+| runtime | `zlib1g liblzma5 libzstd1` | `libz1 liblzma5 libzstd1` |
+
+`libclang13` alone does not ship clang's builtin headers (`stddef.h`), and
+the BCI repositories have no `clang` package. In such an image (for example
+`deploy/container/Containerfile`), point bindgen at GCC's headers:
+`BINDGEN_EXTRA_CLANG_ARGS="-I$(gcc -print-file-name=include)"`.
+
+`OBSR_SOLV_SANITIZE=address[,undefined]` adds the sanitizers to the C code;
+use it with `RUSTFLAGS=-Zsanitizer=address` and `CC=clang` (see
+`.github/workflows/solv.yml`). UBSan traps instead of reporting, because Rust
+links no UBSan runtime. Two upstream idioms that are benign on x86-64 are
+exempted for the vendored code only: unaligned loads in `md5.c` and a
+callback cast in `repo_apk.c`.
+
+## Safety invariants
+
+- `Pool` owns the native pool. `Drop` frees it, and with it all
+  repositories, package data, and provider indexes.
+- `Pool` is `Send` but not `Sync`. libsolv has no thread affinity or
+  writable global state, but lookups update native caches (relation
+  providers, temporary string buffers).
+- Repository, package, and dependency IDs are numbers checked against the
+  live pool on every use (`obsr_repo`, `obsr_package`, `obsr_valid_dep` in
+  `native.c`). A stale or foreign ID returns `None` or an error, never a
+  dangling pointer. Removed IDs are not reused.
+- Every operation that can move native storage takes `&mut Pool`: interning
+  strings or relations, loading or importing repositories, adding or
+  removing packages, and building the provider index. So the `&str`/`&[u8]`
+  views borrowed from `&Pool` stay valid. The `compile_fail` doctests in
+  `src/lib.rs` lock this in.
+- Two lookups grow native caches through `&Pool`: relation providers
+  (`whatprovidesdata`) and `pool_dep2str`/`testcase_dep2str`
+  (temporary buffers). No view into those buffers is handed out. Results are
+  copied before the next native call. Relation provider lookup does not
+  intern strings, and no namespace callback is installed.
+- Repositories are loaded with stubs off and paging disabled, so repodata
+  strings do not move during shared lookups.
+- libsolv calls `abort()` when allocation fails, matching Rust's behavior.
+  No Rust callback is ever handed to C, so panics cannot unwind across the
+  FFI boundary.
+
+## Untrusted input
+
+Package headers (rpm, deb, arch, apk) and dependency strings are fuzzed under
+ASan/UBSan on every pull request. Fuzzing found one defect in libsolv
+0.7.41's package path: its zstd reader (`solv_xfopen.c`, `zstdread`) loops
+forever on a stream that ends inside a frame, so a truncated
+`.pkg.tar.zst` hung `repo_add_arch_pkg`. The shim now walks the zstd frame
+headers (without decompressing) and rejects incomplete files first.
+
+Treat `.solv` bytes as a trusted cache that OBSR wrote itself. Fuzzing
+libsolv 0.7.41's `repo_add_solv` found these defects on malformed input:
+
+| Defect | Status |
+| --- | --- |
+| zero schemata: `schemata[0]` read from a 1-byte allocation | rejected by the header check in `native.c` |
+| zero ids/keys: `read_id` bounds of 0 mean "unbounded"; zero keys later overflows `repowriter_write`'s keymap | rejected by the header check |
+| header counts far above the input size: multi-GiB up-front allocation, then `abort()` | rejected by the header check |
+| negative relation ids from `read_rel_id` pass the bounds check in `repo_integrate_rels_block` (`idmap[-1]`) | **open**: needs an upstream fix |
+
+Until the open defects are fixed upstream, do not load `.solv` data from
+another server in-process. Either rebuild it from package headers or parse it
+in an isolated process. The `solv_read` fuzz target runs nightly as a
+report-only job.

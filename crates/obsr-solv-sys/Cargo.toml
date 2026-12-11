@@ -6,11 +6,18 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
+links = "solv"
+
+[build-dependencies]
+bindgen = { workspace = true, features = ["experimental"] }
+cc.workspace = true
+cmake.workspace = true
 
 # Cargo cannot inherit workspace lints and override individual entries.
 # This is the only crate permitted to use unsafe Rust.
 [lints.rust]
 rust_2018_idioms = { level = "warn", priority = -1 }
+unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
 dbg_macro = "warn"
