@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO binary_full_entries (repository_id, arch, name, binary_id)\n                 SELECT $1, $2, f.name, f.binary_id\n                 FROM unnest($3::text[], $4::bigint[]) AS f(name, binary_id)\n                 ON CONFLICT (repository_id, arch, name) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1b09a330116270ba7cf34eae1c73ea1a9e40041c1162863d885473e4b3807e31"
+}

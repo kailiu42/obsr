@@ -3,11 +3,13 @@
 use std::time::Duration;
 
 use obsr_db::build::binaries::{
-    BinaryDeps, BinaryFile, BinaryKind, BinaryPackage, BinaryRepository, FullEntry, PgBinaries,
+    BinaryDeps, BinaryFile, BinaryKind, BinaryPackage, BinaryRepository, FullChange, FullEntry,
+    PgBinaries,
 };
 use obsr_db::build::{BuildError, Target};
 use obsr_db::testing::TestDb;
 use obsr_model::types::{Attempt, FileName, JobId, MultibuildName};
+use sqlx::PgConnection;
 use time::OffsetDateTime;
 
 async fn fixture() -> (TestDb, Target, i64) {
@@ -73,6 +75,43 @@ fn package_file() -> BinaryFile {
     )
 }
 
+fn full_entry(name: &str, binary_id: i64) -> FullEntry {
+    FullEntry {
+        name: name.parse().expect("valid full name"),
+        binary_id,
+    }
+}
+
+async fn full_rows(conn: &mut PgConnection, target: &Target) -> Vec<(String, i64, String)> {
+    sqlx::query_as(
+        "SELECT name, binary_id, xmin::text FROM binary_full_entries
+         WHERE repository_id = $1 AND arch = $2 ORDER BY name",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .fetch_all(conn)
+    .await
+    .expect("read selected names, IDs and tuple versions")
+}
+
+async fn wait_until_blocked(observer: &mut PgConnection, pid: i32) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar("SELECT cardinality(pg_blocking_pids($1)) > 0")
+                .bind(pid)
+                .fetch_one(&mut *observer)
+                .await
+                .expect("observe competing writer");
+            if blocked {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("second writer must wait for the first");
+}
+
 #[tokio::test]
 async fn replacement_invalidates_full_entries_and_advances_generation_atomically() {
     let (db, target, _) = fixture().await;
@@ -89,7 +128,7 @@ async fn replacement_invalidates_full_entries_and_advances_generation_atomically
 
     assert_eq!(
         PgBinaries
-            .replace_package_results(&mut writer, &target, &package, &files)
+            .replace_package_results(&mut writer, &target, &package, &files, Some(0))
             .await
             .expect("index initial package"),
         1
@@ -108,6 +147,7 @@ async fn replacement_invalidates_full_entries_and_advances_generation_atomically
                     name: chosen.clone(),
                     binary_id: indexed[1].id,
                 }],
+                1,
             )
             .await
             .expect("select package entry"),
@@ -133,7 +173,7 @@ async fn replacement_invalidates_full_entries_and_advances_generation_atomically
     let mut writer = pool.begin().await.expect("begin replacement");
     assert_eq!(
         PgBinaries
-            .replace_package_results(&mut writer, &target, &package, &[])
+            .replace_package_results(&mut writer, &target, &package, &[], Some(2))
             .await
             .expect("remove old results"),
         3
@@ -161,19 +201,29 @@ async fn replacement_invalidates_full_entries_and_advances_generation_atomically
             .is_empty()
     );
 
-    let mut writer = pool.begin().await.expect("begin stale selection");
     let stale_entry = FullEntry {
         name: chosen,
         binary_id: indexed[1].id,
     };
+    let mut writer = pool.begin().await.expect("begin stale full replacement");
     let result = PgBinaries
-        .set_full_entries(&mut writer, &target, &[stale_entry])
+        .set_full_entries(&mut writer, &target, std::slice::from_ref(&stale_entry), 3)
         .await;
     assert!(
         matches!(result, Err(BuildError::Conflict)),
         "selecting a replaced binary ID must conflict: {result:?}"
     );
-    writer.rollback().await.expect("undo rejected selection");
+    writer.rollback().await.expect("undo rejected replacement");
+
+    let mut writer = pool.begin().await.expect("begin stale full update");
+    let result = PgBinaries
+        .update_full_entries(&mut writer, &target, &[FullChange::Select(stale_entry)], 3)
+        .await;
+    assert!(
+        matches!(result, Err(BuildError::Conflict)),
+        "updating a selection to a replaced binary ID must conflict: {result:?}"
+    );
+    writer.rollback().await.expect("undo rejected update");
     assert_eq!(
         PgBinaries
             .full_generation(&mut reader, &target)
@@ -190,7 +240,7 @@ async fn full_entries_for_another_repository_or_architecture_are_conflicts() {
     let package = "example".parse().expect("valid package");
     let mut tx = pool.begin().await.expect("begin import");
     PgBinaries
-        .replace_package_results(&mut tx, &target, &package, &[package_file()])
+        .replace_package_results(&mut tx, &target, &package, &[package_file()], None)
         .await
         .expect("index package");
     let binary_id = PgBinaries
@@ -216,7 +266,7 @@ async fn full_entries_for_another_repository_or_architecture_are_conflicts() {
             binary_id,
         };
         let result = PgBinaries
-            .set_full_entries(&mut tx, &wrong_target, &[entry])
+            .set_full_entries(&mut tx, &wrong_target, &[entry], 0)
             .await;
         assert!(
             matches!(result, Err(BuildError::Conflict)),
@@ -246,6 +296,7 @@ async fn package_header_and_safe_filename_are_required_by_the_index() {
             &target,
             &package,
             &[file("rpmlint.log", BinaryKind::Other)],
+            Some(0),
         )
         .await
         .expect("record supplementary file");
@@ -256,6 +307,20 @@ async fn package_header_and_safe_filename_are_required_by_the_index() {
                 &target,
                 &package,
                 &[file("sub\\escape", BinaryKind::Other)],
+                Some(1),
+            )
+            .await,
+        Err(BuildError::InvalidInput)
+    ));
+    assert!(matches!(
+        PgBinaries
+            .update_full_entries(
+                &mut tx,
+                &target,
+                &[FullChange::Remove(
+                    "sub\\escape".parse().expect("model accepts backslash"),
+                )],
+                1,
             )
             .await,
         Err(BuildError::InvalidInput)
@@ -298,7 +363,13 @@ async fn nul_in_package_metadata_is_rejected_before_mutating_results() {
     let original = file("rpmlint.log", BinaryKind::Other);
     let mut tx = pool.begin().await.expect("begin import");
     let generation = PgBinaries
-        .replace_package_results(&mut tx, &target, &package, std::slice::from_ref(&original))
+        .replace_package_results(
+            &mut tx,
+            &target,
+            &package,
+            std::slice::from_ref(&original),
+            None,
+        )
         .await
         .expect("index original result");
 
@@ -324,7 +395,7 @@ async fn nul_in_package_metadata_is_rejected_before_mutating_results() {
         };
         insert_nul(header, "before\0after".to_owned());
         let result = PgBinaries
-            .replace_package_results(&mut tx, &target, &package, &[candidate])
+            .replace_package_results(&mut tx, &target, &package, &[candidate], Some(generation))
             .await;
         assert!(
             matches!(result, Err(BuildError::InvalidInput)),
@@ -359,6 +430,7 @@ async fn concurrent_replacements_do_not_merge_two_results_for_the_same_package()
             &target,
             &package,
             &[file("first.log", BinaryKind::Other)],
+            None,
         )
         .await
         .expect("write first result");
@@ -371,24 +443,9 @@ async fn concurrent_replacements_do_not_merge_two_results_for_the_same_package()
 
     let second_result = [file("second.log", BinaryKind::Other)];
     let write_second =
-        PgBinaries.replace_package_results(&mut second, &target, &package, &second_result);
+        PgBinaries.replace_package_results(&mut second, &target, &package, &second_result, None);
     let release_first = async {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let blocked: bool =
-                    sqlx::query_scalar("SELECT cardinality(pg_blocking_pids($1)) > 0")
-                        .bind(pid)
-                        .fetch_one(&mut *observer)
-                        .await
-                        .expect("observe competing writer");
-                if blocked {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("second writer must wait for the first");
+        wait_until_blocked(&mut observer, pid).await;
         first.commit().await.expect("commit first result");
     };
     let (generation, ()) = tokio::join!(write_second, release_first);
@@ -399,4 +456,483 @@ async fn concurrent_replacements_do_not_merge_two_results_for_the_same_package()
         .await
         .expect("read final result");
     assert!(indexed.iter().map(|row| &row.file).eq(second_result.iter()));
+}
+
+#[tokio::test]
+async fn full_update_rewrites_only_changed_names() {
+    let (db, target, _) = fixture().await;
+    let pool = db.db().pool();
+    let package = "example".parse().expect("valid package");
+    let files = [
+        file("a.log", BinaryKind::Other),
+        file("b.log", BinaryKind::Other),
+        package_file(),
+    ];
+    let mut tx = pool.begin().await.expect("begin index setup");
+    let generation = PgBinaries
+        .replace_package_results(&mut tx, &target, &package, &files, Some(0))
+        .await
+        .expect("index result files");
+    let indexed = PgBinaries
+        .list_package(&mut tx, &target, &package)
+        .await
+        .expect("read binary IDs");
+    let [a, b, c] = [indexed[0].id, indexed[1].id, indexed[2].id];
+    let initial = [
+        full_entry("a-untouched.rpm", a),
+        full_entry("b-same.rpm", b),
+        full_entry("c-changed.rpm", a),
+        full_entry("d-removed.rpm", c),
+    ];
+    let generation = PgBinaries
+        .set_full_entries(&mut tx, &target, &initial, generation)
+        .await
+        .expect("seed full membership");
+    let before = full_rows(&mut tx, &target).await;
+    tx.commit().await.expect("commit setup so xmin can change");
+
+    let changes = [
+        FullChange::Select(initial[1].clone()),
+        FullChange::Select(full_entry("c-changed.rpm", c)),
+        FullChange::Remove(initial[3].name.clone()),
+        FullChange::Select(full_entry("e-added.rpm", a)),
+        FullChange::Remove("f-absent.rpm".parse().expect("valid full name")),
+    ];
+    let mut tx = pool.begin().await.expect("begin partial update");
+    let updated = PgBinaries
+        .update_full_entries(&mut tx, &target, &changes, generation)
+        .await
+        .expect("apply name-level changes");
+    assert_eq!(updated, generation + 1);
+    let after = full_rows(&mut tx, &target).await;
+    let selected: Vec<_> = after
+        .iter()
+        .map(|(name, id, _)| (name.as_str(), *id))
+        .collect();
+    assert_eq!(
+        selected,
+        [
+            ("a-untouched.rpm", a),
+            ("b-same.rpm", b),
+            ("c-changed.rpm", c),
+            ("e-added.rpm", a),
+        ]
+    );
+    assert_eq!(after[..2], before[..2], "unchanged rows must keep xmin");
+    tx.commit().await.expect("commit partial update");
+
+    let mut tx = pool.begin().await.expect("begin empty update");
+    assert_eq!(
+        PgBinaries
+            .update_full_entries(&mut tx, &target, &[], updated)
+            .await
+            .expect("empty update still advances generation"),
+        updated + 1
+    );
+    assert_eq!(full_rows(&mut tx, &target).await, after);
+    tx.commit().await.expect("commit empty update");
+}
+
+#[tokio::test]
+async fn set_full_entries_reconciles_without_rewriting_unchanged_rows() {
+    let (db, target, _) = fixture().await;
+    let pool = db.db().pool();
+    let package = "example".parse().expect("valid package");
+    let files = [file("a.log", BinaryKind::Other), package_file()];
+    let mut tx = pool.begin().await.expect("begin index setup");
+    let generation = PgBinaries
+        .replace_package_results(&mut tx, &target, &package, &files, Some(0))
+        .await
+        .expect("index result files");
+    let indexed = PgBinaries
+        .list_package(&mut tx, &target, &package)
+        .await
+        .expect("read binary IDs");
+    let [a, b] = [indexed[0].id, indexed[1].id];
+    let keep = full_entry("a-keep.rpm", a);
+    let generation = PgBinaries
+        .set_full_entries(
+            &mut tx,
+            &target,
+            &[
+                keep.clone(),
+                full_entry("b-switch.rpm", a),
+                full_entry("c-drop.rpm", b),
+            ],
+            generation,
+        )
+        .await
+        .expect("seed full membership");
+    let before = full_rows(&mut tx, &target).await;
+    tx.commit().await.expect("commit setup so xmin can change");
+
+    let mut tx = pool.begin().await.expect("begin reconciliation");
+    assert_eq!(
+        PgBinaries
+            .set_full_entries(
+                &mut tx,
+                &target,
+                &[
+                    keep,
+                    full_entry("b-switch.rpm", b),
+                    full_entry("d-add.rpm", a),
+                ],
+                generation,
+            )
+            .await
+            .expect("reconcile full membership"),
+        generation + 1
+    );
+    let after = full_rows(&mut tx, &target).await;
+    let selected: Vec<_> = after
+        .iter()
+        .map(|(name, id, _)| (name.as_str(), *id))
+        .collect();
+    assert_eq!(
+        selected,
+        [("a-keep.rpm", a), ("b-switch.rpm", b), ("d-add.rpm", a)]
+    );
+    assert_eq!(after[0], before[0], "unchanged row must keep xmin");
+    tx.commit().await.expect("commit reconciliation");
+}
+
+#[tokio::test]
+async fn stale_generation_is_conflict_without_writes() {
+    let (db, target, _) = fixture().await;
+    let pool = db.db().pool();
+    let package = "example".parse().expect("valid package");
+    let mut tx = pool.begin().await.expect("begin index setup");
+    let stale = PgBinaries
+        .replace_package_results(&mut tx, &target, &package, &[package_file()], Some(0))
+        .await
+        .expect("index original result");
+    let files = PgBinaries
+        .list_package(&mut tx, &target, &package)
+        .await
+        .expect("read original result");
+    let entry = full_entry("selected.rpm", files[0].id);
+    let current = PgBinaries
+        .set_full_entries(&mut tx, &target, std::slice::from_ref(&entry), stale)
+        .await
+        .expect("seed full membership");
+    let before = full_rows(&mut tx, &target).await;
+    tx.commit().await.expect("commit setup");
+
+    let mut tx = pool.begin().await.expect("begin stale writes");
+    let replace = PgBinaries
+        .replace_package_results(&mut tx, &target, &package, &[], Some(stale))
+        .await;
+    assert!(matches!(replace, Err(BuildError::Conflict)), "{replace:?}");
+    let set = PgBinaries
+        .set_full_entries(&mut tx, &target, &[], stale)
+        .await;
+    assert!(matches!(set, Err(BuildError::Conflict)), "{set:?}");
+    let update = PgBinaries
+        .update_full_entries(&mut tx, &target, &[FullChange::Remove(entry.name)], stale)
+        .await;
+    assert!(matches!(update, Err(BuildError::Conflict)), "{update:?}");
+    assert_eq!(
+        PgBinaries
+            .full_generation(&mut tx, &target)
+            .await
+            .expect("transaction remains usable after CAS conflicts"),
+        current
+    );
+    assert_eq!(
+        PgBinaries
+            .list_package(&mut tx, &target, &package)
+            .await
+            .expect("read package after stale writes"),
+        files
+    );
+    assert_eq!(full_rows(&mut tx, &target).await, before);
+    tx.commit().await.expect("commit after rejected writes");
+}
+
+#[tokio::test]
+async fn concurrent_writers_holding_the_same_generation() {
+    let (db, target, _) = fixture().await;
+    let pool = db.db().pool();
+    let package = "example".parse().expect("valid package");
+    let mut observer = pool.acquire().await.expect("open lock observer");
+
+    for (expected, filename) in [(0, "first.log"), (1, "newer.log")] {
+        let mut first = pool.begin().await.expect("begin first CAS writer");
+        let mut second = pool.begin().await.expect("begin second CAS writer");
+        let first_read = PgBinaries
+            .full_generation(&mut first, &target)
+            .await
+            .expect("read generation for first writer");
+        let second_read = PgBinaries
+            .full_generation(&mut second, &target)
+            .await
+            .expect("read generation for second writer");
+        assert_eq!(first_read, expected);
+        assert_eq!(second_read, first_read);
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *second)
+            .await
+            .expect("identify competing session");
+
+        let winner = [file(filename, BinaryKind::Other)];
+        let loser = [file("loser.log", BinaryKind::Other)];
+        assert_eq!(
+            PgBinaries
+                .replace_package_results(&mut first, &target, &package, &winner, Some(first_read))
+                .await
+                .expect("first writer advances the generation"),
+            expected + 1
+        );
+        let write_second = PgBinaries.replace_package_results(
+            &mut second,
+            &target,
+            &package,
+            &loser,
+            Some(second_read),
+        );
+        let release_first = async {
+            wait_until_blocked(&mut observer, pid).await;
+            first.commit().await.expect("commit winning result");
+        };
+        let (result, ()) = tokio::join!(write_second, release_first);
+        assert!(
+            matches!(result, Err(BuildError::Conflict)),
+            "CAS at generation {expected} must reject the second writer: {result:?}"
+        );
+        assert_eq!(
+            PgBinaries
+                .full_generation(&mut second, &target)
+                .await
+                .expect("read winning generation after conflict"),
+            expected + 1
+        );
+        let indexed = PgBinaries
+            .list_package(&mut second, &target, &package)
+            .await
+            .expect("read winning result after conflict");
+        assert!(indexed.iter().map(|row| &row.file).eq(winner.iter()));
+        second.commit().await.expect("commit after CAS conflict");
+    }
+}
+
+#[tokio::test]
+async fn expected_generation_on_new_target() {
+    let (db, target, _) = fixture().await;
+    let package = "example".parse().expect("valid package");
+    let files = [package_file()];
+    let mut tx = db.db().pool().begin().await.expect("begin first writes");
+    let replace = PgBinaries
+        .replace_package_results(&mut tx, &target, &package, &files, Some(5))
+        .await;
+    assert!(matches!(replace, Err(BuildError::Conflict)), "{replace:?}");
+    let set = PgBinaries.set_full_entries(&mut tx, &target, &[], 5).await;
+    assert!(matches!(set, Err(BuildError::Conflict)), "{set:?}");
+    let update = PgBinaries
+        .update_full_entries(&mut tx, &target, &[], 5)
+        .await;
+    assert!(matches!(update, Err(BuildError::Conflict)), "{update:?}");
+    let stored_generation: Option<i64> = sqlx::query_scalar(
+        "SELECT generation FROM prpa_full_state WHERE repository_id = $1 AND arch = $2",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .fetch_optional(&mut *tx)
+    .await
+    .expect("read state after rejecting nonzero expectations");
+    assert_eq!(stored_generation, None);
+    assert!(
+        PgBinaries
+            .list_package(&mut tx, &target, &package)
+            .await
+            .expect("read package after rejected first write")
+            .is_empty()
+    );
+
+    assert_eq!(
+        PgBinaries
+            .replace_package_results(&mut tx, &target, &package, &files, Some(0))
+            .await
+            .expect("zero matches a new target"),
+        1
+    );
+    let indexed = PgBinaries
+        .list_package(&mut tx, &target, &package)
+        .await
+        .expect("read first successful result");
+    assert!(indexed.iter().map(|row| &row.file).eq(files.iter()));
+    tx.commit().await.expect("commit the first result");
+}
+
+#[tokio::test]
+async fn replacing_identical_results_keeps_ids_and_full_entries() {
+    let (db, target, _) = fixture().await;
+    let pool = db.db().pool();
+    let package = "example".parse().expect("valid package");
+    let mut files = [file("a.log", BinaryKind::Other), package_file()];
+    files[1].mtime = files[1]
+        .mtime
+        .replace_nanosecond(123_456_789)
+        .expect("valid submicrosecond mtime");
+    let mut tx = pool.begin().await.expect("begin original import");
+    let generation = PgBinaries
+        .replace_package_results(&mut tx, &target, &package, &files, Some(0))
+        .await
+        .expect("index result files");
+    let original = PgBinaries
+        .list_package(&mut tx, &target, &package)
+        .await
+        .expect("read original stored binaries");
+    let full = [
+        full_entry("a-selected.log", original[0].id),
+        full_entry("b-selected.rpm", original[1].id),
+    ];
+    let names = [full[0].name.clone(), full[1].name.clone()];
+    let generation = PgBinaries
+        .set_full_entries(&mut tx, &target, &full, generation)
+        .await
+        .expect("select both binaries");
+    let selected = PgBinaries
+        .resolve_full(&mut tx, &target, &names)
+        .await
+        .expect("read selected binaries");
+    tx.commit().await.expect("commit original import");
+
+    let mut tx = pool.begin().await.expect("begin import replay");
+    let replayed = PgBinaries
+        .replace_package_results(&mut tx, &target, &package, &files, Some(generation))
+        .await
+        .expect("replay original results");
+    assert_eq!(replayed, generation + 1);
+    assert_eq!(
+        PgBinaries
+            .list_package(&mut tx, &target, &package)
+            .await
+            .expect("read binaries after exact replay"),
+        original
+    );
+    assert_eq!(
+        PgBinaries
+            .resolve_full(&mut tx, &target, &names)
+            .await
+            .expect("read selections after exact replay"),
+        selected
+    );
+
+    files[1].sha256 = "1234123412341234123412341234123412341234123412341234123412341234"
+        .parse()
+        .expect("valid changed sha256");
+    let changed = PgBinaries
+        .replace_package_results(&mut tx, &target, &package, &files, Some(replayed))
+        .await
+        .expect("replace results with one checksum changed");
+    assert_eq!(changed, replayed + 1);
+    let after_checksum = PgBinaries
+        .list_package(&mut tx, &target, &package)
+        .await
+        .expect("read binaries after checksum change");
+    assert_eq!(after_checksum[0], original[0]);
+    assert_ne!(after_checksum[1].id, original[1].id);
+    assert_eq!(after_checksum[1].file.sha256, files[1].sha256);
+    let after_cascade = PgBinaries
+        .resolve_full(&mut tx, &target, &names)
+        .await
+        .expect("read selections after checksum change");
+    assert_eq!(after_cascade.as_slice(), &selected[..1]);
+
+    files[1].job_id = JobId::new(12);
+    assert_eq!(
+        PgBinaries
+            .replace_package_results(&mut tx, &target, &package, &files, Some(changed))
+            .await
+            .expect("replace results with only the originating job changed"),
+        changed + 1
+    );
+    let after_origin = PgBinaries
+        .list_package(&mut tx, &target, &package)
+        .await
+        .expect("read binaries after job ID change");
+    assert_eq!(after_origin[0], original[0]);
+    assert_ne!(after_origin[1].id, after_checksum[1].id);
+    assert_eq!(after_origin[1].file.job_id, files[1].job_id);
+    tx.commit().await.expect("commit updated results");
+}
+
+#[tokio::test]
+async fn duplicate_inputs_are_invalid_before_writes() {
+    let (db, target, _) = fixture().await;
+    let pool = db.db().pool();
+    let package = "example".parse().expect("valid package");
+    let mut tx = pool.begin().await.expect("begin index setup");
+    let generation = PgBinaries
+        .replace_package_results(&mut tx, &target, &package, &[package_file()], Some(0))
+        .await
+        .expect("index original result");
+    let files = PgBinaries
+        .list_package(&mut tx, &target, &package)
+        .await
+        .expect("read original result");
+    let original = full_entry("original.rpm", files[0].id);
+    let generation = PgBinaries
+        .set_full_entries(&mut tx, &target, &[original], generation)
+        .await
+        .expect("seed full membership");
+    let before = full_rows(&mut tx, &target).await;
+    tx.commit().await.expect("commit setup");
+
+    let mut tx = pool.begin().await.expect("begin invalid writes");
+    let replace = PgBinaries
+        .replace_package_results(
+            &mut tx,
+            &target,
+            &package,
+            &[
+                file("duplicate.log", BinaryKind::Other),
+                file("duplicate.log", BinaryKind::Other),
+            ],
+            Some(generation),
+        )
+        .await;
+    assert!(
+        matches!(replace, Err(BuildError::InvalidInput)),
+        "{replace:?}"
+    );
+    let duplicate = full_entry("duplicate.rpm", files[0].id);
+    let set = PgBinaries
+        .set_full_entries(
+            &mut tx,
+            &target,
+            &[duplicate.clone(), duplicate.clone()],
+            generation,
+        )
+        .await;
+    assert!(matches!(set, Err(BuildError::InvalidInput)), "{set:?}");
+    let remove = FullChange::Remove(duplicate.name.clone());
+    let update = PgBinaries
+        .update_full_entries(
+            &mut tx,
+            &target,
+            &[FullChange::Select(duplicate), remove],
+            generation,
+        )
+        .await;
+    assert!(
+        matches!(update, Err(BuildError::InvalidInput)),
+        "{update:?}"
+    );
+    assert_eq!(
+        PgBinaries
+            .full_generation(&mut tx, &target)
+            .await
+            .expect("read generation after rejected input"),
+        generation
+    );
+    assert_eq!(
+        PgBinaries
+            .list_package(&mut tx, &target, &package)
+            .await
+            .expect("read package after rejected input"),
+        files
+    );
+    assert_eq!(full_rows(&mut tx, &target).await, before);
+    tx.commit().await.expect("commit after rejected input");
 }

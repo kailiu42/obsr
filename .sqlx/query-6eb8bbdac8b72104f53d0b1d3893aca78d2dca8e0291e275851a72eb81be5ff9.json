@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM binaries b\n             WHERE b.repository_id = $1 AND b.arch = $2 AND b.package_name = $3\n               AND NOT EXISTS (\n                   SELECT FROM unnest(\n                       $4::text[], $5::text[], $6::bigint[], $7::timestamptz[], $8::bigint[], $9::integer[],\n                       $10::text[], $11::bigint[], $12::text[], $13::text[], $14::text[], $15::text[], $16::jsonb[]\n                   ) AS f(filename, sha256, size, mtime, job_id, job_attempt,\n                          name, epoch, version, release, binary_arch, hdrmd5, deps)\n                   WHERE b.filename = f.filename\n                     AND (b.sha256, b.size, b.mtime, b.job_id, b.job_attempt, b.kind,\n                          b.name, b.epoch, b.version, b.release, b.binary_arch, b.hdrmd5, b.deps)\n                         IS NOT DISTINCT FROM\n                         (f.sha256, f.size, f.mtime, f.job_id, f.job_attempt,\n                          CASE WHEN f.name IS NULL THEN 'other' ELSE 'package' END,\n                          f.name, f.epoch, f.version, f.release, f.binary_arch, f.hdrmd5, f.deps)\n               )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "Int8Array",
+        "TimestamptzArray",
+        "Int8Array",
+        "Int4Array",
+        "TextArray",
+        "Int8Array",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "JsonbArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6eb8bbdac8b72104f53d0b1d3893aca78d2dca8e0291e275851a72eb81be5ff9"
+}
