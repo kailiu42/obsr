@@ -1,0 +1,36 @@
+mod group;
+mod person;
+
+use axum::Router;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+
+use crate::app::AppState;
+use crate::cmd;
+use crate::error::ApiError;
+
+pub(crate) fn router() -> Router<AppState> {
+    Router::new()
+        .route(cmd::PERSON, post(person::command))
+        .route(
+            "/person/{login}",
+            get(person::show).put(person::update).post(person::command),
+        )
+        .route("/person/{login}/group", get(group::for_person))
+        .route(cmd::GROUP, get(group::list))
+        .route(
+            "/group/{title}",
+            get(group::show)
+                .put(group::command)
+                .delete(group::command)
+                .post(group::command),
+        )
+}
+
+pub(crate) async fn method_not_allowed() -> ApiError {
+    ApiError::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "Method not allowed",
+    )
+}

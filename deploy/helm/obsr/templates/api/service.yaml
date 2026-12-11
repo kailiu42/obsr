@@ -1,0 +1,17 @@
+{{- if .Values.api.enabled -}}
+{{- $context := dict "root" . "component" "api" -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "obsr.componentFullname" $context }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+spec:
+  selector:
+    {{- include "obsr.selectorLabels" $context | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+{{- end -}}

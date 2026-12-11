@@ -54,6 +54,9 @@ readinessProbe:
 
 {{- define "obsr.configData" -}}
 {{- $config := dict -}}
+{{- if eq .component "api" -}}
+  {{- $config = include "obsr.api.configDefaults" . | fromYaml -}}
+{{- end -}}
 {{- range $dependency := .dependencies -}}
   {{- $values := get $.root.Values $dependency -}}
   {{- $isEndpoint := or (eq $dependency "database") (eq $dependency "redis") -}}
@@ -71,7 +74,11 @@ readinessProbe:
   {{- end -}}
 {{- end -}}
 {{- $values := get .root.Values (include "obsr.valuesKey" .) | default dict -}}
-{{- mustMergeOverwrite $config (deepCopy .root.Values.global.config) (deepCopy ($values.config | default dict)) | toYaml -}}
+{{- $config = mustMergeOverwrite $config (deepCopy .root.Values.global.config) (deepCopy ($values.config | default dict)) -}}
+{{- if eq .component "api" -}}
+  {{- $_ := include "obsr.api.setPublicURLs" (dict "root" .root "public" $config.public) -}}
+{{- end -}}
+{{- toYaml $config -}}
 {{- end -}}
 
 {{- define "obsr.renderedConfig" -}}
@@ -127,6 +134,13 @@ key names without changing the in-container paths or the runtime mappings.
 {{- end -}}
 {{- if and (has "oidc" $dependencies) $values.oidc.existingSecret -}}
   {{- $_ := set $refs "oidc" (dict "name" $values.oidc.existingSecret "key" $values.oidc.clientSecretKey "file" "client-secret") -}}
+{{- end -}}
+{{- if eq .component "api" -}}
+  {{- with $values.api.introspection -}}
+    {{- if .existingSecret -}}
+      {{- $_ := set $refs "oidc-introspection" (dict "name" .existingSecret "key" .key "file" "client-secret") -}}
+    {{- end -}}
+  {{- end -}}
 {{- end -}}
 {{- toYaml $refs -}}
 {{- end -}}

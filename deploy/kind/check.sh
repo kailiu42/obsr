@@ -265,7 +265,8 @@ SH
     k label namespace "$namespace" obsr.dev/gateway-access=true >/dev/null
     h -n "$namespace" install obsr-check "$here/../helm/obsr" \
         --values "$here/values-dev.yaml" \
-        --set api.enabled=true --set-string "routing.hosts.api=$policy_host" \
+        --set api.enabled=true --set api.replicas=0 \
+        --set-string "routing.hosts.api=$policy_host" \
         --set routing.routes.api.component=api --set routing.routes.api.kind=http \
         --set routing.routes.api.host=api --set routing.routes.api.backend.port=8080 \
         --set networkPolicy.allow.api.gateway=true --set 'networkPolicy.allow.api.ports={8080}' >/dev/null ||
@@ -291,6 +292,7 @@ spec:
     - name: http
       image: $CHECK_FS_IMAGE
       command: [sh, -ec, 'mkdir /tmp/check; printf ready > /tmp/check/index.html; exec httpd -f -p 8080 -h /tmp/check']
+      ports: [{name: http, containerPort: 8080}]
       readinessProbe:
         httpGet: {port: 8080, path: /}
         periodSeconds: 1
@@ -325,7 +327,6 @@ SH
         check_fail "chart-selected Pod must time out before connecting from obsr-deps (curl exit:connect time = $result)"
     printf '  ok chart default-deny blocks the selected Pod; unselected control is reachable\n'
 
-    k -n "$namespace" expose pod selected --name obsr-check-api --port=8080 >/dev/null
     k -n "$namespace" wait \
         --for='jsonpath={.status.parents[?(@.parentRef.name=="obsr")].conditions[?(@.type=="Accepted")].status}=True' \
         httproute/obsr-check-api --timeout=30s ||

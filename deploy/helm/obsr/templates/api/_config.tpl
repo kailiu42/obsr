@@ -1,0 +1,44 @@
+{{- define "obsr.api.configDefaults" -}}
+api:
+  listen: 0.0.0.0:8080
+probes:
+  listen: "0.0.0.0:{{ include "obsr.adminPort" . }}"
+public:
+  domain_mode: {{ .root.Values.routing.layout }}
+oidc:
+  audiences: [obsr-api]
+  clock_skew: 30s
+  jwks_cache_ttl: 10m
+  {{- if .root.Values.global.trustedCA }}
+  ca_file: /etc/obsr/ca/ca.crt
+  {{- end }}
+  {{- with .root.Values.api.introspection }}
+    {{- if .existingSecret }}
+  introspection:
+    client_secret_file: /etc/obsr/secrets/oidc-introspection/client-secret
+    {{- end }}
+  {{- end }}
+{{- end -}}
+
+{{- define "obsr.api.publicURL" -}}
+{{- $route := get (.root.Values.routing.routes | default dict) .route | default dict -}}
+{{- $host := include "obsr.routeHostname" (dict "root" .root "host" (default .host $route.host) "name" .route) -}}
+{{- if hasPrefix "*." $host -}}
+  {{- fail (printf "set api.config.public.%s when the route hostname %q is a wildcard" .key $host) -}}
+{{- end -}}
+https://{{ $host }}
+{{- $port := int (default 443 .root.Values.routing.publicPort) -}}
+{{- if ne $port 443 -}}
+  {{- printf ":%d" $port -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "obsr.api.setPublicURLs" -}}
+{{- $public := .public -}}
+{{- if not (hasKey $public "api_url") -}}
+  {{- $_ := set $public "api_url" (include "obsr.api.publicURL" (dict "root" .root "route" "api" "host" "api" "key" "api_url")) -}}
+{{- end -}}
+{{- if and (eq $public.domain_mode "split") (not (hasKey $public "ui_url")) -}}
+  {{- $_ := set $public "ui_url" (include "obsr.api.publicURL" (dict "root" .root "route" "ui" "host" "build" "key" "ui_url")) -}}
+{{- end -}}
+{{- end -}}

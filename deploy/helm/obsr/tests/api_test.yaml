@@ -1,0 +1,259 @@
+suite: API deployment
+templates:
+  - templates/api/configmap.yaml
+  - templates/api/deployment.yaml
+  - templates/api/service.yaml
+  - templates/routes.yaml
+release:
+  name: check
+  namespace: obsr
+chart:
+  appVersion: 4.5.6
+tests:
+  - it: does not create API resources until enabled
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: advertises the split hostnames and serves HTTP without publishing the admin port
+    set:
+      api.enabled: true
+      routing.hosts.api: xml.ci.example.test
+      routing.hosts.build: web.ci.example.test
+    asserts:
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: public
+          value:
+            domain_mode: split
+            api_url: https://xml.ci.example.test
+            ui_url: https://web.ci.example.test
+        template: templates/api/configmap.yaml
+      - notExists:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: oidc.introspection
+        template: templates/api/configmap.yaml
+      - equal:
+          path: spec.ports
+          value:
+            - name: http
+              port: 8080
+              targetPort: http
+              protocol: TCP
+        template: templates/api/service.yaml
+      - equal:
+          path: spec.hostnames
+          value: [xml.ci.example.test]
+        template: templates/routes.yaml
+      - equal:
+          path: spec.rules[0]
+          value:
+            backendRefs:
+              - name: check-api
+                port: 8080
+            matches:
+              - path:
+                  type: PathPrefix
+                  value: /
+        template: templates/routes.yaml
+
+  - it: uses the API and admin listeners with restricted Pods and kubelet probes
+    set:
+      api.enabled: true
+      global.domain: ci.example.test
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 2
+        template: templates/api/deployment.yaml
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+        template: templates/api/deployment.yaml
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+        template: templates/api/deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+        template: templates/api/deployment.yaml
+      - isSubset:
+          path: spec.template.spec.containers[0]
+          content:
+            image: ghcr.io/kailiu42/obsr-api:4.5.6
+            args: [serve, --config, /etc/obsr/api.yaml]
+            livenessProbe:
+              httpGet: {path: /livez, port: admin}
+            readinessProbe:
+              httpGet: {path: /readyz, port: admin}
+        template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content: {name: admin, containerPort: 9464, protocol: TCP}
+        template: templates/api/deployment.yaml
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: api.listen
+          value: "0.0.0.0:8080"
+        template: templates/api/configmap.yaml
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: probes.listen
+          value: "0.0.0.0:9464"
+        template: templates/api/configmap.yaml
+
+  - it: exposes discovery via the shared Ingress in single layout
+    values: [../ci/gateway-values.yaml, ../ci/single-values.yaml, ../ci/ingress-generic-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-api
+    asserts:
+      - isKind:
+          of: Ingress
+        template: templates/routes.yaml
+      - equal:
+          path: spec.rules[0].host
+          value: api.ci.example.test
+        template: templates/routes.yaml
+      - contains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /.well-known/oauth-protected-resource
+            pathType: Prefix
+            backend:
+              service:
+                name: check-api
+                port:
+                  number: 8080
+        template: templates/routes.yaml
+
+  - it: advertises only the shared URL in single layout
+    values: [../ci/gateway-values.yaml, ../ci/single-values.yaml]
+    asserts:
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: public
+          value:
+            domain_mode: single
+            api_url: https://api.ci.example.test
+        template: templates/api/configmap.yaml
+
+  - it: requires explicit API path prefixes on a shared hostname
+    set:
+      api.enabled: true
+      global.domain: ci.example.test
+      routing.layout: single
+    asserts:
+      - failedTemplate:
+          errorPattern: routing.routes.api.paths must explicitly list API path prefixes
+        template: templates/routes.yaml
+
+  - it: rejects competing API and UI catch-all routes on a shared hostname
+    values: [../ci/gateway-values.yaml, ../ci/single-values.yaml]
+    set:
+      routing.routes.api.paths: ["/"]
+    asserts:
+      - failedTemplate:
+          errorPattern: API and Web UI routes cannot both claim /
+        template: templates/routes.yaml
+
+  - it: uses the kind TLS port and trusts the existing CA for Keycloak discovery
+    values: [../../../kind/values-dev.yaml]
+    asserts:
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: public.api_url
+          value: https://api.obsr.localhost:8443
+        template: templates/api/configmap.yaml
+      - isSubset:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: oidc
+          content:
+            issuer: https://id.obsr.localhost:8443/realms/obsr
+            ca_file: /etc/obsr/ca/ca.crt
+        template: templates/api/configmap.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: trusted-ca
+            configMap:
+              name: obsr-dev-ca
+              items:
+                - {key: ca.crt, path: ca.crt}
+        template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: trusted-ca
+            mountPath: /etc/obsr/ca
+            readOnly: true
+        template: templates/api/deployment.yaml
+
+  - it: merges dependency defaults with global and API overrides and projects the introspection key
+    values: [../ci/gateway-values.yaml]
+    set:
+      global.config.database.url: postgres://obsr@global-db.ci.example.test/obsr
+      global.config.database.max_connections: 12
+      api.config.database.url: postgres://obsr@api-db.ci.example.test/obsr
+      api.config.public.api_url: https://clients.ci.example.test/custom
+      api.config.oidc.introspection.client_id: ci-introspection-client
+      api.introspection.existingSecret: ci-introspection
+      api.introspection.key: token
+    asserts:
+      - isSubset:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: database
+          content:
+            url: postgres://obsr@api-db.ci.example.test/obsr
+            max_connections: 12
+            password_file: /etc/obsr/secrets/database/password
+            ssl_root_cert_file: /etc/obsr/secrets/database-ca/ca.crt
+        template: templates/api/configmap.yaml
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: public.api_url
+          value: https://clients.ci.example.test/custom
+        template: templates/api/configmap.yaml
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: oidc.introspection
+          value:
+            client_id: ci-introspection-client
+            client_secret_file: /etc/obsr/secrets/oidc-introspection/client-secret
+        template: templates/api/configmap.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: oidc-introspection
+            secret:
+              secretName: ci-introspection
+              defaultMode: 288
+              items:
+                - {key: token, path: client-secret}
+        template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: oidc-introspection
+            mountPath: /etc/obsr/secrets/oidc-introspection
+            readOnly: true
+        template: templates/api/deployment.yaml

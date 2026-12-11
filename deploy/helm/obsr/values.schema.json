@@ -131,6 +131,7 @@
       "properties": {
         "mode": { "enum": ["gateway", "ingress", "none"] },
         "layout": { "enum": ["split", "single"] },
+        "publicPort": { "$ref": "#/$defs/port" },
         "hosts": {
           "type": "object",
           "propertyNames": { "$ref": "#/$defs/hostKey" },
@@ -200,7 +201,19 @@
       "required": ["audience"],
       "properties": { "audience": { "type": "string", "minLength": 1, "pattern": "^\\S+$" } }
     },
-    "api": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
+    "api": {
+      "allOf": [{ "$ref": "#/$defs/componentBase" }],
+      "properties": {
+        "introspection": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "existingSecret": { "$ref": "#/$defs/optionalReference" },
+            "key": { "$ref": "#/$defs/secretKey" }
+          }
+        }
+      }
+    },
     "webui": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
     "srcstore": { "$ref": "#/$defs/storageRole" },
     "repostore": { "$ref": "#/$defs/storageRole" },

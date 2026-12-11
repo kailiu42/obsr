@@ -2,6 +2,9 @@ global:
   domain: ci.example.test
 api:
   enabled: true
+  config:
+    oidc:
+      issuer: https://id.ci.example.test/realms/obsr
 webui:
   enabled: true
 dispatcher:
@@ -13,6 +16,8 @@ database:
   tls:
     caSecret: ci-db-ca
     caKey: bundle.pem
+redis:
+  url: rediss://ci-valkey.obsr.svc.cluster.local:6379/0
 routing:
   mode: gateway
   gateway:
@@ -29,7 +34,7 @@ routing:
       component: api
       kind: http
       host: api
-      paths: [/source, /build]
+      paths: [/person, /group, /.well-known/oauth-protected-resource]
       backend:
         port: 8080
       timeouts:

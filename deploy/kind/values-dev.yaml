@@ -3,6 +3,7 @@ global:
   trustedCA: obsr-dev-ca
 
 routing:
+  publicPort: 8443
   gateway:
     parentRefs:
       - name: obsr
@@ -25,11 +26,13 @@ redis:
   existingSecret: obsr-valkey
 
 api:
+  enabled: true
   config:
     oidc:
       issuer: https://id.obsr.localhost:8443/realms/obsr
       web_client:
         client_id: obsr-webui
+        scopes: [openid, profile]
 
 oidc:
   existingSecret: obsr-oidc

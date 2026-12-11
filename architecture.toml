@@ -88,6 +88,7 @@ allowed-dependencies = [
     "obsr-model",
     "obsr-config",
     "obsr-db",
+    "obsr-oidc",
     "obsr-proto",
     "obsr-storage-client",
 ]
@@ -153,6 +154,10 @@ allowed-dependencies = [
     "obsr-storage-client",
 ]
 
+[crates.obsr-oidc]
+domain = "obsr-api"
+allowed-dependencies = []
+
 [crates.obsr-api]
 domain = "obsr-api"
 allowed-dependencies = [
@@ -160,6 +165,7 @@ allowed-dependencies = [
     "obsr-model",
     "obsr-config",
     "obsr-db",
+    "obsr-oidc",
     "obsr-telemetry",
 ]
 

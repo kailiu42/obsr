@@ -22,6 +22,7 @@ obsr-db = { path = "crates/obsr-db" }
 obsr-dispatcher = { path = "crates/obsr-dispatcher" }
 obsr-filestore = { path = "crates/obsr-filestore" }
 obsr-model = { path = "crates/obsr-model" }
+obsr-oidc = { path = "crates/obsr-oidc" }
 obsr-osc = { path = "crates/obsr-osc" }
 obsr-osc-core = { path = "crates/obsr-osc-core" }
 obsr-proto = { path = "crates/obsr-proto" }
@@ -39,6 +40,7 @@ obsr-worker = { path = "crates/obsr-worker" }
 
 anyhow = "1"
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
+aws-lc-rs = "1.19"
 axum = "0.8.9"
 base64 = "0.23.1"
 bindgen = "0.73.2"
@@ -50,13 +52,16 @@ clap = { version = "4.6", features = ["derive"] }
 cmake = "0.1.58"
 ed25519-dalek = { version = "3.0.0", features = ["pem"] }
 futures-util = "0.3"
+governor = "0.10.4"
 http-body-util = "0.1"
 ipnet = { version = "2.12", features = ["serde", "schemars1"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 jsonschema = { version = "0.65", default-features = false }
 keyring-core = "1"
 md-5 = "0.11"
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
+moka = { version = "0.12", features = ["future"] }
 percent-encoding = "2"
 pretty_assertions = "1"
 prost = "0.14.6"
@@ -74,6 +79,7 @@ serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 serde_json = "1"
 serde_path_to_error = "0.1"
+sha2 = "0.11"
 shell-words = "1"
 similar = "3"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "json", "time", "tls-rustls-ring-webpki"] }
@@ -90,6 +96,7 @@ tonic = { version = "0.14.10", default-features = false, features = ["codegen"] 
 tonic-prost = "0.14.10"
 tonic-prost-build = { version = "0.14.10", default-features = false }
 tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["limit", "request-id", "sensitive-headers", "trace", "util"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 url = { version = "2.5", features = ["serde"] }
