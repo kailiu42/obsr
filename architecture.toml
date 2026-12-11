@@ -108,6 +108,7 @@ allowed-dependencies = [
 
 [crates.obsr-backend]
 domain = "obsr-backend-core"
+allowed-reexports = ["obsr-model", "obsr-db"]
 allowed-dependencies = [
     "obsr-model",
     "obsr-config",
@@ -140,6 +141,7 @@ allowed-dependencies = [
 [crates.obsr-worker]
 domain = "obsr-worker"
 allowed-dependencies = ["obsr-proto", "obsr-model", "obsr-telemetry", "obsr-storage-client"]
+allowed-closure = ["obsr-model", "obsr-proto", "obsr-storage-client", "obsr-telemetry"]
 
 [crates.obsr-service-runner]
 domain = "obsr-worker"
@@ -172,3 +174,4 @@ allowed-dependencies = ["obsr-osc-core", "obsr-model"]
 [crates.obsr-compat-qa]
 domain = "obsr-compat-qa"
 allowed-dependencies = []
+allowed-closure = []
