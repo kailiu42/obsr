@@ -6,8 +6,10 @@
 
 mod roles;
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 use obsr_storage_client::ShardKind;
+use tokio::runtime::{Builder, Runtime};
 
 #[derive(Parser)]
 #[command(name = "obsr-backend", about = "Run an OBSR backend role", version)]
@@ -32,9 +34,22 @@ enum Role {
     Publisher(roles::publisher::Args),
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> anyhow::Result<()> {
-    match Cli::parse().role {
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    runtime()
+        .context("start tokio runtime")?
+        .block_on(run(cli.role))
+}
+
+fn runtime() -> std::io::Result<Runtime> {
+    Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("obsr-backend")
+        .build()
+}
+
+async fn run(role: Role) -> anyhow::Result<()> {
+    match role {
         Role::Scheduler(args) => roles::scheduler::run(args).await,
         Role::Dispatcher(args) => roles::dispatcher::run(args).await,
         Role::Signer(args) => roles::signer::run(args).await,
@@ -47,11 +62,21 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
+    use tokio::runtime::RuntimeFlavor;
 
-    use super::Cli;
+    use super::{Cli, runtime};
 
     #[test]
     fn command_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn runtime_is_multi_threaded() -> std::io::Result<()> {
+        assert_eq!(
+            runtime()?.handle().runtime_flavor(),
+            RuntimeFlavor::MultiThread
+        );
+        Ok(())
     }
 }
