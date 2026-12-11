@@ -223,8 +223,11 @@ impl ApiClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the API cannot be reached.
+    /// Returns an error if the environment access token is invalid or the API cannot be reached.
     pub async fn login_challenge(&self) -> Result<HeaderMap, ApiError> {
+        if let Some(auth) = &self.auth {
+            let _ = auth.env_token()?;
+        }
         let Some(host) = self.host.as_ref() else {
             return Ok(HeaderMap::new());
         };
