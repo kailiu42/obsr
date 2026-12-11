@@ -11,8 +11,12 @@ repository.workspace = true
 anyhow.workspace = true
 cargo_metadata.workspace = true
 serde.workspace = true
-syn.workspace = true
+serde_json.workspace = true
+syn = { workspace = true, features = ["visit"] }
 toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

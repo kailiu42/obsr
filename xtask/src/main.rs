@@ -1,4 +1,5 @@
 mod architecture;
+mod verify_plan;
 
 use std::{env, ffi::OsStr};
 
@@ -6,11 +7,19 @@ use anyhow::{Result, bail};
 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
-    if args.next().as_deref() != Some(OsStr::new("check-arch")) || args.next().is_some() {
-        bail!("usage: cargo xtask check-arch");
+    let command = args.next();
+    let option = args.next();
+    match (
+        command.as_deref().map(OsStr::as_encoded_bytes),
+        option.as_deref().map(OsStr::as_encoded_bytes),
+        args.next(),
+    ) {
+        (Some(b"check-arch"), None, None) => {
+            architecture::check()?;
+            println!("Workspace architecture checks passed.");
+        }
+        (Some(b"verify-plan"), Some(b"--json"), None) => verify_plan::print()?,
+        _ => bail!("usage: cargo xtask check-arch | cargo xtask verify-plan --json"),
     }
-
-    architecture::check()?;
-    println!("Workspace architecture checks passed.");
     Ok(())
 }

@@ -32,12 +32,18 @@ fn fixture() -> Result<(Architecture, Workspace)> {
                 dependencies: Vec::new(),
                 lib_name: Some(name.replace('-', "_")),
                 sources: BTreeMap::new(),
+                dir: Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../crates")
+                    .join(name),
+                kani_roots: Vec::new(),
+                property_roots: Vec::new(),
             },
         );
     }
     Ok((
         architecture,
         Workspace {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")).join(".."),
             forbids_unsafe: true,
             crates,
         },
