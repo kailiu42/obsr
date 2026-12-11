@@ -14,9 +14,6 @@ const SECOND: u128 = 1_000_000_000;
 const MINUTE: u128 = 60 * SECOND;
 const HOUR: u128 = 60 * MINUTE;
 const DAY: u128 = 24 * HOUR;
-// Preserve the existing fixed-length units; these are not calendar intervals.
-const MONTH: u128 = 2_630_016 * SECOND;
-const YEAR: u128 = 31_557_600 * SECOND;
 
 impl Duration {
     pub(crate) const fn from_secs(secs: u64) -> Self {
@@ -98,8 +95,6 @@ fn parse_duration(mut input: &str) -> Option<time::Duration> {
             "hours" | "hour" | "hr" | "hrs" | "h" => HOUR,
             "days" | "day" | "d" => DAY,
             "weeks" | "week" | "wk" | "wks" | "w" => 7 * DAY,
-            "months" | "month" | "M" => MONTH,
-            "years" | "year" | "yr" | "yrs" | "y" => YEAR,
             _ => return None,
         };
         // Add decimal places from right to left so no scale factor can overflow.
@@ -131,8 +126,6 @@ impl fmt::Display for DurationText {
         let mut nanos = self.0.as_nanos();
         let mut separator = "";
         for (scale, unit, plural) in [
-            (YEAR, "year", true),
-            (MONTH, "month", true),
             (DAY, "day", true),
             (HOUR, "h", false),
             (MINUTE, "m", false),
@@ -158,6 +151,13 @@ mod tests {
     use std::time;
 
     use super::Duration;
+
+    #[test]
+    fn long_durations_serialize_without_units_larger_than_days() -> serde_json::Result<()> {
+        let duration = Duration::from_secs(40 * 86_400 + 60);
+        assert_eq!(serde_json::to_string(&duration)?, r#""40days 1m""#);
+        Ok(())
+    }
 
     #[test]
     fn duration_serialization_round_trips_through_serde() -> serde_json::Result<()> {
