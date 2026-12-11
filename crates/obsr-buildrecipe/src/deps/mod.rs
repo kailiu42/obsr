@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 
 pub use rich::{RichDep, parse_rich_dep, shift_rich, testcase_format};
 
-use crate::version::{self, VersionMode};
+use crate::version;
 
 /// Returns the name preceding a dependency's version predicate.
 #[must_use]
@@ -74,11 +74,7 @@ pub fn matches(provide: &[u8], requirement: &[u8], binarytype: &[u8]) -> bool {
     if provided_flags & EQUAL == 0 {
         accepted &= DIRECTIONS;
     }
-    let compared = match binarytype {
-        b"deb" => version::deb(provided_version, required_version),
-        b"apk" => version::apk(provided_version, required_version),
-        _ => version::rpm(provided_version, required_version, VersionMode::Dependency),
-    };
+    let compared = version::for_binarytype(binarytype, provided_version, required_version);
     accepted
         & match compared {
             Ordering::Less => 1,

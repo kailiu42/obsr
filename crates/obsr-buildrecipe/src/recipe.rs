@@ -1,5 +1,10 @@
 //! Recipe type selection and package-scoped inputs shared by build backends.
 
+pub mod apk;
+pub mod arch;
+pub mod deb;
+mod text;
+
 use std::{collections::BTreeMap, fmt};
 
 use bstr::BString;
@@ -366,6 +371,10 @@ pub struct RecipeInfo {
     /// Nonfatal diagnostics in parser order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<BString>,
+    /// PKGBUILD source arrays by variable name (`source`, `source_i686`,
+    /// `source_x86_64`); an empty array is kept when the variable is set.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_lists: BTreeMap<BString, Vec<BString>>,
 }
 
 fn serialize_tags<S: Serializer>(
@@ -393,12 +402,26 @@ pub enum RecipeError {
     /// The spec parser rejected the input.
     #[error(transparent)]
     Spec(#[from] SpecError),
+    /// The recipe is one on which upstream obs-build dies.
+    #[error("malformed recipe: {0}")]
+    Malformed(&'static str),
+    /// The recipe or its evaluation exceeded the parser's limits.
+    #[error("recipe parsing resource limit exceeded")]
+    ResourceLimit,
 }
 
 /// Reusable parser bound to a build configuration and an enabled recipe type.
 #[derive(Debug)]
 pub struct RecipeParser<'cfg> {
-    spec: SpecParser<'cfg>,
+    kind: ParserKind<'cfg>,
+}
+
+#[derive(Debug)]
+enum ParserKind<'cfg> {
+    Spec(SpecParser<'cfg>),
+    Dsc(&'cfg BuildConfig),
+    Arch(&'cfg BuildConfig),
+    Apk(&'cfg BuildConfig),
 }
 
 impl<'cfg> RecipeParser<'cfg> {
@@ -408,21 +431,32 @@ impl<'cfg> RecipeParser<'cfg> {
     ///
     /// Returns [`RecipeError::Unsupported`] for disabled recipe types.
     pub fn new(ty: RecipeType, config: &'cfg BuildConfig) -> Result<Self, RecipeError> {
-        match ty {
-            RecipeType::Spec if ty.is_enabled() => Ok(Self {
-                spec: SpecParser::new(config),
-            }),
-            _ => Err(RecipeError::Unsupported(ty)),
+        if !ty.is_enabled() {
+            return Err(RecipeError::Unsupported(ty));
         }
+        let kind = match ty {
+            RecipeType::Spec => ParserKind::Spec(SpecParser::new(config)),
+            RecipeType::Dsc => ParserKind::Dsc(config),
+            RecipeType::Arch => ParserKind::Arch(config),
+            RecipeType::Apk => ParserKind::Apk(config),
+            _ => return Err(RecipeError::Unsupported(ty)),
+        };
+        Ok(Self { kind })
     }
 
     /// Parses using the OBS backend's compatibility profile.
     ///
     /// # Errors
     ///
-    /// Returns an error if the parser exceeds its resource limits.
+    /// Returns an error if the parser exceeds its resource limits or the
+    /// recipe is one upstream rejects.
     pub fn parse(&self, input: &[u8], ctx: &RecipeContext<'_>) -> Result<RecipeInfo, RecipeError> {
-        Ok(self.spec.parse(input, ctx, SpecOptions::obs_backend())?)
+        match &self.kind {
+            ParserKind::Spec(spec) => Ok(spec.parse(input, ctx, SpecOptions::obs_backend())?),
+            ParserKind::Dsc(config) => deb::parse(config, input),
+            ParserKind::Arch(config) => arch::parse(config, input),
+            ParserKind::Apk(config) => apk::parse(config, input),
+        }
     }
 }
 
