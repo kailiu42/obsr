@@ -11,8 +11,8 @@ use bytes::Bytes;
 use obsr_model::xml::status::StatusItem;
 use obsr_model::xml::{self, ApiStatus};
 use reqwest::header::{
-    AUTHORIZATION, CONTENT_LENGTH, COOKIE, HeaderMap, LOCATION, PROXY_AUTHORIZATION,
-    TRANSFER_ENCODING,
+    ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION,
+    PROXY_AUTHORIZATION, TRANSFER_ENCODING,
 };
 use reqwest::{Certificate, Client, ClientBuilder, Method, RequestBuilder, Response, StatusCode};
 use thiserror::Error;
@@ -45,7 +45,11 @@ pub enum ApiError {
         /// Origin of the server, with no credentials or query.
         origin: String,
         /// Parsed OBS error document, if present.
-        status: Option<ApiStatus>,
+        status: Option<Box<ApiStatus>>,
+        /// Complete response bytes, if available within the error body limit.
+        body: Option<HttpErrorBody>,
+        /// OBS-specific error code reported in the response headers.
+        error_code: Option<String>,
     },
     /// TLS setup or HTTP transport failed.
     #[error(transparent)]
@@ -61,6 +65,15 @@ pub enum ApiError {
     Xml(#[from] xml::XmlError),
 }
 
+/// A bounded HTTP error body whose debug representation does not expose its contents.
+pub struct HttpErrorBody(Vec<u8>);
+
+impl std::fmt::Debug for HttpErrorBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HttpErrorBody([redacted])")
+    }
+}
+
 impl From<reqwest::Error> for ApiError {
     fn from(error: reqwest::Error) -> Self {
         Self::Transport(error.without_url())
@@ -68,6 +81,26 @@ impl From<reqwest::Error> for ApiError {
 }
 
 impl ApiError {
+    /// Return the complete HTTP error body when it did not exceed the size limit.
+    #[must_use]
+    pub fn http_body(&self) -> Option<&[u8]> {
+        match self {
+            Self::Http {
+                body: Some(body), ..
+            } => Some(&body.0),
+            _ => None,
+        }
+    }
+
+    /// Return the `X-Opensuse-Errorcode` value if it is valid text.
+    #[must_use]
+    pub fn error_code(&self) -> Option<&str> {
+        match self {
+            Self::Http { error_code, .. } => error_code.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Return the short summary from an OBS error document.
     pub fn summary(&self) -> Option<&str> {
         let Self::Http {
@@ -271,6 +304,15 @@ impl ApiClient {
             if host.is_some() || ![AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION].contains(name) {
                 request_headers.insert(name.clone(), value.clone());
             }
+        }
+        request_headers
+            .entry(ACCEPT)
+            .or_insert(HeaderValue::from_static("application/xml"));
+        if method == Method::PUT || (method == Method::POST && !matches!(body, RequestBody::Empty))
+        {
+            request_headers
+                .entry(CONTENT_TYPE)
+                .or_insert(HeaderValue::from_static("application/xml; charset=utf-8"));
         }
         if let Some(value) = request_headers.get_mut(AUTHORIZATION) {
             value.set_sensitive(true);
@@ -496,23 +538,32 @@ fn validate_url(url: &Url) -> Result<(), ApiError> {
 async fn http_error(mut response: Response) -> ApiError {
     let code = response.status();
     let origin = response.url().origin().ascii_serialization();
+    let error_code = response
+        .headers()
+        .get("x-opensuse-errorcode")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let mut bytes = Vec::new();
-    let status = loop {
+    let body = loop {
         match response.chunk().await {
             Ok(Some(chunk)) if chunk.len() <= ERROR_BODY_LIMIT - bytes.len() => {
                 bytes.extend_from_slice(&chunk)
             }
-            Ok(None) => {
-                break std::str::from_utf8(&bytes)
-                    .ok()
-                    .and_then(|text| xml::from_str(text).ok());
-            }
+            Ok(None) => break Some(HttpErrorBody(bytes)),
             _ => break None,
         }
     };
+    let status = body.as_ref().and_then(|body| {
+        std::str::from_utf8(&body.0)
+            .ok()
+            .and_then(|text| xml::from_str(text).ok())
+            .map(Box::new)
+    });
     ApiError::Http {
         code,
         origin,
         status,
+        body,
+        error_code,
     }
 }

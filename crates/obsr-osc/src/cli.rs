@@ -1,7 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use reqwest::Method;
+
+use crate::commands;
 
 #[derive(Parser)]
 #[command(name = "osc", about = "Interact with an OBS server", version)]
@@ -25,7 +27,7 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub debug: bool,
     /// Suppress informational command output.
-    #[arg(short, long, global = true, conflicts_with = "verbose")]
+    #[arg(short, long, global = true)]
     pub quiet: bool,
     /// Show additional diagnostic messages.
     #[arg(short, long, global = true)]
@@ -36,6 +38,9 @@ pub(crate) struct Cli {
     /// Use a private token file rather than the system keyring.
     #[arg(long, global = true)]
     pub no_keyring: bool,
+    /// Write directly to stdout rather than using a pager.
+    #[arg(long, global = true)]
+    pub no_pager: bool,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -55,6 +60,84 @@ pub(crate) enum Command {
     Logout,
     /// Issue an arbitrary request to the API.
     Api(ApiArgs),
+    /// Check out a project, package, or source file.
+    #[command(visible_alias = "co")]
+    Checkout(commands::checkout::Args),
+    /// Update a working copy from the server.
+    #[command(visible_alias = "up")]
+    Update(commands::update::Args),
+    /// Schedule local files or packages for addition.
+    Add(commands::add::Args),
+    /// Schedule local files or packages for removal.
+    #[command(name = "rm", visible_aliases = ["delete", "del", "remove"])]
+    Remove(commands::remove::Args),
+    /// Show working-copy status.
+    #[command(visible_alias = "st")]
+    Status(commands::status::Args),
+    /// Show source differences.
+    #[command(visible_alias = "di")]
+    Diff(commands::diff::Args),
+    /// Compare with a linked package.
+    #[command(name = "ldiff", visible_alias = "linkdiff")]
+    LinkDiff(commands::diff::Args),
+    /// Commit changes to the server.
+    #[command(visible_aliases = ["ci", "checkin"])]
+    Commit(commands::commit::Args),
+    /// List projects, packages, or files.
+    #[command(visible_alias = "ls")]
+    List(commands::list::Args),
+    /// List detailed source file information.
+    #[command(name = "ll")]
+    LongList(commands::list::Args),
+    /// List detailed source file information with expanded links.
+    #[command(name = "lL", visible_alias = "LL")]
+    ExpandedList(commands::list::Args),
+    /// Print the contents of a package source file.
+    Cat(commands::cat::Args),
+    /// View a package source file in a pager.
+    Less(commands::cat::Args),
+    /// Print a package source file with revision annotations.
+    Blame(commands::cat::Args),
+    /// Read or edit OBS metadata.
+    Meta(commands::meta::Args),
+    /// Show build results for a package or project.
+    #[command(visible_alias = "r")]
+    Results(commands::results::Args),
+    /// Show build results for a project.
+    #[command(name = "prjresults", visible_alias = "pr")]
+    ProjectResults(commands::results::Args),
+    /// Show a package's build log.
+    #[command(visible_aliases = ["bl", "rbl", "rbuildlog", "remotebuildlog"])]
+    Buildlog(commands::buildlog::Args),
+    /// Show the end of a package's build log.
+    #[command(name = "buildlogtail", visible_aliases = ["blt", "rblt", "rbuildlogtail", "remotebuildlogtail"])]
+    BuildlogTail(commands::buildlog::Args),
+    /// Request that the server rebuild a package.
+    #[command(visible_alias = "rebuildpac")]
+    Rebuild(commands::rebuild::Args),
+    /// Show the identity of one or more OBS users.
+    #[command(visible_aliases = ["who", "user"])]
+    Whois(commands::whois::Args),
+}
+
+impl Command {
+    pub(crate) fn working_path(&self) -> Option<&Path> {
+        let paths = match self {
+            Self::Add(args) => &args.paths,
+            Self::Commit(args) => &args.paths,
+            Self::Diff(args) => return args.working_path(false),
+            Self::LinkDiff(args) => return args.working_path(true),
+            Self::Remove(args) => &args.paths,
+            Self::Status(args) => &args.paths,
+            Self::Update(args) => &args.paths,
+            _ => return None,
+        };
+        paths.first().map(PathBuf::as_path)
+    }
+
+    pub(crate) fn is_tier_one(&self) -> bool {
+        !matches!(self, Self::Api(_) | Self::Login { .. } | Self::Logout)
+    }
 }
 
 #[derive(Args)]

@@ -14,16 +14,21 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+obsr-model.workspace = true
 obsr-osc-core.workspace = true
 qrcode.workspace = true
+quick-xml.workspace = true
 reqwest.workspace = true
+serde.workspace = true
 shell-words.workspace = true
 tempfile.workspace = true
+time.workspace = true
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "process", "signal"] }
 tracing-subscriber.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+obsr-osc-core = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
 wiremock.workspace = true
 

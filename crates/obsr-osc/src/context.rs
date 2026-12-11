@@ -1,48 +1,96 @@
 use std::env;
+use std::io::{self, IsTerminal as _};
+use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use obsr_osc_core::api::{ApiClient, ApiUrl};
-use obsr_osc_core::config::{self, Config, Host, TokenMode};
+use obsr_osc_core::config::{self, Config, GeneralOptions, Host, TokenMode};
 use obsr_osc_core::store::Store;
+use obsr_osc_core::wc::commit::CommitCritical;
 use url::Url;
 
 use crate::cli::Cli;
+use crate::output::Terminal;
 
 pub(crate) struct Context {
     config: Config,
     no_keyring: bool,
+    explicit_api: bool,
+    commit_critical: CommitCritical,
 }
 
 impl Context {
     pub fn load(cli: &Cli) -> Result<Self> {
         // An explicit API selector must also work from a damaged working copy.
-        let wc_apiurl = if cli.apiurl.is_some()
+        let explicit_api = cli.apiurl.is_some()
             || cli.setopt.iter().any(|value| {
                 value
                     .split_once('=')
                     .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("apiurl"))
-            }) {
+            });
+        let wc_apiurl = if explicit_api {
             None
         } else {
-            Store::find_apiurl(&env::current_dir()?)?
+            match cli.command.working_path() {
+                Some(path) => Store::find_apiurl(path)?,
+                None => Store::find_apiurl(&env::current_dir()?)?,
+            }
         };
-        let config = Config::load(
+        let mut config = Config::load(
             cli.config.as_deref(),
             cli.apiurl.as_deref(),
             &cli.setopt,
             wc_apiurl.as_deref(),
         )?;
+        if cli.command.is_tier_one()
+            && let Some(selector) = wc_apiurl
+        {
+            Self::require_configured_host(&config, &selector)?;
+        }
+        config.general.verbose |= cli.verbose;
+        config.general.quiet |= cli.quiet;
         for warning in &config.warnings {
             eprintln!("Warning: {warning}");
         }
         Ok(Self {
             config,
             no_keyring: cli.no_keyring,
+            explicit_api,
+            commit_critical: CommitCritical::default(),
         })
     }
 
     pub fn active(&self) -> &Host {
         &self.config.active
+    }
+
+    pub fn general(&self) -> &GeneralOptions {
+        &self.config.general
+    }
+
+    pub fn commit_critical(&self) -> &CommitCritical {
+        &self.commit_critical
+    }
+
+    pub fn for_path(&self, path: &Path) -> Result<&Host> {
+        if self.explicit_api {
+            return Ok(self.active());
+        }
+        let Some(selector) = Store::find_apiurl(path)? else {
+            return Ok(self.active());
+        };
+        Self::require_configured_host(&self.config, &selector)
+    }
+
+    fn require_configured_host<'a>(config: &'a Config, selector: &str) -> Result<&'a Host> {
+        config
+            .configured_host(selector)?
+            .ok_or_else(|| anyhow!("working-copy apiurl {selector:?} has no configured oscrc host"))
+    }
+
+    pub fn terminal(&self, host: &Host) -> Option<Terminal> {
+        (io::stdin().is_terminal() && io::stderr().is_terminal())
+            .then_some(Terminal { qr: host.device_qr })
     }
 
     pub fn url(&self, input: &str) -> Result<Url> {

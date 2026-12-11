@@ -1,0 +1,1271 @@
+//! Package and project update, including recovery of Python osc transactions.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use obsr_model::types::Md5;
+use obsr_model::xml::directory::{
+    DirectoryEntry, DirectoryItem, DirectoryRevision, DirectorySource, LinkInfo,
+};
+use obsr_model::xml::{self, Directory};
+use reqwest::{Method, StatusCode};
+use serde::Deserialize;
+use url::Url;
+
+use super::checkout::{self, CheckoutOptions};
+use super::download;
+use super::files_xml::{self, entries, file_name, package_name, set_packages, xml_text};
+use super::merge::{self, Outcome};
+use super::state::PackageState;
+use super::{FileState, PackageWc, ProjectWc, WcError};
+use crate::api::{ApiError, QueryValue, RequestBody};
+use crate::config::GeneralOptions;
+use crate::remote::Remote;
+use crate::remote::source::{FileQuery, FilesQuery, MetaRead, MetaTarget};
+use crate::store::{ProjectPackages, Store, StoreKind};
+use crate::util::fnmatch;
+
+const JOURNAL: &str = "_in_update";
+const MANIFEST: &str = "_in_update/_files";
+// `_files` is also a valid source name, so its backup cannot use the ordinary slot.
+const FILES_BACKUP: &str = ".files-update.copy";
+
+/// The source link representation requested for a working copy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LinkMode {
+    /// Preserve its current representation.
+    #[default]
+    Preserve,
+    /// Request expanded sources.
+    Expand,
+    /// Request the unexpanded `_link` and its patches.
+    Unexpand,
+}
+
+/// Options for updating an existing working copy.
+#[derive(Debug, Default, Clone)]
+pub struct UpdateOptions {
+    /// Revision to update to; absent means the current upstream revision.
+    pub revision: Option<String>,
+    /// Target revision used for source link expansion.
+    pub linkrev: Option<String>,
+    /// Per-update override of the size limit recorded in a package.
+    pub size_limit: Option<u64>,
+    /// Include server-generated sources, without adding them to the pristine cache.
+    pub service_files: bool,
+    /// Change or preserve link expansion.
+    pub link: LinkMode,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Source<'a> {
+    pub(super) remote: &'a Remote<'a>,
+    pub(super) project: &'a str,
+    pub(super) package: &'a str,
+}
+
+impl Source<'_> {
+    async fn list(&self, options: FilesQuery<'_>) -> Result<bytes::Bytes, WcError> {
+        Ok(self
+            .remote
+            .files_meta_raw(self.project, self.package, options)
+            .await?
+            .bytes()
+            .await
+            .map_err(ApiError::from)?)
+    }
+
+    pub(super) async fn directory(&self, options: FilesQuery<'_>) -> Result<Directory, WcError> {
+        Ok(self
+            .remote
+            .files_meta(self.project, self.package, options)
+            .await?)
+    }
+
+    pub(super) async fn metadata(&self) -> Result<bytes::Bytes, WcError> {
+        Ok(self
+            .remote
+            .meta_get(
+                MetaTarget::Package(self.project, self.package),
+                MetaRead::default(),
+            )
+            .await?
+            .bytes()
+            .await
+            .map_err(ApiError::from)?)
+    }
+
+    pub(super) async fn check_revision(
+        &self,
+        revision: &str,
+        linkrev: Option<&str>,
+    ) -> Result<bool, WcError> {
+        if revision.len() == 32 {
+            return Ok(true);
+        }
+        let upstream = self
+            .directory(FilesQuery {
+                link_revision: linkrev,
+                ..FilesQuery::default()
+            })
+            .await?;
+        Ok(revision
+            .parse::<u64>()
+            .ok()
+            .zip(revision_text(&upstream).and_then(|rev| rev.parse::<u64>().ok()))
+            .is_some_and(|(wanted, latest)| wanted > 0 && wanted <= latest))
+    }
+
+    pub(super) async fn expanded(
+        &self,
+        options: FilesQuery<'_>,
+    ) -> Result<Option<String>, WcError> {
+        let directory = self.directory(options).await?;
+        link(&directory)
+            .map(|info| {
+                if let Some(error) = info.error.as_deref().filter(|error| !error.is_empty()) {
+                    return Err(WcError::Invalid(format!(
+                        "LinkExpandError: {}/{}: {error}",
+                        self.project, self.package
+                    )));
+                }
+                Ok(info.xsrcmd5.as_ref().map(ToString::to_string))
+            })
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    async fn download(
+        &self,
+        entry: &DirectoryEntry,
+        revision: Option<&str>,
+        meta: bool,
+        into: &Path,
+    ) -> Result<(), WcError> {
+        let name = entry.name.as_deref().unwrap_or_default();
+        let response = self
+            .remote
+            .get_file(
+                self.project,
+                self.package,
+                name,
+                FileQuery {
+                    revision,
+                    meta,
+                    ..FileQuery::default()
+                },
+            )
+            .await?;
+        download::fetch(response, into, entry.md5.as_ref(), entry.mtime).await
+    }
+}
+
+pub(super) fn link(directory: &Directory) -> Option<&LinkInfo> {
+    directory.items.iter().find_map(|item| match item {
+        DirectoryItem::LinkInfo(info) => Some(info),
+        _ => None,
+    })
+}
+
+fn is_link(info: &LinkInfo) -> bool {
+    info.xsrcmd5.is_some() || info.lsrcmd5.is_some() || info.error.is_some()
+}
+
+fn is_expanded(info: &LinkInfo) -> bool {
+    info.lsrcmd5.is_some() && info.xsrcmd5.is_none()
+}
+
+pub(super) fn source_text(source: &DirectorySource) -> Option<&str> {
+    match source {
+        DirectorySource::Digest(value) => Some(value.as_str()),
+        DirectorySource::Pattern => Some("pattern"),
+        DirectorySource::Upload => Some("upload"),
+        _ => None,
+    }
+}
+
+fn revision_text(listing: &Directory) -> Option<&str> {
+    match listing.rev.as_ref()? {
+        DirectoryRevision::Revision(revision) => Some(revision.as_str()),
+        DirectoryRevision::Pattern => Some("pattern"),
+        _ => None,
+    }
+}
+
+pub(super) fn mark_frozen(
+    store: &Store,
+    package: &str,
+    output: &mut impl FnMut(&str),
+) -> Result<(), WcError> {
+    store.mark_frozen_link()?;
+    output(&format!(
+        "\nThe link in this package (\"{package}\") is currently broken. Checking\nout the last working version instead; please use 'osc pull'\nto merge the conflicts.\n\n"
+    ));
+    Ok(())
+}
+
+/// Validate the requested revision against upstream before a single-package update.
+///
+/// # Errors
+///
+/// Returns an error if the working copy or upstream listing cannot be read.
+pub async fn check_revision(
+    remote: &Remote<'_>,
+    wc: &PackageWc,
+    revision: &str,
+    general: &GeneralOptions,
+) -> Result<bool, WcError> {
+    let (project, package) = identifiers(&wc.store)?;
+    Source {
+        remote,
+        project: &project,
+        package: &package,
+    }
+    .check_revision(revision, default_linkrev(general))
+    .await
+}
+
+fn identifiers(store: &Store) -> Result<(String, String), WcError> {
+    let project = store
+        .project()?
+        .ok_or_else(|| WcError::Invalid("missing project".into()))?;
+    let package = store
+        .package()?
+        .ok_or_else(|| WcError::Invalid("missing package".into()))?;
+    Ok((project, package))
+}
+
+pub(super) fn default_linkrev(general: &GeneralOptions) -> Option<&'static str> {
+    general.linkcontrol.then_some("base")
+}
+
+/// Update a package, restoring any interrupted update before fetching the next manifest.
+///
+/// The output callback receives progress text including its trailing newline.
+///
+/// # Errors
+///
+/// Returns an error for invalid manifests, a file collision, or unsuccessful I/O.
+pub async fn update_package(
+    remote: &Remote<'_>,
+    wc: &PackageWc,
+    display_path: &Path,
+    options: &UpdateOptions,
+    general: &GeneralOptions,
+    mut output: impl FnMut(&str),
+) -> Result<(), WcError> {
+    let (project, package) = identifiers(&wc.store)?;
+    let source = Source {
+        remote,
+        project: &project,
+        package: &package,
+    };
+    let meta = wc.store.meta_mode()?;
+    let limit = match options.size_limit {
+        Some(limit) => Some(limit),
+        None => wc.store.size_limit()?,
+    };
+    let mut current = wc.store.files()?;
+    let mut update = PackageUpdate {
+        wc,
+        source,
+        display_path,
+        general,
+        meta,
+        output: &mut output,
+    };
+
+    if let Some(pending) = wc.store.read_file(MANIFEST)?.filter(|raw| !raw.is_empty()) {
+        (update.output)("resuming broken update...\n");
+        let target = files_xml::pending(&pending)?;
+        files_xml::validate_entries(&target)?;
+        let active = update.restore_backup(&current)?;
+        update
+            .apply(
+                &current,
+                &target,
+                &pending,
+                options.service_files,
+                Pass::Resume {
+                    active: active.as_deref(),
+                },
+            )
+            .await?;
+        update.clean_transaction()?;
+        current = target;
+    }
+
+    let revision = update.select_revision(&current, options).await?;
+    let raw = source
+        .list(FilesQuery {
+            revision: revision.as_deref(),
+            link_revision: options.linkrev.as_deref().or(default_linkrev(general)),
+            meta,
+            ..FilesQuery::default()
+        })
+        .await?;
+    let raw = files_xml::annotate(&raw, general, limit)?;
+    let target = files_xml::pending(&raw)?;
+    files_xml::validate_entries(&target)?;
+    wc.store.write_file(MANIFEST, Some(&raw))?;
+    update
+        .apply(&current, &target, &raw, options.service_files, Pass::New)
+        .await?;
+    update.clean_transaction()?;
+    if options.link == LinkMode::Unexpand {
+        wc.store.unmark_frozen_link()?;
+    }
+    Ok(())
+}
+
+struct PackageUpdate<'a, F> {
+    wc: &'a PackageWc,
+    source: Source<'a>,
+    display_path: &'a Path,
+    general: &'a GeneralOptions,
+    meta: bool,
+    output: &'a mut F,
+}
+
+enum Pass<'a> {
+    New,
+    Resume { active: Option<&'a str> },
+}
+
+impl<F: FnMut(&str)> PackageUpdate<'_, F> {
+    async fn select_revision(
+        &mut self,
+        local: &Directory,
+        options: &UpdateOptions,
+    ) -> Result<Option<String>, WcError> {
+        let revision = options.revision.as_deref();
+        let linkrev = options.linkrev.as_deref().or(default_linkrev(self.general));
+        let meta = self.meta;
+        let source = self.source;
+        let link_mode = options.link;
+        if revision.is_some() {
+            if link_mode == LinkMode::Preserve {
+                return Ok(options.revision.clone());
+            }
+            let upstream = source
+                .directory(FilesQuery {
+                    revision,
+                    link_revision: linkrev,
+                    ..FilesQuery::default()
+                })
+                .await?;
+            let info = link(&upstream);
+            if let (LinkMode::Expand, Some(error)) = (
+                link_mode,
+                info.and_then(|info| info.error.as_deref())
+                    .filter(|error| !error.is_empty()),
+            ) {
+                return Err(WcError::Invalid(format!(
+                    "LinkExpandError: {}/{}: {error}",
+                    source.project, source.package
+                )));
+            }
+            let expanded = match (link_mode, info) {
+                (LinkMode::Expand, Some(info)) => info.xsrcmd5.as_ref(),
+                (LinkMode::Unexpand, Some(info)) => info.lsrcmd5.as_ref(),
+                _ => None,
+            }
+            .map(|hash| hash.as_str());
+            return Ok(expanded
+                .or_else(|| upstream.srcmd5.as_ref().and_then(source_text))
+                .or(revision)
+                .map(str::to_owned));
+        }
+
+        let link = link(local).filter(|info| is_link(info));
+        if link_mode == LinkMode::Unexpand && link.is_some_and(is_expanded) {
+            let upstream = source
+                .directory(FilesQuery {
+                    link_revision: linkrev,
+                    meta,
+                    ..FilesQuery::default()
+                })
+                .await?;
+            let rev = revision_text(&upstream);
+            (self.output)(&format!("Unexpanding to rev {}\n", rev.unwrap_or("None")));
+            return Ok(rev.map(str::to_owned));
+        }
+        if link_mode == LinkMode::Expand
+            || (link_mode != LinkMode::Unexpand && link.is_some_and(is_expanded))
+        {
+            let mut query = FilesQuery {
+                link_revision: linkrev,
+                meta,
+                ..FilesQuery::default()
+            };
+            query.empty_link = self.wc.store.exists("_linkrepair")?;
+            let previous = link.and_then(|info| info.srcmd5.as_ref().and_then(source_text));
+            let rev = if !query.empty_link
+                && link.is_some()
+                && (self.wc.store.frozen_link()? || self.wc.store.exists("_pulled")?)
+            {
+                query.link_revision = previous.or(linkrev);
+                source.expanded(query).await?
+            } else {
+                match source.expanded(query).await {
+                    Err(error) if link.is_some() && !self.wc.store.exists("_linkrepair")? => {
+                        if let Some(previous) = previous {
+                            if let Ok(rev) = source
+                                .expanded(FilesQuery {
+                                    link_revision: Some(previous),
+                                    ..query
+                                })
+                                .await
+                            {
+                                return Ok(self.report_expand(rev, link_mode, link));
+                            }
+                        } else if linkrev == Some("base") {
+                            return Err(error);
+                        }
+                        let rev = source
+                            .expanded(FilesQuery {
+                                link_revision: Some("base"),
+                                ..query
+                            })
+                            .await?;
+                        mark_frozen(&self.wc.store, source.package, self.output)?;
+                        rev
+                    }
+                    result => result?,
+                }
+            };
+            return Ok(self.report_expand(rev, link_mode, link));
+        }
+        Ok(None)
+    }
+
+    fn report_expand(
+        &mut self,
+        rev: Option<String>,
+        mode: LinkMode,
+        link: Option<&LinkInfo>,
+    ) -> Option<String> {
+        if mode == LinkMode::Expand && link.is_some_and(|info| !is_expanded(info)) {
+            (self.output)(&format!(
+                "Expanding to rev {}\n",
+                rev.as_deref().unwrap_or("None")
+            ));
+        }
+        rev
+    }
+
+    fn restore_backup(&mut self, local: &Directory) -> Result<Option<String>, WcError> {
+        let journal = self.wc.store.path(JOURNAL)?;
+        let mut backups = fs::read_dir(&journal)?.filter_map(|entry| match entry {
+            Ok(entry) if entry.file_name() == "_files" => None,
+            entry => Some(entry),
+        });
+        let Some(entry) = backups.next().transpose()? else {
+            return Ok(None);
+        };
+        if backups.next().transpose()?.is_some() {
+            return Err(
+                self.package_error("PackageInternalError", "too many files in '_in_update' dir")
+            );
+        }
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| WcError::Invalid("invalid update backup name".into()))?;
+        let backup = entry.path();
+        let name = if name == FILES_BACKUP {
+            "_files".to_owned()
+        } else if name.ends_with(".copy") {
+            file_name(&name)?;
+            download::unlink(&backup)?;
+            return Ok(None);
+        } else {
+            file_name(&name)?;
+            name
+        };
+        if !entries(local).any(|entry| entry.name.as_deref() == Some(name.as_str())) {
+            return Err(self.package_error(
+                "PackageInternalError",
+                "'%s' is not known by meta but exists in '_in_update' dir",
+            ));
+        }
+        let working = self.wc.store.root().join(&name);
+        if working.is_file() {
+            if download::same_contents(&working, &backup)? {
+                download::unlink(&backup)?;
+            } else {
+                let saved = tempfile::Builder::new()
+                    .prefix(&format!("{name}."))
+                    .tempfile_in(self.wc.store.root())?;
+                let (_, saved) = saved.keep().map_err(|error| error.error)?;
+                fs::rename(&working, &saved)?;
+                fs::rename(&backup, &working)?;
+                (self.output)(&format!(
+                    "warning: it seems you modified '{}' after the broken update. Restored original file and saved modified version to '{}'.\n",
+                    working.display(),
+                    saved.display()
+                ));
+            }
+        } else {
+            fs::rename(&backup, &working)?;
+        }
+        Ok(Some(name))
+    }
+
+    async fn apply(
+        &mut self,
+        local: &Directory,
+        target: &Directory,
+        raw: &[u8],
+        service_files: bool,
+        pass: Pass<'_>,
+    ) -> Result<(), WcError> {
+        let prior: HashMap<_, _> = entries(local)
+            .filter_map(|entry| Some((entry.name.as_deref()?, entry)))
+            .collect();
+        let store = &self.wc.store;
+        let general = self.general;
+        let state = PackageState::load(store)?;
+        let states = state.index();
+        let status = |name: &str| {
+            states
+                .get(name)
+                .copied()
+                .unwrap_or_default()
+                .status(store, name, general)
+        };
+        let mut changes = Changes::new(local, target, &prior);
+        if let Pass::Resume { active } = pass {
+            for group in [&mut changes.added, &mut changes.kept] {
+                let mut complete = Vec::new();
+                for (index, (name, entry)) in group.iter().enumerate() {
+                    if active != Some(*name)
+                        && self.wc.store.root().join(name).is_file()
+                        && self.cache_matches(name, entry.md5.as_ref())?
+                    {
+                        complete.push(index);
+                    }
+                }
+                for index in complete.into_iter().rev() {
+                    group.remove(index);
+                }
+            }
+        }
+        for (name, _) in &changes.added {
+            let path = self.wc.store.root().join(name);
+            if !prior.contains_key(name)
+                && !self
+                    .general
+                    .exclude_glob
+                    .iter()
+                    .any(|pattern| fnmatch(pattern, name))
+                && path.symlink_metadata().is_ok()
+            {
+                return Err(self.package_error(
+                    "PackageFileConflict",
+                    &format!(
+                        "failed to add file '{name}' file/dir with the same name already exists"
+                    ),
+                ));
+            }
+        }
+
+        let revision = revision_text(target);
+        for (name, entry) in changes.added {
+            self.replace_file(name, entry, revision).await?;
+            self.stat('A', name);
+        }
+        for (name, _) in changes.deleted {
+            if self.wc.store.sources_is_file(name)?
+                && !matches!(status(name)?, FileState::Modified | FileState::Conflict)
+            {
+                download::unlink(&self.wc.store.root().join(name))?;
+            }
+            self.wc.store.sources_delete_file(name)?;
+            self.stat('D', name);
+            if !self.remove_tracking("_to_be_deleted", name)? {
+                self.remove_tracking("_in_conflict", name)?;
+            }
+        }
+        for (name, entry) in changes.kept {
+            let state = status(name)?;
+            let changed = prior
+                .get(name)
+                .is_some_and(|before| before.md5 != entry.md5);
+            match state {
+                FileState::Modified if changed => {
+                    let status = self.merge_file(name, entry, revision).await?;
+                    self.stat(status, name);
+                }
+                FileState::Missing => {
+                    self.replace_file(name, entry, revision).await?;
+                    (self.output)(&format!(
+                        "Restored '{}'\n",
+                        self.display_path.join(name).display()
+                    ));
+                }
+                FileState::Conflict => {
+                    let pristine = self.wc.store.sources_get_path(name)?;
+                    self.source
+                        .download(entry, revision, self.meta, &pristine)
+                        .await?;
+                    (self.output)(&format!("skipping '{name}' (this is due to conflicts)\n"));
+                }
+                FileState::Deleted if changed && self.wc.store.root().join(name).exists() => {
+                    let status = self.merge_file(name, entry, revision).await?;
+                    self.stat(status, name);
+                    if status == 'C' {
+                        self.remove_tracking("_to_be_deleted", name)?;
+                    }
+                }
+                FileState::Unchanged | FileState::Deleted if changed => {
+                    self.replace_file(name, entry, revision).await?;
+                    self.stat('U', name);
+                }
+                _ => {}
+            }
+        }
+        if service_files {
+            for (name, entry) in changes.services {
+                self.source
+                    .download(entry, revision, self.meta, &self.wc.store.root().join(name))
+                    .await?;
+                self.stat('A', name);
+            }
+        }
+        self.wc.store.set_files_raw(raw)?;
+        if !self.meta {
+            let raw = self.source.metadata().await?;
+            if !raw.is_empty() {
+                let mut stored = raw.to_vec();
+                stored.push(b'\n');
+                self.wc.store.write_file("_meta", Some(&stored))?;
+            }
+        }
+        (self.output)(&format!("At revision {}.\n", revision.unwrap_or("None")));
+        Ok(())
+    }
+
+    fn package_error(&self, class: &str, message: &str) -> WcError {
+        WcError::Invalid(format!(
+            "{class}: {}/{}: {message}",
+            self.source.project, self.source.package
+        ))
+    }
+
+    fn stat(&mut self, status: char, name: &str) {
+        (self.output)(&format!(
+            "{status}    {}\n",
+            self.display_path.join(name).display()
+        ));
+    }
+
+    fn cache_matches(&self, name: &str, md5: Option<&Md5>) -> Result<bool, WcError> {
+        let Some(md5) = md5 else {
+            return Ok(false);
+        };
+        let path = self.wc.store.sources_get_path(name)?;
+        Ok(download::matches_file(&path, md5)?)
+    }
+
+    fn remove_tracking(&self, list: &str, name: &str) -> Result<bool, WcError> {
+        let mut names = self.wc.store.read_list(list)?.unwrap_or_default();
+        let Some(position) = names.iter().position(|entry| entry == name) else {
+            return Ok(false);
+        };
+        names.remove(position);
+        self.wc
+            .store
+            .write_list(list, (!names.is_empty()).then_some(&names))?;
+        Ok(true)
+    }
+
+    fn backup(&self, name: &str, source: &Path) -> Result<Option<PathBuf>, WcError> {
+        if !source.is_file() {
+            return Ok(None);
+        }
+        let journal = self.wc.store.path(JOURNAL)?;
+        let temp = journal.join(format!("{name}.copy"));
+        let backup = journal.join(if name == "_files" { FILES_BACKUP } else { name });
+        let mut staged = File::create_new(&temp)?;
+        io::copy(&mut File::open(source)?, &mut staged)?;
+        drop(staged);
+        fs::rename(temp, &backup)?;
+        Ok(Some(backup))
+    }
+
+    async fn replace_file(
+        &self,
+        name: &str,
+        entry: &DirectoryEntry,
+        revision: Option<&str>,
+    ) -> Result<(), WcError> {
+        let working = self.wc.store.root().join(name);
+        let pristine = self.wc.store.sources_get_path(name)?;
+        let backup = self.backup(name, &working)?;
+        if !self.cache_matches(name, entry.md5.as_ref())? {
+            self.source
+                .download(entry, revision, self.meta, &pristine)
+                .await?;
+        }
+        download::copy(&pristine, &working, entry.mtime)?;
+        if let Some(backup) = backup {
+            download::unlink(&backup)?;
+        }
+        Ok(())
+    }
+
+    async fn merge_file(
+        &self,
+        name: &str,
+        entry: &DirectoryEntry,
+        revision: Option<&str>,
+    ) -> Result<char, WcError> {
+        let root = self.wc.store.root();
+        let working = root.join(name);
+        let mine = root.join(format!("{name}.mine"));
+        let theirs = root.join(format!("{name}.new"));
+        let pristine = self.wc.store.sources_get_path(name)?;
+        let backup = self.backup(name, &working)?;
+        fs::rename(&working, &mine)?;
+        self.source
+            .download(entry, revision, self.meta, &theirs)
+            .await?;
+        let display = if self.display_path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            self.display_path
+        };
+        let outcome = merge::merge(&working, &mine, &pristine, &theirs, display)?;
+        download::copy(&theirs, &pristine, entry.mtime)?;
+        let status = match outcome {
+            Outcome::Clean => {
+                download::unlink(&mine)?;
+                download::unlink(&theirs)?;
+                'G'
+            }
+            Outcome::Conflict => {
+                let mut conflicts = self.wc.store.in_conflict()?;
+                conflicts.push(name.to_owned());
+                self.wc.store.set_in_conflict(Some(&conflicts))?;
+                'C'
+            }
+        };
+        if let Some(backup) = backup {
+            download::unlink(&backup)?;
+        }
+        Ok(status)
+    }
+
+    fn clean_transaction(&self) -> Result<(), WcError> {
+        download::unlink(&self.wc.store.path(MANIFEST)?)?;
+        match fs::remove_dir(self.wc.store.path(JOURNAL)?) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+type NamedEntry<'a> = (&'a str, &'a DirectoryEntry);
+
+#[derive(Default)]
+struct Changes<'a> {
+    added: Vec<NamedEntry<'a>>,
+    deleted: Vec<NamedEntry<'a>>,
+    kept: Vec<NamedEntry<'a>>,
+    services: Vec<NamedEntry<'a>>,
+}
+
+impl<'a> Changes<'a> {
+    fn new(
+        local: &'a Directory,
+        target: &'a Directory,
+        prior: &HashMap<&str, &DirectoryEntry>,
+    ) -> Self {
+        let mut changes = Self::default();
+        let mut names = HashSet::new();
+        for entry in entries(target) {
+            let name = entry.name.as_deref().unwrap_or_default();
+            names.insert(name);
+            if entry.skipped.is_some() {
+                if name.starts_with("_service:") {
+                    changes.services.push((name, entry));
+                } else {
+                    changes.deleted.push((name, entry));
+                }
+            } else if prior.get(name).is_some_and(|entry| entry.skipped.is_none()) {
+                changes.kept.push((name, entry));
+            } else {
+                changes.added.push((name, entry));
+            }
+        }
+        for entry in entries(local)
+            .filter(|entry| !names.contains(entry.name.as_deref().unwrap_or_default()))
+        {
+            changes
+                .deleted
+                .push((entry.name.as_deref().unwrap_or_default(), entry));
+        }
+        changes
+    }
+}
+
+/// Update existing checkouts, remove packages deleted upstream, and fetch newly available packages.
+///
+/// # Errors
+///
+/// Returns an error if a package collides with local files, or if a request or update fails.
+pub async fn update_project(
+    remote: &Remote<'_>,
+    apiurl: &Url,
+    wc: &ProjectWc,
+    path: &Path,
+    options: &UpdateOptions,
+    general: &GeneralOptions,
+    mut output: impl FnMut(&str),
+) -> Result<(), WcError> {
+    let project = wc
+        .store
+        .project()?
+        .ok_or_else(|| WcError::Invalid("missing project".into()))?;
+    checkout::validate_project(&project)?;
+    let available = checkout::list_packages(remote, &project).await?;
+    let mut tracker = if general.do_package_tracking {
+        checkout::load_tracker(wc, &project, &available)?
+    } else {
+        let mut packages = Vec::new();
+        for name in &available {
+            let local = Store::open_unchecked(&wc.store.root().join(name))?;
+            if local.root().is_dir() && local.kind()? == Some(StoreKind::Package) {
+                packages.push(crate::store::TrackedPackage {
+                    name: name.clone(),
+                    state: " ".into(),
+                });
+            }
+        }
+        ProjectPackages {
+            name: project,
+            packages,
+        }
+    };
+    let result = update_project_packages(
+        remote,
+        apiurl,
+        wc,
+        path,
+        &available,
+        &mut tracker,
+        options,
+        general,
+        &mut output,
+    )
+    .await;
+    if general.do_package_tracking {
+        let written = set_packages(&wc.store, &tracker);
+        result.and(written)
+    } else {
+        result
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the project transaction operates on a borrowed tracker and checkout context"
+)]
+async fn update_project_packages(
+    remote: &Remote<'_>,
+    apiurl: &Url,
+    wc: &ProjectWc,
+    path: &Path,
+    available: &[String],
+    tracker: &mut ProjectPackages,
+    options: &UpdateOptions,
+    general: &GeneralOptions,
+    output: &mut impl FnMut(&str),
+) -> Result<(), WcError> {
+    let root = wc.store.root();
+    let missing: Vec<_> = available
+        .iter()
+        .filter(|name| !tracker.packages.iter().any(|entry| &entry.name == *name))
+        .map(String::as_str)
+        .collect();
+    let names: Vec<_> = tracker
+        .packages
+        .iter()
+        .filter(|entry| {
+            matches!(entry.state.as_str(), " " | "D") && root.join(&entry.name).is_dir()
+        })
+        .map(|entry| entry.name.as_str())
+        .chain(missing.iter().copied())
+        .collect();
+    let info = source_info(remote, &tracker.name, &names).await?;
+    let available: HashSet<_> = available.iter().map(String::as_str).collect();
+    let mut index = 0;
+    while index < tracker.packages.len() {
+        let entry = &tracker.packages[index];
+        let name = entry.name.as_str();
+        if !available.contains(name) && entry.state != "A" {
+            let display = path.join(name);
+            let actual = root.join(name);
+            if actual.is_dir() {
+                delete_package(&actual, &display, general, output)?;
+            }
+            tracker.packages.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+    let project = tracker.name.clone();
+    let checkout_options = CheckoutOptions {
+        link: options.link,
+        linkrev: options.linkrev.clone(),
+        size_limit: options.size_limit,
+        ..CheckoutOptions::default()
+    };
+    for index in 0..tracker.packages.len() {
+        let entry = &tracker.packages[index];
+        let actual = root.join(&entry.name);
+        let display = path.join(&entry.name);
+        let name = entry.name.as_str();
+        if entry.state == "A" {
+            if available.contains(name) {
+                return Err(package_exists(&project, name));
+            }
+            continue;
+        }
+        if !actual.is_dir() {
+            let source = Source {
+                remote,
+                project: &project,
+                package: name,
+            };
+            let prepared = checkout::prepare(source, &checkout_options, general).await?;
+            checkout::write_package(
+                source,
+                apiurl,
+                &display,
+                None,
+                prepared,
+                &checkout_options,
+                general,
+                output,
+            )
+            .await?;
+            if entry.state == "D" {
+                tracker.packages[index].state = " ".into();
+            }
+            continue;
+        }
+        if actual.symlink_metadata()?.is_symlink() {
+            return Err(WcError::Invalid(format!(
+                "cannot update symbolic link '{}'",
+                display.display()
+            )));
+        }
+        if Store::open_unchecked(&actual)?.scmurl()?.is_some() || actual.join(".git").exists() {
+            output(&format!("Skipping git managed package  {name}\n"));
+            continue;
+        }
+        let package = PackageWc::open(&display)?;
+        let local = package.store.files()?;
+        let link = link(&local);
+        let source = Source {
+            remote,
+            project: &project,
+            package: name,
+        };
+        let mut update = UpdateOptions {
+            linkrev: options.linkrev.clone(),
+            size_limit: options.size_limit,
+            service_files: options.service_files,
+            ..UpdateOptions::default()
+        };
+        if entry.state == " " {
+            if options.link == LinkMode::Expand
+                && link.is_some_and(|info| is_link(info) && !is_expanded(info))
+            {
+                let link = link.filter(|info| is_link(info));
+                let rev = if let Some(info) =
+                    link.filter(|info| info.error.as_deref().is_none_or(str::is_empty))
+                {
+                    info.xsrcmd5.as_ref().map(ToString::to_string)
+                } else {
+                    let revision = revision_text(&local);
+                    let query = FilesQuery {
+                        revision,
+                        link_revision: options.linkrev.as_deref().or(default_linkrev(general)),
+                        ..FilesQuery::default()
+                    };
+                    match source.expanded(query).await {
+                        Ok(rev) => rev,
+                        Err(error) if query.link_revision == Some("base") => return Err(error),
+                        Err(_) => {
+                            let rev = source
+                                .expanded(FilesQuery {
+                                    link_revision: Some("base"),
+                                    ..query
+                                })
+                                .await?;
+                            mark_frozen(&package.store, name, output)?;
+                            rev
+                        }
+                    }
+                };
+                output(&format!(
+                    "Expanding to rev {}\n",
+                    rev.as_deref().unwrap_or("None")
+                ));
+                update.revision = rev;
+            } else if options.link == LinkMode::Unexpand && link.is_some_and(is_expanded) {
+                update.revision = link
+                    .and_then(|info| info.lsrcmd5.as_ref())
+                    .map(ToString::to_string);
+                output(&format!(
+                    "Unexpanding to rev {}\n",
+                    update.revision.as_deref().unwrap_or("None")
+                ));
+            }
+            output(&format!("Updating {name}\n"));
+        }
+        if update.revision.is_some()
+            || needs_update(&local, info.get(name), options.service_files)
+            || package.store.exists(MANIFEST)?
+        {
+            update_package(remote, &package, &display, &update, general, &mut *output).await?;
+        } else if entry.state == " " {
+            output(&format!(
+                "At revision {}.\n",
+                revision_text(&local).unwrap_or("None")
+            ));
+        }
+        if entry.state == " " && options.link == LinkMode::Unexpand {
+            package.store.unmark_frozen_link()?;
+        }
+    }
+    for name in missing {
+        let actual = root.join(name);
+        if general.do_package_tracking
+            && actual.symlink_metadata().is_ok()
+            && !general
+                .exclude_glob
+                .iter()
+                .any(|pattern| fnmatch(pattern, name))
+        {
+            return Err(package_exists(&project, name));
+        }
+        if options.link == LinkMode::Preserve {
+            let Some(info) = info.get(name) else {
+                continue;
+            };
+            if let Some(link) = info
+                .linked
+                .first()
+                .filter(|linked| linked.project == project)
+            {
+                output(&format!(
+                    "Skipping {name} (link to package {})\n",
+                    link.package
+                ));
+                continue;
+            }
+        }
+        output(&format!("checking out new package {name}\n"));
+        let source = Source {
+            remote,
+            project: &project,
+            package: name,
+        };
+        let prepared = checkout::prepare(source, &checkout_options, general).await?;
+        let track = general
+            .do_package_tracking
+            .then_some((&wc.store, &mut *tracker));
+        checkout::write_package(
+            source,
+            apiurl,
+            &path.join(name),
+            track,
+            prepared,
+            &checkout_options,
+            general,
+            output,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn package_exists(project: &str, package: &str) -> WcError {
+    WcError::Invalid(format!(
+        "PackageExists: {project}/{package}: can't add package '{package}': Object already exists"
+    ))
+}
+
+fn delete_package(
+    actual: &Path,
+    display: &Path,
+    general: &GeneralOptions,
+    output: &mut impl FnMut(&str),
+) -> Result<(), WcError> {
+    if actual.symlink_metadata()?.is_symlink() {
+        return Err(WcError::Invalid(format!(
+            "cannot remove symbolic link '{}'",
+            display.display()
+        )));
+    }
+    let wc = PackageWc::open(actual)?;
+    for (name, state) in wc.statuses(general)? {
+        if !matches!(
+            state,
+            FileState::Modified | FileState::Conflict | FileState::Added | FileState::Unversioned
+        ) {
+            download::unlink(&actual.join(&name))?;
+            output(&format!("D    {}\n", display.join(name).display()));
+        }
+    }
+    let mut printed = display.join("..");
+    if let Some(name) = display.file_name() {
+        printed.push(name);
+    }
+    output(&format!("D    {}\n", printed.display()));
+    fs::remove_dir_all(actual.join(".osc"))?;
+    match fs::remove_dir(actual) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[derive(Deserialize)]
+struct SourceInfoList {
+    #[serde(rename = "sourceinfo", default)]
+    packages: Vec<SourceInfo>,
+}
+
+#[derive(Deserialize)]
+struct SourceInfo {
+    #[serde(rename = "@package")]
+    name: String,
+    #[serde(rename = "@srcmd5")]
+    srcmd5: Option<String>,
+    #[serde(rename = "@lsrcmd5")]
+    lsrcmd5: Option<String>,
+    #[serde(default)]
+    linked: Vec<Linked>,
+}
+
+#[derive(Deserialize)]
+struct Linked {
+    #[serde(rename = "@project")]
+    project: String,
+    #[serde(rename = "@package")]
+    package: String,
+}
+
+async fn source_info(
+    remote: &Remote<'_>,
+    project: &str,
+    names: &[&str],
+) -> Result<HashMap<String, SourceInfo>, WcError> {
+    let mut packages = HashMap::new();
+    let mut chunks: Vec<_> = if names.is_empty() {
+        vec![names]
+    } else {
+        names.chunks(100).rev().collect()
+    };
+    let mut nofilename = true;
+    while let Some(chunk) = chunks.pop() {
+        let mut query = vec![
+            ("view", QueryValue::Text("info")),
+            ("nofilename", QueryValue::Bool(nofilename)),
+        ];
+        if !chunk.is_empty() {
+            query.push(("package", QueryValue::Repeated(chunk)));
+        }
+        match remote
+            .send(
+                Method::GET,
+                &["source", project],
+                &query,
+                RequestBody::Empty,
+            )
+            .await
+        {
+            Err(ApiError::Http {
+                code: StatusCode::BAD_REQUEST,
+                ..
+            }) if nofilename => {
+                nofilename = false;
+                chunks.push(chunk);
+            }
+            Err(ApiError::Http {
+                code: StatusCode::URI_TOO_LONG | StatusCode::INTERNAL_SERVER_ERROR,
+                ..
+            }) if !chunk.is_empty() => {
+                if let [package] = chunk {
+                    return Err(WcError::Invalid(format!(
+                        "package name too long: {package}"
+                    )));
+                }
+                let (left, right) = chunk.split_at(chunk.len() / 2);
+                chunks.extend([right, left]);
+            }
+            response => {
+                let raw = response?.bytes().await.map_err(ApiError::from)?;
+                let list: SourceInfoList = xml::from_str(xml_text(&raw)?)?;
+                for mut info in list.packages {
+                    package_name(&info.name)?;
+                    packages.insert(std::mem::take(&mut info.name), info);
+                }
+            }
+        }
+    }
+    Ok(packages)
+}
+
+fn needs_update(local: &Directory, upstream: Option<&SourceInfo>, service_files: bool) -> bool {
+    let Some(upstream) = upstream else {
+        return true;
+    };
+    let source = local.srcmd5.as_ref().and_then(source_text);
+    let link = link(local).filter(|info| is_link(info));
+    if link.is_some_and(is_expanded) {
+        return upstream.srcmd5.as_deref() != source;
+    }
+    if let Some(service) = local.items.iter().find_map(|item| match item {
+        DirectoryItem::ServiceInfo(service)
+            if service.xsrcmd5.is_some() || service.lsrcmd5.is_some() =>
+        {
+            Some(service)
+        }
+        _ => None,
+    }) {
+        let expanded = service.lsrcmd5.is_some() && service.xsrcmd5.is_none();
+        if expanded && !service_files {
+            return true;
+        }
+        if let Some(_link) = link {
+            return upstream.lsrcmd5.as_deref()
+                != if expanded {
+                    source
+                } else {
+                    service.xsrcmd5.as_ref().map(|hash| hash.as_str())
+                };
+        }
+        return !expanded || upstream.srcmd5.as_deref() != source;
+    }
+    if let Some(link) = link {
+        upstream.lsrcmd5.as_deref() != link.lsrcmd5.as_ref().map(|hash| hash.as_str())
+    } else {
+        upstream.srcmd5.as_deref() != source
+    }
+}

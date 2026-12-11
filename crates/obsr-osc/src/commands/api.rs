@@ -1,6 +1,4 @@
-use std::env;
 use std::io::{self, IsTerminal, Write as _};
-use std::process::Stdio;
 
 use anyhow::{Context as _, Result, bail};
 use obsr_osc_core::api::RequestBody;
@@ -83,40 +81,11 @@ pub(super) async fn run(context: &Context, args: ApiArgs) -> Result<()> {
 }
 
 async fn edit(file: &std::path::Path) -> Result<()> {
-    let editor = env::var("VISUAL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| {
-            env::var("EDITOR")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        })
-        .unwrap_or_else(|| {
-            if cfg!(windows) {
-                "notepad".to_owned()
-            } else {
-                "vi".to_owned()
-            }
-        });
-    let parts = shell_words::split(&editor).context("invalid editor command")?;
-    let Some((program, arguments)) = parts.split_first() else {
-        bail!("invalid editor command")
-    };
     let mut input = BufReader::new(stdin());
     let mut line = String::new();
     loop {
         let before = tokio::fs::metadata(file).await?;
-        let status = tokio::process::Command::new(program)
-            .args(arguments)
-            .arg(file)
-            .stdout(editor_stdout()?)
-            .kill_on_drop(true)
-            .status()
-            .await
-            .context("could not run editor")?;
-        if !status.success() {
-            bail!("editor exited with {status}");
-        }
+        crate::editor::edit(file).await?;
         let after = tokio::fs::metadata(file).await?;
         if after.len() != 0
             && (after.len() != before.len() || after.modified()? != before.modified()?)
@@ -139,16 +108,4 @@ async fn edit(file: &std::path::Path) -> Result<()> {
             }
         }
     }
-}
-
-#[cfg(unix)]
-fn editor_stdout() -> io::Result<Stdio> {
-    use std::os::fd::AsFd as _;
-    Ok(Stdio::from(io::stderr().as_fd().try_clone_to_owned()?))
-}
-
-#[cfg(windows)]
-fn editor_stdout() -> io::Result<Stdio> {
-    use std::os::windows::io::AsHandle as _;
-    Ok(Stdio::from(io::stderr().as_handle().try_clone_to_owned()?))
 }
