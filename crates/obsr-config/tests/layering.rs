@@ -12,20 +12,43 @@ database:
   min_connections: 2
   acquire_timeout: 5s
 ";
+const DATABASE_ENV: &[(&str, &str)] = &[
+    ("OBSR__DATABASE__URL", "postgres://obsr@localhost/obsr"),
+    ("OBSR__DATABASE__MAX_CONNECTIONS", "12"),
+    ("OBSR__DATABASE__MIN_CONNECTIONS", "2"),
+    ("OBSR__DATABASE__ACQUIRE_TIMEOUT", "5s"),
+];
 
 fn load_admin(yaml: &str, vars: &[(&str, &str)]) -> Result<AdminConfig, ConfigError> {
     let dir = tempdir().expect("temporary config directory");
     let path = dir.path().join("admin.yaml");
     fs::write(&path, yaml).expect("write config");
-    load(&LoadOptions {
-        file: FileSource::Path(path),
-        env: EnvSource::Vars(
+    let env = if vars.is_empty() {
+        EnvSource::None
+    } else {
+        EnvSource::Vars(
             vars.iter()
                 .map(|&(key, value)| (key.into(), value.into()))
                 .collect(),
-        ),
+        )
+    };
+    load(&LoadOptions {
+        file: FileSource::Path(path),
+        env,
         ..LoadOptions::default()
     })
+}
+
+fn assert_file_mapping_error(error: &ConfigError, field: &str) {
+    let [issue] = error.issues() else {
+        panic!("expected one mapping error at {field}: {error}");
+    };
+    assert_eq!(issue.path(), field, "{error}");
+    assert!(
+        matches!(issue.source(), ConfigSource::File { path, .. } if path.ends_with("admin.yaml")),
+        "{error}"
+    );
+    assert_eq!(issue.reason(), "expected a mapping", "{error}");
 }
 
 #[test]
@@ -49,6 +72,62 @@ fn env_overrides_file_which_overrides_serde_defaults() {
     assert_eq!(env.log.filter.as_deref(), Some("warn"));
     assert_eq!(env.database.max_connections, 24);
     assert_eq!(env.database.min_connections, 2);
+}
+
+#[test]
+fn non_mapping_file_roots_are_rejected_even_with_complete_environment() {
+    for yaml in ["hello\n", "[a]\n", "42\n"] {
+        for vars in [&[][..], DATABASE_ENV] {
+            let error = load_admin(yaml, vars).expect_err("reject non-mapping file root");
+            assert_file_mapping_error(&error, ".");
+        }
+    }
+}
+
+#[test]
+fn environment_cannot_repair_malformed_database_section() {
+    let marker = "sensitive-database-section";
+    let flow_map = [(
+        "OBSR__DATABASE",
+        "{url: 'postgres://obsr@localhost/obsr', max_connections: 12, min_connections: 2, acquire_timeout: 5s}",
+    )];
+    for yaml in [
+        format!("database: {marker}\n"),
+        format!("database: [{marker}]\n"),
+    ] {
+        for vars in [DATABASE_ENV, &flow_map] {
+            let error = load_admin(&yaml, vars).expect_err("reject malformed database section");
+            assert_file_mapping_error(&error, "database");
+            assert!(!error.to_string().contains(marker));
+            assert!(!format!("{error:?}").contains(marker));
+        }
+    }
+}
+
+#[test]
+fn environment_cannot_repair_malformed_optional_log_section() {
+    let yaml = format!("{ADMIN}log: malformed\n");
+    let error = load_admin(&yaml, &[("OBSR__LOG__FORMAT", "json")])
+        .expect_err("reject malformed log section");
+    assert_file_mapping_error(&error, "log");
+}
+
+#[test]
+fn environment_can_supply_a_null_database_section() {
+    let config = load_admin("database: null\n", DATABASE_ENV).expect("load database from env");
+    assert_eq!(config.database.max_connections, 12);
+}
+
+#[test]
+fn empty_and_null_file_roots_behave_like_an_empty_mapping() {
+    let missing = load_admin("{}\n", &[]).expect_err("required settings are missing");
+    for yaml in ["", "# comment only\n", "---\n", "~\n", "null\n"] {
+        let error = load_admin(yaml, &[]).expect_err("required settings are missing");
+        assert_eq!(error, missing, "input {yaml:?}");
+
+        let config = load_admin(yaml, DATABASE_ENV).expect("load database from env");
+        assert_eq!(config.database.max_connections, 12, "input {yaml:?}");
+    }
 }
 
 #[test]

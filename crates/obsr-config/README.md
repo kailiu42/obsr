@@ -10,10 +10,12 @@ Use a separate YAML file for each component: `api`, `scheduler`, `dispatcher`,
 Settings are applied in order: built-in defaults, YAML, then environment.
 The default path is `/etc/obsr/<component>.yaml`. A missing default file is
 allowed, but an explicitly selected file must exist. Settings with no default
-must come from the YAML file or environment. Use `true` or `false` for YAML
-booleans and strings such as `"30s"` and `"24h"` for durations. Durations can
-combine units (`"1h 30m"`) and use fractions (`"1.5s"`) down to exact
-nanoseconds. Unknown fields and duplicate YAML keys are errors.
+must come from the YAML file or environment. An empty, comment-only, or `null`
+YAML file is treated as an empty mapping, just like a missing default file.
+Otherwise, the YAML root must be a mapping. A file section that environment
+variables extend must also be a mapping or `null`; an override does not hide
+an invalid section. Use `true` or `false` for YAML booleans. Unknown fields
+and duplicate YAML keys are errors.
 
 Use `OBSR__` followed by field names separated by `__` to override settings:
 
