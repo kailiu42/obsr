@@ -1,15 +1,6 @@
 use super::*;
 
-const SOLV_SYS_MANIFEST: &str = r#"
-    [lints.rust]
-    rust_2018_idioms = "warn"
-
-    [lints.clippy]
-    dbg_macro = "warn"
-    todo = "warn"
-    unwrap_used = "warn"
-    undocumented_unsafe_blocks = "deny"
-"#;
+const SOLV_SYS_MANIFEST: &str = include_str!("../../../crates/obsr-solv-sys/Cargo.toml");
 
 fn fixture() -> Result<(Architecture, Workspace)> {
     let architecture: Architecture = toml::from_str(include_str!("../../../architecture.toml"))?;
