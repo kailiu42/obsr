@@ -149,6 +149,46 @@ async fn upstream_results_watch() {
 }
 
 #[tokio::test]
+async fn results_report_bad_gateway_without_retries() {
+    const PROJECT_RESULT: &str = "/build/testproject/_result";
+    const PACKAGE_RESULT: &str =
+        "/build/testproject/_result?package=python-MarkupSafe&multibuild=1&locallink=1";
+    let cases: &[(&[&str], &str)] = &[
+        (&["prjresults", "--xml", "testproject"], PROJECT_RESULT),
+        (
+            &["prjresults", "--watch", "--xml", "testproject"],
+            PROJECT_RESULT,
+        ),
+        (
+            &["results", "--xml", "testproject", "python-MarkupSafe"],
+            PACKAGE_RESULT,
+        ),
+        (
+            &[
+                "results",
+                "--watch",
+                "--xml",
+                "testproject",
+                "python-MarkupSafe",
+            ],
+            PACKAGE_RESULT,
+        ),
+    ];
+    for &(args, target) in cases {
+        let server =
+            ScriptedServer::start([ScriptedStep::new("GET", target, 502, b"Bad Gateway")]).await;
+        let dir = setup(&server, "http_retries=0");
+        let output = invoke(&server, &dir, args).await;
+        assert_output(
+            &output,
+            1,
+            b"",
+            b"Server returned an error: HTTP Error 502: Bad Gateway\n",
+        );
+    }
+}
+
+#[tokio::test]
 async fn results_watch_keeps_multibuild_disabled_after_unsupported_response() {
     let server = ScriptedServer::start([
         ScriptedStep::new(

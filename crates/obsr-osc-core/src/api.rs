@@ -1,5 +1,6 @@
 //! Async OBS HTTP transport, streaming bodies, and origin-scoped authentication.
 
+mod retry;
 mod url;
 
 use std::io;
@@ -17,6 +18,7 @@ use reqwest::header::{
 use reqwest::{Certificate, Client, ClientBuilder, Method, RequestBuilder, Response, StatusCode};
 use thiserror::Error;
 
+pub use self::retry::RetryPolicy;
 pub use self::url::{ApiUrl, QueryValue};
 use crate::auth::{AuthError, Authenticator, DeviceFlowUi};
 use crate::config::Host;
@@ -172,6 +174,7 @@ pub struct ApiClient {
     http: Client,
     verified: Client,
     auth: Option<Authenticator>,
+    retry: RetryPolicy,
 }
 
 impl std::fmt::Debug for ApiClient {
@@ -229,6 +232,7 @@ impl ApiClient {
             http,
             verified,
             auth: Some(auth),
+            retry: RetryPolicy::default(),
         })
     }
 
@@ -244,7 +248,19 @@ impl ApiClient {
             verified: http.clone(),
             http,
             auth: None,
+            retry: RetryPolicy::default(),
         })
+    }
+
+    /// Override retry delays without changing the host's `http_retries` budget.
+    #[must_use]
+    pub fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry = policy;
+        self
+    }
+
+    pub(crate) fn retry_policy(&self) -> RetryPolicy {
+        self.retry
     }
 
     /// Access the authenticator for explicit login, logout, or identity display.
@@ -412,8 +428,21 @@ impl ApiClient {
                     "OBS request metadata (values omitted)"
                 );
                 match client.execute(outgoing).await {
-                    Ok(response) if remaining > 0 && transient(response.status()) => remaining -= 1,
-                    Err(error) if remaining > 0 && error.is_connect() => remaining -= 1,
+                    Ok(response) if remaining > 0 && transient(response.status()) => {
+                        let status = response.status();
+                        let retry_after = retry::retry_after(response.headers());
+                        drop(response);
+                        remaining -= 1;
+                        self.retry
+                            .backoff(request.retries - remaining, retry_after, Some(status))
+                            .await;
+                    }
+                    Err(error) if remaining > 0 && error.is_connect() => {
+                        remaining -= 1;
+                        self.retry
+                            .backoff(request.retries - remaining, None, None)
+                            .await;
+                    }
                     result => break result?,
                 }
             };

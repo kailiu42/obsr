@@ -1,24 +1,35 @@
-use obsr_osc_core::api::{ApiClient, ApiError, ApiUrl, QueryValue, RequestBody};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use obsr_osc_core::api::{ApiClient, ApiError, ApiUrl, QueryValue, RequestBody, RetryPolicy};
 use obsr_osc_core::config::Config;
 use reqwest::Method;
 use reqwest::header::HeaderMap;
 use tempfile::TempDir;
+use tokio::net::TcpSocket;
 use url::Url;
 use wiremock::matchers::{header, method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-fn client(server: &MockServer, dir: &TempDir, host_options: &str) -> ApiClient {
-    let api = server.uri();
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn client(api: &str, dir: &TempDir, host_options: &str) -> ApiClient {
     let config_path = dir.path().join("oscrc");
     std::fs::write(
         &config_path,
         format!("[general]\napiurl={api}\n[{api}]\noidc_token_store=file\n{host_options}\n"),
     )
     .expect("write oscrc");
-    let host = Config::load(Some(&config_path), Some(&api), &[], None)
+    let host = Config::load(Some(&config_path), Some(api), &[], None)
         .expect("load oscrc")
         .active;
-    ApiClient::secondary(host, dir.path().join("tokens")).expect("make API client")
+    ApiClient::secondary(host, dir.path().join("tokens"))
+        .expect("make API client")
+        .with_retry_policy(RetryPolicy::new(
+            Duration::from_millis(20),
+            Duration::from_millis(50),
+        ))
 }
 
 #[test]
@@ -65,7 +76,7 @@ async fn strips_credentials_after_origin_change_but_not_for_same_origin() {
     let external = MockServer::start().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let client = client(
-        &api,
+        &api.uri(),
         &dir,
         "allow_http=1\nhttp_headers=Authorization: Bearer configured-token\n    X-Private: secret",
     );
@@ -136,7 +147,7 @@ async fn unconfigured_plain_http_is_refused_without_a_request() {
 async fn retries_get_but_does_not_replay_post_on_gateway_errors() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().expect("tempdir");
-    let client = client(&server, &dir, "allow_http=1\nhttp_retries=1");
+    let client = client(&server.uri(), &dir, "allow_http=1\nhttp_retries=1");
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(502))
         .up_to_n_times(1)
@@ -181,4 +192,144 @@ async fn retries_get_but_does_not_replay_post_on_gateway_errors() {
             ..
         })
     ));
+}
+
+#[tokio::test]
+async fn persistent_gateway_errors_use_capped_exponential_backoff() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = client(&server.uri(), &dir, "allow_http=1\nhttp_retries=3");
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&attempts);
+    Mock::given(method("GET"))
+        .respond_with(move |_: &Request| {
+            recorded
+                .lock()
+                .expect("attempt timestamps")
+                .push(Instant::now());
+            ResponseTemplate::new(502)
+        })
+        .mount(&server)
+        .await;
+
+    let result = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        client.send(
+            Method::GET,
+            Url::parse(&server.uri()).expect("parse URL"),
+            &HeaderMap::new(),
+            &RequestBody::Empty,
+            None,
+        ),
+    )
+    .await
+    .expect("GET retries should finish within the test timeout");
+
+    assert!(
+        matches!(
+            result,
+            Err(ApiError::Http {
+                code: reqwest::StatusCode::BAD_GATEWAY,
+                ..
+            })
+        ),
+        "expected final 502, got {result:?}"
+    );
+    let attempts = attempts.lock().expect("attempt timestamps");
+    assert_eq!(attempts.len(), 4, "expected one GET and three retries");
+    for (i, (pair, minimum_ms)) in attempts.windows(2).zip([20, 40, 50]).enumerate() {
+        let gap = pair[1].duration_since(pair[0]);
+        assert!(
+            gap >= Duration::from_millis(minimum_ms),
+            "retry {} arrived after {gap:?}, expected at least {minimum_ms} ms",
+            i + 1
+        );
+    }
+}
+
+#[tokio::test]
+async fn retry_after_header_delays_head_retry_up_to_the_cap() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = client(&server.uri(), &dir, "allow_http=1\nhttp_retries=1");
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&attempts);
+    Mock::given(method("HEAD"))
+        .respond_with(move |_: &Request| {
+            let first_attempt = {
+                let mut attempts = recorded.lock().expect("attempt timestamps");
+                let first_attempt = attempts.is_empty();
+                attempts.push(Instant::now());
+                first_attempt
+            };
+            if first_attempt {
+                ResponseTemplate::new(503).insert_header("retry-after", "7")
+            } else {
+                ResponseTemplate::new(204)
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let response = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        client.send(
+            Method::HEAD,
+            Url::parse(&server.uri()).expect("parse URL"),
+            &HeaderMap::new(),
+            &RequestBody::Empty,
+            None,
+        ),
+    )
+    .await
+    .expect("Retry-After should be capped below the test timeout")
+    .expect("HEAD should succeed after retry");
+
+    assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+    let attempts = attempts.lock().expect("attempt timestamps");
+    let [first, second] = attempts.as_slice() else {
+        panic!("expected two HEAD attempts, got {attempts:?}");
+    };
+    let gap = second.duration_since(*first);
+    assert!(
+        gap >= Duration::from_millis(50),
+        "HEAD retry arrived after {gap:?}, expected at least 50 ms with Retry-After"
+    );
+}
+
+#[tokio::test]
+async fn connection_refused_retries_back_off_before_returning_transport_error() {
+    // Keep the address reserved without listening so each connection is refused.
+    let socket = TcpSocket::new_v4().expect("create TCP socket");
+    socket
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("reserve loopback port");
+    let api = format!("http://{}", socket.local_addr().expect("local address"));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client = client(&api, &dir, "allow_http=1\nhttp_retries=3");
+    let url = Url::parse(&api).expect("parse URL");
+
+    let start = Instant::now();
+    let result = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        client.send(
+            Method::GET,
+            url,
+            &HeaderMap::new(),
+            &RequestBody::Empty,
+            None,
+        ),
+    )
+    .await
+    .expect("connection retries should finish within the test timeout");
+    let elapsed = start.elapsed();
+
+    assert!(
+        matches!(result, Err(ApiError::Transport(ref error)) if error.is_connect()),
+        "expected a transport connection error, got {result:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(20 + 40 + 50),
+        "connection retries finished after {elapsed:?}, expected at least 110 ms"
+    );
 }
