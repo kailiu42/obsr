@@ -71,8 +71,8 @@ You can also use a pullable reference such as
 `@sha256:<digest>`. Use an explicit tag other than `latest`. The smoke
 command checks that `--help` succeeds and prints usage in the restricted
 `obsr` namespace, then applies just the rendered migration ConfigMap and Job.
-It verifies that the migration container starts, not that migrations
-succeed (`obsr-admin migrate` is not yet implemented). The command removes
+It verifies that the migration container starts. The smoke test does not
+configure a database or require migrations to succeed. The command removes
 its own resources without installing or modifying a Helm release.
 
 ## Deploy and tear down
