@@ -3,7 +3,11 @@
 use obsr_db::{config::Configuration, source::meta::FlagSpec};
 use obsr_model::types::{FlagKind, FlagState};
 
-use super::{Denial, Subject, flags::FlagRules, permission};
+use super::{
+    Denial, Subject,
+    flags::{self, FlagRules},
+    permission,
+};
 
 /// Checks that a project metadata replacement may change access protection.
 ///
@@ -35,32 +39,53 @@ pub(super) fn check_project_meta_with_default(
     let new_hidden = FlagRules(proposed).hidden();
     if (!old_hidden && new_hidden)
         || (old_hidden && !new_hidden && default_access_disabled)
-        || newly_source_disabled(current, proposed)
+        || (!FlagRules(current).source_protected() && adds_source_disable(current, proposed))
     {
         return Err(Denial::ProjectProtection);
     }
     Ok(())
 }
 
-/// Checks that a package metadata replacement may change access protection.
+/// Current flags for an existing package and its immediate project.
+#[derive(Debug, Clone, Copy)]
+pub struct ExistingPackage<'a> {
+    /// Flags currently stored on the package.
+    pub flags: &'a [FlagSpec],
+    /// Flags currently stored on the package's direct project.
+    pub project_flags: &'a [FlagSpec],
+}
+
+/// Checks whether package metadata may add a `sourceaccess` disable rule.
 ///
-/// Pass `None` as `current` for a new package.
+/// Pass `None` as `current` for a new package. For an existing package, read
+/// both flag sets in the write transaction after authorizing the modification,
+/// rather than reusing facts cached at the start of the request.
+///
+/// Unlike OBS, a proposed `enable` rule does not exempt a new `disable` rule
+/// from this check. Resubmitting an existing scoped `disable` rule is allowed
+/// because it does not add a restriction.
 ///
 /// # Errors
 ///
-/// Denies adding protection to an existing package as a non-admin.
+/// Denies unauthenticated subjects and non-admins adding a `sourceaccess`
+/// disable rule to an existing package without effective unscoped protection.
 pub fn check_package_meta(
     subject: &Subject,
-    current: Option<&[FlagSpec]>,
+    current: Option<ExistingPackage<'_>>,
     proposed: &[FlagSpec],
 ) -> Result<(), Denial> {
     let user = subject.authenticated_facts()?;
     let Some(current) = current.filter(|_| !permission::is_admin(user)) else {
         return Ok(());
     };
-    if (!FlagRules(current).hidden() && FlagRules(proposed).hidden())
-        || newly_source_disabled(current, proposed)
-    {
+    let source_access = flags::inherited(
+        FlagRules(current.flags),
+        FlagRules(current.project_flags),
+        FlagKind::SourceAccess,
+        None,
+        None,
+    );
+    if source_access == FlagState::Enable && adds_source_disable(current.flags, proposed) {
         return Err(Denial::PackageProtection);
     }
     Ok(())
@@ -91,11 +116,10 @@ pub fn check_set_flag(
     Ok(())
 }
 
-fn newly_source_disabled(current: &[FlagSpec], proposed: &[FlagSpec]) -> bool {
-    !FlagRules(current).source_protected()
-        && proposed.iter().any(|rule| {
-            rule.kind == FlagKind::SourceAccess
-                && rule.state == FlagState::Disable
-                && !current.contains(rule)
-        })
+fn adds_source_disable(current: &[FlagSpec], proposed: &[FlagSpec]) -> bool {
+    proposed.iter().any(|rule| {
+        rule.kind == FlagKind::SourceAccess
+            && rule.state == FlagState::Disable
+            && !current.contains(rule)
+    })
 }
