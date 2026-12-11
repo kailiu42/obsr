@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT j.id, j.attempt, j.repository_id, j.arch, j.package_name, j.job_name,\n                   j.result AS \"result!\", j.manifest AS \"manifest!: Json<Vec<ResultFile>>\"\n               FROM repositories r JOIN build_jobs j ON j.repository_id = r.id\n               WHERE j.repo_shard_id = $1 AND j.state = 'finished'\n               ORDER BY j.id LIMIT $2 FOR KEY SHARE OF r SKIP LOCKED FOR UPDATE OF j SKIP LOCKED",
+  "query": "SELECT j.id, j.attempt, j.repository_id, j.arch, j.package_name, j.job_name,\n                   j.srcmd5, j.verifymd5,\n                   j.result AS \"result!\", j.manifest AS \"manifest!: Json<Vec<ResultFile>>\"\n               FROM repositories r JOIN build_jobs j ON j.repository_id = r.id\n               WHERE j.repo_shard_id = $1 AND j.state = 'finished'\n               ORDER BY j.id LIMIT $2 FOR KEY SHARE OF r SKIP LOCKED FOR UPDATE OF j SKIP LOCKED",
   "describe": {
     "columns": [
       {
@@ -71,6 +71,28 @@
       },
       {
         "ordinal": 6,
+        "name": "srcmd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "srcmd5"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "verifymd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "verifymd5"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
         "name": "result!",
         "type_info": "Text",
         "origin": {
@@ -81,7 +103,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 9,
         "name": "manifest!: Json<Vec<ResultFile>>",
         "type_info": "Jsonb",
         "origin": {
@@ -105,9 +127,11 @@
       false,
       false,
       false,
+      false,
+      true,
       true,
       true
     ]
   },
-  "hash": "d28d23bccf6af686c01c6ba97db2d5d1c7146d3ce03d8da148ae9a5e72e53391"
+  "hash": "4b27228d8c34177fc85ced272c0abf1ff879827c2473c1403e953a5ecdad2366"
 }

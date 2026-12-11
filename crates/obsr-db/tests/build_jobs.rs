@@ -21,7 +21,7 @@ use obsr_db::lease::Claim;
 use obsr_db::sign::{PgSignTaskQueue, SignCompletion, SignOutcome};
 use obsr_db::testing::{TestDb, expire_build_job_lease};
 use obsr_db::wakeup::{PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
-use obsr_model::types::{Attempt, BuildOutcome, JobId};
+use obsr_model::types::{Attempt, BuildOutcome, JobId, SrcMd5};
 use sqlx::postgres::PgTransaction;
 use tokio::sync::Barrier;
 use tokio::task::JoinSet;
@@ -30,6 +30,64 @@ use tokio::time::timeout;
 const LEASE: Duration = Duration::from_secs(30);
 const DEADLINE: Duration = Duration::from_secs(5);
 const SRCMD5: &str = "0123456789abcdef0123456789abcdef";
+
+#[tokio::test]
+async fn import_claims_return_the_scheduled_source_checksums() {
+    let fixture = Fixture::start().await;
+    let srcmd5 = SRCMD5.parse::<SrcMd5>().expect("valid source checksum");
+    let other_srcmd5 = "fedcba9876543210fedcba9876543210"
+        .parse::<SrcMd5>()
+        .expect("valid second source checksum");
+    let verifymd5 = "0123456789abcdef0123456789abcdef01234567"
+        .parse::<SrcMd5>()
+        .expect("valid Git object ID");
+    let sources = [(&srcmd5, Some(&verifymd5)), (&other_srcmd5, None)];
+    let mut attempts = Vec::new();
+    for ((srcmd5, verifymd5), package) in sources.into_iter().zip(["verified", "unverified"]) {
+        let mut tx = fixture.begin().await;
+        let id = fixture
+            .create_with_sources(&mut tx, package, 0.0, false, srcmd5, verifymd5)
+            .await
+            .expect("create job with source checksums");
+        tx.commit().await.expect("schedule job");
+        let lease = fixture.claim_one().await.item.lease;
+        assert_eq!(lease.job.id, id);
+        fixture
+            .commit(lease, &BuildOutcome::Failed, &[])
+            .await
+            .expect("commit failed result without meta");
+        attempts.push(lease.job);
+    }
+
+    let mut tx = fixture.begin().await;
+    let imports = PgBuildJobs
+        .claim_imports(&mut tx, fixture.shard, 10)
+        .await
+        .expect("claim failed results");
+    assert_eq!(imports.len(), sources.len());
+    for ((import, attempt), (srcmd5, verifymd5)) in imports.iter().zip(attempts).zip(sources) {
+        assert_eq!(import.job, attempt);
+        assert_eq!(&import.srcmd5, srcmd5);
+        assert_eq!(import.verifymd5.as_ref(), verifymd5);
+
+        let stored = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT srcmd5, verifymd5 FROM build_jobs WHERE id = $1",
+        )
+        .bind(attempt.id.get())
+        .fetch_one(&mut *tx)
+        .await
+        .expect("read stored source checksums");
+        assert_eq!(
+            (
+                import.srcmd5.as_str(),
+                import.verifymd5.as_ref().map(SrcMd5::as_str)
+            ),
+            (stored.0.as_str(), stored.1.as_deref())
+        );
+    }
+    tx.rollback().await.expect("release imports");
+    fixture.close().await;
+}
 
 #[tokio::test]
 async fn job_location_tracks_attempt_routing_and_purge() {
@@ -931,6 +989,26 @@ impl Fixture {
         score: f64,
         sign: bool,
     ) -> Result<JobId, BuildError> {
+        self.create_with_sources(
+            tx,
+            package,
+            score,
+            sign,
+            &SRCMD5.parse().expect("valid source hash"),
+            None,
+        )
+        .await
+    }
+
+    async fn create_with_sources(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        package: &str,
+        score: f64,
+        sign: bool,
+        srcmd5: &SrcMd5,
+        verifymd5: Option<&SrcMd5>,
+    ) -> Result<JobId, BuildError> {
         PgBuildJobs
             .create(
                 tx,
@@ -939,8 +1017,8 @@ impl Fixture {
                     target: &self.target,
                     package_name: &package.parse().expect("valid package"),
                     job_name: package,
-                    srcmd5: &SRCMD5.parse().expect("valid source hash"),
-                    verifymd5: None,
+                    srcmd5,
+                    verifymd5,
                     rev: None,
                     versrel: "1-1",
                     bcnt: 1,
