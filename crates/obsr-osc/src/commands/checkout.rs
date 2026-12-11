@@ -9,6 +9,7 @@ use obsr_osc_core::store::{Store, StoreKind};
 use obsr_osc_core::wc::checkout::{self, CheckoutOptions, Destination};
 use obsr_osc_core::wc::update::LinkMode;
 
+use super::status::kind_at;
 use crate::args;
 use crate::context::Context;
 use crate::errors::{failure, wrong_args, wrong_options};
@@ -97,7 +98,41 @@ pub(crate) async fn run(context: &Context, options: Args) -> Result<()> {
     }
 
     let revision = args::revision(options.revision.as_deref().unwrap_or_default())?.0;
-    let host = context.active();
+    let directory;
+    let target = match (package, filename) {
+        (Some(package), Some(filename)) => Target::File { package, filename },
+        (Some(package), None) => match options.output_dir.as_deref() {
+            Some(directory) if options.deleted => Target::Deleted { package, directory },
+            Some(directory) => Target::Package {
+                package,
+                destination: Destination::Standalone(directory),
+            },
+            None => {
+                directory = if options.current_dir || in_project {
+                    env::current_dir()?
+                } else {
+                    project_root(&project, general)?
+                };
+                Target::Package {
+                    package,
+                    destination: Destination::Project(&directory),
+                }
+            }
+        },
+        (None, _) => Target::Project,
+    };
+    let host = if in_project {
+        context.for_working_copy(cwd)?
+    } else if let Target::Package {
+        destination: Destination::Project(parent),
+        ..
+    } = target
+        && kind_at(parent)? == Some(StoreKind::Project)
+    {
+        context.for_working_copy(parent)?
+    } else {
+        context.active()
+    };
     let client = context.client(Some(host))?;
     let terminal = context.terminal(host);
     let remote = Remote::new(&client, &host.apiurl)?.with_ui(terminal.as_ref().map(|ui| ui as _));
@@ -120,43 +155,37 @@ pub(crate) async fn run(context: &Context, options: Args) -> Result<()> {
         },
     };
     let output = |line: &str| print!("{line}");
-    match (package, filename) {
-        (Some(package), Some(filename)) => {
+    let created_working_copy = match target {
+        Target::File { package, filename } => {
             checkout::checkout_file(
                 &remote, &project, package, filename, cwd, &checkout, general,
             )
             .await?;
+            false
         }
-        (Some(package), None) => {
-            if let Some(target) = options.output_dir.as_deref().filter(|_| options.deleted) {
-                checkout::checkout_deleted(&remote, &project, package, target, &checkout, output)
-                    .await?;
-            } else {
-                let directory;
-                let destination = if let Some(target) = options.output_dir.as_deref() {
-                    Destination::Standalone(target)
-                } else {
-                    directory = if options.current_dir || in_project {
-                        env::current_dir()?
-                    } else {
-                        project_root(&project, general)?
-                    };
-                    Destination::Project(&directory)
-                };
-                checkout::checkout_package(
-                    &remote,
-                    &host.apiurl,
-                    &project,
-                    package,
-                    destination,
-                    &checkout,
-                    general,
-                    output,
-                )
+        Target::Deleted { package, directory } => {
+            checkout::checkout_deleted(&remote, &project, package, directory, &checkout, output)
                 .await?;
-            }
+            false
         }
-        (None, _) => {
+        Target::Package {
+            package,
+            destination,
+        } => {
+            checkout::checkout_package(
+                &remote,
+                &host.apiurl,
+                &project,
+                package,
+                destination,
+                &checkout,
+                general,
+                output,
+            )
+            .await?;
+            true
+        }
+        Target::Project => {
             let directory = if let Some(target) = &options.output_dir {
                 let target = target.to_string_lossy();
                 PathBuf::from(target.replace(':', &general.project_separator))
@@ -174,9 +203,32 @@ pub(crate) async fn run(context: &Context, options: Args) -> Result<()> {
                 |line| eprint!("{line}"),
             )
             .await?;
+            true
         }
+    };
+    if created_working_copy && !context.is_persistent(&host.apiurl) {
+        let url = &host.apiurl;
+        eprintln!(
+            "Warning: {url} is not configured in oscrc; later commands in this working copy need -A {url}"
+        );
     }
     Ok(())
+}
+
+enum Target<'a> {
+    File {
+        package: &'a str,
+        filename: &'a str,
+    },
+    Deleted {
+        package: &'a str,
+        directory: &'a Path,
+    },
+    Package {
+        package: &'a str,
+        destination: Destination<'a>,
+    },
+    Project,
 }
 
 fn separator(general: &GeneralOptions) -> &str {

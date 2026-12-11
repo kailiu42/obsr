@@ -131,7 +131,7 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
             "options --revision and --message are only supported for the prj or prjconf subcommand",
         ));
     }
-    let host = context.for_path(&cwd)?;
+    let host = context.for_remote(&cwd)?;
     let client = context.client(Some(host))?;
     let terminal = context.terminal(host);
     let remote = Remote::new(&client, &host.apiurl)?.with_ui(terminal.as_ref().map(|ui| ui as _));

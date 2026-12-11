@@ -10,7 +10,7 @@ use obsr_osc_core::wc::commit::{CommitOptions, ProjectCommit};
 use obsr_osc_core::wc::{PackageWc, WcError, is_scm_managed};
 use tokio::io::AsyncReadExt;
 
-use super::status::{kind_at, open_project, parent_path, transaction_path};
+use super::status::{kind_at, open_project, package_dir, parent_path, transaction_path};
 use crate::context::Context;
 use crate::errors::failure;
 use crate::message::{self, MessagePackage};
@@ -67,6 +67,14 @@ pub(super) async fn run(context: &Context, mut args: Args) -> Result<()> {
             continue;
         }
 
+        let dir = package_dir(&path);
+        context.check_working_copy_conflict(dir, StoreKind::Package)?;
+        if tracking && kind_at(dir)? == Some(StoreKind::Package) {
+            let dir = Store::open_unchecked(dir)?;
+            if let Some(parent) = dir.root().parent() {
+                context.check_working_copy_conflict(parent, StoreKind::Project)?;
+            }
+        }
         let (package, file) = match PackageWc::discover(&path) {
             Ok((package, file)) => (Some(package), file),
             Err(error @ WcError::NotWorkingCopy { .. }) if tracking && !path.try_exists()? => {
@@ -126,6 +134,7 @@ pub(super) async fn run(context: &Context, mut args: Args) -> Result<()> {
             .package
             .as_ref()
             .ok_or_else(|| failure("missing package working copy"))?;
+        let host = context.for_working_copy(&target.root)?;
         edit_if_needed(
             context,
             &args,
@@ -134,7 +143,6 @@ pub(super) async fn run(context: &Context, mut args: Args) -> Result<()> {
             &mut message,
         )
         .await?;
-        let host = context.for_path(&target.root)?;
         let client = context.client(Some(host))?;
         let user = login(&client).await?;
         let terminal = context.terminal(host);
@@ -204,8 +212,8 @@ async fn commit_project(
     message: &mut String,
     cwd: &Path,
 ) -> Result<()> {
-    let project = open_project(context, &target.root, "commit", "commit' and 'git push").await?;
-    let host = context.for_path(&target.root)?;
+    let (project, host) =
+        open_project(context, &target.root, "commit", "commit' and 'git push").await?;
     let client = context.client(Some(host))?;
     let terminal = context.terminal(host);
     let remote = Remote::new(&client, &host.apiurl)?.with_ui(terminal.as_ref().map(|ui| ui as _));
@@ -224,6 +232,7 @@ async fn commit_project(
                 }
                 None
             } else {
+                context.check_working_copy_conflict(&root, StoreKind::Package)?;
                 match PackageWc::open(&root) {
                     Ok(package) => Some(package),
                     Err(WcError::NotWorkingCopy { .. }) if state == "D" => None,
@@ -299,7 +308,7 @@ async fn commit_project_packages(
         let host = if use_project_api {
             session.host
         } else {
-            context.for_path(&target.root)?
+            context.for_working_copy(&target.root)?
         };
         if host.apiurl == session.host.apiurl {
             commit

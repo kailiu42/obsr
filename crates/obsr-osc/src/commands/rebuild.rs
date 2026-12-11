@@ -68,7 +68,7 @@ pub(crate) async fn run(ctx: &Context, args: Args) -> Result<()> {
         ));
     }
 
-    let host = ctx.for_path(&cwd)?;
+    let host = ctx.for_remote(&cwd)?;
     let client = ctx.client(Some(host))?;
     let terminal = ctx.terminal(host);
     let remote = Remote::new(&client, &host.apiurl)?.with_ui(terminal.as_ref().map(|ui| ui as _));

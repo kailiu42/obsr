@@ -77,15 +77,23 @@ pub enum ConfigError {
 pub struct Config {
     /// Host selected for this invocation.
     pub active: Host,
-    /// All configured hosts, including the selected host if it was not in `oscrc`.
+    /// Hosts from `oscrc` sections and any synthesized default or selected host.
     pub hosts: Vec<Host>,
     /// User-facing diagnostics that do not prevent using the configuration.
     pub warnings: Vec<String>,
     /// Effective settings shared by all hosts.
     pub general: GeneralOptions,
-    configured_count: usize,
+    origins: Vec<HostOrigin>,
     aliases: BTreeMap<String, usize>,
     extra: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostOrigin {
+    Section,
+    Explicit,
+    Default,
+    WorkingCopy,
 }
 
 impl fmt::Debug for Config {
@@ -144,16 +152,24 @@ impl Config {
             defaults,
         };
 
-        let env_apiurl;
-        let mut raw_apiurl = apiurl.or(overrides.get("apiurl")).or(wc_apiurl);
-        if raw_apiurl.is_none() {
-            env_apiurl = paths::env_text(&get_env, "OSC_APIURL");
-            raw_apiurl = env_apiurl.as_deref().or(general.get("apiurl"));
+        let env_apiurl = paths::env_text(&get_env, "OSC_APIURL");
+        let default_apiurl = env_apiurl
+            .as_deref()
+            .or(general.get("apiurl"))
+            .map(str::trim);
+        let (raw_apiurl, active_origin) = if let Some(selector) = apiurl.or(overrides.get("apiurl"))
+        {
+            (selector.trim(), HostOrigin::Explicit)
+        } else if let Some(selector) = wc_apiurl {
+            (selector.trim(), HostOrigin::WorkingCopy)
+        } else if let Some(selector) = default_apiurl {
+            (selector, HostOrigin::Default)
+        } else {
+            return Err(ConfigError::MissingApiUrl);
+        };
+        if raw_apiurl.is_empty() {
+            return Err(ConfigError::MissingApiUrl);
         }
-        let raw_apiurl = raw_apiurl
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or(ConfigError::MissingApiUrl)?;
 
         let mut aliases = BTreeMap::new();
         let mut urls = BTreeMap::new();
@@ -178,9 +194,17 @@ impl Config {
                 }
                 host_aliases.push(options::alias_env_prefix(alias));
             }
-            hosts.push((url, values, host_aliases));
+            hosts.push((url, values, host_aliases, HostOrigin::Section));
         }
 
+        // A dormant invalid default must not prevent using a valid explicit selector.
+        let default_url = if active_origin == HostOrigin::Default {
+            None
+        } else {
+            default_apiurl
+                .filter(|selector| !aliases.contains_key(selector))
+                .and_then(|selector| options::api_url(selector).ok())
+        };
         let active_index = if let Some(&index) = aliases.get(raw_apiurl) {
             index
         } else {
@@ -189,17 +213,34 @@ impl Config {
                 index
             } else {
                 let index = hosts.len();
-                hosts.push((active_url, options::Values::default(), Vec::new()));
+                let origin = if default_url.as_ref() == Some(&active_url) {
+                    HostOrigin::Default
+                } else {
+                    active_origin
+                };
+                hosts.push((active_url, options::Values::default(), Vec::new(), origin));
                 index
             }
         };
-        let configured_count = urls.len();
+        if let Some(url) = default_url
+            && !urls.contains_key(&url)
+            && hosts[active_index].0 != url
+        {
+            hosts.push((
+                url,
+                options::Values::default(),
+                Vec::new(),
+                HostOrigin::Default,
+            ));
+        }
 
         let env_retries = paths::env_text(&get_env, "OSC_HTTP_RETRIES");
+        let mut origins = Vec::with_capacity(hosts.len());
         let hosts: Vec<Host> = hosts
             .into_iter()
             .enumerate()
-            .map(|(index, (url, values, aliases))| {
+            .map(|(index, (url, values, aliases, origin))| {
+                origins.push(origin);
                 let active = index == active_index;
                 if active && let Some(section) = values.section {
                     let mut ignored = options::LEGACY_KEYS
@@ -254,7 +295,7 @@ impl Config {
             hosts,
             warnings,
             general,
-            configured_count,
+            origins,
             aliases,
             extra,
         })
@@ -267,18 +308,31 @@ impl Config {
         self.extra.get(section)?.get(key).map(String::as_str)
     }
 
-    /// Find an explicitly configured API host for a working copy.
+    /// Resolve a host trusted by user configuration or an explicit API selector.
     ///
     /// # Errors
     ///
     /// Returns an error if `selector` is neither a configured alias nor a valid HTTP(S) base.
-    pub fn configured_host(&self, selector: &str) -> Result<Option<&Host>, ConfigError> {
-        let hosts = &self.hosts[..self.configured_count];
-        if let Some(&index) = self.aliases.get(selector) {
-            return Ok(Some(&hosts[index]));
+    pub fn trusted_host(&self, selector: &str) -> Result<Option<&Host>, ConfigError> {
+        if let Some(&index) = self.aliases.get(selector.trim()) {
+            return Ok(Some(&self.hosts[index]));
         }
         let url = options::api_url(selector)?;
-        Ok(hosts.iter().find(|host| host.apiurl == url))
+        Ok(self
+            .hosts
+            .iter()
+            .zip(&self.origins)
+            .find_map(|(host, origin)| {
+                (*origin != HostOrigin::WorkingCopy && host.apiurl == url).then_some(host)
+            }))
+    }
+
+    /// Whether the API URL can be trusted without this invocation's explicit selector.
+    #[must_use]
+    pub fn is_persistent(&self, url: &Url) -> bool {
+        self.hosts.iter().zip(&self.origins).any(|(host, origin)| {
+            matches!(origin, HostOrigin::Section | HostOrigin::Default) && host.apiurl == *url
+        })
     }
 }
 

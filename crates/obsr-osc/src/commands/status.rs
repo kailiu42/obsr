@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::Result;
+use obsr_osc_core::config::Host;
 use obsr_osc_core::remote::Remote;
 use obsr_osc_core::store::{Store, StoreKind};
 use obsr_osc_core::wc::state::Excluded;
@@ -47,7 +48,7 @@ pub(crate) async fn run(context: &Context, args: Args, verbose: bool, quiet: boo
         reject_git(path, "status", "status")?;
         let check_error = |error| wc_error(error, "status", "status");
         if kind_at(path)? == Some(StoreKind::Project) {
-            let project = open_project(context, path, "status", "status").await?;
+            let (project, _) = open_project(context, path, "status", "status").await?;
             for (name, state) in project.statuses(options).map_err(check_error)? {
                 if quiet && state == '?' {
                     continue;
@@ -58,8 +59,9 @@ pub(crate) async fn run(context: &Context, args: Args, verbose: bool, quiet: boo
                     writeln!(lines, "{state}    {}", label.display())?;
                     continue;
                 }
+                context.check_working_copy_conflict(&dir, StoreKind::Package)?;
                 let package = PackageWc::open(&dir).map_err(check_error)?;
-                context.for_path(package.store.root())?;
+                context.for_working_copy(package.store.root())?;
                 if package.store.frozen_link()? {
                     writeln!(lines, "F    {}", label.display())?;
                 } else if state != ' ' || verbose {
@@ -73,13 +75,10 @@ pub(crate) async fn run(context: &Context, args: Args, verbose: bool, quiet: boo
                 }
             }
         } else {
+            let dir = package_dir(path);
+            context.check_working_copy_conflict(dir, StoreKind::Package)?;
             let (package, file) = PackageWc::discover(path).map_err(check_error)?;
-            context.for_path(package.store.root())?;
-            let dir = if file.is_some() {
-                parent_path(path)
-            } else {
-                path
-            };
+            context.for_working_copy(package.store.root())?;
             for (name, state) in package
                 .get_status(file.as_deref(), options, excluded, exclude_states)
                 .map_err(check_error)?
@@ -92,14 +91,15 @@ pub(crate) async fn run(context: &Context, args: Args, verbose: bool, quiet: boo
     Ok(())
 }
 
-pub(super) async fn open_project(
-    context: &Context,
+pub(super) async fn open_project<'a>(
+    context: &'a Context,
     path: &Path,
     command: &str,
     git: &str,
-) -> Result<ProjectWc> {
+) -> Result<(ProjectWc, &'a Host)> {
+    context.check_working_copy_conflict(path, StoreKind::Project)?;
     let project = ProjectWc::open(path).map_err(|error| wc_error(error, command, git))?;
-    let host = context.for_path(project.store.root())?;
+    let host = context.for_working_copy(project.store.root())?;
     if context.general().do_package_tracking
         && project
             .store
@@ -115,7 +115,7 @@ pub(super) async fn open_project(
             .await
             .map_err(|error| wc_error(error, command, git))?;
     }
-    Ok(project)
+    Ok((project, host))
 }
 
 pub(super) fn kind_at(path: &Path) -> Result<Option<StoreKind>> {
@@ -130,6 +130,14 @@ pub(super) fn parent_path(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
+}
+
+pub(super) fn package_dir(path: &Path) -> &Path {
+    if path.is_dir() {
+        path
+    } else {
+        parent_path(path)
+    }
 }
 
 pub(super) fn transaction_path(path: &Path) -> PathBuf {

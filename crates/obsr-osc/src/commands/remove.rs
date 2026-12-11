@@ -6,7 +6,9 @@ use obsr_osc_core::store::{Store, StoreKind};
 use obsr_osc_core::wc::changes::{ChangeMode, RemoveFile, RemovePackage};
 use obsr_osc_core::wc::{FileState, PackageWc, WcError};
 
-use super::status::{kind_at, open_project, parent_path, reject_git, transaction_path, wc_error};
+use super::status::{
+    kind_at, open_project, package_dir, parent_path, reject_git, transaction_path, wc_error,
+};
 use crate::context::Context;
 use crate::errors::{failure, wrong_args};
 
@@ -41,7 +43,7 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
             && kind_at(parent)? == Some(StoreKind::Project)
             && let Some(name) = path.file_name().and_then(|name| name.to_str())
         {
-            let project = open_project(context, parent, "rm", "rm").await?;
+            let (project, _) = open_project(context, parent, "rm", "rm").await?;
             if project.remove_missing_package(name).map_err(remove_error)? {
                 println!("D    {}", transaction_path(&path).display());
                 continue;
@@ -65,7 +67,7 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
                 eprintln!("WARNING: package tracking is disabled, operation skipped !");
                 continue;
             }
-            let project = open_project(context, parent, "rm", "rm").await?;
+            let (project, _) = open_project(context, parent, "rm", "rm").await?;
             let name = package
                 .store
                 .package()?
@@ -127,11 +129,7 @@ fn group_paths(context: &Context, paths: &[PathBuf]) -> Result<Vec<Selection>> {
     let mut identities = HashMap::new();
     let mut selections: Vec<Selection> = Vec::new();
     for path in paths {
-        let dir = if path.is_dir() {
-            path
-        } else {
-            parent_path(path)
-        };
+        let dir = package_dir(path);
         let root = Store::open_unchecked(dir)?.root().to_owned();
         if let Some(&index) = by_root.get(&root) {
             if dir != path {
@@ -148,8 +146,16 @@ fn group_paths(context: &Context, paths: &[PathBuf]) -> Result<Vec<Selection>> {
             }
             continue;
         }
+        context.check_working_copy_conflict(dir, StoreKind::Package)?;
+        if dir == path
+            && context.general().do_package_tracking
+            && kind_at(dir)? == Some(StoreKind::Package)
+            && let Some(parent) = root.parent()
+        {
+            context.check_working_copy_conflict(parent, StoreKind::Project)?;
+        }
         let (package, file) = PackageWc::discover(path).map_err(remove_error)?;
-        context.for_path(package.store.root())?;
+        context.for_working_copy(package.store.root())?;
         let identity = (
             package.store.project()?,
             package.store.package()?,

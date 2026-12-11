@@ -56,7 +56,7 @@ pub(crate) async fn run(ctx: &Context, args: Args, tail: bool) -> Result<()> {
         base = &url;
     } else {
         let args = slash_split(&args.target);
-        let local_host = ctx.for_path(&cwd)?;
+        let local_host = ctx.for_remote(&cwd)?;
         host = Some(local_host);
         base = &local_host.apiurl;
         target = match args.as_slice() {

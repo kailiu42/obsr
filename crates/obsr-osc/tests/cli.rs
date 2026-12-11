@@ -1,10 +1,16 @@
 use std::path::Path;
 use std::process::Output;
 
+use obsr_osc_core::config::GeneralOptions;
+use obsr_osc_core::wc::PackageWc;
+use obsr_osc_core::wc::checkout::{CheckoutOptions, init_package, init_project};
 use tempfile::TempDir;
 use tokio::process::Command;
+use url::Url;
 use wiremock::matchers::{body_bytes, body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const WC_TOKEN: &str = "working-copy-test-token";
 
 fn osc(dir: &TempDir) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_osc"));
@@ -34,6 +40,46 @@ fn success(output: &Output) {
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn package_working_copy(root: &Path, api: &str) -> PackageWc {
+    init_package(
+        root,
+        &Url::parse(api).expect("working-copy API URL"),
+        "P",
+        "pkg",
+        &CheckoutOptions::default(),
+    )
+    .expect("initialize package working copy")
+}
+
+async fn mount_authenticated_package(server: &MockServer, manifest: &str) {
+    for (endpoint, body) in [
+        ("/source/P/pkg", manifest),
+        (
+            "/source/P/pkg/_meta",
+            r#"<package name="pkg" project="P"><title/><description/></package>"#,
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .and(header("authorization", format!("Bearer {WC_TOKEN}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(server)
+            .await;
+    }
+}
+
+async fn assert_no_requests(server: &MockServer) {
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .is_empty(),
+        "{} unexpectedly received a request",
+        server.uri()
     );
 }
 
@@ -294,6 +340,286 @@ async fn global_ci_token_is_not_forwarded_to_a_secondary_configured_origin() {
         .expect("osc API with an absolute URL");
     success(&result);
     assert_eq!(result.stdout, b"anonymous");
+}
+
+#[tokio::test]
+async fn api_login_and_logout_reject_an_unconfigured_working_copy_origin() {
+    let primary = MockServer::start().await;
+    let unconfigured = MockServer::start().await;
+    let dir = setup(&primary, "");
+    let work = dir.path().join("pkg");
+    package_working_copy(&work, &unconfigured.uri());
+    let command = || {
+        let mut command = osc(&dir);
+        command
+            .current_dir(&work)
+            .env("OSC_ACCESS_TOKEN", WC_TOKEN)
+            .env("OSC_OIDC_CLIENT_SECRET", "working-copy-test-secret")
+            .args([
+                "--setopt",
+                "allow_http=1",
+                "--setopt",
+                "http_headers=X-Private: working-copy-test-header",
+            ]);
+        command
+    };
+
+    for args in [&["api", "/public"][..], &["login"][..], &["logout"][..]] {
+        let output = command().args(args).output().await.expect("osc command");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("has no configured oscrc host"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert_no_requests(&primary).await;
+
+    Mock::given(method("GET"))
+        .and(path("/public"))
+        .and(header("authorization", format!("Bearer {WC_TOKEN}")))
+        .and(header("x-private", "working-copy-test-header"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("primary"))
+        .expect(1)
+        .mount(&primary)
+        .await;
+    let output = command()
+        .args(["-A", primary.uri().as_str(), "api", "/public"])
+        .output()
+        .await
+        .expect("osc api with explicit primary");
+    success(&output);
+    assert_eq!(output.stdout, b"primary");
+    assert_no_requests(&unconfigured).await;
+}
+
+#[tokio::test]
+async fn explicit_api_selection_respects_working_copy_boundaries() {
+    let primary = MockServer::start().await;
+    let other = MockServer::start().await;
+    let primary_api = primary.uri();
+    let other_api = other.uri();
+    let dir = setup(
+        &primary,
+        &format!(
+            "aliases=primary\n\n[{other_api}]\nallow_http=1\noidc_token_store=file\naliases=other\n"
+        ),
+    );
+
+    let package_dir = dir.path().join("pkg");
+    let package = package_working_copy(&package_dir, &primary_api);
+    let manifest = r#"<directory name="pkg" rev="1">
+<entry name="note" md5="d41d8cd98f00b204e9800998ecf8427e" size="0" mtime="1"/>
+</directory>"#;
+    package
+        .store
+        .set_files_raw(manifest.as_bytes())
+        .expect("write base manifest");
+    let pristine = package.store.sources_get_path("note").expect("source path");
+    let note = package_dir.join("note");
+    std::fs::write(&pristine, b"").expect("write pristine source");
+    std::fs::write(&note, b"local changes\n").expect("modify tracked file");
+
+    let project_dir = dir.path().join("P");
+    init_project(
+        &project_dir,
+        &Url::parse(&primary_api).expect("project API URL"),
+        "P",
+        &GeneralOptions::default(),
+    )
+    .expect("initialize project working copy");
+    let preserved = [
+        package_dir.join(".osc/_apiurl"),
+        package_dir.join(".osc/_files"),
+        pristine,
+        note,
+        project_dir.join(".osc/_apiurl"),
+        project_dir.join(".osc/_packages"),
+    ];
+    let before = preserved
+        .each_ref()
+        .map(|file| std::fs::read(file).expect("read original working copy"));
+
+    let setopt_api = format!("apiurl={other_api}");
+    for (cwd, args) in [
+        (&package_dir, &["-A", "other", "up"][..]),
+        (&package_dir, &["-A", "other", "ci", "-m", "test"][..]),
+        (&package_dir, &["--setopt", setopt_api.as_str(), "up"][..]),
+        (&project_dir, &["-A", "other", "co", "new-package"][..]),
+    ] {
+        let output = osc(&dir)
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .await
+            .expect("osc with conflicting API URL");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("conflicts with -A/--apiurl")
+                && stderr.contains(&primary_api)
+                && stderr.contains(&other_api),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert_no_requests(&primary).await;
+    assert_no_requests(&other).await;
+    for (file, original) in preserved.iter().zip(before) {
+        assert_eq!(
+            std::fs::read(file).expect("read working copy after conflict"),
+            original,
+            "{} changed after rejection",
+            file.display()
+        );
+    }
+    assert!(!project_dir.join("new-package").exists());
+
+    Mock::given(method("GET"))
+        .and(path("/source"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"<directory><entry name="OtherProject"/></directory>"#),
+        )
+        .expect(1)
+        .mount(&other)
+        .await;
+    let listed = osc(&dir)
+        .current_dir(&package_dir)
+        .args(["-A", "other", "ls"])
+        .output()
+        .await
+        .expect("list from explicit other origin");
+    success(&listed);
+    assert_eq!(listed.stdout, b"OtherProject\n");
+    assert_no_requests(&primary).await;
+
+    mount_authenticated_package(&primary, &manifest.replace("rev=\"1\"", "rev=\"2\"")).await;
+    let updated = osc(&dir)
+        .current_dir(&package_dir)
+        .args(["-A", "primary", "up"])
+        .env("OSC_ACCESS_TOKEN", WC_TOKEN)
+        .output()
+        .await
+        .expect("update with matching alias");
+    success(&updated);
+    let files = std::fs::read_to_string(package_dir.join(".osc/_files")).expect("updated manifest");
+    assert!(files.contains("rev=\"2\""), "{files}");
+    assert_eq!(
+        std::fs::read(package_dir.join("note")).expect("tracked file after update"),
+        b"local changes\n"
+    );
+}
+
+#[tokio::test]
+async fn checkout_and_update_trust_sectionless_defaults() {
+    let server = MockServer::start().await;
+    let api = server.uri();
+    mount_authenticated_package(&server, r#"<directory name="pkg" rev="2"/>"#).await;
+
+    for from_env in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        if !from_env {
+            std::fs::write(
+                dir.path().join("oscrc"),
+                format!("[general]\napiurl={api}\n"),
+            )
+            .expect("write oscrc without a host section");
+        }
+        let command = || {
+            let mut command = osc(&dir);
+            command
+                .args(["--setopt", "allow_http=1"])
+                .env("OSC_ACCESS_TOKEN", WC_TOKEN);
+            if from_env {
+                command.env("OSC_APIURL", &api).env("OSC_CONFIG", "");
+            }
+            command
+        };
+
+        let checkout = command()
+            .args(["co", "-o", "pkg", "P", "pkg"])
+            .output()
+            .await
+            .expect("checkout from default URL");
+        success(&checkout);
+        let work = dir.path().join("pkg");
+        let requests = server.received_requests().await.expect("recorded requests");
+        let updated = command()
+            .current_dir(work)
+            .arg("up")
+            .output()
+            .await
+            .expect("update from default URL");
+        success(&updated);
+        let after_update = server.received_requests().await.expect("recorded requests");
+        assert!(
+            after_update[requests.len()..].iter().any(|request| {
+                request.url.path() == "/source/P/pkg"
+                    && request
+                        .headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.strip_prefix("Bearer "))
+                        == Some(WC_TOKEN)
+            }),
+            "update from the default URL (OSC_APIURL set: {from_env}) did not send its bearer"
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_only_checkout_warns_and_update_requires_the_same_selector() {
+    let server = MockServer::start().await;
+    let api = server.uri();
+    let dir = tempfile::tempdir().expect("tempdir");
+    mount_authenticated_package(&server, r#"<directory name="pkg" rev="2"/>"#).await;
+    let command = || {
+        let mut command = osc(&dir);
+        command
+            .env("OSC_CONFIG", "")
+            .env("OSC_ACCESS_TOKEN", WC_TOKEN)
+            .args(["--setopt", "allow_http=1"]);
+        command
+    };
+
+    let checkout = command()
+        .args(["-A", api.as_str(), "co", "-o", "pkg", "P", "pkg"])
+        .output()
+        .await
+        .expect("checkout with an explicit-only URL");
+    success(&checkout);
+    let stderr = String::from_utf8_lossy(&checkout.stderr);
+    assert!(
+        stderr.contains("Warning:")
+            && stderr.contains("later commands in this working copy need -A"),
+        "{stderr}"
+    );
+
+    let work = dir.path().join("pkg");
+    let after_checkout = server.received_requests().await.expect("recorded requests");
+    let rejected = command()
+        .current_dir(&work)
+        .arg("up")
+        .output()
+        .await
+        .expect("update without explicit selection");
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(!rejected.status.success(), "{stderr}");
+    assert!(stderr.contains("has no configured oscrc host"), "{stderr}");
+    let after_rejection = server.received_requests().await.expect("recorded requests");
+    assert_eq!(
+        after_rejection.len(),
+        after_checkout.len(),
+        "update without -A contacted the explicit-only origin"
+    );
+
+    let updated = command()
+        .current_dir(&work)
+        .args(["-A", api.as_str(), "up"])
+        .output()
+        .await
+        .expect("update with the same explicit selector");
+    success(&updated);
 }
 
 #[tokio::test]

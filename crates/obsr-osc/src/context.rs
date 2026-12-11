@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{Result, anyhow};
 use obsr_osc_core::api::{ApiClient, ApiUrl};
 use obsr_osc_core::config::{self, Config, GeneralOptions, Host, TokenMode};
-use obsr_osc_core::store::Store;
+use obsr_osc_core::store::{Store, StoreKind};
 use obsr_osc_core::wc::commit::CommitCritical;
 use url::Url;
 
@@ -42,10 +42,8 @@ impl Context {
             &cli.setopt,
             wc_apiurl.as_deref(),
         )?;
-        if cli.command.is_tier_one()
-            && let Some(selector) = wc_apiurl
-        {
-            Self::require_configured_host(&config, &selector)?;
+        if let Some(selector) = wc_apiurl {
+            Self::require_trusted_host(&config, &selector)?;
         }
         config.general.verbose |= cli.verbose;
         config.general.quiet |= cli.quiet;
@@ -72,20 +70,55 @@ impl Context {
         &self.commit_critical
     }
 
-    pub fn for_path(&self, path: &Path) -> Result<&Host> {
-        if self.explicit_api {
-            return Ok(self.active());
-        }
+    pub fn for_working_copy(&self, path: &Path) -> Result<&Host> {
         let Some(selector) = Store::find_apiurl(path)? else {
             return Ok(self.active());
         };
-        Self::require_configured_host(&self.config, &selector)
+        self.working_copy_host(&selector)
     }
 
-    fn require_configured_host<'a>(config: &'a Config, selector: &str) -> Result<&'a Host> {
+    fn working_copy_host(&self, selector: &str) -> Result<&Host> {
+        let host = Self::require_trusted_host(&self.config, selector)?;
+        if self.explicit_api && host.apiurl != self.active().apiurl {
+            return Err(anyhow!(
+                "working-copy apiurl {} conflicts with -A/--apiurl {}",
+                host.apiurl,
+                self.active().apiurl
+            ));
+        }
+        Ok(host)
+    }
+
+    /// Check the explicit selector before opening a store that may migrate its metadata.
+    pub fn check_working_copy_conflict(&self, path: &Path, kind: StoreKind) -> Result<()> {
+        if self.explicit_api && path.is_dir() {
+            let store = Store::open_unchecked(path)?;
+            if store.kind()? == Some(kind)
+                && let Some(selector) = store.apiurl()?
+            {
+                self.working_copy_host(&selector)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn for_remote(&self, path: &Path) -> Result<&Host> {
+        if self.explicit_api {
+            return Ok(self.active());
+        }
+        self.for_working_copy(path)
+    }
+
+    pub fn is_persistent(&self, url: &Url) -> bool {
+        self.config.is_persistent(url)
+    }
+
+    fn require_trusted_host<'a>(config: &'a Config, selector: &str) -> Result<&'a Host> {
         config
-            .configured_host(selector)?
-            .ok_or_else(|| anyhow!("working-copy apiurl {selector:?} has no configured oscrc host"))
+            .trusted_host(selector)?
+            .ok_or_else(|| anyhow!(
+                "working-copy apiurl {selector:?} has no configured oscrc host; add an [{selector}] section to oscrc or pass -A"
+            ))
     }
 
     pub fn terminal(&self, host: &Host) -> Option<Terminal> {
