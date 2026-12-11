@@ -58,16 +58,20 @@ ipnet = { version = "2.12", features = ["serde", "schemars1"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 jsonschema = { version = "0.65", default-features = false }
 keyring-core = "1"
+loom = "0.7.3"
 md-5 = "0.11"
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
 moka = { version = "0.12", features = ["future"] }
 percent-encoding = "2"
 pretty_assertions = "1"
+proptest = "1.12"
+proptest-state-machine = "0.9"
 prost = "0.14.6"
 protox = "0.10.0"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 quick-xml = { version = "0.42", features = ["serialize", "overlapped-lists"] }
+quint-connect = "0.1.2"
 rcgen = "0.14"
 redis = { version = "~1.8.4", default-features = false, features = ["tokio-rustls-comp", "connection-manager", "streams"] }
 regex = "1.13"
@@ -107,6 +111,7 @@ zbus-secret-service-keyring-store = { version = "1", features = ["rt-tokio-crypt
 [workspace.lints.rust]
 rust_2018_idioms = { level = "warn", priority = -1 }
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(obsr_kani_deep)', 'cfg(loom)'] }
 
 [workspace.lints.clippy]
 dbg_macro = "warn"
