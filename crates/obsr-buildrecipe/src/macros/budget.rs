@@ -1,0 +1,183 @@
+use bstr::BString;
+
+use super::{MacroError, lua};
+use crate::expr::{self, ExprError};
+
+const LINE_STEPS: usize = 32 * 1024;
+const LINE_BYTES: usize = 16 * expr::MAX_BYTES;
+const DOCUMENT_STEPS: usize = 256 * 1024;
+const DOCUMENT_BYTES: usize = 32 * expr::MAX_BYTES;
+const STEPS_PER_INPUT_BYTE: usize = 8;
+const BYTES_PER_INPUT_BYTE: usize = 512;
+
+/// The shared allowance for macro expansion across the logical lines of one document.
+#[derive(Debug)]
+pub struct ExpansionBudget {
+    pub(super) steps: usize,
+    pub(super) bytes: usize,
+    pub(super) lua_work: usize,
+}
+
+impl ExpansionBudget {
+    /// Creates a budget scaled to the original document length, with a fixed Lua allowance.
+    ///
+    /// The document budget does not raise the limits for any individual line.
+    #[must_use]
+    pub fn for_document(input_len: usize) -> Self {
+        Self {
+            steps: DOCUMENT_STEPS.saturating_add(input_len.saturating_mul(STEPS_PER_INPUT_BYTE)),
+            bytes: DOCUMENT_BYTES.saturating_add(input_len.saturating_mul(BYTES_PER_INPUT_BYTE)),
+            lua_work: lua::WORK_BUDGET,
+        }
+    }
+
+    pub(super) fn for_line() -> Self {
+        Self {
+            steps: LINE_STEPS,
+            bytes: LINE_BYTES,
+            lua_work: lua::WORK_BUDGET,
+        }
+    }
+
+    pub(super) fn line_limits(&self) -> Self {
+        let line = Self::for_line();
+        Self {
+            steps: self.steps.min(line.steps),
+            bytes: self.bytes.min(line.bytes),
+            lua_work: self.lua_work.min(line.lua_work),
+        }
+    }
+
+    pub(crate) fn charge_bytes(&mut self, bytes: usize) -> Result<(), MacroError> {
+        charge_materialized_bytes(&mut self.bytes, bytes)
+    }
+
+    pub(crate) fn evaluate_condition(
+        &mut self,
+        input: &[u8],
+    ) -> Result<(expr::Value, bool), ExprError> {
+        expr::parse_prefix(input, Some(&mut ConditionContext(self)))
+    }
+}
+
+pub(super) fn charge_materialized_bytes(
+    remaining: &mut usize,
+    bytes: usize,
+) -> Result<(), MacroError> {
+    // These bytes already exist, even when the caller has to discard them.
+    let Some(after) = remaining.checked_sub(bytes) else {
+        *remaining = 0;
+        return Err(MacroError::ResourceLimit);
+    };
+    *remaining = after;
+    Ok(())
+}
+
+struct ConditionContext<'a>(&'a mut ExpansionBudget);
+
+impl expr::Context for ConditionContext<'_> {
+    fn interpolate(&mut self, bytes: &[u8], _depth: usize) -> Result<BString, ExprError> {
+        Ok(BString::from(bytes))
+    }
+
+    fn interpolation_enabled(&self) -> bool {
+        false
+    }
+
+    fn lua(&mut self, name: &[u8], args: &[BString]) -> Result<BString, ExprError> {
+        let result = lua::call(name, args, &mut self.0.lua_work)?;
+        self.0
+            .charge_bytes(result.len())
+            .map_err(|_| ExprError::Limit)?;
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExpansionBudget;
+    use crate::{
+        expr::ExprError,
+        macros::{MacroError, MacroTable},
+    };
+
+    #[test]
+    fn document_allowances_saturate_for_large_input_lengths() {
+        let budget = ExpansionBudget::for_document(usize::MAX);
+        assert_eq!(budget.steps, usize::MAX);
+        assert_eq!(budget.bytes, usize::MAX);
+    }
+
+    #[test]
+    fn lua_overdraw_preserves_an_earlier_line_diagnostic_and_stops_later_lua() {
+        let mut budget = ExpansionBudget {
+            lua_work: 3,
+            ..ExpansionBudget::for_document(0)
+        };
+        let mut macros = MacroTable::new();
+
+        assert_eq!(
+            macros.expand_line_with_budget(b"%{expr:1/0}%{rep x 3}", &mut budget),
+            Err(MacroError::Expression(ExprError::DivideByZero))
+        );
+        assert_eq!(
+            budget.evaluate_condition(br#"lua:string.len("")"#),
+            Err(ExprError::Limit)
+        );
+        assert!(matches!(budget.evaluate_condition(b"1"), Ok((value, true)) if value.truthy()));
+        assert_eq!(
+            macros
+                .expand_line_with_budget(b"%%", &mut budget)
+                .expect("non-Lua expansion still works")
+                .as_slice(),
+            b"%"
+        );
+    }
+
+    #[test]
+    fn a_rejected_conditional_lua_intermediate_spends_the_remaining_bytes() {
+        let mut budget = ExpansionBudget {
+            bytes: 2,
+            ..ExpansionBudget::for_document(0)
+        };
+        assert_eq!(
+            budget.evaluate_condition(br#"lua:string.len(lua:string.rep("x", 3))"#),
+            Err(ExprError::Limit)
+        );
+        assert_eq!(
+            MacroTable::new().expand_line_with_budget(b"x", &mut budget),
+            Err(MacroError::ResourceLimit)
+        );
+    }
+
+    #[test]
+    fn a_failed_line_still_spends_the_steps_and_bytes_already_used() {
+        let mut budget = ExpansionBudget {
+            steps: 1,
+            bytes: 12,
+            ..ExpansionBudget::for_document(0)
+        };
+        let mut macros = MacroTable::new();
+        assert_eq!(
+            macros.expand_line_with_budget(b"%%%%", &mut budget),
+            Err(MacroError::ResourceLimit)
+        );
+        assert_eq!(
+            macros.expand_line_with_budget(b"%%", &mut budget),
+            Err(MacroError::ResourceLimit),
+            "the failed line spent the last step"
+        );
+        assert_eq!(
+            macros.expand_line_with_budget(b"xxxx", &mut budget),
+            Err(MacroError::ResourceLimit),
+            "the failed lines spent all but three bytes"
+        );
+        assert_eq!(
+            macros
+                .expand_line_with_budget(b"xxx", &mut budget)
+                .expect("a literal fits in the remaining budget")
+                .as_slice(),
+            b"xxx"
+        );
+    }
+}

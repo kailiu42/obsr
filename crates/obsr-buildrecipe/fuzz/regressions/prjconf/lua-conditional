@@ -1,0 +1,6 @@
+%define flavor rpm
+%if lua:string.upper("%{flavor}") == "RPM"
+Preinstall: rpm
+%else
+Preinstall: dpkg
+%endif

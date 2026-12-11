@@ -5,7 +5,9 @@ list of case-relative files. A `prjconf` case reads `input.conf`; if there are
 layers, it combines `configs` followed by `input.conf`. `probe_macros = true`
 also tries `%{name}` independently for each final non-parameterized definition,
 including the standard macros. A `macros` case reads `input.macros` as LF-separated
-calls with one shared macro table per architecture. An `expand` case reads
+calls with one shared macro table per architecture. The Rust side also shares
+one expansion budget across those calls for each architecture; independent
+`prjconf` macro probes still use a fresh per-line budget. An `expand` case reads
 `input.repo` in Build's Intrepo format and combines the `configs` layers. Each
 entry in `requests` is one argument list for expansion; `extract_native` enables
 native dependency extraction for each request.

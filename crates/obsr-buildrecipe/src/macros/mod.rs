@@ -1,5 +1,6 @@
 //! Isolated RPM macro tables and budgeted byte-string expansion.
 
+mod budget;
 mod builtin;
 pub(crate) mod lua;
 mod table;
@@ -14,16 +15,15 @@ use crate::{
     perl::{is_space, split_ws},
 };
 
+pub use budget::ExpansionBudget;
 pub use table::MacroTable;
 pub(crate) use table::add_raw_macros;
 
 use table::{Definition, name_byte, read_definition, trim_start};
 
 const LOCAL_STEPS: usize = 1001; // Upstream checks `tries++ > 1000`.
-const TOTAL_STEPS: usize = 32 * 1024;
 const MAX_DEPTH: usize = 48;
 const MAX_BYTES: usize = expr::MAX_BYTES;
-const TOTAL_BYTES: usize = 16 * MAX_BYTES;
 const MAX_ARGUMENTS: usize = 4096;
 
 /// A caller-supplied source of spec includes and raw RPM macro files.
@@ -62,7 +62,21 @@ impl MacroTable {
     /// Returns the first diagnostic if an expression fails, shell expansion is attempted,
     /// or expansion runs out of budget. Unknown ordinary macros stay literal.
     pub fn expand_line(&mut self, input: &[u8]) -> Result<BString, MacroError> {
-        let (output, error) = self.expand_recovering(input, None);
+        self.expand_line_with_budget(input, &mut ExpansionBudget::for_line())
+    }
+
+    /// Expands one logical line using both the line and shared document limits.
+    ///
+    /// The budget is charged for work already performed even if expansion fails.
+    ///
+    /// # Errors
+    /// Returns the first diagnostic under the same rules as [`Self::expand_line`].
+    pub fn expand_line_with_budget(
+        &mut self,
+        input: &[u8],
+        budget: &mut ExpansionBudget,
+    ) -> Result<BString, MacroError> {
+        let (output, error) = self.expand_recovering(input, None, budget);
         error.map_or(Ok(output), Err)
     }
 
@@ -70,17 +84,23 @@ impl MacroTable {
         &mut self,
         input: &[u8],
         resolver: Option<&dyn IncludeResolver>,
+        budget: &mut ExpansionBudget,
     ) -> (BString, Option<MacroError>) {
+        let limits = budget.line_limits();
         let mut expander = Expansion {
             table: self,
             resolver,
             scopes: Vec::new(),
             diagnostic: None,
-            steps: TOTAL_STEPS,
-            bytes: TOTAL_BYTES,
-            lua_work: lua::WORK_BUDGET,
+            steps: limits.steps,
+            bytes: limits.bytes,
+            lua_work: limits.lua_work,
         };
-        match expander.fragment(input, Settings::default()) {
+        let result = expander.fragment(input, Settings::default());
+        budget.steps -= limits.steps - expander.steps;
+        budget.bytes -= limits.bytes - expander.bytes;
+        budget.lua_work -= limits.lua_work - expander.lua_work;
+        match result {
             Ok(result) => (result, expander.diagnostic),
             Err(error) => (BString::from(b"MACRO"), expander.diagnostic.or(Some(error))),
         }
@@ -396,6 +416,10 @@ impl Expansion<'_> {
         Ok(())
     }
 
+    fn charge_materialized_bytes(&mut self, bytes: usize) -> Result<(), MacroError> {
+        budget::charge_materialized_bytes(&mut self.bytes, bytes)
+    }
+
     fn append(&mut self, output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), MacroError> {
         if output.len().saturating_add(bytes.len()) > MAX_BYTES {
             return Err(MacroError::ResourceLimit);
@@ -430,7 +454,7 @@ impl expr::Context for ExpressionContext<'_, '_> {
         let result = lua::call(name, args, &mut self.expansion.lua_work)?;
         // Charge intermediate values even when only a small final value is emitted.
         self.expansion
-            .charge(result.len())
+            .charge_materialized_bytes(result.len())
             .map_err(|_| ExprError::Limit)?;
         Ok(result)
     }

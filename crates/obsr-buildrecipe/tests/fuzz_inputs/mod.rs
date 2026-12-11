@@ -3,7 +3,7 @@
 use obsr_buildrecipe::deps::parse_rich_dep;
 use obsr_buildrecipe::expand::{BuildExpander, ExpandRequest, IntrepoOptions, MemRepo};
 use obsr_buildrecipe::expr::evaluate;
-use obsr_buildrecipe::macros::MacroTable;
+use obsr_buildrecipe::macros::{ExpansionBudget, MacroTable};
 use obsr_buildrecipe::prjconf::{combine_configs, read_config};
 use obsr_buildrecipe::version::{VersionMode, apk, deb, rpm};
 
@@ -17,8 +17,9 @@ pub(crate) fn run(target: &str, input: &[u8]) {
         }
         "macro_expand" => {
             let mut table = MacroTable::default();
+            let mut budget = ExpansionBudget::for_document(input.len());
             for line in input.split(|&byte| byte == b'\n') {
-                let _ = table.expand_line(line);
+                let _ = table.expand_line_with_budget(line, &mut budget);
             }
         }
         "prjconf" => {

@@ -140,7 +140,7 @@ impl Expansion<'_> {
             b"load" => {
                 if let Some(resolver) = self.resolver {
                     if let Some(raw) = resolver.resolve(first) {
-                        self.charge(raw.len())?;
+                        self.charge_materialized_bytes(raw.len())?;
                         let mut definitions = Vec::new();
                         add_raw_macros(&mut definitions, raw.as_slice());
                         self.table.add_definitions(&definitions);

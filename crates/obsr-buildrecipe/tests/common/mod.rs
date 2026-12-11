@@ -6,7 +6,7 @@ use std::path::{Component, Path};
 use anyhow::{Context, Result, ensure};
 use bstr::BString;
 use obsr_buildrecipe::expand::{BuildExpander, ExpandRequest, IntrepoOptions, MemRepo};
-use obsr_buildrecipe::macros::MacroTable;
+use obsr_buildrecipe::macros::{ExpansionBudget, MacroError, MacroTable};
 use obsr_buildrecipe::prjconf::{combine_configs, read_config};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -78,7 +78,8 @@ pub(crate) fn dump(kind: Kind, path: &Path) -> Result<Value> {
                         line.extend_from_slice(name);
                         line.push(b'}');
                         let name = std::str::from_utf8(name).context("invalid macro name")?;
-                        probes.insert(name.to_owned(), expand_line(&mut table.clone(), &line));
+                        let result = table.clone().expand_line(&line);
+                        probes.insert(name.to_owned(), macro_outcome(result));
                     }
                     value["probes"] = Value::Object(probes);
                 }
@@ -87,9 +88,11 @@ pub(crate) fn dump(kind: Kind, path: &Path) -> Result<Value> {
             Kind::Macros => {
                 let conf = read_config(arch.as_bytes(), b"");
                 let mut table = MacroTable::from_definitions(&conf.macros);
-                let lines = input
-                    .split_inclusive(|&c| c == b'\n')
-                    .map(|line| expand_line(&mut table, line.strip_suffix(b"\n").unwrap_or(line)));
+                let mut budget = ExpansionBudget::for_document(input.len());
+                let lines = input.split_inclusive(|&c| c == b'\n').map(|line| {
+                    let line = line.strip_suffix(b"\n").unwrap_or(line);
+                    macro_outcome(table.expand_line_with_budget(line, &mut budget))
+                });
                 json!({"lines": lines.collect::<Vec<_>>()})
             }
             Kind::Expand => {
@@ -147,8 +150,8 @@ fn bytes_list(bytes: &[BString]) -> Vec<&[u8]> {
     bytes.iter().map(AsRef::as_ref).collect()
 }
 
-fn expand_line(table: &mut MacroTable, line: &[u8]) -> Value {
-    match table.expand_line(line) {
+fn macro_outcome(result: Result<BString, MacroError>) -> Value {
+    match result {
         Ok(output) => json!({"output": <BString as AsRef<[u8]>>::as_ref(&output)}),
         Err(error) => json!({"error": error.to_string().as_bytes()}),
     }

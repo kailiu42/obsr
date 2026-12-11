@@ -9,6 +9,16 @@ selector.perl_output = "safe"
 selector.rust_error = "macro expansion resource limit exceeded"
 
 [[difference]]
+id = "macro-document-budget"
+kind = "macros"
+reason = "Rust limits cumulative Lua string work across lines in a macro document."
+upstream = "Build/Rpm.pm: expandmacros does not track cumulative Lua string work"
+selector.case = "macro-document-budget"
+selector.field = "/noarch/lines/3"
+selector.perl_output = "750000"
+selector.rust_error = "macro expansion resource limit exceeded"
+
+[[difference]]
 id = "rich-operand-missing-version"
 kind = "expand"
 reason = "Rust rejects a relational operand without a version."

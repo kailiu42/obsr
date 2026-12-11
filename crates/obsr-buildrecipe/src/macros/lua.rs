@@ -13,6 +13,9 @@ pub(crate) fn call(
     args: &[BString],
     budget: &mut usize,
 ) -> Result<BString, ExprError> {
+    if *budget == 0 {
+        return Err(ExprError::Limit);
+    }
     let string = args.first().map_or(b"".as_slice(), |s| s.as_slice());
     let number = |i, default| {
         args.get(i).map_or(default, |s: &BString| {
@@ -62,7 +65,11 @@ pub(crate) fn call(
 }
 
 fn charge(budget: &mut usize, amount: usize) -> Result<(), ExprError> {
-    *budget = budget.checked_sub(amount).ok_or(ExprError::Limit)?;
+    let Some(after) = budget.checked_sub(amount) else {
+        *budget = 0;
+        return Err(ExprError::Limit);
+    };
+    *budget = after;
     Ok(())
 }
 
