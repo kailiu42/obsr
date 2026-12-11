@@ -124,8 +124,8 @@ fn trim_end_colons(text: &[u8]) -> &[u8] {
         .map_or(b"", |end| &text[..=end])
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Operator {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Operator {
     And,
     Or,
     If,
@@ -136,7 +136,7 @@ enum Operator {
 }
 
 impl Operator {
-    fn parse(token: &[u8]) -> Option<Self> {
+    pub(super) fn parse(token: &[u8]) -> Option<Self> {
         match token {
             b"and" => Some(Self::And),
             b"or" => Some(Self::Or),
@@ -260,7 +260,7 @@ impl Parser<'_> {
     }
 }
 
-fn take_nevr(input: &[u8]) -> &[u8] {
+pub(super) fn take_nevr(input: &[u8]) -> &[u8] {
     let mut level = 0;
     let end = input.iter().position(|b| match b {
         b'(' => {

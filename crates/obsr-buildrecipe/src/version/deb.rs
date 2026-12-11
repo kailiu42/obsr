@@ -72,7 +72,7 @@ impl Iterator for Collation<'_> {
     }
 }
 
-fn rank(byte: u8) -> u8 {
+pub(super) fn rank(byte: u8) -> u8 {
     match byte {
         b'~' => 0,
         0..=31 => byte + 1,

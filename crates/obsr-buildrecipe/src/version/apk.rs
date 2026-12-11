@@ -32,14 +32,14 @@ pub fn apk(left: &[u8], right: &[u8]) -> Ordering {
     }
 }
 
-fn strip_fuzzy(input: &[u8]) -> (&[u8], bool) {
+pub(super) fn strip_fuzzy(input: &[u8]) -> (&[u8], bool) {
     input
         .strip_prefix(b"~")
         .map_or((input, false), |v| (v, true))
 }
 
-#[derive(Clone, Copy)]
-enum Segment<'version> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Segment<'version> {
     Digits(&'version [u8]),
     Letter(u8),
     Suffix(&'version [u8], &'version [u8]),
@@ -50,7 +50,7 @@ enum Segment<'version> {
 }
 
 impl Segment<'_> {
-    fn class(self) -> u8 {
+    pub(super) fn class(self) -> u8 {
         match self {
             Self::Digits(_) => 1,
             Self::Letter(_) => 2,
@@ -62,12 +62,12 @@ impl Segment<'_> {
         }
     }
 
-    fn prerelease(self) -> bool {
+    pub(super) fn prerelease(self) -> bool {
         matches!(self, Self::Suffix(b"alpha" | b"beta" | b"pre" | b"rc", _))
     }
 }
 
-fn segment(input: &[u8], initial: bool) -> (Segment<'_>, &[u8]) {
+pub(super) fn segment(input: &[u8], initial: bool) -> (Segment<'_>, &[u8]) {
     let token = if initial {
         Some((b'.', input))
     } else {
@@ -113,7 +113,7 @@ fn segment(input: &[u8], initial: bool) -> (Segment<'_>, &[u8]) {
     }
 }
 
-fn compare(left: Segment<'_>, right: Segment<'_>) -> Ordering {
+pub(super) fn compare(left: Segment<'_>, right: Segment<'_>) -> Ordering {
     use Segment::{Commit, Digits, Letter, Revision, Suffix};
     match (left, right) {
         (Digits(a), Digits(b)) if a.starts_with(b"0") || b.starts_with(b"0") => a.cmp(b),
@@ -124,13 +124,23 @@ fn compare(left: Segment<'_>, right: Segment<'_>) -> Ordering {
             .cmp(&suffix_rank(b))
             .then_with(|| a.cmp(b))
             .then_with(|| numeric(ai, bi)),
-        _ if left.prerelease() => Ordering::Less,
-        _ if right.prerelease() => Ordering::Greater,
-        _ => right.class().cmp(&left.class()),
+        _ => cross_class(left, right),
     }
 }
 
-fn numeric(left: &[u8], right: &[u8]) -> Ordering {
+/// Orders segments of different kinds: a prerelease suffix sorts first, then
+/// a kind that ends a version earlier sorts later.
+pub(super) fn cross_class(left: Segment<'_>, right: Segment<'_>) -> Ordering {
+    if left.prerelease() {
+        Ordering::Less
+    } else if right.prerelease() {
+        Ordering::Greater
+    } else {
+        right.class().cmp(&left.class())
+    }
+}
+
+pub(super) fn numeric(left: &[u8], right: &[u8]) -> Ordering {
     let (_, left) = take(left, |&b| b == b'0');
     let (_, right) = take(right, |&b| b == b'0');
     let max = b"18446744073709551615".as_slice();
@@ -156,7 +166,7 @@ fn numeric(left: &[u8], right: &[u8]) -> Ordering {
     }
 }
 
-fn suffix_rank(name: &[u8]) -> u8 {
+pub(super) fn suffix_rank(name: &[u8]) -> u8 {
     match name {
         b"alpha" => 1,
         b"beta" => 2,
