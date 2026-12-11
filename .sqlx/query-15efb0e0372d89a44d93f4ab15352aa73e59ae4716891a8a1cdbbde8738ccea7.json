@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT events_maintain_partitions($1)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "events_maintain_partitions",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "15efb0e0372d89a44d93f4ab15352aa73e59ae4716891a8a1cdbbde8738ccea7"
+}

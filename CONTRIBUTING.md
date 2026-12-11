@@ -78,6 +78,31 @@ against the base commit. Follow the
 [worker protocol versioning rules](crates/obsr-proto/proto/obsr/worker/v1/README.md)
 when evolving an existing schema.
 
+## Database development
+
+Integration tests start isolated PostgreSQL 17 and Valkey 8.1 containers via
+Docker. Without Docker, set `OBSR_TEST_DATABASE_URL` to a PostgreSQL test role
+with `CREATEDB` and access to the `postgres` maintenance database, and set
+`OBSR_TEST_REDIS_URL` to a Valkey test service. Do not use production services.
+When testing `obsr-db` by itself, enable `--features testing,redis`.
+
+After adding a migration or changing a checked SQL query, install `sqlx-cli`
+0.9.1 and point `DATABASE_URL` at a disposable PostgreSQL 17 database:
+
+```sh
+OBSR__DATABASE__URL="$DATABASE_URL" cargo run --locked -p obsr-admin -- migrate
+SQLX_OFFLINE=false cargo sqlx prepare --workspace -- --all-targets --all-features
+SQLX_OFFLINE=false cargo sqlx prepare --workspace --check -- --all-targets --all-features
+```
+
+Commit the regenerated `.sqlx/` metadata. For a deployment Job, supply
+`OBSR__DATABASE__URL` or `OBSR__DATABASE__URL_FILE` instead of putting a
+credential on the command line. Use `--status` to inspect pending migrations
+without applying them. Use a trusted CA and verified TLS for remote servers;
+only disposable local services should use `sslmode=disable`.
+PostgreSQL listeners and session advisory locks require a direct connection
+or a session pooler, not a transaction pooler.
+
 ## Observability
 
 Initialize stderr logging once per process through `obsr-telemetry`. Explicit

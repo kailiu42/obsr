@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SET client_connection_check_interval = '1s'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "c96a02a761ae15413eccf592e2ceab3ad9c43b8b26571f7c5a61a1c6d812dd60"
+}

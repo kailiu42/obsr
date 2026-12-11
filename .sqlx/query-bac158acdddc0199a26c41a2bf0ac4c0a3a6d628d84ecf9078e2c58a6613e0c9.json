@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT last_tx_id::text AS \"tx_id!\", last_id,\n                      pg_snapshot_xmin(pg_current_snapshot())::text AS \"xmin!\"\n               FROM event_consumers WHERE name = $1 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tx_id!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "last_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "event_consumers",
+            "name": "last_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "xmin!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "bac158acdddc0199a26c41a2bf0ac4c0a3a6d628d84ecf9078e2c58a6613e0c9"
+}

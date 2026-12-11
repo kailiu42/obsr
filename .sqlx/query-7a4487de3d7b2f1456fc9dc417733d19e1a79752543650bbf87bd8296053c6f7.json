@@ -1,0 +1,91 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH ready AS (\n                SELECT id FROM tasks\n                WHERE state = 'pending' AND queue = $1 AND run_at <= now()\n                ORDER BY priority DESC, run_at, id LIMIT $2\n                FOR UPDATE SKIP LOCKED\n            ), claimed AS (\n                UPDATE tasks AS t\n                SET state = 'running', attempt = t.attempt + 1, lease_owner = $3,\n                    lease_expires_at = now() + $4::bigint * interval '1 microsecond',\n                    updated_at = now()\n                FROM ready WHERE t.id = ready.id\n                RETURNING t.id, t.attempt, t.lease_expires_at, t.queue, t.kind, t.payload,\n                          t.priority, t.run_at\n            )\n            SELECT id AS \"id!\", attempt AS \"attempt!\", lease_expires_at AS \"lease_expires_at!\",\n                   queue AS \"queue!\", kind AS \"kind!\", payload AS \"payload!\"\n            FROM claimed ORDER BY priority DESC, run_at, id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "attempt!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "lease_expires_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "lease_expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "queue!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "queue"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "kind!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "payload!",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "payload"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "7a4487de3d7b2f1456fc9dc417733d19e1a79752543650bbf87bd8296053c6f7"
+}
