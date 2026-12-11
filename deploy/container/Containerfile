@@ -1,16 +1,14 @@
 # syntax=docker/dockerfile:1
 
-# Update these two BCI indexes together so the build and runtime glibc agree.
-ARG BCI_BASE=registry.suse.com/bci/bci-base:16.1@sha256:ecc6c60b50fb5a18fa939de4360f0e70750abd48f2755dc64df6718761e59766
-ARG BCI_MICRO=registry.suse.com/bci/bci-micro:16.1
-ARG BCI_MICRO_DIGEST=sha256:19585a0ead0982c591cc7d2e65f221789a9df59b00773f927e49c1475f9d5537
+# The Dependabot bci group updates these indexes together so glibc agrees.
+FROM registry.suse.com/bci/bci-micro:16.1@sha256:19585a0ead0982c591cc7d2e65f221789a9df59b00773f927e49c1475f9d5537 AS micro
+FROM registry.suse.com/bci/bci-base:16.1@sha256:ecc6c60b50fb5a18fa939de4360f0e70750abd48f2755dc64df6718761e59766 AS bci-base
 
-FROM ${BCI_MICRO}@${BCI_MICRO_DIGEST} AS micro
-
-FROM ${BCI_BASE} AS builder
+FROM bci-base AS builder
 RUN zypper --non-interactive install --no-recommends --download-as-needed \
       rustup gcc gcc-c++ cmake libclang13 zlib-devel xz-devel libzstd-devel \
-    && zypper clean --all
+    && zypper clean --all \
+    && rpm -q --qf '%{VERSION}\n' glibc > /builder-glibc-version
 ENV PATH="/root/.cargo/bin:${PATH}" \
     SQLX_OFFLINE=true
 WORKDIR /src
@@ -40,24 +38,27 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
          install -m644 crates/obsr-solv-sys/libsolv/LICENSE.BSD /out/libsolv-LICENSE.BSD; \
        fi
 
-FROM ${BCI_BASE} AS rootfs
+FROM bci-base AS rootfs
 COPY --from=micro / /target/
+COPY --from=builder /builder-glibc-version /builder-glibc-version
 RUN zypper --non-interactive install --no-recommends findutils \
     && zypper --non-interactive --installroot /target install --no-recommends \
       libgcc_s1 libz1 liblzma5 libzstd1 \
     && zypper --installroot /target clean --all \
     && printf '%s\n' 'obsr:x:10001:10001:OBSR:/nonexistent:/sbin/nologin' >> /target/etc/passwd \
     && printf '%s\n' 'obsr:x:10001:' >> /target/etc/group \
-    && find /target -type f -perm /6000 -exec chmod a-s {} +
+    && find /target -type f -perm /6000 -exec chmod a-s {} + \
+    && builder_glibc="$(cat /builder-glibc-version)" \
+    && runtime_glibc="$(rpm --root /target -q --qf '%{VERSION}\n' glibc)" \
+    && if [ "$builder_glibc" != "$runtime_glibc" ]; then \
+         printf 'glibc mismatch: builder=%s runtime=%s\n' "$builder_glibc" "$runtime_glibc" >&2; \
+         exit 1; \
+       fi
 COPY --from=licenses /out/ /target/usr/share/licenses/obsr/
 
 FROM scratch AS runtime
-ARG BCI_MICRO
-ARG BCI_MICRO_DIGEST
 LABEL org.opencontainers.image.source="https://github.com/kailiu42/obsr" \
-      org.opencontainers.image.licenses="GPL-3.0-or-later" \
-      org.opencontainers.image.base.name="${BCI_MICRO}" \
-      org.opencontainers.image.base.digest="${BCI_MICRO_DIGEST}"
+      org.opencontainers.image.licenses="GPL-3.0-or-later"
 COPY --from=rootfs /target/ /
 ENV HOME=/nonexistent PATH=/usr/bin:/bin
 USER 10001:10001

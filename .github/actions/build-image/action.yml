@@ -38,13 +38,16 @@ runs:
       run: |
         commit=$(git show -s --format='%H %cI' HEAD)
         read -r revision created <<< "$commit"
+        base_labels=$(bash deploy/container/bci-pins.sh labels)
         {
           printf 'image=obsr-%s:smoke\n' "$TARGET"
+          printf 'base_digest=%s\n' "${base_labels##*=}"
           echo 'labels<<EOF'
           printf 'org.opencontainers.image.source=%s/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY"
           printf 'org.opencontainers.image.revision=%s\n' "$revision"
           printf 'org.opencontainers.image.version=%s\n' "$VERSION"
           printf 'org.opencontainers.image.created=%s\n' "$created"
+          printf '%s\n' "$base_labels"
           echo 'EOF'
         } >> "$GITHUB_OUTPUT"
     - name: Build and load into Docker
@@ -66,7 +69,14 @@ runs:
       env:
         IMAGE: ${{ steps.metadata.outputs.image }}
         TARGET: ${{ inputs.target }}
-      run: bash deploy/container/smoke.sh docker "$IMAGE" "obsr-$TARGET"
+        BASE_DIGEST: ${{ steps.metadata.outputs.base_digest }}
+      run: |
+        bash deploy/container/smoke.sh docker "$IMAGE" "obsr-$TARGET"
+        actual=$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.base.digest" }}' "$IMAGE")
+        if [[ "$actual" != "$BASE_DIGEST" ]]; then
+          printf '::error::Base digest label: expected %s, got %s\n' "$BASE_DIGEST" "$actual"
+          exit 1
+        fi
     - name: Log in to GHCR
       if: inputs.registry-image != ''
       uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
