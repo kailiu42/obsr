@@ -1,8 +1,11 @@
 #![cfg(feature = "testing")]
 
 use obsr_db::build::history::{self, JobHistoryFilter};
-use obsr_db::build::jobs::{BuildJobRepository, JobAttempt, PgBuildJobs};
-use obsr_db::build::resolve_target;
+use obsr_db::build::jobs::{
+    BuildJobRepository, BuildJobState, FailureStage, JobAttempt, PgBuildJobs,
+};
+use obsr_db::build::{BuildError, SchedulerEpoch, resolve_target};
+use obsr_db::leader::LeaderElector;
 use obsr_db::testing::TestDb;
 use obsr_model::events::BuildFinishedV1;
 use obsr_model::types::{Attempt, BuildOutcome, JobId, MultibuildName, Prpa};
@@ -175,6 +178,150 @@ async fn import_records_history_and_event_atomically_and_preserves_counts() {
         [failure.id.get()]
     );
     drop(conn);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn unrecoverable_import_failure_records_only_failed_attempt_history_and_event() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let (prpa, shard) = seed_target(pool).await;
+    let mut conn = pool.acquire().await.expect("history reader");
+    let target = resolve_target(&mut conn, &prpa)
+        .await
+        .expect("resolve target")
+        .expect("configured target");
+    let job = seed_job(pool, target.repository_id, shard, "succeeded", 4).await;
+    let package = "pkg:flavor".parse().expect("valid package");
+    let initial_bcnt = history::next_bcnt(&mut conn, &target, &package, "1-1")
+        .await
+        .expect("initial counter");
+
+    let mut tx = pool.begin().await.expect("begin failed import");
+    PgBuildJobs
+        .mark_failed(&mut tx, job, FailureStage::Import, "invalid header")
+        .await
+        .expect("stage failed import");
+    assert_completion(pool, job.id, false).await;
+    tx.rollback().await.expect("roll back failed import");
+    let location = PgBuildJobs
+        .locate(&mut conn, job.id)
+        .await
+        .expect("locate job")
+        .expect("job exists");
+    assert_eq!(location.state, BuildJobState::Finished);
+    assert_completion(pool, job.id, false).await;
+
+    let mut tx = pool.begin().await.expect("retry failed import");
+    PgBuildJobs
+        .mark_failed(&mut tx, job, FailureStage::Import, "invalid header")
+        .await
+        .expect("settle failed import");
+    assert!(matches!(
+        PgBuildJobs
+            .mark_failed(&mut tx, job, FailureStage::Import, "duplicate")
+            .await,
+        Err(BuildError::InvalidTransition)
+    ));
+    tx.commit().await.expect("commit settlement");
+
+    let codes: Vec<String> =
+        sqlx::query_scalar("SELECT code FROM build_job_history WHERE job_id = $1")
+            .bind(job.id.get())
+            .fetch_all(pool)
+            .await
+            .expect("read import failure history");
+    assert_eq!(codes, ["failed"]);
+    let events: Vec<Value> = sqlx::query_scalar(
+        "SELECT payload FROM events WHERE kind = 'build.finished' AND payload->>'job_id' = $1::bigint::text",
+    ).bind(job.id.get()).fetch_all(pool).await.expect("read completion events");
+    let [event]: [Value; 1] = events
+        .try_into()
+        .expect("exactly one event for this attempt");
+    let event: BuildFinishedV1 = serde_json::from_value(event).expect("decode completion event");
+    assert_eq!(event.job_id, job.id);
+    assert_eq!(event.attempt, job.attempt);
+    assert_eq!(event.outcome, BuildOutcome::Failed);
+    assert!(
+        history::package_history(&mut conn, &target, &package, 10)
+            .await
+            .expect("read successful builds")
+            .is_empty()
+    );
+    assert_eq!(
+        history::next_bcnt(&mut conn, &target, &package, "1-1")
+            .await
+            .expect("counter after import failure"),
+        initial_bcnt
+    );
+    drop(conn);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn only_finished_jobs_can_record_import_failure_and_scheduling_stays_silent() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let (prpa, shard) = seed_target(pool).await;
+    let mut tx = pool.begin().await.expect("begin scheduling");
+    let target = resolve_target(&mut tx, &prpa)
+        .await
+        .expect("resolve target")
+        .expect("configured target");
+    let leader = LeaderElector::new(db.db())
+        .acquire("scheduler:x86_64", "history-test")
+        .await
+        .expect("elect scheduler")
+        .expect("become scheduler");
+    let epoch = SchedulerEpoch {
+        arch: target.arch,
+        epoch: leader.epoch(),
+    };
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id,
+             job_name, srcmd5, versrel, bcnt, buildinfo, epoch)
+         VALUES ($1, 'x86_64', 'pkg:flavor', $2, 'job',
+             '0123456789abcdef0123456789abcdef', '1-1', 1, '<buildinfo/>', $3)
+         RETURNING id",
+    )
+    .bind(target.repository_id)
+    .bind(shard)
+    .bind(epoch.epoch)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("seed scheduled job");
+    let job = JobAttempt {
+        id: JobId::new(id),
+        attempt: Attempt::new(0),
+    };
+    assert!(matches!(
+        PgBuildJobs
+            .mark_failed(&mut tx, job, FailureStage::Import, "not committed")
+            .await,
+        Err(BuildError::InvalidTransition)
+    ));
+    tx.commit().await.expect("commit only the scheduled job");
+    assert_completion(pool, job.id, false).await;
+
+    let mut tx = pool.begin().await.expect("begin scheduling failure");
+    PgBuildJobs
+        .mark_failed(
+            &mut tx,
+            job,
+            FailureStage::Scheduling(&epoch),
+            "invalid build input",
+        )
+        .await
+        .expect("settle scheduling failure");
+    let location = PgBuildJobs
+        .locate(&mut tx, job.id)
+        .await
+        .expect("locate job")
+        .expect("job exists");
+    assert_eq!(location.state, BuildJobState::Failed);
+    tx.commit().await.expect("commit scheduling failure");
+    assert_completion(pool, job.id, false).await;
+    drop(leader);
     db.close().await;
 }
 

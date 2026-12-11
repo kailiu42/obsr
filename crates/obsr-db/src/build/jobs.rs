@@ -399,6 +399,9 @@ pub trait BuildJobRepository: Sync {
     ) -> impl Future<Output = Result<(), BuildError>> + Send;
 
     /// Settles a scheduled or committed job with an unrecoverable error.
+    ///
+    /// An import failure records history and an outbox event atomically. For
+    /// transient import errors, roll back and retry rather than settling the job.
     fn mark_failed(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -869,7 +872,7 @@ impl BuildJobRepository for PgBuildJobs {
         if updated.rows_affected() == 0 {
             return Err(BuildError::InvalidTransition);
         }
-        history::record_import(&mut import, id, attempt).await?;
+        history::record_settlement(&mut import, id, attempt, history::Settlement::Imported).await?;
         import.commit().await?;
         Ok(())
     }
@@ -881,30 +884,44 @@ impl BuildJobRepository for PgBuildJobs {
         stage: FailureStage<'_>,
         reason: &str,
     ) -> Result<(), BuildError> {
+        use sqlx::Acquire as _;
+
         let (id, attempt) = job.db()?;
-        let (state, arch) = match stage {
+        match stage {
             FailureStage::Scheduling(epoch) => {
                 epoch.fence(tx, &epoch.arch).await?;
-                ("scheduled", Some(epoch.arch.as_str()))
+                fail_job(
+                    tx,
+                    id,
+                    attempt,
+                    BuildJobState::Scheduled,
+                    reason,
+                    Some(&epoch.arch),
+                )
+                .await
             }
-            FailureStage::Import => ("finished", None),
-        };
-        let updated = sqlx::query!(
-            "UPDATE build_jobs SET state = 'failed', failure_reason = $4, result = NULL,
-                 finished_at = coalesce(finished_at, clock_timestamp()), updated_at = clock_timestamp()
-             WHERE id = $1 AND attempt = $2 AND state = $3 AND ($5::text IS NULL OR arch = $5)",
-            id,
-            attempt,
-            state,
-            reason,
-            arch,
-        )
-        .execute(&mut **tx)
-        .await
-        .map_err(job_write)?;
-        (updated.rows_affected() == 1)
-            .then_some(())
-            .ok_or(BuildError::InvalidTransition)
+            FailureStage::Import => {
+                let mut import = tx.begin().await?;
+                fail_job(
+                    &mut import,
+                    id,
+                    attempt,
+                    BuildJobState::Finished,
+                    reason,
+                    None,
+                )
+                .await?;
+                history::record_settlement(
+                    &mut import,
+                    id,
+                    attempt,
+                    history::Settlement::ImportFailed,
+                )
+                .await?;
+                import.commit().await?;
+                Ok(())
+            }
+        }
     }
 
     async fn purge_terminal(
@@ -920,6 +937,32 @@ impl BuildJobRepository for PgBuildJobs {
         .await?;
         Ok(deleted.rows_affected())
     }
+}
+
+async fn fail_job(
+    connection: &mut PgConnection,
+    id: i64,
+    attempt: i32,
+    state: BuildJobState,
+    reason: &str,
+    arch: Option<&Arch>,
+) -> Result<(), BuildError> {
+    let updated = sqlx::query!(
+        "UPDATE build_jobs SET state = 'failed', failure_reason = $4, result = NULL,
+             finished_at = coalesce(finished_at, clock_timestamp()), updated_at = clock_timestamp()
+         WHERE id = $1 AND attempt = $2 AND state = $3 AND ($5::text IS NULL OR arch = $5)",
+        id,
+        attempt,
+        state.as_str(),
+        reason,
+        arch.map(Arch::as_str),
+    )
+    .execute(connection)
+    .await
+    .map_err(job_write)?;
+    (updated.rows_affected() == 1)
+        .then_some(())
+        .ok_or(BuildError::InvalidTransition)
 }
 
 /// A worker session's routing data for one build architecture.
