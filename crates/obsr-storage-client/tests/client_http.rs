@@ -30,7 +30,7 @@ const PUT_PATH: &str = "/v1/src/home:alice/pkg/file";
 const READ_PATH: &str = "/v1/src/home:alice/pkg/5d41402abc4b2a76b9719d911017c592/file";
 
 #[tokio::test]
-async fn commit_can_return_all_mismatches_beyond_the_normal_metadata_limit() {
+async fn commit_can_return_unlisted_staged_files_beyond_the_normal_metadata_limit() {
     let repo = MockServer::start().await;
     let mut shard = endpoint(100, &repo.uri());
     shard.kind = ShardKind::Repository;
@@ -38,19 +38,15 @@ async fn commit_can_return_all_mismatches_beyond_the_normal_metadata_limit() {
     let names: Vec<_> = (0..256)
         .map(|index| format!("logs/{:0>48}.log", index))
         .collect();
-    let files: Vec<_> = names
-        .iter()
-        .map(|name| CommitFile {
-            name: name.clone(),
-            size: 5,
-            md5: MD5.parse().expect("md5"),
-            sha256: SHA256.parse().expect("sha256"),
-        })
-        .collect();
     let submitted = CommitRequest {
         lease_id: LeaseId::new(91),
         outcome: BuildOutcome::Failed,
-        files,
+        files: vec![CommitFile {
+            name: "logfile".into(),
+            size: 5,
+            md5: MD5.parse().expect("md5"),
+            sha256: SHA256.parse().expect("sha256"),
+        }],
     };
     Mock::given(method("POST"))
         .and(path("/v1/jobs/45/2/commit"))
@@ -58,9 +54,7 @@ async fn commit_can_return_all_mismatches_beyond_the_normal_metadata_limit() {
         .and(body_json(json!({
             "lease_id": 91,
             "outcome": "failed",
-            "files": names.iter().map(|name| json!({
-                "name": name, "size": 5, "md5": MD5, "sha256": SHA256
-            })).collect::<Vec<_>>()
+            "files": [{"name": "logfile", "size": 5, "md5": MD5, "sha256": SHA256}]
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "status": "mismatch",
