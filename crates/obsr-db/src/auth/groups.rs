@@ -120,6 +120,27 @@ pub trait GroupRepository {
         title: &GroupTitle,
     ) -> impl Future<Output = Result<Option<Group>, GroupError>> + Send;
 
+    /// Lists mirrored groups matching a literal title prefix, in title collation order.
+    ///
+    /// Ties are broken by bytewise title order.
+    /// `None` and `Some("")` match every title. Uppercase and lowercase ASCII letters
+    /// match each other. The match is equivalent to taking
+    /// `title.as_bytes().get(..prefix.len())` and testing the slice, if it exists, against
+    /// `prefix.as_bytes()` with `eq_ignore_ascii_case`.
+    ///
+    /// Unlike upstream's unescaped `LIKE`, `%`, `_`, and `\` are literal characters.
+    /// A prefix containing NUL cannot match any stored title and returns no groups
+    /// without querying PostgreSQL. The prefix filter uses a full scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if PostgreSQL fails or a stored title is invalid.
+    fn list(
+        &self,
+        conn: &mut PgConnection,
+        prefix: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<Group>, GroupError>> + Send;
+
     /// Lists a group's members in exact login order.
     ///
     /// # Errors
@@ -231,6 +252,39 @@ impl GroupRepository for PgGroups {
         .await?
         .map(Group::try_from)
         .transpose()?)
+    }
+
+    async fn list(
+        &self,
+        conn: &mut PgConnection,
+        prefix: Option<&str>,
+    ) -> Result<Vec<Group>, GroupError> {
+        let prefix = prefix.unwrap_or_default();
+        if prefix.as_bytes().contains(&0) {
+            return Ok(Vec::new());
+        }
+        let lowercase;
+        let prefix = if prefix.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            lowercase = prefix.to_ascii_lowercase();
+            lowercase.as_str()
+        } else {
+            prefix
+        };
+
+        Ok(sqlx::query_as!(
+            GroupRow,
+            r#"
+            SELECT id, title, email FROM groups
+            WHERE starts_with(lower(title COLLATE "C"), $1)
+            ORDER BY title, title COLLATE "C"
+            "#,
+            prefix,
+        )
+        .fetch_all(conn)
+        .await?
+        .into_iter()
+        .map(Group::try_from)
+        .collect::<Result<_, _>>()?)
     }
 
     async fn members_of(

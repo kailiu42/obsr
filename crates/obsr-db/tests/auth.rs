@@ -317,3 +317,80 @@ async fn mirrored_groups_use_ci_lookup_but_only_exact_claims_grant_membership() 
     tx.commit().await.expect("commit group sync");
     fixture.close().await;
 }
+
+#[tokio::test]
+async fn mirrored_groups_list_by_literal_ascii_case_insensitive_prefix() {
+    let fixture = TestDb::start().await;
+    let mut tx = fixture
+        .db()
+        .pool()
+        .begin()
+        .await
+        .expect("begin group listing");
+    assert!(
+        PgGroups
+            .list(&mut tx, None)
+            .await
+            .expect("list empty group table")
+            .is_empty()
+    );
+
+    let beta = PgGroups
+        .sync_from_idp(
+            &mut tx,
+            &"Beta".parse().expect("valid group title"),
+            Some("beta@example.test"),
+        )
+        .await
+        .expect("mirror Beta with its contact");
+    for title in ["Zebra", "Builders", "axb", "a_b"] {
+        PgGroups
+            .sync_from_idp(&mut tx, &title.parse().expect("valid group title"), None)
+            .await
+            .expect("mirror group");
+    }
+
+    let all = PgGroups.list(&mut tx, None).await.expect("list all groups");
+    let titles: Vec<_> = all.iter().map(|group| group.title.as_str()).collect();
+    assert_eq!(titles, ["a_b", "axb", "Beta", "Builders", "Zebra"]);
+    assert_eq!(
+        PgGroups
+            .list(&mut tx, Some(""))
+            .await
+            .expect("list groups with empty prefix"),
+        all
+    );
+
+    for prefix in ["BE", "be"] {
+        let matches = PgGroups
+            .list(&mut tx, Some(prefix))
+            .await
+            .expect("list groups by ASCII case-insensitive prefix");
+        assert_eq!(
+            matches.as_slice(),
+            std::slice::from_ref(&beta),
+            "prefix {prefix:?}",
+        );
+        assert_eq!(matches[0].email.as_deref(), Some("beta@example.test"));
+    }
+
+    let matches = PgGroups
+        .list(&mut tx, Some("a_"))
+        .await
+        .expect("list groups by literal underscore");
+    let titles: Vec<_> = matches.iter().map(|group| group.title.as_str()).collect();
+    assert_eq!(titles, ["a_b"]);
+
+    for prefix in ["%", "a\\_", "be\0", "eta"] {
+        assert!(
+            PgGroups
+                .list(&mut tx, Some(prefix))
+                .await
+                .expect("list groups with nonmatching prefix")
+                .is_empty(),
+            "prefix {prefix:?} must not match"
+        );
+    }
+    tx.commit().await.expect("commit mirrored groups");
+    fixture.close().await;
+}
