@@ -9,6 +9,9 @@ use super::Duration;
 use crate::{Secret, Validate, ValidationIssues};
 
 const MAX_CACHE_TTL: Duration = Duration::from_secs(3600);
+const MINUTE: u64 = 60;
+const HOUR: u64 = 60 * MINUTE;
+const DAY: u64 = 24 * HOUR;
 
 fn cache_ttl() -> Duration {
     Duration::from_secs(60)
@@ -41,6 +44,73 @@ pub struct WebClientConfig {
     pub client_secret: Secret,
     /// OAuth scopes requested by the web client.
     pub scopes: Vec<String>,
+    /// Optional whitespace-separated session encryption keys; there is no default key.
+    ///
+    /// Use standard or URL-safe base64, with or without padding. The first key
+    /// encrypts new sessions, and the remaining keys allow decryption during
+    /// rotation. Key content is validated by the API, not the config loader:
+    /// supply at most four keys, each decoding to exactly 32 bytes.
+    #[serde(rename = "session_keys_file", alias = "session_keys")]
+    pub session_keys: Option<Secret>,
+    /// Browser session and login time limits.
+    #[serde(default)]
+    pub session: WebSessionConfig,
+}
+
+/// Time limits for browser sessions and pending OIDC logins.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct WebSessionConfig {
+    /// Maximum inactivity before a session expires (default `8h`, range `5m`–`7d`).
+    pub idle_timeout: Duration,
+    /// Absolute session lifetime (default `24h`, range `1h`–`30d`, at least `idle_timeout`).
+    pub max_lifetime: Duration,
+    /// Maximum time to complete a login (default `10m`, range `1m`–`1h`).
+    pub login_timeout: Duration,
+}
+
+impl Default for WebSessionConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout: Duration::from_secs(8 * HOUR),
+            max_lifetime: Duration::from_secs(DAY),
+            login_timeout: Duration::from_secs(10 * MINUTE),
+        }
+    }
+}
+
+impl WebSessionConfig {
+    fn validate(&self, issues: &mut ValidationIssues) {
+        if !(Duration::from_secs(5 * MINUTE)..=Duration::from_secs(7 * DAY))
+            .contains(&self.idle_timeout)
+        {
+            issues.add(
+                "oidc.web_client.session.idle_timeout",
+                "must be between 5m and 7d",
+            );
+        }
+        if !(Duration::from_secs(HOUR)..=Duration::from_secs(30 * DAY)).contains(&self.max_lifetime)
+        {
+            issues.add(
+                "oidc.web_client.session.max_lifetime",
+                "must be between 1h and 30d",
+            );
+        }
+        if self.max_lifetime < self.idle_timeout {
+            issues.add(
+                "oidc.web_client.session.max_lifetime",
+                "must not be shorter than idle_timeout",
+            );
+        }
+        if !(Duration::from_secs(MINUTE)..=Duration::from_secs(HOUR)).contains(&self.login_timeout)
+        {
+            issues.add(
+                "oidc.web_client.session.login_timeout",
+                "must be between 1m and 1h",
+            );
+        }
+    }
 }
 
 /// Claims used to map an identity provider's user to an OBSR account.
@@ -125,6 +195,18 @@ impl Validate for ApiOidcConfig {
         );
         if !(Duration::from_secs(1)..=MAX_CACHE_TTL).contains(&self.identity_cache_ttl) {
             issues.add("oidc.identity_cache_ttl", "must be between 1s and 1h");
+        }
+        if let Some(web_client) = &self.web_client {
+            if !web_client.scopes.iter().any(|scope| scope == "openid") {
+                issues.add("oidc.web_client.scopes", "must include openid");
+            }
+            if self.client_logins.contains_key(&web_client.client_id) {
+                issues.add(
+                    "oidc.web_client.client_id",
+                    "must not be a key of oidc.client_logins",
+                );
+            }
+            web_client.session.validate(issues);
         }
     }
 }

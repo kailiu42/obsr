@@ -187,6 +187,34 @@ must be positive and at most `1h`. A cached positive result expires no later
 than the token's `exp`. Revocation can take up to the configured TTL to be
 observed for cached tokens.
 
+### Web UI sessions
+
+`oidc.web_client.scopes` must include the case-sensitive `openid` scope.
+Do not use the web client's `client_id` as a key in `oidc.client_logins`.
+
+Set `oidc.web_client.session_keys_file` to a mounted file with
+whitespace-separated base64 keys (one per line is convenient). Standard and
+URL-safe base64 are accepted, with or without padding. The first key encrypts
+new sessions; it and the remaining keys can decrypt existing sessions. To
+rotate, put the new key first and keep previous keys while sessions still need
+them. Supply at most four keys, each decoding to exactly 32 bytes. The
+configuration loader reads the secret as text; validating the keys is the
+API's responsibility. The setting is optional in the configuration; there is
+no default session key. For an environment override, use
+`OBSR__OIDC__WEB_CLIENT__SESSION_KEYS_FILE` or supply the key text directly with
+`OBSR__OIDC__WEB_CLIENT__SESSION_KEYS`, not both.
+
+Set time limits under `oidc.web_client.session`. Omitted fields use their
+defaults; the ranges are inclusive.
+
+| Field | Default | Accepted range |
+| --- | --- | --- |
+| `idle_timeout` | `8h` | `5m`–`7d` |
+| `max_lifetime` | `24h` | `1h`–`30d` |
+| `login_timeout` | `10m` | `1m`–`1h` |
+
+`max_lifetime` must be at least `idle_timeout`.
+
 ## Validation and schemas
 
 ```sh

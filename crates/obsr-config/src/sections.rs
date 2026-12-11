@@ -16,7 +16,7 @@ pub use database::{DatabaseConfig, DatabaseSslMode};
 pub use log::{LogConfig, LogFormat};
 pub use oidc::{
     ApiOidcConfig, ClaimsConfig, DispatcherOidcConfig, GlobalRolesConfig, IntrospectionConfig,
-    WebClientConfig,
+    WebClientConfig, WebSessionConfig,
 };
 pub use probes::ProbesConfig;
 pub use public::{DomainMode, PublicConfig};

@@ -22,26 +22,26 @@ fn mount_secrets(document: &mut Value, mount: &Path) {
     match document {
         Value::Object(fields) => {
             for (key, value) in fields {
-                if matches!(
-                    key.as_str(),
-                    "password_file" | "client_secret_file" | "kek_file"
-                ) {
-                    let placeholder = value.as_str().expect("sample secret path must be a string");
-                    let name = Path::new(placeholder)
-                        .file_name()
-                        .expect("sample secret path must name a file");
-                    let path = mount.join(name);
-                    fs::write(&path, b"sample-test-only\n").unwrap_or_else(|err| {
-                        panic!("write mounted secret {}: {err}", path.display())
-                    });
-                    *value = Value::String(
-                        path.into_os_string()
-                            .into_string()
-                            .expect("test mount path must be UTF-8"),
-                    );
-                } else {
-                    mount_secrets(value, mount);
-                }
+                let contents: &[u8] = match key.as_str() {
+                    "password_file" | "client_secret_file" | "kek_file" => b"sample-test-only\n",
+                    "session_keys_file" => b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n",
+                    _ => {
+                        mount_secrets(value, mount);
+                        continue;
+                    }
+                };
+                let placeholder = value.as_str().expect("sample secret path must be a string");
+                let name = Path::new(placeholder)
+                    .file_name()
+                    .expect("sample secret path must name a file");
+                let path = mount.join(name);
+                fs::write(&path, contents)
+                    .unwrap_or_else(|err| panic!("write mounted secret {}: {err}", path.display()));
+                *value = Value::String(
+                    path.into_os_string()
+                        .into_string()
+                        .expect("test mount path must be UTF-8"),
+                );
             }
         }
         Value::Array(items) => {

@@ -38,6 +38,12 @@ oidc:
 
 const INTROSPECTION: &str = "  introspection:\n    client_id: obsr-introspection\n";
 
+const WEB_CLIENT: &str = concat!(
+    "  web_client:\n",
+    "    client_id: test-web-client\n",
+    "    client_secret_file: /run/secrets/obsr/test-client-secret\n",
+);
+
 const DISPATCHER: &str = "  roles_claim: roles\ndispatcher:\n  listen: 0.0.0.0:9101\n";
 
 const SINGLE: &str = "\
@@ -251,6 +257,141 @@ fn api_identity_cache_ttl_has_inclusive_bounds() {
             Duration::from_secs(seconds),
             "{input}"
         );
+    }
+}
+
+#[test]
+fn web_session_defaults_apply_to_missing_blocks_and_fields_without_a_default_key() {
+    for (session, idle_seconds) in [("", 8 * 3600), ("    session: {idle_timeout: 2h}\n", 7200)] {
+        let (_file, mut options) = write_config(&format!(
+            "{DATABASE}{REDIS}{SINGLE}{OIDC}{WEB_CLIENT}    scopes: [openid]\n{session}"
+        ));
+        options.env = EnvSource::Vars(vec![(
+            "OBSR__OIDC__WEB_CLIENT__CLIENT_SECRET".into(),
+            "test-secret".into(),
+        )]);
+        let config = load::<ApiConfig>(&options).expect("load Web UI client with session defaults");
+        let web_client = config.oidc.web_client.expect("configured Web UI client");
+        assert!(web_client.session_keys.is_none());
+        assert_eq!(
+            [
+                web_client.session.idle_timeout,
+                web_client.session.max_lifetime,
+                web_client.session.login_timeout,
+            ]
+            .map(|duration| duration.as_std()),
+            [idle_seconds, 24 * 3600, 10 * 60].map(Duration::from_secs),
+            "{session:?}"
+        );
+    }
+}
+
+#[test]
+fn web_session_time_limits_are_inclusive_and_allow_equal_lifetimes() {
+    let base = format!("{DATABASE}{REDIS}{SINGLE}{OIDC}{WEB_CLIENT}    scopes: [openid]\n");
+    for session in [
+        "idle_timeout: 5m, max_lifetime: 1h, login_timeout: 1m",
+        "idle_timeout: 7d, max_lifetime: 30d, login_timeout: 1h",
+        "idle_timeout: 7d, max_lifetime: 7d",
+    ] {
+        let yaml = format!("{base}    session: {{{session}}}\n");
+        check_yaml(Component::Api, &yaml)
+            .unwrap_or_else(|error| panic!("rejects valid session {session}: {error}"));
+    }
+}
+
+#[test]
+fn web_session_rejects_out_of_range_time_limits_and_short_max_lifetime() {
+    let base = format!("{DATABASE}{REDIS}{SINGLE}{OIDC}{WEB_CLIENT}    scopes: [openid]\n");
+    for (field, before, after, companion, reason) in [
+        (
+            "idle_timeout",
+            "4m",
+            "8d",
+            ", max_lifetime: 30d",
+            "must be between 5m and 7d",
+        ),
+        (
+            "max_lifetime",
+            "59m",
+            "31d",
+            ", idle_timeout: 5m",
+            "must be between 1h and 30d",
+        ),
+        (
+            "login_timeout",
+            "59s",
+            "61m",
+            "",
+            "must be between 1m and 1h",
+        ),
+    ] {
+        for value in [before, after] {
+            let yaml = format!("{base}    session: {{{field}: {value}{companion}}}\n");
+            let error = check_yaml(Component::Api, &yaml)
+                .expect_err("out-of-range session duration must be rejected");
+            let [issue] = error.issues() else {
+                panic!("expected one issue for {field}: {value}, got: {error}");
+            };
+            assert_eq!(issue.path(), format!("oidc.web_client.session.{field}"));
+            assert_eq!(issue.reason(), reason);
+        }
+    }
+
+    let yaml = format!("{base}    session: {{idle_timeout: 2h, max_lifetime: 1h}}\n");
+    let error = check_yaml(Component::Api, &yaml).expect_err("max lifetime is below idle timeout");
+    let [issue] = error.issues() else {
+        panic!("expected one issue for reversed lifetimes, got: {error}");
+    };
+    assert_eq!(issue.path(), "oidc.web_client.session.max_lifetime");
+    assert_eq!(issue.reason(), "must not be shorter than idle_timeout");
+}
+
+#[test]
+fn web_session_rejects_unknown_nested_fields() {
+    let yaml = format!(
+        "{DATABASE}{REDIS}{SINGLE}{OIDC}{WEB_CLIENT}    scopes: [openid]\n    session: {{unknown: 1h}}\n"
+    );
+    let error = assert_failure(
+        check_yaml(Component::Api, &yaml),
+        "oidc.web_client.session.unknown",
+    );
+    assert_eq!(error.issues()[0].reason(), "unknown field");
+}
+
+#[test]
+fn web_client_requires_the_case_sensitive_openid_scope() {
+    let base = format!("{DATABASE}{REDIS}{SINGLE}{OIDC}{WEB_CLIENT}");
+    for scopes in ["[profile]", "[OpenID]"] {
+        let yaml = format!("{base}    scopes: {scopes}\n");
+        let error = check_yaml(Component::Api, &yaml).expect_err("missing openid scope");
+        assert_eq!(error.issues()[0].path(), "oidc.web_client.scopes");
+        assert_eq!(error.issues()[0].reason(), "must include openid");
+    }
+    check_yaml(Component::Api, &format!("{base}    scopes: [openid]\n"))
+        .expect("openid is sufficient");
+}
+
+#[test]
+fn web_client_cannot_also_be_mapped_to_an_obsr_login() {
+    for client in ["test-web-client", "unrelated-ci"] {
+        let yaml = format!(
+            "{DATABASE}{REDIS}{SINGLE}{OIDC}  client_logins: {{{client}: ci}}\n\
+             {WEB_CLIENT}    scopes: [openid]\n"
+        );
+        let result = check_yaml(Component::Api, &yaml);
+        if client == "test-web-client" {
+            let error = result.expect_err("Web UI client ID must not map to a service login");
+            assert_eq!(error.issues()[0].path(), "oidc.web_client.client_id");
+            assert_eq!(
+                error.issues()[0].reason(),
+                "must not be a key of oidc.client_logins"
+            );
+            assert!(!error.to_string().contains(client), "{error}");
+            assert!(!format!("{error:?}").contains(client), "{error:?}");
+        } else {
+            result.expect("a different client may map to an OBSR login");
+        }
     }
 }
 

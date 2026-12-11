@@ -54,3 +54,8 @@ oidc:
     client_id: obsr-web
     client_secret_file: /run/secrets/obsr/web-client-secret
     scopes: [openid, profile]
+    session_keys_file: /run/secrets/obsr/web-session-keys
+    session:
+      idle_timeout: "8h"
+      max_lifetime: "24h"
+      login_timeout: "10m"

@@ -542,6 +542,26 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "session": {
+          "$ref": "#/$defs/WebSessionConfig",
+          "default": {
+            "idle_timeout": "8h",
+            "login_timeout": "10m",
+            "max_lifetime": "1day"
+          },
+          "description": "Browser session and login time limits."
+        },
+        "session_keys_file": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Secret"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional whitespace-separated session encryption keys; there is no default key.\n\nUse standard or URL-safe base64, with or without padding. The first key\nencrypts new sessions, and the remaining keys allow decryption during\nrotation. Key content is validated by the API, not the config loader:\nsupply at most four keys, each decoding to exactly 32 bytes."
         }
       },
       "required": [
@@ -549,6 +569,28 @@
         "client_secret_file",
         "scopes"
       ],
+      "type": "object"
+    },
+    "WebSessionConfig": {
+      "additionalProperties": false,
+      "description": "Time limits for browser sessions and pending OIDC logins.",
+      "properties": {
+        "idle_timeout": {
+          "$ref": "#/$defs/Duration",
+          "default": "8h",
+          "description": "Maximum inactivity before a session expires (default `8h`, range `5m`–`7d`)."
+        },
+        "login_timeout": {
+          "$ref": "#/$defs/Duration",
+          "default": "10m",
+          "description": "Maximum time to complete a login (default `10m`, range `1m`–`1h`)."
+        },
+        "max_lifetime": {
+          "$ref": "#/$defs/Duration",
+          "default": "1day",
+          "description": "Absolute session lifetime (default `24h`, range `1h`–`30d`, at least `idle_timeout`)."
+        }
+      },
       "type": "object"
     }
   },

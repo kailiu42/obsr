@@ -79,6 +79,23 @@ async fn login_uses_the_binding_not_the_preferred_name() {
     assert_eq!(refreshed.login, login);
     assert_eq!(refreshed.realname.as_deref(), Some("Refreshed"));
     assert_eq!(refreshed.email.as_deref(), Some("user@EXAMPLE.test"));
+    let by_login = PgUsers
+        .get_by_login(&mut tx, &login)
+        .await
+        .expect("read the refreshed profile by login");
+    let by_id = PgUsers
+        .get_by_id(&mut tx, account.id)
+        .await
+        .expect("read the refreshed profile by ID");
+    assert_eq!(by_id.as_ref(), Some(&refreshed));
+    assert_eq!(by_id, by_login);
+    assert!(
+        PgUsers
+            .get_by_id(&mut tx, i64::MAX)
+            .await
+            .expect("look up an unassigned ID")
+            .is_none()
+    );
     assert_eq!(
         PgUsers
             .find_by_email(&mut tx, "User@Example.test")
@@ -204,12 +221,19 @@ async fn admin_binding_suspension_and_global_roles_remain_local() {
         .expect("resolve the explicitly bound account");
     assert_eq!(authenticated.id, account_id);
     assert!(authenticated.suspended_at.is_some());
+    assert_eq!(
+        PgUsers
+            .get_by_id(&mut tx, account_id)
+            .await
+            .expect("look up the suspended account"),
+        Some(authenticated),
+    );
     PgUsers
         .set_suspended(&mut tx, account_id, Suspension::Lift)
         .await
         .expect("lift suspension");
     let active = PgUsers
-        .get_by_login(&mut tx, &login)
+        .get_by_id(&mut tx, account_id)
         .await
         .expect("read restored account")
         .expect("account still exists");
