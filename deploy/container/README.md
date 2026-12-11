@@ -37,7 +37,24 @@ deploy/kind/obsr-kind.sh image-smoke "ghcr.io/kailiu42/obsr-admin:$tag"
   credentials at `/etc/obsr/secrets/<name>/<key>`, and CA bundles at
   `/etc/obsr/ca/ca.crt`. None are baked into the image.
 - Software licenses and third-party notices are in `/usr/share/licenses/obsr`.
-  Update the pinned `bci-base` and `bci-micro` indexes together.
+- Dependabot groups `bci-base` and `bci-micro` digest updates for the
+  current tag in one PR. Review both pins; if only one index was rebuilt,
+  the other digest stays unchanged. The image build rejects different
+  glibc versions in the builder and runtime rootfs.
+- CI adds the OCI `org.opencontainers.image.base.name` and `base.digest`
+  labels from the `bci-micro` pin. Plain local builds omit these labels.
+
+The weekly Base images workflow reports stale pins. If a refresh PR is
+missing, look up both current indexes and update the two `FROM` pins in
+`deploy/container/Containerfile` in the same PR:
+
+```sh
+for name in bci-base bci-micro; do
+  docker buildx imagetools inspect "registry.suse.com/bci/$name:16.1"
+done
+bash deploy/container/bci-pins.sh labels
+bash deploy/container/bci-pins.sh freshness 14
+```
 
 To add an image, include its binary in the build and add a final target named
 after the binary suffix. Add the target to the image workflow and smoke-test it.
