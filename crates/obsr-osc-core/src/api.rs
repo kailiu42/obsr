@@ -324,11 +324,15 @@ impl ApiClient {
         request_headers
             .entry(ACCEPT)
             .or_insert(HeaderValue::from_static("application/xml"));
-        if method == Method::PUT || (method == Method::POST && !matches!(body, RequestBody::Empty))
-        {
+        if method == Method::PUT || method == Method::POST {
+            let content_type = if method == Method::POST && matches!(body, RequestBody::Empty) {
+                "application/x-www-form-urlencoded"
+            } else {
+                "application/xml; charset=utf-8"
+            };
             request_headers
                 .entry(CONTENT_TYPE)
-                .or_insert(HeaderValue::from_static("application/xml; charset=utf-8"));
+                .or_insert(HeaderValue::from_static(content_type));
         }
         if let Some(value) = request_headers.get_mut(AUTHORIZATION) {
             value.set_sensitive(true);
