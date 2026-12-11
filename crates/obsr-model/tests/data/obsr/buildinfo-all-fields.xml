@@ -1,0 +1,72 @@
+<buildinfo project="Example:Update" repository="target" package="example:flavor" releasename="example" srcserver="https://source.example.invalid" reposerver="https://repo.example.invalid" downloadurl="https://download.example.invalid">
+  <job>Example:Update::target::example:flavor-0123456789abcdef0123456789abcdef</job>
+  <arch>aarch64</arch>
+  <hostarch>x86_64</hostarch>
+  <crossarch>x86_64</crossarch>
+  <error>an example diagnostic</error>
+  <srcmd5>0123456789abcdef0123456789abcdef01234567</srcmd5>
+  <verifymd5>0123456789abcdef0123456789abcdef01234567</verifymd5>
+  <rev>0123456789abcdef0123456789abcdef01234567</rev>
+  <vcs>https://git.example.invalid/example#main</vcs>
+  <disturl>obs://example/Example:Update/target/example</disturl>
+  <reason>source change</reason>
+  <needed>2</needed>
+  <revtime>1700000000</revtime>
+  <readytime>1700000001</readytime>
+  <buildtime>1700000002</buildtime>
+  <specfile>example.spec</specfile>
+  <file>example.spec</file>
+  <versrel>1.4.0-rc2</versrel>
+  <bcnt>1</bcnt>
+  <release>rc2.1</release>
+  <config>Release: &lt;CI_CNT&gt;.&lt;B_CNT&gt;</config>
+  <debuginfo>0</debuginfo>
+  <ccache>sccache</ccache>
+  <constraintsmd5>0123456789abcdef0123456789abcdef</constraintsmd5>
+  <prjconfconstraint>hardware:processors 4</prjconfconstraint>
+  <prjconfconstraint>hardware:memory:size unit=G 2</prjconfconstraint>
+  <constraint>linux:flavor default</constraint>
+  <subpack>example</subpack>
+  <imagetype>product</imagetype>
+  <nodbgpkgs>1</nodbgpkgs>
+  <nosrcpkgs>0</nosrcpkgs>
+  <genmetaalgo>sha256</genmetaalgo>
+  <forcebinaryidmeta>1</forcebinaryidmeta>
+  <logidlelimit>3600</logidlelimit>
+  <logsizelimit>4294967297</logsizelimit>
+  <genbuildreqs>0123456789abcdef0123456789abcdef</genbuildreqs>
+  <nouseforbuild>1</nouseforbuild>
+  <obsgendiff project="Example:Release" repository="stable"/>
+  <dep>rpm &gt;= 4</dep>
+  <bdep name="example-lib" preinstall="1" vminstall="0" cbpreinstall="1" cbinstall="1" runscripts="1" notmeta="1" noinstall="0" installonly="1" sysroot="1" epoch="2" version="1.4.0" release="rc2.1" arch="x86_64" hdrmd5="0123456789abcdef0123456789abcdef" project="Example:Release" repository="stable" repoarch="aarch64" binary="example-lib-1.4.0-rc2.1.x86_64.rpm" package="example:lib" srcmd5="0123456789abcdef0123456789abcdef01234567" annotation="&lt;binannotation/&gt;"/>
+  <bdep name="sources.tar" version="" repoarch="src" project="Example:Release" package="example" srcmd5="0123456789abcdef0123456789abcdef"/>
+  <pdep>rpm</pdep>
+  <path project="Example:Release" repository="stable" server="https://repo.example.invalid" url="https://download.example.invalid/Example:Release/stable/"/>
+  <syspath project="Example:Host" repository="host" server="https://repo.example.invalid" url="https://download.example.invalid/Example:Host/host/"/>
+  <containerpath project="_obsrepositories" repository=""/>
+  <containerannotation>&lt;binannotation/&gt;</containerannotation>
+  <expanddebug>=== build expansion</expanddebug>
+  <followupfile>example-stage2.spec</followupfile>
+  <followupsteps>2</followupsteps>
+  <masterdispatched>0123456789abcdef0123456789abcdef</masterdispatched>
+  <nounchanged>0</nounchanged>
+  <module>example:1</module>
+  <modularity_package>modules</modularity_package>
+  <modularity_srcmd5>0123456789abcdef0123456789abcdef</modularity_srcmd5>
+  <modularity_macros>%_module_build 1</modularity_macros>
+  <modularity_label>example:1</modularity_label>
+  <modularity_platform>platform:example</modularity_platform>
+  <modularity_meta>module metadata</modularity_meta>
+  <modularity_yaml>document: modulemd</modularity_yaml>
+  <slsaprovenance>1</slsaprovenance>
+  <slsadownloadurl>https://download.example.invalid/_slsa</slsadownloadurl>
+  <slsabuilder>obs://example</slsabuilder>
+  <signflavor>example</signflavor>
+  <reprorepoid>target_reproduciblecheck</reprorepoid>
+  <reprojobid>0123456789abcdef0123456789abcdef</reprojobid>
+  <preinstallimage project="Example:Release" repository="stable" repoarch="x86_64" package="preinstallimage-base" filename="_preinstallimage.0123456789abcdef0123456789abcdef" hdrmd5="0123456789abcdef0123456789abcdef">
+    <binary>rpm</binary>
+    <binary>filesystem</binary>
+    <url>https://download.example.invalid/Example:Release/stable/</url>
+  </preinstallimage>
+</buildinfo>

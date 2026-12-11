@@ -1,0 +1,7 @@
+{
+  "project": "home:alice",
+  "package": "hello:extra",
+  "repository": "Factory",
+  "arch": "x86_64",
+  "code": "failed"
+}

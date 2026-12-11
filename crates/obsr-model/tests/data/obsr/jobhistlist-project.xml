@@ -1,0 +1,4 @@
+<jobhistlist>
+  <jobhist repository="standard" arch="aarch64" package="hammer:tests" rev="1" srcmd5="d41d8cd98f00b204e9800998ecf8427e" versrel="1.0-1" bcnt="1" readytime="1741880605" starttime="1741880615" endtime="1741880700" code="unchanged" workerid="builder:2" hostarch="x86_64" reason="new build"/>
+  <jobhist repository="standard" arch="x86_64" package="hammer" rev="" srcmd5="d41d8cd98f00b204e9800998ecf8427e" versrel="" bcnt="" readytime="1741880740" starttime="1741880745" endtime="1741880765" code="succeeded" uri="http://builder.example.org:4201" workerid="builder:2" hostarch="x86_64" reason="source change"/>
+</jobhistlist>

@@ -1,0 +1,21 @@
+<collection matches="3">
+  <person>
+    <login>cinderella</login>
+    <email>cindy@example.com</email>
+    <realname>Cinderella</realname>
+    <state>confirmed</state>
+    <globalrole>Admin</globalrole>
+    <watchlist>
+      <project name="ASCIIParadize"/>
+      <project name="crashtest"/>
+      <package name="emacs" project="Editors"/>
+      <request number="123456789"/>
+    </watchlist>
+  </person>
+  <person>
+    <login>Iggy</login>
+    <email>Iggy@pop.org</email>
+    <realname>Iggy Pop</realname>
+    <state>confirmed</state>
+  </person>
+</collection>

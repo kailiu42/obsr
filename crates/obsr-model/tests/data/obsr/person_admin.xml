@@ -1,0 +1,7 @@
+<person>
+  <login>king</login>
+  <email>king@example.com</email>
+  <state>confirmed</state>
+  <globalrole>Admin</globalrole>
+  <ignore_auth_services>false</ignore_auth_services>
+</person>
