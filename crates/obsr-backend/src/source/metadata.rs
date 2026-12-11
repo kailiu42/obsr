@@ -1,0 +1,283 @@
+use obsr_db::events::{self, NewEvent};
+use obsr_db::pool::Db;
+use obsr_db::source::Visibility;
+use obsr_db::source::packages::{Package, PackageMetaSpec, PackageRepository, PgPackages};
+use obsr_db::source::prjconf::{
+    NewProjectConfig, PgProjectConfigs, ProjectConfigRepository, ProjectConfigRevision,
+};
+use obsr_db::source::projects::{PgProjects, Project, ProjectMetaSpec, ProjectRepository};
+use obsr_model::events::{
+    EventPayload, ProjectChange, ProjectChangedV1, SourceChange, SourceChangedV1,
+};
+use obsr_model::types::{PackageName, ProjectName, Rev};
+use sqlx::PgConnection;
+
+use super::SourceServiceError;
+
+pub(super) async fn project(
+    conn: &mut PgConnection,
+    name: &ProjectName,
+) -> Result<Project, SourceServiceError> {
+    PgProjects
+        .get_by_name(conn, name)
+        .await?
+        .ok_or_else(|| SourceServiceError::unknown_project(name))
+}
+
+pub(super) async fn package(
+    conn: &mut PgConnection,
+    project_id: i64,
+    name: &PackageName,
+) -> Result<Package, SourceServiceError> {
+    if let Some(package) = PgPackages.get_by_name(conn, project_id, name).await? {
+        return Ok(package);
+    }
+    if !PgProjects
+        .load_meta(conn, project_id)
+        .await?
+        .links
+        .is_empty()
+    {
+        return Err(SourceServiceError::unsupported("following project links"));
+    }
+    Err(SourceServiceError::unknown_package(name))
+}
+
+pub(super) async fn list_projects(
+    db: &Db,
+    visibility: Visibility,
+) -> Result<Vec<Project>, SourceServiceError> {
+    let mut conn = db.pool().acquire().await?;
+    Ok(PgProjects.list(&mut conn, visibility).await?)
+}
+
+pub(super) async fn create_project(
+    db: &Db,
+    name: &ProjectName,
+    spec: &ProjectMetaSpec,
+) -> Result<Project, SourceServiceError> {
+    let mut tx = db.pool().begin().await?;
+    let project = PgProjects.create(&mut tx, name).await?;
+    PgProjects.replace_meta(&mut tx, project.id, spec).await?;
+    emit(
+        &mut tx,
+        &ProjectChangedV1::new(name.clone(), ProjectChange::Created),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(project)
+}
+
+pub(super) async fn project_meta(
+    db: &Db,
+    name: &ProjectName,
+) -> Result<ProjectMetaSpec, SourceServiceError> {
+    let mut tx = db
+        .pool()
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let project = project(&mut tx, name).await?;
+    let spec = PgProjects.load_meta(&mut tx, project.id).await?;
+    tx.commit().await?;
+    Ok(spec)
+}
+
+pub(super) async fn put_project_meta(
+    db: &Db,
+    name: &ProjectName,
+    spec: &ProjectMetaSpec,
+) -> Result<(), SourceServiceError> {
+    let mut tx = db.pool().begin().await?;
+    let project = project(&mut tx, name).await?;
+    PgProjects.replace_meta(&mut tx, project.id, spec).await?;
+    emit(
+        &mut tx,
+        &ProjectChangedV1::new(name.clone(), ProjectChange::Meta),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) async fn project_config(
+    db: &Db,
+    name: &ProjectName,
+    rev: Option<Rev>,
+) -> Result<Option<ProjectConfigRevision>, SourceServiceError> {
+    let mut conn = db.pool().acquire().await?;
+    let project = project(&mut conn, name).await?;
+    Ok(PgProjectConfigs.get(&mut conn, project.id, rev).await?)
+}
+
+pub(super) async fn put_project_config(
+    db: &Db,
+    name: &ProjectName,
+    config: NewProjectConfig<'_>,
+) -> Result<ProjectConfigRevision, SourceServiceError> {
+    let mut tx = db.pool().begin().await?;
+    let project = project(&mut tx, name).await?;
+    let revision = PgProjectConfigs.commit(&mut tx, project.id, config).await?;
+    emit(
+        &mut tx,
+        &ProjectChangedV1::new(name.clone(), ProjectChange::Config),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(revision)
+}
+
+pub(super) async fn delete_project(db: &Db, name: &ProjectName) -> Result<(), SourceServiceError> {
+    let mut tx = db.pool().begin().await?;
+    let project = project(&mut tx, name).await?;
+    PgProjects.soft_delete(&mut tx, project.id).await?;
+    emit(
+        &mut tx,
+        &ProjectChangedV1::new(name.clone(), ProjectChange::Deleted),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) async fn undelete_project(
+    db: &Db,
+    name: &ProjectName,
+) -> Result<(), SourceServiceError> {
+    let mut tx = db.pool().begin().await?;
+    let archived = PgProjects
+        .list(&mut tx, Visibility::IncludeDeleted)
+        .await?
+        .into_iter()
+        .filter(|row| row.name == *name && row.deleted_at.is_some())
+        .max_by_key(|row| (row.deleted_at, row.id))
+        .ok_or_else(|| SourceServiceError::unknown_project(name))?;
+    PgProjects.undelete(&mut tx, archived.id).await?;
+    emit(
+        &mut tx,
+        &ProjectChangedV1::new(name.clone(), ProjectChange::Created),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) async fn list_packages(
+    db: &Db,
+    project_name: &ProjectName,
+    visibility: Visibility,
+) -> Result<Vec<Package>, SourceServiceError> {
+    let mut conn = db.pool().acquire().await?;
+    let project = project(&mut conn, project_name).await?;
+    Ok(PgPackages.list(&mut conn, project.id, visibility).await?)
+}
+
+pub(super) async fn create_package(
+    db: &Db,
+    project_name: &ProjectName,
+    name: &PackageName,
+    spec: &PackageMetaSpec,
+) -> Result<Package, SourceServiceError> {
+    let mut tx = db.pool().begin().await?;
+    let project = project(&mut tx, project_name).await?;
+    let package = PgPackages.create(&mut tx, project.id, name).await?;
+    PgPackages.replace_meta(&mut tx, package.id, spec).await?;
+    emit_package(&mut tx, project_name, name, SourceChange::Meta).await?;
+    tx.commit().await?;
+    Ok(package)
+}
+
+pub(super) async fn package_meta(
+    db: &Db,
+    project_name: &ProjectName,
+    name: &PackageName,
+) -> Result<PackageMetaSpec, SourceServiceError> {
+    let mut tx = db
+        .pool()
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let project = project(&mut tx, project_name).await?;
+    let package = package(&mut tx, project.id, name).await?;
+    let spec = PgPackages.load_meta(&mut tx, package.id).await?;
+    tx.commit().await?;
+    Ok(spec)
+}
+
+pub(super) async fn put_package_meta(
+    db: &Db,
+    project_name: &ProjectName,
+    name: &PackageName,
+    spec: &PackageMetaSpec,
+) -> Result<(), SourceServiceError> {
+    let mut tx = db.pool().begin().await?;
+    let project = project(&mut tx, project_name).await?;
+    let package = package(&mut tx, project.id, name).await?;
+    PgPackages.replace_meta(&mut tx, package.id, spec).await?;
+    emit_package(&mut tx, project_name, name, SourceChange::Meta).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) async fn delete_package(
+    db: &Db,
+    project_name: &ProjectName,
+    name: &PackageName,
+) -> Result<(), SourceServiceError> {
+    let mut tx = db.pool().begin().await?;
+    let project = project(&mut tx, project_name).await?;
+    let package = package(&mut tx, project.id, name).await?;
+    PgPackages.soft_delete(&mut tx, package.id).await?;
+    emit_package(&mut tx, project_name, name, SourceChange::Deleted).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) async fn undelete_package(
+    db: &Db,
+    project_name: &ProjectName,
+    name: &PackageName,
+) -> Result<(), SourceServiceError> {
+    let mut tx = db.pool().begin().await?;
+    let project = project(&mut tx, project_name).await?;
+    let archived = PgPackages
+        .list(&mut tx, project.id, Visibility::IncludeDeleted)
+        .await?
+        .into_iter()
+        .filter(|row| row.name == *name && row.deleted_at.is_some())
+        .max_by_key(|row| (row.deleted_at, row.id))
+        .ok_or_else(|| SourceServiceError::unknown_package(name))?;
+    PgPackages.undelete(&mut tx, archived.id).await?;
+    emit_package(&mut tx, project_name, name, SourceChange::Deleted).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn emit_package(
+    conn: &mut PgConnection,
+    project: &ProjectName,
+    package: &PackageName,
+    change: SourceChange,
+) -> Result<(), SourceServiceError> {
+    emit(
+        conn,
+        &SourceChangedV1::new(project.clone(), package.clone(), change),
+    )
+    .await
+}
+
+async fn emit<T: EventPayload>(
+    conn: &mut PgConnection,
+    event: &T,
+) -> Result<(), SourceServiceError> {
+    let payload = serde_json::to_value(event).map_err(SourceServiceError::internal)?;
+    let version = i16::try_from(T::VERSION).map_err(SourceServiceError::internal)?;
+    events::append(
+        conn,
+        &NewEvent {
+            kind: T::TYPE,
+            version,
+            payload: &payload,
+        },
+    )
+    .await?;
+    Ok(())
+}

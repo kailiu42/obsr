@@ -15,6 +15,10 @@ pub const SHARD_PATH: &str = "/v1/shard";
 pub const SOURCE_PUT_PATH: &str = "/v1/src/{project}/{package}/{name}";
 /// Service-side source blob download or metadata lookup.
 pub const SOURCE_READ_PATH: &str = "/v1/src/{project}/{package}/{md5}/{name}";
+/// Service-side source commit and upload revision operations.
+pub const SOURCE_COMMIT_PATH: &str = "/v1/package/{project}/{package}/commit";
+/// Service-side source link expansion.
+pub const SOURCE_EXPAND_PATH: &str = "/v1/package/{project}/{package}/expand";
 /// Capability-authenticated source input access.
 pub const WORKER_SOURCE_READ_PATH: &str = "/v1/worker/src/{project}/{package}/{srcmd5}/{name}";
 /// Worker-facing resumable upload of one result file.
@@ -107,6 +111,50 @@ pub fn source_read_url(
             package.as_str(),
             md5.as_str(),
             name.as_str(),
+        ],
+    )
+}
+
+/// Appends the package commit route to a service endpoint.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn source_commit_url(
+    base: &Url,
+    project: &ProjectName,
+    package: &PackageName,
+) -> Result<Url, RouteError> {
+    append(
+        base,
+        [
+            "v1",
+            "package",
+            project.as_str(),
+            package.as_str(),
+            "commit",
+        ],
+    )
+}
+
+/// Appends the package expansion route to a service endpoint.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn source_expand_url(
+    base: &Url,
+    project: &ProjectName,
+    package: &PackageName,
+) -> Result<Url, RouteError> {
+    append(
+        base,
+        [
+            "v1",
+            "package",
+            project.as_str(),
+            package.as_str(),
+            "expand",
         ],
     )
 }

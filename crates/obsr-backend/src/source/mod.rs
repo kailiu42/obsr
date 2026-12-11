@@ -1,0 +1,415 @@
+//! Source operations used by the public API after authorizing the caller.
+
+mod error;
+mod listing;
+mod metadata;
+mod service;
+
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+
+use bytes::Bytes;
+use futures_util::Stream;
+use obsr_db::source::Visibility;
+use obsr_db::source::packages::{Package, PackageMetaSpec};
+use obsr_db::source::prjconf::{NewProjectConfig, ProjectConfigRevision};
+use obsr_db::source::projects::{Project, ProjectMetaSpec};
+use obsr_model::types::{
+    FileName, LinkRev, Login, Md5, PackageName, ProjectName, Rev, RevSpec, Sha256,
+};
+use obsr_model::xml::{Directory, RevisionList};
+
+pub use error::{SourceErrorKind, SourceServiceError};
+pub use service::BackendSourceService;
+
+/// One source operation, borrowing its arguments until completion.
+pub type SourceFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, SourceServiceError>> + Send + 'a>>;
+
+/// An owned byte stream for source uploads and downloads.
+pub type SourceStream = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
+
+/// A single requested interval of a source file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteRange {
+    /// Both bounds are zero-based and inclusive.
+    Inclusive {
+        /// Index of the first byte.
+        start: u64,
+        /// Index of the last byte.
+        end: u64,
+    },
+    /// All bytes starting at the given index.
+    From(u64),
+    /// The given number of bytes from the end of the file.
+    Suffix(u64),
+}
+
+impl ByteRange {
+    fn wire(self) -> obsr_storage_client::v1::ByteRange {
+        use obsr_storage_client::v1::ByteRange as Wire;
+        match self {
+            Self::Inclusive { start, end } => Wire::Inclusive { start, end },
+            Self::From(start) => Wire::From(start),
+            Self::Suffix(length) => Wire::Suffix(length),
+        }
+    }
+}
+
+/// The selected interval, or the file length if it did not satisfy a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentRange {
+    /// A successfully selected interval.
+    Satisfied {
+        /// Zero-based first byte.
+        start: u64,
+        /// Zero-based last byte, inclusive.
+        end: u64,
+        /// Length of the file before slicing.
+        complete_length: u64,
+    },
+    /// None of the requested bytes exist.
+    Unsatisfied {
+        /// Length of the complete file.
+        complete_length: u64,
+    },
+}
+
+impl ContentRange {
+    fn from_wire(range: obsr_storage_client::v1::ContentRange) -> Self {
+        use obsr_storage_client::v1::ContentRange as WireRange;
+        match range {
+            WireRange::Satisfied {
+                start,
+                end,
+                complete_length,
+            } => Self::Satisfied {
+                start,
+                end,
+                complete_length,
+            },
+            WireRange::Unsatisfied { complete_length } => Self::Unsatisfied { complete_length },
+        }
+    }
+}
+
+impl fmt::Display for ContentRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Satisfied {
+                start,
+                end,
+                complete_length,
+            } => {
+                write!(f, "bytes {start}-{end}/{complete_length}")
+            }
+            Self::Unsatisfied { complete_length } => write!(f, "bytes */{complete_length}"),
+        }
+    }
+}
+
+/// Recognized source options whose behavior is deferred.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeferredOptions {
+    /// Retain the `_link` while checking in expanded files.
+    pub keeplink: bool,
+    /// Repair broken links while checking in expanded files.
+    pub repairlink: bool,
+    /// Look for the last working expansion.
+    pub lastworking: bool,
+    /// Expand a link without applying its patches.
+    pub emptylink: bool,
+    /// Select a revision by its timestamp.
+    pub time: Option<u64>,
+}
+
+impl DeferredOptions {
+    fn check(self) -> Result<(), SourceServiceError> {
+        for (active, name) in [
+            (self.keeplink, "keeplink"),
+            (self.repairlink, "repairlink"),
+            (self.lastworking, "lastworking"),
+            (self.emptylink, "emptylink"),
+            (self.time.is_some(), "time"),
+        ] {
+            if active {
+                return Err(SourceServiceError::unsupported(name));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Selects the tree to list or open; by default uses staged sources before the head.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadOptions {
+    /// A revision number, digest, `latest`, `build`, `upload`, or `repository`.
+    pub rev: Option<RevSpec>,
+    /// Select the linked tree's expanded files.
+    pub expand: bool,
+    /// Override the first link's target revision.
+    pub linkrev: Option<LinkRev>,
+    /// Request the metadata tree, rather than the source tree.
+    pub meta: bool,
+    /// Deferred options are rejected before loading a tree.
+    pub deferred: DeferredOptions,
+}
+
+/// Audit data and optimistic concurrency guard for a source change.
+#[derive(Debug, Clone, Copy)]
+pub struct CommitOptions<'a> {
+    /// Login making the change.
+    pub user: &'a Login,
+    /// Optional commit message.
+    pub comment: Option<&'a str>,
+    /// Accepted request that caused the change.
+    pub request_id: Option<u64>,
+    /// Expected head revision; zero requires an empty history.
+    pub expected_rev: Option<Rev>,
+    /// Deferred options are rejected before writing any files.
+    pub deferred: DeferredOptions,
+}
+
+/// The effect of uploading a single file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadTarget {
+    /// Upload the blob for a later commitfilelist, without changing the source tree.
+    Repository,
+    /// Update the uncommitted upload tree.
+    Upload,
+    /// Commit the file to a new revision.
+    Commit,
+}
+
+/// The tree to update when committing a file list or deleting a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitTarget {
+    /// Create a numbered source revision.
+    Revision,
+    /// Update the staged source tree.
+    Upload,
+}
+
+/// An entry in the file list submitted for a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitEntry {
+    /// Source file name.
+    pub name: FileName,
+    /// MD5 of the file content.
+    pub md5: Md5,
+    /// Optional SHA-256 checksum in OBS `sha256:` notation.
+    pub hash: Option<String>,
+}
+
+/// A streaming single-file write.
+#[derive(Debug, Clone, Copy)]
+pub struct UploadFile<'a> {
+    /// Source file name.
+    pub name: &'a FileName,
+    /// Destination for the file.
+    pub target: UploadTarget,
+    /// If given, reject a body that does not match this hash.
+    pub digest: Option<&'a Sha256>,
+    /// Audit data and revision guard for changes to the source tree.
+    pub commit: CommitOptions<'a>,
+}
+
+/// Result of uploading a file and optionally updating the source tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileUpload {
+    /// Digests and length of the uploaded blob.
+    pub blob: BlobInfo,
+    /// Updated tree; absent when only uploading to the blob repository.
+    pub directory: Option<Directory>,
+}
+
+/// Representation metadata of the content received during a file upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobInfo {
+    /// Content-addressing checksum.
+    pub md5: Md5,
+    /// Integrity checksum.
+    pub sha256: Sha256,
+    /// File length in bytes.
+    pub size: u64,
+}
+
+/// A file representation ready for streaming, either in full or as a byte range.
+pub struct FileDownload {
+    /// MD5 of the complete file; usable as its strong ETag.
+    pub md5: Md5,
+    /// SHA-256 of the complete file when recorded.
+    pub sha256: Option<Sha256>,
+    /// Length of the complete file.
+    pub size: u64,
+    /// Length of this response's body.
+    pub content_length: u64,
+    /// Selected byte interval of a partial response.
+    pub content_range: Option<ContentRange>,
+    /// Body, which may still report I/O errors after headers have been delivered.
+    pub body: SourceStream,
+}
+
+impl fmt::Debug for FileDownload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileDownload")
+            .field("md5", &self.md5)
+            .field("sha256", &self.sha256)
+            .field("size", &self.size)
+            .field("content_length", &self.content_length)
+            .field("content_range", &self.content_range)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A full file list to submit to the source store.
+#[derive(Debug, Clone)]
+pub struct FileListCommit<'a> {
+    /// Requested entries, including optional validation hashes.
+    pub entries: Vec<CommitEntry>,
+    /// Negotiate validation hashes for files not in the previous tree.
+    pub validate: bool,
+    /// Destination for the submitted tree.
+    pub target: CommitTarget,
+    /// Audit data and revision guard.
+    pub commit: CommitOptions<'a>,
+}
+
+/// Project and source operations. The API is responsible for caller authorization.
+///
+/// Errors carry an OBS status code and summary. Read operations never look up sources
+/// in archived incarnations of a reused name.
+pub trait SourceService: Send + Sync {
+    /// Lists project records in name order.
+    fn list_projects(&self, visibility: Visibility) -> SourceFuture<'_, Vec<Project>>;
+    /// Creates a project and installs its initial metadata in one transaction.
+    fn create_project<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        spec: &'a ProjectMetaSpec,
+    ) -> SourceFuture<'a, Project>;
+    /// Loads the normalized metadata of a live project.
+    fn project_meta<'a>(&'a self, project: &'a ProjectName) -> SourceFuture<'a, ProjectMetaSpec>;
+    /// Replaces the normalized metadata of a live project.
+    fn put_project_meta<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        spec: &'a ProjectMetaSpec,
+    ) -> SourceFuture<'a, ()>;
+    /// Reads a project's configuration at the selected revision, or at its head.
+    fn project_config<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        rev: Option<Rev>,
+    ) -> SourceFuture<'a, Option<ProjectConfigRevision>>;
+    /// Appends a project configuration revision; empty text records its deletion.
+    fn put_project_config<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        config: NewProjectConfig<'a>,
+    ) -> SourceFuture<'a, ProjectConfigRevision>;
+    /// Archives a project and its live packages.
+    fn delete_project<'a>(&'a self, project: &'a ProjectName) -> SourceFuture<'a, ()>;
+    /// Restores the most recently archived incarnation of a project.
+    fn undelete_project<'a>(&'a self, project: &'a ProjectName) -> SourceFuture<'a, ()>;
+    /// Lists package records belonging to a live project.
+    fn list_packages<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        visibility: Visibility,
+    ) -> SourceFuture<'a, Vec<Package>>;
+    /// Creates a package and installs its initial metadata.
+    fn create_package<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        spec: &'a PackageMetaSpec,
+    ) -> SourceFuture<'a, Package>;
+    /// Loads the normalized metadata of a live package.
+    fn package_meta<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+    ) -> SourceFuture<'a, PackageMetaSpec>;
+    /// Replaces the normalized metadata of a live package.
+    fn put_package_meta<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        spec: &'a PackageMetaSpec,
+    ) -> SourceFuture<'a, ()>;
+    /// Archives a package without discarding its source history.
+    fn delete_package<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+    ) -> SourceFuture<'a, ()>;
+    /// Restores the most recently archived incarnation of a package.
+    fn undelete_package<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+    ) -> SourceFuture<'a, ()>;
+    /// Lists a source tree, including link information even without `expand`.
+    fn list_files<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        options: &'a ReadOptions,
+    ) -> SourceFuture<'a, Directory>;
+    /// Reads committed source revisions in ascending order.
+    fn history<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+    ) -> SourceFuture<'a, RevisionList>;
+    /// Opens a file in the selected tree and streams the requested byte range.
+    fn open_file<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        name: &'a FileName,
+        options: &'a ReadOptions,
+        range: Option<ByteRange>,
+    ) -> SourceFuture<'a, FileDownload>;
+    /// Uploads a file without buffering its contents in the facade.
+    fn upload_file<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        request: UploadFile<'a>,
+        body: SourceStream,
+    ) -> SourceFuture<'a, FileUpload>;
+    /// Removes a file from the upload tree or commits the deletion.
+    fn delete_file<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        name: &'a FileName,
+        target: CommitTarget,
+        options: CommitOptions<'a>,
+    ) -> SourceFuture<'a, Directory>;
+    /// Submits a complete file list and returns a directory (including `error="missing"`).
+    fn commit_filelist<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        request: FileListCommit<'a>,
+    ) -> SourceFuture<'a, Directory>;
+    /// Commits the staged upload tree as a revision.
+    fn commit_upload<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        options: CommitOptions<'a>,
+    ) -> SourceFuture<'a, Directory>;
+    /// Discards the staged source tree without affecting committed history.
+    fn delete_upload<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        options: CommitOptions<'a>,
+    ) -> SourceFuture<'a, ()>;
+}

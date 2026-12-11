@@ -1,0 +1,709 @@
+mod support;
+
+use std::collections::BTreeMap;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{Method, Request, StatusCode};
+use md5::{Digest as _, Md5};
+use obsr_db::pool::Db;
+use obsr_db::source::meta::FlagSpec;
+use obsr_db::source::packages::{Package, PackageRepository, PgPackages};
+use obsr_db::source::projects::{PgProjects, Project, ProjectMetaSpec, ProjectRepository};
+use obsr_db::source::revisions::{NewRevision, PgSources, SourceRepository, TreeEntry};
+use obsr_db::storage::{
+    NewStorageShard, PgStorageShards, ShardDefault, ShardKind, ShardMatcher, ShardRule,
+    StorageShardRepository,
+};
+use obsr_db::testing::TestDb;
+use obsr_filestore::{Volume, VolumeIdentity, VolumeOptions, VolumePath};
+use obsr_model::types::{FlagKind, FlagState, Rev, SrcMd5, VRev};
+use obsr_proto::capability::CapabilityKeyring;
+use obsr_source::placement::PgShardCatalog;
+use obsr_source::srcstore::{SrcstoreState, router};
+use obsr_storage_client::v1::{ErrorBody, ExpandRequest, ExpandResponse};
+use obsr_storage_client::{ShardCatalog, ShardId};
+use sha2::Sha256;
+use tower::ServiceExt as _;
+
+use support::{SERVICE_TOKEN, authenticator, register};
+
+struct Fixture {
+    pg: TestDb,
+    root: tempfile::TempDir,
+    volume: Volume,
+    app: Router,
+}
+
+impl Fixture {
+    async fn start() -> Self {
+        let pg = TestDb::start().await;
+        let db = pg.db();
+        let shard = register(
+            db,
+            NewStorageShard {
+                kind: ShardKind::Src,
+                name: "main",
+                internal_url: "http://src-main.test",
+                external_url: "https://storage.test/srcstore/main/",
+                default: ShardDefault::Promote,
+            },
+        )
+        .await;
+        let remote = register(
+            db,
+            NewStorageShard {
+                kind: ShardKind::Src,
+                name: "remote",
+                internal_url: "http://src-remote.test",
+                external_url: "https://storage.test/srcstore/remote/",
+                default: ShardDefault::Keep,
+            },
+        )
+        .await;
+        register(
+            db,
+            NewStorageShard {
+                kind: ShardKind::Repo,
+                name: "repo",
+                internal_url: "http://repo.test",
+                external_url: "https://storage.test/repostore/repo/",
+                default: ShardDefault::Promote,
+            },
+        )
+        .await;
+        let mut tx = db.pool().begin().await.expect("begin shard routing setup");
+        PgStorageShards
+            .replace_rules(
+                &mut tx,
+                ShardKind::Src,
+                &[ShardRule {
+                    matcher: ShardMatcher::Prefix("Remote:"),
+                    shard_id: remote.id,
+                }],
+            )
+            .await
+            .expect("set the remote project routing rule");
+        tx.commit().await.expect("commit shard routing setup");
+        let root = tempfile::tempdir().expect("create isolated volume root");
+        let volume = Volume::open(
+            root.path(),
+            VolumeIdentity::new("src", shard.id),
+            VolumeOptions::default(),
+        )
+        .await
+        .expect("open the source volume");
+        let endpoint = PgShardCatalog::new(db.clone())
+            .endpoints()
+            .await
+            .expect("list registered source endpoints")
+            .into_iter()
+            .find(|endpoint| endpoint.id == ShardId(shard.id))
+            .expect("find the default source endpoint");
+        let keyring = CapabilityKeyring::from_pem_entries(std::iter::empty::<(&str, &str)>())
+            .expect("service-only fixture uses no worker keys");
+        let app = router(
+            SrcstoreState::new(
+                volume.clone(),
+                &endpoint,
+                db.clone(),
+                authenticator(keyring),
+            )
+            .expect("initialize source shard"),
+        );
+        Self {
+            pg,
+            root,
+            volume,
+            app,
+        }
+    }
+
+    fn db(&self) -> &Db {
+        self.pg.db()
+    }
+
+    async fn project(&self, project: &str) -> Project {
+        let mut tx = self
+            .db()
+            .pool()
+            .begin()
+            .await
+            .expect("begin project creation");
+        let row = PgProjects
+            .create(&mut tx, &project.parse().expect("valid project name"))
+            .await
+            .expect("create project");
+        tx.commit().await.expect("commit project");
+        row
+    }
+
+    async fn package(&self, project: &Project, package: &str) -> Package {
+        let mut tx = self
+            .db()
+            .pool()
+            .begin()
+            .await
+            .expect("begin package creation");
+        let row = PgPackages
+            .create(
+                &mut tx,
+                project.id,
+                &package.parse().expect("valid package name"),
+            )
+            .await
+            .expect("create package");
+        tx.commit().await.expect("commit package");
+        row
+    }
+
+    fn blob(&self, package: &Package, filename: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let md5 = hex(&Md5::digest(bytes));
+        self.root
+            .path()
+            .join(format!("sources/{}/{md5}-{filename}", package.name))
+    }
+
+    async fn revision(
+        &self,
+        package: &Package,
+        rev: u64,
+        vrev: &str,
+        files: &[(&str, &[u8])],
+    ) -> SrcMd5 {
+        let dir: VolumePath = format!("sources/{}", package.name)
+            .parse()
+            .expect("source package volume path");
+        let mut entries = Vec::new();
+        let mut manifest = BTreeMap::new();
+        for (name, bytes) in files {
+            let mut writer = self.volume.writer().await.expect("stage source file");
+            writer
+                .write_chunk(bytes)
+                .await
+                .expect("write source file contents");
+            let info = writer.info();
+            writer
+                .commit_content_addressed(&dir, name)
+                .await
+                .expect("publish source blob");
+            let md5 = hex(&Md5::digest(bytes));
+            manifest.insert(name, md5.clone());
+            entries.push(TreeEntry::File {
+                name: name.parse().expect("valid file name"),
+                md5: md5.parse().expect("file MD5"),
+                sha256: hex(&Sha256::digest(bytes)).parse().expect("SHA-256 digest"),
+                size: info.size,
+            });
+        }
+        let mut hash = Md5::new();
+        for (name, md5) in manifest {
+            hash.update(format!("{md5}  {name}\n"));
+        }
+        let srcmd5 = hex(&hash.finalize()).parse().expect("source tree digest");
+        let mut tx = self
+            .db()
+            .pool()
+            .begin()
+            .await
+            .expect("begin registering source revision");
+        PgSources
+            .put_tree(&mut tx, package.id, &srcmd5, &entries)
+            .await
+            .expect("register source tree");
+        PgSources
+            .insert_revision(
+                &mut tx,
+                package.id,
+                NewRevision {
+                    rev: Rev::new(rev),
+                    vrev: Some(&VRev::from(vrev)),
+                    srcmd5: &srcmd5,
+                    version: Some("unknown"),
+                    user_login: &"tester".parse().expect("valid fixture login"),
+                    comment: None,
+                    request_id: None,
+                },
+                None,
+            )
+            .await
+            .expect("insert numbered source revision");
+        tx.commit().await.expect("commit source revision");
+        srcmd5
+    }
+
+    async fn request(
+        &self,
+        project: &Project,
+        package: &Package,
+        srcmd5: &SrcMd5,
+        linkrev: Option<&str>,
+    ) -> (StatusCode, Vec<u8>) {
+        let request = ExpandRequest {
+            srcmd5: srcmd5.clone(),
+            linkrev: linkrev.map(str::to_owned),
+        };
+        let response = self
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/v1/package/{}/{}/expand",
+                        project.name, package.name
+                    ))
+                    .header(AUTHORIZATION, format!("Bearer {SERVICE_TOKEN}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&request).expect("encode expansion request"),
+                    ))
+                    .expect("construct expansion request"),
+            )
+            .await
+            .expect("serve expansion request");
+        (
+            response.status(),
+            to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("read expansion response")
+                .to_vec(),
+        )
+    }
+
+    async fn expand(
+        &self,
+        project: &Project,
+        package: &Package,
+        srcmd5: &SrcMd5,
+        linkrev: Option<&str>,
+    ) -> ExpandResponse {
+        let (status, bytes) = self.request(project, package, srcmd5, linkrev).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        serde_json::from_slice(&bytes).expect("decode expansion response")
+    }
+
+    async fn tree(&self, package: &Package, srcmd5: &SrcMd5) -> Vec<TreeEntry> {
+        let mut conn = self
+            .db()
+            .pool()
+            .acquire()
+            .await
+            .expect("acquire connection for tree read");
+        PgSources
+            .get_tree(&mut conn, package.id, srcmd5)
+            .await
+            .expect("query tree entries")
+            .expect("registered tree exists")
+    }
+
+    async fn disable_flag(&self, project: &Project, kind: FlagKind) {
+        let mut tx = self
+            .db()
+            .pool()
+            .begin()
+            .await
+            .expect("begin flag metadata change");
+        let mut meta = ProjectMetaSpec::default();
+        meta.children.flags.push(FlagSpec {
+            kind,
+            state: FlagState::Disable,
+            repository: None,
+            arch: None,
+        });
+        PgProjects
+            .replace_meta(&mut tx, project.id, &meta)
+            .await
+            .expect("replace project flags");
+        tx.commit().await.expect("commit project flags");
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(output, "{byte:02x}").expect("writing into a String is infallible");
+    }
+    output
+}
+
+fn folded(inner: &SrcMd5, local: &SrcMd5) -> SrcMd5 {
+    hex(&Md5::digest(format!("{inner}  /LINK\n{local}  /LOCAL\n")))
+        .parse()
+        .expect("expanded source tree digest")
+}
+
+#[tokio::test]
+async fn expands_and_materializes_two_hops_and_recovers_a_pinned_result() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("Demo").await;
+    let target = fixture.package(&project, "target").await;
+    let inner = fixture.package(&project, "inner").await;
+    let outer = fixture.package(&project, "outer").await;
+    let base = fixture
+        .revision(&target, 1, "20.3", &[("keep", b"shared"), ("drop", b"old")])
+        .await;
+    let link = fixture
+        .revision(
+            &inner,
+            1,
+            "1",
+            &[
+                (
+                    "_link",
+                    br#"<link package="target"><patches><delete name="drop"/></patches></link>"#,
+                ),
+                ("only-inner", b"middle"),
+            ],
+        )
+        .await;
+    let top = fixture
+        .revision(&outer, 1, "2", &[("_link", br#"<link package="inner"/>"#)])
+        .await;
+    let result = fixture.expand(&project, &outer, &top, None).await;
+    assert_eq!(result.error, None);
+    let inner_xsrcmd5 = folded(&base, &link);
+    assert_eq!(result.xsrcmd5, folded(&inner_xsrcmd5, &top));
+    assert_eq!(result.vrev.as_ref().map(VRev::as_str), Some("20.6"));
+    assert_eq!(
+        result
+            .hops
+            .iter()
+            .map(|hop| hop.srcmd5.clone())
+            .collect::<Vec<_>>(),
+        [link, base.clone()]
+    );
+    assert_eq!(
+        fixture
+            .tree(&outer, &result.xsrcmd5)
+            .await
+            .iter()
+            .map(TreeEntry::name)
+            .collect::<Vec<_>>(),
+        ["/LINK", "/LOCAL", "keep", "only-inner",]
+    );
+    assert_eq!(
+        std::fs::read(fixture.blob(&outer, "keep", b"shared")).expect("expanded shared blob"),
+        b"shared"
+    );
+
+    fixture
+        .revision(&target, 2, "20.4", &[("keep", b"changed")])
+        .await;
+    let latest = fixture.expand(&project, &outer, &top, None).await;
+    assert_ne!(latest.xsrcmd5, result.xsrcmd5);
+    let pinned = fixture
+        .expand(&project, &outer, &result.xsrcmd5, None)
+        .await;
+    assert_eq!(
+        pinned, result,
+        "a registered expanded revision must retain the old target chain"
+    );
+    let pinned_first_hop = fixture
+        .expand(&project, &outer, &top, Some(inner_xsrcmd5.as_str()))
+        .await;
+    assert_eq!(
+        pinned_first_hop, result,
+        "linkrev must pin only the first hop"
+    );
+    fixture.pg.close().await;
+}
+
+#[tokio::test]
+async fn applies_patch_and_spec_edits_and_merges_branch_changes() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("Demo").await;
+    let target = fixture.package(&project, "target").await;
+    let patcher = fixture.package(&project, "patcher").await;
+    let branch = fixture.package(&project, "branch").await;
+    let spec = b"Name: demo\nVersion: 1\nSource0: demo.tar.gz\n\n%prep\n%setup -q\n\n%build\n";
+    fixture
+        .revision(
+            &target,
+            1,
+            "1",
+            &[
+                ("demo.spec", spec),
+                (
+                    "text",
+                    b"prefix\nactual-first\nkeep\nold\nkeep2\nactual-last\n",
+                ),
+            ],
+        )
+        .await;
+    let patch = b"--- a/text\n+++ b/text\n@@ -1,5 +1,5 @@\n old-first\n keep\n-old\n+new\n keep2\n old-last\n";
+    let link = fixture.revision(&patcher, 1, "1", &[
+        ("_link", br#"<link package="target" rev="1"><patches><apply name="edit.diff"/><add name="declared.patch"/><topadd># added</topadd></patches></link>"#),
+        ("edit.diff", patch), ("declared.patch", b"to be applied by rpm"),
+    ]).await;
+    let patched = fixture.expand(&project, &patcher, &link, None).await;
+    assert_eq!(patched.error, None);
+    assert_eq!(
+        std::fs::read(fixture.blob(
+            &patcher,
+            "text",
+            b"prefix\nactual-first\nkeep\nnew\nkeep2\nactual-last\n"
+        ))
+        .expect("expanded patched blob"),
+        b"prefix\nactual-first\nkeep\nnew\nkeep2\nactual-last\n"
+    );
+    let entries = fixture.tree(&patcher, &patched.xsrcmd5).await;
+    assert!(!entries.iter().any(|entry| entry.name() == "edit.diff"));
+    let TreeEntry::File { md5, .. } = entries
+        .iter()
+        .find(|entry| entry.name() == "demo.spec")
+        .expect("find the edited spec in the expanded tree")
+    else {
+        panic!("spec edit did not produce a file");
+    };
+    let edited = std::fs::read_to_string(
+        fixture
+            .root
+            .path()
+            .join(format!("sources/patcher/{md5}-demo.spec")),
+    )
+    .expect("read edited spec contents");
+    assert!(edited.starts_with("# added\n"));
+    assert!(edited.contains("Patch: declared.patch\n"));
+    assert!(edited.contains("%patch"));
+
+    let base = fixture
+        .revision(&target, 2, "2", &[("merge", b"one\nmiddle\nlast\n")])
+        .await;
+    fixture
+        .revision(&target, 3, "3", &[("merge", b"one\nmiddle\ntheirs\n")])
+        .await;
+    let xml =
+        format!(r#"<link package="target" baserev="{base}"><patches><branch/></patches></link>"#);
+    let mine = fixture
+        .revision(
+            &branch,
+            1,
+            "1",
+            &[
+                ("_link", xml.as_bytes()),
+                ("merge", b"mine\nmiddle\nlast\n"),
+            ],
+        )
+        .await;
+    let merged = fixture.expand(&project, &branch, &mine, None).await;
+    assert_eq!(merged.error, None);
+    assert_eq!(
+        std::fs::read(fixture.blob(&branch, "merge", b"mine\nmiddle\ntheirs\n"))
+            .expect("read clean branch merge"),
+        b"mine\nmiddle\ntheirs\n"
+    );
+    let based = fixture.expand(&project, &branch, &mine, Some("base")).await;
+    assert_eq!(based.error, None);
+    assert_eq!(based.hops[0].srcmd5, base);
+    assert_ne!(based.xsrcmd5, merged.xsrcmd5);
+    fixture
+        .revision(
+            &target,
+            4,
+            "4",
+            &[("merge", b"theirs conflict\nmiddle\nlast\n")],
+        )
+        .await;
+    let conflicted = fixture.expand(&project, &branch, &mine, None).await;
+    assert_eq!(conflicted.error.as_deref(), Some("conflict in file merge"));
+    assert_eq!(
+        fixture
+            .tree(&branch, &conflicted.xsrcmd5)
+            .await
+            .iter()
+            .map(TreeEntry::name)
+            .collect::<Vec<_>>(),
+        ["_linkerror"]
+    );
+    fixture.pg.close().await;
+}
+
+#[tokio::test]
+async fn caches_deterministic_patch_conflicts_but_rechecks_target_access() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("Demo").await;
+    let protected = fixture.project("Protected").await;
+    let remote = fixture.project("Remote:Core").await;
+    let target = fixture.package(&protected, "target").await;
+    let client = fixture.package(&project, "client").await;
+    let guard = fixture.package(&project, "target").await;
+    fixture.package(&remote, "target").await;
+    let target_head = fixture
+        .revision(&target, 1, "1", &[("file", b"original\n")])
+        .await;
+    let patch = b"--- file\n+++ file\n@@ -1 +1 @@\n-never matches\n+replacement\n";
+    let bad = fixture.revision(&client, 1, "1", &[
+        ("_link", br#"<link project="Protected" package="target"><patches><apply name="bad.diff"/></patches></link>"#),
+        ("bad.diff", patch),
+    ]).await;
+    let physical_patch = fixture.blob(&client, "bad.diff", patch);
+    std::fs::write(&physical_patch, vec![b' '; patch.len()])
+        .expect("simulate volume data corruption");
+    let (status, _) = fixture.request(&project, &client, &bad, None).await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "corrupt input is not a cached patch error"
+    );
+    std::fs::write(&physical_patch, patch).expect("restore original source blob");
+    let first = fixture.expand(&project, &client, &bad, None).await;
+    assert_eq!(first.xsrcmd5, folded(&target_head, &bad));
+    assert_eq!(
+        first.error.as_deref(),
+        Some("could not apply patch 'bad.diff'")
+    );
+    assert_eq!(
+        fixture.tree(&client, &first.xsrcmd5).await[0].name(),
+        "_linkerror"
+    );
+    std::fs::remove_file(physical_patch).expect("remove applied patch input to test cache reuse");
+    let cached = fixture.expand(&project, &client, &bad, None).await;
+    assert_eq!(
+        cached, first,
+        "a cached error does not open the original patch"
+    );
+    assert_eq!(
+        fixture
+            .expand(&project, &client, &first.xsrcmd5, None)
+            .await,
+        first,
+        "an expanded error digest recovers its original link metadata",
+    );
+
+    let missing = fixture
+        .revision(
+            &client,
+            2,
+            "2",
+            &[
+                ("_link", br#"<link package="gone" missingok="1"/>"#),
+                ("file", b"local"),
+            ],
+        )
+        .await;
+    let existing = fixture.expand(&project, &client, &missing, None).await;
+    assert_eq!(existing.error, None);
+    assert!(existing.hops[0].missingok);
+    assert_eq!(
+        existing.hops[0].srcmd5.as_str(),
+        "d41d8cd98f00b204e9800998ecf8427e"
+    );
+
+    let implicit = fixture
+        .revision(
+            &guard,
+            1,
+            "1",
+            &[("_link", br#"<link project="Protected"/>"#)],
+        )
+        .await;
+    let permitted = fixture.expand(&project, &guard, &implicit, None).await;
+    assert_eq!(permitted.error, None);
+    let explicit_missingok = fixture
+        .revision(
+            &guard,
+            2,
+            "2",
+            &[(
+                "_link",
+                br#"<link project="Protected" package="target" missingok="true"/>"#,
+            )],
+        )
+        .await;
+    fixture
+        .disable_flag(&protected, FlagKind::SourceAccess)
+        .await;
+    for srcmd5 in [&implicit, &permitted.xsrcmd5, &explicit_missingok] {
+        let denied = fixture.expand(&project, &guard, srcmd5, None).await;
+        assert!(
+            denied
+                .error
+                .as_deref()
+                .is_some_and(|error| error.ends_with("source access denied"))
+        );
+        assert!(
+            denied.hops.is_empty(),
+            "unauthorized target metadata must not be returned"
+        );
+    }
+    fixture.disable_flag(&protected, FlagKind::Access).await;
+    let hidden = fixture
+        .expand(&project, &guard, &explicit_missingok, None)
+        .await;
+    assert_eq!(
+        hidden.error.as_deref(),
+        Some("Protected/target: package 'target' does not exist")
+    );
+    assert!(hidden.hops.is_empty());
+
+    let circular = fixture
+        .revision(
+            &client,
+            3,
+            "3",
+            &[("_link", br#"<link package="client"/>"#)],
+        )
+        .await;
+    assert_eq!(
+        fixture
+            .expand(&project, &client, &circular, None)
+            .await
+            .error
+            .as_deref(),
+        Some("circular package link")
+    );
+    let foreign = fixture
+        .revision(
+            &client,
+            4,
+            "4",
+            &[(
+                "_link",
+                br#"<link project="Remote:Core" package="target"/>"#,
+            )],
+        )
+        .await;
+    let (status, body) = fixture.request(&project, &client, &foreign, None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        serde_json::from_slice::<ErrorBody>(&body)
+            .expect("decode shard error")
+            .error,
+        "cross_shard_link_unsupported"
+    );
+    fixture.pg.close().await;
+}
+
+#[tokio::test]
+async fn rejects_acyclic_chains_longer_than_the_expansion_bound() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("Demo").await;
+    let root = fixture.package(&project, "chain0").await;
+    let digest = fixture
+        .revision(&root, 1, "1", &[("_link", br#"<link package="chain1"/>"#)])
+        .await;
+    for index in 1..=64 {
+        let package = fixture.package(&project, &format!("chain{index}")).await;
+        let xml = format!(r#"<link package="chain{}"/>"#, index + 1);
+        fixture
+            .revision(&package, 1, "1", &[("_link", xml.as_bytes())])
+            .await;
+    }
+    fixture.package(&project, "chain65").await;
+    let stopped = fixture.expand(&project, &root, &digest, None).await;
+    assert_eq!(
+        stopped.error.as_deref(),
+        Some("package link depth exceeds 64")
+    );
+    assert_eq!(stopped.xsrcmd5, digest);
+    fixture.pg.close().await;
+}

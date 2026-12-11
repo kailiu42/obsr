@@ -1,5 +1,6 @@
 use std::error::Error as StdError;
 use std::fmt;
+use std::io;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -10,13 +11,15 @@ use obsr_model::types::{
 use obsr_proto::dataplane::REPR_DIGEST;
 use reqwest::header;
 use reqwest::{Body, Method, RequestBuilder, Response, StatusCode};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 use url::Url;
 
 use crate::routes::{self, RouteError};
 use crate::v1::{
-    ByteRange, CommitRequest, CommitResponse, ContentRange, ErrorBody, LogSelect,
+    ByteRange, CommitRequest, CommitResponse, ContentRange, ErrorBody, ExpandRequest,
+    ExpandResponse, LogSelect, MAX_PACKAGE_JSON_BYTES, PackageCommitRequest, PackageCommitResponse,
     repr_digest_header,
 };
 use crate::{
@@ -24,7 +27,7 @@ use crate::{
     ShardId, ShardKind, ShardRouter,
 };
 
-// Standard metadata and errors are small; commit mismatch lists have a separate limit.
+// Error documents, shard descriptions, and blob upload metadata have a smaller limit.
 const MAX_RESPONSE_JSON_BYTES: usize = 8 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -53,12 +56,18 @@ pub enum ClientError {
     /// The service returned an unexpected HTTP status.
     #[error(transparent)]
     Http(HttpError),
-    /// A metadata document exceeded the protocol limit.
+    /// A metadata response exceeded its protocol limit.
     #[error("storage metadata response is too large")]
     MetadataTooLarge,
     /// A success response did not contain the expected v1 JSON document.
     #[error("invalid storage metadata response")]
     Metadata(#[source] serde_json::Error),
+    /// A JSON request exceeded its protocol limit.
+    #[error("storage metadata request is too large")]
+    RequestTooLarge,
+    /// A JSON request could not be serialized.
+    #[error("cannot encode storage metadata request")]
+    Encode(#[source] serde_json::Error),
 }
 
 impl From<reqwest::Error> for ClientError {
@@ -220,6 +229,62 @@ impl StorageClient {
         let response = self.check_misdirected(None, response).await?;
         let response = expect_status(response, &[StatusCode::OK]).await?;
         decode_json(response, crate::v1::MAX_COMMIT_RESPONSE_BYTES).await
+    }
+
+    /// Submits source changes to the package's assigned shard without retrying the request.
+    ///
+    /// A missing-file response is returned as a negotiation outcome, not an HTTP error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] for routing, transport, unexpected status, or invalid
+    /// JSON, and if a request or success response exceeds the 4 MiB package limit.
+    pub async fn commit_package(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        request: &PackageCommitRequest,
+    ) -> Result<PackageCommitResponse, ClientError> {
+        self.post_package(project, package, routes::source_commit_url, request)
+            .await
+    }
+
+    /// Requests expansion of the package's source link from its assigned shard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] for routing, transport, unexpected status, or invalid
+    /// JSON, and if a request or success response exceeds the 4 MiB package limit.
+    pub async fn expand_package(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        request: &ExpandRequest,
+    ) -> Result<ExpandResponse, ClientError> {
+        self.post_package(project, package, routes::source_expand_url, request)
+            .await
+    }
+
+    async fn post_package<T: DeserializeOwned>(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        url: impl FnOnce(&Url, &ProjectName, &PackageName) -> Result<Url, RouteError>,
+        request: &impl Serialize,
+    ) -> Result<T, ClientError> {
+        let body = encode_package_json(request)?;
+        let endpoint = self.router.route(project, ShardKind::Source).await?;
+        let url = url(&endpoint.internal_url, project, package)?;
+        let response = self
+            .request(Method::POST, url)
+            .await?
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await?;
+        let response = self.check_misdirected(Some(project), response).await?;
+        let response = expect_status(response, &[StatusCode::OK]).await?;
+        decode_json(response, MAX_PACKAGE_JSON_BYTES).await
     }
 
     /// Opens a source blob for streaming reads; consume the returned response incrementally.
@@ -566,4 +631,32 @@ async fn decode_json<T: DeserializeOwned>(
         bytes.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&bytes).map_err(ClientError::Metadata)
+}
+
+fn encode_package_json(value: &impl Serialize) -> Result<Vec<u8>, ClientError> {
+    let mut body = PackageJson(Vec::new());
+    serde_json::to_writer(&mut body, value).map_err(|error| {
+        if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+            ClientError::RequestTooLarge
+        } else {
+            ClientError::Encode(error)
+        }
+    })?;
+    Ok(body.0)
+}
+
+struct PackageJson(Vec<u8>);
+
+impl io::Write for PackageJson {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_PACKAGE_JSON_BYTES - self.0.len() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }

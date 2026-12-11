@@ -5,5 +5,10 @@
 //!
 //! RFC-0001 §§4, 6; OBSR-10 and OBSR-17.
 
+mod link;
+pub mod manifest;
 pub mod placement;
+mod revision;
 pub mod srcstore;
+#[cfg(feature = "testing")]
+pub mod testing;

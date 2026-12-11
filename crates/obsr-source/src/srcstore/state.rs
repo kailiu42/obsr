@@ -88,6 +88,10 @@ impl SrcstoreState {
         &self.0.volume
     }
 
+    pub(super) fn db(&self) -> &Db {
+        &self.0.db
+    }
+
     pub(super) fn shard(&self) -> &ShardDescription {
         &self.0.shard
     }
@@ -157,7 +161,7 @@ impl SrcstoreState {
         blob.ok_or_else(file_not_found)
     }
 
-    fn require_owner(&self, project: Option<Project>) -> Result<Project, ApiError> {
+    pub(super) fn require_owner(&self, project: Option<Project>) -> Result<Project, ApiError> {
         let project =
             project.ok_or_else(|| not_found("project_not_found", "source project not found"))?;
         if project.src_shard_id != self.0.shard.id.0 {
@@ -238,7 +242,7 @@ fn find_blob(entries: &[TreeEntry], filename: &FileName) -> Option<BlobInfo> {
     }
 }
 
-fn database_error(error: impl std::fmt::Display) -> ApiError {
+pub(super) fn database_error(error: impl std::fmt::Display) -> ApiError {
     tracing::error!(%error, "failed to read persisted source state");
     ApiError::new(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -247,7 +251,7 @@ fn database_error(error: impl std::fmt::Display) -> ApiError {
     )
 }
 
-fn not_found(code: &'static str, message: &'static str) -> ApiError {
+pub(super) fn not_found(code: &'static str, message: &'static str) -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, code, message)
 }
 

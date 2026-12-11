@@ -1,11 +1,12 @@
 use std::sync::LazyLock;
+use std::time::UNIX_EPOCH;
 
 use axum::body::Body;
 use axum::extract::rejection::PathRejection;
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt as _;
 use obsr_filestore::{StoreError, Volume, VolumePath, WriteOutcome};
@@ -14,13 +15,16 @@ use obsr_proto::capability::StorageAccess;
 use obsr_proto::dataplane::REPR_DIGEST;
 use obsr_storage_client::BlobInfo;
 use obsr_storage_client::routes::{
-    SHARD_PATH, SOURCE_PUT_PATH, SOURCE_READ_PATH, WORKER_SOURCE_READ_PATH,
+    SHARD_PATH, SOURCE_COMMIT_PATH, SOURCE_EXPAND_PATH, SOURCE_PUT_PATH, SOURCE_READ_PATH,
+    WORKER_SOURCE_READ_PATH,
 };
 use obsr_storage_client::server::auth::{AuthError, ServiceCaller, WorkerCaller};
 use obsr_storage_client::server::response::{ApiError, BlobRead, ReadMethod, ReadSelection};
-use obsr_storage_client::v1::decode_repr_digest;
+use obsr_storage_client::v1::{MAX_PACKAGE_JSON_BYTES, SOURCE_MTIME, decode_repr_digest};
 
-use super::{BytesWritten, SrcstoreState};
+use super::{BytesWritten, SrcstoreState, commit, expand};
+
+pub(super) type PackagePath = Result<Path<(ProjectName, PackageName)>, PathRejection>;
 
 type UploadPath = Result<Path<(ProjectName, PackageName, FileName)>, PathRejection>;
 type ServiceReadPath = Result<Path<(ProjectName, PackageName, Md5, FileName)>, PathRejection>;
@@ -40,6 +44,14 @@ pub fn router(state: SrcstoreState) -> Router {
         .route(SHARD_PATH, get(shard_info))
         .route(SOURCE_PUT_PATH, put(put_blob))
         .route(SOURCE_READ_PATH, get(service_read).head(service_read))
+        .route(
+            SOURCE_COMMIT_PATH,
+            post(commit::commit).layer(DefaultBodyLimit::max(MAX_PACKAGE_JSON_BYTES)),
+        )
+        .route(
+            SOURCE_EXPAND_PATH,
+            post(expand::expand).layer(DefaultBodyLimit::max(MAX_PACKAGE_JSON_BYTES)),
+        )
         .route(WORKER_SOURCE_READ_PATH, worker_reads.clone());
     if !state.external_prefix().is_empty() {
         routes = routes.route(
@@ -184,20 +196,40 @@ async fn serve_blob(
         md5,
         expected.map(|(digest, _)| digest),
     )?;
+    let mtime = if expected.is_none() {
+        let elapsed = reader.mtime().duration_since(UNIX_EPOCH).map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid_source_mtime",
+                "source file modification time precedes the Unix epoch",
+            )
+        })?;
+        Some(HeaderValue::from(elapsed.as_secs()))
+    } else {
+        None
+    };
     let body = match read.selection() {
         ReadSelection::Head => Body::empty(),
         ReadSelection::Body { offset, length } => {
             Body::from_stream(reader.range(offset, length).await.map_err(store_error)?)
         }
     };
-    Ok(read.into_response(body))
+    let mut response = read.into_response(body);
+    if let Some(mtime) = mtime {
+        response.headers_mut().insert(SOURCE_MTIME, mtime);
+    }
+    Ok(response)
 }
 
-fn package_dir(package: &PackageName) -> Result<VolumePath, ApiError> {
+pub(super) fn package_dir(package: &PackageName) -> Result<VolumePath, ApiError> {
     SOURCE_ROOT.join(package.as_str()).map_err(store_error)
 }
 
-fn blob_path(package: &PackageName, md5: &Md5, name: &FileName) -> Result<VolumePath, ApiError> {
+pub(super) fn blob_path(
+    package: &PackageName,
+    md5: &Md5,
+    name: &FileName,
+) -> Result<VolumePath, ApiError> {
     let md5 = u128::from_str_radix(md5.as_str(), 16).expect("model MD5 is exactly 32 hex digits");
     package_dir(package)?
         .content_addressed(md5.to_be_bytes(), name.as_str())
@@ -223,7 +255,7 @@ fn expected_digest(headers: &HeaderMap) -> Result<Option<[u8; 32]>, ApiError> {
     decode_repr_digest(value).map(Some).map_err(|_| invalid())
 }
 
-fn lower_hex(bytes: &[u8]) -> String {
+pub(super) fn lower_hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut hex = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -233,7 +265,7 @@ fn lower_hex(bytes: &[u8]) -> String {
     hex
 }
 
-fn invalid_path(_: PathRejection) -> ApiError {
+pub(super) fn invalid_path(_: PathRejection) -> ApiError {
     ApiError::new(
         StatusCode::BAD_REQUEST,
         "invalid_path",
@@ -241,7 +273,7 @@ fn invalid_path(_: PathRejection) -> ApiError {
     )
 }
 
-fn store_error(error: StoreError) -> ApiError {
+pub(super) fn store_error(error: StoreError) -> ApiError {
     let (status, code, message) = match error {
         StoreError::NotFound => (
             StatusCode::NOT_FOUND,

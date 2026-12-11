@@ -2,7 +2,7 @@ use std::{
     convert::Infallible,
     error::Error,
     fs::{self, File},
-    os::unix::fs::symlink,
+    os::unix::fs::{MetadataExt, symlink},
     path::Path,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -12,8 +12,8 @@ use bytes::Bytes;
 use futures_util::{TryStreamExt, poll};
 use md5::{Digest, Md5};
 use obsr_filestore::{
-    MIN_GC_GRACE, ObjectReader, StoreError, Volume, VolumeIdentity, VolumeOptions, VolumePath,
-    WriteOutcome,
+    MIN_GC_GRACE, ObjectInfo, ObjectReader, StoreError, Volume, VolumeIdentity, VolumeOptions,
+    VolumePath, WriteOutcome,
 };
 use sha2::Sha256;
 use tempfile::TempDir;
@@ -103,6 +103,51 @@ async fn exclusive_open_checks_identity_before_cleaning_abandoned_staging() -> T
     let _volume = open(&root).await?;
     assert_staging_empty(&root)?;
     assert_eq!(fs::read(&outside_file)?, b"untouched");
+    Ok(())
+}
+
+#[tokio::test]
+async fn content_addressed_link_shares_an_inode_without_overwriting_a_collision() -> TestResult {
+    let root = TempDir::new()?;
+    let volume = open(&root).await?;
+    let base = path("sources/base");
+    let link = path("sources/link");
+    let collision = path("sources/collision");
+    let data = b"unchanged";
+    let info = ObjectInfo {
+        md5: Md5::digest(data).into(),
+        sha256: Sha256::digest(data).into(),
+        size: data.len() as u64,
+    };
+    publish(&volume, &base, "file", data).await?;
+    assert_eq!(
+        volume
+            .link_content_addressed(&base, &link, "file", info)
+            .await?,
+        WriteOutcome::Created,
+    );
+    let source_path = base.content_addressed(info.md5, "file")?;
+    let link_path = link.content_addressed(info.md5, "file")?;
+    assert_eq!(
+        fs::metadata(root.path().join(source_path.as_str()))?.ino(),
+        fs::metadata(root.path().join(link_path.as_str()))?.ino(),
+    );
+    assert_eq!(
+        volume
+            .link_content_addressed(&base, &link, "file", info)
+            .await?,
+        WriteOutcome::Deduplicated,
+    );
+    let occupied = collision.content_addressed(info.md5, "file")?;
+    replace(&volume, &occupied, b"different").await?;
+    assert!(matches!(
+        volume
+            .link_content_addressed(&base, &collision, "file", info)
+            .await,
+        Err(StoreError::Collision),
+    ));
+    assert_eq!(fs::read(root.path().join(occupied.as_str()))?, b"different");
+    assert_staging_empty(&root)?;
     Ok(())
 }
 

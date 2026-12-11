@@ -1,4 +1,4 @@
-use std::{fmt, fs::File, io::Write, os::fd::OwnedFd, time::SystemTime};
+use std::{fmt, fs::File, io::Write, os::fd::OwnedFd, os::unix::fs::MetadataExt, time::SystemTime};
 
 use bytes::Bytes;
 use md5::{Digest, Md5};
@@ -70,6 +70,53 @@ impl Volume {
                 sha256: Sha256::new(),
                 size: 0,
             })
+        })
+        .await
+    }
+
+    /// Publishes a hard link to an immutable content-addressed object within the volume.
+    ///
+    /// Both directories use the same `<md5>-<name>` basename. The expected
+    /// size and SHA-256 are checked, and existing content is never replaced.
+    ///
+    /// # Errors
+    ///
+    /// Fails if either path is invalid, the source is missing, the stored
+    /// content disagrees with `info`, or the filesystem cannot publish the link.
+    pub async fn link_content_addressed(
+        &self,
+        source: &VolumePath,
+        destination: &VolumePath,
+        name: &str,
+        info: ObjectInfo,
+    ) -> Result<WriteOutcome, StoreError> {
+        let source = source.content_addressed(info.md5, name)?;
+        let destination = destination.content_addressed(info.md5, name)?;
+        let locks = self.lock_path(&destination).await;
+        let volume = self.clone();
+        blocking(move || {
+            let _locks = locks;
+            let (parent, name) = source.split_parent();
+            let parent = volume.open_directory(parent)?;
+            let name_in_stage = volume.next_stage_name();
+            // Validate the staged inode, not an earlier descriptor that could
+            // refer to a different inode if the source was replaced.
+            fs::linkat(
+                &parent,
+                name,
+                &volume.0.stage,
+                &name_in_stage,
+                AtFlags::empty(),
+            )?;
+            let entry = StageEntry::new(volume, name_in_stage, StageKind::File);
+            let volume = &entry.volume;
+            let file = open_regular(&volume.0.stage, &entry.name, volume.0.device)?;
+            if file.metadata()?.len() != info.size || hash_file(&file)? != info.sha256 {
+                return Err(StoreError::Collision);
+            }
+            let parent = volume.ensure_parent(&destination)?;
+            let name = destination.split_parent().1;
+            publish_content_address(&StagedFile { file, entry }, &parent, name, info)
         })
         .await
     }
@@ -250,7 +297,10 @@ fn publish_content_address(
         }
         Err(error) => return Err(error),
     };
-    if existing.metadata()?.len() != info.size || hash_file(&existing)? != info.sha256 {
+    let metadata = existing.metadata()?;
+    let source = staged.file.metadata()?;
+    let same_inode = source.ino() == metadata.ino() && source.dev() == metadata.dev();
+    if metadata.len() != info.size || (!same_inode && hash_file(&existing)? != info.sha256) {
         return Err(StoreError::Collision);
     }
     refresh(&existing)?;
