@@ -215,5 +215,7 @@ open_enum!(
         Succeeded = "succeeded",
         Failed = "failed",
         Unchanged = "unchanged",
+        BadHost = "badhost",
+        GenBuildReqs = "genbuildreqs",
     }
 );

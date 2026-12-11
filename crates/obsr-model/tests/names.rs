@@ -438,6 +438,8 @@ fn status_codes_preserve_obs_extensions_and_unrecognized_values() {
         "new-repo-code",
     );
     string_wire(&BuildOutcome::Unchanged, "unchanged");
+    string_wire(&BuildOutcome::BadHost, "badhost");
+    string_wire(&BuildOutcome::GenBuildReqs, "genbuildreqs");
     string_wire(
         &BuildOutcome::Other("new-outcome".to_owned()),
         "new-outcome",

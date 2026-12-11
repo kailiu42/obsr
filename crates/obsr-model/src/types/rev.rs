@@ -163,6 +163,11 @@ numeric_id!(
 );
 
 numeric_id!(
+    /// The wire identifier for a particular build job lease generation.
+    LeaseId(u64)
+);
+
+numeric_id!(
     /// An attempt number for a persisted build job.
     Attempt(u32)
 );

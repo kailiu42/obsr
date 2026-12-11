@@ -16,4 +16,4 @@ pub use name::{
     NameReason, PackageName, ProjectName, RepoName,
 };
 pub use prpa::{Prp, Prpa};
-pub use rev::{Attempt, JobId, LinkRev, Rev, RevSpec, VRev};
+pub use rev::{Attempt, JobId, LeaseId, LinkRev, Rev, RevSpec, VRev};
