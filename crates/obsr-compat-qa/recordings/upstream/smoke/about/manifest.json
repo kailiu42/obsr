@@ -1,5 +1,5 @@
 {
-  "format": 1,
+  "format": 2,
   "scenario": "smoke/about",
   "provenance": {
     "target": "upstream",
@@ -13,16 +13,12 @@
       "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
     }
   },
-  "rewrites": [
-    [
-      "http://127.0.0.1:3000",
-      "{{base_url}}"
-    ],
-    [
-      "Admin",
-      "{{login:admin}}"
-    ]
-  ],
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin"
+    }
+  },
   "steps": [
     {
       "name": "about",

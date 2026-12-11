@@ -5,6 +5,7 @@ mod compare;
 mod http;
 mod recording;
 mod report;
+mod rewrite;
 mod runner;
 mod scenario;
 mod schema;
@@ -81,7 +82,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     let command = match cli.command {
         Action::Normalize { file } => {
             let body = std::fs::read(&file).with_context(|| file.display().to_string())?;
-            let normalized = xml::normalize(&body, &xml::Options::default(), &[])?;
+            let normalized = xml::normalize(
+                &body,
+                &xml::Options::default(),
+                &rewrite::Rewrites::default(),
+            )?;
             io::stdout()
                 .lock()
                 .write_all(normalized.canonical.as_bytes())?;

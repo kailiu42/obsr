@@ -5,4 +5,6 @@ auth = "anonymous"
 
 [identities.admin]
 auth = "bearer"
+# Set this to the public login reported by the deployment for this token.
+login = "Admin"
 token_env = "OBSR_COMPAT_OBSR_TOKEN"

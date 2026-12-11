@@ -6,8 +6,9 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::compare::{self, Known};
 use crate::http::{Response, Target};
-use crate::recording::{self, Provenance, Recording};
+use crate::recording::{self, Provenance};
 use crate::report::{Report, Status, StepReport};
+use crate::rewrite::Rewrites;
 use crate::scenario::{self, Body, Scenario, Step};
 use crate::schema::{Validation, Validator};
 use crate::xml;
@@ -37,12 +38,12 @@ impl<'root> Harness<'root> {
         let mut target = self.target(target_name)?;
         let provenance = Provenance::new(self.root, target_name, images)?;
         let scenarios = self.scenarios(Some(suite))?;
+        let rewrites = target.rewrites();
         let mut report = Report::default();
         for scenario in &scenarios {
             let Some(responses) = live(&mut report, &mut target, scenario).await else {
                 continue;
             };
-            let rewrites = target.rewrites();
             let start = report.steps.len();
             let canonicals: Vec<_> = scenario
                 .steps
@@ -92,21 +93,21 @@ impl<'root> Harness<'root> {
     ) -> Result<Report> {
         let mut target = self.target(target_name)?;
         let scenarios = self.scenarios(Some(suite))?;
+        let rewrites = target.rewrites();
         let mut report = Report::default();
         for scenario in &scenarios {
             let baseline = recording::load(directory, scenario)?;
-            let rewrites = borrowed_rewrites(&baseline);
             let Some(right) = live(&mut report, &mut target, scenario).await else {
                 continue;
             };
             let left = Side {
                 responses: &baseline.steps,
-                rewrites,
+                rewrites: &baseline.rewrites,
                 oracle: baseline.provenance.upstream.is_some(),
             };
             let right = Side {
                 responses: &right,
-                rewrites: target.rewrites(),
+                rewrites: &rewrites,
                 oracle: target_name == "upstream",
             };
             self.compare_scenario(&mut report, scenario, left, right);
@@ -132,6 +133,8 @@ impl<'root> Harness<'root> {
         let mut left_target = self.target(left_name)?;
         let mut right_target = self.target(right_name)?;
         let scenarios = self.scenarios(Some(suite))?;
+        let left_rewrites = left_target.rewrites();
+        let right_rewrites = right_target.rewrites();
         let mut report = Report::default();
         for scenario in &scenarios {
             let Some(left) = live(&mut report, &mut left_target, scenario).await else {
@@ -145,12 +148,12 @@ impl<'root> Harness<'root> {
                 scenario,
                 Side {
                     responses: &left,
-                    rewrites: left_target.rewrites(),
+                    rewrites: &left_rewrites,
                     oracle: left_name == "upstream",
                 },
                 Side {
                     responses: &right,
-                    rewrites: right_target.rewrites(),
+                    rewrites: &right_rewrites,
                     oracle: right_name == "upstream",
                 },
             );
@@ -174,12 +177,13 @@ impl<'root> Harness<'root> {
             }
             checked_count += 1;
             let baseline = recording::load(directory, scenario)?;
-            let rewrites = borrowed_rewrites(&baseline);
             for (index, (step, sample)) in scenario.steps.iter().zip(&baseline.steps).enumerate() {
                 let mut result = StepReport::new(&scenario.id, &step.name);
                 checked(&mut result, |result| {
                     self.inspect(result, step, sample, false)?;
-                    if let Some(normalized) = normalize_response(result, step, sample, &rewrites)? {
+                    if let Some(normalized) =
+                        normalize_response(result, step, sample, &baseline.rewrites)?
+                    {
                         let path = recording::canonical_path(directory, scenario, index, step);
                         let saved = fs::read_to_string(&path)
                             .with_context(|| format!("read {}", path.display()))?;
@@ -260,11 +264,11 @@ impl<'root> Harness<'root> {
             checked(&mut result, |result| {
                 self.inspect(result, step, lhs, left.oracle)
                     .context("validate left response")?;
-                let lhs_xml = normalize_response(result, step, lhs, &left.rewrites)
+                let lhs_xml = normalize_response(result, step, lhs, left.rewrites)
                     .context("normalize left response")?;
                 self.inspect(result, step, rhs, right.oracle)
                     .context("validate right response")?;
-                let rhs_xml = normalize_response(result, step, rhs, &right.rewrites)
+                let rhs_xml = normalize_response(result, step, rhs, right.rewrites)
                     .context("normalize right response")?;
                 compare::compare(
                     result,
@@ -325,23 +329,15 @@ impl<'root> Harness<'root> {
 
 struct Side<'a> {
     responses: &'a [Response],
-    rewrites: Vec<(&'a str, &'a str)>,
+    rewrites: &'a Rewrites,
     oracle: bool,
-}
-
-fn borrowed_rewrites(recording: &Recording) -> Vec<(&str, &str)> {
-    recording
-        .rewrites
-        .iter()
-        .map(|(from, to)| (from.as_str(), to.as_str()))
-        .collect()
 }
 
 fn normalize_response(
     report: &mut StepReport,
     step: &Step,
     response: &Response,
-    rewrites: &[(&str, &str)],
+    rewrites: &Rewrites,
 ) -> Result<Option<xml::Normalized>> {
     match compare::normalize(step, response, rewrites) {
         Err(error) if error.is::<roxmltree::Error>() || error.is::<std::str::Utf8Error>() => {
