@@ -72,6 +72,9 @@ the values schema and the render matrix in step with any new values.
 Run the [kind smoke checks](deploy/kind/) separately; the PR CI job does not
 start a cluster.
 
+For changes under `deploy/container/`, build and smoke-test all three image
+targets using the [service image commands](deploy/container/README.md).
+
 For protobuf changes, use Buf 1.76.0 and run `buf lint crates/obsr-proto` and
 `buf format --diff --exit-code crates/obsr-proto`. CI checks compatibility
 against the base commit. Follow the

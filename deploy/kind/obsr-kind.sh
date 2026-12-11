@@ -268,8 +268,122 @@ load_image() {
     fi
 }
 
+image_smoke() (
+    export LC_ALL=C
+    local image=$1 tagged=${1%%@*} digest='' registry='' name tag
+    local repository='[a-z0-9]+([._-][a-z0-9]+)*'
+    local tag_pattern='[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}'
+    [[ ${tagged##*/} =~ ^obsr-($repository):($tag_pattern)$ ]] ||
+        die 'supply an obsr-<name> image with an explicit tag and optional SHA-256 digest'
+    name=${BASH_REMATCH[1]} tag=${BASH_REMATCH[3]}
+    [[ $tag != latest ]] || die 'image-smoke does not accept the latest tag'
+    if [[ $image == *@* ]]; then
+        digest=${image#*@}
+        [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]] || die 'invalid image digest; use sha256:<64 lowercase hex characters>'
+    fi
+    if [[ $tagged == */* ]]; then
+        local host_label='[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?'
+        local host="($host_label([.]$host_label)*|\[[a-fA-F0-9:]+\])"
+        local path_part='[a-z0-9]+(([.]|_{1,2}|-+)[a-z0-9]+)*'
+        registry=${tagged%/*}
+        [[ $registry =~ ^($host(:[0-9]+)?|$path_part)(/$path_part)*$ ]] ||
+            die 'invalid image registry or repository prefix'
+    fi
+
+    need kubectl helm jq openssl
+    require_cluster
+    local enforcement
+    enforcement=$(k get namespace obsr -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')
+    [[ $enforcement == restricted ]] || die 'the obsr namespace must enforce restricted Pod Security; run up first'
+
+    local nonce release selector manifests job help_pod='' applied=false
+    nonce=$(openssl rand -hex 12)
+    release=obsr-image-smoke-$nonce
+    selector=obsr.dev/image-smoke=$release
+    local -a image_values=(
+        --set-string "global.image.registry=$registry"
+        --set-string "migrations.image.name=$name"
+        --set-string "migrations.image.tag=$tag"
+    )
+    if [[ -n $digest ]]; then
+        image_values+=(--set-string "migrations.image.digest=$digest")
+    fi
+
+    # Retain the actual chart security contexts and image for the --help Pod.
+    manifests=$(h template "$release" "$here/../helm/obsr" --namespace obsr \
+        --show-only templates/migrate/configmap.yaml --show-only templates/migrate/job.yaml \
+        --set migrations.enabled=true "${image_values[@]}" |
+        k -n obsr label --local -f - "$selector" -o json |
+        jq -es '{apiVersion: "v1", kind: "List", items: .}')
+    job=$(jq -er '.items[] | select(.kind == "Job") | .metadata.name' <<<"$manifests")
+
+    # The job cleanup also covers partial applies. Leave unrelated resources alone.
+    # shellcheck disable=SC2317,SC2329
+    image_smoke_cleanup() {
+        local status=$?
+        trap - EXIT
+        if [[ $applied == true ]]; then
+            k -n obsr delete job,configmap -l "$selector" --cascade=foreground \
+                --ignore-not-found --timeout=30s >/dev/null || status=1
+        fi
+        if [[ -n $help_pod ]]; then
+            k -n obsr delete "$help_pod" --ignore-not-found --timeout=30s >/dev/null || status=1
+        fi
+        exit "$status"
+    }
+    trap image_smoke_cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    stage "Smoke-test $image --help under restricted Pod Security"
+    # Use the image entrypoint; help needs no migration configuration.
+    help_pod=$(jq -e --arg release "$release" '
+        .items[] | select(.kind == "Job")
+        | {apiVersion: "v1", kind: "Pod",
+           metadata: {name: ($release + "-help")}, spec: .spec.template.spec}
+        | del(.spec.volumes, .spec.containers[0].volumeMounts, .spec.containers[0].command)
+        | .spec.containers[0].args = ["--help"]
+    ' <<<"$manifests" | k -n obsr create -f - -o name)
+    if ! k -n obsr wait --for='jsonpath={.status.phase}=Succeeded' "$help_pod" --timeout=120s; then
+        k -n obsr describe "$help_pod" >&2
+        die 'the --help Pod did not succeed'
+    fi
+    local help
+    help=$(k -n obsr logs "$help_pod")
+    grep -Eq '^Usage:[[:space:]]+obsr-admin([[:space:]]|$)' <<<"$help" ||
+        die 'the --help Pod logs did not contain obsr-admin usage'
+
+    stage 'Start the chart migration Job without installing a Helm release'
+    local existing
+    existing=$(k -n obsr get -f - --ignore-not-found -o name <<<"$manifests")
+    [[ -z $existing ]] || die "smoke resource name collision: $existing"
+    applied=true
+    k -n obsr apply -f - <<<"$manifests"
+    local job_uid migrate_pod
+    job_uid=$(k -n obsr get "job/$job" -o jsonpath='{.metadata.uid}')
+    if ! migrate_pod=$(k -n obsr wait --for=create -l "batch.kubernetes.io/controller-uid=$job_uid" \
+        pod --timeout=60s -o name); then
+        k -n obsr describe "job/$job" >&2
+        die 'the migration Job did not create a Pod'
+    fi
+    # The process may already have exited. A scheduled Pod alone is not proof it ran.
+    if ! k -n obsr wait --for='jsonpath={.status.containerStatuses[?(@.name=="migrate")].state.*.startedAt}' \
+        "$migrate_pod" --timeout=60s ||
+       ! k -n obsr get "$migrate_pod" -o json | jq -e '
+          .status.containerStatuses[] | select(.name == "migrate" and (.containerID // "") != "")
+          | .state
+          | (.running.startedAt // .terminated.startedAt // "") as $started
+          | $started != "" and $started != "0001-01-01T00:00:00Z"
+            and .terminated.reason != "StartError" and .terminated.reason != "ContainerCannotRun"
+       ' >/dev/null; then
+        k -n obsr describe "$migrate_pod" >&2
+        die 'the migration container did not start'
+    fi
+    printf 'Migration container started (migration success is not required).\n'
+)
+
 usage() {
-    printf 'Usage: %s {up|down [--purge]|status|check|deploy [helm args]|load-image IMAGE...|creds}\n' "$0"
+    printf 'Usage: %s {up|down [--purge]|status|check|deploy [helm args]|load-image IMAGE...|image-smoke ADMIN_IMAGE|creds}\n' "$0"
 }
 choose_domain
 case ${1:-} in
@@ -294,6 +408,7 @@ case ${1:-} in
         ;;
     deploy) shift; deploy "$@" ;;
     load-image) shift; [[ $# -gt 0 ]] || die 'supply at least one image'; load_image "$@" ;;
+    image-smoke) [[ $# == 2 ]] || die 'use image-smoke ADMIN_IMAGE'; image_smoke "$2" ;;
     creds)
         [[ $# == 1 ]] || die 'creds takes no arguments'
         [[ -s $state/credentials.env ]] || die 'development credentials not found'

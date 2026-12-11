@@ -1,0 +1,92 @@
+name: Build and smoke-test an OBSR image
+description: Load and smoke-test a native image, then optionally push it to GHCR by digest.
+
+inputs:
+  target:
+    description: Containerfile target
+    required: true
+  arch:
+    description: Native Linux architecture
+    required: true
+  version:
+    description: OCI version label
+    required: true
+  registry-image:
+    description: Untagged GHCR repository to publish to; empty means local only
+    default: ''
+  registry-token:
+    description: Token with write access to the GHCR repository
+    default: ''
+
+outputs:
+  digest:
+    description: Digest of the pushed platform index, including its attestations
+    value: ${{ steps.publish.outputs.digest }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Docker Buildx
+      id: buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+    - name: Prepare image metadata
+      id: metadata
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        commit=$(git show -s --format='%H %cI' HEAD)
+        read -r revision created <<< "$commit"
+        {
+          printf 'image=obsr-%s:smoke\n' "$TARGET"
+          echo 'labels<<EOF'
+          printf 'org.opencontainers.image.source=%s/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY"
+          printf 'org.opencontainers.image.revision=%s\n' "$revision"
+          printf 'org.opencontainers.image.version=%s\n' "$VERSION"
+          printf 'org.opencontainers.image.created=%s\n' "$created"
+          echo 'EOF'
+        } >> "$GITHUB_OUTPUT"
+    - name: Build and load into Docker
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+      with:
+        builder: ${{ steps.buildx.outputs.name }}
+        context: .
+        file: deploy/container/Containerfile
+        target: ${{ inputs.target }}
+        platforms: linux/${{ inputs.arch }}
+        tags: ${{ steps.metadata.outputs.image }}
+        labels: ${{ steps.metadata.outputs.labels }}
+        cache-from: type=gha,scope=obsr-${{ inputs.target }}-${{ inputs.arch }}
+        cache-to: type=gha,scope=obsr-${{ inputs.target }}-${{ inputs.arch }},mode=max
+        load: true
+        provenance: false
+    - name: Smoke-test the loaded image
+      shell: bash
+      env:
+        IMAGE: ${{ steps.metadata.outputs.image }}
+        TARGET: ${{ inputs.target }}
+      run: bash deploy/container/smoke.sh docker "$IMAGE" "obsr-$TARGET"
+    - name: Log in to GHCR
+      if: inputs.registry-image != ''
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ inputs.registry-token }}
+    # The Docker exporter cannot carry attestations. Use the same builder's
+    # warm cache to export the tested image with attestations by digest.
+    - name: Publish platform index by digest
+      if: inputs.registry-image != ''
+      id: publish
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+      with:
+        builder: ${{ steps.buildx.outputs.name }}
+        context: .
+        file: deploy/container/Containerfile
+        target: ${{ inputs.target }}
+        platforms: linux/${{ inputs.arch }}
+        labels: ${{ steps.metadata.outputs.labels }}
+        outputs: type=image,name=${{ inputs.registry-image }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+        provenance: mode=max
+        sbom: true

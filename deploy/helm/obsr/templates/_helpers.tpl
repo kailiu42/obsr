@@ -59,10 +59,11 @@ Name overrides replace the suffix of obsr-<name>, not the registry.
 {{- define "obsr.image" -}}
 {{- $values := get .root.Values (include "obsr.valuesKey" .) | default dict -}}
 {{- $image := $values.image | default dict -}}
-{{- $name := default (ternary "admin" (include "obsr.componentName" .) (eq .component "migrate")) .imageName -}}
+{{- $name := default (include "obsr.componentName" .) .imageName -}}
 {{- $repository := printf "obsr-%s" (default $name $image.name) -}}
 {{- with .root.Values.global.image.registry -}}
 {{- $repository = printf "%s/%s" . $repository -}}
 {{- end -}}
 {{- printf "%s:%s" $repository (default .root.Chart.AppVersion $image.tag) -}}
+{{- with $image.digest -}}{{ printf "@%s" . }}{{- end -}}
 {{- end -}}

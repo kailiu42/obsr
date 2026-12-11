@@ -1,0 +1,33 @@
+suite: workload images
+templates:
+  - templates/migrate/job.yaml
+chart:
+  appVersion: 4.5.6
+tests:
+  - it: maps the migration role to the admin binary image with the chart appVersion
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/kailiu42/obsr-admin:4.5.6
+
+  - it: lets an operator override the registry prefix, image suffix, tag and pull policy
+    set:
+      global.image.registry: registry.example.com:5000/team
+      migrations.image.name: admin-custom
+      migrations.image.tag: dev-42
+      migrations.image.pullPolicy: Never
+    asserts:
+      - isSubset:
+          path: spec.template.spec.containers[0]
+          content:
+            image: registry.example.com:5000/team/obsr-admin-custom:dev-42
+            imagePullPolicy: Never
+
+  - it: appends a digest without dropping the tag
+    set:
+      global.image.registry: ""
+      migrations.image.digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: obsr-admin:4.5.6@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef

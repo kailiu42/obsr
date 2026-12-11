@@ -1,5 +1,5 @@
 {{- if .Values.migrations.enabled -}}
-{{- $context := dict "root" . "component" "migrate" "dependencies" (list "database") -}}
+{{- $context := dict "root" . "component" "migrate" "imageName" "admin" "dependencies" (list "database") -}}
 apiVersion: batch/v1
 kind: Job
 metadata:

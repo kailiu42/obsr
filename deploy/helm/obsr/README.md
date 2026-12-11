@@ -20,8 +20,10 @@ will integrate the schemas exported by `obsr-admin config schema`.
   NetworkPolicy depends on the `instance`, `part-of` and `component` labels.
 - Use the common security context (non-root, no extra capabilities,
   `RuntimeDefault` seccomp, read-only root filesystem, and no automatic
-  service account token). A privileged build worker must opt out explicitly
-  and run in a separately administered namespace.
+  service account token). OBSR images run as UID 10001. If a role needs
+  a writable `/tmp`, mount an explicit `emptyDir` there rather than
+  making the root filesystem writable. A privileged build worker must
+  opt out explicitly and run in a separately administered namespace.
 - Keep `/livez`, `/readyz` and `/metrics` on internal port `9464`. Point
   kubelet probes at the admin listener; never publish it via a public route.
 - Pass the component's `config`, `podAnnotations` and list of `dependencies`
@@ -31,8 +33,9 @@ will integrate the schemas exported by `obsr-admin config schema`.
   config (component values win), mount `/etc/obsr/<component>.yaml`, and
   roll Pods when the configuration changes. Do not put secrets in config.
 - Supply database, Valkey/Redis, and OIDC credentials with existing
-  Kubernetes Secrets, not Helm values. `global.trustedCA` names an existing
-  ConfigMap with `ca.crt`, mounted at `/etc/obsr/ca/ca.crt`.
+  Kubernetes Secrets, not Helm values. Credential keys are configurable;
+  mounts use `/etc/obsr/secrets/<name>/<key>`. `global.trustedCA` names an
+  existing ConfigMap with `ca.crt`, mounted at `/etc/obsr/ca/ca.crt`.
 - Set `database.url` to a `postgres://` or `postgresql://` URL with the
   username, host, and database name, but without a password or TLS
   query parameters. Set `database.existingSecret` to a Secret containing
@@ -40,8 +43,15 @@ will integrate the schemas exported by `obsr-admin config schema`.
   read-only to `/etc/obsr/secrets/database/password`. To trust a private CA,
   set `database.tls.caSecret`; the chart sets `ssl_mode: verify-full` and
   points `ssl_root_cert_file` at `/etc/obsr/secrets/database-ca/ca.crt`.
-- Image names default to `<global.image.registry>/obsr-<image>` with the
-  chart's `appVersion` tag; set the actual registry and tag for deployment.
+- Image names follow the executable, not the workload:
+  `<global.image.registry>/obsr-<binary>` (for example, `obsr-api`).
+  Backend role templates (`srcstore`, `repostore`, `scheduler`, `dispatcher`,
+  `signer`, and `publisher`) pass `imageName: backend` to `obsr.image`;
+  the migration Job uses `obsr-admin`. The tag defaults to the chart's
+  `appVersion`. Set `global.image.registry` and `<role>.image.tag` for your
+  deployment, using `migrations.image` for the Job. Set
+  `<role>.image.digest` to `sha256:<64 lowercase hex characters>` to pin
+  the image; the chart renders `repository:tag@sha256:…`.
 
 ## Routing
 

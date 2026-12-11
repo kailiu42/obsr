@@ -12,7 +12,8 @@ tools_dir=$(cd -- "$tools_dir" && pwd)
 helm="$tools_dir/bin/helm"
 export HELM_PLUGINS="$tools_dir/plugins"
 
-"$tools_dir/bin/shellcheck" -x -P SCRIPTDIR "$chart_dir"/hack/*.sh "$chart_dir"/../../kind/*.sh
+"$tools_dir/bin/shellcheck" -x -P SCRIPTDIR "$chart_dir"/hack/*.sh \
+  "$chart_dir"/../../kind/*.sh "$chart_dir"/../../container/*.sh
 "$helm" unittest --strict "$chart_dir"
 
 tmp_dir=$(mktemp -d)
@@ -35,6 +36,27 @@ expect_schema_error /routing/mode routing.mode=unsupported
 expect_schema_error /database database.uriKey=uri
 expect_schema_error /database/url 'database.url=https://db.example.test/obsr'
 expect_schema_error /database/url 'database.url=postgres://obsr:bad-example@db.example.test/obsr'
+expect_schema_error /migrations/image/digest migrations.image.digest=sha256:abc
+
+# Exercise a backend role's imageName before the chart ships backend workloads.
+image_chart="$tmp_dir/image-chart"
+mkdir -p "$image_chart/templates"
+cp "$chart_dir"/{Chart.yaml,values.yaml,values.schema.json} "$image_chart"
+cp "$chart_dir/templates/_helpers.tpl" "$image_chart/templates"
+cat > "$image_chart/templates/image-check.yaml" <<'YAML'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: image-check
+data:
+  image: {{ include "obsr.image" (dict "root" . "component" "scheduler" "imageName" "backend") | quote }}
+YAML
+"$helm" template check "$image_chart" --show-only templates/image-check.yaml --set-string scheduler.image.tag=dev |
+  python3 -c 'import sys, yaml; print(yaml.safe_load(sys.stdin)["data"]["image"])' > "$tmp_dir/backend-image"
+if [[ $(<"$tmp_dir/backend-image") != ghcr.io/kailiu42/obsr-backend:dev ]]; then
+  printf 'Unexpected backend image: %s\n' "$(<"$tmp_dir/backend-image")" >&2
+  exit 1
+fi
 
 # Use the schema of each served v1 route in the checksum-verified Gateway API CRDs.
 python3 - "$tools_dir/standard-install.yaml" > "$tmp_dir/gateway-crds.json" <<'PY'
@@ -66,6 +88,7 @@ gateway_schemas="$tmp_dir/schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVer
 kubernetes_schemas='https://raw.githubusercontent.com/yannh/kubernetes-json-schema/8f3a9bddccbbf525cf0ec3580f752659011e1fa8/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json'
 fixtures="$chart_dir/ci"
 gateway_values=(--values "$fixtures/gateway-values.yaml")
+image_digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 
 render_case() {
   local version=$1 render_dir=$2 name=$3
@@ -99,6 +122,7 @@ for version in 1.34.0 1.37.0; do
   render_dir="$tmp_dir/$version"
   mkdir -p "$render_dir"
   render_case "$version" "$render_dir" default
+  render_case "$version" "$render_dir" digest --set-string "migrations.image.digest=$image_digest"
   render_case "$version" "$render_dir" gateway "${gateway_values[@]}"
   render_case "$version" "$render_dir" ingress-generic "${gateway_values[@]}" --values "$fixtures/ingress-generic-values.yaml"
   render_case "$version" "$render_dir" ingress-traefik "${gateway_values[@]}" --values "$fixtures/ingress-traefik-values.yaml"

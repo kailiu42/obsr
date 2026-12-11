@@ -57,10 +57,27 @@ Secrets. For local `psql` with `verify-full`, use the same Service DNS name
 in `host`, the loopback address in `hostaddr`, and `ca.crt` from Secret
 `obsr-pg-ca` as `sslrootcert`. Valkey requires the generated password.
 
-## Load images and tear down
+## Smoke-test the admin image
+
+After `up`, load a locally built admin image and use its exact tag:
 
 ```sh
-deploy/kind/obsr-kind.sh load-image obsr-api:dev
+deploy/kind/obsr-kind.sh load-image obsr-admin:dev-1
+deploy/kind/obsr-kind.sh image-smoke obsr-admin:dev-1
+```
+
+You can also use a pullable reference such as
+`registry.example.com:5000/team/obsr-admin:dev-1`, optionally pinned with
+`@sha256:<digest>`. Use an explicit tag other than `latest`. The smoke
+command checks that `--help` succeeds and prints usage in the restricted
+`obsr` namespace, then applies just the rendered migration ConfigMap and Job.
+It verifies that the migration container starts, not that migrations
+succeed (`obsr-admin migrate` is not yet implemented). The command removes
+its own resources without installing or modifying a Helm release.
+
+## Deploy and tear down
+
+```sh
 # Once the corresponding component templates and images exist, pass
 # additional values or --set options to the Helm upgrade:
 deploy/kind/obsr-kind.sh deploy
