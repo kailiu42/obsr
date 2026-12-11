@@ -260,6 +260,38 @@ pub trait BinaryRepository: Send + Sync {
         package: &MultibuildName,
     ) -> impl Future<Output = Result<Vec<Binary>, BuildError>> + Send;
 
+    /// Lists package binaries on the target whose header names match any requested name.
+    ///
+    /// Results are ordered by producing package and filename, not by request
+    /// order or preference. Repeated names do not duplicate results. An empty
+    /// request returns no results without querying the database.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::InvalidInput`] for a name containing NUL, or a
+    /// database or stored-value decoding failure.
+    fn list_by_names(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        names: &[&str],
+    ) -> impl Future<Output = Result<Vec<Binary>, BuildError>> + Send;
+
+    /// Lists all `:full` entries on the target in bytewise name order.
+    ///
+    /// Read [`Self::full_generation`] before listing when preparing a
+    /// conditional write. Use a `REPEATABLE READ` transaction for a consistent
+    /// snapshot across multiple reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database or stored-value decoding failure.
+    fn list_full(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+    ) -> impl Future<Output = Result<Vec<FullBinary>, BuildError>> + Send;
+
     /// Resolves the requested `:full` names, returning found entries in name order.
     ///
     /// # Errors
@@ -505,6 +537,60 @@ impl BinaryRepository for PgBinaries {
         .collect()
     }
 
+    async fn list_by_names(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        names: &[&str],
+    ) -> Result<Vec<Binary>, BuildError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        if names.iter().any(|name| name.contains('\0')) {
+            return Err(BuildError::InvalidInput);
+        }
+        sqlx::query_as!(
+            BinaryRow,
+            r#"SELECT id, package_name, filename, kind, name, epoch, version, release, binary_arch,
+                      hdrmd5, sha256, size, mtime, deps, job_id, job_attempt, NULL::text AS "full_name?"
+               FROM binaries
+               WHERE repository_id = $1 AND arch = $2 AND kind = 'package' AND name = ANY($3::text[])
+               ORDER BY package_name, filename"#,
+            target.repository_id,
+            target.arch.as_str(),
+            names as _,
+        )
+        .fetch_all(conn)
+        .await?
+        .into_iter()
+        .map(Binary::try_from)
+        .collect()
+    }
+
+    async fn list_full(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+    ) -> Result<Vec<FullBinary>, BuildError> {
+        sqlx::query_as!(
+            BinaryRow,
+            r#"SELECT b.id, b.package_name, b.filename, b.kind, b.name, b.epoch, b.version, b.release,
+                      b.binary_arch, b.hdrmd5, b.sha256, b.size, b.mtime, b.deps, b.job_id,
+                      b.job_attempt, f.name AS "full_name?"
+               FROM binary_full_entries f
+               JOIN binaries b ON (b.id, b.repository_id, b.arch) = (f.binary_id, f.repository_id, f.arch)
+               WHERE f.repository_id = $1 AND f.arch = $2
+               ORDER BY f.name COLLATE "C""#,
+            target.repository_id,
+            target.arch.as_str(),
+        )
+        .fetch_all(conn)
+        .await?
+        .into_iter()
+        .map(FullBinary::try_from)
+        .collect()
+    }
+
     async fn resolve_full(
         &self,
         conn: &mut PgConnection,
@@ -531,13 +617,7 @@ impl BinaryRepository for PgBinaries {
         .fetch_all(conn)
         .await?
         .into_iter()
-        .map(|mut row| {
-            let name = FileName::try_from(row.full_name.take().ok_or(BuildError::InvalidInput)?)?;
-            Ok(FullBinary {
-                name,
-                binary: Binary::try_from(row)?,
-            })
-        })
+        .map(FullBinary::try_from)
         .collect()
     }
 }
@@ -689,6 +769,18 @@ struct BinaryRow {
     job_id: i64,
     job_attempt: i32,
     full_name: Option<String>,
+}
+
+impl TryFrom<BinaryRow> for FullBinary {
+    type Error = BuildError;
+
+    fn try_from(mut row: BinaryRow) -> Result<Self, Self::Error> {
+        let name = FileName::try_from(row.full_name.take().ok_or(BuildError::InvalidInput)?)?;
+        Ok(Self {
+            name,
+            binary: Binary::try_from(row)?,
+        })
+    }
 }
 
 impl TryFrom<BinaryRow> for Binary {

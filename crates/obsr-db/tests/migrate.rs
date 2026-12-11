@@ -46,9 +46,13 @@ async fn pooled_and_dedicated_sessions_share_the_operator_policy() {
 async fn migrate_waits_for_a_concurrent_migrator_beyond_statement_timeout() {
     let fixture = TestDb::empty().await;
     let statement_timeout = Duration::from_millis(200);
-    let db = Db::connect(&DbOptions::new(fixture.url()).statement_timeout(statement_timeout))
-        .await
-        .expect("connect with a short statement timeout");
+    let db = Db::connect(
+        &DbOptions::new(fixture.url())
+            .application_name("obsr-test-waiting-migrator")
+            .statement_timeout(statement_timeout),
+    )
+    .await
+    .expect("connect with a short statement timeout");
     let mut first = fixture
         .db()
         .connect_direct()
@@ -63,9 +67,10 @@ async fn migrate_waits_for_a_concurrent_migrator_beyond_statement_timeout() {
             loop {
                 let waiting: bool = sqlx::query_scalar(
                     "SELECT EXISTS (
-                         SELECT FROM pg_locks
-                         WHERE locktype = 'advisory' AND NOT granted
-                           AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                         SELECT FROM pg_stat_activity
+                         WHERE datname = current_database() AND pid <> pg_backend_pid()
+                           AND application_name = 'obsr-test-waiting-migrator'
+                           AND query LIKE 'SELECT pg_try_advisory_lock(%'
                      )",
                 )
                 .fetch_one(fixture.db().pool())
