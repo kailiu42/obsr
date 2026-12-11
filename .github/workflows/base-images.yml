@@ -1,0 +1,34 @@
+name: Base images
+
+on:
+  pull_request:
+    paths:
+      - deploy/container/**
+      - .github/dependabot.yml
+      - .github/workflows/base-images.yml
+  schedule:
+    - cron: '17 19 * * 3' # Thursday at 03:17 Asia/Shanghai
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pins:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: bash deploy/container/bci-pins-test.sh
+      - run: bash deploy/container/bci-pins.sh labels
+
+  freshness:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: bash deploy/container/bci-pins.sh freshness 14

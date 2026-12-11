@@ -1,0 +1,33 @@
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /deploy/container
+    schedule:
+      interval: weekly
+      day: monday
+      time: '03:00'
+      timezone: Asia/Shanghai
+    groups:
+      bci:
+        patterns: ['*']
+    ignore:
+      - dependency-name: '*'
+        update-types: [version-update:semver-major, version-update:semver-minor, version-update:semver-patch]
+    commit-message:
+      prefix: container
+    open-pull-requests-limit: 2
+
+  - package-ecosystem: github-actions
+    directories: ['/', '/.github/actions/*']
+    schedule:
+      interval: weekly
+      day: monday
+      time: '03:00'
+      timezone: Asia/Shanghai
+    groups:
+      actions:
+        patterns: ['*']
+        update-types: [minor, patch]
+    commit-message:
+      prefix: ci
+    open-pull-requests-limit: 5
