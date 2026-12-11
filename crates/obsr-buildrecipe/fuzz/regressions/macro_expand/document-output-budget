@@ -1,0 +1,4 @@
+%global sample Hello
+%global sample %{sample} %{sample}
+%{sample}
+%{sample}

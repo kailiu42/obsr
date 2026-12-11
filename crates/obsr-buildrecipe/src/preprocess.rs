@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::{
     expr::{self, ExprError},
-    macros::{IncludeResolver, MacroError, MacroTable},
+    macros::{ExpansionBudget, IncludeResolver, MacroError, MacroTable},
     perl::{is_space, split_ws},
 };
 
@@ -95,6 +95,7 @@ pub enum PreprocessError {
 pub struct Preprocessor<'input> {
     input: &'input [u8],
     macros: MacroTable,
+    budget: ExpansionBudget,
     mode: Mode,
     skip: usize,
     source: Source,
@@ -154,6 +155,7 @@ impl<'input> Preprocessor<'input> {
         Self {
             input,
             macros,
+            budget: ExpansionBudget::for_document(input.len()),
             mode,
             skip: 0,
             source: Source::default(),
@@ -275,7 +277,9 @@ impl<'input> Preprocessor<'input> {
     }
 
     fn expand(&mut self, input: &[u8], source: &Source) -> BString {
-        let (expanded, error) = self.macros.expand_recovering(input, self.resolver);
+        let (expanded, error) =
+            self.macros
+                .expand_recovering(input, self.resolver, &mut self.budget);
         if let Some(error) = error {
             self.diagnostics.push(source.diagnostic(error));
         }
@@ -354,7 +358,7 @@ impl<'input> Preprocessor<'input> {
     fn open_conditional(&mut self, keyword: &[u8], arg: &[u8], source: &Source) -> bool {
         let (target, invert) = match keyword {
             b"if" | b"elif" => {
-                let active = match expr::parse_prefix(arg, None) {
+                let active = match self.budget.evaluate_condition(arg) {
                     Ok((value, complete)) => {
                         if !complete {
                             self.diagnostics.push(source.diagnostic(ExprError::Syntax));
@@ -423,7 +427,8 @@ impl<'input> Preprocessor<'input> {
             return;
         };
         self.included_bytes = self.included_bytes.saturating_add(raw.len());
-        if self.included_bytes > MAX_INCLUDED_BYTES {
+        let charged = self.budget.charge_bytes(raw.len());
+        if self.included_bytes > MAX_INCLUDED_BYTES || charged.is_err() {
             self.diagnostics
                 .push(source.diagnostic(MacroError::ResourceLimit));
             return;
@@ -493,7 +498,8 @@ impl Iterator for Preprocessor<'_> {
                     }
                     b"elif" | b"elifarch" | b"elifos" => {
                         if self.skip == 2 {
-                            self.skip = 0;
+                            // An expansion that replaces the directive with an error
+                            // marker must not make the following branch active.
                             let percent = expanded.len() - trim_start(&expanded).len();
                             drop(expanded.drain(percent + 1..percent + 3));
                             expanded = self.expand(&expanded, &line.source);

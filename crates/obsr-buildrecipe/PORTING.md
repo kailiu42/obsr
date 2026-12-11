@@ -22,6 +22,13 @@ Each `Line` distinguishes active text, skipped text, and consumed conditional
 directives. Review `diagnostics()` after draining the iterator. Spec consumers
 can supply an `IncludeResolver`; prjconf mode never uses it.
 
+`Preprocessor` and `read_config` budget expansion across an entire input,
+including conditional evaluation and any resolved includes. For callers
+expanding a document line by line, create one
+`macros::ExpansionBudget::for_document(input.len())` and pass it to
+`MacroTable::expand_line_with_budget` for each line. Use `MacroTable::expand_line`
+for independent calls that each get a fresh per-line budget.
+
 `BuildEnv` accepts a `DepExpander`, so callers can use a production solver
 without coupling this crate to that solver. `ExpandRequest::from_upstream_args`
 and `to_upstream_args` translate the obs-build list protocol. `ExpandResult` separates

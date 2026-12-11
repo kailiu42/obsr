@@ -1,0 +1,3 @@
+%define word %{rep xy 3}
+%{word}
+%[lua:string.upper("rpm")]

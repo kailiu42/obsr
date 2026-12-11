@@ -1,0 +1,4 @@
+%define sample_length %[lua:string.len(lua:string.rep("x", 750000))]
+%{sample_length}
+%{sample_length}
+%{sample_length}
