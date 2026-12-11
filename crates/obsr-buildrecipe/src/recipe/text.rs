@@ -1,0 +1,220 @@
+//! Perl string idioms shared by the Debian, PKGBUILD, and APKBUILD ports.
+//!
+//! Static patterns are compiled with Unicode disabled so `\s`, `\d`, and `.`
+//! have Perl's byte-string meaning. A Perl `$` anchor is written `\n?\z` where
+//! only the match or its captures are used; the ports never use such a pattern
+//! to delete text, so consuming the optional final newline is unobservable.
+
+use regex::bytes::{Regex, RegexBuilder};
+
+use super::RecipeError;
+use crate::perl::is_space;
+
+/// Largest recipe accepted by the Debian, PKGBUILD, and APKBUILD parsers.
+pub(super) const MAX_RECIPE_BYTES: usize = 4 << 20;
+/// Total bytes all shell-style expansions in one recipe may produce.
+const MAX_EXPANSION_BYTES: usize = 32 << 20;
+/// Nesting limit for recursive parameter and command expansion.
+const MAX_EXPANSION_DEPTH: usize = 64;
+
+/// Compiles a static byte-oriented pattern.
+pub(super) fn regex(pattern: &str) -> Regex {
+    RegexBuilder::new(pattern)
+        .unicode(false)
+        .build()
+        .expect("static recipe parser regex is valid")
+}
+
+/// Splits input into lines the way `<FH>` followed by `chomp` does.
+pub(super) fn lines(input: &[u8]) -> Vec<&[u8]> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let input = input.strip_suffix(b"\n").unwrap_or(input);
+    input.split(|&b| b == b'\n').collect()
+}
+
+/// Perl `split(/re/, $s)` for a pattern that never matches the empty string.
+///
+/// A leading empty field is kept and trailing empty fields are removed.
+pub(super) fn split<'a>(re: &Regex, input: &'a [u8]) -> Vec<&'a [u8]> {
+    let mut fields = Vec::new();
+    let mut start = 0;
+    for found in re.find_iter(input) {
+        fields.push(&input[start..found.start()]);
+        start = found.end();
+    }
+    fields.push(&input[start..]);
+    while fields.last().is_some_and(|field| field.is_empty()) {
+        fields.pop();
+    }
+    fields
+}
+
+/// Strips leading and trailing Perl `\s` bytes.
+pub(super) fn trim_space(input: &[u8]) -> &[u8] {
+    let start = input
+        .iter()
+        .position(|&b| !is_space(b))
+        .unwrap_or(input.len());
+    let end = input
+        .iter()
+        .rposition(|&b| !is_space(b))
+        .map_or(start, |i| i + 1);
+    &input[start..end]
+}
+
+/// Removes the first occurrence of `needle`, as `s/\Qneedle\E//` does.
+pub(super) fn remove_first(haystack: &mut Vec<u8>, needle: &[u8]) {
+    if let Some(index) = haystack
+        .windows(needle.len().max(1))
+        .position(|window| window == needle)
+        .filter(|_| !needle.is_empty())
+    {
+        haystack.drain(index..index + needle.len());
+    }
+}
+
+/// Perl string truthiness: undefined, empty, and `"0"` are false.
+pub(super) fn truthy(value: Option<&[u8]>) -> bool {
+    !matches!(value, None | Some(b"" | b"0"))
+}
+
+/// Appends `%XX` with uppercase hex digits, as `sprintf("%%%02X", ord)` does.
+pub(super) fn push_percent(out: &mut Vec<u8>, byte: u8) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.extend_from_slice(&[
+        b'%',
+        HEX[usize::from(byte >> 4)],
+        HEX[usize::from(byte & 15)],
+    ]);
+}
+
+/// Decodes every `%XX` escape; `skip_nul` drops `%00` instead of decoding it.
+pub(super) fn percent_decode(input: &[u8], skip_nul: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        if input[index] == b'%'
+            && let Some(&[high, low]) = input.get(index + 1..index + 3)
+            && let (Some(high), Some(low)) = (hex(high), hex(low))
+        {
+            let byte = high << 4 | low;
+            if !(skip_nul && byte == 0) {
+                out.push(byte);
+            }
+            index += 3;
+        } else {
+            out.push(input[index]);
+            index += 1;
+        }
+    }
+    out
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    (byte as char).to_digit(16).map(|digit| digit as u8)
+}
+
+/// Escapes `%` as `%25`, the first step of upstream `unquotesplit`.
+pub(super) fn escape_percent(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    for &byte in input {
+        if byte == b'%' {
+            out.extend_from_slice(b"%25");
+        } else {
+            out.push(byte);
+        }
+    }
+    out
+}
+
+/// Work and recursion limits for one shell-style recipe evaluation.
+///
+/// Upstream has no such limits; inputs that exceed them would exhaust memory
+/// or time in Perl and are recorded in `known-differences.toml`.
+#[derive(Debug)]
+pub(super) struct Budget {
+    bytes: usize,
+    depth: usize,
+}
+
+impl Budget {
+    pub(super) fn new() -> Self {
+        Self {
+            bytes: MAX_EXPANSION_BYTES,
+            depth: MAX_EXPANSION_DEPTH,
+        }
+    }
+
+    /// Charges for producing `len` bytes of expanded text.
+    pub(super) fn charge(&mut self, len: usize) -> Result<(), RecipeError> {
+        self.bytes = self
+            .bytes
+            .checked_sub(len)
+            .ok_or(RecipeError::ResourceLimit)?;
+        Ok(())
+    }
+
+    /// Enters a nested expansion; pair with [`Self::leave`].
+    pub(super) fn enter(&mut self) -> Result<(), RecipeError> {
+        self.depth = self
+            .depth
+            .checked_sub(1)
+            .ok_or(RecipeError::ResourceLimit)?;
+        Ok(())
+    }
+
+    pub(super) fn leave(&mut self) {
+        self.depth += 1;
+    }
+}
+
+/// Rejects recipes larger than the parsers accept.
+pub(super) fn check_size(input: &[u8]) -> Result<(), RecipeError> {
+    if input.len() > MAX_RECIPE_BYTES {
+        return Err(RecipeError::ResourceLimit);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_keeps_leading_and_drops_trailing_empty_fields() {
+        let re = regex(r"\s*,\s*");
+        assert_eq!(split(&re, b""), Vec::<&[u8]>::new());
+        assert_eq!(split(&re, b",a , b,,"), [&b""[..], b"a", b"b"]);
+        assert_eq!(split(&re, b"a,,b"), [&b"a"[..], b"", b"b"]);
+    }
+
+    #[test]
+    fn lines_follow_chomp() {
+        assert_eq!(lines(b""), Vec::<&[u8]>::new());
+        assert_eq!(lines(b"\n"), [&b""[..]]);
+        assert_eq!(lines(b"a\n\nb"), [&b"a"[..], b"", b"b"]);
+        assert_eq!(lines(b"a\r\n"), [&b"a\r"[..]]);
+    }
+
+    #[test]
+    fn percent_codec_round_trips_and_ignores_invalid_escapes() {
+        let mut encoded = Vec::new();
+        push_percent(&mut encoded, b' ');
+        push_percent(&mut encoded, 0xab);
+        assert_eq!(encoded, b"%20%AB");
+        assert_eq!(percent_decode(b"%20%ab%zz%4", false), b" \xab%zz%4");
+        assert_eq!(percent_decode(b"a%00b", true), b"ab");
+        assert_eq!(escape_percent(b"5%"), b"5%25");
+    }
+
+    #[test]
+    fn remove_first_is_literal() {
+        let mut text = b"linux-any-linux-amd64".to_vec();
+        remove_first(&mut text, b"linux-");
+        assert_eq!(text, b"any-linux-amd64");
+        remove_first(&mut text, b"");
+        assert_eq!(text, b"any-linux-amd64");
+    }
+}

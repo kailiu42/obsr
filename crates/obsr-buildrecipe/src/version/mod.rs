@@ -21,6 +21,20 @@ pub enum VersionMode {
     Dependency,
 }
 
+/// Compares dependency versions with the comparator obs-build selects for a binarytype.
+///
+/// `deb` and `apk` have their own comparisons; every other type, including
+/// Arch Linux packages, uses the RPM dependency comparison as `Build.pm` does,
+/// not pacman's `vercmp`.
+#[must_use]
+pub fn for_binarytype(binarytype: &[u8], left: &[u8], right: &[u8]) -> Ordering {
+    match binarytype {
+        b"deb" => deb(left, right),
+        b"apk" => apk(left, right),
+        _ => rpm(left, right, VersionMode::Dependency),
+    }
+}
+
 fn evr(input: &[u8]) -> (&[u8], &[u8], &[u8]) {
     let (epoch, rest) = input
         .iter()

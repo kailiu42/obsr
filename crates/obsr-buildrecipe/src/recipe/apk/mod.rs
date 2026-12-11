@@ -1,0 +1,525 @@
+//! Alpine `APKBUILD` parsing, ported from `Build::Apk::parse`.
+//!
+//! Upstream evaluates the APKBUILD preamble with a small shell subset:
+//! assignments, `if`/`elif`/`else`/`fi`, `[ .. ] && cmd`, `case`, and bounded
+//! `for` and `while` loops. Nothing is executed; `$(..)` only supports
+//! `printf %Nd` and `$((..))` only integer `+` and `-`.
+
+mod cond;
+mod glob;
+mod words;
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::LazyLock,
+};
+
+use bstr::BString;
+use regex::bytes::{Captures, Regex, RegexBuilder};
+
+use self::cond::do_test;
+use super::{
+    RecipeError, RecipeInfo, RemoteAsset,
+    text::{Budget, check_size, lines, regex, split, truthy},
+};
+use crate::{
+    perl::{is_space, split_ws},
+    prjconf::{BuildConfig, get_target_arch_os},
+};
+
+static BLANK: LazyLock<Regex> = LazyLock::new(|| regex(r"\A\s*\z"));
+static COMMENT: LazyLock<Regex> = LazyLock::new(|| regex(r"\A\s*#"));
+static CONDITION: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"\A(el)?if\s+(?:test|\[)\s+(.*?)\s*\]?\s*;\s*then\s*\z"));
+static FI: LazyLock<Regex> = LazyLock::new(|| regex(r"\Afi\s*\z"));
+static ELSE: LazyLock<Regex> = LazyLock::new(|| regex(r"\Aelse\s*\z"));
+static TEST_AND: LazyLock<Regex> = LazyLock::new(|| regex(r"\A\s*(?:test|\[)(.*?)\]?\s+&&\s+(.*)"));
+static CASE: LazyLock<Regex> = LazyLock::new(|| regex(r"\Acase +(.*?) +in"));
+static CASE_PATTERN_SEPARATOR: LazyLock<Regex> = LazyLock::new(|| regex(r"[ \t|]+"));
+static CASE_END: LazyLock<Regex> = LazyLock::new(|| regex(r";;\s*\z"));
+static FOR: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"\Afor ([a-zA-Z_][a-zA-Z0-9]*) in (.*);\s*do\s*\z"));
+static WHILE: LazyLock<Regex> = LazyLock::new(|| regex(r"\Awhile\s+\[\s(.+)\s+\]\s*;\s*do\s*\z"));
+static DONE: LazyLock<Regex> = LazyLock::new(|| regex(r"\A\s*done"));
+static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| regex(r#"\A([a-zA-Z0-9_]*)=(["']?)(.*?)\z"#));
+static FUNCTION: LazyLock<Regex> = LazyLock::new(|| regex(r"\A[a-z]+\(\)"));
+static DIGEST: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([a-fA-F0-9]{16,})"));
+static RENAMED_SOURCE: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([^/]+)::(.*)\z"));
+static REMOTE_URL: LazyLock<Regex> = LazyLock::new(|| regex(r"(?s)\Ahttps?://.*/[^./][^/]+\n?\z"));
+static FUZZY_VERSION: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([a-zA-Z0-9._+-]+)~"));
+
+/// Iterations of one `for` or `while` loop that upstream evaluates.
+const MAX_LOOP_ITERATIONS: u32 = 100;
+/// Compiled glob patterns kept per recipe.
+const MAX_CACHED_GLOBS: usize = 256;
+/// Compiled size limit for one glob pattern.
+const MAX_GLOB_REGEX_BYTES: usize = 1 << 20;
+
+/// Shell variables and limits for one APKBUILD evaluation.
+#[derive(Debug)]
+struct Shell {
+    vars: HashMap<BString, BString>,
+    budget: Budget,
+    globs: HashMap<String, Regex>,
+}
+
+impl Shell {
+    fn new(carch: Option<&[u8]>) -> Self {
+        let mut vars = HashMap::new();
+        if let Some(arch) = carch {
+            vars.insert("CARCH".into(), arch.into());
+        }
+        Self {
+            vars,
+            budget: Budget::new(),
+            globs: HashMap::new(),
+        }
+    }
+
+    fn set(&mut self, name: &[u8], value: Option<BString>) {
+        match value {
+            Some(value) => self.vars.insert(name.into(), value),
+            None => self.vars.remove(name),
+        };
+    }
+
+    /// Compiles `prefix (?:glob) suffix`, failing where Perl's regex compiler dies.
+    fn glob(
+        &mut self,
+        glob: &[u8],
+        lazy: bool,
+        prefix: &str,
+        suffix: &str,
+    ) -> Result<Regex, RecipeError> {
+        let pattern = format!("{prefix}(?:{}){suffix}", glob::translate(glob, lazy)?);
+        if let Some(re) = self.globs.get(&pattern) {
+            return Ok(re.clone());
+        }
+        self.budget.charge(pattern.len())?;
+        let re = RegexBuilder::new(&pattern)
+            .unicode(false)
+            .size_limit(MAX_GLOB_REGEX_BYTES)
+            .dfa_size_limit(MAX_GLOB_REGEX_BYTES)
+            .build()
+            .map_err(|_| RecipeError::ResourceLimit)?;
+        if self.globs.len() >= MAX_CACHED_GLOBS {
+            self.globs.clear();
+        }
+        self.globs.insert(pattern, re.clone());
+        Ok(re)
+    }
+}
+
+/// State of the innermost `case` statement.
+#[derive(Debug)]
+enum Case {
+    /// Looking for the branch matching this word.
+    Pending(BString),
+    /// In the matching branch (`true`) or past its `;;` (`false`).
+    Matched(bool),
+}
+
+#[derive(Debug)]
+enum LoopKind {
+    For {
+        var: BString,
+        values: VecDeque<BString>,
+    },
+    While {
+        condition: Vec<u8>,
+    },
+}
+
+#[derive(Debug)]
+struct Loop {
+    iterations: u32,
+    kind: LoopKind,
+    body: Vec<Vec<u8>>,
+}
+
+/// Lines from the recipe, with upstream's pushback queue for loop bodies.
+struct Reader<'a> {
+    file: std::vec::IntoIter<&'a [u8]>,
+    pushback: VecDeque<Vec<u8>>,
+}
+
+impl Reader<'_> {
+    fn next_line(&mut self) -> Option<Vec<u8>> {
+        self.pushback
+            .pop_front()
+            .or_else(|| self.file.next().map(<[u8]>::to_vec))
+    }
+
+    /// Reads a loop body up to `done`, as upstream `readloopbody` does.
+    fn loop_body(&mut self) -> Option<Vec<Vec<u8>>> {
+        let mut body = Vec::new();
+        for line in self.file.by_ref() {
+            if DONE.is_match(line) {
+                break;
+            }
+            let start = line
+                .iter()
+                .position(|&b| !is_space(b))
+                .unwrap_or(line.len());
+            body.push(line[start..].to_vec());
+        }
+        if body.is_empty() {
+            return None;
+        }
+        body.push(b"done".to_vec());
+        Some(body)
+    }
+}
+
+/// Incremental form of the quote matching in upstream's unbalanced `unquotesplit`.
+///
+/// Quotes pair up left to right; an unquoted `#` ends the scan. Quoted text
+/// is re-encoded without quote characters, so expansions cannot change this.
+#[derive(Debug, Default)]
+struct QuoteScan {
+    position: usize,
+    open: Option<u8>,
+}
+
+impl QuoteScan {
+    fn balanced(&mut self, text: &[u8]) -> bool {
+        while self.position < text.len() {
+            let byte = text[self.position];
+            self.position += 1;
+            match self.open {
+                Some(quote) if byte == quote => self.open = None,
+                Some(_) => {}
+                None if byte == b'"' || byte == b'\'' => self.open = Some(byte),
+                None if byte == b'#' => {
+                    self.position = text.len();
+                    return true;
+                }
+                None => {}
+            }
+        }
+        self.open.is_none()
+    }
+}
+
+fn group<'h>(captures: &Captures<'h>, index: usize) -> &'h [u8] {
+    captures.get(index).map_or(&b""[..], |m| m.as_bytes())
+}
+
+/// Parses the preamble variables of an `APKBUILD`.
+///
+/// `subpacks`, when present, starts with the main package name; it is empty
+/// if the recipe sets `subpackages` but not `pkgname`.
+///
+/// # Errors
+///
+/// Returns [`RecipeError::Malformed`] where upstream dies (an `elif` without
+/// `if`, or a glob Perl cannot compile) and [`RecipeError::ResourceLimit`]
+/// when evaluation exceeds its budget.
+pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeError> {
+    check_size(input)?;
+    let (arch, _) = get_target_arch_os(config);
+    let carch = arch.map(|arch| match arch {
+        b"i386" | b"i486" | b"i586" | b"i686" => &b"x86"[..],
+        arch => arch,
+    });
+    let mut shell = Shell::new(carch);
+    let mut reader = Reader {
+        file: lines(input).into_iter(),
+        pushback: VecDeque::new(),
+    };
+    let mut ifs: Vec<u32> = Vec::new();
+    let mut preamble = true;
+    let mut case: Option<Case> = None;
+    let mut active_loop: Option<Loop> = None;
+
+    while let Some(mut line) = reader.next_line() {
+        shell.budget.charge(line.len())?;
+        if reader.pushback.is_empty()
+            && let Some(lp) = &mut active_loop
+        {
+            lp.iterations += 1;
+            if lp.iterations <= MAX_LOOP_ITERATIONS {
+                let repeat = match &mut lp.kind {
+                    LoopKind::For { var, values } => match values.pop_front() {
+                        Some(value) => {
+                            shell.vars.insert(var.clone(), value);
+                            true
+                        }
+                        None => false,
+                    },
+                    LoopKind::While { condition } => {
+                        let condition = condition.clone();
+                        do_test(shell.unquotesplit(&condition)?)
+                    }
+                };
+                if repeat {
+                    reader.pushback.extend(lp.body.iter().cloned());
+                    continue;
+                }
+            }
+            active_loop = None;
+            continue;
+        }
+
+        if case.is_some() {
+            if line.starts_with(b"esac") {
+                case = None;
+                continue;
+            }
+            if let Some(Case::Pending(word)) = &case {
+                let word = word.clone();
+                let Some(close) = line.iter().position(|&b| b == b')') else {
+                    continue;
+                };
+                let patterns = split(&CASE_PATTERN_SEPARATOR, &line[..close]);
+                let mut matched = false;
+                for pattern in patterns.into_iter().filter(|p| !p.is_empty()) {
+                    // Every pattern is compiled, so an invalid one dies even after a match.
+                    let re = shell.glob(pattern, false, r"\A", r"\n?\z")?;
+                    matched |= re.is_match(&word);
+                }
+                if !matched {
+                    continue;
+                }
+                let rest = line[close + 1..]
+                    .iter()
+                    .position(|&b| !is_space(b))
+                    .map_or(line.len(), |offset| close + 1 + offset);
+                line.drain(..rest);
+                case = Some(Case::Matched(true));
+            }
+            if matches!(case, Some(Case::Matched(false))) {
+                continue;
+            }
+            if let Some(end) = CASE_END.find(&line) {
+                line.truncate(end.start());
+                case = Some(Case::Matched(false));
+            }
+        }
+
+        if BLANK.is_match(&line) || COMMENT.is_match(&line) {
+            continue;
+        }
+        let start = line
+            .iter()
+            .position(|&b| !is_space(b))
+            .unwrap_or(line.len());
+        line.drain(..start);
+
+        if preamble && let Some(captures) = CONDITION.captures(&line) {
+            if captures.get(1).is_some() {
+                let last = ifs
+                    .last_mut()
+                    .ok_or(RecipeError::Malformed("elif without if"))?;
+                *last += 1;
+                if *last != 1 {
+                    continue;
+                }
+                ifs.pop();
+            }
+            let args = shell.unquotesplit(group(&captures, 2))?;
+            ifs.push(u32::from(do_test(args)));
+            continue;
+        }
+        if !ifs.is_empty() {
+            if FI.is_match(&line) {
+                ifs.pop();
+                continue;
+            }
+            if ELSE.is_match(&line) {
+                if let Some(last) = ifs.last_mut() {
+                    *last += 1;
+                }
+                continue;
+            }
+            if ifs.iter().any(|&state| state != 1) {
+                continue;
+            }
+        }
+        if preamble && let Some(captures) = TEST_AND.captures(&line) {
+            let condition = group(&captures, 1).to_vec();
+            let command = group(&captures, 2).to_vec();
+            line = command;
+            if !do_test(shell.unquotesplit(&condition)?) {
+                continue;
+            }
+        }
+        if preamble && line.starts_with(b"case ") {
+            if let Some(captures) = CASE.captures(&line) {
+                let subject = group(&captures, 1).to_vec();
+                case = shell
+                    .unquotesplit(&subject)?
+                    .into_iter()
+                    .next()
+                    .map(Case::Pending);
+            }
+            continue;
+        }
+        if preamble && active_loop.is_none() && reader.pushback.is_empty() {
+            if let Some(captures) = FOR.captures(&line) {
+                let var = BString::from(group(&captures, 1));
+                let values = shell.unquotesplit(group(&captures, 2))?;
+                if let Some(body) = reader.loop_body()
+                    && !values.is_empty()
+                {
+                    active_loop = Some(Loop {
+                        iterations: 0,
+                        kind: LoopKind::For {
+                            var,
+                            values: values.into(),
+                        },
+                        body,
+                    });
+                    reader.pushback.push_back(b"done".to_vec());
+                }
+                continue;
+            }
+            if let Some(captures) = WHILE.captures(&line) {
+                let condition = group(&captures, 1).to_vec();
+                if let Some(body) = reader.loop_body() {
+                    active_loop = Some(Loop {
+                        iterations: 0,
+                        kind: LoopKind::While { condition },
+                        body,
+                    });
+                    reader.pushback.push_back(b"done".to_vec());
+                }
+                continue;
+            }
+        }
+
+        let Some(captures) = ASSIGNMENT.captures(&line) else {
+            if FUNCTION.is_match(&line) {
+                preamble = false;
+            }
+            continue;
+        };
+        let name = group(&captures, 1);
+        if !preamble && name != b"sha256sums" && name != b"sha512sums" {
+            continue;
+        }
+        let quote = group(&captures, 2);
+        if quote.is_empty() {
+            let words = shell.unquotesplit(group(&captures, 3))?;
+            shell.set(name, words.into_iter().next());
+            continue;
+        }
+        let mut value = [quote, group(&captures, 3)].concat();
+        // Upstream rewrites this construct to something its expander supports.
+        let construct = b"${_pyname%${_pyname#?}}";
+        if let Some(at) = value
+            .windows(construct.len())
+            .position(|window| window == construct)
+        {
+            value.splice(at..at + construct.len(), b"${_pyname:0:1}".iter().copied());
+        }
+        // Upstream re-splits the whole value after each appended line. Whether
+        // the quotes balance depends only on the raw text, so track that
+        // incrementally and split once, keeping long values linear.
+        let mut quotes = QuoteScan::default();
+        loop {
+            if quotes.balanced(&value) {
+                let words = shell
+                    .unquotesplit_unbalanced(&value)?
+                    .ok_or(RecipeError::Malformed("inconsistent quote scan"))?;
+                shell.set(name, words.into_iter().next());
+                break;
+            }
+            let Some(next) = reader.next_line() else {
+                break;
+            };
+            value.push(b'\n');
+            value.extend_from_slice(&next);
+        }
+    }
+    Ok(result(&shell))
+}
+
+fn result(shell: &Shell) -> RecipeInfo {
+    let var = |name: &str| shell.vars.get(name.as_bytes());
+    let mut info = RecipeInfo {
+        name: var("pkgname").cloned(),
+        version: var("pkgver").cloned(),
+        release: var("pkgrel").map(|rel| [&b"r"[..], rel].concat().into()),
+        ..RecipeInfo::default()
+    };
+    let mut names = vec!["depends", "makedepends"];
+    if var("makedepends").is_none() {
+        names.extend(["makedepends_build", "makedepends_host"]);
+    }
+    let options = var("options").map(|o| o.as_slice());
+    if !truthy(options) || !split_ws(options.unwrap_or_default()).any(|o| o == b"!check") {
+        names.push("checkdepends");
+    }
+    for name in names {
+        if let Some(value) = var(name) {
+            info.deps.extend(split_ws(value).map(BString::from));
+        }
+    }
+    if let Some(subpackages) = var("subpackages").filter(|s| truthy(Some(s))) {
+        info.subpacks.push(info.name.clone().unwrap_or_default());
+        for subpackage in split_ws(subpackages) {
+            let name = subpackage
+                .iter()
+                .position(|&b| b == b':')
+                .map_or(subpackage, |colon| &subpackage[..colon]);
+            info.subpacks.push(name.into());
+        }
+    }
+    for dep in &mut info.deps {
+        if let Some(captures) = FUZZY_VERSION.captures(dep) {
+            let name_end = captures.get(1).map_or(0, |m| m.end());
+            dep.insert(name_end, b'=');
+        }
+    }
+    info.remote_assets = assets(shell);
+    info
+}
+
+/// Pairs sources with checksums, as upstream `get_assets` does.
+fn assets(shell: &Shell) -> Vec<RemoteAsset> {
+    let mut digests = Vec::new();
+    for kind in ["sha512", "sha256"] {
+        let Some(sums) = shell
+            .vars
+            .get(format!("{kind}sums").as_bytes())
+            .filter(|sums| truthy(Some(sums)))
+        else {
+            continue;
+        };
+        for line in sums.split(|&b| b == b'\n') {
+            if let Some(captures) = DIGEST.captures(line) {
+                digests.push(BString::from(
+                    [kind.as_bytes(), b":", group(&captures, 1)].concat(),
+                ));
+            }
+        }
+        if !digests.is_empty() {
+            break;
+        }
+    }
+    let source = shell
+        .vars
+        .get(&b"source"[..])
+        .filter(|s| truthy(Some(s)))
+        .map_or(&b""[..], |s| s.as_slice());
+    let mut digests = digests.into_iter();
+    let mut assets = Vec::new();
+    for source in split_ws(source) {
+        let (file, url) = match RENAMED_SOURCE.captures(source) {
+            Some(captures) => (Some(group(&captures, 1)), group(&captures, 2)),
+            None => (None, source),
+        };
+        let digest = digests.next();
+        if !REMOTE_URL.is_match(url) {
+            continue;
+        }
+        assets.push(RemoteAsset {
+            url: Some(url.into()),
+            digest,
+            file: file.map(BString::from),
+            ..RemoteAsset::default()
+        });
+    }
+    assets
+}
