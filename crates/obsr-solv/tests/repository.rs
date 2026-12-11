@@ -1,0 +1,391 @@
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::path::Path;
+
+use obsr_solv::{BinRef, BinaryInfo, DistType, Pool, PrpNotReady, RepoOrder, SolvError};
+
+fn package(name: &str, version: &str) -> BinaryInfo {
+    BinaryInfo {
+        name: name.into(),
+        arch: "noarch".into(),
+        version: version.into(),
+        ..BinaryInfo::default()
+    }
+}
+
+#[test]
+fn repository_cache_preserves_bssolv_package_fields() {
+    let mut pool = Pool::new();
+    let pkg = BinaryInfo {
+        epoch: Some("2".into()),
+        release: Some("3".into()),
+        source: Some("utility-src".into()),
+        path: Some("sub/utility.rpm".into()),
+        id: Some("cache:5".into()),
+        hdrmd5: Some("0123456789abcdef0123456789abcdef".into()),
+        annotation: Some("bootstrap".into()),
+        provides: vec!["virtual-utility".into()],
+        requires: vec!["runtime >= 1".into()],
+        ..package("utility", "4")
+    };
+    let repo = pool
+        .repo_from_data("project/repo", std::slice::from_ref(&pkg))
+        .expect("import package");
+    let mut cache = Vec::new();
+    pool.write_solv(repo, &mut cache).expect("write repository");
+
+    let mut reader = Pool::new();
+    let repo = reader
+        .repo_from_solv("copied", &cache)
+        .expect("read repository");
+    let id = reader.packages(repo).next().expect("one package");
+    assert!(pool.pkg(id).is_none(), "package indexes cannot cross pools");
+    let package = reader.pkg(id).expect("read package");
+    assert_eq!(
+        package.full_path("x86_64").as_deref(),
+        Some("copied/x86_64/:full/sub/utility.rpm")
+    );
+    let got = package.data();
+    assert_eq!(
+        (&got.name, &got.arch, &got.version),
+        (&pkg.name, &pkg.arch, &pkg.version)
+    );
+    assert_eq!(
+        (got.epoch, got.release, got.source),
+        (pkg.epoch, pkg.release, pkg.source)
+    );
+    assert_eq!(
+        (got.path, got.id, got.hdrmd5),
+        (pkg.path, pkg.id, pkg.hdrmd5)
+    );
+    assert_eq!(got.annotation, pkg.annotation);
+    assert_eq!(got.requires, ["runtime >= 1"]);
+    assert!(got.provides.iter().any(|dep| dep == "virtual-utility"));
+    reader
+        .create_whatprovides(RepoOrder::Ordered)
+        .expect("provider index");
+    assert_eq!(reader.whatprovides("utility >= 2:4-3"), [id]);
+}
+
+#[test]
+fn bad_solv_cache_does_not_poison_pool() {
+    let mut pool = Pool::new();
+    let original = pool
+        .repo_from_data("good", &[package("keep", "1")])
+        .expect("seed");
+    assert!(
+        pool.repo_from_solv("bad", b"SOLV").is_err(),
+        "truncated cache"
+    );
+    pool.create_whatprovides(RepoOrder::Ordered)
+        .expect("rebuild index");
+    assert_eq!(
+        pool.whatprovides("keep"),
+        pool.packages(original).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_bad_dependency_affects_only_the_package_that_requires_it() {
+    let mut pool = Pool::new();
+    let broken = BinaryInfo {
+        requires: vec!["(missing <IF> condition".into()],
+        ..package("broken", "1")
+    };
+    let repo = pool
+        .repo_from_data("test", &[broken, package("keep", "1")])
+        .expect("load records");
+    pool.create_whatprovides(RepoOrder::Ordered)
+        .expect("build index");
+    assert_eq!(
+        pool.whatprovides("keep"),
+        pool.packages(repo).skip(1).collect::<Vec<_>>()
+    );
+    let expander = obsr_solv::expander::Expander::new(&mut pool, &Default::default());
+    let request = obsr_solv::expander::ExpandRequest::from_args(["broken"]);
+    let errors = expander
+        .expand(&mut pool, &request)
+        .expect_err("selected broken package");
+    assert!(errors.iter().any(|err| matches!(
+        err,
+        obsr_solv::expander::ExpandProblem::BadDependency { .. }
+    )));
+}
+
+#[test]
+fn raw_providers_include_the_rpm_system_capability() {
+    let mut pool = Pool::new();
+    pool.create_whatprovides(RepoOrder::Ordered)
+        .expect("empty index");
+    let providers = pool.whatprovides("rpmlib(PayloadIsZstd) <= 5.4.18-1");
+    assert!(matches!(providers.as_slice(), [id] if id.is_system()));
+}
+
+#[test]
+fn download_on_demand_cache_cannot_be_used_for_scheduling() {
+    let mut native = obsr_solv_sys::Pool::new();
+    let id = native.add_repo("remote").expect("create fixture");
+    native
+        .set_repo_metadata(
+            id,
+            &obsr_solv_sys::RepoMetadata {
+                dod_url: Some("https://example.org/on-demand/"),
+                ..obsr_solv_sys::RepoMetadata::default()
+            },
+        )
+        .expect("write fixture metadata");
+    native.internalize(id).expect("finalize fixture");
+    let cache = native.serialize_repo(id).expect("encode fixture");
+    let mut pool = Pool::new();
+    let repo = pool
+        .repo_from_solv("remote", &cache)
+        .expect("inspect remote cache");
+    assert!(matches!(
+        pool.create_whatprovides(RepoOrder::Ordered),
+        Err(SolvError::Unsupported(_))
+    ));
+    assert!(matches!(
+        pool.update_from_bins(repo, Path::new("."), &[]),
+        Err(SolvError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn scheduler_sees_local_and_waiting_remote_sources() {
+    let mut pool = Pool::new();
+    let local = BinaryInfo {
+        source: Some("src".into()),
+        ..package("local-bin", "1")
+    };
+    let remote = BinaryInfo {
+        source: Some("other-src".into()),
+        ..package("remote-bin", "1")
+    };
+    let r0 = pool
+        .repo_from_data("local", &[local, package("shadowed", "1")])
+        .expect("local");
+    let r1 = pool
+        .repo_from_data("remote", &[remote, package("shadowed", "9")])
+        .expect("remote");
+    let wait = PrpNotReady::from([("remote".into(), BTreeSet::from(["other-src".into()]))]);
+    pool.create_whatprovides(RepoOrder::Ordered)
+        .expect("ordered index");
+    let current = pool.prepare_hashes("local", &wait);
+    assert_eq!(
+        current.depislocal,
+        BTreeSet::from(["local-bin".into(), "shadowed".into()])
+    );
+    assert_eq!(current.notready, BTreeSet::from(["other-src".into()]));
+    assert_eq!(current.subpacks["src"], ["local-bin"]);
+    assert_eq!(current.dep2src["remote-bin"], "other-src");
+    assert_eq!(Some(current.dep2pkg["shadowed"]), pool.packages(r0).nth(1));
+    pool.create_whatprovides(RepoOrder::Unordered)
+        .expect("unordered index");
+    assert_eq!(
+        pool.whatprovides("shadowed"),
+        [pool.packages(r1).nth(1).expect("remote binary")]
+    );
+}
+
+#[test]
+fn subpacks_normalizes_container_sources_after_native_id_sorting() {
+    let mut pool = Pool::new();
+    let packages = [
+        BinaryInfo {
+            source: Some("widget".into()),
+            ..package("widget", "1")
+        },
+        BinaryInfo {
+            source: Some("container:widget".into()),
+            ..package("container:widget", "1")
+        },
+    ];
+    pool.repo_from_data("local", &packages)
+        .expect("load colliding sources");
+    pool.create_whatprovides(RepoOrder::Ordered)
+        .expect("ordered index");
+    assert_eq!(
+        pool.prepare_hashes("local", &PrpNotReady::default())
+            .subpacks["widget"],
+        ["container:widget"]
+    );
+}
+
+fn deb_fixture(name: &str, version: &str) -> Vec<u8> {
+    // A Debian package's control.tar is sufficient to import its package header.
+    let control = format!(
+        "Package: {name}\nVersion: {version}\nArchitecture: all\nMaintainer: Test <example@example.org>\nDescription: fixture\n"
+    );
+    let mut tar = vec![0_u8; 2048];
+    tar[..9].copy_from_slice(b"./control");
+    tar[100..108].copy_from_slice(b"0000644\0");
+    tar[124..136].copy_from_slice(format!("{:011o}\0", control.len()).as_bytes());
+    tar[148..156].fill(b' ');
+    tar[156] = b'0';
+    tar[257..265].copy_from_slice(b"ustar\0\x30\x30");
+    let sum: u32 = tar[..512].iter().map(|&b| u32::from(b)).sum();
+    tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    tar[512..512 + control.len()].copy_from_slice(control.as_bytes());
+
+    let mut archive = b"!<arch>\n".to_vec();
+    for (file, data) in [
+        ("debian-binary", b"2.0\n".as_slice()),
+        ("control.tar", &tar),
+    ] {
+        let mut header = String::new();
+        writeln!(
+            header,
+            "{file:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`",
+            0,
+            0,
+            0,
+            100644,
+            data.len()
+        )
+        .expect("format member header");
+        archive.extend_from_slice(header.as_bytes());
+        archive.extend_from_slice(data);
+        if data.len() % 2 != 0 {
+            archive.push(b'\n');
+        }
+    }
+    archive
+}
+
+#[test]
+fn updates_reuse_unchanged_headers_and_keep_old_package_on_io_failure() {
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let cleanup = (0..)
+        .find_map(|attempt| {
+            let dir = std::env::temp_dir().join(format!(
+                "obsr-solv-repository-{}-{attempt}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => Some(Cleanup(dir)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(err) => panic!("create fixture directory: {err}"),
+            }
+        })
+        .expect("create fixture directory");
+    let dir = &cleanup.0;
+    let binary = Path::new("utility.deb");
+    let skipped = BinRef {
+        path: Path::new("ignore.src.rpm"),
+        id: "ignored",
+    };
+    std::fs::write(dir.join(binary), deb_fixture("utility", "1")).expect("write fixture");
+    let mut pool = Pool::new();
+    pool.set_disttype(DistType::Deb);
+    let orig = BinRef {
+        path: binary,
+        id: "first",
+    };
+    let repo = pool
+        .repo_from_bins("linux", dir, &[orig, skipped])
+        .expect("import Debian header");
+    let id = pool.packages(repo).next().expect("first package");
+    assert_eq!(
+        pool.pkg(id).expect("package").data().id.as_deref(),
+        Some("first")
+    );
+
+    std::fs::remove_file(dir.join(binary)).expect("remove header");
+    assert!(
+        !pool
+            .update_from_bins(repo, dir, &[orig])
+            .expect("do not reopen unchanged package")
+    );
+    let replacement = BinRef {
+        path: binary,
+        id: "replacement",
+    };
+    let another = Path::new("another.deb");
+    std::fs::write(dir.join(another), deb_fixture("another", "1")).expect("second header");
+    let first_successful = BinRef {
+        path: another,
+        id: "temporary",
+    };
+    assert!(
+        pool.update_from_bins(repo, dir, &[first_successful, replacement])
+            .is_err(),
+        "missing changed header after another import succeeded"
+    );
+    pool.write_solv(repo, &mut Vec::new())
+        .expect("rollback leaves old cache writable");
+    let outside = BinRef {
+        path: Path::new("../other.deb"),
+        id: "outside",
+    };
+    assert!(matches!(
+        pool.update_from_bins(repo, dir, &[outside]),
+        Err(SolvError::ArtifactPath(_))
+    ));
+    let link = BinRef {
+        path: Path::new("binary.obsbinlnk"),
+        id: "link",
+    };
+    assert!(matches!(
+        pool.update_from_bins(repo, dir, &[link]),
+        Err(SolvError::Unsupported(_))
+    ));
+    assert_eq!(pool.packages(repo).collect::<Vec<_>>(), [id]);
+
+    std::fs::write(dir.join(binary), deb_fixture("utility", "2")).expect("write replacement");
+    assert!(
+        pool.update_from_bins(repo, dir, &[replacement])
+            .expect("replace header")
+    );
+    assert!(
+        pool.pkg(id).is_none(),
+        "stale package identity cannot access replacement"
+    );
+    pool.create_whatprovides(RepoOrder::Ordered)
+        .expect("index replacement");
+    assert_eq!(pool.whatprovides("utility >= 2").len(), 1);
+    assert!(pool.whatprovides("utility < 2").is_empty());
+}
+
+#[test]
+fn truncated_zstd_arch_package_is_rejected_instead_of_hanging() {
+    // libsolv 0.7.41 loops forever reading a .zst stream that ends inside a frame
+    // (fuzzer reproducer: a single byte).
+    let dir = std::env::temp_dir().join(format!("obsr-solv-zstd-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create fixture directory");
+    // An empty zstd frame: magic, single-segment header with content size 0, and one
+    // empty last raw block.
+    let complete: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x01, 0x00, 0x00];
+    let mut errors = Vec::new();
+    for (name, bytes) in [
+        ("one-byte.pkg.tar.zst", &b"Y"[..]),
+        ("cut.pkg.tar.zst", &complete[..complete.len() - 1]),
+        ("empty-frame.pkg.tar.zst", complete),
+    ] {
+        std::fs::write(dir.join(name), bytes).expect("write fixture");
+        let mut pool = Pool::new();
+        pool.set_disttype(DistType::Arch);
+        let bin = BinRef {
+            path: Path::new(name),
+            id: name,
+        };
+        let error = pool
+            .repo_from_bins("arch", &dir, &[bin])
+            .expect_err("no .PKGINFO in any fixture");
+        errors.push(error.to_string());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        errors[0].contains("truncated or corrupt zstd"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[1].contains("truncated or corrupt zstd"),
+        "{errors:?}"
+    );
+    assert!(errors[2].contains("not an arch package"), "{errors:?}");
+}
