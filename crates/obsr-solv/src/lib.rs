@@ -1,6 +1,13 @@
-//! Domain: `obsr-backend-core`.
-//!
-//! Owns the safe libsolv interface and OBS-compatible dependency expansion,
-//! dependency sorting, and metadata generation.
-//!
-//! RFC-0001 §§4, 7; OBSR-16.
+//! OBS dependency expansion, repository metadata and rebuild ordering.
+
+mod depparse;
+pub mod depsort;
+pub mod expander;
+pub mod meta;
+mod pool;
+mod repo;
+
+pub use pool::{DistType, PkgId, PkgRef, Pool, PreparedHashes, PrpNotReady, RepoId, RepoOrder};
+pub use repo::{BinRef, BinaryInfo, SolvError};
+
+pub(crate) use obsr_solv_sys::{DependencyId as DepId, Relation};
