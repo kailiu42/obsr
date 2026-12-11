@@ -1,0 +1,9 @@
+Index: note
+===================================================================
+--- note	(revision 1)
++++ note	(working copy)
+@@ -1,2 +1,2 @@
+ first line
+-last line
++new final line
+\ No newline at end of file

@@ -1,0 +1,38 @@
+{
+  "argv": [
+    "update"
+  ],
+  "cwd": "P/k",
+  "before_from": [
+    "08-commit"
+  ],
+  "python_progress": [
+    "@ROOT@/work/P/k/.osc/sources/note"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/source/P/k?rev=latest"
+      },
+      "response": {
+        "body": "<directory name=\"k\" rev=\"3\" srcmd5=\"cccccccccccccccccccccccccccccccc\"><entry name=\"new\" md5=\"9eaf129ac22932d8d81d18e3cbce915b\" size=\"12\" mtime=\"1234567890\"/><entry name=\"note\" md5=\"ca61f590c4c4a91da0938b1213a2b3a5\" size=\"24\" mtime=\"1234567890\"/></directory>"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/k/note?rev=3"
+      },
+      "response": {
+        "body": "upstream line\nlast line\n"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/k/_meta"
+      },
+      "response": {
+        "body": "<package name=\"k\" project=\"P\"><title>Golden package</title><description/></package>"
+      }
+    }
+  ]
+}

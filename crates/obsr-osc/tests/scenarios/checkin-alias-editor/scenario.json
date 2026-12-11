@@ -1,0 +1,71 @@
+{
+  "argv": [
+    "checkin"
+  ],
+  "cwd": "P/k",
+  "before_from": [
+    "06-rm"
+  ],
+  "editor": "commit",
+  "rust_env": {
+    "OSC_ACCESS_TOKEN": "e30.eyJwcmVmZXJyZWRfdXNlcm5hbWUiOiJhbGljZSJ9.signature"
+  },
+  "requests": [
+    {
+      "request": {
+        "target": "/source/P"
+      },
+      "response": {
+        "body": "<directory><entry name=\"k\"/></directory>"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/k?rev=latest"
+      },
+      "response": {
+        "body": "<directory name=\"k\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"note\" md5=\"5388269092fcd750d63ad743d8560e90\" size=\"21\" mtime=\"1234567890\"/><entry name=\"old\" md5=\"c0c8416b730dcc6a4377fada95126036\" size=\"9\" mtime=\"1234567890\"/></directory>"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/k?cmd=getprojectservices",
+        "method": "POST",
+        "body": ""
+      },
+      "response": {
+        "body": "<services/>"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/k?withvalidate=1&cmd=commitfilelist&user=alice&comment=Record+editor+changes",
+        "method": "POST",
+        "body": "<directory><entry name=\"new\" md5=\"9eaf129ac22932d8d81d18e3cbce915b\" /><entry name=\"note\" md5=\"5388269092fcd750d63ad743d8560e90\" /></directory>"
+      },
+      "response": {
+        "body": "<directory error=\"missing\"><entry name=\"new\"/></directory>"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/k/new?rev=repository",
+        "method": "PUT",
+        "body": "fresh input\n"
+      },
+      "response": {
+        "body": "<status code=\"ok\"><summary>Ok</summary></status>"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/k?cmd=commitfilelist&user=alice&comment=Record+editor+changes",
+        "method": "POST",
+        "body": "<directory><entry name=\"new\" md5=\"9eaf129ac22932d8d81d18e3cbce915b\" /><entry name=\"note\" md5=\"5388269092fcd750d63ad743d8560e90\" /></directory>"
+      },
+      "response": {
+        "body": "<directory name=\"k\" rev=\"2\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"new\" md5=\"9eaf129ac22932d8d81d18e3cbce915b\" size=\"12\" mtime=\"1234567890\"/><entry name=\"note\" md5=\"5388269092fcd750d63ad743d8560e90\" size=\"21\" mtime=\"1234567890\"/></directory>"
+      }
+    }
+  ]
+}

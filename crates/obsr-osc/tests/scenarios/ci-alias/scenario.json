@@ -1,0 +1,39 @@
+{
+  "argv": [
+    "ci",
+    "-m",
+    "unchanged"
+  ],
+  "cwd": "P/k",
+  "before_from": [
+    "01-checkout"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/source/P"
+      },
+      "response": {
+        "body": "<directory><entry name=\"k\"/></directory>"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/k?rev=latest"
+      },
+      "response": {
+        "body": "<directory name=\"k\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"note\" md5=\"5388269092fcd750d63ad743d8560e90\" size=\"21\" mtime=\"1234567890\"/><entry name=\"old\" md5=\"c0c8416b730dcc6a4377fada95126036\" size=\"9\" mtime=\"1234567890\"/></directory>"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/k?cmd=getprojectservices",
+        "method": "POST",
+        "body": ""
+      },
+      "response": {
+        "body": "<services/>"
+      }
+    }
+  ]
+}

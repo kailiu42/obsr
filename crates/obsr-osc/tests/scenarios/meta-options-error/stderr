@@ -1,0 +1,1 @@
+options --revision and --message are only supported for the prj or prjconf subcommand

@@ -1,0 +1,37 @@
+{
+  "argv": [
+    "list",
+    "P",
+    "link"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/source/P/link?rev=latest"
+      },
+      "response": {
+        "body": "<directory name=\"k\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><linkinfo project=\"Base\" package=\"source\" baserev=\"7\" rev=\"7\" lsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"_link\" md5=\"3779a5119a8764bce4f5441f7d31114c\" size=\"41\" mtime=\"1234567890\"/></directory>"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/link?rev=latest"
+      },
+      "response": {
+        "body": "<directory name=\"k\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><linkinfo project=\"Base\" package=\"source\" baserev=\"7\" rev=\"7\" lsrcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"/><entry name=\"_link\" md5=\"3779a5119a8764bce4f5441f7d31114c\" size=\"41\" mtime=\"1234567890\"/></directory>"
+      },
+      "rust_request": {
+        "target": "/source/P/link?rev=latest",
+        "optional": true
+      }
+    },
+    {
+      "request": {
+        "target": "/source/Base/source?expand=1&rev=7"
+      },
+      "response": {
+        "body": "<directory name=\"k\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"note\" md5=\"5388269092fcd750d63ad743d8560e90\" size=\"21\" mtime=\"1234567890\"/><entry name=\"old\" md5=\"c0c8416b730dcc6a4377fada95126036\" size=\"9\" mtime=\"1234567890\"/></directory>"
+      }
+    }
+  ]
+}

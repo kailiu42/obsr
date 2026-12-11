@@ -1,0 +1,16 @@
+{
+  "argv": [
+    "ls",
+    "P"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/source/P?deleted=0"
+      },
+      "response": {
+        "body": "<directory><entry name=\"k\"/></directory>"
+      }
+    }
+  ]
+}

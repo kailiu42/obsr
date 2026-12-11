@@ -1,0 +1,132 @@
+{
+  "argv": [
+    "co",
+    "P"
+  ],
+  "python_progress": [
+    "@ROOT@/work/P/k/.osc/sources/note",
+    "@ROOT@/work/P/k/.osc/sources/old"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/source/P/_meta"
+      },
+      "response": {
+        "body": "<project name=\"P\"><title>Golden</title><description/><repository name=\"standard\"><arch>x86_64</arch></repository></project>"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/_meta"
+      },
+      "response": {
+        "body": "<project name=\"P\"><title>Golden</title><description/><repository name=\"standard\"><arch>x86_64</arch></repository></project>"
+      },
+      "rust_request": {
+        "target": "/source/P/_meta",
+        "optional": true
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P"
+      },
+      "response": {
+        "body": "<directory><entry name=\"k\"/></directory>"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P"
+      },
+      "response": {
+        "body": "<directory><entry name=\"k\"/></directory>"
+      },
+      "rust_request": {
+        "target": "/source/P",
+        "optional": true
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/k?rev=latest"
+      },
+      "response": {
+        "body": "<directory name=\"k\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"note\" md5=\"5388269092fcd750d63ad743d8560e90\" size=\"21\" mtime=\"1234567890\"/><entry name=\"old\" md5=\"c0c8416b730dcc6a4377fada95126036\" size=\"9\" mtime=\"1234567890\"/></directory>"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/k/_meta"
+      },
+      "response": {
+        "body": "<package name=\"k\" project=\"P\"><title>Golden package</title><description/></package>"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/k?rev=latest"
+      },
+      "response": {
+        "body": "<directory name=\"k\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"note\" md5=\"5388269092fcd750d63ad743d8560e90\" size=\"21\" mtime=\"1234567890\"/><entry name=\"old\" md5=\"c0c8416b730dcc6a4377fada95126036\" size=\"9\" mtime=\"1234567890\"/></directory>"
+      },
+      "rust_request": {
+        "target": "/source/P/k?rev=latest",
+        "optional": true
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P"
+      },
+      "response": {
+        "body": "<directory><entry name=\"k\"/></directory>"
+      },
+      "rust_request": {
+        "target": "/source/P",
+        "optional": true
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/k?rev=latest"
+      },
+      "response": {
+        "body": "<directory name=\"k\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"note\" md5=\"5388269092fcd750d63ad743d8560e90\" size=\"21\" mtime=\"1234567890\"/><entry name=\"old\" md5=\"c0c8416b730dcc6a4377fada95126036\" size=\"9\" mtime=\"1234567890\"/></directory>"
+      },
+      "rust_request": {
+        "target": "/source/P/k?rev=latest",
+        "optional": true
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/k/note?rev=1"
+      },
+      "response": {
+        "body": "first line\nlast line\n"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/k/old?rev=1"
+      },
+      "response": {
+        "body": "old text\n"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/k/_meta"
+      },
+      "response": {
+        "body": "<package name=\"k\" project=\"P\"><title>Golden package</title><description/></package>"
+      },
+      "rust_request": {
+        "target": "/source/P/k/_meta",
+        "optional": true
+      }
+    }
+  ]
+}

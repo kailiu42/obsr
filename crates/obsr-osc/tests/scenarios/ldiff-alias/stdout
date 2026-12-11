@@ -1,0 +1,7 @@
+diff committed package against linked revision 7
+
+--- old/note
++++ new/note
+@@ -1 +1 @@
+-old line
++new line

@@ -1,0 +1,25 @@
+{
+  "argv": [
+    "buildlog",
+    "--lastsucceeded",
+    "@API@/build/P/standard/x86_64/k/_log"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/build/P/standard/x86_64/k/_log?nostream=1&start=0&lastsucceeded=1"
+      },
+      "response": {
+        "body": "[    0s] init\n[    2s] complete\n"
+      }
+    },
+    {
+      "request": {
+        "target": "/build/P/standard/x86_64/k/_log?nostream=1&start=32&lastsucceeded=1"
+      },
+      "response": {
+        "body": ""
+      }
+    }
+  ]
+}

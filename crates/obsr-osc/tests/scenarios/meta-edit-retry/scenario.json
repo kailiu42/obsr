@@ -1,0 +1,41 @@
+{
+  "argv": [
+    "meta",
+    "-e",
+    "prj",
+    "P"
+  ],
+  "stdin": "f\n",
+  "editor": "meta",
+  "requests": [
+    {
+      "request": {
+        "target": "/source/P/_meta"
+      },
+      "response": {
+        "body": "<project name=\"P\"><title>Golden</title><description/><repository name=\"standard\"><arch>x86_64</arch></repository></project>"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/_meta",
+        "method": "PUT",
+        "body": "<project name=\"P\"><title>Edited</title><description /></project>\n"
+      },
+      "response": {
+        "body": "<status code=\"error\"><summary>Repository is linked</summary></status>",
+        "status": 400
+      }
+    },
+    {
+      "request": {
+        "target": "/source/P/_meta?force=1",
+        "method": "PUT",
+        "body": "<project name=\"P\"><title>Edited</title><description /></project>\n"
+      },
+      "response": {
+        "body": "<status code=\"ok\"><summary>Ok</summary></status>"
+      }
+    }
+  ]
+}

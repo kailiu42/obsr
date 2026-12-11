@@ -1,0 +1,17 @@
+{
+  "argv": [
+    "meta",
+    "group",
+    "team"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/group/team"
+      },
+      "response": {
+        "body": "<group><title>team</title><person><person userid=\"alice\"/></person></group>"
+      }
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "argv": [
+    "results",
+    "-w",
+    "P",
+    "k"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/build/P/_result?package=k&multibuild=1&locallink=1"
+      },
+      "response": {
+        "body_file": "fixtures/results-result-dirty.xml"
+      }
+    },
+    {
+      "request": {
+        "target": "/build/P/_result?package=k&oldstate=c57e2ee592dbbf26ebf19cc4f1bc1e83&multibuild=1&locallink=1"
+      },
+      "response": {
+        "body_file": "fixtures/results-result.xml"
+      }
+    }
+  ]
+}

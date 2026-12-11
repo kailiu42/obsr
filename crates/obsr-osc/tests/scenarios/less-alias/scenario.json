@@ -1,0 +1,19 @@
+{
+  "argv": [
+    "less",
+    "-u",
+    "P",
+    "k",
+    "note"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/source/P/k/note"
+      },
+      "response": {
+        "body": "first line\nlast line\n"
+      }
+    }
+  ]
+}

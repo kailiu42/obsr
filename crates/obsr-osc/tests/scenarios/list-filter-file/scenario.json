@@ -1,0 +1,17 @@
+{
+  "argv": [
+    "list",
+    "P/k",
+    "note"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/source/P/k?rev=latest"
+      },
+      "response": {
+        "body": "<directory name=\"k\" rev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"note\" md5=\"5388269092fcd750d63ad743d8560e90\" size=\"21\" mtime=\"1234567890\"/><entry name=\"old\" md5=\"c0c8416b730dcc6a4377fada95126036\" size=\"9\" mtime=\"1234567890\"/></directory>"
+      }
+    }
+  ]
+}

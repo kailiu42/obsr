@@ -1,0 +1,19 @@
+{
+  "argv": [
+    "rebuildpac",
+    "--all",
+    "P"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/build/P?cmd=rebuild",
+        "method": "POST",
+        "body": ""
+      },
+      "response": {
+        "body": "<status code=\"ok\"><summary>Ok</summary></status>"
+      }
+    }
+  ]
+}

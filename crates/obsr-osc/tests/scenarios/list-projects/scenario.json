@@ -1,0 +1,16 @@
+{
+  "argv": [
+    "list",
+    "/"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/source"
+      },
+      "response": {
+        "body": "<directory><entry name=\"P\"/><entry name=\"Other\"/></directory>"
+      }
+    }
+  ]
+}

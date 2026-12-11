@@ -1,0 +1,14 @@
+{
+  "argv": [
+    "--no-pager",
+    "diff",
+    "note"
+  ],
+  "cwd": "P/k",
+  "before_from": [
+    "01-checkout"
+  ],
+  "files": {
+    "P/k/note": "first line\nnew final line"
+  }
+}

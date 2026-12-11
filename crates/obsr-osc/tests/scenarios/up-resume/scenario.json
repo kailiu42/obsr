@@ -1,0 +1,65 @@
+{
+  "argv": [
+    "up",
+    "-r",
+    "2"
+  ],
+  "python_progress": [
+    "@ROOT@/work/.osc/sources/foo",
+    "@ROOT@/work/.osc/sources/merge"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/source/osctest/simple?rev=latest"
+      },
+      "response": {
+        "body_file": "fixtures/update-testUpdateResume_files"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/osctest/simple/foo?rev=2"
+      },
+      "response": {
+        "body_file": "fixtures/update-testUpdateResume_foo"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/osctest/simple/merge?rev=2"
+      },
+      "response": {
+        "body_file": "fixtures/update-testUpdateResume_merge"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/osctest/simple/_meta"
+      },
+      "response": {
+        "body_file": "fixtures/update-meta.xml"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/osctest/simple?rev=2"
+      },
+      "response": {
+        "body_file": "fixtures/update-testUpdateResume_files"
+      }
+    },
+    {
+      "request": {
+        "target": "/source/osctest/simple/_meta"
+      },
+      "response": {
+        "body_file": "fixtures/update-meta.xml"
+      },
+      "rust_request": {
+        "target": "/source/osctest/simple/_meta",
+        "optional": true
+      }
+    }
+  ]
+}

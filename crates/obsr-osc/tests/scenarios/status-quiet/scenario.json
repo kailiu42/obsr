@@ -1,0 +1,14 @@
+{
+  "argv": [
+    "-q",
+    "status"
+  ],
+  "cwd": "P/k",
+  "before_from": [
+    "01-checkout"
+  ],
+  "files": {
+    "P/k/old": null,
+    "P/k/new": "fresh input\n"
+  }
+}

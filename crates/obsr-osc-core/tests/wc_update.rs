@@ -1,0 +1,682 @@
+#![cfg(feature = "test-support")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use md5::{Digest as _, Md5};
+use obsr_osc_core::api::ApiClient;
+use obsr_osc_core::config::{Config, GeneralOptions};
+use obsr_osc_core::remote::Remote;
+use obsr_osc_core::testing::{ScriptedServer, ScriptedStep, xml_equal};
+use obsr_osc_core::wc::checkout::{self, CheckoutOptions};
+use obsr_osc_core::wc::update::{self, UpdateOptions};
+use obsr_osc_core::wc::{FileState, PackageWc, WcError};
+use tempfile::TempDir;
+use url::Url;
+
+const FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/data/upstream-wc/update_fixtures"
+);
+const META: &str = "meta.xml";
+
+fn fixture(name: &str) -> Vec<u8> {
+    fs::read(Path::new(FIXTURES).join(name))
+        .unwrap_or_else(|err| panic!("cannot read {name}: {err}"))
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("working copy directory");
+    for entry in fs::read_dir(from).expect("upstream fixture tree") {
+        let entry = entry.expect("upstream fixture entry");
+        let to = to.join(entry.file_name());
+        if entry.file_type().expect("upstream fixture type").is_dir() {
+            copy_tree(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), to).expect("upstream fixture file");
+        }
+    }
+}
+
+fn get(url: &str, fixture_name: &str) -> ScriptedStep {
+    ScriptedStep::new("GET", url, 200, fixture(fixture_name))
+}
+
+fn client(server: &ScriptedServer, temp: &TempDir) -> (ApiClient, Url) {
+    let url = server.uri();
+    let config = temp.path().join("oscrc");
+    fs::write(
+        &config,
+        format!("[general]\napiurl={url}\n[{url}]\nallow_http=1\noidc_token_store=file\n"),
+    )
+    .expect("oscrc");
+    let host = Config::load_with_env(Some(&config), None, &[], None, |_| None)
+        .expect("host")
+        .active;
+    let client = ApiClient::new(host, temp.path().join("state")).expect("HTTP client");
+    (client, Url::parse(&url).expect("mock URL"))
+}
+
+struct Fixture {
+    temp: TempDir,
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let temp = tempfile::tempdir().expect("fixture directory");
+        let root = temp.path().join(name);
+        copy_tree(&Path::new(FIXTURES).join("osctest").join(name), &root);
+        Self { temp, root }
+    }
+
+    async fn update(
+        &self,
+        steps: Vec<ScriptedStep>,
+        revision: Option<&str>,
+        limit: Option<u64>,
+        services: bool,
+    ) -> (Result<(), WcError>, String) {
+        let server = ScriptedServer::start(steps).await;
+        let (client, url) = client(&server, &self.temp);
+        let remote = Remote::new(&client, &url).expect("remote");
+        let wc = PackageWc::open(&self.root).expect("open upstream working copy");
+        let mut output = String::new();
+        let result = update::update_package(
+            &remote,
+            &wc,
+            Path::new(""),
+            &UpdateOptions {
+                revision: revision.map(str::to_owned),
+                size_limit: limit,
+                service_files: services,
+                ..UpdateOptions::default()
+            },
+            &GeneralOptions::default(),
+            |line| output.push_str(line),
+        )
+        .await;
+        server
+            .verify()
+            .expect("expected upstream request transcript");
+        (result, output)
+    }
+
+    fn list_equals(&self, manifest: &str) {
+        let wc = PackageWc::open(&self.root).expect("clean working copy");
+        let raw = wc.store.files_raw().expect("final manifest");
+        assert!(
+            xml_equal(&raw, &fixture(manifest)),
+            "manifest differs: {}",
+            String::from_utf8_lossy(&raw)
+        );
+        for item in wc.store.files().expect("manifest").items {
+            if let obsr_model::xml::directory::DirectoryItem::Entry(entry) = item {
+                let name = entry.name.expect("manifest name");
+                let stored = wc.store.sources_get_path(&name).expect("pristine path");
+                if entry.skipped.is_some() {
+                    assert!(!stored.exists(), "skipped file {name}");
+                } else {
+                    let hash = Md5::digest(fs::read(stored).expect("pristine file"));
+                    let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+                    assert_eq!(
+                        hash,
+                        entry.md5.expect("manifest digest").as_str(),
+                        "pristine file {name}"
+                    );
+                }
+            }
+        }
+        assert!(!self.root.join(".osc/_in_update").exists());
+    }
+
+    fn status(&self, file: &str) -> FileState {
+        PackageWc::open(&self.root)
+            .expect("updated package")
+            .status(file, &GeneralOptions::default())
+            .expect("updated file status")
+    }
+
+    fn assert_file(&self, path: &str, expected: &[u8]) {
+        assert_eq!(
+            fs::read(self.root.join(path)).expect("working file"),
+            expected,
+            "{path}"
+        );
+    }
+}
+
+// Request sequence, progress, and resulting manifests from osc/tests/test_update.py.
+macro_rules! transcript {
+    ($name:ident, $package:literal, $revision:expr, $limit:expr, $services:expr,
+        [$($url:literal => $body:expr),+ $(,)?], $manifest:literal, $output:literal $(, $extra:expr)?) => {
+        #[tokio::test]
+        async fn $name() {
+            let fixture = Fixture::new($package);
+            let (result, output) = fixture.update(vec![$(get($url, $body)),+], $revision, $limit, $services).await;
+            result.expect("update");
+            assert_eq!(output, $output);
+            fixture.list_equals($manifest);
+            $(($extra)(&fixture);)?
+        }
+    };
+}
+
+transcript!(no_changes, "simple", None, None, false, [
+    "/source/osctest/simple?rev=latest" => "testUpdateNoChanges_files",
+    "/source/osctest/simple/_meta" => META,
+], "testUpdateNoChanges_files", "At revision 1.\n");
+
+transcript!(new_file, "simple", Some("2"), None, false, [
+    "/source/osctest/simple?rev=2" => "testUpdateNewFile_files",
+    "/source/osctest/simple/upstream_added?rev=2" => "testUpdateNewFile_upstream_added",
+    "/source/osctest/simple/_meta" => META,
+], "testUpdateNewFile_files", "A    upstream_added\nAt revision 2.\n", |f: &Fixture| {
+    f.assert_file("upstream_added", &fixture("testUpdateNewFile_upstream_added"));
+});
+
+#[tokio::test]
+async fn new_file_collides_with_local_file() {
+    let f = Fixture::new("simple");
+    let original = fs::read(f.root.join("exists")).expect("pre-existing file");
+    let (result, output) = f
+        .update(
+            vec![get(
+                "/source/osctest/simple?rev=2",
+                "testUpdateNewFileLocalExists_files",
+            )],
+            Some("2"),
+            None,
+            false,
+        )
+        .await;
+    let error = result
+        .expect_err("new remote file must not overwrite untracked file")
+        .to_string();
+    assert!(error.contains("failed to add file 'exists'"), "{error}");
+    assert!(output.is_empty());
+    f.assert_file("exists", &original);
+    assert!(f.root.join(".osc/_in_update/_files").is_file());
+}
+
+transcript!(deleted_file, "simple", Some("2"), None, false, [
+    "/source/osctest/simple?rev=2" => "testUpdateDeletedFile_files",
+    "/source/osctest/simple/_meta" => META,
+], "testUpdateDeletedFile_files", "D    foo\nAt revision 2.\n", |f: &Fixture| {
+    assert!(!f.root.join("foo").exists());
+    assert!(!f.root.join(".osc/sources/foo").exists());
+});
+
+transcript!(upstream_modified_file, "simple", Some("2"), None, false, [
+    "/source/osctest/simple?rev=2" => "testUpdateUpstreamModifiedFile_files",
+    "/source/osctest/simple/foo?rev=2" => "testUpdateUpstreamModifiedFile_foo",
+    "/source/osctest/simple/_meta" => META,
+], "testUpdateUpstreamModifiedFile_files", "U    foo\nAt revision 2.\n", |f: &Fixture| {
+    f.assert_file("foo", &fixture("testUpdateUpstreamModifiedFile_foo"));
+});
+
+transcript!(merge_conflict, "conflict", Some("2"), None, false, [
+    "/source/osctest/conflict?rev=2" => "testUpdateConflict_files",
+    "/source/osctest/conflict/merge?rev=2" => "testUpdateConflict_merge",
+    "/source/osctest/conflict/_meta" => META,
+], "testUpdateConflict_files", "C    merge\nAt revision 2.\n", |f: &Fixture| {
+    assert_eq!(f.status("merge"), FileState::Conflict);
+    f.assert_file(".osc/_in_conflict", b"merge\n");
+    f.assert_file("merge.new", &fixture("testUpdateConflict_merge"));
+    let merged = fs::read_to_string(f.root.join("merge")).expect("conflicting merge");
+    assert!(merged.contains("<<<<<<< ./merge.mine"), "{merged}");
+});
+
+transcript!(already_in_conflict, "already_in_conflict", Some("2"), None, false, [
+    "/source/osctest/already_in_conflict?rev=2" => "testUpdateAlreadyInConflict_files",
+    "/source/osctest/already_in_conflict/merge?rev=2" => "testUpdateAlreadyInConflict_merge",
+    "/source/osctest/already_in_conflict/_meta" => META,
+], "testUpdateAlreadyInConflict_files", "skipping 'merge' (this is due to conflicts)\nAt revision 2.\n", |f: &Fixture| {
+    f.assert_file(".osc/_in_conflict", b"merge\n");
+    f.assert_file("merge", &fixture("osctest/already_in_conflict/merge"));
+});
+
+transcript!(local_deletions, "deleted", Some("2"), None, false, [
+    "/source/osctest/deleted?rev=2" => "testUpdateLocalDeletions_files",
+    "/source/osctest/deleted/foo?rev=2" => "testUpdateLocalDeletions_foo",
+    "/source/osctest/deleted/merge?rev=2" => "testUpdateLocalDeletions_merge",
+    "/source/osctest/deleted/_meta" => META,
+], "testUpdateLocalDeletions_files", "U    foo\nC    merge\nAt revision 2.\n", |f: &Fixture| {
+    f.assert_file(".osc/_to_be_deleted", b"foo\n");
+    f.assert_file(".osc/_in_conflict", b"merge\n");
+    f.assert_file("foo", &fixture("testUpdateLocalDeletions_foo"));
+});
+
+#[tokio::test]
+async fn restore_from_remote_when_pristine_digest_changed() {
+    let f = Fixture::new("restore");
+    fs::write(f.root.join(".osc/foo"), b"changed pristine").expect("simulate damaged pristine");
+    let (result, output) = f
+        .update(
+            vec![
+                get(
+                    "/source/osctest/restore?rev=latest",
+                    "testUpdateRestore_files",
+                ),
+                get("/source/osctest/restore/foo?rev=1", "testUpdateRestore_foo"),
+                get("/source/osctest/restore/_meta", META),
+            ],
+            None,
+            None,
+            false,
+        )
+        .await;
+    result.expect("restore");
+    assert_eq!(output, "Restored 'foo'\nAt revision 1.\n");
+    f.list_equals("testUpdateRestore_files");
+    f.assert_file("foo", &fixture("testUpdateRestore_foo"));
+}
+
+transcript!(restore_from_pristine, "restore", None, None, false, [
+    "/source/osctest/restore?rev=latest" => "testUpdateRestore_files",
+    "/source/osctest/restore/_meta" => META,
+], "testUpdateRestore_files", "Restored 'foo'\nAt revision 1.\n", |f: &Fixture| {
+    f.assert_file("foo", &fixture("testUpdateRestore_foo"));
+});
+
+transcript!(temporary_size_limit, "limitsize", None, Some(50), false, [
+    "/source/osctest/limitsize?rev=latest" => "testUpdateLimitSizeNoChange_filesremote",
+    "/source/osctest/limitsize/_meta" => META,
+], "testUpdateLimitSizeNoChange_files", "D    bigfile\nAt revision 2.\n", |f: &Fixture| {
+    assert!(!f.root.join("bigfile").exists());
+    assert!(!f.root.join(".osc/_size_limit").exists());
+});
+
+transcript!(persisted_size_limit, "limitsize_local", None, None, false, [
+    "/source/osctest/limitsize_local?rev=latest" => "testUpdateLocalLimitSizeNoChange_filesremote",
+    "/source/osctest/limitsize_local/_meta" => META,
+], "testUpdateLocalLimitSizeNoChange_files", "D    bigfile\nD    merge\nAt revision 2.\n", |f: &Fixture| {
+    assert_eq!(f.status("bigfile"), FileState::Skipped);
+    assert_eq!(f.status("merge"), FileState::Skipped);
+    assert!(!f.root.join("bigfile").exists());
+});
+
+transcript!(size_limit_and_remote_deletion, "limitsize", None, Some(10), false, [
+    "/source/osctest/limitsize?rev=latest" => "testUpdateLimitSizeAddDelete_filesremote",
+    "/source/osctest/limitsize/exists?rev=2" => "testUpdateLimitSizeAddDelete_exists",
+    "/source/osctest/limitsize/_meta" => META,
+], "testUpdateLimitSizeAddDelete_files", "A    exists\nD    bigfile\nD    foo\nD    merge\nD    nochange\nAt revision 2.\n", |f: &Fixture| {
+    for path in ["bigfile", "foo", "merge", ".osc/sources/nochange"] {
+        assert!(!f.root.join(path).exists(), "{path}");
+    }
+    f.assert_file("nochange", &fixture("osctest/limitsize/nochange"));
+});
+
+transcript!(service_files_requested, "services", None, None, true, [
+    "/source/osctest/services?rev=latest" => "testUpdateServiceFilesAddDelete_filesremote",
+    "/source/osctest/services/bigfile?rev=2" => "testUpdateServiceFilesAddDelete_bigfile",
+    "/source/osctest/services/_service:bar?rev=2" => "testUpdateServiceFilesAddDelete__service:bar",
+    "/source/osctest/services/_service:foo?rev=2" => "testUpdateServiceFilesAddDelete__service:foo",
+    "/source/osctest/services/_meta" => META,
+], "testUpdateServiceFilesAddDelete_files", "A    bigfile\nD    _service:exists\nA    _service:bar\nA    _service:foo\nAt revision 2.\n", |f: &Fixture| {
+    f.assert_file("_service:bar", b"another service\n");
+    f.assert_file("_service:foo", b"small\n");
+    assert!(f.root.join("_service:exists").exists());
+});
+
+transcript!(service_files_skipped, "services", None, None, false, [
+    "/source/osctest/services?rev=latest" => "testUpdateServiceFilesAddDelete_filesremote",
+    "/source/osctest/services/bigfile?rev=2" => "testUpdateServiceFilesAddDelete_bigfile",
+    "/source/osctest/services/_meta" => META,
+], "testUpdateServiceFilesAddDelete_files", "A    bigfile\nD    _service:exists\nAt revision 2.\n", |f: &Fixture| {
+    assert!(!f.root.join("_service:bar").exists());
+    assert!(!f.root.join("_service:foo").exists());
+    assert!(f.root.join("_service:exists").exists());
+});
+
+transcript!(metadata_mode, "metamode", None, None, false, [
+    "/source/osctest/metamode?meta=1&rev=latest" => "testUpdateMetaMode_filesremote",
+    "/source/osctest/metamode/_meta?meta=1&rev=1" => "testUpdateMetaMode__meta",
+], "testUpdateMetaMode_filesremote", "A    _meta\nD    foo\nD    merge\nD    nochange\nAt revision 1.\n", |f: &Fixture| {
+    assert_eq!(f.status("_meta"), FileState::Unchanged);
+    assert!(!f.root.join("merge").exists());
+});
+
+transcript!(empty_package, "new", None, None, false, [
+    "/source/osctest/new?rev=latest" => "testUpdateNew_filesremote",
+    "/source/osctest/new/_meta" => META,
+], "testUpdateNew_filesremote", "At revision None.\n");
+
+transcript!(resume_pending_update, "resume", Some("2"), None, false, [
+    "/source/osctest/simple/foo?rev=2" => "testUpdateResume_foo",
+    "/source/osctest/simple/merge?rev=2" => "testUpdateResume_merge",
+    "/source/osctest/simple/_meta" => META,
+    "/source/osctest/simple?rev=2" => "testUpdateResume_files",
+    "/source/osctest/simple/_meta" => META,
+], "testUpdateResume_files", "resuming broken update...\nU    foo\nU    merge\nAt revision 2.\nAt revision 2.\n");
+
+transcript!(resume_after_remote_deletion, "resume_deleted", Some("1"), None, false, [
+    "/source/osctest/simple/foo?rev=1" => "testUpdateResumeDeletedFile_foo",
+    "/source/osctest/simple/merge?rev=1" => "testUpdateResumeDeletedFile_merge",
+    "/source/osctest/simple/_meta" => META,
+    "/source/osctest/simple?rev=1" => "testUpdateResumeDeletedFile_files",
+    "/source/osctest/simple/_meta" => META,
+], "testUpdateResumeDeletedFile_files", "resuming broken update...\nD    added\nU    foo\nU    merge\nAt revision 1.\nAt revision 1.\n", |f: &Fixture| {
+    assert!(!f.root.join("added").exists());
+    assert!(!f.root.join(".osc/sources/added").exists());
+});
+
+#[tokio::test]
+async fn md5_mismatch_leaves_both_working_copy_and_pristine_unmodified() {
+    let f = Fixture::new("simple");
+    let original = fs::read(f.root.join("foo")).expect("original");
+    let (result, output) = f
+        .update(
+            vec![
+                get(
+                    "/source/osctest/simple?rev=2",
+                    "testUpdateUpstreamModifiedFile_files",
+                ),
+                ScriptedStep::new("GET", "/source/osctest/simple/foo?rev=2", 200, b"corrupted"),
+            ],
+            Some("2"),
+            None,
+            false,
+        )
+        .await;
+    assert!(
+        result
+            .expect_err("checksum mismatch")
+            .to_string()
+            .contains("MD5 mismatch")
+    );
+    assert!(output.is_empty());
+    f.assert_file("foo", &original);
+    f.assert_file(".osc/sources/foo", &original);
+    f.assert_file(".osc/_in_update/foo", &original);
+    assert!(
+        !fs::read_dir(f.root.join(".osc/sources"))
+            .expect("sources")
+            .any(|entry| entry
+                .expect("source")
+                .file_name()
+                .to_string_lossy()
+                .ends_with("osctmp"))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn updated_working_symlink_is_replaced_without_writing_through_it() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new("simple");
+    let target = f.temp.path().join("external");
+    let working = f.root.join("foo");
+    fs::rename(&working, &target).expect("move initial content outside the checkout");
+    let original = fs::read(&target).expect("original");
+    symlink(&target, &working).expect("create working symlink");
+    let (result, output) = f
+        .update(
+            vec![
+                get(
+                    "/source/osctest/simple?rev=2",
+                    "testUpdateUpstreamModifiedFile_files",
+                ),
+                get(
+                    "/source/osctest/simple/foo?rev=2",
+                    "testUpdateUpstreamModifiedFile_foo",
+                ),
+                get("/source/osctest/simple/_meta", META),
+            ],
+            Some("2"),
+            None,
+            false,
+        )
+        .await;
+    result.expect("replace working symlink");
+    assert_eq!(output, "U    foo\nAt revision 2.\n");
+    assert!(!working.is_symlink());
+    assert_eq!(fs::read(target).expect("external file"), original);
+    f.assert_file("foo", &fixture("testUpdateUpstreamModifiedFile_foo"));
+}
+
+#[tokio::test]
+async fn project_update_skips_local_links_and_tracks_new_packages() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let server = ScriptedServer::start([
+        ScriptedStep::new("GET", "/source/project", 200, r#"<directory><entry name="new"/><entry name="alias"/></directory>"#),
+        ScriptedStep::new("GET", "/source/project?view=info&nofilename=1&package=new&package=alias", 200,
+            r#"<sourceinfolist><sourceinfo package="new"/><sourceinfo package="alias"><linked project="project" package="new"/></sourceinfo></sourceinfolist>"#),
+        ScriptedStep::new("GET", "/source/project/new/_meta", 200, "<package />"),
+        ScriptedStep::new("GET", "/source/project/new?rev=latest", 200, "<directory rev=\"1\" />"),
+        ScriptedStep::new("GET", "/source/project/new?rev=latest", 200, "<directory rev=\"1\" />"),
+        ScriptedStep::new("GET", "/source/project/new/_meta", 200, "<package />"),
+    ]).await;
+    let (client, url) = client(&server, &temp);
+    let remote = Remote::new(&client, &url).expect("remote");
+    let root = temp.path().join("project");
+    let general = GeneralOptions::default();
+    let wc = checkout::init_project(&root, &url, "project", &general).expect("init project");
+    let mut output = String::new();
+    update::update_project(
+        &remote,
+        &url,
+        &wc,
+        &root,
+        &UpdateOptions::default(),
+        &general,
+        |line| output.push_str(line),
+    )
+    .await
+    .expect("project update");
+    assert_eq!(
+        output,
+        format!(
+            "checking out new package new\nA    {}/new\nAt revision 1.\nSkipping alias (link to package new)\n",
+            root.display()
+        )
+    );
+    let packages = wc.tracked_packages().expect("tracker").packages;
+    assert_eq!(packages[0].name, "new");
+    assert!(!root.join("alias").exists());
+    server.verify().expect("project transcript");
+}
+
+#[tokio::test]
+async fn canceled_update_can_be_resumed_with_local_edits_saved() {
+    let f = Fixture::new("resume");
+    fs::write(f.root.join("foo"), b"local edits after interruption\n").expect("local edits");
+    let (result, output) = f
+        .update(
+            vec![
+                get("/source/osctest/simple/foo?rev=2", "testUpdateResume_foo"),
+                get(
+                    "/source/osctest/simple/merge?rev=2",
+                    "testUpdateResume_merge",
+                ),
+                get("/source/osctest/simple/_meta", META),
+                get("/source/osctest/simple?rev=2", "testUpdateResume_files"),
+                get("/source/osctest/simple/_meta", META),
+            ],
+            Some("2"),
+            None,
+            false,
+        )
+        .await;
+    result.expect("resume with local edits");
+    assert!(
+        output
+            .contains("after the broken update. Restored original file and saved modified version")
+    );
+    let saved = fs::read_dir(&f.root)
+        .expect("list saved files")
+        .find_map(|entry| {
+            let entry = entry.expect("entry");
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("foo.")
+                .then(|| entry.path())
+        })
+        .expect("saved file");
+    assert_eq!(
+        fs::read(saved).expect("preserved edit"),
+        b"local edits after interruption\n"
+    );
+    f.assert_file("foo", &fixture("testUpdateResume_foo"));
+    f.list_equals("testUpdateResume_files");
+}
+
+#[test]
+fn init_files_match_upstream() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let url = Url::parse("http://localhost").expect("API URL");
+    let prj = checkout::init_project(
+        &temp.path().join("testprj"),
+        &url,
+        "testprj",
+        &GeneralOptions::default(),
+    )
+    .expect("project init");
+    assert_eq!(
+        prj.store
+            .read_file("_packages")
+            .expect("read tracker")
+            .expect("tracker"),
+        b"<project name=\"testprj\" />"
+    );
+    let wc = checkout::init_package(
+        &prj.store.root().join("testpkg"),
+        &url,
+        "testprj",
+        "testpkg",
+        &CheckoutOptions {
+            meta: true,
+            size_limit: Some(42),
+            ..CheckoutOptions::default()
+        },
+    )
+    .expect("package init");
+    for (name, bytes) in [
+        ("_apiurl", b"http://localhost\n".as_slice()),
+        ("_project", b"testprj\n"),
+        ("_package", b"testpkg\n"),
+        ("_meta_mode", b"\n"),
+        ("_size_limit", b"42\n"),
+        ("_files", b"<directory />\n"),
+    ] {
+        assert_eq!(
+            wc.store
+                .read_file(name)
+                .expect("read metadata")
+                .expect("metadata"),
+            bytes
+        );
+    }
+}
+
+#[test]
+fn initialization_does_not_replace_existing_state() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let url = Url::parse("http://localhost").expect("API URL");
+    let root = temp.path().join("testprj");
+    let mut general = GeneralOptions::default();
+    general.do_package_tracking = false;
+    let prj = checkout::init_project(&root, &url, "testprj", &general).expect("untracked project");
+    assert!(!prj.store.exists("_packages").expect("tracker presence"));
+    assert!(checkout::init_project(&root, &url, "second", &general).is_err());
+    assert_eq!(
+        prj.store.project().expect("project marker").as_deref(),
+        Some("testprj")
+    );
+    let file = root.join("notdir");
+    fs::write(&file, b"contents").expect("existing file");
+    assert!(
+        checkout::init_package(
+            &file,
+            &url,
+            "testprj",
+            "notdir",
+            &CheckoutOptions::default()
+        )
+        .is_err()
+    );
+    assert_eq!(
+        fs::read(file).expect("existing file remains unchanged"),
+        b"contents"
+    );
+}
+
+#[tokio::test]
+async fn checkout_a_broken_link_at_its_last_working_revision() {
+    const EXPANDED: &str = "0123456789abcdef0123456789abcdef";
+    let temp = tempfile::tempdir().expect("tempdir");
+    let server = ScriptedServer::start([
+        ScriptedStep::new("GET", "/source/project/pkg/_meta", 200, "<package />"),
+        ScriptedStep::new("GET", "/source/project/pkg?rev=latest", 200,
+            r#"<directory><linkinfo error="cannot apply patch"/></directory>"#),
+        ScriptedStep::new("GET", "/source/project/pkg?rev=latest&linkrev=base", 200,
+            format!(r#"<directory><linkinfo xsrcmd5="{EXPANDED}"/></directory>"#)),
+        ScriptedStep::new("GET", &format!("/source/project/pkg?rev={EXPANDED}"), 200,
+            format!(r#"<directory rev="5" srcmd5="{EXPANDED}"><entry name="source" md5="5d41402abc4b2a76b9719d911017c592" size="5" mtime="1200000000"/></directory>"#)),
+        ScriptedStep::new("GET", "/source/project/pkg/source?rev=5", 200, "hello"),
+        ScriptedStep::new("GET", "/source/project/pkg/_meta", 200, "<package />"),
+    ]).await;
+    let (client, url) = client(&server, &temp);
+    let remote = Remote::new(&client, &url).expect("remote");
+    let root = temp.path().join("pkg");
+    let mut output = String::new();
+    checkout::checkout_package(
+        &remote,
+        &url,
+        "project",
+        "pkg",
+        checkout::Destination::Standalone(&root),
+        &CheckoutOptions::default(),
+        &GeneralOptions::default(),
+        |line| output.push_str(line),
+    )
+    .await
+    .expect("checkout fallback");
+    server.verify().expect("frozen link request transcript");
+    let wc = PackageWc::open(&root).expect("checkout");
+    assert!(wc.store.frozen_link().expect("frozen marker"));
+    assert_eq!(
+        fs::read(root.join("source")).expect("working file"),
+        b"hello"
+    );
+    assert!(output.contains("currently broken. Checking\nout the last working version"));
+    assert!(output.ends_with("At revision 5.\n"));
+}
+
+#[tokio::test]
+async fn deleted_checkout_uses_deleted_sources_without_initializing_a_working_copy() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let server = ScriptedServer::start([
+        ScriptedStep::new("GET", "/source/project/pkg?deleted=1&rev=latest", 200,
+            r#"<directory rev="1"><entry name="source" md5="5d41402abc4b2a76b9719d911017c592"/></directory>"#),
+        ScriptedStep::new("GET", "/source/project/pkg/source?deleted=1&rev=latest", 200, "hello"),
+    ]).await;
+    let (client, url) = client(&server, &temp);
+    let remote = Remote::new(&client, &url).expect("remote");
+    let root = temp.path().join("restored");
+    let mut output = String::new();
+    checkout::checkout_deleted(
+        &remote,
+        "project",
+        "pkg",
+        &root,
+        &CheckoutOptions::default(),
+        |line| output.push_str(line),
+    )
+    .await
+    .expect("deleted checkout");
+    server.verify().expect("deleted checkout transcript");
+    assert_eq!(
+        output,
+        format!(
+            "Creating {0}\nRestoring source to {0}\ndone.\n",
+            root.display()
+        )
+    );
+    assert_eq!(
+        fs::read(root.join("source")).expect("restored source"),
+        b"hello"
+    );
+    assert!(!root.join(".osc").exists());
+}

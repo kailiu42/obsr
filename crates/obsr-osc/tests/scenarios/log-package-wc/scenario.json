@@ -1,0 +1,30 @@
+{
+  "argv": [
+    "bl",
+    "-l",
+    "standard",
+    "x86_64"
+  ],
+  "cwd": "P/k",
+  "before_from": [
+    "01-checkout"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/build/P/standard/x86_64/k/_log?nostream=1&start=0&last=1"
+      },
+      "response": {
+        "body": "[    0s] init\n[    2s] complete\n"
+      }
+    },
+    {
+      "request": {
+        "target": "/build/P/standard/x86_64/k/_log?nostream=1&start=32&last=1"
+      },
+      "response": {
+        "body": ""
+      }
+    }
+  ]
+}

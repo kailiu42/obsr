@@ -1,0 +1,19 @@
+{
+  "argv": [
+    "meta",
+    "prjconf",
+    "-r",
+    "42",
+    "P"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/source/P/_config?rev=42"
+      },
+      "response": {
+        "body": "Macros:\n%golden 1\n:Macros\n"
+      }
+    }
+  ]
+}

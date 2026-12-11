@@ -1,0 +1,17 @@
+{
+  "argv": [
+    "results",
+    "-V",
+    "P"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/build/P/_result"
+      },
+      "response": {
+        "body_file": "fixtures/results-result.xml"
+      }
+    }
+  ]
+}

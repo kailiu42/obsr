@@ -1,0 +1,18 @@
+{
+  "argv": [
+    "results",
+    "--xml",
+    "P",
+    "k"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/build/P/_result?package=k&multibuild=1&locallink=1"
+      },
+      "response": {
+        "body_file": "fixtures/results-result.xml"
+      }
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "argv": [
+    "rebuild",
+    "-f",
+    "-M",
+    "test",
+    "P",
+    "k",
+    "standard",
+    "x86_64"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/build/P?cmd=rebuild&package=k%3Atest&repository=standard&arch=x86_64&code=failed",
+        "method": "POST",
+        "body": ""
+      },
+      "response": {
+        "body": "<status code=\"ok\"><summary>Ok</summary></status>"
+      }
+    }
+  ]
+}

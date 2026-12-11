@@ -31,6 +31,7 @@ fn quotes_obs_paths_and_rails_query_pairs() {
             &[
                 ("file", QueryValue::List(&["a b", "b+c"])),
                 ("expand", QueryValue::Bool(false)),
+                ("repository", QueryValue::Repeated(&["a", "b"])),
                 ("rev", QueryValue::Number(3)),
                 ("search", QueryValue::Text("*~")),
             ],
@@ -38,7 +39,7 @@ fn quotes_obs_paths_and_rails_query_pairs() {
         .expect("join OBS path");
     assert_eq!(
         url.as_str(),
-        "https://example.test/obs%2520api/source/home:K%C3%A4se/sub/foo%3Fbar%25?expand=0&rev=3&search=%2A~&file%5B%5D=a+b&file%5B%5D=b%2Bc"
+        "https://example.test/obs%2520api/source/home:K%C3%A4se/sub/foo%3Fbar%25?expand=0&repository=a&repository=b&rev=3&search=%2A~&file%5B%5D=a+b&file%5B%5D=b%2Bc"
     );
     assert_eq!(
         base.join(&["source"], &[("unused", QueryValue::List(&[]))])

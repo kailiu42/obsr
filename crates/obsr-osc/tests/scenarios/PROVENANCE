@@ -1,0 +1,51 @@
+Upstream oracle: https://github.com/openSUSE/osc
+Revision: 5471c710af05139f9e39b2fad3b43e425629e69f (osc 1.28.0)
+Upstream fixture license: GPL-2.0-or-later (see upstream COPYING).
+
+Each scenario.json fixes the CLI argument vector, loopback responses, and the
+ordered requests observed from the Python CLI, including exact HTTP write
+bodies. stdout, stderr, exit_code, and after/ were captured by running that
+CLI with an isolated home and a standard-library HTTP server. The server
+responses are synthetic except for the files at the following upstream paths:
+
+  fixtures/results-*.xml   tests/results_fixtures/ (strip "results-" prefix)
+  fixtures/update-*        tests/update_fixtures/ (strip "update-" prefix)
+  up-resume/before/        tests/update_fixtures/osctest/resume/
+  up-resume-deleted/before/ tests/update_fixtures/osctest/resume_deleted/
+
+The resumed update snapshots are the upstream store 1.0 fixtures with only
+the server address replaced by @API@. Other starting copies (`before_from`)
+reuse earlier Python-generated `after/` trees, with `files` modeling edits
+or new files made by the user between commands. @API@ and @ROOT@ replace
+the ephemeral loopback URL and temporary home prefix in recorded fixtures.
+Empty workspaces need no before/ or after/ directory.
+
+Tier 1 comparison rules:
+  - Set check_for_request_on_action=0 for Python and Rust: /request is P2.
+  - Rust optional steps are known duplicate, read-only GETs; every write
+    must still occur in order. Query parameters compare by decoded key
+    and value, preserving value order for repeated keys.
+  - whois uses Rust's /person/<login> rather than Python's /search/person
+    and obtains the implicit username from OIDC rather than oscrc.
+    The JWT-shaped fixture is synthetic and accepted only by the mock.
+    Rust requires explicit login or credentials when no username is known.
+  - `python_progress` enumerates the exact download meter lines kept in
+    the Python stderr capture but not expected from Rust.
+  - The `_files` and `_packages` store documents compare structurally;
+    other store files and work files compare byte-for-byte. File mtimes
+    are not compared. Fixture timestamps in directory XML are fixed.
+
+Re-record all scenarios using a clean pinned checkout with its Python
+dependencies installed:
+
+  sh regen-golden.sh /path/to/osc
+
+To re-record one or more scenarios, append their directory names in
+dependency order (the numbered checkout-to-update chain).
+
+The Rust integration test uses only the checked-in JSON and bytes; Python
+is not required in CI. Once a Rust osc binary has been built, the optional
+mixed-client run checks every output and state snapshot using the same
+live working copy across all six steps:
+
+  sh regen-golden.sh /path/to/osc --alternate /path/to/rust/osc

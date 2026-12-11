@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "rm",
+    "note"
+  ],
+  "cwd": "P/k",
+  "before_from": [
+    "01-checkout"
+  ],
+  "files": {
+    "P/k/note": "locally edited\n"
+  }
+}

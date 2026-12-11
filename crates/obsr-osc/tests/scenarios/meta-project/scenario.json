@@ -1,0 +1,17 @@
+{
+  "argv": [
+    "meta",
+    "prj",
+    "P"
+  ],
+  "requests": [
+    {
+      "request": {
+        "target": "/source/P/_meta"
+      },
+      "response": {
+        "body": "<project name=\"P\"><title>Golden</title><description/><repository name=\"standard\"><arch>x86_64</arch></repository></project>"
+      }
+    }
+  ]
+}
