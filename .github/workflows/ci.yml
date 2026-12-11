@@ -64,6 +64,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       OBSR_REQUIRE_XMLLINT: '1'
+      PROPTEST_RNG_SEED: '1'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -75,34 +76,109 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo run -p obsr-compat-qa --locked -- check-recordings
 
-  fuzz-smoke:
+  kani:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: crates/obsr-buildrecipe
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      - run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
-      - run: cargo clippy --manifest-path fuzz/Cargo.toml --locked -- -D warnings
-      - run: cargo install cargo-fuzz --version 0.13.2 --locked
-      - name: Run fuzz targets on stable without a sanitizer
+      - name: Plan Kani verification
+        id: plan
         shell: bash
         run: |
-          for target in expr macro_expand prjconf rich_dep verscmp expand; do
-            mkdir -p "fuzz/corpus/$target"
-            cargo fuzz run --sanitizer none "$target" \
-              "fuzz/corpus/$target" "fuzz/regressions/$target" \
-              -- -max_total_time=60 -seed=1 -timeout=10 -rss_limit_mb=2048
-          done
+          set -euo pipefail
+          packages=$(cargo xtask verify-plan --json \
+            | jq -cesf .github/scripts/verify-plan.jq | jq -ce '.kani.pr')
+          printf 'packages=%s\n' "$packages" >> "$GITHUB_OUTPUT"
+          if [[ "$packages" == '[]' ]]; then
+            echo "Skipped: verify-plan lists no Kani packages"
+          fi
+      - uses: ./.github/actions/setup-kani
+        if: steps.plan.outputs.packages != '[]'
+      - name: Verify Kani harnesses
+        if: steps.plan.outputs.packages != '[]'
+        shell: bash
+        env:
+          KANI_PACKAGES: ${{ steps.plan.outputs.packages }}
+        run: |
+          set -euo pipefail
+          package_names=$(jq -er '.[]' <<< "$KANI_PACKAGES")
+          packages=()
+          while IFS= read -r package; do
+            packages+=(-p "$package")
+          done <<< "$package_names"
+          cargo kani "${packages[@]}" -j 2 --output-format terse \
+            -Z unstable-options --harness-timeout 120s
+
+  fuzz-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Plan fuzz smoke verification
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          plan="$RUNNER_TEMP/obsr-verify-plan.json"
+          cargo xtask verify-plan --json | jq -cesf .github/scripts/verify-plan.jq > "$plan"
+          count=$(jq -e '.fuzz | length' "$plan")
+          if (( count == 0 )); then
+            echo "Skipped: verify-plan lists no fuzz targets"
+            echo 'has_targets=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          budget=480
+          minimum=20
+          if (( count * minimum > budget )); then
+            printf '::error::%d fuzz targets exceed the smoke budget (%ds total, %ds per target minimum); revise the budget before adding targets.\n' \
+              "$count" "$budget" "$minimum"
+            exit 1
+          fi
+          printf 'has_targets=true\nseconds=%s\n' "$((budget / count))" >> "$GITHUB_OUTPUT"
+      - name: Check fuzz projects
+        if: steps.plan.outputs.has_targets == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dirs=$(jq -er '.fuzz | map(.dir) | unique[]' "$RUNNER_TEMP/obsr-verify-plan.json")
+          while IFS= read -r dir; do
+            cargo fmt --manifest-path "$dir/Cargo.toml" -- --check
+            cargo clippy --manifest-path "$dir/Cargo.toml" --locked -- -D warnings
+          done <<< "$dirs"
+      - name: Install cargo-fuzz
+        if: steps.plan.outputs.has_targets == 'true'
+        shell: bash
+        run: |
+          cat .github/verify-tools.env >> "$GITHUB_ENV"
+      - if: steps.plan.outputs.has_targets == 'true'
+        run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+      - name: Run fuzz targets on stable without a sanitizer
+        if: steps.plan.outputs.has_targets == 'true'
+        shell: bash
+        env:
+          FUZZ_SECONDS: ${{ steps.plan.outputs.seconds }}
+        run: |
+          set -euo pipefail
+          targets=$(jq -er '.fuzz[] | [.dir, .target] | @tsv' "$RUNNER_TEMP/obsr-verify-plan.json")
+          while IFS=$'\t' read -r dir target; do
+            printf 'Fuzzing %s/%s for %s seconds\n' "$dir" "$target" "$FUZZ_SECONDS"
+            mkdir -p -- "$dir/corpus/$target"
+            cargo fuzz run --fuzz-dir="$dir" --sanitizer none "$target" \
+              "./$dir/corpus/$target" "./$dir/regressions/$target" \
+              -- "-max_total_time=$FUZZ_SECONDS" -seed=1 -timeout=10 -rss_limit_mb=2048
+          done <<< "$targets"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: failure()
         with:
-          name: recipe-fuzz-inputs
-          path: crates/obsr-buildrecipe/fuzz/artifacts/
+          name: fuzz-smoke-inputs
+          path: '**/fuzz/artifacts/'
           if-no-files-found: ignore
           retention-days: 7
 
