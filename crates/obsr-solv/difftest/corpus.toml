@@ -1,0 +1,88 @@
+# This is an intentionally small corpus, not a complete installable distro.
+# Package order is part of the input. The checksums pin full binary downloads.
+
+[[repository]]
+name = "tumbleweed-20261209"
+dist = "rpm"
+arch = "x86_64"
+prjconf = "tumbleweed"
+solv_sha256 = "e7249f0461d00cb517f2ca859834a9eab176f532ba9a9c40906166aec3e41e18"
+queries = ["libc.so.6()(64bit)", "glibc >= 2.44", "tree >= 2.3"]
+expand_queries = ["libc.so.6()(64bit)"]
+
+[[repository.packages]]
+url = "https://download.opensuse.org/history/20261209/tumbleweed/repo/oss/x86_64/glibc-2.44-5.1.x86_64.rpm"
+sha256 = "72073c5a102d453b3d14f87939fc79ba7bf543d044fd1ae415de096b14130d0c"
+
+[[repository.packages]]
+url = "https://download.opensuse.org/history/20261209/tumbleweed/repo/oss/x86_64/tree-2.3.2-1.4.x86_64.rpm"
+sha256 = "4dee470f4d92738170db60766b204c79a001cca0264b00067fd3533d49d227bf"
+
+[[repository]]
+name = "fedora-rawhide-fc46"
+dist = "rpm"
+arch = "x86_64"
+# The pinned obs-build revision's Fedora configuration is named fedora33.
+prjconf = "fedora33"
+solv_sha256 = "b8ab0a74a18428f197b1141c5f4527ec74048e7b93d9e3e94d603ee8dc02d946"
+rich_deps = true
+queries = ["glibc-langpack = 2.44.9000-11.fc46", "glibc(x86-64)"]
+expand_queries = [
+  "(glibc-minimal-langpack or glibc-common)",
+  "(glibc-gconv-extra(x86-64) = 2.44.9000-11.fc46 if redhat-rpm-config)",
+]
+
+[[repository.packages]]
+url = "https://kojipkgs.fedoraproject.org/packages/glibc/2.44.9000/11.fc46/x86_64/glibc-2.44.9000-11.fc46.x86_64.rpm"
+mirror = "https://download.fedoraproject.org/pub/fedora/linux/development/rawhide/Everything/x86_64/os/Packages/g/glibc-2.44.9000-11.fc46.x86_64.rpm"
+sha256 = "65f892dd2dccf6ef753ed47a5ef3fedb38c2b7b9c8582b74fc6b73bb546bb1ba"
+
+[[repository.packages]]
+url = "https://kojipkgs.fedoraproject.org/packages/glibc/2.44.9000/11.fc46/x86_64/glibc-common-2.44.9000-11.fc46.x86_64.rpm"
+mirror = "https://download.fedoraproject.org/pub/fedora/linux/development/rawhide/Everything/x86_64/os/Packages/g/glibc-common-2.44.9000-11.fc46.x86_64.rpm"
+sha256 = "97b245590a64955b3634e93a290f819d6e57c183b1b3042492d5292a84e8303d"
+
+[[repository.packages]]
+url = "https://kojipkgs.fedoraproject.org/packages/glibc/2.44.9000/11.fc46/x86_64/glibc-minimal-langpack-2.44.9000-11.fc46.x86_64.rpm"
+mirror = "https://download.fedoraproject.org/pub/fedora/linux/development/rawhide/Everything/x86_64/os/Packages/g/glibc-minimal-langpack-2.44.9000-11.fc46.x86_64.rpm"
+sha256 = "d55374ecdaedcd8c83f2ff28375fb31bd0b735b172daf9baca8f6ce0b25647f8"
+
+[[repository]]
+name = "debian-12"
+dist = "deb"
+arch = "x86_64"
+prjconf = "debian12"
+solv_sha256 = "e4dd27dffff6b5745b83cc98344444548023a99e58a91aa4b47bfd1930be78b5"
+queries = ["hello >= 2.10-3", "hello << 2.10-3", "libc6"]
+
+[[repository.packages]]
+url = "https://deb.debian.org/debian/pool/main/h/hello/hello_2.10-3_amd64.deb"
+sha256 = "2e6e2f1a0007dc43bc91c273fd36e91e40a4f1c2765a03eca68b70a42103878a"
+
+[[repository]]
+name = "arch"
+dist = "arch"
+arch = "x86_64"
+prjconf = "arch"
+solv_sha256 = "7872e842ebc2794244541b05c3ed5373c2ebb1d68a478329e6f74a60cd1c9b1f"
+queries = ["tree >= 2.2", "tree < 2.2", "glibc"]
+
+[[repository.packages]]
+url = "https://archive.archlinux.org/packages/t/tree/tree-2.2.1-1-x86_64.pkg.tar.zst"
+sha256 = "043cb98b8c386d2dc4db397238775fb8e8c2e34a37530c3d34e38154ea3900cf"
+
+[[repository]]
+name = "alpine-3.22"
+dist = "apk"
+arch = "x86_64"
+prjconf = "alpine"
+solv_sha256 = "8fe80391faadbb78c195d6d47ed928a5cce132f14e7ad03a8869a5d120b3d4c2"
+queries = ["musl >= 1.2.5-r13", "so:libc.musl-x86_64.so.1", "cmd:bash"]
+
+[[repository.packages]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/musl-1.2.5-r13.apk"
+sha256 = "359890bc7c4dc5fee7a85192de60a471c987e4664767288578beca60a44db2c8"
+
+[[repository.packages]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/bash-5.2.37-r0.apk"
+sha256 = "8218982214f1b51f520d282b0c81d654846e974ce009e758acc6187bd64fe228"
