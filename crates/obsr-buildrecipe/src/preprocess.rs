@@ -11,6 +11,9 @@ use crate::{
     perl::{is_space, split_ws},
 };
 
+#[cfg(kani)]
+mod verification;
+
 const MAX_INCLUDES: usize = 10;
 const MAX_INCLUDED_BYTES: usize = 4 * expr::MAX_BYTES;
 
