@@ -1,0 +1,12 @@
+database:
+  url: postgres://obsr@postgres.example.test/obsr
+  password_file: /run/secrets/obsr/database-password
+  max_connections: 16
+  min_connections: 1
+  acquire_timeout: "5s"
+publisher:
+  data_dir: /var/lib/obsr/publisher
+  createrepo_c: /usr/bin/createrepo_c
+  modifyrepo_c: /usr/bin/modifyrepo_c
+  max_concurrency: 4
+  signer_endpoint: https://signer.example.test:9443

@@ -1,0 +1,143 @@
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+use obsr_config::{Component, EnvSource, FileSource, LoadOptions, SecretFiles, check, schema};
+use serde_json::{Value, json};
+
+fn sample_path(component: Component) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("samples")
+        .join(format!("{component}.yaml"))
+}
+
+fn parse_sample(path: &Path) -> Value {
+    let yaml =
+        fs::read_to_string(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+    let options = serde_saphyr::options! { strict_booleans: true };
+    serde_saphyr::from_str_with_options(&yaml, options)
+        .unwrap_or_else(|err| panic!("parse {}: {err}", path.display()))
+}
+
+fn mount_secrets(document: &mut Value, mount: &Path) {
+    match document {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if key.ends_with("_file") {
+                    let placeholder = value.as_str().expect("sample secret path must be a string");
+                    let name = Path::new(placeholder)
+                        .file_name()
+                        .expect("sample secret path must name a file");
+                    let path = mount.join(name);
+                    fs::write(&path, b"sample-test-only\n").unwrap_or_else(|err| {
+                        panic!("write mounted secret {}: {err}", path.display())
+                    });
+                    *value = Value::String(
+                        path.into_os_string()
+                            .into_string()
+                            .expect("test mount path must be UTF-8"),
+                    );
+                } else {
+                    mount_secrets(value, mount);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                mount_secrets(item, mount);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn samples_load_with_mounted_secret_files() {
+    let dir = tempfile::tempdir().expect("create a temporary directory for the samples");
+    let root = dir
+        .path()
+        .canonicalize()
+        .expect("resolve the temporary directory");
+    let mount = root.join("secrets");
+    fs::create_dir(&mount).expect("create a temporary secret mount");
+
+    for component in Component::ALL {
+        let original = sample_path(component);
+        let mut document = parse_sample(&original);
+        check(
+            component,
+            &LoadOptions {
+                file: FileSource::Path(original),
+                env: EnvSource::None,
+                secret_files: SecretFiles::PathOnly,
+            },
+        )
+        .unwrap_or_else(|err| panic!("{component} unmodified sample: {err}"));
+
+        mount_secrets(&mut document, &mount);
+        // Write the copy as JSON (also valid YAML) to preserve scalar types and
+        // escape the temporary paths safely.
+        let staged = root.join(format!("{component}.yaml"));
+        {
+            let file = File::create(&staged)
+                .unwrap_or_else(|err| panic!("create {component} mounted sample: {err}"));
+            serde_json::to_writer(file, &document)
+                .unwrap_or_else(|err| panic!("write {component} mounted sample: {err}"));
+        }
+
+        let options = LoadOptions {
+            file: FileSource::Path(staged),
+            env: EnvSource::None,
+            secret_files: SecretFiles::Read,
+        };
+        check(component, &options)
+            .unwrap_or_else(|err| panic!("{component} sample with mounted secrets: {err}"));
+
+        let password_file = document["database"]["password_file"]
+            .as_str()
+            .expect("sample must demonstrate a mounted database password");
+        fs::remove_file(password_file).expect("unmount database password for the negative check");
+        assert!(
+            check(component, &options).is_err(),
+            "{component} sample must fail when its mounted password is absent"
+        );
+    }
+}
+
+#[test]
+fn samples_conform_to_exported_schemas() {
+    for component in Component::ALL {
+        let mut document = parse_sample(&sample_path(component));
+        let validator = jsonschema::validator_for(&schema(component))
+            .unwrap_or_else(|err| panic!("compile {component} schema: {err}"));
+        validator
+            .validate(&document)
+            .unwrap_or_else(|err| panic!("{component} sample: {err}"));
+
+        let url = document["database"]
+            .as_object_mut()
+            .expect("sample must contain a database section")
+            .remove("url")
+            .expect("sample must contain database.url");
+        assert!(
+            !validator.is_valid(&document),
+            "{component} schema must require database.url"
+        );
+
+        document["database"]["url"] = json!(42);
+        assert!(
+            !validator.is_valid(&document),
+            "{component} schema must reject a numeric database.url"
+        );
+
+        document["database"]["url"] = url;
+        document["database"]
+            .as_object_mut()
+            .expect("sample must contain a database section")
+            .remove("password_file");
+        document["database"]["password"] = json!("inline-secret-test-only");
+        assert!(
+            !validator.is_valid(&document),
+            "{component} schema must reject an inline database password"
+        );
+    }
+}

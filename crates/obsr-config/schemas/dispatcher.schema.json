@@ -1,0 +1,293 @@
+{
+  "$defs": {
+    "DatabaseConfig": {
+      "additionalProperties": false,
+      "description": "PostgreSQL connection and pool settings.",
+      "properties": {
+        "acquire_timeout": {
+          "$ref": "#/$defs/Duration",
+          "description": "Maximum time to acquire a connection from the pool."
+        },
+        "max_connections": {
+          "description": "Maximum number of pool connections.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min_connections": {
+          "description": "Minimum number of pool connections.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "password_file": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Secret"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Password supplied separately from the PostgreSQL URL."
+        },
+        "url": {
+          "description": "PostgreSQL URL without a password.",
+          "format": "uri",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "max_connections",
+        "min_connections",
+        "acquire_timeout"
+      ],
+      "type": "object"
+    },
+    "DispatcherOidcConfig": {
+      "additionalProperties": false,
+      "description": "Identity provider settings for authenticating dispatcher clients.",
+      "properties": {
+        "audiences": {
+          "description": "Accepted token audiences.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "clock_skew": {
+          "$ref": "#/$defs/Duration",
+          "description": "Tolerance for clock differences when verifying tokens."
+        },
+        "insecure_allow_http_issuer": {
+          "default": false,
+          "description": "Allow an HTTP issuer in a development environment.",
+          "type": "boolean"
+        },
+        "introspection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IntrospectionConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional fallback for opaque tokens."
+        },
+        "issuer": {
+          "description": "Token issuer URL.",
+          "format": "uri",
+          "type": "string"
+        },
+        "jwks_cache_ttl": {
+          "$ref": "#/$defs/Duration",
+          "description": "Lifetime of cached JSON Web Key Sets."
+        },
+        "roles_claim": {
+          "description": "Claim from which to extract worker roles.",
+          "type": "string"
+        },
+        "worker_role": {
+          "default": "obsr-worker",
+          "description": "Role required of worker tokens.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "issuer",
+        "audiences",
+        "clock_skew",
+        "jwks_cache_ttl",
+        "roles_claim"
+      ],
+      "type": "object"
+    },
+    "DispatcherSettings": {
+      "additionalProperties": false,
+      "description": "Connection settings for dispatcher clients.",
+      "properties": {
+        "heartbeat_ttl": {
+          "$ref": "#/$defs/Duration",
+          "default": "45s",
+          "description": "Lifetime of a worker heartbeat."
+        },
+        "keepalive_interval": {
+          "$ref": "#/$defs/Duration",
+          "default": "30s",
+          "description": "Interval between transport keepalives."
+        },
+        "listen": {
+          "description": "Address for worker connections.",
+          "type": "string"
+        },
+        "max_connection_age": {
+          "$ref": "#/$defs/Duration",
+          "default": "45m",
+          "description": "Maximum age of a worker connection."
+        }
+      },
+      "required": [
+        "listen"
+      ],
+      "type": "object"
+    },
+    "Duration": {
+      "description": "A configuration duration written with units, for example `30s` or `24h`.",
+      "type": "string"
+    },
+    "IntrospectionConfig": {
+      "additionalProperties": false,
+      "description": "Client credentials for the RFC 7662 token introspection fallback.",
+      "properties": {
+        "client_id": {
+          "description": "Introspection client identifier at the identity provider.",
+          "type": "string"
+        },
+        "client_secret_file": {
+          "$ref": "#/$defs/Secret",
+          "description": "Introspection client secret."
+        }
+      },
+      "required": [
+        "client_id",
+        "client_secret_file"
+      ],
+      "type": "object"
+    },
+    "LogConfig": {
+      "additionalProperties": false,
+      "description": "Process-wide logging settings.",
+      "properties": {
+        "filter": {
+          "description": "Explicit log filter; if absent, use the process logging configuration.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "format": {
+          "$ref": "#/$defs/LogFormat",
+          "default": "auto",
+          "description": "Format of tracing events."
+        }
+      },
+      "type": "object"
+    },
+    "LogFormat": {
+      "description": "Output format for tracing events.",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "Use pretty output on a terminal and JSON otherwise.",
+          "type": "string"
+        },
+        {
+          "const": "json",
+          "description": "Write one JSON object per event.",
+          "type": "string"
+        },
+        {
+          "const": "pretty",
+          "description": "Write human-readable output.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProbesConfig": {
+      "additionalProperties": false,
+      "description": "Bind address for health, readiness, and metrics probes.",
+      "properties": {
+        "listen": {
+          "default": "0.0.0.0:9464",
+          "description": "Address for the probe listener.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "RedisConfig": {
+      "additionalProperties": false,
+      "description": "Settings for the Redis-compatible service.",
+      "properties": {
+        "password_file": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Secret"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional Redis password supplied separately from the URL."
+        },
+        "url": {
+          "description": "Redis URL without embedded credentials.",
+          "format": "uri",
+          "type": "string"
+        },
+        "username": {
+          "description": "Optional Redis ACL username.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "Secret": {
+      "description": "Sensitive text whose debug and display representations never reveal its value.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Configuration for a dispatcher service.",
+  "properties": {
+    "database": {
+      "$ref": "#/$defs/DatabaseConfig",
+      "description": "PostgreSQL settings."
+    },
+    "dispatcher": {
+      "$ref": "#/$defs/DispatcherSettings",
+      "description": "Worker connection settings."
+    },
+    "log": {
+      "$ref": "#/$defs/LogConfig",
+      "default": {
+        "filter": null,
+        "format": "auto"
+      },
+      "description": "Process-wide logging settings."
+    },
+    "oidc": {
+      "$ref": "#/$defs/DispatcherOidcConfig",
+      "description": "Worker authentication settings."
+    },
+    "probes": {
+      "$ref": "#/$defs/ProbesConfig",
+      "default": {
+        "listen": "0.0.0.0:9464"
+      },
+      "description": "Health and metrics listener."
+    },
+    "redis": {
+      "$ref": "#/$defs/RedisConfig",
+      "description": "Redis-compatible service settings."
+    }
+  },
+  "required": [
+    "database",
+    "redis",
+    "oidc",
+    "dispatcher"
+  ],
+  "title": "DispatcherConfig",
+  "type": "object"
+}

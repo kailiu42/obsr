@@ -1,0 +1,13 @@
+database:
+  url: postgres://obsr@postgres.example.test/obsr
+  password_file: /run/secrets/obsr/database-password
+  max_connections: 16
+  min_connections: 1
+  acquire_timeout: "5s"
+signer:
+  listen: "0.0.0.0:9443"
+  key_backend:
+    type: envelope
+    kek_file: /run/secrets/obsr/signer-kek
+  max_concurrency: 4
+  key_cache_ttl: "5m"

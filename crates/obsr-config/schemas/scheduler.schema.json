@@ -1,0 +1,199 @@
+{
+  "$defs": {
+    "DatabaseConfig": {
+      "additionalProperties": false,
+      "description": "PostgreSQL connection and pool settings.",
+      "properties": {
+        "acquire_timeout": {
+          "$ref": "#/$defs/Duration",
+          "description": "Maximum time to acquire a connection from the pool."
+        },
+        "max_connections": {
+          "description": "Maximum number of pool connections.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min_connections": {
+          "description": "Minimum number of pool connections.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "password_file": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Secret"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Password supplied separately from the PostgreSQL URL."
+        },
+        "url": {
+          "description": "PostgreSQL URL without a password.",
+          "format": "uri",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "max_connections",
+        "min_connections",
+        "acquire_timeout"
+      ],
+      "type": "object"
+    },
+    "Duration": {
+      "description": "A configuration duration written with units, for example `30s` or `24h`.",
+      "type": "string"
+    },
+    "LogConfig": {
+      "additionalProperties": false,
+      "description": "Process-wide logging settings.",
+      "properties": {
+        "filter": {
+          "description": "Explicit log filter; if absent, use the process logging configuration.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "format": {
+          "$ref": "#/$defs/LogFormat",
+          "default": "auto",
+          "description": "Format of tracing events."
+        }
+      },
+      "type": "object"
+    },
+    "LogFormat": {
+      "description": "Output format for tracing events.",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "Use pretty output on a terminal and JSON otherwise.",
+          "type": "string"
+        },
+        {
+          "const": "json",
+          "description": "Write one JSON object per event.",
+          "type": "string"
+        },
+        {
+          "const": "pretty",
+          "description": "Write human-readable output.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProbesConfig": {
+      "additionalProperties": false,
+      "description": "Bind address for health, readiness, and metrics probes.",
+      "properties": {
+        "listen": {
+          "default": "0.0.0.0:9464",
+          "description": "Address for the probe listener.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "RedisConfig": {
+      "additionalProperties": false,
+      "description": "Settings for the Redis-compatible service.",
+      "properties": {
+        "password_file": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Secret"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional Redis password supplied separately from the URL."
+        },
+        "url": {
+          "description": "Redis URL without embedded credentials.",
+          "format": "uri",
+          "type": "string"
+        },
+        "username": {
+          "description": "Optional Redis ACL username.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "SchedulerSettings": {
+      "additionalProperties": false,
+      "description": "Architecture and solver cache settings for a scheduler.",
+      "properties": {
+        "arch": {
+          "description": "Architecture this scheduler leads or stands by for.",
+          "type": "string"
+        },
+        "solv_cache_dir": {
+          "description": "Local directory for cached solver metadata.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "arch",
+        "solv_cache_dir"
+      ],
+      "type": "object"
+    },
+    "Secret": {
+      "description": "Sensitive text whose debug and display representations never reveal its value.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Configuration for an architecture's scheduler service.",
+  "properties": {
+    "database": {
+      "$ref": "#/$defs/DatabaseConfig",
+      "description": "PostgreSQL settings."
+    },
+    "log": {
+      "$ref": "#/$defs/LogConfig",
+      "default": {
+        "filter": null,
+        "format": "auto"
+      },
+      "description": "Process-wide logging settings."
+    },
+    "probes": {
+      "$ref": "#/$defs/ProbesConfig",
+      "default": {
+        "listen": "0.0.0.0:9464"
+      },
+      "description": "Health and metrics listener."
+    },
+    "redis": {
+      "$ref": "#/$defs/RedisConfig",
+      "description": "Redis-compatible service settings."
+    },
+    "scheduler": {
+      "$ref": "#/$defs/SchedulerSettings",
+      "description": "Scheduler identity and cache settings."
+    }
+  },
+  "required": [
+    "database",
+    "redis",
+    "scheduler"
+  ],
+  "title": "SchedulerConfig",
+  "type": "object"
+}

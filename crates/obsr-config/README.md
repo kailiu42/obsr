@@ -1,0 +1,72 @@
+# OBSR configuration
+
+Copy the appropriate file from [samples/](samples/) and replace the example
+hosts, identity provider settings, and secret paths for your deployment.
+Use a separate YAML file for each component: `api`, `scheduler`, `dispatcher`,
+`signer`, `srcstore`, `repostore`, `publisher`, or `admin`.
+
+## Files and environment overrides
+
+Settings are applied in order: built-in defaults, YAML, then environment.
+The default path is `/etc/obsr/<component>.yaml`. A missing default file is
+allowed, but an explicitly selected file must exist. Settings with no default
+must come from the YAML file or environment. Use `true` or `false` for YAML
+booleans and strings such as `"30s"` and `"24h"` for durations. Unknown fields
+and duplicate YAML keys are errors.
+
+Use `OBSR__` followed by field names separated by `__` to override settings:
+
+```sh
+export OBSR__DATABASE__MAX_CONNECTIONS=24
+export OBSR__OIDC__AUDIENCES='[obsr-api]'
+```
+
+Path segments are folded to lowercase and accept only letters `a`–`z`, digits,
+and `_`. Values are interpreted according to the target field: strings are
+preserved verbatim, booleans and numbers are parsed strictly, and lists or
+mappings can be written in YAML flow syntax. Mappings merge by key; scalars and
+lists replace the previous value. Override a list as a whole, not by index.
+Put case-sensitive mapping keys in YAML or inside a flow mapping value, not in
+the environment variable name. Unrecognized `OBSR__` variables and
+overrides that set both a path and one of its children are errors.
+
+## Secrets
+
+In YAML, use `*_file` fields such as `database.password_file` to point to
+mounted secret files. Do not put secret values directly in YAML or connection
+URLs. Secret files must contain non-empty UTF-8 text; the loader removes one
+trailing newline. Store binary keys as text (for example, base64), which the
+consumer decodes. Prefer read-only secret mounts and restart the process
+after rotation; secrets are read at load time, not watched.
+
+If a deployment must supply a secret through the environment, set either
+`OBSR__DATABASE__PASSWORD_FILE` to override the file path or
+`OBSR__DATABASE__PASSWORD` to provide the value directly. Either overrides
+the YAML setting; do not set both.
+
+## Validation and schemas
+
+```sh
+obsr-admin config validate --component api --file ./api.yaml
+obsr-admin config schema --component api
+obsr-admin config schema --out-dir ./schemas
+```
+
+Use `--no-env` with `validate` to ignore environment overrides. Use
+`--skip-secret-files` only when the files are not mounted (for example, in CI):
+it checks paths without reading file contents. Validation is silent on success
+and prints diagnostics to stderr on failure. Its exit statuses are `0` for a
+valid configuration, `1` for invalid configuration, and `2` for incorrect
+command usage.
+
+The per-component JSON Schemas in [schemas/](schemas/) describe the YAML
+structure for editor and deployment tooling. Use `validate` to also check
+semantic rules and, by default, mounted secret files.
+
+## Rust consumers
+
+Call `obsr_config::load::<ApiConfig>(&LoadOptions::default())` (using the
+configuration type for your component) at startup and pass the resulting
+configuration to the code that needs it. `Secret` values are redacted in
+`Debug` and `Display`; call `expose()` only when passing the value to its
+consumer.

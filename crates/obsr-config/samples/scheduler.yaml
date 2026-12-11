@@ -1,0 +1,13 @@
+database:
+  url: postgres://obsr@postgres.example.test/obsr
+  password_file: /run/secrets/obsr/database-password
+  max_connections: 16
+  min_connections: 1
+  acquire_timeout: "5s"
+redis:
+  url: redis://valkey.example.test:6379
+  username: obsr
+  password_file: /run/secrets/obsr/redis-password
+scheduler:
+  arch: x86_64
+  solv_cache_dir: /var/cache/obsr/solv
