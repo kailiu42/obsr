@@ -2,15 +2,16 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures_util::{TryStreamExt as _, stream};
+use md5::{Digest as _, Md5 as Md5Hasher};
 use obsr_backend::source::{
     BackendSourceService, ByteRange, CommitEntry, CommitOptions, CommitTarget, ContentRange,
-    DeferredOptions, FileListCommit, ReadOptions, SourceErrorKind, SourceService, SourceStream,
-    UploadFile, UploadTarget,
+    DeferredOptions, FileListCommit, MetaUpdate, ReadOptions, SourceErrorKind, SourceService,
+    SourceStream, UploadFile, UploadTarget,
 };
 use obsr_db::pool::Db;
 use obsr_db::source::Visibility;
 use obsr_db::source::meta::FlagSpec;
-use obsr_db::source::packages::{PackageFields, PackageMetaSpec};
+use obsr_db::source::packages::{PackageFields, PackageMetaSpec, PackageRepository, PgPackages};
 use obsr_db::source::prjconf::NewProjectConfig;
 use obsr_db::source::projects::{ProjectFields, ProjectMetaSpec};
 use obsr_db::storage::{
@@ -23,6 +24,7 @@ use obsr_model::types::{
 };
 use obsr_model::xml::Directory;
 use obsr_model::xml::directory::{DirectoryEntry, DirectoryItem, DirectorySource, LinkInfo};
+use obsr_source::manifest::EMPTY_SRCMD5;
 use obsr_source::testing::TestSrcstore;
 
 const FILE: &[u8] = b"hello world";
@@ -44,7 +46,14 @@ async fn osc_negotiation_streams_and_pins_old_link_expansions() {
     let audit = commit(&user);
 
     let created = service
-        .create_project(&project_name, &ProjectMetaSpec::default())
+        .create_project(
+            &project_name,
+            meta_update(
+                &ProjectMetaSpec::default(),
+                b"<project name=\"Facade:Core\"/>",
+                &user,
+            ),
+        )
         .await
         .expect("create project");
     assert_eq!(created.src_shard_id, shard.shard_id());
@@ -65,7 +74,14 @@ async fn osc_negotiation_streams_and_pins_old_link_expansions() {
     let future_project = "Facade:Future".parse().expect("project name");
     assert_eq!(
         service
-            .create_project(&future_project, &ProjectMetaSpec::default())
+            .create_project(
+                &future_project,
+                meta_update(
+                    &ProjectMetaSpec::default(),
+                    b"<project name=\"Facade:Future\"/>",
+                    &user,
+                ),
+            )
             .await
             .expect("create project under changed rules")
             .src_shard_id,
@@ -80,8 +96,13 @@ async fn osc_negotiation_streams_and_pins_old_link_expansions() {
         shard.shard_id()
     );
     for package in [&package, &linked] {
+        let xml = format!("<package project=\"Facade:Core\" name=\"{package}\"/>");
         service
-            .create_package(&project_name, package, &PackageMetaSpec::default())
+            .create_package(
+                &project_name,
+                package,
+                meta_update(&PackageMetaSpec::default(), xml.as_bytes(), &user),
+            )
             .await
             .expect("create package");
     }
@@ -309,7 +330,15 @@ async fn osc_negotiation_streams_and_pins_old_link_expansions() {
         arch: None,
     });
     service
-        .put_package_meta(&project_name, &package, &protected)
+        .put_package_meta(
+            &project_name,
+            &package,
+            meta_update(
+                &protected,
+                b"<package project=\"Facade:Core\" name=\"base\"><sourceaccess><disable/></sourceaccess></package>",
+                &user,
+            ),
+        )
         .await
         .expect("protect target sources");
     let denied = service
@@ -365,7 +394,14 @@ async fn metadata_config_and_upload_lifecycle_preserve_history_and_events() {
         ..ProjectMetaSpec::default()
     };
     let project = service
-        .create_project(&project_name, &project_spec)
+        .create_project(
+            &project_name,
+            meta_update(
+                &project_spec,
+                b"<project name=\"Prjconf:Core\"><title>Project title</title></project>",
+                &user,
+            ),
+        )
         .await
         .expect("create normalized project");
     assert_eq!(
@@ -377,7 +413,14 @@ async fn metadata_config_and_upload_lifecycle_preserve_history_and_events() {
     );
     project_spec.fields.description = "New description".to_owned();
     service
-        .put_project_meta(&project_name, &project_spec)
+        .put_project_meta(
+            &project_name,
+            meta_update(
+                &project_spec,
+                b"<project name=\"Prjconf:Core\"><title>Project title</title><description>New description</description></project>",
+                &user,
+            ),
+        )
         .await
         .expect("replace project metadata");
     assert_eq!(
@@ -395,7 +438,15 @@ async fn metadata_config_and_upload_lifecycle_preserve_history_and_events() {
         ..PackageMetaSpec::default()
     };
     let pkg = service
-        .create_package(&project_name, &package, &spec)
+        .create_package(
+            &project_name,
+            &package,
+            meta_update(
+                &spec,
+                b"<package project=\"Prjconf:Core\" name=\"ordinary\"><title>Package title</title></package>",
+                &user,
+            ),
+        )
         .await
         .expect("create package");
     assert_eq!(
@@ -551,18 +602,6 @@ async fn metadata_config_and_upload_lifecycle_preserve_history_and_events() {
         .await
         .expect_err("P2 option cannot be ignored");
     assert_eq!(unsupported.kind, SourceErrorKind::Unsupported);
-    let metadata_history = service
-        .list_files(
-            &project_name,
-            &package,
-            &ReadOptions {
-                meta: true,
-                ..ReadOptions::default()
-            },
-        )
-        .await
-        .expect_err("normalized metadata cannot impersonate a metadata tree");
-    assert_eq!(metadata_history.kind, SourceErrorKind::Unsupported);
 
     service
         .delete_package(&project_name, &package)
@@ -646,6 +685,272 @@ async fn metadata_config_and_upload_lifecycle_preserve_history_and_events() {
     drop(service);
     drop(shard);
     fixture.close().await;
+}
+
+#[tokio::test]
+async fn metadata_mode_preserves_project_and_package_snapshots() {
+    const PROJECT_V1: &[u8] = b"<project name=\"Meta:Core\">\n  <title /> \n</project>\n";
+    const PROJECT_V2: &[u8] =
+        b"<project name=\"Meta:Core\">\r\n  <title></title>\r\n</project>\r\n";
+    const PACKAGE_V1: &[u8] =
+        b"<package project=\"Meta:Core\" name=\"pkg\">\n  <title /> \n</package>\n";
+    const PACKAGE_V2: &[u8] =
+        b"<package name=\"pkg\" project=\"Meta:Core\">\r\n  <title></title>\r\n</package>\r\n";
+
+    let fixture = TestDb::start().await;
+    let db = fixture.db();
+    let shard = TestSrcstore::start(db).await;
+    register_other_shards(db).await;
+    let service = source_service(db, &shard);
+    let project_name = "Meta:Core".parse().expect("project name");
+    let project_package = "_project".parse().expect("project pseudo package");
+    let package = "pkg".parse().expect("package name");
+    let legacy = "legacy".parse().expect("package without snapshots");
+    let meta_file = "_meta".parse().expect("metadata file name");
+    let source_file = "hello.txt".parse().expect("source file name");
+    let user = "tester".parse().expect("metadata author");
+    let project_spec = ProjectMetaSpec::default();
+    let package_spec = PackageMetaSpec::default();
+    let project = service
+        .create_project(&project_name, meta_update(&project_spec, PROJECT_V1, &user))
+        .await
+        .expect("create project with its XML snapshot");
+    service
+        .create_package(
+            &project_name,
+            &package,
+            meta_update(&package_spec, PACKAGE_V1, &user),
+        )
+        .await
+        .expect("create package with its XML snapshot");
+    service
+        .upload_file(
+            &project_name,
+            &package,
+            upload(&source_file, UploadTarget::Commit, commit(&user)),
+            body([FILE]),
+        )
+        .await
+        .expect("commit an ordinary source file");
+    let source_history = service
+        .history(&project_name, &package)
+        .await
+        .expect("read ordinary history");
+    assert_eq!(source_history.revisions.len(), 1);
+    assert_eq!(source_history.revisions[0].rev, Rev::new(1));
+    service
+        .put_project_meta(&project_name, meta_update(&project_spec, PROJECT_V2, &user))
+        .await
+        .expect("append project metadata revision");
+    service
+        .put_package_meta(
+            &project_name,
+            &package,
+            meta_update(&package_spec, PACKAGE_V2, &user),
+        )
+        .await
+        .expect("append package metadata revision");
+
+    let mut tx = db.pool().begin().await.expect("begin legacy fixture setup");
+    PgPackages
+        .create(&mut tx, project.id, &legacy)
+        .await
+        .expect("create legacy package without snapshots");
+    // Distinguish each entry's stored mtime from the revision time without sleeps.
+    sqlx::query(
+        "UPDATE meta_revision_files AS f SET mtime = to_timestamp(1000000000 + r.rev)
+         FROM meta_revisions AS r WHERE f.meta_revision_id = r.id AND r.project_id = $1",
+    )
+    .bind(project.id)
+    .execute(&mut *tx)
+    .await
+    .expect("backdate fixture snapshots");
+    tx.commit().await.expect("commit legacy fixture setup");
+
+    let latest = meta_read(Some("latest"));
+    let empty = service
+        .list_files(&project_name, &legacy, &latest)
+        .await
+        .expect("list empty metadata head");
+    assert_eq!(digest(&empty).as_str(), EMPTY_SRCMD5);
+    assert_eq!(empty.rev, None);
+    assert!(empty.items.is_empty());
+    assert_eq!(
+        service
+            .open_file(&project_name, &legacy, &meta_file, &latest, None)
+            .await
+            .expect_err("do not synthesize a snapshot from normalized metadata")
+            .kind,
+        SourceErrorKind::NotFound
+    );
+
+    for (owner, first, current) in [
+        (&project_package, PROJECT_V1, PROJECT_V2),
+        (&package, PACKAGE_V1, PACKAGE_V2),
+    ] {
+        assert_meta_versions(service.as_ref(), &project_name, owner, first, current).await;
+    }
+    let other_owner = service
+        .list_files(&project_name, &project_package, &latest)
+        .await
+        .expect("list project metadata");
+    for selector in [
+        "0",
+        "01",
+        "3",
+        "9223372036854775808",
+        "build",
+        "upload",
+        "repository",
+        digest(&other_owner).as_str(),
+    ] {
+        let options = meta_read(Some(selector));
+        let missing = service
+            .list_files(&project_name, &package, &options)
+            .await
+            .expect_err("reject missing explicit metadata revision");
+        assert_eq!(missing.kind, SourceErrorKind::NotFound, "{selector}");
+        let missing = service
+            .open_file(&project_name, &package, &meta_file, &options, None)
+            .await
+            .expect_err("do not fall back when an explicit metadata revision is missing");
+        assert_eq!(missing.kind, SourceErrorKind::NotFound, "{selector}");
+    }
+    assert_eq!(
+        service
+            .open_file(&project_name, &package, &source_file, &latest, None)
+            .await
+            .expect_err("metadata tree does not include ordinary sources")
+            .kind,
+        SourceErrorKind::NotFound
+    );
+    assert_eq!(
+        service
+            .history(&project_name, &package)
+            .await
+            .expect("read ordinary history after metadata writes"),
+        source_history
+    );
+    let ordinary = service
+        .list_files(&project_name, &package, &ReadOptions::default())
+        .await
+        .expect("list ordinary sources after metadata writes");
+    assert_eq!(digest(&ordinary), &source_history.revisions[0].srcmd5);
+    assert_eq!(ordinary.items.len(), 1);
+    assert_eq!(
+        entry(&ordinary, source_file.as_str())
+            .md5
+            .as_ref()
+            .map(|md5| md5.as_str()),
+        Some(FILE_MD5)
+    );
+
+    drop(service);
+    drop(shard);
+    fixture.close().await;
+}
+
+async fn assert_meta_versions(
+    service: &dyn SourceService,
+    project: &ProjectName,
+    owner: &PackageName,
+    first: &[u8],
+    current: &[u8],
+) {
+    let name = "_meta".parse().expect("metadata file name");
+    for (number, xml, mtime) in [("1", first, 1_000_000_001), ("2", current, 1_000_000_002)] {
+        let md5_hex = |bytes: &[u8]| {
+            format!(
+                "{:032x}",
+                u128::from_be_bytes(Md5Hasher::digest(bytes).into())
+            )
+        };
+        let md5 = md5_hex(xml);
+        let srcmd5 = md5_hex(format!("{md5}  _meta\n").as_bytes());
+        let selectors = if number == "1" {
+            [(Some(number), Some(number)), (Some(srcmd5.as_str()), None)]
+        } else {
+            [(None, Some(number)), (Some("latest"), Some(number))]
+        };
+        for (selector, expected_rev) in selectors {
+            let options = meta_read(selector);
+            let directory = service
+                .list_files(project, owner, &options)
+                .await
+                .expect("list metadata snapshot");
+            assert_eq!(directory.rev, expected_rev.map(revision));
+            assert_eq!(digest(&directory).as_str(), srcmd5);
+            assert_eq!(directory.items.len(), 1);
+            let file = entry(&directory, "_meta");
+            assert_eq!(file.size, Some(xml.len() as u64));
+            assert_eq!(file.mtime, Some(mtime));
+            assert_eq!(file.md5.as_ref().expect("file MD5").as_str(), md5);
+            let opened = service
+                .open_file(project, owner, &name, &options, None)
+                .await
+                .expect("open metadata snapshot");
+            assert_eq!(opened.md5.as_str(), md5);
+            assert_eq!(opened.size, xml.len() as u64);
+            assert_eq!(opened.content_length, opened.size);
+            assert_eq!(opened.content_range, None);
+            assert_eq!(collect(opened.body).await, xml);
+        }
+    }
+    let options = meta_read(Some("1"));
+    let opened = service
+        .open_file(
+            project,
+            owner,
+            &name,
+            &options,
+            Some(ByteRange::Inclusive { start: 1, end: 5 }),
+        )
+        .await
+        .expect("open a range of a historical metadata file");
+    assert_eq!(opened.content_length, 5);
+    assert_eq!(
+        opened.content_range,
+        Some(ContentRange::Satisfied {
+            start: 1,
+            end: 5,
+            complete_length: first.len() as u64,
+        })
+    );
+    assert_eq!(collect(opened.body).await, &first[1..=5]);
+    let unsatisfiable = service
+        .open_file(
+            project,
+            owner,
+            &name,
+            &options,
+            Some(ByteRange::From(first.len() as u64)),
+        )
+        .await
+        .expect_err("reject an out-of-bounds metadata range");
+    assert_eq!(
+        unsatisfiable.content_range(),
+        Some(ContentRange::Unsatisfied {
+            complete_length: first.len() as u64,
+        })
+    );
+}
+
+fn meta_read(rev: Option<&str>) -> ReadOptions {
+    ReadOptions {
+        rev: rev.map(|value| value.parse().expect("valid wire revision selector")),
+        meta: true,
+        ..ReadOptions::default()
+    }
+}
+
+fn meta_update<'a, T>(spec: &'a T, xml: &'a [u8], user: &'a Login) -> MetaUpdate<'a, T> {
+    MetaUpdate {
+        spec,
+        xml,
+        user,
+        comment: Some("write metadata"),
+        request_id: Some(43),
+    }
 }
 
 fn source_service(db: &Db, shard: &TestSrcstore) -> Arc<dyn SourceService> {

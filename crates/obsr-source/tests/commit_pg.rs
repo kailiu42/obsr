@@ -30,6 +30,87 @@ const BLOB: &str = "/v1/src/Demo/pkg/hello.txt";
 const HELLO: &[u8] = b"hello world";
 
 #[tokio::test]
+async fn validation_does_not_trust_files_present_only_in_the_upload_tree() {
+    let fixture = TestDb::start().await;
+    let directory = tempfile::tempdir().expect("source volume root");
+    let db = fixture.db();
+    let (app, package) = app(db, directory.path()).await;
+    let (status, body) = send(&app, "PUT", BLOB, Body::from(HELLO)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let blob: BlobInfo = serde_json::from_slice(&body).expect("uploaded blob");
+    let mut request = CommitRequest {
+        files: CommitFiles::Full(Vec::new()),
+        target: CommitTarget::Revision,
+        validate: false,
+        user: "test".parse().expect("valid login"),
+        comment: None,
+        request_id: None,
+        expected_rev: None,
+    };
+    assert!(matches!(
+        commit(&app, &request).await,
+        CommitResponse::Committed { revision: Some(rev), .. } if rev == Rev::new(1)
+    ));
+    let entry = CommitEntry {
+        name: "hello.txt".parse().expect("valid filename"),
+        md5: blob.md5,
+        hash: None,
+    };
+    request.files = CommitFiles::Full(vec![entry.clone()]);
+    request.target = CommitTarget::Upload;
+    let CommitResponse::Committed {
+        revision: None,
+        srcmd5,
+    } = commit(&app, &request).await
+    else {
+        panic!("stage the file without changing the committed head");
+    };
+
+    request.target = CommitTarget::Revision;
+    request.validate = true;
+    let CommitResponse::Missing { entries } = commit(&app, &request).await else {
+        panic!("the staged-only file still needs a SHA");
+    };
+    assert_eq!(
+        entries,
+        [CommitEntry {
+            hash: Some("missing".to_owned()),
+            ..entry
+        }]
+    );
+    {
+        let mut conn = db
+            .pool()
+            .acquire()
+            .await
+            .expect("checkout PostgreSQL connection");
+        let history = PgSources
+            .history(&mut conn, package)
+            .await
+            .expect("read revision history");
+        assert_eq!(
+            history.len(),
+            1,
+            "negotiation must not auto-commit the upload"
+        );
+        assert_eq!(
+            PgSources
+                .get_upload(&mut conn, package)
+                .await
+                .expect("read upload pointer"),
+            Some(srcmd5)
+        );
+        let events: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM events WHERE kind = 'source.changed'")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("count commit events");
+        assert_eq!(events, 1, "negotiation must not emit an event");
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn commitfilelist_negotiates_and_serializes_revisions_and_outbox() {
     let fixture = TestDb::start().await;
     let directory = tempfile::tempdir().expect("source volume root");

@@ -5,11 +5,14 @@ use bytes::Bytes;
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use md5::{Digest as _, Md5 as Md5Hasher};
 use obsr_db::pool::Db;
+use obsr_db::source::meta_revisions::{
+    MetaFileName, MetaOwner, MetaRevisionRepository, PgMetaRevisions,
+};
 use obsr_db::source::prjconf::{PgProjectConfigs, ProjectConfigRepository, ProjectConfigRevision};
 use obsr_db::source::revisions::{
     PgSources, PseudoEntry, RevisionSelector, SourceRepository, TreeEntry,
 };
-use obsr_model::types::{FileName, PackageName, ProjectName, Rev, RevSpec, SrcMd5, VRev};
+use obsr_model::types::{FileName, Md5, PackageName, ProjectName, Rev, RevSpec, SrcMd5, VRev};
 use obsr_model::xml::directory::{
     DirectoryEntry, DirectoryItem, DirectoryRevision, DirectorySource, LinkInfo,
 };
@@ -128,7 +131,10 @@ pub(super) async fn list_files(
     package: &PackageName,
     options: &ReadOptions,
 ) -> Result<Directory, SourceServiceError> {
-    check_read_options(options)?;
+    options.deferred.check()?;
+    if options.meta {
+        return meta_listing(db, project, package, options.rev.as_ref()).await;
+    }
     if package.as_str() == PROJECT_PACKAGE {
         return config_listing(db, project, package, options).await;
     }
@@ -231,7 +237,10 @@ pub(super) async fn open_file(
     options: &ReadOptions,
     range: Option<ByteRange>,
 ) -> Result<FileDownload, SourceServiceError> {
-    check_read_options(options)?;
+    options.deferred.check()?;
+    if options.meta {
+        return open_meta(db, project, package, name, options.rev.as_ref(), range).await;
+    }
     if package.as_str() == PROJECT_PACKAGE {
         return open_config(db, project, name, options, range).await;
     }
@@ -277,17 +286,6 @@ pub(super) async fn open_file(
                 .map_err(|error| io::Error::other(error.without_url())),
         ),
     })
-}
-
-fn check_read_options(options: &ReadOptions) -> Result<(), SourceServiceError> {
-    options.deferred.check()?;
-    if options.meta {
-        // The database stores only normalized current metadata, not BSRevision's .mrev trees.
-        return Err(SourceServiceError::unsupported(
-            "metadata source revisions (meta)",
-        ));
-    }
-    Ok(())
 }
 
 async fn select(
@@ -645,6 +643,122 @@ fn unix_time(timestamp: i64) -> Result<u64, SourceServiceError> {
     u64::try_from(timestamp).map_err(SourceServiceError::internal)
 }
 
+enum MetaSelection {
+    Latest,
+    Number(Rev),
+    Digest(SrcMd5),
+}
+
+impl MetaSelection {
+    fn parse(rev: Option<&RevSpec>) -> Result<Self, SourceServiceError> {
+        match rev.map(RevSpec::as_str) {
+            None | Some("latest") => Ok(Self::Latest),
+            Some(value) if value.len() == 32 => value
+                .parse()
+                .map(Self::Digest)
+                .map_err(|_| SourceServiceError::unknown_revision()),
+            // BSRevision matches revision numbers as written, not as integers.
+            Some(value) if !value.starts_with('0') => value
+                .parse::<u64>()
+                .ok()
+                .filter(|number| i64::try_from(*number).is_ok())
+                .map(|number| Self::Number(Rev::new(number)))
+                .ok_or_else(SourceServiceError::unknown_revision),
+            _ => Err(SourceServiceError::unknown_revision()),
+        }
+    }
+
+    fn selector(&self) -> RevisionSelector<'_> {
+        match self {
+            Self::Latest => RevisionSelector::Latest,
+            Self::Number(rev) => RevisionSelector::Number(*rev),
+            Self::Digest(digest) => RevisionSelector::SrcMd5(digest),
+        }
+    }
+}
+
+async fn meta_owner(
+    conn: &mut PgConnection,
+    project: &ProjectName,
+    package: &PackageName,
+) -> Result<MetaOwner, SourceServiceError> {
+    let project = metadata::project(conn, project).await?;
+    if package.as_str() == PROJECT_PACKAGE {
+        Ok(MetaOwner::Project(project.id))
+    } else {
+        let package = metadata::package(conn, project.id, package).await?;
+        Ok(MetaOwner::Package(package.id))
+    }
+}
+
+async fn meta_listing(
+    db: &Db,
+    project: &ProjectName,
+    package: &PackageName,
+    rev: Option<&RevSpec>,
+) -> Result<Directory, SourceServiceError> {
+    let selection = MetaSelection::parse(rev)?;
+    let mut conn = db.pool().acquire().await?;
+    let owner = meta_owner(&mut conn, project, package).await?;
+    let tree = PgMetaRevisions
+        .get_tree(&mut conn, owner, selection.selector())
+        .await?;
+    let mut directory = Directory {
+        name: Some(package.to_string()),
+        ..Directory::default()
+    };
+    let Some(tree) = tree else {
+        if !matches!(selection, MetaSelection::Latest) {
+            return Err(SourceServiceError::unknown_revision());
+        }
+        directory.srcmd5 = Some(DirectorySource::Digest(empty_digest()));
+        return Ok(directory);
+    };
+    // Like getrev_meta, a digest selector supplies srcmd5 without a rev attribute.
+    if !matches!(selection, MetaSelection::Digest(_)) {
+        directory.rev = Some(wire_rev(tree.revision.rev.to_string()));
+    }
+    directory.srcmd5 = Some(DirectorySource::Digest(tree.revision.srcmd5));
+    directory.items = tree
+        .files
+        .into_iter()
+        .map(|file| {
+            Ok(DirectoryItem::Entry(DirectoryEntry {
+                name: Some(file.name.as_str().to_owned()),
+                md5: Some(file.md5),
+                size: Some(file.size),
+                mtime: Some(unix_time(file.mtime.unix_timestamp())?),
+                ..DirectoryEntry::default()
+            }))
+        })
+        .collect::<Result<_, SourceServiceError>>()?;
+    Ok(directory)
+}
+
+async fn open_meta(
+    db: &Db,
+    project: &ProjectName,
+    package: &PackageName,
+    name: &FileName,
+    rev: Option<&RevSpec>,
+    range: Option<ByteRange>,
+) -> Result<FileDownload, SourceServiceError> {
+    let selection = MetaSelection::parse(rev)?;
+    let mut conn = db.pool().acquire().await?;
+    let owner = meta_owner(&mut conn, project, package).await?;
+    if name.as_str() != MetaFileName::Meta.as_str() {
+        return Err(SourceServiceError::unknown_file(name));
+    }
+    let file = PgMetaRevisions
+        .read_file(&mut conn, owner, selection.selector(), MetaFileName::Meta)
+        .await?
+        .ok_or_else(|| match selection {
+            MetaSelection::Latest => SourceServiceError::unknown_file(name),
+            _ => SourceServiceError::unknown_revision(),
+        })?;
+    bytes_download(file.info.md5, Bytes::from(file.content), range)
+}
+
 async fn select_config(
     db: &Db,
     project: &ProjectName,
@@ -742,7 +856,14 @@ async fn open_config(
     else {
         return Err(SourceServiceError::unknown_file(name));
     };
-    let mut body = Bytes::from(configuration.content);
+    bytes_download(configuration.md5, Bytes::from(configuration.content), range)
+}
+
+fn bytes_download(
+    md5: Md5,
+    mut body: Bytes,
+    range: Option<ByteRange>,
+) -> Result<FileDownload, SourceServiceError> {
     let size = body.len() as u64;
     let content_range = if let Some(range) = range {
         let (start, end) = range
@@ -760,7 +881,7 @@ async fn open_config(
         None
     };
     Ok(FileDownload {
-        md5: configuration.md5,
+        md5,
         sha256: None,
         size,
         content_length: body.len() as u64,
