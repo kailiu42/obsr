@@ -1,6 +1,7 @@
 use obsr_solv_sys::{Error, Pool};
 
 #[test]
+#[cfg_attr(miri, ignore = "calls native libsolv")]
 fn malformed_repository_does_not_leave_a_live_slot() -> Result<(), Error> {
     let mut pool = Pool::new();
     let before = pool.add_repo("before")?;
@@ -11,6 +12,7 @@ fn malformed_repository_does_not_leave_a_live_slot() -> Result<(), Error> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls native libsolv")]
 fn testcase_escaped_non_utf8_is_not_a_dependency() -> Result<(), Error> {
     let mut pool = Pool::new();
     assert!(matches!(
@@ -38,6 +40,7 @@ fn solv_header(counts: [u32; 6]) -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls native libsolv")]
 fn solv_header_without_reserved_key_or_schema_is_rejected() {
     // Fuzzer reproducers for libsolv 0.7.41: zero ids or schemata made repo_add_solv read
     // past 1-byte allocations; zero keys made repowriter_write overrun its keymap.
@@ -47,9 +50,9 @@ fn solv_header_without_reserved_key_or_schema_is_rejected() {
         ([2, 0, 0, 0, 1, 0], "schematas"),
         ([2, 0, 0, 0, 0, 44], "keys"),
     ] {
-        let error = pool
-            .load_repo("reserved", &solv_header(counts))
-            .unwrap_err();
+        let Err(error) = pool.load_repo("reserved", &solv_header(counts)) else {
+            panic!("accepted header without {expected}");
+        };
         assert!(
             matches!(&error, Error::Native { message, .. } if message.contains(expected)),
             "{error:?}"
@@ -59,6 +62,7 @@ fn solv_header_without_reserved_key_or_schema_is_rejected() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls native libsolv")]
 fn solv_header_counts_are_bounded_by_the_input() {
     // Fuzzer reproducer: an 18-byte header claiming ~251M strings made libsolv allocate
     // 2 GiB before reading the stream.

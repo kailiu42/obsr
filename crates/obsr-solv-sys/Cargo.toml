@@ -21,6 +21,7 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
 dbg_macro = "warn"
+multiple_unsafe_ops_per_block = "deny"
 todo = "warn"
 undocumented_unsafe_blocks = "deny"
 unwrap_used = "warn"

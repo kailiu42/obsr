@@ -1,6 +1,6 @@
-use std::{ffi::CStr, ptr, ptr::NonNull};
+use std::ptr::{self, NonNull};
 
-use crate::{DependencyId, DependencyKind, Error, PackageId, Pool, RepoId, ffi, pool::native_ids};
+use crate::{DependencyId, DependencyKind, Error, PackageId, Pool, RepoId, ffi, raw};
 
 /// Borrows one package and its stable metadata from a native pool.
 #[derive(Debug)]
@@ -97,9 +97,11 @@ impl<'pool> Package<'pool> {
         &self,
         kind: DependencyKind,
     ) -> impl ExactSizeIterator<Item = DependencyId> + 'pool {
-        // SAFETY: The package is live and immutable while the returned span is borrowed.
-        // The C shim verifies the repository's dependency offset and bounds the span.
-        let ids = unsafe { native_ids(ffi::obsr_package_deps(self.raw.as_ptr(), kind.key())) };
+        // SAFETY: The package and its repo are live under the shared pool borrow.
+        let span = unsafe { ffi::obsr_package_deps(self.raw.as_ptr(), kind.key()) };
+        // SAFETY: The shim bounds the span within the initialized dependency array, which
+        // cannot move or change during the shared pool borrow.
+        let ids: &'pool [ffi::Id] = unsafe { raw::native_ids(span) };
         ids.iter().copied().map(DependencyId)
     }
 
@@ -160,16 +162,10 @@ impl<'pool> Package<'pool> {
     /// The assembled artifact path as raw bytes.
     #[must_use]
     pub fn location_bytes(&self) -> Option<Vec<u8>> {
-        // SAFETY: The package stays live while copying the temporary native path. The
-        // medianr output is optional according to libsolv.
-        unsafe {
-            let p = ffi::solvable_get_location(self.raw.as_ptr(), ptr::null_mut());
-            if p.is_null() {
-                None
-            } else {
-                Some(CStr::from_ptr(p).to_bytes().to_vec())
-            }
-        }
+        // SAFETY: The package stays live under the pool borrow; the medianr output is optional.
+        let p = unsafe { ffi::solvable_get_location(self.raw.as_ptr(), ptr::null_mut()) };
+        // SAFETY: Any returned path is a temporary C string, copied before the next native call.
+        Some(unsafe { raw::nullable_bytes(p) }?.to_vec())
     }
 
     /// The assembled artifact path, when encoded as UTF-8.
@@ -247,28 +243,19 @@ impl<'pool> Package<'pool> {
 
     fn checksum_hex(&self, key: ffi::Id) -> Option<(ffi::Id, String)> {
         let mut kind = 0;
-        // SAFETY: The live package keeps repodata valid. The checksum is a NUL-terminated
-        // temporary string, so copy it before any further native operations.
-        let text = unsafe {
-            let p = ffi::solvable_lookup_checksum(self.raw.as_ptr(), key, &mut kind);
-            if p.is_null() {
-                return None;
-            }
-            CStr::from_ptr(p).to_str().ok()?.to_owned()
-        };
+        // SAFETY: The live package keeps repodata valid; kind is a writable output.
+        let p = unsafe { ffi::solvable_lookup_checksum(self.raw.as_ptr(), key, &mut kind) };
+        // SAFETY: A non-null checksum is a temporary C string; copy it before any native call.
+        let text = unsafe { raw::nullable_c_str(p) }?.to_str().ok()?.to_owned();
         Some((kind, text))
     }
 
     fn checksum_text(&self, key: ffi::Id) -> Option<String> {
         let (kind, hex) = self.checksum_hex(key)?;
-        // SAFETY: Native checksum algorithm names are static NUL-terminated strings.
-        let name = unsafe {
-            let p = ffi::solv_chksum_type2str(kind);
-            if p.is_null() {
-                return None;
-            }
-            CStr::from_ptr(p).to_str().ok()?
-        };
+        // SAFETY: The helper accepts integer checksum kinds and returns null for unknown kinds.
+        let p = unsafe { ffi::solv_chksum_type2str(kind) };
+        // SAFETY: A non-null algorithm name is a static C string.
+        let name = unsafe { raw::nullable_c_str(p) }?.to_str().ok()?;
         Some(format!("{name}:{hex}"))
     }
 }

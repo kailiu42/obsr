@@ -14,6 +14,33 @@
 //! assert_eq!(name, "repo");
 //! ```
 //!
+//! A package cannot outlive the pool that owns it:
+//!
+//! ```compile_fail
+//! use obsr_solv_sys::{PackageId, Pool};
+//!
+//! fn use_after_drop(id: PackageId) {
+//!     let package;
+//!     {
+//!         let pool = Pool::new();
+//!         package = pool.package(id).unwrap();
+//!     }
+//!     assert_eq!(package.id(), id);
+//! }
+//! ```
+//!
+//! A borrowed package also prevents interning in its pool:
+//!
+//! ```compile_fail
+//! use obsr_solv_sys::{PackageId, Pool};
+//!
+//! fn intern_while_borrowed(pool: &mut Pool, id: PackageId) {
+//!     let package = pool.package(id).unwrap();
+//!     pool.intern("other").unwrap();
+//!     assert_eq!(package.id(), id);
+//! }
+//! ```
+//!
 //! A pool can move to another thread but cannot be shared, since lookups update native
 //! caches:
 //!
@@ -29,6 +56,7 @@
 
 mod package;
 mod pool;
+mod raw;
 mod types;
 
 #[allow(

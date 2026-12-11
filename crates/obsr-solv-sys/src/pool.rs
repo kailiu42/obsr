@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     DependencyId, DependencyParts, DistType, Error, Package, PackageId, PackageInput, REPO_COOKIE,
-    Relation, RepoId, RepoMetadata, ffi,
+    Relation, RepoId, RepoMetadata, ffi, raw,
 };
 
 /// Owns a native solver pool and all of its repositories and solvables.
@@ -41,8 +41,10 @@ impl Pool {
     #[must_use]
     pub fn new() -> Self {
         let mut keys = MaybeUninit::uninit();
-        // SAFETY: obsr_pool_create initializes all fields of keys and transfers one native pool.
-        let (raw, keys) = unsafe { (ffi::obsr_pool_create(keys.as_mut_ptr()), keys.assume_init()) };
+        // SAFETY: keys has writable storage for the output struct.
+        let raw = unsafe { ffi::obsr_pool_create(keys.as_mut_ptr()) };
+        // SAFETY: The shim initializes every field before returning the newly owned pool.
+        let keys = unsafe { keys.assume_init() };
         Self {
             raw: NonNull::new(raw).expect("libsolv pool allocation returned null"),
             keys,
@@ -91,10 +93,10 @@ impl Pool {
     #[must_use]
     pub fn repo_name(&self, id: RepoId) -> Option<&str> {
         let repo = self.repo_ptr(id).ok()?;
-        // SAFETY: The repo is live. Its name was copied from a Rust string and stays allocated
-        // until removal, which requires an exclusive borrow of this pool.
-        unsafe { self.stable_bytes((*repo.as_ptr()).name) }
-            .and_then(|name| str::from_utf8(name).ok())
+        // SAFETY: The validated repo is live under the pool borrow.
+        let p = unsafe { (*repo.as_ptr()).name };
+        // SAFETY: The repo's name is a C string that stays allocated until exclusive removal.
+        unsafe { self.stable_bytes(p) }.and_then(|name| str::from_utf8(name).ok())
     }
 
     /// Adds a repository with the BSSolv data-format cookie.
@@ -103,7 +105,7 @@ impl Pool {
     /// Returns an error for a repository name with an interior NUL.
     pub fn add_repo(&mut self, name: &str) -> Result<RepoId, Error> {
         let repo = self.create_repo(name)?;
-        // SAFETY: The repo belongs to this exclusive pool. libsolv copies C string values.
+        // SAFETY: The new repo is exclusively owned and libsolv copies the cookie C string.
         unsafe {
             ffi::repo_set_str(
                 repo.as_ptr(),
@@ -111,12 +113,15 @@ impl Pool {
                 self.keys.cookie,
                 c"buildservice repo 1.1".as_ptr(),
             );
-            if name == "/external/" {
-                ffi::obsr_set_void(repo.as_ptr(), ffi::SOLVID_META, self.keys.external);
-            }
-            ffi::repo_internalize(repo.as_ptr());
-            Ok(RepoId((*repo.as_ptr()).repoid))
         }
+        if name == "/external/" {
+            // SAFETY: The new repo is exclusively owned and the marker key is interned.
+            unsafe { ffi::obsr_set_void(repo.as_ptr(), ffi::SOLVID_META, self.keys.external) };
+        }
+        // SAFETY: The new repo is exclusively owned, with no borrowed repodata.
+        unsafe { ffi::repo_internalize(repo.as_ptr()) };
+        // SAFETY: Internalizing the repo leaves the repo itself live.
+        Ok(RepoId(unsafe { (*repo.as_ptr()).repoid }))
     }
 
     /// Loads the `.solv` byte stream into a new repository.
@@ -127,14 +132,11 @@ impl Pool {
     pub fn load_repo(&mut self, name: &str, bytes: &[u8]) -> Result<RepoId, Error> {
         let repo = self.create_repo(name)?;
         let ids = self.id_counts();
+        // SAFETY: The newly created repo is live and its ID is initialized.
+        let id = RepoId(unsafe { (*repo.as_ptr()).repoid });
         // SAFETY: repo is live and uniquely owned. bytes stays live and no native code
         // writes to it. The C shim closes the buffer stream before returning.
-        let (id, code) = unsafe {
-            (
-                RepoId((*repo.as_ptr()).repoid),
-                ffi::obsr_load(repo.as_ptr(), bytes.as_ptr(), bytes.len()),
-            )
-        };
+        let code = unsafe { ffi::obsr_load(repo.as_ptr(), bytes.as_ptr(), bytes.len()) };
         self.track_native_strings(ids);
         let result = if code == 0 {
             self.repo_packages(id).and_then(|mut packages| {
@@ -261,11 +263,11 @@ impl Pool {
             self.keys.dod_cookie,
             dod_cookie.as_deref(),
         );
-        // SAFETY: The live repo is exclusively borrowed via its pool, and native setters copy
-        // the resource strings. This key may have been provided by an imported repository.
-        unsafe {
-            ffi::repo_unset(repo.as_ptr(), ffi::SOLVID_META, self.keys.dod_resources);
-            for resource in resources {
+        // SAFETY: The live repo is exclusively borrowed; clear any existing resource array.
+        unsafe { ffi::repo_unset(repo.as_ptr(), ffi::SOLVID_META, self.keys.dod_resources) };
+        for resource in resources {
+            // SAFETY: The repo is exclusively borrowed and the setter interns the C string.
+            unsafe {
                 ffi::repo_add_poolstr_array(
                     repo.as_ptr(),
                     ffi::SOLVID_META,
@@ -273,11 +275,13 @@ impl Pool {
                     resource.as_ptr(),
                 );
             }
-            if meta.external {
-                ffi::obsr_set_void(repo.as_ptr(), ffi::SOLVID_META, self.keys.external);
-            } else {
-                ffi::repo_unset(repo.as_ptr(), ffi::SOLVID_META, self.keys.external);
-            }
+        }
+        if meta.external {
+            // SAFETY: The repo is exclusively borrowed and the marker key is interned.
+            unsafe { ffi::obsr_set_void(repo.as_ptr(), ffi::SOLVID_META, self.keys.external) };
+        } else {
+            // SAFETY: The repo is exclusively borrowed, so no view can alias removed metadata.
+            unsafe { ffi::repo_unset(repo.as_ptr(), ffi::SOLVID_META, self.keys.external) };
         }
         Ok(())
     }
@@ -334,9 +338,11 @@ impl Pool {
     /// Returns an error for an invalid repository.
     pub fn repo_packages(&self, id: RepoId) -> Result<impl Iterator<Item = PackageId> + '_, Error> {
         let repo = self.repo_ptr(id)?;
-        // SAFETY: The validated repo remains allocated and its range cannot change during iteration.
-        let range = unsafe { (*repo.as_ptr()).start..(*repo.as_ptr()).end };
-        Ok(range.filter_map(move |raw| {
+        // SAFETY: The shared pool borrow keeps the repo live while reading the lower bound.
+        let start = unsafe { (*repo.as_ptr()).start };
+        // SAFETY: The shared pool borrow also protects the upper bound during iteration.
+        let end = unsafe { (*repo.as_ptr()).end };
+        Ok((start..end).filter_map(move |raw| {
             let id = PackageId(raw);
             let package = self.solvable(id).ok()?;
             // SAFETY: Both pointers were checked and are owned by this live pool.
@@ -375,18 +381,15 @@ impl Pool {
             lists.supplements,
             lists.enhances,
         ];
-        let mut raw = [ffi::obsr_ids {
+        let mut spans = [ffi::obsr_ids {
             data: ptr::null(),
             count: 0,
         }; 8];
-        for (slot, list) in raw.iter_mut().zip(lists) {
+        for (slot, list) in spans.iter_mut().zip(lists) {
             for &dep in list {
                 self.check_dependency(dep)?;
             }
-            *slot = ffi::obsr_ids {
-                data: list.as_ptr().cast(),
-                count: count(list.len())?,
-            };
+            *slot = raw::dependency_span(list)?;
         }
         // BSSolv can recover a missing version from the last versioned self-provide.
         // A native dependency may contain escaped non-UTF-8 even though its input was &str.
@@ -428,14 +431,13 @@ impl Pool {
         self.dirty.insert(id);
         // SAFETY: repo belongs to our exclusive pool. Name/arch/evr are interned. The fixed
         // array contains eight valid spans of repr(transparent) ID values, all checked above.
-        let p = unsafe { ffi::obsr_add_package(repo.as_ptr(), name, evr, arch, raw.as_ptr()) };
+        let p = unsafe { ffi::obsr_add_package(repo.as_ptr(), name, evr, arch, spans.as_ptr()) };
         Self::write_location(repo, p, &location);
         Self::set_text(repo, p, self.keys.build_id, build_id.as_deref());
         Self::set_text(repo, p, self.keys.annotation, annotation.as_deref());
-        // SAFETY: The live package belongs to the exclusive repo. Setters copy all borrowed
-        // strings. Malformed checksums are ignored by BSSolv and the shim also rejects them.
-        unsafe {
-            if let Some(source) = source {
+        if let Some(source) = source {
+            // SAFETY: The package belongs to the exclusive repo; the setter interns the C string.
+            unsafe {
                 ffi::repo_set_poolstr(
                     repo.as_ptr(),
                     p,
@@ -443,7 +445,10 @@ impl Pool {
                     source.as_ptr(),
                 );
             }
-            if let Some(multiarch) = multiarch {
+        }
+        if let Some(multiarch) = multiarch {
+            // SAFETY: The package belongs to the exclusive repo; the setter interns the C string.
+            unsafe {
                 ffi::repo_set_poolstr(
                     repo.as_ptr(),
                     p,
@@ -451,7 +456,11 @@ impl Pool {
                     multiarch.as_ptr(),
                 );
             }
-            if let Some(md5) = md5 {
+        }
+        if let Some(md5) = md5 {
+            // SAFETY: The package belongs to the exclusive repo and both arguments are live
+            // C strings. The shim checks the hex format before storing the checksum.
+            unsafe {
                 ffi::obsr_set_checksum(
                     repo.as_ptr(),
                     p,
@@ -460,11 +469,15 @@ impl Pool {
                     md5.as_ptr(),
                 );
             }
-            for (key, value) in [
-                (ffi::SOLVABLE_CHECKSUM, checksum),
-                (ffi::SOLVABLE_HDRID, header_id),
-            ] {
-                if let Some((kind, hex)) = value {
+        }
+        for (key, value) in [
+            (ffi::SOLVABLE_CHECKSUM, checksum),
+            (ffi::SOLVABLE_HDRID, header_id),
+        ] {
+            if let Some((kind, hex)) = value {
+                // SAFETY: The package belongs to the exclusive repo. The shim validates the
+                // algorithm and hex C strings before storing a checksum.
+                unsafe {
                     ffi::obsr_set_checksum(
                         repo.as_ptr(),
                         p,
@@ -474,9 +487,12 @@ impl Pool {
                     );
                 }
             }
-            for module in modules {
-                ffi::repo_add_poolstr_array(repo.as_ptr(), p, self.keys.modules, module.as_ptr());
-            }
+        }
+        for module in modules {
+            // SAFETY: The package belongs to the exclusive repo; the setter interns the C string.
+            unsafe {
+                ffi::repo_add_poolstr_array(repo.as_ptr(), p, self.keys.modules, module.as_ptr())
+            };
         }
         Ok(PackageId(p))
     }
@@ -654,8 +670,13 @@ impl Pool {
         if id.0 > 0 {
             return Some(DependencyParts::Atom);
         }
-        // SAFETY: The checked ID indexes a native relation and no mutation can invalidate it.
-        let relation = unsafe { ffi::obsr_relation(self.raw(), id.0).as_ref()? };
+        // SAFETY: The pool is live and the shim bounds-checks the relation ID.
+        let p = unsafe { ffi::obsr_relation(self.raw(), id.0) };
+        if p.is_null() {
+            return None;
+        }
+        // SAFETY: A non-null result points to an aligned, initialized record in the live pool.
+        let relation = unsafe { p.read() };
         Some(DependencyParts::Relation {
             name: DependencyId(relation.name),
             evr: DependencyId(relation.evr),
@@ -669,9 +690,10 @@ impl Pool {
     /// Returns an error for an invalid ID or non-UTF-8 result.
     pub fn dependency_string(&self, id: DependencyId) -> Result<String, Error> {
         self.check_dependency(id)?;
-        // SAFETY: The ID is valid and the native temporary string is copied before another
-        // call can recycle its buffer.
-        unsafe { copied_string(ffi::testcase_dep2str(self.raw(), id.0)) }
+        // SAFETY: The dependency was checked in this live pool.
+        let p = unsafe { ffi::testcase_dep2str(self.raw(), id.0) };
+        // SAFETY: The valid dependency produces a C string copied before any buffer reuse.
+        unsafe { raw::copied_string(p) }
     }
 
     /// Formats a dependency with native package-manager display conventions.
@@ -680,8 +702,10 @@ impl Pool {
     /// Returns an error for an invalid ID or non-UTF-8 result.
     pub fn dependency_text(&self, id: DependencyId) -> Result<String, Error> {
         self.check_dependency(id)?;
-        // SAFETY: The ID is valid and the native temporary string is copied immediately.
-        unsafe { copied_string(ffi::pool_dep2str(self.raw(), id.0)) }
+        // SAFETY: The dependency was checked in this live pool.
+        let p = unsafe { ffi::pool_dep2str(self.raw(), id.0) };
+        // SAFETY: The valid dependency produces a C string copied before any buffer reuse.
+        unsafe { raw::copied_string(p) }
     }
 
     /// Checks whether two dependencies intersect under the pool's version semantics.
@@ -766,9 +790,9 @@ impl Pool {
         self.require_index()?;
         // SAFETY: The pool has a current index; id is valid. The native cache can expand
         // during this call, so copy the resulting provider IDs before calling back into it.
-        let raw = unsafe { ffi::obsr_providers(self.raw(), id.0) };
+        let span = unsafe { ffi::obsr_providers(self.raw(), id.0) };
         // SAFETY: The freshly returned span is readable and no intervening native call occurred.
-        let ids = unsafe { native_ids(raw) };
+        let ids = unsafe { raw::native_ids(span) };
         Ok(ids.iter().copied().map(PackageId).collect())
     }
 
@@ -791,10 +815,10 @@ impl Pool {
         providers.extend_from_slice(packages);
         providers.sort_unstable();
         providers.dedup();
-        let len = count(providers.len())?;
+        let (data, len) = raw::package_span_mut(&mut providers)?;
         // SAFETY: The index and atom were validated by providers(), package IDs are from
-        // this pool, and the input is a mutable contiguous array of repr(transparent) IDs.
-        unsafe { ffi::obsr_set_providers(self.raw(), id.0, providers.as_mut_ptr().cast(), len) };
+        // this pool, and providers keeps the mutable native ID span alive for the call.
+        unsafe { ffi::obsr_set_providers(self.raw(), id.0, data, len) };
         Ok(())
     }
 
@@ -838,8 +862,11 @@ impl Pool {
     }
 
     fn id_counts(&self) -> (i32, i32) {
-        // SAFETY: Counts are plain fields of the live pool and structural mutation is exclusive.
-        unsafe { ((*self.raw()).ss.nstrings, (*self.raw()).nrels) }
+        // SAFETY: The live pool's string table cannot be changed without exclusive access.
+        let strings = unsafe { (*self.raw()).ss.nstrings };
+        // SAFETY: The live pool's relation table cannot be changed without exclusive access.
+        let relations = unsafe { (*self.raw()).nrels };
+        (strings, relations)
     }
 
     fn track_native_strings(&mut self, (first_atom, first_relation): (i32, i32)) {
@@ -858,11 +885,12 @@ impl Pool {
         // IDs cannot be un-interned after a failed native parse or load. Check newly interned
         // nodes against quarantined atoms; relations are interned after their children.
         for index in first_relation..relations {
-            // SAFETY: index is within this pool's positive relation table; parse/load has returned.
-            let (id, rel) = unsafe {
-                let id = ffi::obsr_relation_id(index);
-                (DependencyId(id), &*ffi::obsr_relation(self.raw(), id))
-            };
+            // SAFETY: The index is positive and within the current relation table.
+            let id = DependencyId(unsafe { ffi::obsr_relation_id(index) });
+            // SAFETY: The live pool is exclusively borrowed and the ID names an existing relation.
+            let p = unsafe { ffi::obsr_relation(self.raw(), id.0) };
+            // SAFETY: The in-bounds ID guarantees a non-null initialized relation record.
+            let rel = unsafe { p.read() };
             if self.invalid_text.contains(&DependencyId(rel.name))
                 || self.invalid_text.contains(&DependencyId(rel.evr))
             {
@@ -905,15 +933,11 @@ impl Pool {
     }
 
     fn native_error(&self, operation: &'static str, code: i32) -> Error {
-        // SAFETY: The pool is live and its native error string remains valid until the next call.
-        let message = unsafe {
-            let p = ffi::pool_errstr(self.raw());
-            if p.is_null() {
-                String::new()
-            } else {
-                CStr::from_ptr(p).to_string_lossy().into_owned()
-            }
-        };
+        // SAFETY: The pool is live under the shared borrow.
+        let p = unsafe { ffi::pool_errstr(self.raw()) };
+        // SAFETY: A non-null error string remains valid until the next native call; copy it now.
+        let message = unsafe { raw::nullable_c_str(p) }
+            .map_or_else(String::new, |text| text.to_string_lossy().into_owned());
         Error::Native {
             operation,
             code,
@@ -927,9 +951,10 @@ impl Pool {
         if !(0..bound).contains(&id) {
             return None;
         }
-        // SAFETY: The plain ID was bounds-checked. Interned bytes can move only on structural
-        // mutation, which requires &mut self and cannot occur while the returned borrow is live.
-        unsafe { self.stable_bytes(ffi::pool_id2str(self.raw(), id)) }
+        // SAFETY: The plain ID was bounds-checked against this live pool.
+        let p = unsafe { ffi::pool_id2str(self.raw(), id) };
+        // SAFETY: The interned C string cannot move while the shared pool borrow is live.
+        unsafe { self.stable_bytes(p) }
     }
 
     pub(crate) fn repo_bytes(
@@ -938,10 +963,11 @@ impl Pool {
         entry: ffi::Id,
         key: ffi::Id,
     ) -> Option<&[u8]> {
-        // SAFETY: Private callers only pass a live repo from this pool and validated entry.
-        // Repodata is loaded without stubs and with paging disabled, so string data is stable
-        // during other shared lookups.
-        unsafe { self.stable_bytes(ffi::repo_lookup_str(repo.as_ptr(), entry, key)) }
+        // SAFETY: Private callers only pass a live repo from this pool and a validated entry.
+        let p = unsafe { ffi::repo_lookup_str(repo.as_ptr(), entry, key) };
+        // SAFETY: Repodata is loaded without stubs or paging. Returned C strings are stable
+        // across shared lookups and cannot be changed or removed under the pool borrow.
+        unsafe { self.stable_bytes(p) }
     }
 
     fn repo_text(&self, repo: NonNull<ffi::Repo>, entry: ffi::Id, key: ffi::Id) -> Option<&str> {
@@ -955,18 +981,16 @@ impl Pool {
         key: ffi::Id,
     ) -> Vec<String> {
         let mut queue = MaybeUninit::uninit();
-        // SAFETY: Private callers only pass a live repo and checked entry. The shim initializes
-        // the Queue, whose elements belong to that Queue, before returning.
-        let mut queue = unsafe {
-            ffi::obsr_lookup_idarray(repo.as_ptr(), entry, key, queue.as_mut_ptr());
-            queue.assume_init()
-        };
-        let raw = ffi::obsr_ids {
+        // SAFETY: The repo and entry were checked, and queue is writable output storage.
+        unsafe { ffi::obsr_lookup_idarray(repo.as_ptr(), entry, key, queue.as_mut_ptr()) };
+        // SAFETY: The shim initialized the queue and its owned elements before returning.
+        let mut queue = unsafe { queue.assume_init() };
+        let span = ffi::obsr_ids {
             data: queue.elements,
             count: queue.count,
         };
         // SAFETY: The initialized Queue keeps its elements allocated throughout collection.
-        let result = unsafe { native_ids(raw) }
+        let result = unsafe { raw::native_ids(span) }
             .iter()
             .filter_map(|&id| self.dependency_atom(DependencyId(id)))
             .map(str::to_owned)
@@ -977,14 +1001,12 @@ impl Pool {
     }
 
     fn set_text(repo: NonNull<ffi::Repo>, entry: ffi::Id, key: ffi::Id, value: Option<&CStr>) {
-        // SAFETY: Private callers exclusively own the pool and pass a checked repo/entry.
-        // libsolv copies string values before returning.
-        unsafe {
-            if let Some(value) = value {
-                ffi::repo_set_str(repo.as_ptr(), entry, key, value.as_ptr());
-            } else {
-                ffi::repo_unset(repo.as_ptr(), entry, key);
-            }
+        if let Some(value) = value {
+            // SAFETY: The repo and entry are checked and exclusive; libsolv copies the C string.
+            unsafe { ffi::repo_set_str(repo.as_ptr(), entry, key, value.as_ptr()) };
+        } else {
+            // SAFETY: The repo and entry are checked and exclusive, with no borrowed metadata.
+            unsafe { ffi::repo_unset(repo.as_ptr(), entry, key) };
         }
     }
 
@@ -1005,50 +1027,22 @@ impl Pool {
     /// Non-null pointer must name a C string owned by the pool, stable until its next
     /// exclusive borrow. Do not pass libsolv's rotating temporary strings.
     unsafe fn stable_bytes(&self, p: *const c_char) -> Option<&[u8]> {
-        if p.is_null() {
-            None
-        } else {
-            // SAFETY: The caller guarantees the string and its terminator remain valid.
-            Some(unsafe { CStr::from_ptr(p) }.to_bytes())
-        }
+        // SAFETY: A non-null pointer remains a valid C string for the returned pool borrow.
+        unsafe { raw::nullable_bytes(p) }
     }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        // SAFETY: The native handle was transferred at construction, is uniquely owned,
-        // and libsolv frees the repos, package data, provider caches, and considered bitmap.
-        unsafe {
-            ffi::obsr_invalidate(self.raw());
-            ffi::pool_free(self.raw());
-        }
+        // SAFETY: The live pool is exclusively owned; release its indexes and considered bitmap.
+        unsafe { ffi::obsr_invalidate(self.raw()) };
+        // SAFETY: The uniquely owned pool has not been freed; libsolv destroys its remaining data.
+        unsafe { ffi::pool_free(self.raw()) };
     }
-}
-
-/// # Safety
-/// A nonempty span must point to `count` initialized IDs and remain valid for `'a`.
-pub(crate) unsafe fn native_ids<'a>(ids: ffi::obsr_ids) -> &'a [ffi::Id] {
-    if ids.count <= 0 {
-        &[]
-    } else {
-        // SAFETY: The caller guarantees the full native span remains live.
-        unsafe { slice::from_raw_parts(ids.data, ids.count as usize) }
-    }
-}
-
-/// # Safety
-/// The pointer must name a non-null, initialized C string for the duration of the copy.
-unsafe fn copied_string(p: *const c_char) -> Result<String, Error> {
-    // SAFETY: The caller ensures a live NUL-terminated string.
-    Ok(unsafe { CStr::from_ptr(p) }.to_str()?.to_owned())
 }
 
 fn c_option(text: Option<&str>) -> Result<Option<CString>, Error> {
     Ok(text.map(CString::new).transpose()?)
-}
-
-fn count(len: usize) -> Result<i32, Error> {
-    i32::try_from(len).map_err(|_| Error::InvalidInput("too many IDs for libsolv"))
 }
 
 fn name_len(text: &str) -> Result<u32, Error> {
@@ -1085,4 +1079,63 @@ fn location(path: Option<&[u8]>) -> Result<Location, Error> {
         None => (None, None),
     };
     Ok(Location { dir, file })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn location_splits_the_last_slash_and_preserves_bytes() -> Result<(), Error> {
+        let empty = location(None)?;
+        assert_eq!((empty.dir, empty.file), (None, None));
+        let filename = location(Some(b"package"))?;
+        assert_eq!(filename.dir, None);
+        assert_eq!(filename.file.as_deref(), Some(c"package"));
+        let path = location(Some(b"repo/\xff/package"))?;
+        assert_eq!(path.dir.as_deref(), Some(c"repo/\xff"));
+        assert_eq!(path.file.as_deref(), Some(c"package"));
+        Ok(())
+    }
+
+    #[test]
+    fn location_rejects_nul_in_each_path_component() {
+        for path in [&b"pa\0ckage"[..], b"pa\0th/package", b"path/pa\0ckage"] {
+            assert!(
+                matches!(location(Some(path)), Err(Error::Nul(_))),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn checksum_parts_accepts_absence_and_rejects_nul_in_each_field() -> Result<(), Error> {
+        assert_eq!(checksum_parts(None)?, None);
+        assert_eq!(checksum_parts(Some("not-a-checksum"))?, None);
+        let checksum = checksum_parts(Some("md5:ab12"))?;
+        assert_eq!(
+            checksum
+                .as_ref()
+                .map(|(kind, hex)| (kind.as_c_str(), hex.as_c_str())),
+            Some((c"md5", c"ab12"))
+        );
+        for text in ["md\0:ab12", "md5:ab\0cd"] {
+            assert!(
+                matches!(checksum_parts(Some(text)), Err(Error::Nul(_))),
+                "{text:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn name_len_counts_utf8_bytes_and_rejects_interior_nul() -> Result<(), Error> {
+        assert_eq!(name_len("")?, 0);
+        assert_eq!(name_len("café")?, 5);
+        assert!(matches!(
+            name_len("bad\0name"),
+            Err(Error::InvalidInput("dependency name contains NUL"))
+        ));
+        Ok(())
+    }
 }
