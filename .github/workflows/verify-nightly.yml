@@ -86,7 +86,8 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: sudo apt-get install -y --no-install-recommends libxml2-utils
+      # obsr-solv-sys builds the vendored libsolv and runs bindgen.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev libxml2-utils
       - name: Run workspace tests with a fresh Proptest seed
         run: |
           set -euo pipefail

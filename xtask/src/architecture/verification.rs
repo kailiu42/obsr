@@ -19,6 +19,13 @@ pub(super) struct Verification {
     modules: BTreeSet<String>,
     #[serde(default)]
     fuzz_targets: BTreeSet<String>,
+    fuzz_runner: Option<FuzzRunner>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum FuzzRunner {
+    Dedicated,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -175,6 +182,20 @@ fn validate_fuzz(
         }
         return Ok(());
     };
+    let manifest_path = dir.join("Cargo.toml");
+    if let Some(FuzzRunner::Dedicated) = policy.fuzz_runner {
+        if !policy.fuzz_targets.is_empty() {
+            violations.push(format!(
+                "{name}: fuzz-runner = \"dedicated\" cannot also list fuzz-targets"
+            ));
+        }
+        if !manifest_path.is_file() {
+            violations.push(format!(
+                "{name}: fuzz-runner = \"dedicated\" requires fuzz/Cargo.toml"
+            ));
+        }
+        return Ok(());
+    }
     if !present && policy.fuzz_targets.is_empty() {
         return Ok(());
     }
@@ -189,7 +210,7 @@ fn validate_fuzz(
     let relative_dir = dir
         .strip_prefix(root)
         .context("fuzz directory is outside the workspace")?;
-    let manifest: FuzzManifest = read_toml(&dir.join("Cargo.toml"))?;
+    let manifest: FuzzManifest = read_toml(&manifest_path)?;
     let mut bins = BTreeMap::new();
     for bin in &manifest.bin {
         if bins.insert(&bin.name, &bin.path).is_some() {

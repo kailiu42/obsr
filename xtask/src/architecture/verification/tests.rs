@@ -79,7 +79,11 @@ fn policy_accepts_only_supported_levels_and_fields() -> Result<()> {
         assert_eq!(policy.level, expected);
         assert!(policy.modules.is_empty() && policy.fuzz_targets.is_empty());
     }
-    for text in ["level = 'optional'", "level = 'required'\nfuzz_target = []"] {
+    for text in [
+        "level = 'optional'",
+        "level = 'required'\nfuzz_target = []",
+        "level = 'advisory'\nfuzz-runner = 'unknown'",
+    ] {
         assert!(toml::from_str::<Verification>(text).is_err(), "{text}");
     }
     assert!(
@@ -204,6 +208,40 @@ fn fuzz_policy_checks_both_directions_and_regression_inputs() -> Result<()> {
         assert_violation(&violations, message);
     }
     assert_eq!(violations.len(), 6, "{violations:#?}");
+    Ok(())
+}
+
+#[test]
+fn dedicated_fuzz_project_does_not_enter_the_shared_plan() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let policy = "[verification]\nlevel = 'advisory'\nfuzz-runner = 'dedicated'";
+    fixture.add("native", policy)?;
+    fixture.write(
+        "native/fuzz/Cargo.toml",
+        "[[bin]]\nname = 'native_reader'\npath = 'reader.rs'",
+    )?;
+    fixture.write("native/fuzz/reader.rs", "fn main() {}")?;
+    let (plan, violations) = fixture.check();
+    assert!(violations.is_empty(), "{violations:#?}");
+    assert!(
+        plan.fuzz.is_empty(),
+        "the dedicated workflow owns native_reader"
+    );
+
+    fixture.add("missing", policy)?;
+    fixture.add(
+        "native",
+        &format!("{policy}\nfuzz-targets = ['native_reader']"),
+    )?;
+    let (_, violations) = fixture.check();
+    assert_violation(
+        &violations,
+        "native: fuzz-runner = \"dedicated\" cannot also list fuzz-targets",
+    );
+    assert_violation(
+        &violations,
+        "missing: fuzz-runner = \"dedicated\" requires fuzz/Cargo.toml",
+    );
     Ok(())
 }
 

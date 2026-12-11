@@ -95,9 +95,15 @@ In `architecture.toml`, a crate's `verification` table declares a `level`
 relative to the crate, such as `src/version/evr`: this covers the corresponding
 `.rs` or `mod.rs` and its Rust module subtree. Do not use globs or `.rs`
 suffixes. Each required module needs a PR-visible Kani proof, and each
-required crate that lists modules needs at least one proptest property. Fuzz
-targets must match the crate's `fuzz/Cargo.toml` and have nonempty directories
-under `fuzz/regressions/`.
+required crate that lists modules needs at least one proptest property.
+
+Every crate with a `fuzz/` project declares a verification policy. Shared
+fuzz targets must match the crate's `fuzz/Cargo.toml` and have nonempty
+directories under `fuzz/regressions/`. If an existing workflow runs the
+crate's fuzz project separately, set `fuzz-runner = "dedicated"` instead of
+listing `fuzz-targets`. These targets are not included in `verify-plan`;
+[`solv.yml`](.github/workflows/solv.yml) runs the `obsr-solv` fuzz targets with
+their native sanitizer and toolchain settings.
 
 Declare harness modules with `#[cfg(kani)] mod verification;`. Gate deep-only
 harnesses with `#[cfg(all(kani, obsr_kani_deep))]`; they do not count toward
