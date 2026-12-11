@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO ui_login_requests\n             (state_hash, pkce_verifier_sealed, nonce, return_to, expires_at) VALUES ($1, $2, $3, $4, $5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea",
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fb4476e7a1ba3ddc5cca3d29834caa0f517baa324a39a243aac06bb00c3f48de"
+}

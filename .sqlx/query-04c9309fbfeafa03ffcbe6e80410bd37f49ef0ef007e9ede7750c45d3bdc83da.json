@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO storage_shard_rules (kind, position, match, pattern, shard_id)\n             SELECT $1, position - 1, matcher, pattern, shard_id\n             FROM unnest($2::text[], $3::text[], $4::bigint[]) WITH ORDINALITY\n                  AS input(matcher, pattern, shard_id, position)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "04c9309fbfeafa03ffcbe6e80410bd37f49ef0ef007e9ede7750c45d3bdc83da"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM ui_sessions WHERE idp_sid = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b5db99aba9e3eb06ecd936d482055bcde82b1caf59eedf0c09d06669f9115863"
+}

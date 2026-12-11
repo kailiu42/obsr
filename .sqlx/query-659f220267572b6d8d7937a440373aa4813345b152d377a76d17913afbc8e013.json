@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO flags (project_id, package_id, kind, state, repository, arch, position)\n         SELECT $1, $2, $3, $4, $5, $6, $7\n         WHERE $5::text IS NULL OR EXISTS (\n             SELECT 1 FROM repositories WHERE project_id = $1 AND name = $5\n         )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "659f220267572b6d8d7937a440373aa4813345b152d377a76d17913afbc8e013"
+}

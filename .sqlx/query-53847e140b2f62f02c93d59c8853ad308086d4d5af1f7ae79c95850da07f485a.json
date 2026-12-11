@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT assignment.role, account.login\n         FROM role_assignments assignment JOIN users account ON account.id = assignment.user_id\n         WHERE assignment.project_id = $1 AND assignment.package_id IS NOT DISTINCT FROM $2\n         ORDER BY assignment.role, account.login",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "role",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "role_assignments",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "login",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "login"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "53847e140b2f62f02c93d59c8853ad308086d4d5af1f7ae79c95850da07f485a"
+}

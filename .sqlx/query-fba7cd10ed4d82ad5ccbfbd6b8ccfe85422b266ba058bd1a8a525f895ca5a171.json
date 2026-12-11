@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM repository_architectures arch USING repositories repo\n         WHERE arch.repository_id = repo.id AND repo.project_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fba7cd10ed4d82ad5ccbfbd6b8ccfe85422b266ba058bd1a8a525f895ca5a171"
+}

@@ -1,0 +1,17 @@
+//! Projects, packages, normalized metadata and source history.
+
+pub mod meta;
+pub mod packages;
+pub mod prjconf;
+pub mod projects;
+pub mod revisions;
+
+/// Selects whether listings also return soft-deleted records.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    /// Return only live records.
+    #[default]
+    Live,
+    /// Return all records, including past incarnations of reused names.
+    IncludeDeleted,
+}

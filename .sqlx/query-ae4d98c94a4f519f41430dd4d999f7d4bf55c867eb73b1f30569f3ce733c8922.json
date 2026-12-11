@@ -1,0 +1,92 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT repo.name, repo.rebuild, repo.block, repo.linkedbuild,\n                  ARRAY(SELECT arch FROM repository_architectures\n                        WHERE repository_id = repo.id ORDER BY position) AS \"architectures!\",\n                  paths.kinds AS \"path_kinds!\", paths.projects AS \"path_projects!\",\n                  paths.repositories AS \"path_repositories!\"\n           FROM repositories repo\n           CROSS JOIN LATERAL (\n               SELECT coalesce(array_agg(path.kind ORDER BY path.kind DESC, path.position), '{}') AS kinds,\n                      coalesce(array_agg(project.name ORDER BY path.kind DESC, path.position), '{}') AS projects,\n                      coalesce(array_agg(target.name ORDER BY path.kind DESC, path.position), '{}') AS repositories\n               FROM repository_paths path\n               JOIN repositories target ON target.id = path.target_repository_id\n               JOIN projects project ON project.id = target.project_id\n               WHERE path.repository_id = repo.id\n           ) paths\n           WHERE repo.project_id = $1 ORDER BY repo.name DESC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "rebuild",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "rebuild"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "block",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "block"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "linkedbuild",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "linkedbuild"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "architectures!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "path_kinds!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "path_projects!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "path_repositories!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "ae4d98c94a4f519f41430dd4d999f7d4bf55c867eb73b1f30569f3ce733c8922"
+}

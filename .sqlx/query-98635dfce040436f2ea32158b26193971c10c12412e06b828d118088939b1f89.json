@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE storage_shards\n                 SET is_default = false\n                 WHERE kind = $1 AND is_default AND name <> $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "98635dfce040436f2ea32158b26193971c10c12412e06b828d118088939b1f89"
+}

@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.name, l.vrevmode FROM project_links l\n             JOIN projects p ON p.id = l.linked_project_id\n             WHERE l.project_id = $1 ORDER BY l.position",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "vrevmode",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "project_links",
+            "name": "vrevmode"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "de49e0181959b47a60eb426f01640a59808fd06b66dafaef9acd1de82c13e202"
+}

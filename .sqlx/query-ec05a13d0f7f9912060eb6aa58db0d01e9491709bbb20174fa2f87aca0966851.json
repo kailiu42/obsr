@@ -1,0 +1,65 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT e.name AS \"name?\", e.md5 AS \"md5?\", e.sha256, e.size\n               FROM source_trees t\n               JOIN packages k ON k.id = t.package_id AND k.deleted_at IS NULL\n               JOIN projects p ON p.id = k.project_id AND p.deleted_at IS NULL\n               LEFT JOIN source_tree_entries e USING (package_id, srcmd5)\n               WHERE t.package_id = $1 AND t.srcmd5 = $2\n               ORDER BY e.name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_tree_entries",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "md5?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_tree_entries",
+            "name": "md5"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_tree_entries",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "size",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_tree_entries",
+            "name": "size"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "ec05a13d0f7f9912060eb6aa58db0d01e9491709bbb20174fa2f87aca0966851"
+}

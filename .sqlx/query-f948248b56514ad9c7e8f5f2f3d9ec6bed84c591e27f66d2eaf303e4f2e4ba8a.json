@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO source_uploads (package_id, srcmd5) VALUES ($1, $2)\n             ON CONFLICT (package_id) DO UPDATE SET srcmd5 = EXCLUDED.srcmd5",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f948248b56514ad9c7e8f5f2f3d9ec6bed84c591e27f66d2eaf303e4f2e4ba8a"
+}

@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH incoming AS (\n                 SELECT * FROM unnest($3::text[], $4::text[], $5::text[], $6::bigint[])\n                      AS entries(name, md5, sha256, size)\n             ), tree AS (\n                 INSERT INTO source_trees (package_id, srcmd5) VALUES ($1, $2)\n                 RETURNING package_id, srcmd5\n             ), blobs AS (\n                 INSERT INTO source_blobs (package_id, md5, sha256, size)\n                 SELECT DISTINCT $1, md5, sha256, size FROM incoming WHERE sha256 IS NOT NULL\n                 ON CONFLICT ON CONSTRAINT source_blobs_pk DO NOTHING\n             )\n             INSERT INTO source_tree_entries (package_id, srcmd5, name, md5, sha256, size)\n             SELECT tree.package_id, tree.srcmd5, name, md5, sha256, size FROM tree CROSS JOIN incoming",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f269314fe60c19cf476ee678dc1af7e7052dfe78b889eb44c6fcabc145781ea5"
+}

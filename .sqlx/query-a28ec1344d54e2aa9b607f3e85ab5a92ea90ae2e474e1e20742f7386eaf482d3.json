@@ -1,0 +1,92 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO storage_shards (kind, name, internal_url, external_url, is_default)\n               VALUES ($1, $2, $3, $4, $5)\n               ON CONFLICT (kind, name) DO UPDATE\n               SET internal_url = EXCLUDED.internal_url, external_url = EXCLUDED.external_url,\n                   is_default = storage_shards.is_default OR EXCLUDED.is_default\n               RETURNING id, kind AS \"kind: ShardKind\", name, internal_url, external_url, is_default",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "storage_shards",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kind: ShardKind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "storage_shards",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "storage_shards",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "internal_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "storage_shards",
+            "name": "internal_url"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "external_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "storage_shards",
+            "name": "external_url"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "is_default",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "storage_shards",
+            "name": "is_default"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "a28ec1344d54e2aa9b607f3e85ab5a92ea90ae2e474e1e20742f7386eaf482d3"
+}
