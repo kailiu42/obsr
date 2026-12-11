@@ -132,6 +132,23 @@ run `cargo +"$KANI_TOOLCHAIN" fuzz run <target>` from the crate directory.
 Avoid `ProptestConfig::with_cases(n)` in properties expected to honor
 `PROPTEST_CASES`: it overrides the nightly case count.
 
+`cargo xtask check-arch` enforces the `unsafe-lints = "strict"` policy on
+`obsr-solv-sys`: unsafe operations in unsafe functions still require explicit
+blocks, and each block may contain only one unsafe operation.
+
+Miri checks the solver's Rust-side conversions; ASan runs the native solver
+tests as well. With the [solver build dependencies](crates/obsr-solv-sys/README.md)
+and Clang's sanitizer runtime installed, run:
+
+```sh
+source .github/verify-tools.env
+rustup toolchain install "$KANI_TOOLCHAIN" --profile minimal --component miri,rust-src
+cargo +"$KANI_TOOLCHAIN" miri setup
+cargo +"$KANI_TOOLCHAIN" miri test --locked -p obsr-solv-sys
+CC=clang OBSR_SOLV_SANITIZE=address,undefined RUSTFLAGS=-Zsanitizer=address \
+  cargo +"$KANI_TOOLCHAIN" test --locked -p obsr-solv-sys -p obsr-solv --target x86_64-unknown-linux-gnu
+```
+
 If a verification tool found the defect your commit fixes, add
 `Found-by: <tool>` alongside `Issue:`, before `Signed-off-by`. Use one of
 `kani`, `proptest`, `fuzz`, `quint`, `mbt`, `loom`, `miri`, `asan`, or `diff`.
