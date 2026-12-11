@@ -1,0 +1,8 @@
+base_url = "${OBSR_COMPAT_OBSR_URL}"
+
+[identities.anonymous]
+auth = "anonymous"
+
+[identities.admin]
+auth = "bearer"
+token_env = "OBSR_COMPAT_OBSR_TOKEN"

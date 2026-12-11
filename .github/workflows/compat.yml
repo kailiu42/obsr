@@ -1,0 +1,127 @@
+name: Compatibility
+
+on:
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/obsr-compat-qa/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compat-targets
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_INCREMENTAL: '0'
+  OBSR_REQUIRE_XMLLINT: '1'
+  COMPAT_ROOT: crates/obsr-compat-qa
+  COMMITTED_RECORDINGS: crates/obsr-compat-qa/recordings/upstream
+  FRESH_RECORDINGS: target/compat/recordings/upstream
+  ORACLE_DIR: target/compat-oracle
+
+jobs:
+  oracle-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install XML validator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxml2-utils
+      - run: cargo build -p obsr-compat-qa --locked
+      - name: Start the pinned upstream oracle
+        timeout-minutes: 40
+        run: |
+          mkdir -p "$ORACLE_DIR"
+          "$COMPAT_ROOT/oracle/up.sh" 2>&1 | tee "$ORACLE_DIR/startup.log"
+      - name: Record upstream smoke responses
+        run: |
+          target/debug/obsr-compat-qa --report-dir target/compat/record-report \
+            record --target upstream --suite smoke --out "$FRESH_RECORDINGS" \
+            --oracle-images "$ORACLE_DIR/images.json"
+      - name: Upload new upstream recording
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: upstream-recordings-${{ github.run_attempt }}
+          path: ${{ env.FRESH_RECORDINGS }}
+          if-no-files-found: error
+      - name: Replay against upstream
+        run: |
+          target/debug/obsr-compat-qa --report-dir target/compat/oracle-report \
+            replay --target upstream --suite smoke --recordings "$COMMITTED_RECORDINGS"
+      - name: Stop oracle and collect logs
+        if: always()
+        timeout-minutes: 5
+        run: "$COMPAT_ROOT/oracle/down.sh"
+      - name: Upload reports and oracle logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: oracle-reports-and-logs-${{ github.run_attempt }}
+          path: |
+            target/compat/record-report/
+            target/compat/oracle-report/
+            target/compat-oracle/*.log
+            target/compat-oracle/images.json
+
+  obsr-replay:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      OBSR_COMPAT_OBSR_URL: ${{ vars.OBSR_COMPAT_OBSR_URL }}
+    steps:
+      - name: Check OBSR target configuration
+        id: target
+        env:
+          OBSR_COMPAT_OBSR_TOKEN: ${{ secrets.OBSR_COMPAT_OBSR_TOKEN }}
+        run: |
+          if [[ -z "$OBSR_COMPAT_OBSR_URL" || -z "$OBSR_COMPAT_OBSR_TOKEN" ]]; then
+            echo "Skipped: OBSR target not configured (OBSR-33/OBSR-34)" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: steps.target.outputs.configured == 'true'
+        with:
+          persist-credentials: false
+      - if: steps.target.outputs.configured == 'true'
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.target.outputs.configured == 'true'
+      - name: Install XML validator
+        if: steps.target.outputs.configured == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxml2-utils
+      - name: Build harness
+        if: steps.target.outputs.configured == 'true'
+        run: cargo build -p obsr-compat-qa --locked
+      - name: Replay against OBSR
+        if: steps.target.outputs.configured == 'true'
+        env:
+          OBSR_COMPAT_OBSR_TOKEN: ${{ secrets.OBSR_COMPAT_OBSR_TOKEN }}
+        run: |
+          target/debug/obsr-compat-qa --report-dir target/compat/obsr-report \
+            replay --target obsr-kind --suite smoke --recordings "$COMMITTED_RECORDINGS"
+      - name: Upload OBSR report
+        if: always() && steps.target.outputs.configured == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: obsr-replay-report-${{ github.run_attempt }}
+          path: target/compat/obsr-report/

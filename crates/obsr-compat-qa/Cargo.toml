@@ -7,5 +7,27 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "obsr-compat-qa"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+md-5.workspace = true
+reqwest.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+
 [lints]
 workspace = true

@@ -1,0 +1,18 @@
+id = "smoke/about"
+description = "Read the API version and description without authentication"
+tags = ["smoke", "readonly"]
+
+[[steps]]
+kind = "http"
+name = "about"
+identity = "anonymous"
+request = { method = "GET", path = "/about" }
+expect = { status = 200, schema = "about.xsd" }
+
+[steps.body]
+kind = "xml"
+# A source checkout has no last_deploy file; about.xsd makes both fields optional.
+mask = [
+    { selector = "/about/last_deployment", optional = true },
+    { selector = "/about/commit", optional = true },
+]
