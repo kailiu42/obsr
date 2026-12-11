@@ -1,0 +1,77 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO build_job_history (\n               project_name, repository_name, arch, package_name, job_id, attempt, rev,\n               srcmd5, verifymd5, versrel, bcnt, reason, ready_at, started_at, finished_at,\n               code, worker_id, host_arch\n           )\n           SELECT p.name, r.name, j.arch, j.package_name, j.id, j.attempt, j.rev,\n                  j.srcmd5, j.verifymd5, j.versrel, j.bcnt, j.reason, j.ready_at,\n                  j.started_at, j.finished_at, j.result, j.worker_id, j.host_arch\n           FROM build_jobs j JOIN repositories r ON r.id = j.repository_id\n           JOIN projects p ON p.id = r.project_id\n           WHERE j.id = $1 AND j.attempt = $2 AND j.state = 'done'\n           RETURNING project_name, repository_name, arch, package_name, code",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "project_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "project_name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "repository_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "repository_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "arch"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "package_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "package_name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "code",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_job_history",
+            "name": "code"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f30fdded9aea6811f590621b465bfad8059d2a35f33bbaa0f79ceec2185c561d"
+}

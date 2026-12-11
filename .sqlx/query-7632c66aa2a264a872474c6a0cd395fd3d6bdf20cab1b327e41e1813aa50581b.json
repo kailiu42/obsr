@@ -1,0 +1,49 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH expired_jobs AS MATERIALIZED (\n                SELECT t.id AS task_id, j.state, j.attempt\n                FROM sign_tasks AS t JOIN build_jobs AS j ON j.id = t.job_id\n                WHERE t.state = 'running' AND t.lease_expires_at <= now()\n                ORDER BY t.lease_expires_at, t.id LIMIT $1\n                FOR UPDATE OF j SKIP LOCKED\n            ), expired_tasks AS MATERIALIZED (\n                SELECT t.id, CASE\n                    WHEN j.state <> 'signing' OR j.attempt <> t.job_attempt THEN 'cancelled'\n                    WHEN t.attempt = t.max_attempts THEN 'failed'\n                    ELSE 'pending'\n                END AS next_state\n                FROM sign_tasks AS t JOIN expired_jobs AS j ON t.id = j.task_id\n                WHERE t.state = 'running' AND t.lease_expires_at <= now()\n                FOR UPDATE OF t SKIP LOCKED\n            ), recovered AS (\n                UPDATE sign_tasks AS t\n                SET state = e.next_state,\n                    run_at = CASE WHEN e.next_state = 'pending' THEN\n                        now() + make_interval(secs => least(3600.0, 5.0 * power(2.0, least(t.attempt - 1, 10))))\n                        ELSE t.run_at END,\n                    lease_owner = NULL, lease_expires_at = NULL, last_error = 'lease expired',\n                    updated_at = now(), finished_at = CASE WHEN e.next_state <> 'pending' THEN now() END\n                FROM expired_tasks AS e WHERE t.id = e.id\n                RETURNING t.job_id, t.job_attempt, t.repo_shard_id, t.state, t.last_error\n            ), finished AS (\n                UPDATE build_jobs AS j\n                SET state = 'finished', result = 'failed', failure_reason = recovered.last_error,\n                    updated_at = now()\n                FROM recovered\n                WHERE j.id = recovered.job_id AND j.attempt = recovered.job_attempt\n                  AND j.state = 'signing' AND recovered.state = 'failed'\n                RETURNING j.id, j.attempt, j.repo_shard_id\n            )\n            SELECT recovered.state AS \"state!\",\n                   coalesce(finished.repo_shard_id, recovered.repo_shard_id) AS \"repo_shard_id!\",\n                   (finished.id IS NOT NULL) AS \"needs_import!\", count(*) AS \"count!\"\n            FROM recovered LEFT JOIN finished\n              ON finished.id = recovered.job_id AND finished.attempt = recovered.job_attempt\n            GROUP BY 1, 2, 3\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sign_tasks",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "repo_shard_id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "needs_import!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "7632c66aa2a264a872474c6a0cd395fd3d6bdf20cab1b327e41e1813aa50581b"
+}

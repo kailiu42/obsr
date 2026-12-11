@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO signing_key_secrets (key_id, kek_id, envelope) VALUES ($1, $2, $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bb7c84fd5a4857261e8e68b7baac99dbf0e138067578f3fd026c42bc91ddb3ef"
+}

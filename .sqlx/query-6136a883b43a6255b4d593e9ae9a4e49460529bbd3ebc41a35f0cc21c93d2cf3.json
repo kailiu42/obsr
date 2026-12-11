@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH locked AS MATERIALIZED (\n               SELECT state, lease_expires_at FROM build_jobs\n               WHERE id = $1 AND attempt = $2 AND lease_id = $3\n                   AND state IN ('dispatched', 'building') FOR UPDATE\n           )\n           SELECT state AS \"state!\" FROM locked WHERE lease_expires_at > clock_timestamp()",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "state"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6136a883b43a6255b4d593e9ae9a4e49460529bbd3ebc41a35f0cc21c93d2cf3"
+}

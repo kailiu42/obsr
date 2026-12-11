@@ -1,0 +1,99 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT sign, arch, repo_shard_id, cancel_mode, committed_lease_id, manifest_digest,\n                   sha256(convert_to(jsonb_build_array($4::text, $5::jsonb)::text, 'UTF8')) AS \"digest!\"\n               FROM build_jobs WHERE id = $1 AND attempt = $2\n                   AND (lease_id = $3 OR committed_lease_id = $3)\n               FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "sign",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "sign"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "arch"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "repo_shard_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "repo_shard_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "cancel_mode",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "cancel_mode"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "committed_lease_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "committed_lease_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "manifest_digest",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "manifest_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "digest!",
+        "type_info": "Bytea",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Int8",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "87bfcb4e549692582f7a1fada18591b4f3d3b25951b09c39f6b34c69eda0997b"
+}

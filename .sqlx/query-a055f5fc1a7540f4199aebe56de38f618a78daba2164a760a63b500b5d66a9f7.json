@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH locked AS MATERIALIZED (\n                SELECT id, lease_expires_at FROM sign_tasks\n                WHERE id = $1 AND attempt = $2 AND state = 'running' AND lease_expires_at > now()\n                FOR UPDATE\n            )\n            UPDATE sign_tasks AS t\n            SET lease_expires_at = clock_timestamp() + $3::bigint * interval '1 microsecond',\n                updated_at = clock_timestamp()\n            FROM locked WHERE t.id = locked.id AND locked.lease_expires_at > clock_timestamp()\n            RETURNING t.lease_expires_at AS \"lease_expires_at!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "lease_expires_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sign_tasks",
+            "name": "lease_expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "a055f5fc1a7540f4199aebe56de38f618a78daba2164a760a63b500b5d66a9f7"
+}

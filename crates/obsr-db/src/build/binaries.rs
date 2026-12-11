@@ -1,0 +1,542 @@
+//! Package result files and the per-target `:full` binary index.
+
+use std::future::Future;
+
+use obsr_model::types::{Arch, Attempt, FileName, JobId, Md5, MultibuildName, Sha256};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::{PgConnection, PgTransaction};
+use time::OffsetDateTime;
+
+use super::{BuildError, Target};
+use crate::error::constraint;
+
+/// Package dependencies and source identity stored with the binary header.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BinaryDeps {
+    /// Capabilities this package provides.
+    pub provides: Vec<String>,
+    /// Capabilities required to install this package.
+    pub requires: Vec<String>,
+    /// Capabilities incompatible with this package.
+    pub conflicts: Vec<String>,
+    /// Capabilities this package replaces.
+    pub obsoletes: Vec<String>,
+    /// Recommended capabilities.
+    pub recommends: Vec<String>,
+    /// Suggested capabilities.
+    pub suggests: Vec<String>,
+    /// Capabilities supplemented by this package.
+    pub supplements: Vec<String>,
+    /// Capabilities enhanced by this package.
+    pub enhances: Vec<String>,
+    /// Source package identity, when reported by the package header.
+    pub source: Option<String>,
+}
+
+/// Header information for an installable result file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryPackage {
+    /// Package name from the header, not the source package that produced the file.
+    pub name: String,
+    /// Package version epoch; zero denotes an absent epoch.
+    pub epoch: u32,
+    /// Package version.
+    pub version: String,
+    /// Package release.
+    pub release: String,
+    /// Package architecture, which may be different from the build target.
+    pub arch: Arch,
+    /// Package header checksum.
+    pub hdrmd5: Md5,
+    /// Capabilities and source information from the header.
+    pub deps: BinaryDeps,
+}
+
+/// Fields describing the kind of result file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BinaryKind {
+    /// An installable package with indexed header information.
+    Package(Box<BinaryPackage>),
+    /// A supplementary file such as `_statistics` or `rpmlint.log`.
+    Other,
+}
+
+/// One file in the replacement result of a package build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryFile {
+    /// A single result filename.
+    pub filename: FileName,
+    /// Indexed package metadata or a non-package file marker.
+    pub kind: BinaryKind,
+    /// Content checksum advertised to workers.
+    pub sha256: Sha256,
+    /// File length in bytes.
+    pub size: u64,
+    /// File modification time.
+    pub mtime: OffsetDateTime,
+    /// Originating build job, even after the job is purged.
+    pub job_id: JobId,
+    /// Attempt of the originating job.
+    pub job_attempt: Attempt,
+}
+
+/// Stored file with the identity used by `:full` entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Binary {
+    /// Identity of this exact stored file.
+    pub id: i64,
+    /// Package or multibuild flavor that produced the file.
+    pub package: MultibuildName,
+    /// File details.
+    pub file: BinaryFile,
+}
+
+/// A `:full` name and the exact binary it selects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FullEntry {
+    /// Name in the `:full` directory.
+    pub name: FileName,
+    /// Binary identity, which must belong to the same target.
+    pub binary_id: i64,
+}
+
+/// A `:full` directory entry resolved to its stored binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FullBinary {
+    /// Name in the `:full` directory.
+    pub name: FileName,
+    /// Selected file and its originating package.
+    pub binary: Binary,
+}
+
+/// Reads and replaces binary index data using caller-owned transactions.
+///
+/// When changing multiple targets in one transaction, visit them in ascending
+/// `(repository_id, arch)` order.
+pub trait BinaryRepository: Send + Sync {
+    /// Replaces every file for the package and returns the new target generation.
+    ///
+    /// Existing `:full` entries for removed files are removed. Call
+    /// [`Self::set_full_entries`] in the same transaction when reselecting `:full`.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid files, duplicate filenames, or a database failure.
+    fn replace_package_results(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        target: &Target,
+        package: &MultibuildName,
+        files: &[BinaryFile],
+    ) -> impl Future<Output = Result<i64, BuildError>> + Send;
+
+    /// Replaces the entire `:full` membership and returns the new target generation.
+    ///
+    /// # Errors
+    ///
+    /// Rejects duplicate names, files outside the target, or a database failure.
+    fn set_full_entries(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        target: &Target,
+        entries: &[FullEntry],
+    ) -> impl Future<Output = Result<i64, BuildError>> + Send;
+
+    /// Reads the target's index generation, or zero if it has never been changed.
+    ///
+    /// Use a repeatable-read transaction to pair this with a consistent index read.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database failure.
+    fn full_generation(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+    ) -> impl Future<Output = Result<i64, BuildError>> + Send;
+
+    /// Lists all files produced by one package or flavor, ordered by filename.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database or stored-value decoding failure.
+    fn list_package(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        package: &MultibuildName,
+    ) -> impl Future<Output = Result<Vec<Binary>, BuildError>> + Send;
+
+    /// Resolves the requested `:full` names, returning found entries in name order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database or stored-value decoding failure.
+    fn resolve_full(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        names: &[FileName],
+    ) -> impl Future<Output = Result<Vec<FullBinary>, BuildError>> + Send;
+}
+
+/// Stateless PostgreSQL implementation of [`BinaryRepository`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PgBinaries;
+
+impl BinaryRepository for PgBinaries {
+    async fn replace_package_results(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        target: &Target,
+        package: &MultibuildName,
+        files: &[BinaryFile],
+    ) -> Result<i64, BuildError> {
+        let batch = BinaryBatch::new(files)?;
+        let generation = advance_generation(tx, target).await?;
+        sqlx::query!(
+            "DELETE FROM binaries WHERE repository_id = $1 AND arch = $2 AND package_name = $3",
+            target.repository_id,
+            target.arch.as_str(),
+            package.as_str(),
+        )
+        .execute(&mut **tx)
+        .await?;
+
+        if !files.is_empty() {
+            sqlx::query!(
+                "INSERT INTO binaries (
+                     repository_id, arch, package_name, filename, sha256, size, mtime,
+                     job_id, job_attempt, kind, name, epoch, version, release, binary_arch, hdrmd5, deps
+                 )
+                 SELECT $1, $2, $3, f.filename, f.sha256, f.size, f.mtime,
+                        f.job_id, f.job_attempt, CASE WHEN f.name IS NULL THEN 'other' ELSE 'package' END,
+                        f.name, f.epoch, f.version, f.release, f.binary_arch, f.hdrmd5, f.deps
+                 FROM unnest(
+                     $4::text[], $5::text[], $6::bigint[], $7::timestamptz[], $8::bigint[], $9::integer[],
+                     $10::text[], $11::bigint[], $12::text[], $13::text[], $14::text[], $15::text[], $16::jsonb[]
+                 ) AS f(filename, sha256, size, mtime, job_id, job_attempt,
+                        name, epoch, version, release, binary_arch, hdrmd5, deps)",
+                target.repository_id,
+                target.arch.as_str(),
+                package.as_str(),
+                &batch.filenames as _,
+                &batch.sha256s as _,
+                &batch.sizes,
+                &batch.mtimes,
+                &batch.job_ids,
+                &batch.attempts,
+                &batch.names as _,
+                &batch.epochs as _,
+                &batch.versions as _,
+                &batch.releases as _,
+                &batch.arches as _,
+                &batch.hdrmd5s as _,
+                &batch.deps as _,
+            )
+            .execute(&mut **tx)
+            .await
+            .map_err(mutation_error)?;
+        }
+        Ok(generation)
+    }
+
+    async fn set_full_entries(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        target: &Target,
+        entries: &[FullEntry],
+    ) -> Result<i64, BuildError> {
+        let mut names = Vec::with_capacity(entries.len());
+        let mut binary_ids = Vec::with_capacity(entries.len());
+        for entry in entries {
+            validate_filename(&entry.name)?;
+            names.push(entry.name.as_str());
+            binary_ids.push(entry.binary_id);
+        }
+        let generation = advance_generation(tx, target).await?;
+        sqlx::query!(
+            "DELETE FROM binary_full_entries WHERE repository_id = $1 AND arch = $2",
+            target.repository_id,
+            target.arch.as_str(),
+        )
+        .execute(&mut **tx)
+        .await?;
+        if !entries.is_empty() {
+            sqlx::query!(
+                "INSERT INTO binary_full_entries (repository_id, arch, name, binary_id)
+                 SELECT $1, $2, f.name, f.binary_id
+                 FROM unnest($3::text[], $4::bigint[]) AS f(name, binary_id)",
+                target.repository_id,
+                target.arch.as_str(),
+                &names as _,
+                &binary_ids,
+            )
+            .execute(&mut **tx)
+            .await
+            .map_err(mutation_error)?;
+        }
+        Ok(generation)
+    }
+
+    async fn full_generation(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+    ) -> Result<i64, BuildError> {
+        Ok(sqlx::query_scalar!(
+            "SELECT generation FROM prpa_full_state WHERE repository_id = $1 AND arch = $2",
+            target.repository_id,
+            target.arch.as_str(),
+        )
+        .fetch_optional(conn)
+        .await?
+        .unwrap_or_default())
+    }
+
+    async fn list_package(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        package: &MultibuildName,
+    ) -> Result<Vec<Binary>, BuildError> {
+        sqlx::query_as!(
+            BinaryRow,
+            r#"SELECT id, package_name, filename, kind, name, epoch, version, release, binary_arch,
+                      hdrmd5, sha256, size, mtime, deps, job_id, job_attempt, NULL::text AS "full_name?"
+               FROM binaries WHERE repository_id = $1 AND arch = $2 AND package_name = $3
+               ORDER BY filename"#,
+            target.repository_id,
+            target.arch.as_str(),
+            package.as_str(),
+        )
+        .fetch_all(conn)
+        .await?
+        .into_iter()
+        .map(Binary::try_from)
+        .collect()
+    }
+
+    async fn resolve_full(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        names: &[FileName],
+    ) -> Result<Vec<FullBinary>, BuildError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names: Vec<_> = names.iter().map(FileName::as_str).collect();
+        sqlx::query_as!(
+            BinaryRow,
+            r#"SELECT b.id, b.package_name, b.filename, b.kind, b.name, b.epoch, b.version, b.release,
+                      b.binary_arch, b.hdrmd5, b.sha256, b.size, b.mtime, b.deps, b.job_id,
+                      b.job_attempt, f.name AS "full_name?"
+               FROM binary_full_entries f
+               JOIN binaries b ON (b.id, b.repository_id, b.arch) = (f.binary_id, f.repository_id, f.arch)
+               WHERE f.repository_id = $1 AND f.arch = $2 AND f.name = ANY($3::text[])
+               ORDER BY f.name"#,
+            target.repository_id,
+            target.arch.as_str(),
+            &names as _,
+        )
+        .fetch_all(conn)
+        .await?
+        .into_iter()
+        .map(|mut row| {
+            let name = FileName::try_from(row.full_name.take().ok_or(BuildError::InvalidInput)?)?;
+            Ok(FullBinary {
+                name,
+                binary: Binary::try_from(row)?,
+            })
+        })
+        .collect()
+    }
+}
+
+async fn advance_generation(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+) -> Result<i64, BuildError> {
+    // Match the repository deletion lock order, then serialize writers for this
+    // target before reading or changing any binary/full row. A waiting writer's
+    // later DELETE takes a fresh snapshot that includes the preceding replacement.
+    sqlx::query_scalar!(
+        "WITH repository AS MATERIALIZED (
+             SELECT id FROM repositories WHERE id = $1 FOR KEY SHARE
+         )
+         INSERT INTO prpa_full_state (repository_id, arch, generation)
+         SELECT id, $2, 1 FROM repository
+         ON CONFLICT (repository_id, arch)
+         DO UPDATE SET generation = prpa_full_state.generation + 1
+         RETURNING generation",
+        target.repository_id,
+        target.arch.as_str(),
+    )
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(mutation_error)?
+    .ok_or(BuildError::InvalidInput)
+}
+
+fn validate_filename(filename: &FileName) -> Result<(), BuildError> {
+    let name = filename.as_str();
+    if name.len() > 255 || name.contains(['\\', '\x7f']) {
+        return Err(BuildError::InvalidInput);
+    }
+    Ok(())
+}
+
+fn mutation_error(error: sqlx::Error) -> BuildError {
+    match constraint(&error) {
+        Some("binaries_target_filename_key" | "binary_full_entries_pkey") => BuildError::Conflict,
+        Some(
+            "binary_full_entries_binary_fkey" | "prpa_full_state_arch_fkey" | "binaries_name_check",
+        ) => BuildError::InvalidInput,
+        _ => BuildError::Database(error),
+    }
+}
+
+struct BinaryBatch<'a> {
+    filenames: Vec<&'a str>,
+    sha256s: Vec<&'a str>,
+    sizes: Vec<i64>,
+    mtimes: Vec<OffsetDateTime>,
+    job_ids: Vec<i64>,
+    attempts: Vec<i32>,
+    names: Vec<Option<&'a str>>,
+    epochs: Vec<Option<i64>>,
+    versions: Vec<Option<&'a str>>,
+    releases: Vec<Option<&'a str>>,
+    arches: Vec<Option<&'a str>>,
+    hdrmd5s: Vec<Option<&'a str>>,
+    deps: Vec<Option<Value>>,
+}
+
+impl<'a> BinaryBatch<'a> {
+    fn new(files: &'a [BinaryFile]) -> Result<Self, BuildError> {
+        let n = files.len();
+        let mut batch = Self {
+            filenames: Vec::with_capacity(n),
+            sha256s: Vec::with_capacity(n),
+            sizes: Vec::with_capacity(n),
+            mtimes: Vec::with_capacity(n),
+            job_ids: Vec::with_capacity(n),
+            attempts: Vec::with_capacity(n),
+            names: Vec::with_capacity(n),
+            epochs: Vec::with_capacity(n),
+            versions: Vec::with_capacity(n),
+            releases: Vec::with_capacity(n),
+            arches: Vec::with_capacity(n),
+            hdrmd5s: Vec::with_capacity(n),
+            deps: Vec::with_capacity(n),
+        };
+        for file in files {
+            validate_filename(&file.filename)?;
+            if file.job_id.get() <= 0 || file.job_attempt.get() == 0 {
+                return Err(BuildError::InvalidInput);
+            }
+            batch.filenames.push(file.filename.as_str());
+            batch.sha256s.push(file.sha256.as_str());
+            batch
+                .sizes
+                .push(i64::try_from(file.size).map_err(|_| BuildError::InvalidInput)?);
+            batch.mtimes.push(file.mtime);
+            batch.job_ids.push(file.job_id.get());
+            batch
+                .attempts
+                .push(i32::try_from(file.job_attempt.get()).map_err(|_| BuildError::InvalidInput)?);
+            let package = match &file.kind {
+                BinaryKind::Package(package) => Some(package),
+                BinaryKind::Other => None,
+            };
+            batch.names.push(package.map(|p| p.name.as_str()));
+            batch.epochs.push(package.map(|p| i64::from(p.epoch)));
+            batch.versions.push(package.map(|p| p.version.as_str()));
+            batch.releases.push(package.map(|p| p.release.as_str()));
+            batch.arches.push(package.map(|p| p.arch.as_str()));
+            batch.hdrmd5s.push(package.map(|p| p.hdrmd5.as_str()));
+            batch
+                .deps
+                .push(package.map(|p| serde_json::to_value(&p.deps)).transpose()?);
+        }
+        Ok(batch)
+    }
+}
+
+struct BinaryRow {
+    id: i64,
+    package_name: String,
+    filename: String,
+    kind: String,
+    name: Option<String>,
+    epoch: Option<i64>,
+    version: Option<String>,
+    release: Option<String>,
+    binary_arch: Option<String>,
+    hdrmd5: Option<String>,
+    deps: Option<Value>,
+    sha256: String,
+    size: i64,
+    mtime: OffsetDateTime,
+    job_id: i64,
+    job_attempt: i32,
+    full_name: Option<String>,
+}
+
+impl TryFrom<BinaryRow> for Binary {
+    type Error = BuildError;
+
+    fn try_from(row: BinaryRow) -> Result<Self, Self::Error> {
+        let kind = match (
+            row.kind.as_str(),
+            row.name,
+            row.epoch,
+            row.version,
+            row.release,
+            row.binary_arch,
+            row.hdrmd5,
+            row.deps,
+        ) {
+            (
+                "package",
+                Some(name),
+                Some(epoch),
+                Some(version),
+                Some(release),
+                Some(arch),
+                Some(hdrmd5),
+                Some(deps),
+            ) => BinaryKind::Package(Box::new(BinaryPackage {
+                name,
+                epoch: u32::try_from(epoch).map_err(|_| BuildError::InvalidInput)?,
+                version,
+                release,
+                arch: Arch::try_from(arch)?,
+                hdrmd5: Md5::try_from(hdrmd5)?,
+                deps: serde_json::from_value(deps)?,
+            })),
+            ("other", None, None, None, None, None, None, None) => BinaryKind::Other,
+            _ => return Err(BuildError::InvalidInput),
+        };
+        Ok(Self {
+            id: row.id,
+            package: MultibuildName::try_from(row.package_name)?,
+            file: BinaryFile {
+                filename: FileName::try_from(row.filename)?,
+                kind,
+                sha256: Sha256::try_from(row.sha256)?,
+                size: u64::try_from(row.size).map_err(|_| BuildError::InvalidInput)?,
+                mtime: row.mtime,
+                job_id: JobId::new(row.job_id),
+                job_attempt: Attempt::new(
+                    u32::try_from(row.job_attempt).map_err(|_| BuildError::InvalidInput)?,
+                ),
+            },
+        })
+    }
+}

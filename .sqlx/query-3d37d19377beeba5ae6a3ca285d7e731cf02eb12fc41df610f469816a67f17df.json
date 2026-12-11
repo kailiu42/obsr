@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_jobs SET lease_id = nextval('build_job_lease_seq'), session_id = $2,\n                   lease_expires_at = clock_timestamp() + $3::bigint * interval '1 microsecond',\n                   updated_at = clock_timestamp()\n               WHERE id = $1 AND lease_expires_at > clock_timestamp()\n               RETURNING lease_id AS \"lease_id!\", lease_expires_at AS \"lease_expires_at!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "lease_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "lease_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "lease_expires_at!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "lease_expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "3d37d19377beeba5ae6a3ca285d7e731cf02eb12fc41df610f469816a67f17df"
+}

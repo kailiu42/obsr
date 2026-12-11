@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_jobs SET state = 'done', updated_at = clock_timestamp()\n             WHERE id = $1 AND attempt = $2 AND state = 'finished'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d133a864515a26bec7e4441ba31610956e96cb2de8c222f5da037d34e5fc6dae"
+}

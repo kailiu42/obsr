@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE workers\n             SET disabled_at = CASE WHEN $2 THEN COALESCE(disabled_at, clock_timestamp()) END,\n                 disabled_reason = $3\n             WHERE worker_id = $1\n               AND (disabled_at IS NOT NULL, disabled_reason) IS DISTINCT FROM ($2, $3::text)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b37d2371c87ec2e6ace8815fc730b062d97fd12ee2a80e9c9bf60915141e5e05"
+}

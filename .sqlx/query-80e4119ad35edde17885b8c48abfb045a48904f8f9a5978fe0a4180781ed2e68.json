@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO build_history (\n                 repository_id, arch, package_name, job_id, attempt, versrel, bcnt,\n                 srcmd5, rev, finished_at, duration_seconds\n             )\n             SELECT repository_id, arch, package_name, id, attempt, versrel, bcnt,\n                    srcmd5, rev, finished_at,\n                    CASE WHEN started_at IS NOT NULL THEN\n                        GREATEST(0, trunc(extract(epoch FROM finished_at - started_at)))::bigint\n                    END\n             FROM build_jobs WHERE id = $1 AND attempt = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "80e4119ad35edde17885b8c48abfb045a48904f8f9a5978fe0a4180781ed2e68"
+}
