@@ -1,0 +1,8 @@
+# An exception covers only this case and this exact pair of normalized values.
+# Unused/stale entries are failures, not permission to ignore future changes.
+
+[[difference]]
+case = "corrupt-solv-rejected"
+oracle = "true"
+rust = "false"
+reason = "OBSR-16: libsolv parse errors are returned; BSSolv repofromstr returns an empty repo."

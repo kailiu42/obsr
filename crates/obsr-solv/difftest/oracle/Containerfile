@@ -1,0 +1,41 @@
+FROM ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates cmake gcc git libc6-dev liblzma-dev libperl-dev \
+        libzstd-dev make perl zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/bssolv
+RUN set -eu; \
+    fetch() { \
+      git init -q "$1"; \
+      git -C "$1" fetch -q --depth=1 "https://github.com/openSUSE/$2.git" "$3"; \
+      git -C "$1" checkout -q --detach FETCH_HEAD; \
+      test "$(git -C "$1" rev-parse HEAD)" = "$3"; \
+    }; \
+    fetch . perl-BSSolv 9c0a99d71b50760f4375f6d6a3066b9e13089895; \
+    fetch libsolv libsolv fa356d93545033a9962dfa99c4685e6299932922; \
+    fetch /opt/obs-build obs-build a1d70618b41ab5bc2f31985ae20d9af106060745
+
+# Both HAVE_* switches must be off to select libsolv's bundled qsort_r.
+# Keep the format and sorting options in sync with obsr-solv-sys/build.rs.
+RUN cmake -S libsolv -B libsolv/build \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DDISABLE_SHARED=ON -DENABLE_RPMPKG=ON -DENABLE_DEBIAN=ON \
+        -DENABLE_ARCHREPO=ON -DENABLE_APK=ON -DENABLE_LZMA_COMPRESSION=ON \
+        -DENABLE_ZSTD_COMPRESSION=ON -DENABLE_COMPLEX_DEPS=ON \
+        -DMULTI_SEMANTICS=ON -DHAVE_QSORT_R=OFF -DHAVE___QSORT_R=OFF \
+    && cmake --build libsolv/build --parallel 4 \
+        --target rpms2solv deb2solv archpkgs2solv apk2solv \
+    && perl Makefile.PL --bundled-libsolv \
+    && make
+
+ENV PERL5LIB=/opt/bssolv/blib/lib:/opt/bssolv/blib/arch:/opt/obs-build \
+    PERL_HASH_SEED=0 \
+    PERL_PERTURB_KEYS=0 \
+    LC_ALL=C \
+    OBS_BUILD=/opt/obs-build
+
+COPY bssolv-oracle.pl /opt/bssolv-oracle.pl
+WORKDIR /work
+ENTRYPOINT ["perl", "/opt/bssolv-oracle.pl"]

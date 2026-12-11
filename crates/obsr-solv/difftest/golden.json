@@ -1,0 +1,190 @@
+{
+  "add-meta-provenance": [
+    "99999999999999999999999999999999  root",
+    "11111111111111111111111111111111  binary",
+    "22222222222222222222222222222222  binary/child/leaf"
+  ],
+  "add-meta-self": [
+    "99999999999999999999999999999999  root"
+  ],
+  "changed-transitive-meta": 3,
+  "corrupt-solv-rejected": true,
+  "dependency-errors-rpm": [
+    {
+      "errors": [
+        "nothing provides missing needed by tool"
+      ]
+    },
+    {
+      "errors": [
+        "have choice for compiler: clang gcc"
+      ]
+    },
+    {
+      "errors": [
+        "nothing provides (compiler >= 19 or fallback)"
+      ]
+    }
+  ],
+  "gen-meta-cycle-aware": [
+    "11111111111111111111111111111111  base",
+    "33333333333333333333333333333333  library/leaf"
+  ],
+  "gen-meta-legacy-pruning": [
+    "11111111111111111111111111111111  dep",
+    "55555555555555555555555555555555  dep/kept",
+    "33333333333333333333333333333333  outside/leaf"
+  ],
+  "ordered-rpm-providers": [
+    [
+      [
+        "local",
+        "gcc",
+        "x86_64",
+        null,
+        "13",
+        "2"
+      ],
+      [
+        "path",
+        "clang",
+        "x86_64",
+        null,
+        "18",
+        null
+      ]
+    ],
+    [
+      [
+        "path",
+        "clang",
+        "x86_64",
+        null,
+        "18",
+        null
+      ]
+    ],
+    [
+      [
+        "local",
+        "gcc",
+        "x86_64",
+        null,
+        "13",
+        "2"
+      ]
+    ],
+    []
+  ],
+  "pkg2data-deb": [
+    {
+      "annotation": "example-data",
+      "arch": "amd64",
+      "epoch": "2",
+      "hdrmd5": "0123456789abcdef0123456789abcdef",
+      "id": "obs:example",
+      "multiarch": "foreign",
+      "name": "example",
+      "path": "examples/example.deb",
+      "provides": [
+        "example = 2:1.3-4"
+      ],
+      "release": "4",
+      "requires": [
+        "base >= 1",
+        "foo | bar"
+      ],
+      "source": "src-example",
+      "version": "1.3"
+    }
+  ],
+  "preferred-and-ambiguous-rpm": [
+    {
+      "errors": [
+        "cannot parse dependency (compiler or tinycc) from build-tool"
+      ]
+    },
+    {
+      "packages": [
+        "clang"
+      ]
+    },
+    {
+      "errors": [
+        "nothing provides absent"
+      ]
+    }
+  ],
+  "prepare-source-and-readiness": {
+    "dep2pkg": {
+      "data": [
+        "path",
+        "data",
+        "noarch",
+        null,
+        "7",
+        null
+      ],
+      "engine": [
+        "local",
+        "engine",
+        "noarch",
+        null,
+        "1",
+        null
+      ],
+      "tool": [
+        "local",
+        "tool",
+        "noarch",
+        null,
+        "1",
+        null
+      ]
+    },
+    "dep2src": {
+      "data": "asset",
+      "engine": "product",
+      "tool": "product"
+    },
+    "depislocal": [
+      "engine",
+      "tool"
+    ],
+    "notready": [
+      "asset"
+    ],
+    "subpacks": {
+      "asset": [
+        "data"
+      ],
+      "product": [
+        "engine",
+        "tool"
+      ]
+    }
+  },
+  "sort-cycle": {
+    "cycles": [
+      [
+        "b",
+        "c",
+        "a"
+      ]
+    ],
+    "order": [
+      "b",
+      "d",
+      "a",
+      "c"
+    ]
+  },
+  "sort-source-scc": {
+    "cycles": [],
+    "order": [
+      "c",
+      "a",
+      "b"
+    ]
+  }
+}
