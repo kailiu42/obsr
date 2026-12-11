@@ -142,3 +142,34 @@ pub fn apk_extension() -> impl Strategy<Value = String> {
         "~[0-9a-f]{1,3}",
     ]
 }
+
+/// Replaces the line and field separators of the `version` oracle format.
+fn without_separators(mut bytes: Vec<u8>) -> Vec<u8> {
+    for byte in &mut bytes {
+        if matches!(*byte, b'\t' | b'\n') {
+            *byte = b' ';
+        }
+    }
+    bytes
+}
+
+/// Two versions to compare with every scheme, as used by the differential
+/// tests: near-duplicates, RPM EVRs, Alpine versions, or arbitrary bytes.
+///
+/// Neither side contains a TAB or LF.
+pub fn version_pair() -> impl Strategy<Value = (Vec<u8>, Vec<u8>)> {
+    let apk = || {
+        (apk_version(), prop::option::of(apk_extension()))
+            .prop_map(|(base, extension)| base + extension.as_deref().unwrap_or(""))
+    };
+    prop_oneof![
+        4 => related_versions(2).prop_map(|mut pair| {
+            let right = pair.pop().unwrap_or_default();
+            (pair.pop().unwrap_or_default(), right)
+        }),
+        2 => (rpm_evr(), rpm_evr()).prop_map(|(a, b)| (render_rpm(&a).into_bytes(), render_rpm(&b).into_bytes())),
+        2 => (apk(), apk()).prop_map(|(a, b)| (a.into_bytes(), b.into_bytes())),
+        1 => (version(), version()),
+    ]
+    .prop_map(|(left, right)| (without_separators(left), without_separators(right)))
+}

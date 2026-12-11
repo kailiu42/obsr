@@ -48,3 +48,36 @@ pub fn exponential_document() -> impl Strategy<Value = Vec<String>> {
         lines
     })
 }
+
+/// A spec-like macro document: definitions, then lines that use them through
+/// conditionals, expressions, build conditionals and escapes.
+///
+/// Each line is one macro call for the `macros` oracle kind.
+pub fn spec_macro_document() -> impl Strategy<Value = String> {
+    let use_line = prop_oneof![
+        3 => super::name().prop_map(|name| format!("%{{{name}}}")),
+        2 => (super::name(), "[a-z0-9 ]{0,4}").prop_map(|(name, text)| format!("%{{?{name}:{text}}}")),
+        2 => (super::name(), "[a-z0-9 ]{0,4}").prop_map(|(name, text)| format!("%{{!?{name}:{text}}}")),
+        2 => (0_u8..20, super::expr::comparison(), 0_u8..20)
+            .prop_map(|(a, op, b)| format!("%[{a} {op} {b}]")),
+        2 => (super::expr::version_literal(), super::expr::comparison(), super::expr::version_literal())
+            .prop_map(|(a, op, b)| format!("%[v\"{a}\" {op} v\"{b}\"]")),
+        1 => (prop::sample::select(&["bcond_with", "bcond_without"][..]), super::name())
+            .prop_map(|(bcond, name)| format!("%{bcond} {name}")),
+        1 => super::name().prop_map(|name| format!("%{{with {name}}}")),
+        1 => Just("%%".to_owned()),
+        1 => "[a-z0-9 %{}?:!]{0,8}",
+    ];
+    (definitions(), prop::collection::vec(use_line, 0..8)).prop_map(|(definitions, uses)| {
+        let mut out = String::new();
+        for (name, body) in &definitions {
+            out.push_str(&define_line(name, body));
+            out.push('\n');
+        }
+        for line in uses {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out
+    })
+}

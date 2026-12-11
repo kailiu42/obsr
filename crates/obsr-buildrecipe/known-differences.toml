@@ -47,3 +47,44 @@ selector.case = "rich-normalization"
 selector.field = "/noarch/requests/0"
 selector.perl_packages = ["keep"]
 selector.rust_error = "rich dependency normalization limit exceeded for ((a0 or b0 or c0) and (a1 or b1 or c1) and (a2 or b2 or c2) and (a3 or b3 or c3) and (a4 or b4 or c4) and (a5 or b5 or c5) and (a6 or b6 or c6) and (a7 or b7 or c7) and (a8 or b8 or c8) and (a9 or b9 or c9))"
+
+# Rules for generated inputs (`recipe-gen-diff`). An `intended` rule refers to
+# a difference above with a fixture; a `tracked` rule names the issue that
+# fixes a defect. A rule matches a differing field by JSON Pointer pattern
+# (`*` is one segment) and either an exact Rust error or a named matcher.
+
+[[generated]]
+id = "generated-macro-budget"
+kind = "macros"
+field = "/*/lines/*"
+status = "intended"
+see = "macro-nesting-budget"
+reason = "Rust bounds macro nesting and total expansion work."
+rust_error = "macro expansion resource limit exceeded"
+
+[[generated]]
+id = "generated-rich-empty-version"
+kind = "rich"
+field = "/*/deps/*/*"
+status = "intended"
+see = "rich-operand-missing-version"
+reason = "Rust rejects a relational operand without a version."
+matcher = "rich_empty_version"
+
+[[generated]]
+id = "expr-version-literal-prefix"
+kind = "macros"
+field = "/*/lines/*"
+status = "tracked"
+issue = "OBSR-81"
+reason = "obs-build drops the first two bytes of a v\"...\" literal inside %[...]; Rust compares the whole literal."
+matcher = "expr_version_literal"
+
+[[generated]]
+id = "prjconf-inline-if-warning"
+kind = "prjconf"
+field = "/*/config/warnings/*"
+status = "tracked"
+issue = "OBSR-82"
+reason = "After a syntax error from a %if that does not start a line, obs-build still warns about the line's keyword; Rust drops the line."
+matcher = "prjconf_inline_if"
