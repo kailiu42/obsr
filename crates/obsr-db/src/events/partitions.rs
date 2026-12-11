@@ -7,9 +7,13 @@ use super::READ_COMMITTED;
 /// Call after applying migrations. Nonempty partitions are retained until all
 /// registered consumer groups have advanced past their events.
 ///
+/// An idle pass records completion without taking an exclusive table lock. If
+/// work is found, maintenance takes an `ACCESS EXCLUSIVE` lock on the event
+/// table and its partitions and rechecks before making changes.
+///
 /// # Errors
 ///
-/// Returns a database error if partition maintenance cannot be completed.
+/// Returns a database error if maintenance fails, including if a lock times out.
 pub async fn maintain_partitions(pool: &PgPool) -> Result<(), sqlx::Error> {
     maintain(pool, true).await?;
     Ok(())
