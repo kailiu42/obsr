@@ -171,18 +171,33 @@ jobs:
 
   sqlx-offline:
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: obsr
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d obsr"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Check for SQLx offline metadata
-        shell: bash
-        run: |
-          if [[ -d .sqlx ]]; then
-            echo "::error::Enable the SQLx offline check alongside .sqlx (OBSR-5)"
-            exit 1
-          fi
-          echo "Skipped: no .sqlx directory"
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo install sqlx-cli --version 0.9.1 --locked --no-default-features --features postgres,rustls
+      - run: cargo run --locked -p obsr-admin -- migrate
+        env:
+          OBSR__DATABASE__URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/obsr?sslmode=disable
+      - run: cargo sqlx prepare --workspace --check -- --all-targets --all-features --locked
+        env:
+          SQLX_OFFLINE: 'false'
+          DATABASE_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/obsr?sslmode=disable
 
   webui:
     runs-on: ubuntu-24.04
