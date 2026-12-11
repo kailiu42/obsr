@@ -5,7 +5,10 @@ use std::ops::RangeInclusive;
 use std::str::FromStr;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use obsr_model::types::{BuildOutcome, LeaseId, Md5, Sha256};
+use obsr_model::types::{
+    BuildOutcome, FileName, LeaseId, Login, Md5, PackageName, ProjectName, Rev, Sha256, SrcMd5,
+    VRev,
+};
 use obsr_proto::dataplane::MAX_RESULT_NAME_BYTES;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -80,6 +83,12 @@ pub enum CommitResponse {
     },
 }
 
+/// Modification time of a service-read source blob, in Unix seconds.
+pub const SOURCE_MTIME: &str = "x-obsr-source-mtime";
+
+/// Maximum JSON body size for a package commit or expansion request or success response.
+pub const MAX_PACKAGE_JSON_BYTES: usize = 4 * 1024 * 1024;
+
 /// The service that owns a registered shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ShardKind {
@@ -146,6 +155,137 @@ pub struct BlobInfo {
     pub sha256: Sha256,
     /// Size in bytes.
     pub size: u64,
+}
+
+/// Request to update a package's source files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageCommitRequest {
+    /// Full file list, changes to the current list, or an operation on the upload revision.
+    pub files: CommitFiles,
+    /// Whether to create a numbered revision or update the upload revision.
+    pub target: CommitTarget,
+    /// Include validation markers in the missing-file negotiation.
+    pub validate: bool,
+    /// User credited with the commit.
+    pub user: Login,
+    /// Optional commit description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    /// Associated OBS request, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<u64>,
+    /// Reject the commit unless the current numbered revision matches this value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_rev: Option<Rev>,
+}
+
+/// Source changes to apply to a package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitFiles {
+    /// Replace the entire file list.
+    Full(Vec<CommitEntry>),
+    /// Apply changes to the upload revision if present, or to the current revision otherwise.
+    Delta {
+        /// New or replaced files.
+        put: Vec<CommitEntry>,
+        /// Files to remove.
+        delete: Vec<FileName>,
+    },
+    /// Commit the existing upload revision.
+    Upload,
+    /// Discard the existing upload revision.
+    DeleteUpload,
+}
+
+/// A file checked during source commit negotiation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitEntry {
+    /// Name within the package.
+    pub name: FileName,
+    /// Content-addressing checksum.
+    pub md5: Md5,
+    /// A supplied `sha256:` digest or a validation marker returned by the shard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+}
+
+/// Destination for the resulting source tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitTarget {
+    /// Write a numbered revision.
+    Revision,
+    /// Update the upload revision without creating a numbered revision.
+    Upload,
+}
+
+/// Outcome of a package commit or upload revision operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PackageCommitResponse {
+    /// The source tree is registered.
+    Committed {
+        /// The newly committed revision, or none for an upload revision.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        revision: Option<Rev>,
+        /// Digest of the registered source tree.
+        srcmd5: SrcMd5,
+    },
+    /// The caller must supply files before retrying the commit.
+    Missing {
+        /// Entries participating in the missing-file negotiation.
+        entries: Vec<CommitEntry>,
+    },
+    /// The upload revision was discarded.
+    UploadDeleted,
+}
+
+/// Request to expand a package's source link, if present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpandRequest {
+    /// Digest of the unexpanded source tree.
+    pub srcmd5: SrcMd5,
+    /// Optional revision override for the first link in the chain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linkrev: Option<String>,
+}
+
+/// Link expansion result, including link-chain metadata and any expansion error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpandResponse {
+    /// Digest of the expanded tree, or of the error tree if expansion failed.
+    pub xsrcmd5: SrcMd5,
+    /// Version revision after accounting for the link chain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vrev: Option<VRev>,
+    /// Digest of the expanded tree's real files, excluding link bookkeeping entries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verifymd5: Option<SrcMd5>,
+    /// Resolved link targets in traversal order.
+    pub hops: Vec<LinkHop>,
+    /// The link expansion failure, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Resolved target of one link in a linked source tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkHop {
+    /// Target project.
+    pub project: ProjectName,
+    /// Target package.
+    pub package: PackageName,
+    /// Numbered revision of the target, if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rev: Option<Rev>,
+    /// Digest of the target source tree.
+    pub srcmd5: SrcMd5,
+    /// Base tree for the link, if specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baserev: Option<SrcMd5>,
+    /// Whether the link permits a missing target.
+    pub missingok: bool,
 }
 
 /// JSON envelope returned by a storage endpoint on error.

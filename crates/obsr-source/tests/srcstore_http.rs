@@ -27,6 +27,7 @@ use obsr_proto::dataplane::{INVALID_TOKEN_CHALLENGE, REPR_DIGEST};
 use obsr_proto::worker::v1::{CapabilityClaims, SourceGrant};
 use obsr_source::placement::PgShardCatalog;
 use obsr_source::srcstore::{BytesWritten, SrcstoreState, router};
+use obsr_storage_client::v1::SOURCE_MTIME;
 use obsr_storage_client::{BlobInfo, ShardCatalog, ShardDescription, ShardId, ShardKind};
 use tower::ServiceExt as _;
 
@@ -343,6 +344,19 @@ async fn authenticated_source_routes_preserve_blob_and_tree_boundaries() {
     .await;
     assert_eq!(head.status(), StatusCode::OK);
     assert_eq!(head.headers()[CONTENT_LENGTH], "11");
+    let mtime = std::fs::metadata(
+        temp.path()
+            .join("sources")
+            .join(PACKAGE)
+            .join(format!("{MD5}-{NAME}")),
+    )
+    .expect("stat published file")
+    .modified()
+    .expect("read file mtime")
+    .duration_since(UNIX_EPOCH)
+    .expect("post-epoch fixture mtime")
+    .as_secs();
+    assert_eq!(head.headers()[SOURCE_MTIME], mtime.to_string().as_str());
     assert!(body(head).await.is_empty());
 
     let empty = put(&app, "/v1/src/Demo:Core/pkg/empty.txt", &[], Body::empty()).await;

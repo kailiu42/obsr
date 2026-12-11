@@ -11,18 +11,23 @@ repository.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 httpdate = "1"
+md-5.workspace = true
 obsr-db.workspace = true
 obsr-model.workspace = true
+obsr-source.workspace = true
 obsr-storage-client.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
+serde_json.workspace = true
+sqlx.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
 
 [dev-dependencies]
 obsr-db = { workspace = true, features = ["testing"] }
-obsr-source.workspace = true
+obsr-source = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 time.workspace = true
-tokio.workspace = true
 wiremock.workspace = true
 
 [lints]

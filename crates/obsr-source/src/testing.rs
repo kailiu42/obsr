@@ -1,0 +1,131 @@
+//! Loopback source storage for tests that exercise the internal HTTP protocol.
+
+use std::path::PathBuf;
+
+use obsr_db::pool::Db;
+use obsr_db::storage::{
+    NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
+};
+use obsr_filestore::{Volume, VolumeIdentity, VolumeOptions};
+use obsr_proto::capability::CapabilityKeyring;
+use obsr_storage_client::server::auth::{
+    AuthError, CallerAuthenticator, ServiceTokenVerifier, Verification,
+};
+use obsr_storage_client::{ShardCatalog, ShardId};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+use crate::placement::PgShardCatalog;
+use crate::srcstore::{SrcstoreState, router};
+
+const SERVICE_TOKEN: &str = "source-loopback-fixture";
+const TOKEN_FILE: &str = "token";
+
+/// Runs a real srcstore on a loopback port against the test's PostgreSQL database.
+#[derive(Debug)]
+pub struct TestSrcstore {
+    server: JoinHandle<()>,
+    temp: TempDir,
+    shard: i64,
+}
+
+impl TestSrcstore {
+    /// Registers and starts the default source shard with an isolated temporary volume.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the port, database, or filesystem cannot provision the test fixture.
+    pub async fn start(db: &Db) -> Self {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind test source server to loopback");
+        let endpoint_url = format!(
+            "http://{}",
+            listener.local_addr().expect("loopback address")
+        );
+        let mut tx = db
+            .pool()
+            .begin()
+            .await
+            .expect("begin source shard registration");
+        let shard = PgStorageShards
+            .register_shard(
+                &mut tx,
+                NewStorageShard {
+                    kind: ShardKind::Src,
+                    name: "test-source",
+                    internal_url: &endpoint_url,
+                    external_url: &endpoint_url,
+                    default: ShardDefault::Promote,
+                },
+            )
+            .await
+            .expect("register default test source shard");
+        tx.commit().await.expect("commit source shard registration");
+
+        let temp = tempfile::tempdir().expect("create test source fixture directory");
+        let volume_path = temp.path().join("volume");
+        std::fs::create_dir(&volume_path).expect("create test source volume directory");
+        std::fs::write(temp.path().join(TOKEN_FILE), SERVICE_TOKEN).expect("write fixture token");
+        let volume = Volume::open(
+            &volume_path,
+            VolumeIdentity::new("src", shard.id),
+            VolumeOptions::default(),
+        )
+        .await
+        .expect("open test source volume");
+        let endpoint = PgShardCatalog::new(db.clone())
+            .endpoints()
+            .await
+            .expect("discover test source shard")
+            .into_iter()
+            .find(|endpoint| endpoint.id == ShardId(shard.id))
+            .expect("source endpoint is in the shard catalog");
+        let keyring = CapabilityKeyring::from_pem_entries(std::iter::empty::<(&str, &str)>())
+            .expect("empty keyring for service-only requests");
+        let auth = CallerAuthenticator::new(keyring, FixtureToken);
+        let state = SrcstoreState::new(volume, &endpoint, db.clone(), auth)
+            .expect("initialize test source shard");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router(state))
+                .await
+                .expect("serve source fixture");
+        });
+        Self {
+            server,
+            temp,
+            shard: shard.id,
+        }
+    }
+
+    /// Returns the persisted source shard ID.
+    pub fn shard_id(&self) -> i64 {
+        self.shard
+    }
+
+    /// Returns the projected token path for a storage client.
+    pub fn token_path(&self) -> PathBuf {
+        self.temp.path().join(TOKEN_FILE)
+    }
+}
+
+impl Drop for TestSrcstore {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+struct FixtureToken;
+
+impl ServiceTokenVerifier for FixtureToken {
+    fn verify<'a>(&'a self, bearer: &'a str) -> Verification<'a> {
+        Box::pin(async move {
+            if bearer == SERVICE_TOKEN {
+                Ok(())
+            } else {
+                Err(AuthError::InvalidToken)
+            }
+        })
+    }
+}

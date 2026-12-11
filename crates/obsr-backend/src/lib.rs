@@ -10,6 +10,7 @@ mod backend;
 mod build_results;
 mod download;
 mod logs;
+pub mod source;
 
 pub use backend::{Backend, BackendError, BackendErrorKind};
 pub use build_results::BuildResults;

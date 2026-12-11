@@ -1,0 +1,770 @@
+use std::io;
+use std::sync::LazyLock;
+
+use bytes::Bytes;
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
+use md5::{Digest as _, Md5 as Md5Hasher};
+use obsr_db::pool::Db;
+use obsr_db::source::prjconf::{PgProjectConfigs, ProjectConfigRepository, ProjectConfigRevision};
+use obsr_db::source::revisions::{
+    PgSources, PseudoEntry, RevisionSelector, SourceRepository, TreeEntry,
+};
+use obsr_model::types::{FileName, PackageName, ProjectName, Rev, RevSpec, SrcMd5, VRev};
+use obsr_model::xml::directory::{
+    DirectoryEntry, DirectoryItem, DirectoryRevision, DirectorySource, LinkInfo,
+};
+use obsr_model::xml::revision::Revision;
+use obsr_model::xml::{self, Directory, Link, RevisionList};
+use obsr_source::manifest::{EMPTY_SRCMD5, tree_digest};
+use obsr_storage_client::StorageClient;
+use obsr_storage_client::v1::{ContentRange as WireContentRange, ExpandRequest, SOURCE_MTIME};
+use reqwest::{Response, StatusCode, header};
+use sqlx::PgConnection;
+use tokio::sync::Semaphore;
+
+use super::{ByteRange, ContentRange, FileDownload, ReadOptions, SourceServiceError, metadata};
+
+const CONFIG: &str = "_config";
+const PROJECT_PACKAGE: &str = "_project";
+// This read only supplies linkinfo. Use the same input bound as srcstore's
+// expansion engine and bound concurrently buffered XML even for broken links.
+const MAX_LINK_BYTES: u64 = 64 * 1024 * 1024;
+const CONCURRENT_STATS: usize = 16;
+static LINK_READS: LazyLock<Semaphore> = LazyLock::new(|| {
+    Semaphore::new(std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
+});
+
+struct Tree {
+    package_id: i64,
+    digest: SrcMd5,
+    rev: Option<DirectoryRevision>,
+    vrev: Option<VRev>,
+    upload: bool,
+    files: Vec<TreeEntry>,
+}
+
+impl Tree {
+    async fn listing(
+        self,
+        storage: &StorageClient,
+        project: &ProjectName,
+        package: &PackageName,
+        linkinfo: Option<LinkInfo>,
+    ) -> Result<Directory, SourceServiceError> {
+        let stats = self.files.into_iter().filter_map(|entry| match entry {
+            TreeEntry::File {
+                name, md5, size, ..
+            } => Some(async move {
+                let headers = storage
+                    .head_source_blob(project, package, &md5, &name)
+                    .await?;
+                let mtime = headers
+                    .headers()
+                    .get(SOURCE_MTIME)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse().ok())
+                    .ok_or_else(|| {
+                        SourceServiceError::internal("source storage did not supply a valid mtime")
+                    })?;
+                Ok::<_, SourceServiceError>(DirectoryItem::Entry(DirectoryEntry {
+                    name: Some(name.into()),
+                    md5: Some(md5),
+                    size: Some(size),
+                    mtime: Some(mtime),
+                    ..DirectoryEntry::default()
+                }))
+            }),
+            _ => None,
+        });
+        let items = stream::iter(linkinfo.map(|info| Ok(DirectoryItem::LinkInfo(info))))
+            .chain(stream::iter(stats).buffered(CONCURRENT_STATS))
+            .try_collect()
+            .await?;
+        Ok(Directory {
+            name: Some(package.to_string()),
+            srcmd5: Some(if self.upload {
+                DirectorySource::Upload
+            } else {
+                DirectorySource::Digest(self.digest)
+            }),
+            rev: self.rev,
+            vrev: self.vrev,
+            items,
+            ..Directory::default()
+        })
+    }
+}
+
+enum Selection {
+    Head,
+    UploadOrHead,
+    Repository,
+    Number(Rev),
+    Digest(SrcMd5),
+}
+
+impl Selection {
+    fn parse(rev: Option<&RevSpec>) -> Result<Self, SourceServiceError> {
+        Ok(match rev.map(RevSpec::as_str) {
+            None | Some("upload") => Self::UploadOrHead,
+            Some("latest" | "build") => Self::Head,
+            Some("repository") => Self::Repository,
+            Some(value) if matches!(value.len(), 32 | 40) => {
+                Self::Digest(value.parse().map_err(SourceServiceError::internal)?)
+            }
+            Some(value) => Self::Number(Rev::new(
+                value
+                    .parse()
+                    .map_err(|_| SourceServiceError::unknown_revision())?,
+            )),
+        })
+    }
+}
+
+pub(super) async fn list_files(
+    db: &Db,
+    storage: &StorageClient,
+    project: &ProjectName,
+    package: &PackageName,
+    options: &ReadOptions,
+) -> Result<Directory, SourceServiceError> {
+    check_read_options(options)?;
+    if package.as_str() == PROJECT_PACKAGE {
+        return config_listing(db, project, package, options).await;
+    }
+    let tree = select(
+        db,
+        project,
+        package,
+        Selection::parse(options.rev.as_ref())?,
+    )
+    .await?;
+    let (tree, info) = resolve(db, storage, project, package, tree, options, Purpose::List).await?;
+    tree.listing(storage, project, package, info).await
+}
+
+pub(super) async fn committed_listing(
+    db: &Db,
+    storage: &StorageClient,
+    project: &ProjectName,
+    package: &PackageName,
+    revision: Option<Rev>,
+    digest: &SrcMd5,
+) -> Result<Directory, SourceServiceError> {
+    let selector = revision.map_or_else(|| Selection::Digest(digest.clone()), Selection::Number);
+    let mut tree = select(db, project, package, selector).await?;
+    if tree.digest != *digest {
+        return Err(SourceServiceError::unknown_revision());
+    }
+    if revision.is_none() {
+        tree.upload = true;
+        tree.rev = Some(wire_rev("upload"));
+    }
+    let (tree, info) = resolve(
+        db,
+        storage,
+        project,
+        package,
+        tree,
+        &ReadOptions::default(),
+        Purpose::List,
+    )
+    .await?;
+    tree.listing(storage, project, package, info).await
+}
+
+pub(super) async fn history(
+    db: &Db,
+    project_name: &ProjectName,
+    package: &PackageName,
+) -> Result<RevisionList, SourceServiceError> {
+    let mut conn = db.pool().acquire().await?;
+    let project = metadata::project(&mut conn, project_name).await?;
+    let revisions = if package.as_str() == PROJECT_PACKAGE {
+        PgProjectConfigs
+            .history(&mut conn, project.id)
+            .await?
+            .into_iter()
+            .map(|revision| {
+                let srcmd5 = config_digest(&revision);
+                Ok(Revision {
+                    rev: revision.rev,
+                    vrev: None,
+                    srcmd5,
+                    version: None,
+                    time: unix_time(revision.time.unix_timestamp())?,
+                    user: revision.user_login,
+                    comment: revision.comment,
+                    request_id: revision.request_id,
+                })
+            })
+            .collect::<Result<_, SourceServiceError>>()?
+    } else {
+        let package = metadata::package(&mut conn, project.id, package).await?;
+        PgSources
+            .history(&mut conn, package.id)
+            .await?
+            .into_iter()
+            .map(|revision| {
+                Ok(Revision {
+                    rev: revision.rev,
+                    vrev: revision.vrev,
+                    srcmd5: revision.srcmd5,
+                    version: revision.version,
+                    time: unix_time(revision.time.unix_timestamp())?,
+                    user: revision.user_login,
+                    comment: revision.comment,
+                    request_id: revision.request_id,
+                })
+            })
+            .collect::<Result<_, SourceServiceError>>()?
+    };
+    Ok(RevisionList { revisions })
+}
+
+pub(super) async fn open_file(
+    db: &Db,
+    storage: &StorageClient,
+    project: &ProjectName,
+    package: &PackageName,
+    name: &FileName,
+    options: &ReadOptions,
+    range: Option<ByteRange>,
+) -> Result<FileDownload, SourceServiceError> {
+    check_read_options(options)?;
+    if package.as_str() == PROJECT_PACKAGE {
+        return open_config(db, project, name, options, range).await;
+    }
+    let tree = select(
+        db,
+        project,
+        package,
+        Selection::parse(options.rev.as_ref())?,
+    )
+    .await?;
+    let (tree, _) = resolve(
+        db,
+        storage,
+        project,
+        package,
+        tree,
+        options,
+        Purpose::Download,
+    )
+    .await?;
+    let Some(TreeEntry::File {
+        md5, sha256, size, ..
+    }) = tree
+        .files
+        .into_iter()
+        .find(|entry| entry.name() == name.as_str())
+    else {
+        return Err(SourceServiceError::unknown_file(name));
+    };
+    let response = storage
+        .get_source_blob(project, package, &md5, name, range.map(ByteRange::wire))
+        .await?;
+    let (content_length, content_range) = blob_extent(&response, size)?;
+    Ok(FileDownload {
+        md5,
+        sha256: Some(sha256),
+        size,
+        content_length,
+        content_range,
+        body: Box::pin(
+            response
+                .bytes_stream()
+                .map_err(|error| io::Error::other(error.without_url())),
+        ),
+    })
+}
+
+fn check_read_options(options: &ReadOptions) -> Result<(), SourceServiceError> {
+    options.deferred.check()?;
+    if options.meta {
+        // The database stores only normalized current metadata, not BSRevision's .mrev trees.
+        return Err(SourceServiceError::unsupported(
+            "metadata source revisions (meta)",
+        ));
+    }
+    Ok(())
+}
+
+async fn select(
+    db: &Db,
+    project_name: &ProjectName,
+    package_name: &PackageName,
+    selector: Selection,
+) -> Result<Tree, SourceServiceError> {
+    // Read the pointer and corresponding immutable tree in the same snapshot.
+    let mut tx = db
+        .pool()
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let project = metadata::project(&mut tx, project_name).await?;
+    let package = metadata::package(&mut tx, project.id, package_name).await?;
+    let (digest, rev, vrev, upload) = match selector {
+        Selection::Repository => (empty_digest(), Some(wire_rev("repository")), None, false),
+        Selection::Number(rev) if rev.get() == 0 => (empty_digest(), None, None, false),
+        Selection::Digest(srcmd5) => {
+            let rev = wire_rev(srcmd5.as_str());
+            (srcmd5, Some(rev), None, false)
+        }
+        selector => {
+            if matches!(selector, Selection::UploadOrHead)
+                && let Some(srcmd5) = PgSources.get_upload(&mut tx, package.id).await?
+            {
+                (srcmd5, Some(wire_rev("upload")), None, true)
+            } else {
+                let selector = match selector {
+                    Selection::Number(rev) => RevisionSelector::Number(rev),
+                    _ => RevisionSelector::Latest,
+                };
+                match PgSources
+                    .get_revision(&mut tx, package.id, selector)
+                    .await?
+                {
+                    Some(revision) => {
+                        let rev = wire_rev(revision.rev.to_string());
+                        (revision.srcmd5, Some(rev), revision.vrev, false)
+                    }
+                    None if matches!(selector, RevisionSelector::Latest) => {
+                        (empty_digest(), None, None, false)
+                    }
+                    None => return Err(SourceServiceError::unknown_revision()),
+                }
+            }
+        }
+    };
+    let files = files(&mut tx, package.id, &digest).await?;
+    tx.commit().await?;
+    Ok(Tree {
+        package_id: package.id,
+        digest,
+        rev,
+        vrev,
+        upload,
+        files,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Purpose {
+    List,
+    Download,
+}
+
+async fn resolve(
+    db: &Db,
+    storage: &StorageClient,
+    project: &ProjectName,
+    package: &PackageName,
+    mut tree: Tree,
+    options: &ReadOptions,
+    purpose: Purpose,
+) -> Result<(Tree, Option<LinkInfo>), SourceServiceError> {
+    if let Some((target, local)) = expanded_origin(&tree.files) {
+        let checked = storage
+            .expand_package(
+                project,
+                package,
+                &ExpandRequest {
+                    srcmd5: tree.digest.clone(),
+                    linkrev: None,
+                },
+            )
+            .await?;
+        if let Some(error) = checked.error {
+            return Err(SourceServiceError::bad_link(error));
+        }
+        if checked.xsrcmd5 != tree.digest {
+            return Err(SourceServiceError::internal(
+                "source storage did not resolve the pinned expansion",
+            ));
+        }
+        if matches!(purpose, Purpose::Download) {
+            return Ok((tree, None));
+        }
+        let original = {
+            let mut conn = db.pool().acquire().await?;
+            files(&mut conn, tree.package_id, &local).await?
+        };
+        let link = read_link(storage, project, package, &original).await?;
+        let mut info = link_info(project, package, link);
+        info.srcmd5 = Some(DirectorySource::Digest(target));
+        info.lsrcmd5 = Some(local);
+        return Ok((tree, Some(info)));
+    }
+    if let [TreeEntry::File { name, .. }] = tree.files.as_slice()
+        && name.as_str() == "_linkerror"
+        && tree_digest(&tree.files) != tree.digest
+    {
+        // An error tree can be downloaded by digest, but an old diagnostic must not
+        // bypass the link target's current permissions. A resolved chain has hops
+        // even when applying a patch failed; a denied chain never reaches that stage.
+        let checked = storage
+            .expand_package(
+                project,
+                package,
+                &ExpandRequest {
+                    srcmd5: tree.digest.clone(),
+                    linkrev: None,
+                },
+            )
+            .await?;
+        if checked.hops.is_empty() {
+            return Err(checked.error.map_or_else(
+                || SourceServiceError::internal("cached link error has no resolved chain"),
+                SourceServiceError::bad_link,
+            ));
+        }
+        if checked.xsrcmd5 != tree.digest || checked.error.is_none() {
+            return Err(SourceServiceError::internal(
+                "source storage did not resolve the pinned diagnostic",
+            ));
+        }
+        return Ok((tree, None));
+    }
+    if !contains_link(&tree.files) || (matches!(purpose, Purpose::Download) && !options.expand) {
+        return Ok((tree, None));
+    }
+
+    let request = ExpandRequest {
+        srcmd5: tree.digest.clone(),
+        linkrev: options.linkrev.as_ref().map(ToString::to_string),
+    };
+    let expansion = match storage.expand_package(project, package, &request).await {
+        Ok(expansion) => expansion,
+        Err(error) => {
+            let error = SourceServiceError::from(error);
+            if !options.expand && error.code == "cross_shard_link_unsupported" {
+                let mut info = link_info(
+                    project,
+                    package,
+                    read_link(storage, project, package, &tree.files).await?,
+                );
+                info.error = Some(error.summary);
+                return Ok((tree, Some(info)));
+            }
+            return Err(error);
+        }
+    };
+    if let Some(error) = expansion.error {
+        if options.expand {
+            return Err(SourceServiceError::bad_link(error));
+        }
+        let mut info = link_info(
+            project,
+            package,
+            read_link(storage, project, package, &tree.files).await?,
+        );
+        info.error = Some(error);
+        if expansion.xsrcmd5 != tree.digest {
+            let mut conn = db.pool().acquire().await?;
+            if PgSources
+                .get_tree(&mut conn, tree.package_id, &expansion.xsrcmd5)
+                .await?
+                .is_some()
+            {
+                info.xsrcmd5 = Some(expansion.xsrcmd5);
+            }
+        }
+        return Ok((tree, Some(info)));
+    }
+    let mut info = if matches!(purpose, Purpose::List) {
+        link_info(
+            project,
+            package,
+            read_link(storage, project, package, &tree.files).await?,
+        )
+    } else {
+        LinkInfo::default()
+    };
+    // Read /LINK from the persisted result: for a multi-hop link it is the
+    // target's *expanded* digest, not its unexpanded revision's digest.
+    let expanded = {
+        let mut conn = db.pool().acquire().await?;
+        files(&mut conn, tree.package_id, &expansion.xsrcmd5).await?
+    };
+    let (target, local) = expanded_origin(&expanded).ok_or_else(|| {
+        SourceServiceError::internal("successful link expansion did not register /LINK and /LOCAL")
+    })?;
+    info.srcmd5 = Some(DirectorySource::Digest(target));
+    if options.expand {
+        tree.files = expanded;
+        tree.rev = Some(wire_rev(expansion.xsrcmd5.as_str()));
+        tree.digest = expansion.xsrcmd5;
+        tree.vrev = expansion.vrev;
+        tree.upload = false;
+        if matches!(purpose, Purpose::Download) {
+            return Ok((tree, None));
+        }
+        info.lsrcmd5 = Some(local);
+    } else {
+        info.xsrcmd5 = Some(expansion.xsrcmd5);
+    }
+    Ok((tree, Some(info)))
+}
+
+async fn files(
+    conn: &mut PgConnection,
+    package_id: i64,
+    digest: &SrcMd5,
+) -> Result<Vec<TreeEntry>, SourceServiceError> {
+    if digest.as_str() == EMPTY_SRCMD5 {
+        return Ok(Vec::new());
+    }
+    PgSources
+        .get_tree(conn, package_id, digest)
+        .await?
+        .ok_or_else(SourceServiceError::unknown_revision)
+}
+
+fn expanded_origin(files: &[TreeEntry]) -> Option<(SrcMd5, SrcMd5)> {
+    let mut target = None;
+    let mut local = None;
+    for entry in files {
+        match entry {
+            TreeEntry::Pseudo {
+                kind: PseudoEntry::Link,
+                md5,
+            } => target = Some(md5),
+            TreeEntry::Pseudo {
+                kind: PseudoEntry::Local,
+                md5,
+            } => local = Some(md5),
+            _ => {}
+        }
+    }
+    Some((target?.clone().into(), local?.clone().into()))
+}
+
+fn contains_link(files: &[TreeEntry]) -> bool {
+    files.iter().any(|entry| entry.name() == "_link")
+}
+
+async fn read_link(
+    storage: &StorageClient,
+    project: &ProjectName,
+    package: &PackageName,
+    files: &[TreeEntry],
+) -> Result<Option<Link>, SourceServiceError> {
+    let Some(TreeEntry::File {
+        name, md5, size, ..
+    }) = files.iter().find(|entry| entry.name() == "_link")
+    else {
+        return Ok(None);
+    };
+    if *size > MAX_LINK_BYTES {
+        return Ok(None);
+    }
+    let slot = LINK_READS
+        .acquire()
+        .await
+        .expect("link read limit is never closed");
+    let mut response = storage
+        .get_source_blob(project, package, md5, name, None)
+        .await?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| SourceServiceError::from(obsr_storage_client::ClientError::from(error)))?
+    {
+        if body.len() + chunk.len() > *size as usize {
+            return Err(SourceServiceError::internal(
+                "stored _link length exceeds its tree entry",
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        std::str::from_utf8(&body)
+            .ok()
+            .and_then(|xml| xml::from_str(xml).ok())
+    })
+    .await
+    .map_err(SourceServiceError::internal)
+}
+
+fn link_info(project: &ProjectName, package: &PackageName, link: Option<Link>) -> LinkInfo {
+    let Some(link) = link else {
+        return LinkInfo::default();
+    };
+    LinkInfo {
+        project: Some(link.project.unwrap_or_else(|| project.clone())),
+        package: link.package.or_else(|| package.as_str().parse().ok()),
+        rev: link.rev,
+        baserev: link.baserev,
+        missingok: link.missingok.map(|_| true),
+        ..LinkInfo::default()
+    }
+}
+
+fn blob_extent(
+    response: &Response,
+    size: u64,
+) -> Result<(u64, Option<ContentRange>), SourceServiceError> {
+    let length = response.content_length().ok_or_else(|| {
+        SourceServiceError::internal("source storage did not supply Content-Length")
+    })?;
+    if response.status() == StatusCode::PARTIAL_CONTENT {
+        let range = response
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<WireContentRange>().ok());
+        if matches!(range, Some(WireContentRange::Satisfied { start, end, complete_length })
+            if complete_length == size && end - start + 1 == length)
+        {
+            return Ok((length, range.map(ContentRange::from_wire)));
+        }
+    } else if length == size {
+        return Ok((length, None));
+    }
+    Err(SourceServiceError::internal(
+        "source storage length disagrees with selected tree",
+    ))
+}
+
+fn empty_digest() -> SrcMd5 {
+    EMPTY_SRCMD5.parse().expect("empty tree digest is valid")
+}
+
+fn wire_rev(value: impl AsRef<str>) -> DirectoryRevision {
+    DirectoryRevision::Revision(
+        value
+            .as_ref()
+            .parse()
+            .expect("selected revision spellings are valid"),
+    )
+}
+
+fn unix_time(timestamp: i64) -> Result<u64, SourceServiceError> {
+    u64::try_from(timestamp).map_err(SourceServiceError::internal)
+}
+
+async fn select_config(
+    db: &Db,
+    project: &ProjectName,
+    selector: &Selection,
+) -> Result<Option<ProjectConfigRevision>, SourceServiceError> {
+    if let Selection::Digest(digest) = selector {
+        let mut conn = db.pool().acquire().await?;
+        let project = metadata::project(&mut conn, project).await?;
+        if digest.as_str() == EMPTY_SRCMD5 {
+            return Ok(None);
+        }
+        return PgProjectConfigs
+            .history(&mut conn, project.id)
+            .await?
+            .into_iter()
+            .rev()
+            .find(|revision| config_digest(revision) == *digest)
+            .map(Some)
+            .ok_or_else(SourceServiceError::unknown_revision);
+    }
+    let rev = match selector {
+        Selection::Repository => Some(Rev::new(0)),
+        Selection::Number(rev) => Some(*rev),
+        _ => None,
+    };
+    let configuration = metadata::project_config(db, project, rev).await?;
+    if configuration.is_none() && rev.is_some_and(|rev| rev.get() > 0) {
+        return Err(SourceServiceError::unknown_revision());
+    }
+    Ok(configuration)
+}
+
+fn config_digest(revision: &ProjectConfigRevision) -> SrcMd5 {
+    if revision.content.is_empty() {
+        return empty_digest();
+    }
+    let mut hash = Md5Hasher::new();
+    hash.update(revision.md5.as_str());
+    hash.update(b"  _config\n");
+    format!("{:032x}", u128::from_be_bytes(hash.finalize().into()))
+        .try_into()
+        .expect("hex MD5 is a valid tree digest")
+}
+
+async fn config_listing(
+    db: &Db,
+    project: &ProjectName,
+    package: &PackageName,
+    options: &ReadOptions,
+) -> Result<Directory, SourceServiceError> {
+    let selector = Selection::parse(options.rev.as_ref())?;
+    let configuration = select_config(db, project, &selector).await?;
+    let rev = match selector {
+        Selection::Repository => Some(wire_rev("repository")),
+        Selection::Digest(digest) => Some(wire_rev(digest.as_str())),
+        _ => configuration
+            .as_ref()
+            .map(|revision| wire_rev(revision.rev.to_string())),
+    };
+    let srcmd5 = configuration
+        .as_ref()
+        .map_or_else(empty_digest, config_digest);
+    let items = match configuration {
+        Some(revision) if !revision.content.is_empty() => {
+            vec![DirectoryItem::Entry(DirectoryEntry {
+                name: Some(CONFIG.to_owned()),
+                md5: Some(revision.md5),
+                size: Some(revision.content.len() as u64),
+                mtime: Some(unix_time(revision.time.unix_timestamp())?),
+                ..DirectoryEntry::default()
+            })]
+        }
+        _ => Vec::new(),
+    };
+    Ok(Directory {
+        name: Some(package.to_string()),
+        srcmd5: Some(DirectorySource::Digest(srcmd5)),
+        rev,
+        items,
+        ..Directory::default()
+    })
+}
+
+async fn open_config(
+    db: &Db,
+    project: &ProjectName,
+    name: &FileName,
+    options: &ReadOptions,
+    range: Option<ByteRange>,
+) -> Result<FileDownload, SourceServiceError> {
+    let configuration =
+        select_config(db, project, &Selection::parse(options.rev.as_ref())?).await?;
+    let Some(configuration) =
+        configuration.filter(|revision| name.as_str() == CONFIG && !revision.content.is_empty())
+    else {
+        return Err(SourceServiceError::unknown_file(name));
+    };
+    let mut body = Bytes::from(configuration.content);
+    let size = body.len() as u64;
+    let content_range = if let Some(range) = range {
+        let (start, end) = range
+            .wire()
+            .resolve(size)
+            .map_err(|_| SourceServiceError::unsatisfied_range(size))?
+            .into_inner();
+        body = body.slice(start as usize..=end as usize);
+        Some(ContentRange::Satisfied {
+            start,
+            end,
+            complete_length: size,
+        })
+    } else {
+        None
+    };
+    Ok(FileDownload {
+        md5: configuration.md5,
+        sha256: None,
+        size,
+        content_length: body.len() as u64,
+        content_range,
+        body: Box::pin(stream::once(async { Ok(body) })),
+    })
+}

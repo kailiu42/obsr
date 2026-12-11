@@ -7,10 +7,13 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use futures_util::{TryStreamExt as _, stream};
 use obsr_model::types::{
-    Attempt, BuildOutcome, FileName, JobId, LeaseId, Md5, PackageName, ProjectName, Prpa, Sha256,
+    Attempt, BuildOutcome, FileName, JobId, LeaseId, Md5, PackageName, ProjectName, Prpa, Rev,
+    Sha256, SrcMd5, VRev,
 };
 use obsr_storage_client::v1::{
-    ByteRange, CommitFile, CommitRequest, CommitResponse, ContentRange, OBSR_FULL_GENERATION,
+    ByteRange, CommitEntry, CommitFile, CommitFiles, CommitRequest, CommitResponse, CommitTarget,
+    ContentRange, ExpandRequest, ExpandResponse, LinkHop, OBSR_FULL_GENERATION,
+    PackageCommitRequest, PackageCommitResponse,
 };
 use obsr_storage_client::{
     BlobInfo, CatalogFuture, ClientError, ProjectPlacement, ServiceToken, ShardCatalog,
@@ -28,6 +31,8 @@ const MD5: &str = "5d41402abc4b2a76b9719d911017c592";
 const SHA256: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 const PUT_PATH: &str = "/v1/src/home:alice/pkg/file";
 const READ_PATH: &str = "/v1/src/home:alice/pkg/5d41402abc4b2a76b9719d911017c592/file";
+const COMMIT_PATH: &str = "/v1/package/home:alice/pkg/commit";
+const EXPAND_PATH: &str = "/v1/package/home:alice/pkg/expand";
 
 #[tokio::test]
 async fn commit_can_return_unlisted_staged_files_beyond_the_normal_metadata_limit() {
@@ -199,10 +204,37 @@ impl Fixture {
             .await
     }
 
+    async fn commit(
+        &self,
+        request: &PackageCommitRequest,
+    ) -> Result<PackageCommitResponse, ClientError> {
+        self.client
+            .commit_package(&self.project, &self.package, request)
+            .await
+    }
+
+    async fn expand(&self, request: &ExpandRequest) -> Result<ExpandResponse, ClientError> {
+        self.client
+            .expand_package(&self.project, &self.package, request)
+            .await
+    }
+
     fn rotate_token(&self, new_value: &str) {
         let temp = self.dir.path().join("next");
         std::fs::write(&temp, new_value).expect("write replacement token");
         std::fs::rename(temp, self.dir.path().join("token")).expect("atomically replace token");
+    }
+}
+
+fn commit_request() -> PackageCommitRequest {
+    PackageCommitRequest {
+        files: CommitFiles::Full(Vec::new()),
+        target: CommitTarget::Revision,
+        validate: false,
+        user: "alice".parse().expect("login"),
+        comment: None,
+        request_id: None,
+        expected_rev: None,
     }
 }
 
@@ -474,4 +506,294 @@ async fn shard_info_checks_the_reported_shard_identity() {
         Err(ClientError::ShardIdentityMismatch)
     ));
     assert_eq!(fixture.catalog.placement_reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn commit_posts_typed_changes_and_decodes_missing_file_negotiation() {
+    let server = MockServer::start().await;
+    let fixture = Fixture::new([vec![endpoint(1, &server.uri())]]);
+    let request = PackageCommitRequest {
+        files: CommitFiles::Delta {
+            put: vec![CommitEntry {
+                name: fixture.name.clone(),
+                md5: fixture.md5.clone(),
+                hash: Some(format!("sha256:{SHA256}")),
+            }],
+            delete: vec!["_link".parse().expect("link filename")],
+        },
+        validate: true,
+        comment: Some("update sources".to_owned()),
+        request_id: Some(10),
+        expected_rev: Some(Rev::new(3)),
+        ..commit_request()
+    };
+    Mock::given(method("POST"))
+        .and(path(COMMIT_PATH))
+        .and(header("authorization", "Bearer first-token"))
+        .and(header("content-type", "application/json"))
+        .and(body_json(json!({
+            "files": { "delta": {
+                "put": [{ "name": "file", "md5": MD5, "hash": format!("sha256:{SHA256}") }],
+                "delete": ["_link"]
+            }},
+            "target": "revision",
+            "validate": true,
+            "user": "alice",
+            "comment": "update sources",
+            "request_id": 10,
+            "expected_rev": 3
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "missing",
+            "entries": [{ "name": "file", "md5": MD5, "hash": "new" }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    assert_eq!(
+        fixture
+            .commit(&request)
+            .await
+            .expect("negotiate missing files"),
+        PackageCommitResponse::Missing {
+            entries: vec![CommitEntry {
+                name: fixture.name,
+                md5: fixture.md5,
+                hash: Some("new".to_owned()),
+            }]
+        }
+    );
+}
+
+#[tokio::test]
+async fn expansion_preserves_the_endpoint_prefix_and_returns_link_metadata() {
+    const XMD5: &str = "d41d8cd98f00b204e9800998ecf8427e";
+    let server = MockServer::start().await;
+    let fixture = Fixture::new([vec![endpoint(1, &format!("{}/storage/", server.uri()))]]);
+    fixture.rotate_token("rotated-token\n");
+    Mock::given(method("POST"))
+        .and(path(format!("/storage{EXPAND_PATH}")))
+        .and(header("authorization", "Bearer rotated-token"))
+        .and(header("content-type", "application/json"))
+        .and(body_json(json!({ "srcmd5": MD5, "linkrev": "base" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "xsrcmd5": XMD5,
+            "vrev": "3.2",
+            "verifymd5": MD5,
+            "hops": [{
+                "project": "upstream",
+                "package": "base",
+                "rev": 3,
+                "srcmd5": MD5,
+                "baserev": MD5,
+                "missingok": true
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let srcmd5: SrcMd5 = MD5.parse().expect("source digest");
+    assert_eq!(
+        fixture
+            .expand(&ExpandRequest {
+                srcmd5: srcmd5.clone(),
+                linkrev: Some("base".to_owned()),
+            })
+            .await
+            .expect("expanded package"),
+        ExpandResponse {
+            xsrcmd5: XMD5.parse().expect("expanded digest"),
+            vrev: Some(VRev::from("3.2")),
+            verifymd5: Some(srcmd5.clone()),
+            hops: vec![LinkHop {
+                project: "upstream".parse().expect("target project"),
+                package: "base".parse().expect("target package"),
+                rev: Some(Rev::new(3)),
+                srcmd5: srcmd5.clone(),
+                baserev: Some(srcmd5),
+                missingok: true,
+            }],
+            error: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn commit_does_not_retry_connection_errors() {
+    let server = MockServer::start().await;
+    let (_socket, stale) = unlistening_socket();
+    let fixture = Fixture::new([vec![endpoint(1, &stale)], vec![endpoint(1, &server.uri())]]);
+    assert!(matches!(
+        fixture.commit(&commit_request()).await,
+        Err(ClientError::Transport(_))
+    ));
+    assert_eq!(fixture.catalog.endpoint_reads.load(Ordering::SeqCst), 1);
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn misdirected_commit_invalidates_both_caches_without_replaying() {
+    let old_shard = MockServer::start().await;
+    let new_shard = MockServer::start().await;
+    let fixture = Fixture::new([
+        vec![endpoint(1, &old_shard.uri())],
+        vec![endpoint(2, &new_shard.uri())],
+    ]);
+    Mock::given(method("POST"))
+        .and(path(COMMIT_PATH))
+        .respond_with(ResponseTemplate::new(421))
+        .expect(1)
+        .mount(&old_shard)
+        .await;
+    let request = PackageCommitRequest {
+        files: CommitFiles::DeleteUpload,
+        target: CommitTarget::Upload,
+        ..commit_request()
+    };
+    assert!(matches!(
+        fixture.commit(&request).await,
+        Err(ClientError::Misdirected)
+    ));
+    assert_eq!(fixture.catalog.endpoint_reads.load(Ordering::SeqCst), 1);
+
+    fixture.catalog.source.store(2, Ordering::SeqCst);
+    Mock::given(method("POST"))
+        .and(path(COMMIT_PATH))
+        .and(body_json(json!({
+            "files": "delete_upload",
+            "target": "upload",
+            "validate": false,
+            "user": "alice"
+        })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "status": "upload_deleted" })),
+        )
+        .expect(1)
+        .mount(&new_shard)
+        .await;
+    assert_eq!(
+        fixture
+            .commit(&request)
+            .await
+            .expect("explicit resubmission"),
+        PackageCommitResponse::UploadDeleted
+    );
+    assert_eq!(fixture.catalog.endpoint_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.catalog.placement_reads.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn package_json_limits_apply_to_requests_and_success_responses() {
+    const LIMIT: usize = 4 * 1024 * 1024;
+    let server = MockServer::start().await;
+    let fixture = Fixture::new([vec![endpoint(1, &server.uri())]]);
+    let mut request = PackageCommitRequest {
+        comment: Some(String::new()),
+        ..commit_request()
+    };
+    let overhead = serde_json::to_vec(&request).expect("commit JSON").len();
+    request.comment = Some("x".repeat(LIMIT + 1 - overhead));
+    assert!(matches!(
+        fixture.commit(&request).await,
+        Err(ClientError::RequestTooLarge)
+    ));
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .is_empty()
+    );
+
+    request
+        .comment
+        .as_mut()
+        .expect("large comment")
+        .truncate(LIMIT - overhead);
+    let mut response =
+        serde_json::to_vec(&json!({ "status": "committed", "revision": 4, "srcmd5": MD5 }))
+            .expect("commit response");
+    response.resize(LIMIT, b' ');
+    Mock::given(method("POST"))
+        .and(path(COMMIT_PATH))
+        .and(|request: &wiremock::Request| request.body.len() == LIMIT)
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(response))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(
+        fixture.commit(&request).await.expect("JSON at the limit"),
+        PackageCommitResponse::Committed {
+            revision: Some(Rev::new(4)),
+            srcmd5: MD5.parse().expect("source digest")
+        }
+    );
+
+    let mut response =
+        serde_json::to_vec(&json!({ "xsrcmd5": MD5, "hops": [] })).expect("expansion response");
+    response.resize(LIMIT + 1, b' ');
+    Mock::given(method("POST"))
+        .and(path(EXPAND_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(response))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        fixture
+            .expand(&ExpandRequest {
+                srcmd5: MD5.parse().expect("source digest"),
+                linkrev: None,
+            })
+            .await,
+        Err(ClientError::MetadataTooLarge)
+    ));
+}
+
+#[tokio::test]
+async fn package_error_and_blob_metadata_keep_the_small_json_limit() {
+    let server = MockServer::start().await;
+    let fixture = Fixture::new([vec![endpoint(1, &server.uri())]]);
+    let mut blob_info = serde_json::to_vec(&json!({ "md5": MD5, "sha256": SHA256, "size": 5 }))
+        .expect("blob metadata");
+    blob_info.resize(8 * 1024 + 1, b' ');
+    Mock::given(method("PUT"))
+        .and(path(PUT_PATH))
+        .respond_with(ResponseTemplate::new(201).set_body_bytes(blob_info))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        fixture.put(None).await,
+        Err(ClientError::MetadataTooLarge)
+    ));
+
+    Mock::given(method("POST"))
+        .and(path(COMMIT_PATH))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "error": "stale_revision",
+            "message": "x".repeat(8 * 1024)
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = fixture
+        .commit(&commit_request())
+        .await
+        .expect_err("stale revision");
+    let ClientError::Http(error) = error else {
+        panic!("expected a conflict, got {error:?}");
+    };
+    assert_eq!(error.status(), StatusCode::CONFLICT);
+    assert!(
+        error.body().is_none(),
+        "oversized error body must be ignored"
+    );
 }
