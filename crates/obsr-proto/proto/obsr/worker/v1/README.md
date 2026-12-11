@@ -1,0 +1,247 @@
+# Worker protocol v1
+
+`obsr.worker.v1.WorkerGateway` is the dispatcher–worker control protocol.
+Workers initiate every connection; dispatchers never dial workers. Control and
+live logs use gRPC over HTTP/2 with TLS. Input files and staged results go
+directly over HTTPS to storage, using the worker-facing subset of
+`obsr.storage.v1` defined here.
+
+P0 provides the schemas, generated Rust client and server interfaces
+(`obsr_proto::worker::v1`), the capability library and shared HTTP validation
+and constants. It does not provide running services. The dispatcher (OBSR-20),
+worker (OBSR-23), and storage services (OBSR-10, OBSR-17, OBSR-18) implement and
+enforce the behaviors below. In particular, the crate does not configure TLS,
+authenticate OIDC, look up leases, or read or write storage.
+
+## Versioning
+
+- Within v1, only add fields, messages, enum values, `oneof` branches, or RPCs.
+  Do not renumber, rename, retype, or reinterpret existing fields. If a field
+  is removed in an incompatible version, reserve both its number and its name;
+  reservation does not make removal compatible with v1. Buf lint, format, and
+  `FILE` breaking checks guard the protobuf definitions in CI.
+- Introduce breaking changes in `obsr.worker.v2` under `obsr/worker/v2/`.
+  Serve v1 and v2 in parallel during migration. The worker-facing HTTP
+  contract is versioned with the worker protocol.
+- Receivers tolerate unknown fields, unknown enum values (handle as
+  `UNSPECIFIED`), and unknown `oneof` branches. Record and ignore unknown
+  content rather than fail or disconnect solely because it is unknown. This
+  does not make required understood messages, such as `Hello`, optional. Do
+  not log raw messages or credentials when reporting unknown content.
+- Within v1, `Hello.protocol_revision` advertises the worker's revision;
+  `Welcome.protocol_revision` selects a mutually supported revision. Revisions
+  increase monotonically. Send or depend on newer behavior only when the
+  negotiated revision supports it.
+
+## Session and leases
+
+`Session` is a bidirectional stream of `SessionRequest` and
+`SessionResponse` envelopes, each carrying a `oneof`. Configure both peers'
+send and receive message limits to **16 MiB**: expanded build configurations
+and dependency lists can make an assignment several MiB.
+
+1. **Connect.** `Hello` must be the first worker message. It identifies the
+   worker and pool, advertises host/build architectures, hardware (CPU flags,
+   processors, jobs, memory/swap/disk in bytes, native-only), sandbox, host
+   labels, Linux version/flavor, worker version, revision, and slot count. When
+   reconnecting, it lists outstanding `(job_id, attempt, lease_id)` tuples in
+   `resume`. A successful handshake returns `Welcome` with the session ID,
+   selected revision, and heartbeat interval in seconds. `UpgradeRequired`
+   gives a minimum worker version and reason if an upgrade is required.
+2. **Advertise capacity.** An active worker sends `Ready` with its free slots;
+   the dispatcher assigns work in response to available capacity. `Heartbeat`
+   reports each slot as idle or busy and identifies its job and attempt if
+   busy. Heartbeats are liveness reports, not completion or lease authority.
+3. **Assign and start.** `AssignJob` carries the job ID, attempt, lease ID and
+   expiry, job name, buildinfo, and capability token. `buildinfo` is bytes of
+   OBS-compatible `<buildinfo>` XML, including expanded project configuration;
+   the worker parses it using the `obsr-model` DTO. `JobStarted` reports the
+   slot selected for that assignment. The job ID is a nonzero `uint64`; the
+   `uint32` attempt starts at 1. Lease IDs are `uint64` generation identifiers:
+   the dispatcher issues a new generation on initial assignment and when
+   transferring an attempt to a reconnected session. Absolute timestamps in
+   the schema are `uint64` Unix seconds.
+4. **Run and renew.** The worker resolves and downloads inputs and streams logs
+   separately from `Session`. A `LeaseRenewed` carries the job, attempt, lease,
+   new expiry, and a fresh capability token. Replace the previous token for
+   new requests. On reconnect, a resume entry is a request, not a grant:
+   resume only attempts the dispatcher confirms as still owned, and use the
+   lease and token returned for the new session. If an attempt or lease has
+   been superseded, stop the old assignment; do not submit its result.
+5. **Finish.** Stage output files and call `CommitResult`; it is authoritative
+   for result submission. `JobFinished` reports the outcome and whether it
+   was committed, and releases the slot. It does not commit a result.
+
+Session reports apply only to the sending session's current assignments.
+PostgreSQL is the authority for current attempts and lease generations;
+session routing and heartbeat state are not substitutes for it. An expired
+attempt can be requeued by the backend, fencing out the old assignment.
+
+`CancelJob` and `Sysrq` target a specific job and attempt. `Sysrq` requests the
+indicated diagnostic action. `Drain` stops new assignments without cancelling
+in-flight work. `CancelJob` has three modes:
+
+| Mode | Worker behavior |
+| --- | --- |
+| `KILL` | Stop the build, upload the log, and submit `FAILED`. |
+| `DISCARD` | Stop the build and discard the result without committing it. |
+| `BADHOST` | Stop the build and submit `BADHOST` with only the log; the backend requeues the job. |
+
+The result outcomes mirror OBS `putjob`: `SUCCEEDED`, `FAILED`, `UNCHANGED`
+(the build output did not change), `BADHOST`, and `GENBUILDREQS` (generated
+build requirements changed).
+
+## Job RPCs
+
+| RPC | Semantics |
+| --- | --- |
+| `StreamLog` | Separate client stream of `(job_id, attempt, offset, data)` chunks for one attempt. Offsets count bytes. Deduplicate retried bytes by offset and return `received_offset`, the next byte position accepted for resume. The log uploaded with the result, not this live stream, is the archive. |
+| `ResolveInputs` | Returns one entry per source file (name, MD5, SHA-256, size, URL) and per dependency binary (project, repository, arch, package, name, filename, header MD5, SHA-256, size, URL). The worker caches by SHA-256. Storage URL layouts are opaque to the worker. |
+| `BeginUpload` | Returns the attempt's staging URL, `max_chunk_bytes`, and `expires_at`. Retries for the same attempt return the same staging location. |
+| `CommitResult` | Submits the job, attempt, lease, outcome, and manifest entries with name, size, SHA-256, and MD5. Repostore checks the staged bytes against the manifest before acceptance. The operation is idempotent by `(job_id, attempt)`. |
+
+On commit, `ACCEPTED` means the result was accepted, `ALREADY_COMMITTED`
+means it had already been accepted (not replaced), and `MISMATCH` identifies
+files that did not match staging in `mismatched`. `MISMATCH` does not commit a
+result. Digest strings use lowercase hex.
+
+| gRPC status | Meaning |
+| --- | --- |
+| `UNAUTHENTICATED` | Missing or invalid OIDC access token. |
+| `PERMISSION_DENIED` | Missing, invalid, or mismatched job capability. |
+| `FAILED_PRECONDITION` | Attempt or lease was superseded; discard the old assignment. |
+| `INVALID_ARGUMENT` | Malformed or invalid request. |
+| `UNAVAILABLE` | Transient failure; retry using the operation's offset or idempotency semantics. |
+
+## Authentication and fencing
+
+Use TLS with server identity verification; deployments may also require mTLS.
+Obtain the OIDC access token using the worker pool's client credentials, with
+the `obsr-worker` role. All RPCs carry
+`authorization: Bearer <OIDC access token>`; validate it when accepting the
+RPC, not on every message of an open stream. Bound connection lifetime and
+reconnect with a fresh token. The four job RPCs additionally carry the
+capability in `obsr-capability` metadata
+(`obsr_proto::capability::CAPABILITY_METADATA_KEY`).
+
+Validate the capability against the authenticated worker and request job and
+attempt. The capability's lease is the caller's claimed generation;
+`CommitResult.lease_id` must also match it. A valid signed capability proves
+scope and the claimed tuple, **not** that the tuple is still current. Use
+authoritative lease state for fencing on every dispatcher replica. Applying
+an ownership-sensitive effect, especially accepting a result, must be
+conditional on the current `(job_id, attempt, lease_id)`; a stale lease cannot
+win a race between validation and acceptance.
+
+HTTP uploads are scoped to `incoming/<job>/<attempt>/`, not a separate
+directory per lease generation. Staging a file never makes it a result.
+A token may remain valid for its scoped reads and staging after cancellation
+or lease replacement, until its time window closes. Repostore must keep
+staging isolated from accepted results and ensure verified bytes cannot be
+changed by a concurrent or late PATCH before promotion. Only the fenced
+commit can make them authoritative. Storage services enforce staging quotas
+and collect abandoned uploads.
+
+Treat both credentials as secrets: never log them, put them in URLs, or pass
+them into the build environment. Send the OIDC access token only to the trusted
+dispatcher and the capability only to that dispatcher and the trusted OBSR
+storage endpoints. Check returned URLs against configured trusted HTTPS
+origins before attaching credentials. Never forward credentials to redirected
+targets outside the trusted endpoints, across origins, or to cleartext. An
+opaque URL path is not a trust decision.
+
+### Capability token
+
+The format is `obsrcap.v1.<kid>.<claims>.<sig>`. `kid` is a nonempty ASCII key
+identifier using letters, digits, `_`, and `-`. `claims` is the protobuf
+encoding of `obsr.worker.v1.CapabilityClaims`, encoded as unpadded base64url.
+`sig` is the unpadded base64url Ed25519 signature of the ASCII prefix
+`obsrcap.v1.<kid>.<claims>`. Verify strictly with the key selected by `kid`
+before parsing claims.
+
+- Claims bind the job ID, attempt, lease ID, worker ID, issued-at time, and
+  expiry (`not_after`). `SourceGrant` grants a read at an exact
+  `(project, package, srcmd5)` tuple. `BinaryGrant` grants a read at an exact
+  `(project, repository, arch)` tuple. The job and attempt imply permission to
+  write only that attempt's incoming area.
+- Claims may only grant permissions. A restriction that a v1 verifier does
+  not understand would be ignored by protobuf decoding and could admit a
+  request that must be denied. Such a change requires `obsrcap.v2`.
+- The library limits tokens to 8 KiB, lifetime to 24 hours, and the combined
+  number of grants to 256. The default clock-skew tolerance is 30 seconds in
+  either direction; synchronize participating clocks. Issue short-lived
+  tokens tied to the lease, with `not_after` about 60 seconds after the lease
+  expiry, rather than treating the maximum lifetime as a default.
+- Only the dispatcher holds the Ed25519 private key (PKCS#8 PEM, deployed as
+  a Kubernetes Secret). Dispatcher and storage verifiers hold a public keyring.
+  To rotate, distribute the new public key first, switch signing to the new
+  `kid`, and retain the old public key through the last possible old-token
+  expiry, including clock skew.
+- `obsr_proto::capability` signs and verifies tokens without I/O. A
+  `VerifiedCapability` can check a job or lease tuple and authorize a
+  `StorageAccess`; it does not check server-side lease state. Workers treat
+  tokens as opaque.
+
+## Storage HTTP subset
+
+Send `Authorization: Bearer <capability token>` on every worker storage
+request. A missing or invalid capability returns `401` with
+`WWW-Authenticate: Bearer error="invalid_token"`; a valid capability outside
+the requested resource's grant returns `403`. Check at request start; expiry
+alone does not interrupt an already authorized stream. Subsequent requests
+need a valid token.
+
+### Download
+
+Fetch inputs only from the trusted URLs returned by `ResolveInputs`, one
+file per `GET` (not a cpio archive). Servers support a single byte `Range`,
+returning `206` and `Content-Range`, and supply a strong `ETag`. Compare the
+validator when resuming; do not combine bytes from different representations.
+A full response carries `Repr-Digest: sha-256=:…:` ([RFC 9530][digest]),
+with the raw SHA-256 bytes encoded in standard base64 inside the colons.
+Always check the assembled file against the manifest's SHA-256 before using
+or caching it, even if the transfer included a digest header.
+
+### Resumable upload
+
+1. Call `BeginUpload` to get the staging `upload_url`, upload expiry, and
+   chunk limit. Append a validated result name as path segments to that URL
+   without changing its scheme or authority; do not resolve the name as a
+   relative URL reference.
+2. `HEAD <upload_url>/<name>` returns the current `Upload-Offset` as a
+   nonnegative decimal byte count for an existing file. An authenticated
+   and authorized `404` for an absent file means the initial offset is zero.
+3. `PATCH <upload_url>/<name>` sends `Upload-Offset: n`,
+   `Content-Type: application/offset+octet-stream`, and a body no larger
+   than `max_chunk_bytes`. Storage appends only at the current offset, as
+   one conditional operation. Success is `204` with the new `Upload-Offset`;
+   an offset mismatch is `409` with the current `Upload-Offset` and no
+   append. After a lost response, use `HEAD` to find the next byte, rather
+   than assuming the previous chunk did or did not land. An empty initial
+   chunk at offset zero can stage a zero-length file.
+4. After all files are staged, call `CommitResult`. Repostore compares
+   the manifest sizes and digests to the actual bytes. A successful
+   `PATCH` is not a successful commit.
+
+This is a small HEAD/PATCH protocol, not tus. Shared HTTP constants and
+`validate_result_name` live in `obsr_proto::dataplane`.
+
+### Result names
+
+Use a nonempty relative path of `/`-separated segments. Every segment contains
+only ASCII characters in `[A-Za-z0-9._+~@:-]`, is at most 255 bytes, and is
+neither `.` nor `..`. Reject empty segments (including leading, trailing or
+repeated `/`) and paths longer than 1024 bytes including separators. Validate
+the logical name for both uploads and manifests. Do not let URL decoding or
+filesystem resolution bypass the same segment boundaries, and do not follow
+symlinks out of staging; lexical validation alone does not confine file access.
+
+The alphabet admits OBS result names such as `logfile`, `meta`, `rpmlint.log`,
+`_statistics`, `_buildenv`, `_ccache.tar`, `_generated_buildreqs`,
+`_slsa_provenance.json`, and `.kiwitree` from the upstream
+[worker result writer][worker]. That worker also forwards build-tool-generated
+basenames; v1 intentionally applies its own path restrictions rather than
+accepting arbitrary legacy archive entries.
+
+[digest]: https://www.rfc-editor.org/rfc/rfc9530.html
+[worker]: https://github.com/openSUSE/open-build-service/blob/d0db5019b2/src/backend/bs_worker#L4999-L5234

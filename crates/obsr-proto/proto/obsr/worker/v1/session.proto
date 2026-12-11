@@ -1,0 +1,181 @@
+syntax = "proto3";
+
+package obsr.worker.v1;
+
+message SessionRequest {
+  oneof message {
+    Hello hello = 1;
+    Heartbeat heartbeat = 2;
+    Ready ready = 3;
+    JobStarted job_started = 4;
+    JobFinished job_finished = 5;
+  }
+}
+
+message SessionResponse {
+  oneof message {
+    Welcome welcome = 1;
+    AssignJob assign_job = 2;
+    LeaseRenewed lease_renewed = 3;
+    CancelJob cancel_job = 4;
+    Sysrq sysrq = 5;
+    Drain drain = 6;
+    UpgradeRequired upgrade_required = 7;
+  }
+}
+
+// The first message on each worker stream.
+message Hello {
+  string worker_id = 1;
+  string pool = 2;
+  string hostarch = 3;
+  repeated string buildarch = 4;
+  Hardware hardware = 5;
+  string sandbox = 6;
+  repeated string hostlabels = 7;
+  Linux linux = 8;
+  string worker_version = 9;
+  uint32 protocol_revision = 10;
+  uint32 slots = 11;
+  // Outstanding assignments the worker wishes to resume, not proof of ownership.
+  repeated ResumeJob resume = 12;
+}
+
+message Hardware {
+  repeated string cpu_flags = 1;
+  uint32 processors = 2;
+  uint32 jobs = 3;
+  // Capacity in bytes.
+  uint64 memory = 4;
+  uint64 swap = 5;
+  uint64 disk = 6;
+  bool nativeonly = 7;
+}
+
+message Linux {
+  string version = 1;
+  string flavor = 2;
+}
+
+message ResumeJob {
+  uint64 job_id = 1;
+  // Attempt numbering starts at 1.
+  uint32 attempt = 2;
+  // The previous assignment generation. A successful reassignment to a new
+  // session gets a new generation and a new capability.
+  uint64 lease_id = 3;
+}
+
+// Reports state for this session. Only the current owner of an assignment may
+// use its reports to renew a lease.
+message Heartbeat {
+  repeated SlotStatus slots = 1;
+}
+
+message SlotStatus {
+  // Zero-based worker-local slot index.
+  uint32 slot = 1;
+  SlotState state = 2;
+  // Both identifiers are nonzero on busy slots and zero on idle slots.
+  uint64 job_id = 3;
+  uint32 attempt = 4;
+}
+
+enum SlotState {
+  SLOT_STATE_UNSPECIFIED = 0;
+  SLOT_STATE_IDLE = 1;
+  // The slot is occupied from assignment through result handling.
+  SLOT_STATE_BUSY = 2;
+}
+
+message Ready {
+  uint32 free_slots = 1;
+}
+
+// Reports that this session started its assigned job in the indicated slot.
+message JobStarted {
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+  uint32 slot = 3;
+}
+
+// Releases the slot for this session's assignment; does not commit a result.
+message JobFinished {
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+  JobOutcome outcome = 3;
+  // Reports whether CommitResult already accepted the result.
+  bool committed = 4;
+}
+
+enum JobOutcome {
+  JOB_OUTCOME_UNSPECIFIED = 0;
+  JOB_OUTCOME_SUCCEEDED = 1;
+  JOB_OUTCOME_FAILED = 2;
+  JOB_OUTCOME_UNCHANGED = 3;
+  JOB_OUTCOME_BADHOST = 4;
+  JOB_OUTCOME_GENBUILDREQS = 5;
+}
+
+message Welcome {
+  string session_id = 1;
+  // The protocol revision negotiated for this session.
+  uint32 protocol_revision = 2;
+  // Interval in seconds.
+  uint32 heartbeat_interval = 3;
+}
+
+message AssignJob {
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+  // The current assignment generation for this attempt.
+  uint64 lease_id = 3;
+  // Unix seconds.
+  uint64 lease_expires_at = 4;
+  string job_name = 5;
+  // OBS buildinfo XML, including the expanded project configuration.
+  bytes buildinfo = 6;
+  // Opaque bearer credential. Do not log.
+  string capability_token = 7;
+}
+
+message LeaseRenewed {
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+  uint64 lease_id = 3;
+  // Unix seconds.
+  uint64 lease_expires_at = 4;
+  // Replaces the previous bearer credential for subsequent operations. Do not log.
+  string capability_token = 5;
+}
+
+message CancelJob {
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+  CancelMode mode = 3;
+}
+
+enum CancelMode {
+  CANCEL_MODE_UNSPECIFIED = 0;
+  // Upload logs and commit a FAILED result.
+  CANCEL_MODE_KILL = 1;
+  // Stop without committing a result.
+  CANCEL_MODE_DISCARD = 2;
+  // Commit only logs with a BADHOST result; the job is requeued.
+  CANCEL_MODE_BADHOST = 3;
+}
+
+message Sysrq {
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+  string key = 3;
+}
+
+message Drain {
+  string reason = 1;
+}
+
+message UpgradeRequired {
+  string minimum_worker_version = 1;
+  string message = 2;
+}

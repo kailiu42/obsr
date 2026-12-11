@@ -1,0 +1,114 @@
+syntax = "proto3";
+
+package obsr.worker.v1;
+
+import "obsr/worker/v1/session.proto";
+
+// The worker initiates all RPCs and presents its OIDC access token as Bearer
+// authorization metadata. All RPCs except Session also need obsr-capability
+// metadata matching the authenticated worker and the requested job attempt.
+service WorkerGateway {
+  rpc Session(stream SessionRequest) returns (stream SessionResponse);
+  rpc StreamLog(stream StreamLogRequest) returns (StreamLogResponse);
+  rpc ResolveInputs(ResolveInputsRequest) returns (ResolveInputsResponse);
+  rpc BeginUpload(BeginUploadRequest) returns (BeginUploadResponse);
+  rpc CommitResult(CommitResultRequest) returns (CommitResultResponse);
+}
+
+// Every chunk on the stream must refer to the same job and attempt.
+message StreamLogRequest {
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+  // Zero-based byte offset in the attempt's log; retransmissions are deduplicated.
+  uint64 offset = 3;
+  bytes data = 4;
+}
+
+message StreamLogResponse {
+  // The next byte offset after the contiguous log data received.
+  uint64 received_offset = 1;
+}
+
+message ResolveInputsRequest {
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+}
+
+message ResolveInputsResponse {
+  repeated SourceInput sources = 1;
+  repeated BinaryInput binaries = 2;
+}
+
+message SourceInput {
+  string name = 1;
+  // Digests are lowercase hexadecimal.
+  string md5 = 2;
+  string sha256 = 3;
+  uint64 size = 4;
+  // An opaque download URL. Workers must not infer the storage path layout.
+  string url = 5;
+}
+
+message BinaryInput {
+  string project = 1;
+  string repository = 2;
+  string arch = 3;
+  string package = 4;
+  string name = 5;
+  string filename = 6;
+  // Digests are lowercase hexadecimal.
+  string hdrmd5 = 7;
+  string sha256 = 8;
+  uint64 size = 9;
+  // An opaque download URL. Workers must not infer the storage path layout.
+  string url = 10;
+}
+
+// Repeating this request returns the same staging location for the attempt.
+// This does not publish results or consume the lease.
+message BeginUploadRequest {
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+}
+
+message BeginUploadResponse {
+  string upload_url = 1;
+  uint32 max_chunk_bytes = 2;
+  // Unix seconds.
+  uint64 expires_at = 3;
+}
+
+// The result publication operation. The server must atomically fence it
+// against the current attempt and lease; a valid capability alone is not
+// enough. A superseded attempt or lease fails with FAILED_PRECONDITION.
+message CommitResultRequest {
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+  // Must match both the signed capability and the authoritative lease.
+  uint64 lease_id = 3;
+  JobOutcome outcome = 4;
+  repeated ResultFile files = 5;
+}
+
+message ResultFile {
+  // Path relative to the upload location.
+  string name = 1;
+  uint64 size = 2;
+  // Digests are lowercase hexadecimal.
+  string sha256 = 3;
+  string md5 = 4;
+}
+
+message CommitResultResponse {
+  CommitResultStatus status = 1;
+  // Paths of files whose staged contents do not match the manifest.
+  repeated string mismatched = 2;
+}
+
+enum CommitResultStatus {
+  COMMIT_RESULT_STATUS_UNSPECIFIED = 0;
+  COMMIT_RESULT_STATUS_ACCEPTED = 1;
+  // The same result was already committed for this job attempt.
+  COMMIT_RESULT_STATUS_ALREADY_COMMITTED = 2;
+  COMMIT_RESULT_STATUS_MISMATCH = 3;
+}

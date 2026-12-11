@@ -105,6 +105,36 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo xtask check-arch
 
+  proto:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
+        with:
+          setup_only: true
+          version: 1.76.0
+      - run: buf lint crates/obsr-proto
+      - run: buf format --diff --exit-code crates/obsr-proto
+      - name: Check protobuf compatibility against the base
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$BASE_SHA" == 0000000000000000000000000000000000000000 ]]; then
+            echo "Skipped: initial push has no base commit"
+            exit 0
+          fi
+          git cat-file -e "$BASE_SHA^{commit}"
+          if ! git cat-file -e "$BASE_SHA:crates/obsr-proto/buf.yaml" 2>/dev/null; then
+            echo "Skipped: base commit predates the protobuf contract"
+            exit 0
+          fi
+          buf breaking crates/obsr-proto --against ".git#commit=$BASE_SHA,subdir=crates/obsr-proto"
+
   deny:
     runs-on: ubuntu-24.04
     steps:
