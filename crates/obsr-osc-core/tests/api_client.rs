@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use obsr_osc_core::api::{ApiClient, ApiError, ApiUrl, QueryValue, RequestBody, RetryPolicy};
 use obsr_osc_core::config::Config;
 use reqwest::Method;
-use reqwest::header::HeaderMap;
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use tempfile::TempDir;
 use tokio::net::TcpSocket;
 use url::Url;
@@ -141,6 +141,61 @@ async fn unconfigured_plain_http_is_refused_without_a_request() {
             .expect("server history")
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn sends_osc_content_type_defaults_without_overriding_explicit_headers() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let api = server.uri();
+    let client = client(&api, &dir, "allow_http=1");
+    let mut custom = HeaderMap::new();
+    custom.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    let default = HeaderMap::new();
+    let xml = RequestBody::bytes(b"<directory/>".to_vec());
+    for (verb, endpoint, headers, body, expected) in [
+        (
+            Method::POST,
+            "/empty",
+            &default,
+            &RequestBody::Empty,
+            "application/x-www-form-urlencoded",
+        ),
+        (
+            Method::POST,
+            "/post",
+            &default,
+            &xml,
+            "application/xml; charset=utf-8",
+        ),
+        (
+            Method::PUT,
+            "/put",
+            &default,
+            &xml,
+            "application/xml; charset=utf-8",
+        ),
+        (
+            Method::POST,
+            "/override",
+            &custom,
+            &RequestBody::Empty,
+            "text/plain",
+        ),
+    ] {
+        Mock::given(method(verb.as_str()))
+            .and(path(endpoint))
+            .and(header("content-type", expected))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let url = Url::parse(&format!("{api}{endpoint}")).expect("request URL");
+        client
+            .send(verb, url, headers, body, None)
+            .await
+            .expect("server accepts content type");
+    }
 }
 
 #[tokio::test]
