@@ -47,10 +47,7 @@ redis:
 oidc:
   existingSecret: ""
   clientSecretKey: client-secret
-  config:
-    oidc:
-      web_client:
-        client_secret_file: /etc/obsr/secrets/oidc/client-secret
+  config: {}
 
 migrations:
   enabled: true
@@ -82,6 +79,13 @@ routing:
       component: api
       kind: http
       host: api
+      backend:
+        port: 8080
+    uiApi:
+      component: api
+      kind: http
+      host: build
+      paths: [/ui-api/]
       backend:
         port: 8080
 
@@ -123,6 +127,11 @@ api:
   introspection:
     existingSecret: ""
     key: client-secret
+  session:
+    # Required with oidc.web_client. Each line in the key ring is a base64
+    # encoding of a 32-byte key. The chart does not generate keys.
+    existingSecret: ""
+    key: keys
 webui:
   enabled: false
 srcstore:

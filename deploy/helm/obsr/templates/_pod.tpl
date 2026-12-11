@@ -76,6 +76,7 @@ readinessProbe:
 {{- $values := get .root.Values (include "obsr.valuesKey" .) | default dict -}}
 {{- $config = mustMergeOverwrite $config (deepCopy .root.Values.global.config) (deepCopy ($values.config | default dict)) -}}
 {{- if eq .component "api" -}}
+  {{- $_ := include "obsr.api.setWebClientSecrets" (dict "root" .root "config" $config) -}}
   {{- $_ := include "obsr.api.setPublicURLs" (dict "root" .root "public" $config.public) -}}
 {{- end -}}
 {{- toYaml $config -}}
@@ -139,6 +140,11 @@ key names without changing the in-container paths or the runtime mappings.
   {{- with $values.api.introspection -}}
     {{- if .existingSecret -}}
       {{- $_ := set $refs "oidc-introspection" (dict "name" .existingSecret "key" .key "file" "client-secret") -}}
+    {{- end -}}
+  {{- end -}}
+  {{- with $values.api.session -}}
+    {{- if .existingSecret -}}
+      {{- $_ := set $refs "api-session" (dict "name" .existingSecret "key" .key "file" "keys") -}}
     {{- end -}}
   {{- end -}}
 {{- end -}}

@@ -75,7 +75,8 @@
         "https://api.@@DOMAIN@@:8443"
       ],
       "attributes": {
-        "pkce.code.challenge.method": "S256"
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "+"
       },
       "defaultClientScopes": ["profile", "email", "obsr-token"]
     },

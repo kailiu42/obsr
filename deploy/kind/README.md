@@ -40,6 +40,15 @@ client. `obsr-webui` uses Authorization Code with PKCE S256;
 `obsr-worker-default` and `obsr-ci` use client credentials. Do not publish
 the output, the kubeconfig or any `.state/` files.
 
+`up` creates the browser session encryption key in `obsr-api-session`
+and reuses it from local state on later runs. To try browser login after
+deploying the API and applying database migrations, open
+`https://build.obsr.localhost:8443/ui-api/v1/auth/login` and sign in as
+`alice` or `bob`. Visit
+`https://build.obsr.localhost:8443/ui-api/v1/session` in the same browser
+to check the signed-in user. Replace `obsr.localhost` if you chose a
+different domain.
+
 The script writes its own kubeconfig and never changes the current context
 in your usual kubeconfig. To access dependencies from the host:
 

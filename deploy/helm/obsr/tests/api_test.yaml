@@ -20,6 +20,7 @@ tests:
       api.enabled: true
       routing.hosts.api: xml.ci.example.test
       routing.hosts.build: web.ci.example.test
+      oidc.existingSecret: unused-web-client-secret
     asserts:
       - equal:
           path: data["api.yaml"]
@@ -35,6 +36,11 @@ tests:
           parse: yaml
           innerPath: oidc.introspection
         template: templates/api/configmap.yaml
+      - notExists:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: oidc.web_client
+        template: templates/api/configmap.yaml
       - equal:
           path: spec.ports
           value:
@@ -47,6 +53,9 @@ tests:
           path: spec.hostnames
           value: [xml.ci.example.test]
         template: templates/routes.yaml
+        documentSelector:
+          path: metadata.name
+          value: check-api
       - equal:
           path: spec.rules[0]
           value:
@@ -58,6 +67,28 @@ tests:
                   type: PathPrefix
                   value: /
         template: templates/routes.yaml
+        documentSelector:
+          path: metadata.name
+          value: check-api
+      - equal:
+          path: spec
+          value:
+            parentRefs:
+              - name: obsr
+                sectionName: obsr-web
+            hostnames: [web.ci.example.test]
+            rules:
+              - backendRefs:
+                  - name: check-api
+                    port: 8080
+                matches:
+                  - path:
+                      type: PathPrefix
+                      value: /ui-api/
+        template: templates/routes.yaml
+        documentSelector:
+          path: metadata.name
+          value: check-ui-api
 
   - it: uses the API and admin listeners with restricted Pods and kubelet probes
     set:
@@ -115,7 +146,7 @@ tests:
           value: "0.0.0.0:9464"
         template: templates/api/configmap.yaml
 
-  - it: exposes discovery via the shared Ingress in single layout
+  - it: keeps XML and UI API paths separate on the shared Ingress host
     values: [../ci/gateway-values.yaml, ../ci/single-values.yaml, ../ci/ingress-generic-values.yaml]
     documentSelector:
       path: metadata.name
@@ -139,6 +170,28 @@ tests:
                 port:
                   number: 8080
         template: templates/routes.yaml
+      - notContains:
+          path: spec.rules[0].http.paths
+          any: true
+          content: {path: /ui-api/}
+        template: templates/routes.yaml
+      - equal:
+          path: spec.rules
+          value:
+            - host: api.ci.example.test
+              http:
+                paths:
+                  - path: /ui-api/
+                    pathType: Prefix
+                    backend:
+                      service:
+                        name: check-api
+                        port:
+                          number: 8080
+        template: templates/routes.yaml
+        documentSelector:
+          path: metadata.name
+          value: check-ui-api
 
   - it: advertises only the shared URL in single layout
     values: [../ci/gateway-values.yaml, ../ci/single-values.yaml]
@@ -171,7 +224,7 @@ tests:
           errorPattern: API and Web UI routes cannot both claim /
         template: templates/routes.yaml
 
-  - it: uses the kind TLS port and trusts the existing CA for Keycloak discovery
+  - it: uses the kind TLS port, trusts the Keycloak CA, and mounts the default session key
     values: [../../../kind/values-dev.yaml]
     asserts:
       - equal:
@@ -180,6 +233,12 @@ tests:
           innerPath: public.api_url
           value: https://api.obsr.localhost:8443
         template: templates/api/configmap.yaml
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: public.ui_url
+          value: https://build.obsr.localhost:8443
+        template: templates/api/configmap.yaml
       - isSubset:
           path: data["api.yaml"]
           parse: yaml
@@ -187,6 +246,11 @@ tests:
           content:
             issuer: https://id.obsr.localhost:8443/realms/obsr
             ca_file: /etc/obsr/ca/ca.crt
+            web_client:
+              client_id: obsr-webui
+              scopes: [openid, profile, email]
+              client_secret_file: /etc/obsr/secrets/oidc/client-secret
+              session_keys_file: /etc/obsr/secrets/api-session/keys
         template: templates/api/configmap.yaml
       - contains:
           path: spec.template.spec.volumes
@@ -204,6 +268,48 @@ tests:
             mountPath: /etc/obsr/ca
             readOnly: true
         template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: api-session
+            secret:
+              secretName: obsr-api-session
+              defaultMode: 288
+              items:
+                - {key: keys, path: keys}
+        template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: api-session
+            mountPath: /etc/obsr/secrets/api-session
+            readOnly: true
+        template: templates/api/deployment.yaml
+
+  - it: maps a custom Secret key name to the fixed session key file
+    values: [../../../kind/values-dev.yaml]
+    set:
+      api.session.key: key-ring.txt
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: api-session
+            secret:
+              secretName: obsr-api-session
+              defaultMode: 288
+              items:
+                - {key: key-ring.txt, path: keys}
+        template: templates/api/deployment.yaml
+
+  - it: refuses a web client without a session key Secret
+    values: [../../../kind/values-dev.yaml]
+    set:
+      api.session.existingSecret: ""
+    template: templates/api/deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: api\.session\.existingSecret is required when oidc\.web_client\.client_id is configured
 
   - it: merges dependency defaults with global and API overrides and projects the introspection key
     values: [../ci/gateway-values.yaml]

@@ -145,13 +145,15 @@ networkPolicy:
 ## Routing
 
 `routing.mode` selects `gateway` (default), `ingress`, or `none`.
-The chart includes an HTTP route for `api` when `api.enabled=true`. Add
-other entries to `routing.routes` and enable each owning component to
-render its routes. A route's `host` names one of `api`, `build`, `worker`,
-`storage`, or `download`. Hostnames default to `<host>.<global.domain>`
-and can be changed in `routing.hosts`. Under `routing.layout: single`,
-the `build` route uses the API hostname. API routes must list their
-path prefixes explicitly. For the current API, use:
+When `api.enabled=true`, the chart routes XML requests on the `api` host
+and `/ui-api/` on the `build` host to the API Service. These are the
+`routing.routes.api` and `routing.routes.uiApi` entries. Add other entries
+to `routing.routes` and enable each owning component to render its routes.
+A route's `host` names one of `api`, `build`, `worker`, `storage`, or
+`download`. Hostnames default to `<host>.<global.domain>` and can be
+changed in `routing.hosts`. Under `routing.layout: single`, the `build`
+host uses the API hostname. List the XML API path prefixes explicitly;
+the default `uiApi` route already handles `/ui-api/` separately:
 
 ```yaml
 routing:
@@ -164,9 +166,11 @@ routing:
         - /.well-known/oauth-protected-resource
 ```
 
-Use `/` as the UI fallback; the chart rejects an API route and UI route
-that both claim `/` on the same hostname. The gRPC worker hostname must
-remain distinct from HTTP hosts.
+Use `/` as the UI fallback, on the same origin as `/ui-api/`. The chart
+rejects an API route and UI route that both claim `/` on the same
+hostname. The gRPC worker hostname must remain distinct from HTTP hosts.
+The `uiApi` entry renders a route named `<release>-ui-api`. Set
+`routing.routes.uiApi: null` if you manage that route separately.
 
 Storage routes select `shard` by name, or the role's default shard when
 omitted. Only HTTP routes on `/<component>/<shard>/` are exposed; routes
@@ -221,7 +225,7 @@ with available API and admin images to initialize the database before
 authenticated API requests.
 
 The API advertises HTTPS URLs using the hosts of `routing.routes.api`
-and `routing.routes.ui` (default host keys `api` and `build`).
+and `routing.routes.uiApi` (default host keys `api` and `build`).
 The UI URL is omitted in single layout. Set `routing.publicPort`
 for a nonstandard external HTTPS port, or override `api.config.public`
 when the external URLs differ (for example, a non-root path). Configure
@@ -232,6 +236,52 @@ to `oidc.identity_cache_ttl` (60 seconds by default) to take effect.
 Positive introspection results are cached for at most
 `oidc.introspection.cache_ttl` (60 seconds by default), and no longer than
 the token's remaining lifetime when it has an expiry.
+
+### Browser login
+
+To enable browser sessions, configure a confidential OIDC client with
+Authorization Code and PKCE S256. Set `api.config.oidc.web_client.client_id`
+and `api.config.oidc.web_client.scopes` (include `openid`; for example
+`[openid, profile, email]`). The client must issue access tokens for the
+same audience as the XML API (`obsr-api` by default). Set
+`oidc.existingSecret` to the client credential Secret in the release
+namespace. Its key defaults to `client-secret` and is configurable with
+`oidc.clientSecretKey`.
+
+Register `<UI origin>/ui-api/v1/auth/callback` as the sign-in redirect and
+`<UI origin>/` as the post-logout redirect. The UI origin must be HTTPS
+with no path prefix. Use the `build` URL in split layout or the shared
+`api` URL in single layout. Include the external port if it is not 443.
+
+Create a separate Secret in the release namespace and set
+`api.session.existingSecret` to its name. The Secret entry defaults to
+`keys` (`api.session.key`); its value is a text file with one
+base64-encoded 32-byte key per line. The chart projects it read-only at
+`/etc/obsr/secrets/api-session/keys`. With a web client configured the
+chart requires the Secret reference, and the API refuses to start if it
+cannot load valid keys. Do not put key material in Helm values. For a
+new key ring, generate one key on a trusted workstation:
+
+```sh
+openssl rand -base64 32 |
+  kubectl -n obsr create secret generic obsr-api-session --from-file=keys=/dev/stdin
+```
+
+Use the same key ring on every replica, with up to four keys. The first
+key encrypts new data; all listed keys can decrypt existing data. For a
+rolling rotation, first append the new key and restart all API Pods.
+Then move it to the first line and restart the Pods again. Keep old keys
+until the data encrypted with them has expired. If using PostgreSQL's
+`idle_in_transaction_session_timeout`, set it greater than 30 seconds
+to allow the IdP refresh and token verification to complete.
+
+Starting login in a second tab replaces the pending login in the first.
+If the first tab returns `invalid_state`, restart login in that tab.
+
+After posting logout, navigate the browser to the returned `logout_url`.
+Do not fetch it. When the provider needs a logout hint, the API uses a
+short-lived, encrypted HttpOnly cookie to send it during navigation
+without including the ID token in the JSON response.
 
 ## Migration and traffic policies
 

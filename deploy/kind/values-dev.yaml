@@ -27,12 +27,14 @@ redis:
 
 api:
   enabled: true
+  session:
+    existingSecret: obsr-api-session
   config:
     oidc:
       issuer: https://id.obsr.localhost:8443/realms/obsr
       web_client:
         client_id: obsr-webui
-        scopes: [openid, profile]
+        scopes: [openid, profile, email]
 
 oidc:
   existingSecret: obsr-oidc
