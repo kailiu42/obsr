@@ -281,6 +281,10 @@ pub struct BuildImport {
     pub package_name: MultibuildName,
     /// OBS backend job name.
     pub job_name: String,
+    /// Source checksum or Git object ID recorded when the job was scheduled.
+    pub srcmd5: SrcMd5,
+    /// Separate verification checksum recorded at scheduling, if provided.
+    pub verifymd5: Option<SrcMd5>,
     /// Result after signing, if signing was required.
     pub outcome: BuildOutcome,
     /// Verified staging entries.
@@ -825,6 +829,7 @@ impl BuildJobRepository for PgBuildJobs {
     ) -> Result<Vec<BuildImport>, BuildError> {
         let rows = sqlx::query!(
             r#"SELECT j.id, j.attempt, j.repository_id, j.arch, j.package_name, j.job_name,
+                   j.srcmd5, j.verifymd5,
                    j.result AS "result!", j.manifest AS "manifest!: Json<Vec<ResultFile>>"
                FROM repositories r JOIN build_jobs j ON j.repository_id = r.id
                WHERE j.repo_shard_id = $1 AND j.state = 'finished'
@@ -844,6 +849,8 @@ impl BuildJobRepository for PgBuildJobs {
                     },
                     package_name: row.package_name.try_into()?,
                     job_name: row.job_name,
+                    srcmd5: row.srcmd5.try_into()?,
+                    verifymd5: row.verifymd5.map(SrcMd5::try_from).transpose()?,
                     outcome: row.result.into(),
                     manifest: row.manifest.0,
                 })
