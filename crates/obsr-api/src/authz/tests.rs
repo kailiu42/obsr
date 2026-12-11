@@ -9,7 +9,7 @@ use super::{
     Denial, Subject,
     facts::{PackageFacts, ProjectFacts, SubjectFacts},
     policy::{self, LockMode, PackageScope, ProjectScope},
-    protection,
+    protection::{self, ExistingPackage},
 };
 
 use FlagKind::{Access, BinaryDownload, Build, Lock, SourceAccess};
@@ -558,7 +558,7 @@ fn protection_checks_new_existing_and_admin_changes() {
             Some(&[]),
             &access,
             false,
-            [false, false],
+            [false, true],
         ),
         ("H1/admin", &admin, Some(&[]), &access, false, [true, true]),
         ("H1/new", &user, None, &access, true, [true, true]),
@@ -614,7 +614,14 @@ fn protection_checks_new_existing_and_admin_changes() {
                 Denial::ProjectProtection,
             ),
             (
-                protection::check_package_meta(subject, old, new),
+                protection::check_package_meta(
+                    subject,
+                    old.map(|flags| ExistingPackage {
+                        flags,
+                        project_flags: &[],
+                    }),
+                    new,
+                ),
                 package_allowed,
                 Denial::PackageProtection,
             ),
@@ -624,6 +631,113 @@ fn protection_checks_new_existing_and_admin_changes() {
             } else {
                 denied(decision, denial, case);
             }
+        }
+    }
+}
+
+#[test]
+fn package_protection_inherits_project_source_access() {
+    let user = alice();
+    let admin = global(GlobalRole::Admin);
+    let access = [rule(Access, Disable)];
+    let scoped_access = [scoped_rule(Access, Disable, Some("repo"), None)];
+    let disable = [rule(SourceAccess, Disable)];
+    let enable = [rule(SourceAccess, Enable)];
+    let repo_disable = [scoped_rule(SourceAccess, Disable, Some("repo"), None)];
+    let arch_disable = [scoped_rule(SourceAccess, Disable, None, Some("x86_64"))];
+    let added_scope = [disable[0].clone(), repo_disable[0].clone()];
+    let mixed = [
+        disable[0].clone(),
+        scoped_rule(SourceAccess, Enable, Some("repo"), None),
+    ];
+    let cases: &[(_, _, &[_], Option<&[_]>, &[_], _)] = &[
+        ("pkg access", &user, &[], Some(&[]), &access, true),
+        (
+            "pkg scoped access",
+            &user,
+            &[],
+            Some(&[]),
+            &scoped_access,
+            true,
+        ),
+        (
+            "project protects",
+            &user,
+            &disable,
+            Some(&[]),
+            &disable,
+            true,
+        ),
+        (
+            "project unprotected",
+            &user,
+            &[],
+            Some(&[]),
+            &disable,
+            false,
+        ),
+        (
+            "project repo only",
+            &user,
+            &repo_disable,
+            Some(&[]),
+            &disable,
+            false,
+        ),
+        (
+            "project arch only",
+            &user,
+            &arch_disable,
+            Some(&[]),
+            &disable,
+            false,
+        ),
+        (
+            "pkg enable overrides project",
+            &user,
+            &disable,
+            Some(&enable),
+            &disable,
+            false,
+        ),
+        (
+            "project explicit enable",
+            &user,
+            &enable,
+            Some(&[]),
+            &disable,
+            false,
+        ),
+        (
+            "pkg protects",
+            &user,
+            &[],
+            Some(&disable),
+            &added_scope,
+            true,
+        ),
+        ("admin", &admin, &[], Some(&[]), &disable, true),
+        ("new", &user, &[], None, &disable, true),
+        ("mixed enable", &user, &[], Some(&[]), &mixed, false),
+        (
+            "unchanged scoped disable",
+            &user,
+            &[],
+            Some(&repo_disable),
+            &repo_disable,
+            true,
+        ),
+    ];
+    for &(case, subject, project_flags, current, proposed, allowed) in cases {
+        let current = current.map(|flags| ExistingPackage {
+            flags,
+            project_flags,
+        });
+        let decision = protection::check_package_meta(subject, current, proposed);
+        if allowed {
+            assert!(decision.is_ok(), "{case}: {decision:?}");
+        } else {
+            denied(decision, Denial::PackageProtection, case);
         }
     }
 }

@@ -8,7 +8,7 @@ use super::{
     Denial, Subject,
     authorized::{Authorized, CreatePackage, CreateProject, ModifyPackage, ModifyProject},
     facts::{PackageFacts, ProjectFacts, SubjectFacts},
-    flags::FlagRules,
+    flags::{self, FlagRules},
     permission::{self, Permission},
 };
 
@@ -196,9 +196,7 @@ impl<'subject> PackageScope<'subject> {
     /// Resolves the most specific package rule before consulting project rules.
     #[must_use]
     pub fn flag(&self, kind: FlagKind, repo: Option<&RepoName>, arch: Option<&Arch>) -> FlagState {
-        self.rules()
-            .find(kind, repo, arch)
-            .unwrap_or_else(|| self.project.flag(kind, repo, arch))
+        flags::inherited(self.rules(), self.project.rules(), kind, repo, arch)
     }
 
     fn rules(&self) -> FlagRules<'_> {

@@ -61,6 +61,18 @@ impl FlagRules<'_> {
     }
 }
 
+pub(super) fn inherited(
+    package: FlagRules<'_>,
+    project: FlagRules<'_>,
+    kind: FlagKind,
+    repo: Option<&RepoName>,
+    arch: Option<&Arch>,
+) -> FlagState {
+    package
+        .find(kind, repo, arch)
+        .unwrap_or_else(|| project.effective(kind, repo, arch))
+}
+
 const fn default(kind: FlagKind) -> FlagState {
     match kind {
         FlagKind::Lock | FlagKind::Debuginfo => FlagState::Disable,
