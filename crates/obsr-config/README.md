@@ -33,6 +33,15 @@ Put case-sensitive mapping keys in YAML or inside a flow mapping value, not in
 the environment variable name. Unrecognized `OBSR__` variables and
 overrides that set both a path and one of its children are errors.
 
+## Durations
+
+Use strings such as `"30s"` and `"24h"`. Durations can combine units
+(`"1h 30m"`) and use fractions (`"1.5s"`) down to exact nanoseconds.
+Supported units are nanoseconds (`ns`), microseconds (`us` or `µs`),
+milliseconds (`ms`), seconds (`s`), minutes (`m` or `min`), hours (`h`),
+days (`d`), and weeks (`w`). Month and year units are not supported.
+Use `d` or `w` for longer durations; lowercase `m` means minutes.
+
 ## Secrets
 
 In YAML, use `*_file` fields such as `database.password_file` to point to
