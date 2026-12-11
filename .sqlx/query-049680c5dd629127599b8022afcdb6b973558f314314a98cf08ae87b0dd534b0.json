@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT pid AS \"pid!\",\n                  pg_catalog.pg_terminate_backend(pid, 5000) AS \"terminated!\"\n           FROM pg_catalog.pg_locks\n           WHERE locktype = 'advisory'\n             AND database = (\n                 SELECT oid FROM pg_catalog.pg_database\n                 WHERE datname = pg_catalog.current_database()\n             )\n             AND mode = 'ExclusiveLock' AND granted AND objsubid = 1\n             AND ((classid::bigint << 32) | objid::bigint) = $1\n             AND pid <> pg_catalog.pg_backend_pid()",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pid!",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "pg_locks",
+            "name": "pid"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "terminated!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      null
+    ]
+  },
+  "hash": "049680c5dd629127599b8022afcdb6b973558f314314a98cf08ae87b0dd534b0"
+}

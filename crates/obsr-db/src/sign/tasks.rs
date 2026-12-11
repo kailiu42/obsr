@@ -9,7 +9,53 @@ use crate::dispatch::DispatchQueue;
 use crate::error::constraint;
 use crate::lease::{Attempt, Claim, LeaseLost};
 use crate::pool::Db;
+use crate::transitions::StateMachine;
 use crate::wakeup::{self, Topic};
+
+/// Durable state of a signing task in PostgreSQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignTaskState {
+    /// Waiting to be claimed.
+    Pending,
+    /// Claimed by a signer.
+    Running,
+    /// Signed successfully.
+    Succeeded,
+    /// Signing permanently failed.
+    Failed,
+    /// The build no longer needs the signature.
+    Cancelled,
+}
+
+impl StateMachine for SignTaskState {
+    const MACHINE: &'static str = "sign_tasks";
+    const STATES: &'static [Self] = &[
+        Self::Pending,
+        Self::Running,
+        Self::Succeeded,
+        Self::Failed,
+        Self::Cancelled,
+    ];
+    const INITIAL: &'static [Self] = &[Self::Pending];
+    const TRANSITIONS: &'static [(Self, Self)] = &[
+        (Self::Pending, Self::Running),
+        (Self::Pending, Self::Cancelled),
+        (Self::Running, Self::Pending),
+        (Self::Running, Self::Succeeded),
+        (Self::Running, Self::Failed),
+        (Self::Running, Self::Cancelled),
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
 
 /// The build job attempt to sign, distinct from the signing claim's own attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

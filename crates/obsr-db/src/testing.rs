@@ -1,4 +1,4 @@
-//! Isolated real-service fixtures for integration tests.
+//! Isolated real-service fixtures and fault-injection hooks for integration tests.
 
 use std::env;
 use std::fmt;
@@ -15,14 +15,20 @@ use crate::migrate;
 use crate::pool::{Db, DbOptions};
 
 mod certs;
+mod lease;
 #[cfg(feature = "redis")]
 mod redis_tls;
+mod session;
 mod tls;
+mod transitions;
 
 #[cfg(feature = "redis")]
 pub use crate::redis::testing::TestRedis;
+pub use lease::{expire_build_job_lease, expire_sign_task_lease};
 #[cfg(feature = "redis")]
 pub use redis_tls::TestRedisTls;
+pub use session::terminate_advisory_lock_holder;
+pub use transitions::{RecordedTransition, TransitionRecorder};
 
 /// A PostgreSQL database owned by one test.
 pub struct TestDb {

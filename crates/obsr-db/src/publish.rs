@@ -9,6 +9,7 @@ use sqlx::{PgConnection, PgTransaction};
 use time::OffsetDateTime;
 
 use crate::error::constraint;
+use crate::transitions::StateMachine;
 
 /// Index generations included in the published snapshot, keyed by build architecture.
 pub type PublishInputs = BTreeMap<Arch, i64>;
@@ -24,6 +25,36 @@ pub enum PublishState {
     Failed,
     /// No snapshot is served.
     Unpublished,
+}
+
+impl StateMachine for PublishState {
+    const MACHINE: &'static str = "published_repos";
+    const STATES: &'static [Self] = &[
+        Self::Publishing,
+        Self::Published,
+        Self::Failed,
+        Self::Unpublished,
+    ];
+    const INITIAL: &'static [Self] = &[Self::Publishing];
+    const TRANSITIONS: &'static [(Self, Self)] = &[
+        (Self::Publishing, Self::Published),
+        (Self::Publishing, Self::Failed),
+        (Self::Publishing, Self::Unpublished),
+        (Self::Published, Self::Publishing),
+        (Self::Published, Self::Unpublished),
+        (Self::Failed, Self::Publishing),
+        (Self::Failed, Self::Unpublished),
+        (Self::Unpublished, Self::Publishing),
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Publishing => "publishing",
+            Self::Published => "published",
+            Self::Failed => "failed",
+            Self::Unpublished => "unpublished",
+        }
+    }
 }
 
 /// Publication status and the snapshot currently visible to readers.
@@ -304,13 +335,7 @@ impl TryFrom<PublishedRepoRow> for PublishedRepo {
     type Error = PublishError;
 
     fn try_from(row: PublishedRepoRow) -> Result<Self, Self::Error> {
-        let state = match row.state.as_str() {
-            "publishing" => PublishState::Publishing,
-            "published" => PublishState::Published,
-            "failed" => PublishState::Failed,
-            "unpublished" => PublishState::Unpublished,
-            _ => return Err(PublishError::InvalidState),
-        };
+        let state = PublishState::from_db_str(&row.state).ok_or(PublishError::InvalidState)?;
         Ok(Self {
             repository_id: row.repository_id,
             current_snapshot: row.current_snapshot,
