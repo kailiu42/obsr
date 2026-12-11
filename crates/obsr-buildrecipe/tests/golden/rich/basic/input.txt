@@ -1,0 +1,17 @@
+()
+(n and )
+(n foo m)
+(b if c)
+(b if i else c)
+(b unless i else c)
+(a and b and c)
+(a or (b and c))
+(a with b with c)
+(a without b)
+(foo >= 1.0 and bar < 2)
+(a and b or c)
+(a if b if c)
+packageand(a:b:pattern:c)
+otherproviders(foo)
+otherproviders(foo
+plain
