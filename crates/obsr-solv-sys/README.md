@@ -42,8 +42,9 @@ callback cast in `repo_apk.c`.
 - Every operation that can move native storage takes `&mut Pool`: interning
   strings or relations, loading or importing repositories, adding or
   removing packages, and building the provider index. So the `&str`/`&[u8]`
-  views borrowed from `&Pool` stay valid. The `compile_fail` doctests in
-  `src/lib.rs` lock this in.
+  views and `Package<'pool>` handles borrowed from `&Pool` stay valid. A
+  handle cannot outlive the pool or overlap a mutable pool borrow. The
+  `compile_fail` doctests in `src/lib.rs` lock this in.
 - Two lookups grow native caches through `&Pool`: relation providers
   (`whatprovidesdata`) and `pool_dep2str`/`testcase_dep2str`
   (temporary buffers). No view into those buffers is handed out. Results are
@@ -54,6 +55,10 @@ callback cast in `repo_apk.c`.
 - libsolv calls `abort()` when allocation fails, matching Rust's behavior.
   No Rust callback is ever handed to C, so panics cannot unwind across the
   FFI boundary.
+
+The nightly workflow runs Miri on Rust-side pointer conversions using
+Rust-owned backing storage. Tests that call into libsolv are excluded from
+Miri and run under ASan with both Rust and C code instrumented.
 
 ## Untrusted input
 

@@ -1,4 +1,41 @@
 //! OBS dependency expansion, repository metadata and rebuild ordering.
+//!
+//! A [`PkgRef`] cannot outlive its [`Pool`]:
+//!
+//! ```compile_fail
+//! use obsr_solv::{BinaryInfo, Pool};
+//!
+//! let package = {
+//!     let mut pool = Pool::new();
+//! #   let repo = pool.repo_from_data("demo", &[BinaryInfo {
+//! #       name: "example".into(),
+//! #       arch: "noarch".into(),
+//! #       version: "1".into(),
+//! #       ..BinaryInfo::default()
+//! #   }]).expect("load demo repository");
+//! #   let id = pool.packages(repo).next().expect("demo package");
+//!     pool.pkg(id).expect("valid package ID")
+//! };
+//! println!("{}", package.name());
+//! ```
+//!
+//! A live package borrow also prevents rebuilding the pool's provider index:
+//!
+//! ```compile_fail
+//! use obsr_solv::{BinaryInfo, Pool, RepoOrder};
+//!
+//! let mut pool = Pool::new();
+//! # let repo = pool.repo_from_data("demo", &[BinaryInfo {
+//! #     name: "example".into(),
+//! #     arch: "noarch".into(),
+//! #     version: "1".into(),
+//! #     ..BinaryInfo::default()
+//! # }]).expect("load demo repository");
+//! # let id = pool.packages(repo).next().expect("demo package");
+//! let package = pool.pkg(id).expect("valid package ID");
+//! pool.create_whatprovides(RepoOrder::Ordered).expect("index demo repository");
+//! println!("{}", package.name());
+//! ```
 
 mod depparse;
 pub mod depsort;
