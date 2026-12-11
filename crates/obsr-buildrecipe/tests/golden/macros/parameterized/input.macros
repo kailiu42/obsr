@@ -6,3 +6,5 @@
 %{expand:%%{word}}/%{defined:word}/%{undefined:missing}
 %[1 + %[2 * 3]]/%[7/2]/%[0 && %does_not_exist]
 %{shrink: a  b c }
+Preinstall: lib%[1+1]-dev
+Support: lib%[1+1]--%[2+2]

@@ -101,6 +101,10 @@ fn upstream_builtin_macros() {
 fn macro_arguments_stay_literal_and_are_scoped() {
     check(&[
         (
+            "%define options(f:) [%-f %?-f %-f* %{-f} %{-f*}]\n%options -f value",
+            "[%-f %?-f %-f* -f value value]",
+        ),
+        (
             "%define inner() <%1>\n%define outer() <%1>%{inner x}<%1>\n%outer %%unknown",
             "<%unknown><x><%unknown>",
         ),
@@ -116,6 +120,27 @@ fn macro_arguments_stay_literal_and_are_scoped() {
         ("%[1 ? 32 : %(echo not executed)]", "32"),
         ("%define digits 12abc\n%[%digits + 3]", "15"),
     ]);
+}
+
+#[test]
+fn macro_expressions_share_the_lua_budget_across_invocations() {
+    let mut table = MacroTable::default();
+    for definition in [
+        br#"%define bracket %[lua:string.len(lua:string.rep("x", 750000))]"#.as_slice(),
+        br#"%define builtin %{expr:lua:string.len(lua:string.rep("x", 750000))}"#,
+    ] {
+        table.expand_line(definition).expect("define the macro");
+    }
+    for name in [b"%{bracket}".as_slice(), b"%{builtin}"] {
+        assert_eq!(
+            table.expand_line(name).expect("one call fits").as_slice(),
+            b"750000"
+        );
+    }
+    assert_eq!(
+        table.expand_line(b"%{bracket}%{builtin}%{bracket}"),
+        Err(MacroError::ResourceLimit)
+    );
 }
 
 #[test]
@@ -194,6 +219,33 @@ fn preprocesses_continuations_without_rescanning_generated_percent() {
         active,
         [BString::from(b"first"), BString::from(b"second %x")]
     );
+}
+
+#[test]
+fn multiline_macro_waits_only_for_backslash_before_a_joined_newline() {
+    let cases = [
+        (
+            b"%if 0\n%{?foo:\nBuildRequires: a} \\\n%endif\nName: x\n".as_slice(),
+            true,
+        ),
+        (
+            b"%if 0\n%{?foo:\nBuildRequires: a \\\n  b}\n%endif\nName: x\n",
+            false,
+        ),
+    ];
+    for (input, name_is_active) in cases {
+        let mut pp = Preprocessor::new(input, MacroTable::default(), Mode::Config);
+        let found_name = pp
+            .by_ref()
+            .any(|line| matches!(line.kind, LineKind::Active(value) if value == b"Name: x"));
+        assert_eq!(found_name, name_is_active, "{input:?}");
+        if !name_is_active {
+            assert_eq!(
+                pp.diagnostics().last().map(|diagnostic| &diagnostic.error),
+                Some(&PreprocessError::UnterminatedConditional)
+            );
+        }
+    }
 }
 
 #[test]

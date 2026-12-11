@@ -97,13 +97,7 @@ pub enum ExprError {
 /// # Errors
 /// Returns an error for invalid syntax, invalid operations, or resource exhaustion.
 pub fn evaluate(input: &[u8]) -> Result<Value, ExprError> {
-    parse(input, None)
-}
-
-type Expander<'a> = dyn FnMut(&[u8], usize) -> Result<BString, ExprError> + 'a;
-
-pub(crate) fn parse(input: &[u8], expand: Option<&mut Expander<'_>>) -> Result<Value, ExprError> {
-    let (value, complete) = parse_prefix(input, expand)?;
+    let (value, complete) = parse_prefix(input, None)?;
     if complete {
         Ok(value)
     } else {
@@ -111,16 +105,22 @@ pub(crate) fn parse(input: &[u8], expand: Option<&mut Expander<'_>>) -> Result<V
     }
 }
 
+pub(crate) trait Context {
+    fn interpolate(&mut self, bytes: &[u8], depth: usize) -> Result<BString, ExprError>;
+    fn interpolation_enabled(&self) -> bool;
+    fn lua(&mut self, name: &[u8], args: &[BString]) -> Result<BString, ExprError>;
+}
+
 pub(crate) fn parse_prefix(
     input: &[u8],
-    expand: Option<&mut Expander<'_>>,
+    context: Option<&mut dyn Context>,
 ) -> Result<(Value, bool), ExprError> {
     if input.len() > MAX_BYTES {
         return Err(ExprError::Limit);
     }
     let mut parser = Parser {
         rest: input,
-        expand,
+        context,
         work: lua::WORK_BUDGET,
     };
     let value = parser.expression(0, 0, true)?;
@@ -128,13 +128,19 @@ pub(crate) fn parse_prefix(
     Ok((value, parser.rest.is_empty()))
 }
 
-struct Parser<'input, 'expander, 'context> {
+struct Parser<'input, 'context> {
     rest: &'input [u8],
-    expand: Option<&'expander mut Expander<'context>>,
+    context: Option<&'context mut dyn Context>,
     work: usize,
 }
 
-impl Parser<'_, '_, '_> {
+impl Parser<'_, '_> {
+    fn interpolation_enabled(&self) -> bool {
+        self.context
+            .as_deref()
+            .is_some_and(Context::interpolation_enabled)
+    }
+
     fn whitespace(&mut self) {
         self.take_while(is_space);
     }
@@ -236,14 +242,14 @@ impl Parser<'_, '_, '_> {
             return self.quoted(b'"', live, depth).map(Value::Str);
         }
         if self.rest.first().is_some_and(u8::is_ascii_digit)
-            || (self.expand.is_some() && self.rest.starts_with(b"%"))
+            || (self.interpolation_enabled() && self.rest.starts_with(b"%"))
         {
             let end = self
                 .rest
                 .iter()
                 .position(|b| !b.is_ascii_digit())
                 .unwrap_or(self.rest.len());
-            return if self.expand.is_some() && (!live || self.rest.get(end) == Some(&b'%')) {
+            return if self.interpolation_enabled() && (!live || self.rest.get(end) == Some(&b'%')) {
                 let token = self.interpolated(b'0', u8::is_ascii_digit, live, depth)?;
                 Ok(Value::Num(PerlNum::from_prefix(token.as_slice())))
             } else {
@@ -278,7 +284,11 @@ impl Parser<'_, '_, '_> {
             let Some(function) = name.strip_prefix(b"lua:string.").filter(|s| !s.is_empty()) else {
                 return Err(ExprError::UnsupportedFunction(BString::from(name)));
             };
-            return lua::call(function, &args, &mut self.work).map(Value::Str);
+            return match &mut self.context {
+                Some(context) => context.lua(function, &args),
+                None => lua::call(function, &args, &mut self.work),
+            }
+            .map(Value::Str);
         }
         if input[0] == b'_' {
             return Err(ExprError::Syntax);
@@ -295,7 +305,7 @@ impl Parser<'_, '_, '_> {
             .iter()
             .position(|&b| b == b'"')
             .ok_or(ExprError::Syntax)?;
-        if self.expand.is_some() && (self.rest[..end].contains(&b'%') || !live) {
+        if self.interpolation_enabled() && (self.rest[..end].contains(&b'%') || !live) {
             let mut expanded = self.interpolated(marker, |b| *b != b'"', live, depth)?;
             self.consume(b"\"");
             if !expanded.is_empty() {
@@ -329,11 +339,11 @@ impl Parser<'_, '_, '_> {
         self.rest = &start[end..];
         let mut text = Vec::with_capacity(if live { end + 1 } else { 1 });
         text.push(marker);
-        if let Some(expand) = &mut self.expand
+        if let Some(context) = &mut self.context
             && live
         {
             text.extend_from_slice(&start[..end]);
-            expand(&text, depth)
+            context.interpolate(&text, depth)
         } else {
             Ok(BString::from(text))
         }

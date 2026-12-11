@@ -232,7 +232,7 @@ impl Expansion<'_> {
                 b"[" => {
                     frame.offset = input.len();
                     let expression = rest.strip_suffix(b"]").unwrap_or(rest);
-                    let value = self.eval(expression, Some(inner));
+                    let value = self.eval(expression, Some(inner))?;
                     self.append(&mut out, value.into_bytes().as_slice())?;
                 }
                 b"define" | b"global" => {
@@ -331,34 +331,24 @@ impl Expansion<'_> {
         Ok(out.into())
     }
 
-    fn eval(&mut self, input: &[u8], expand: Option<Settings>) -> Value {
-        let mut interpolation = |bytes: &[u8], expression_depth| {
-            // Expression and macro recursion can alternate; count both against
-            // the bound instead of allowing their stack depths to multiply.
-            let mut settings = expand.unwrap_or_default();
-            settings.depth += expression_depth;
-            self.fragment(bytes, settings).map_err(|error| {
-                self.warn(error);
-                ExprError::Limit
-            })
+    fn eval(&mut self, input: &[u8], settings: Option<Settings>) -> Result<Value, MacroError> {
+        let mut context = ExpressionContext {
+            expansion: self,
+            settings,
         };
-        let result = expr::parse_prefix(input, expand.map(|_| &mut interpolation as &mut _));
-        match result {
+        Ok(match expr::parse_prefix(input, Some(&mut context)) {
             Ok((value, complete)) => {
                 if !complete {
                     self.warn(MacroError::Expression(ExprError::Syntax));
                 }
                 value
             }
-            Err(ExprError::Limit) => {
-                self.warn(MacroError::ResourceLimit);
-                Value::Str(BString::default())
-            }
+            Err(ExprError::Limit) => return Err(MacroError::ResourceLimit),
             Err(error) => {
                 self.warn(error.into());
                 Value::Str(BString::default())
             }
-        }
+        })
     }
 
     fn words(&mut self, bytes: &[u8], mut settings: Settings) -> Result<Vec<BString>, MacroError> {
@@ -416,6 +406,36 @@ impl Expansion<'_> {
     }
 }
 
+struct ExpressionContext<'expansion, 'table> {
+    expansion: &'expansion mut Expansion<'table>,
+    settings: Option<Settings>,
+}
+
+impl expr::Context for ExpressionContext<'_, '_> {
+    fn interpolate(&mut self, bytes: &[u8], expression_depth: usize) -> Result<BString, ExprError> {
+        // A single depth limit covers alternating expression and macro recursion.
+        let mut settings = self.settings.unwrap_or_default();
+        settings.depth += expression_depth;
+        self.expansion.fragment(bytes, settings).map_err(|error| {
+            self.expansion.warn(error);
+            ExprError::Limit
+        })
+    }
+
+    fn interpolation_enabled(&self) -> bool {
+        self.settings.is_some()
+    }
+
+    fn lua(&mut self, name: &[u8], args: &[BString]) -> Result<BString, ExprError> {
+        let result = lua::call(name, args, &mut self.expansion.lua_work)?;
+        // Charge intermediate values even when only a small final value is emitted.
+        self.expansion
+            .charge(result.len())
+            .map_err(|_| ExprError::Limit)?;
+        Ok(result)
+    }
+}
+
 fn test_prefix(name: &[u8]) -> (&[u8], Test) {
     let mut test = if matches!(name.first(), Some(b'?' | b'-')) {
         Test::Present
@@ -463,13 +483,10 @@ fn token_parts(input: &[u8], has_brace: bool) -> Option<(usize, &[u8], Arguments
             while matches!(input.get(begin), Some(b'!' | b'?')) {
                 begin += 1;
             }
-            let flag = input.get(begin) == Some(&b'-');
-            begin += usize::from(flag);
             let end = begin + input[begin..].iter().take_while(|&&b| name_byte(b)).count();
             if begin == end {
                 return None;
             }
-            let end = end + usize::from(flag && input.get(end) == Some(&b'*'));
             Some((end, &input[1..end], Arguments::Rest))
         }
     }

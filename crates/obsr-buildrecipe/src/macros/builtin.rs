@@ -41,7 +41,7 @@ impl Expansion<'_> {
     ) -> Result<BString, MacroError> {
         let first = args.first().map_or(b"".as_slice(), |s| s.as_slice());
         let result = match name {
-            b"expr" => self.eval(first, None).into_bytes(),
+            b"expr" => self.eval(first, None)?.into_bytes(),
             b"basename" => BString::from(first.rsplit(|&b| b == b'/').next().unwrap_or_default()),
             b"dirname" => {
                 let part = first
