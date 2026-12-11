@@ -4,6 +4,12 @@ use obsr_db::publish::{
     PgPublishedRepos, PublishError, PublishInputs, PublishState, PublishedRepoRepository,
 };
 use obsr_db::testing::TestDb;
+use obsr_db::transitions::StateMachine;
+
+#[path = "common/transitions.rs"]
+mod transitions;
+
+use transitions::Trace;
 
 async fn fixture() -> (TestDb, i64) {
     let db = TestDb::start().await;
@@ -24,6 +30,109 @@ async fn fixture() -> (TestDb, i64) {
     .await
     .expect("create repository");
     (db, repository_id)
+}
+
+#[tokio::test]
+async fn publish_state_machine_matches_committed_cas_updates() {
+    #[derive(Debug)]
+    enum Operation {
+        Begin,
+        SwitchSnapshot,
+        MarkFailed,
+        Unpublish,
+    }
+    use Operation::{Begin, MarkFailed, SwitchSnapshot, Unpublish};
+    use PublishState::{Failed, Published, Publishing, Unpublished};
+
+    let (db, repo) = fixture().await;
+    let pool = db.db().pool();
+    let mut trace = Trace::install(db.db()).await;
+
+    let inputs = PublishInputs::new();
+    let mut generation = 0;
+    let mut previous = None;
+
+    // A rejected operation uses the current generation, so it exercises the state guard.
+    for (operation, expected) in [
+        (Begin, Some(Publishing)),
+        (Begin, Some(Publishing)),
+        (SwitchSnapshot, Some(Published)),
+        (SwitchSnapshot, None),
+        (MarkFailed, None),
+        (Unpublish, Some(Unpublished)),
+        (Unpublish, Some(Unpublished)),
+        (SwitchSnapshot, None),
+        (MarkFailed, None),
+        (Begin, Some(Publishing)),
+        (MarkFailed, Some(Failed)),
+        (SwitchSnapshot, None),
+        (MarkFailed, None),
+        (Begin, Some(Publishing)),
+        (Unpublish, Some(Unpublished)),
+        (Begin, Some(Publishing)),
+        (SwitchSnapshot, Some(Published)),
+        (Begin, Some(Publishing)),
+        (MarkFailed, Some(Failed)),
+        (Unpublish, Some(Unpublished)),
+    ] {
+        let mut tx = pool.begin().await.expect("begin publisher transaction");
+        let result = match operation {
+            Begin => PgPublishedRepos.begin(&mut tx, repo).await,
+            SwitchSnapshot => {
+                PgPublishedRepos
+                    .switch_snapshot(&mut tx, repo, generation, "snapshot-1", &inputs)
+                    .await
+            }
+            MarkFailed => {
+                PgPublishedRepos
+                    .mark_failed(&mut tx, repo, generation, "metadata write failed")
+                    .await
+            }
+            Unpublish => PgPublishedRepos.unpublish(&mut tx, repo, generation).await,
+        };
+        if let Some(next_state) = expected {
+            let next_generation =
+                result.unwrap_or_else(|err| panic!("{operation:?} from {previous:?}: {err}"));
+            assert!(
+                next_generation > generation,
+                "{operation:?} from {previous:?} did not advance generation {generation}"
+            );
+            if previous == expected {
+                let row = PgPublishedRepos
+                    .get(&mut tx, repo)
+                    .await
+                    .expect("load publication after a same-state operation")
+                    .expect("publication still exists");
+                assert_eq!(row.state, next_state, "{operation:?} changed state");
+                assert_eq!(
+                    row.generation, next_generation,
+                    "{operation:?} did not persist the new generation"
+                );
+            }
+            generation = next_generation;
+        } else {
+            assert!(
+                matches!(result, Err(PublishError::StaleGeneration)),
+                "{operation:?} from {previous:?} at generation {generation}: {result:?}"
+            );
+        }
+        tx.commit().await.expect("commit publisher operation");
+
+        match expected {
+            Some(next_state) if previous != expected => {
+                trace
+                    .expect(&[(
+                        PublishState::MACHINE,
+                        previous.map(StateMachine::as_str),
+                        next_state.as_str(),
+                    )])
+                    .await;
+                previous = expected;
+            }
+            _ => trace.expect(&[]).await,
+        }
+    }
+    trace.assert_complete::<PublishState>();
 }
 
 #[tokio::test]

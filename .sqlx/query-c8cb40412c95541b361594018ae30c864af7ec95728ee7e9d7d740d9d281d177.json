@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH shards AS (\n               INSERT INTO storage_shards (kind, name, internal_url, external_url)\n               VALUES ('src', 'source', 'http://src.test', 'https://src.test'),\n                      ('repo', 'results', 'http://repo.test', 'https://repo.test')\n               RETURNING id, kind\n           ), project AS (\n               INSERT INTO projects (name, src_shard_id, repo_shard_id)\n               SELECT 'Test', s.id, r.id FROM shards s, shards r WHERE s.kind = 'src' AND r.kind = 'repo'\n               RETURNING id\n           )\n           INSERT INTO repositories (project_id, name)\n           SELECT id, 'standard' FROM project RETURNING id AS \"id!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c8cb40412c95541b361594018ae30c864af7ec95728ee7e9d7d740d9d281d177"
+}

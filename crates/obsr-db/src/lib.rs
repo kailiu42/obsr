@@ -9,6 +9,8 @@
 //!
 //! With the `redis` feature, use `redis::RedisConnection` to configure Valkey
 //! credentials and TLS trust from the service's Redis configuration.
+//! [`transitions::TransitionExport`] exposes the durable state machines for
+//! model drift checks. The `testing` feature adds hooks for isolated databases.
 //!
 //! RFC-0001 §§4–5; OBSR-5, OBSR-9, and OBSR-12.
 
@@ -32,4 +34,5 @@ pub mod storage;
 pub mod tasks;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod transitions;
 pub mod wakeup;

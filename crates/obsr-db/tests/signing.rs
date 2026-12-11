@@ -4,24 +4,40 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use obsr_db::build::jobs::{
+    BuildJobRepository, BuildJobSelector, CancelMode, JobAttempt, NewBuildJob, PgBuildJobQueue,
+    PgBuildJobs,
+};
+use obsr_db::build::{SchedulerEpoch, Target};
 use obsr_db::dispatch::DispatchQueue;
+use obsr_db::leader::LeaderElector;
 use obsr_db::lease::Claim;
 use obsr_db::sign::{
     NewSigningKey, PgSignTaskQueue, PgSigningKeys, PublicSigningKey, SignCompletion, SignOutcome,
-    SignTask, SignTaskError, SigningKeyError, SigningKeyRepository, WrappedSecret,
+    SignTask, SignTaskError, SignTaskState, SigningKeyError, SigningKeyRepository, WrappedSecret,
 };
-use obsr_db::testing::TestDb;
+use obsr_db::testing::{TestDb, expire_sign_task_lease};
 use obsr_db::wakeup::{PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
+use obsr_model::types::BuildOutcome;
 use sqlx::PgPool;
 use time::OffsetDateTime;
 use tokio::sync::Barrier;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+#[path = "common/transitions.rs"]
+mod transitions;
+
 const V4: &str = "0123456789abcdef0123456789abcdef01234567";
 const V6: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const LEASE: Duration = Duration::from_secs(30);
 const DEADLINE: Duration = Duration::from_secs(5);
+const SIGNED: SignOutcome<'static> = SignOutcome::Succeeded {
+    key_fingerprint: V4,
+};
+const REFUSED: SignOutcome<'static> = SignOutcome::Failed {
+    error: "signing refused",
+};
 
 #[tokio::test]
 async fn signing_keys_inherit_only_from_live_projects_and_rotate_per_scope() {
@@ -373,16 +389,15 @@ async fn reaper_backs_off_then_finishes_an_exhausted_signing_job() {
     assert!(renewed > first.lease_expires_at);
     assert_eq!(queue.requeue_expired(1).await.expect("skip live leases"), 0);
 
-    expire(pool, first.id).await;
-    let outcome = SignOutcome::Succeeded {
-        key_fingerprint: V4,
-    };
+    expire_sign_task_lease(pool, first.id)
+        .await
+        .expect("expire first signing attempt");
     assert!(matches!(
         queue.renew(&first, LEASE).await,
         Err(SignTaskError::LeaseLost(_))
     ));
     assert!(matches!(
-        queue.complete(&first, outcome).await,
+        queue.complete(&first, SIGNED).await,
         Err(SignTaskError::LeaseLost(_))
     ));
     let mut lock = pool.begin().await.expect("begin job contention");
@@ -422,15 +437,19 @@ async fn reaper_backs_off_then_finishes_an_exhausted_signing_job() {
     assert_eq!(second.id, first.id);
     assert_eq!(second.attempt.number(), first.attempt.number() + 1);
     assert!(matches!(
-        queue.complete(&first, outcome).await,
+        queue.complete(&first, SIGNED).await,
         Err(SignTaskError::LeaseLost(_))
     ));
 
     seed_signing_jobs(pool, repo, 1).await;
     let cancelled = claim_one(&queue, repo.shard).await;
     cancel_job(pool, &cancelled).await;
-    expire(pool, second.id).await;
-    expire(pool, cancelled.id).await;
+    expire_sign_task_lease(pool, second.id)
+        .await
+        .expect("expire final signing attempt");
+    expire_sign_task_lease(pool, cancelled.id)
+        .await
+        .expect("expire lease for cancelled job");
     let bus = PgWakeupBus::connect(test.db())
         .await
         .expect("start dispatch listener");
@@ -460,6 +479,295 @@ async fn reaper_backs_off_then_finishes_an_exhausted_signing_job() {
     assert_eq!(stored.job_state, "cancelled");
     drop(bus);
     test.close().await;
+}
+
+#[tokio::test]
+async fn signing_repository_obeys_the_transition_matrix() {
+    const CASES: u32 = 6;
+    const BUILD: &str = "build_jobs";
+    const SIGN: &str = "sign_tasks";
+
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let repo = repo_fixture(pool, "SigningTransitions").await;
+    let arch = "x86_64".parse().expect("valid architecture");
+    let leader = LeaderElector::new(test.db())
+        .acquire(&SchedulerEpoch::election_name(&arch), "signing-transitions")
+        .await
+        .expect("elect scheduler")
+        .expect("become scheduler");
+    let target = Target {
+        repository_id: repo.id,
+        arch: arch.clone(),
+    };
+    let epoch = SchedulerEpoch {
+        arch: arch.clone(),
+        epoch: leader.epoch(),
+    };
+    let srcmd5 = "0123456789abcdef0123456789abcdef"
+        .parse()
+        .expect("valid source checksum");
+    let mut tx = pool.begin().await.expect("begin scheduling");
+    for name in [
+        "cancel-pending",
+        "success",
+        "failure",
+        "cancel",
+        "cancel-expired",
+        "retry",
+    ] {
+        PgBuildJobs
+            .create(
+                &mut tx,
+                &epoch,
+                NewBuildJob {
+                    target: &target,
+                    package_name: &name.parse().expect("valid package name"),
+                    job_name: name,
+                    srcmd5: &srcmd5,
+                    verifymd5: None,
+                    rev: None,
+                    versrel: "1-1",
+                    bcnt: 1,
+                    reason: None,
+                    buildinfo: "<buildinfo/>",
+                    constraints: None,
+                    sign: true,
+                    dispatch_score: 0.0,
+                },
+            )
+            .await
+            .expect("schedule build requiring a signature");
+    }
+    tx.commit().await.expect("commit scheduled builds");
+    let builds = PgBuildJobQueue::new(test.db())
+        .claim(
+            &BuildJobSelector {
+                host_arch: arch.clone(),
+                arch,
+                session_id: "signing-transitions".into(),
+            },
+            CASES,
+            LEASE,
+            "worker",
+        )
+        .await
+        .expect("claim builds that require signing");
+    let delayed_job = builds
+        .iter()
+        .find(|build| build.item.job_name == "cancel-pending")
+        .expect("claim the build designated for pending cancellation")
+        .item
+        .lease
+        .job;
+    let mut trace = transitions::Trace::install(test.db()).await;
+    let mut tx = pool.begin().await.expect("begin result submission");
+    for build in builds {
+        PgBuildJobs
+            .commit_result(&mut tx, build.item.lease, &BuildOutcome::Succeeded, &[])
+            .await
+            .expect("submit result requiring a signature");
+    }
+    tx.commit().await.expect("commit results and signing tasks");
+    trace
+        .expect(
+            [
+                [(BUILD, Some("dispatched"), "signing"); CASES as usize],
+                [(SIGN, None, "pending"); CASES as usize],
+            ]
+            .as_flattened(),
+        )
+        .await;
+
+    sqlx::query("UPDATE sign_tasks SET run_at = 'infinity' WHERE job_id = $1")
+        .bind(delayed_job.id.get())
+        .execute(pool)
+        .await
+        .expect("defer one pending signing task");
+    let queue = PgSignTaskQueue::new(test.db());
+    let [success, failure, cancelled, cancelled_expiry, retry]: [_; 5] = queue
+        .claim(&repo.shard, CASES, LEASE, "signer")
+        .await
+        .expect("claim only due tasks")
+        .try_into()
+        .expect("five due tasks");
+    trace.expect(&[(SIGN, Some("pending"), "running"); 5]).await;
+
+    let renewed = queue
+        .renew(&retry, LEASE * 2)
+        .await
+        .expect("renew live claim");
+    assert!(renewed > retry.lease_expires_at);
+    trace.expect(&[]).await;
+
+    let running_jobs = [&cancelled, &cancelled_expiry].map(|claim| JobAttempt {
+        id: claim.item.job_id,
+        attempt: claim.item.job_attempt,
+    });
+    discard_signing_jobs(pool, &epoch, &running_jobs).await;
+    trace
+        .expect(&[(BUILD, Some("signing"), "cancelled"); 2])
+        .await;
+
+    for (claim, outcome, completion, expected) in [
+        (
+            &success,
+            SIGNED,
+            SignCompletion::Succeeded,
+            &[
+                (SIGN, Some("running"), "succeeded"),
+                (BUILD, Some("signing"), "finished"),
+            ][..],
+        ),
+        (
+            &failure,
+            REFUSED,
+            SignCompletion::Failed,
+            &[
+                (SIGN, Some("running"), "failed"),
+                (BUILD, Some("signing"), "finished"),
+            ][..],
+        ),
+        (
+            &cancelled,
+            SIGNED,
+            SignCompletion::Cancelled,
+            &[(SIGN, Some("running"), "cancelled")][..],
+        ),
+    ] {
+        assert_eq!(
+            queue
+                .complete(claim, outcome)
+                .await
+                .expect("settle signing attempt"),
+            completion,
+        );
+        trace.expect(expected).await;
+    }
+
+    assert!(
+        queue
+            .claim(&repo.shard, CASES, LEASE, "signer")
+            .await
+            .expect("skip running, terminal, and delayed tasks")
+            .is_empty()
+    );
+    trace.expect(&[]).await;
+    assert_eq!(
+        queue
+            .requeue_expired(CASES)
+            .await
+            .expect("skip live, pending, and terminal tasks"),
+        0,
+    );
+    trace.expect(&[]).await;
+
+    discard_signing_jobs(pool, &epoch, &[delayed_job]).await;
+    trace
+        .expect(&[
+            (BUILD, Some("signing"), "cancelled"),
+            (SIGN, Some("pending"), "cancelled"),
+        ])
+        .await;
+
+    for claim in [&retry, &cancelled_expiry] {
+        expire_sign_task_lease(pool, claim.id)
+            .await
+            .expect("expire running signing task");
+    }
+    assert_signing_lease_lost(&queue, &retry).await;
+    assert!(
+        queue
+            .claim(&repo.shard, CASES, LEASE, "signer")
+            .await
+            .expect("only the reaper may recover expired running tasks")
+            .is_empty()
+    );
+    trace.expect(&[]).await;
+    assert_eq!(
+        queue
+            .requeue_expired(CASES)
+            .await
+            .expect("reap expired tasks"),
+        2
+    );
+    trace
+        .expect(&[
+            (SIGN, Some("running"), "pending"),
+            (SIGN, Some("running"), "cancelled"),
+        ])
+        .await;
+
+    for claim in [&retry, &success, &failure, &cancelled, &cancelled_expiry] {
+        assert_signing_lease_lost(&queue, claim).await;
+        trace.expect(&[]).await;
+    }
+
+    sqlx::query("UPDATE sign_tasks SET max_attempts = 2, run_at = now() WHERE id = $1")
+        .bind(retry.id)
+        .execute(pool)
+        .await
+        .expect("make the final retry due without waiting");
+    let final_claim = claim_one(&queue, repo.shard).await;
+    assert_eq!(final_claim.id, retry.id);
+    assert_eq!(final_claim.attempt.number(), retry.attempt.number() + 1);
+    trace.expect(&[(SIGN, Some("pending"), "running")]).await;
+    assert_signing_lease_lost(&queue, &retry).await;
+    trace.expect(&[]).await;
+
+    expire_sign_task_lease(pool, final_claim.id)
+        .await
+        .expect("expire final signing attempt");
+    assert_eq!(
+        queue
+            .requeue_expired(CASES)
+            .await
+            .expect("reap final attempt"),
+        1
+    );
+    trace
+        .expect(&[
+            (SIGN, Some("running"), "failed"),
+            (BUILD, Some("signing"), "finished"),
+        ])
+        .await;
+    trace.assert_complete::<SignTaskState>();
+    drop(leader);
+    test.close().await;
+}
+
+async fn discard_signing_jobs(pool: &PgPool, epoch: &SchedulerEpoch, jobs: &[JobAttempt]) {
+    let mut tx = pool.begin().await.expect("begin cancelling builds");
+    for &job in jobs {
+        PgBuildJobs
+            .cancel(&mut tx, epoch, job, CancelMode::Discard)
+            .await
+            .expect("discard build that awaits signing");
+    }
+    tx.commit().await.expect("commit build cancellations");
+}
+
+async fn assert_signing_lease_lost(queue: &PgSignTaskQueue, claim: &Claim<SignTask>) {
+    for outcome in [SIGNED, REFUSED] {
+        let result = queue.complete(claim, outcome).await;
+        assert!(
+            matches!(
+                result,
+                Err(SignTaskError::LeaseLost(lost))
+                    if lost.id == claim.id && lost.attempt == claim.attempt
+            ),
+            "completion must fence {claim:?}, got {result:?}",
+        );
+    }
+    let result = queue.renew(claim, LEASE).await;
+    assert!(
+        matches!(
+            result,
+            Err(SignTaskError::LeaseLost(lost))
+                if lost.id == claim.id && lost.attempt == claim.attempt
+        ),
+        "renewal must fence {claim:?}, got {result:?}",
+    );
 }
 
 async fn install_key(pool: &PgPool, project: Option<i64>, fingerprint: &str) -> PublicSigningKey {
@@ -579,16 +887,6 @@ async fn cancel_job(pool: &PgPool, claim: &Claim<SignTask>) {
         .execute(pool)
         .await
         .expect("cancel job after it was claimed for signing");
-}
-
-async fn expire(pool: &PgPool, task_id: i64) {
-    sqlx::query(
-        "UPDATE sign_tasks SET lease_expires_at = now() - interval '1 second' WHERE id = $1",
-    )
-    .bind(task_id)
-    .execute(pool)
-    .await
-    .expect("force lease expiration using database time");
 }
 
 #[derive(sqlx::FromRow)]

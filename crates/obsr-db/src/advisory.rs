@@ -34,11 +34,7 @@ pub async fn xact_lock(
     namespace: &str,
     name: &str,
 ) -> Result<(), sqlx::Error> {
-    let lock = advisory_lock(namespace, name);
-    let key = lock
-        .key()
-        .as_bigint()
-        .expect("PgAdvisoryLock::new derives a bigint key");
+    let key = lock_key(namespace, name);
     sqlx::query!("SELECT pg_advisory_xact_lock($1)", key)
         .execute(&mut **tx)
         .await?;
@@ -89,6 +85,13 @@ pub async fn try_session_lock(
 
 fn advisory_lock(namespace: &str, name: &str) -> PgAdvisoryLock {
     PgAdvisoryLock::new(format!("obsr:{namespace}:{name}"))
+}
+
+pub(crate) fn lock_key(namespace: &str, name: &str) -> i64 {
+    advisory_lock(namespace, name)
+        .key()
+        .as_bigint()
+        .expect("PgAdvisoryLock::new derives a bigint key")
 }
 
 async fn lock_connection(db: &Db) -> Result<PgConnection, sqlx::Error> {

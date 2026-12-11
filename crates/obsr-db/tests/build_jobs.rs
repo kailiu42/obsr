@@ -1,5 +1,10 @@
 #![cfg(feature = "testing")]
 
+#[path = "common/build_job_transitions.rs"]
+mod build_job_transitions;
+#[path = "common/transitions.rs"]
+mod transitions;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +17,8 @@ use obsr_db::build::{BuildError, SchedulerEpoch, Target};
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::leader::{LeaderElector, Leadership};
 use obsr_db::lease::Claim;
-use obsr_db::testing::TestDb;
+use obsr_db::sign::{PgSignTaskQueue, SignCompletion, SignOutcome};
+use obsr_db::testing::{TestDb, expire_build_job_lease};
 use obsr_db::wakeup::{PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
 use obsr_model::types::{Attempt, BuildOutcome, JobId};
 use sqlx::postgres::PgTransaction;
@@ -82,9 +88,31 @@ async fn invalid_transitions_are_rejected_by_both_api_and_database() {
 async fn commit_fences_expiry_attempt_and_handover_and_deduplicates_the_result() {
     let fixture = Fixture::start().await;
     let id = fixture.schedule("pkg", false).await;
+    let pool = fixture.test.db().pool();
+    assert!(
+        !expire_build_job_lease(pool, id)
+            .await
+            .expect("check undispatched lease expiry")
+    );
     let first = fixture.claim_one().await.item.lease;
-    fixture.expire(id).await;
+    assert!(
+        expire_build_job_lease(pool, id)
+            .await
+            .expect("expire the dispatched lease")
+    );
     let mut tx = fixture.begin().await;
+    assert!(matches!(
+        PgBuildJobs.mark_started(&mut tx, first).await,
+        Err(BuildError::Fenced)
+    ));
+    assert!(matches!(
+        PgBuildJobs.renew(&mut tx, first, LEASE).await,
+        Err(BuildError::Fenced)
+    ));
+    assert!(matches!(
+        PgBuildJobs.release(&mut tx, first).await,
+        Err(BuildError::Fenced)
+    ));
     assert!(matches!(
         PgBuildJobs
             .commit_result(&mut tx, first, &BuildOutcome::Succeeded, &[])
@@ -105,6 +133,11 @@ async fn commit_fences_expiry_attempt_and_handover_and_deduplicates_the_result()
             .await
             .expect("recover expired attempt"),
         1
+    );
+    assert!(
+        !expire_build_job_lease(pool, id)
+            .await
+            .expect("check reclaimed job has no lease")
     );
 
     let second = fixture.claim_one().await.item.lease;
@@ -400,8 +433,13 @@ async fn expired_leases_requeue_unless_cancelled() {
     tx.commit().await.expect("commit cancellation request");
     expect_hint(&mut dispatch, &format!("cancel:{}", cancel.get())).await;
     assert_eq!(fixture.state(cancel).await, "dispatched");
-    fixture.expire(retry).await;
-    fixture.expire(cancel).await;
+    for id in [retry, cancel] {
+        assert!(
+            expire_build_job_lease(fixture.test.db().pool(), id)
+                .await
+                .expect("expire the claimed lease")
+        );
+    }
     assert_eq!(
         fixture
             .queue
@@ -491,12 +529,26 @@ async fn signed_results_are_atomically_queued_and_retries_survive_a_signing_fail
         .expect("fetch queued signature");
     assert_eq!(shard, fixture.shard);
 
-    // Settlement is owned by the signing queue; reproduce its legal job transition here.
-    sqlx::query("UPDATE build_jobs SET state = 'finished', result = 'failed' WHERE id = $1")
-        .bind(id.get())
-        .execute(fixture.test.db().pool())
+    let signer = PgSignTaskQueue::new(fixture.test.db());
+    let task = signer
+        .claim(&shard, 1, LEASE, "signer")
         .await
-        .expect("record signing failure");
+        .expect("claim job's signature")
+        .pop()
+        .expect("one pending signature");
+    assert_eq!(task.item.job_id, id);
+    assert_eq!(
+        signer
+            .complete(
+                &task,
+                SignOutcome::Failed {
+                    error: "signer failed"
+                }
+            )
+            .await
+            .expect("record signing failure"),
+        SignCompletion::Failed
+    );
     assert_eq!(
         fixture
             .commit(lease, &BuildOutcome::Succeeded, &manifest)
@@ -761,16 +813,6 @@ impl Fixture {
             .fetch_one(self.test.db().pool())
             .await
             .expect("fetch job state")
-    }
-
-    async fn expire(&self, id: JobId) {
-        sqlx::query(
-            "UPDATE build_jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1",
-        )
-        .bind(id.get())
-        .execute(self.test.db().pool())
-        .await
-        .expect("expire lease using database time");
     }
 
     async fn close(self) {

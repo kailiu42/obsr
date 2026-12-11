@@ -16,13 +16,17 @@ use crate::dispatch::DispatchQueue;
 use crate::error::constraint;
 use crate::lease::{Attempt as QueueAttempt, Claim};
 use crate::pool::Db;
+use crate::transitions::StateMachine;
 use crate::wakeup::{self, Topic};
 
 const MATCH_BATCH: i64 = 64;
 const MATCH_BUDGET: i64 = 4_096;
 
 /// State of a job in the scheduler, dispatcher, signing, or import pipeline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// When changing the transition table, update PostgreSQL's
+/// `check_build_jobs_transition()` in a forward migration in the same PR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuildJobState {
     /// Ready for dispatch.
     Scheduled,
@@ -44,16 +48,53 @@ pub enum BuildJobState {
 
 impl BuildJobState {
     fn parse(value: &str) -> Result<Self, BuildError> {
-        match value {
-            "scheduled" => Ok(Self::Scheduled),
-            "dispatched" => Ok(Self::Dispatched),
-            "building" => Ok(Self::Building),
-            "signing" => Ok(Self::Signing),
-            "finished" => Ok(Self::Finished),
-            "done" => Ok(Self::Done),
-            "cancelled" => Ok(Self::Cancelled),
-            "failed" => Ok(Self::Failed),
-            _ => Err(BuildError::InvalidInput),
+        Self::from_db_str(value).ok_or(BuildError::InvalidInput)
+    }
+}
+
+impl StateMachine for BuildJobState {
+    const MACHINE: &'static str = "build_jobs";
+    const STATES: &'static [Self] = &[
+        Self::Scheduled,
+        Self::Dispatched,
+        Self::Building,
+        Self::Signing,
+        Self::Finished,
+        Self::Done,
+        Self::Cancelled,
+        Self::Failed,
+    ];
+    const INITIAL: &'static [Self] = &[Self::Scheduled];
+    const TRANSITIONS: &'static [(Self, Self)] = &[
+        (Self::Scheduled, Self::Dispatched),
+        (Self::Scheduled, Self::Cancelled),
+        (Self::Scheduled, Self::Failed),
+        (Self::Dispatched, Self::Building),
+        (Self::Dispatched, Self::Scheduled),
+        (Self::Dispatched, Self::Signing),
+        (Self::Dispatched, Self::Finished),
+        (Self::Dispatched, Self::Cancelled),
+        (Self::Building, Self::Scheduled),
+        (Self::Building, Self::Signing),
+        (Self::Building, Self::Finished),
+        (Self::Building, Self::Cancelled),
+        (Self::Signing, Self::Finished),
+        (Self::Signing, Self::Cancelled),
+        (Self::Finished, Self::Done),
+        (Self::Finished, Self::Cancelled),
+        (Self::Finished, Self::Failed),
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Scheduled => "scheduled",
+            Self::Dispatched => "dispatched",
+            Self::Building => "building",
+            Self::Signing => "signing",
+            Self::Finished => "finished",
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
         }
     }
 }
