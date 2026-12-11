@@ -57,8 +57,15 @@ cargo deny --locked check
 Install `cargo-deny` 0.22.3 for the same dependency checks as CI. The
 `obsr-model` XML contract tests require `xmllint` on `PATH` (`libxml2-utils`
 on Ubuntu/Debian, `libxml2-tools` on openSUSE). Report verification results in
-the PR; CI also checks commit sign-offs. Each commit needs a `Signed-off-by`
-trailer matching its author email (case-insensitively).
+the PR. Each commit needs a `Signed-off-by` trailer. CI normally requires the
+trailer email to match the commit's author email (case-insensitively).
+
+CI accepts `support@github.com` as a sign-off only when GitHub identifies
+Dependabot (account ID `49699333`) as the PR opener and the commit has the
+exact author email `49699333+dependabot[bot]@users.noreply.github.com` and
+committer email `noreply@github.com`. Human commits in bot PRs still need
+their own matching sign-offs. Kai manually rebase-merges bot PRs after the
+required checks and the Images smoke check pass.
 
 For changes under `deploy/`, install Python 3 with PyYAML and `jq`, then run:
 
