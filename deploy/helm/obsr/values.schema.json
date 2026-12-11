@@ -74,21 +74,35 @@
           }
         }
       },
-      "if": {
-        "required": ["url", "tls"],
-        "properties": {
-          "url": { "minLength": 1 },
-          "tls": {
-            "required": ["caSecret"],
-            "properties": { "caSecret": { "minLength": 1 } }
+      "allOf": [
+        {
+          "if": {
+            "required": ["url", "tls"],
+            "properties": {
+              "url": { "minLength": 1 },
+              "tls": {
+                "required": ["caSecret"],
+                "properties": { "caSecret": { "minLength": 1 } }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "url": { "pattern": "^(redis|valkey)s://" }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["username"],
+            "properties": { "username": { "minLength": 1 } }
+          },
+          "then": {
+            "required": ["existingSecret"],
+            "properties": { "existingSecret": { "minLength": 1 } }
           }
         }
-      },
-      "then": {
-        "properties": {
-          "url": { "pattern": "^(redis|valkey)s://" }
-        }
-      }
+      ]
     },
     "oidc": {
       "type": "object",
