@@ -1,0 +1,103 @@
+name: Solver compatibility
+
+on:
+  pull_request:
+    paths:
+      - 'crates/obsr-solv*/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/solv.yml'
+  schedule:
+    - cron: '31 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SOLV_NIGHTLY: nightly-2026-12-01
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  sanitize:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y clang cmake libclang-dev libclang-rt-dev zlib1g-dev liblzma-dev libzstd-dev
+      - run: rustup toolchain install "$SOLV_NIGHTLY" --profile minimal
+      - name: AddressSanitizer for Rust and C; UndefinedBehaviorSanitizer for C
+        env:
+          CC: clang
+          OBSR_SOLV_SANITIZE: address,undefined
+          RUSTFLAGS: -Zsanitizer=address
+        run: cargo "+$SOLV_NIGHTLY" test --locked -p obsr-solv-sys -p obsr-solv --target x86_64-unknown-linux-gnu
+
+  fuzz:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y clang cmake libclang-dev libclang-rt-dev zlib1g-dev liblzma-dev libzstd-dev
+      - run: rustup toolchain install "$SOLV_NIGHTLY" --profile minimal --component rust-src
+      - run: cargo install cargo-fuzz --locked --version 0.13.2
+      # solv_read is not part of the merge gate: libsolv 0.7.41's .solv reader has
+      # parser defects on malformed input (see crates/obsr-solv-sys/README.md), so it
+      # runs in the report-only nightly job below.
+      - name: Fuzz native input and OBS scheduler algorithms
+        working-directory: crates/obsr-solv
+        env:
+          CC: clang
+          OBSR_SOLV_SANITIZE: address,undefined
+        run: |
+          cargo "+$SOLV_NIGHTLY" fetch --locked --manifest-path fuzz/Cargo.toml
+          for target in pkg_header dep_parse expand_small meta_lines; do
+            cargo "+$SOLV_NIGHTLY" fuzz run "$target" -- -max_total_time=60 -max_len=2048
+          done
+          git diff --exit-code -- fuzz/Cargo.lock
+
+  fuzz-solv-reader:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    # Report-only until the known libsolv .solv reader defects are resolved upstream.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y clang cmake libclang-dev libclang-rt-dev zlib1g-dev liblzma-dev libzstd-dev
+      - run: rustup toolchain install "$SOLV_NIGHTLY" --profile minimal --component rust-src
+      - run: cargo install cargo-fuzz --locked --version 0.13.2
+      - name: Fuzz the .solv reader and writer
+        working-directory: crates/obsr-solv
+        env:
+          CC: clang
+          OBSR_SOLV_SANITIZE: address,undefined
+        run: cargo "+$SOLV_NIGHTLY" fuzz run solv_read -- -max_total_time=600 -max_len=2048
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: solv-reader-fuzz-artifacts
+          path: crates/obsr-solv/fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  differential:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
+      - run: rustup toolchain install
+      - run: bash crates/obsr-solv/difftest/nightly.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: solver-differential
+          path: target/solv-difftest/report.json

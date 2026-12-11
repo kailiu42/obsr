@@ -1,0 +1,50 @@
+[package]
+name = "obsr-solv-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4.13"
+obsr-solv = { path = ".." }
+
+[[bin]]
+name = "solv_read"
+path = "fuzz_targets/solv_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pkg_header"
+path = "fuzz_targets/pkg_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dep_parse"
+path = "fuzz_targets/dep_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "expand_small"
+path = "fuzz_targets/expand_small.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "meta_lines"
+path = "fuzz_targets/meta_lines.rs"
+test = false
+doc = false
+bench = false
