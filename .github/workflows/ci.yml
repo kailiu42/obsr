@@ -95,22 +95,15 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Self-test DCO checker
+        shell: bash
+        run: bash .github/scripts/check-dco-test.sh
       - name: Require sign-off on each PR commit
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          commits=$(git rev-list "$BASE_SHA..$HEAD_SHA")
-          failed=0
-          for commit in $commits; do
-            trailers=$(git show --no-patch --format='%(trailers:key=Signed-off-by,valueonly)' "$commit")
-            if [[ -z "$trailers" ]]; then
-              echo "::error::Commit $commit is missing a Signed-off-by trailer"
-              failed=1
-            fi
-          done
-          exit "$failed"
+        run: bash .github/scripts/check-dco.sh "$BASE_SHA" "$HEAD_SHA"
 
   sqlx-offline:
     runs-on: ubuntu-24.04
