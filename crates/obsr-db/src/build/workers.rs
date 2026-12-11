@@ -106,8 +106,8 @@ pub trait WorkerRepository: Sync {
     /// # Errors
     ///
     /// Returns [`BuildError::Conflict`] if the ID is already bound to another
-    /// subject, [`BuildError::InvalidInput`] for a malformed ID or empty subject,
-    /// or a database error if storage fails.
+    /// subject, [`BuildError::InvalidInput`] for a malformed ID, empty subject,
+    /// or input containing a NUL byte, or a database error if storage fails.
     fn register(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -142,7 +142,8 @@ pub trait WorkerRepository: Sync {
     ///
     /// # Errors
     ///
-    /// Returns a database error if the change cannot be stored.
+    /// Returns [`BuildError::InvalidInput`] if the ID or reason contains a NUL
+    /// byte, or a database error if the change cannot be stored.
     fn set_disabled(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -217,6 +218,27 @@ impl WorkerRepository for PgWorkers {
         hello: &WorkerHello,
         subject: &str,
     ) -> Result<bool, BuildError> {
+        if [
+            hello.worker_id.as_str(),
+            subject,
+            hello.pool.as_str(),
+            hello.sandbox.as_str(),
+            hello.worker_version.as_str(),
+        ]
+        .into_iter()
+        .any(|value| value.contains('\0'))
+            || hello.host_labels.iter().any(|label| label.contains('\0'))
+            || hello
+                .hardware
+                .as_ref()
+                .is_some_and(|hardware| hardware.cpu_flags.iter().any(|flag| flag.contains('\0')))
+            || hello
+                .linux
+                .as_ref()
+                .is_some_and(|linux| linux.version.contains('\0') || linux.flavor.contains('\0'))
+        {
+            return Err(BuildError::InvalidInput);
+        }
         let build_arches: Vec<_> = hello.build_arches.iter().map(Arch::as_str).collect();
         let changed = sqlx::query!(
             "INSERT INTO workers
@@ -323,6 +345,9 @@ impl WorkerRepository for PgWorkers {
             WorkerAvailability::Enabled => (false, None),
             WorkerAvailability::Disabled { reason } => (true, reason),
         };
+        if worker_id.contains('\0') || reason.is_some_and(|reason| reason.contains('\0')) {
+            return Err(BuildError::InvalidInput);
+        }
         let changed = sqlx::query!(
             "UPDATE workers
              SET disabled_at = CASE WHEN $2 THEN COALESCE(disabled_at, clock_timestamp()) END,

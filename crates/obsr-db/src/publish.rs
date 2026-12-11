@@ -62,6 +62,9 @@ pub enum PublishError {
     /// An input generation is negative.
     #[error("invalid publication input generation")]
     InvalidInputs,
+    /// The failure diagnostic contains a NUL byte.
+    #[error("publication failure diagnostic must not contain a NUL byte")]
+    InvalidDiagnostic,
     /// A stored publication state is unrecognized.
     #[error("invalid stored publication state")]
     InvalidState,
@@ -128,7 +131,8 @@ pub trait PublishedRepoRepository: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Rejects a stale or non-publishing operation, or a database failure.
+    /// Rejects a stale or non-publishing operation, a diagnostic containing a
+    /// NUL byte, or a database failure.
     fn mark_failed(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -235,6 +239,9 @@ impl PublishedRepoRepository for PgPublishedRepos {
         expected_generation: i64,
         error: &str,
     ) -> Result<i64, PublishError> {
+        if error.contains('\0') {
+            return Err(PublishError::InvalidDiagnostic);
+        }
         sqlx::query_scalar!(
             "WITH repository AS MATERIALIZED (
                  SELECT id FROM repositories WHERE id = $1 FOR KEY SHARE

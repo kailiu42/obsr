@@ -160,6 +160,20 @@ async fn replacement_invalidates_full_entries_and_advances_generation_atomically
             .expect("list replaced files")
             .is_empty()
     );
+
+    let mut writer = pool.begin().await.expect("begin stale selection");
+    let stale_entry = FullEntry {
+        name: chosen,
+        binary_id: indexed[1].id,
+    };
+    let result = PgBinaries
+        .set_full_entries(&mut writer, &target, &[stale_entry])
+        .await;
+    assert!(
+        matches!(result, Err(BuildError::Conflict)),
+        "selecting a replaced binary ID must conflict: {result:?}"
+    );
+    writer.rollback().await.expect("undo rejected selection");
     assert_eq!(
         PgBinaries
             .full_generation(&mut reader, &target)
@@ -170,7 +184,7 @@ async fn replacement_invalidates_full_entries_and_advances_generation_atomically
 }
 
 #[tokio::test]
-async fn full_entries_cannot_cross_repository_or_architecture() {
+async fn full_entries_for_another_repository_or_architecture_are_conflicts() {
     let (db, target, other_repo) = fixture().await;
     let pool = db.db().pool();
     let package = "example".parse().expect("valid package");
@@ -201,12 +215,13 @@ async fn full_entries_cannot_cross_repository_or_architecture() {
             name: "selected.rpm".parse().expect("valid full name"),
             binary_id,
         };
-        assert!(matches!(
-            PgBinaries
-                .set_full_entries(&mut tx, &wrong_target, &[entry])
-                .await,
-            Err(BuildError::InvalidInput)
-        ));
+        let result = PgBinaries
+            .set_full_entries(&mut tx, &wrong_target, &[entry])
+            .await;
+        assert!(
+            matches!(result, Err(BuildError::Conflict)),
+            "cross-target IDs and stale IDs violate the same foreign key: {result:?}"
+        );
         tx.rollback().await.expect("undo rejected write");
         let mut reader = pool.acquire().await.expect("open reader");
         assert_eq!(
@@ -273,6 +288,63 @@ async fn package_header_and_safe_filename_are_required_by_the_index() {
             Some(expected)
         );
     }
+}
+
+#[tokio::test]
+async fn nul_in_package_metadata_is_rejected_before_mutating_results() {
+    let (db, target, _) = fixture().await;
+    let pool = db.db().pool();
+    let package = "example".parse().expect("valid package");
+    let original = file("rpmlint.log", BinaryKind::Other);
+    let mut tx = pool.begin().await.expect("begin import");
+    let generation = PgBinaries
+        .replace_package_results(&mut tx, &target, &package, std::slice::from_ref(&original))
+        .await
+        .expect("index original result");
+
+    type SetField = fn(&mut BinaryPackage, String);
+    let cases: [(&str, SetField); 12] = [
+        ("name", |p, nul| p.name = nul),
+        ("version", |p, nul| p.version = nul),
+        ("release", |p, nul| p.release = nul),
+        ("provides", |p, nul| p.deps.provides.push(nul)),
+        ("requires", |p, nul| p.deps.requires.push(nul)),
+        ("conflicts", |p, nul| p.deps.conflicts.push(nul)),
+        ("obsoletes", |p, nul| p.deps.obsoletes.push(nul)),
+        ("recommends", |p, nul| p.deps.recommends.push(nul)),
+        ("suggests", |p, nul| p.deps.suggests.push(nul)),
+        ("supplements", |p, nul| p.deps.supplements.push(nul)),
+        ("enhances", |p, nul| p.deps.enhances.push(nul)),
+        ("source", |p, nul| p.deps.source = Some(nul)),
+    ];
+    for (field, insert_nul) in cases {
+        let mut candidate = package_file();
+        let BinaryKind::Package(header) = &mut candidate.kind else {
+            panic!("package fixture must include a package header");
+        };
+        insert_nul(header, "before\0after".to_owned());
+        let result = PgBinaries
+            .replace_package_results(&mut tx, &target, &package, &[candidate])
+            .await;
+        assert!(
+            matches!(result, Err(BuildError::InvalidInput)),
+            "embedded NUL in {field} must be rejected as invalid input: {result:?}"
+        );
+    }
+
+    assert_eq!(
+        PgBinaries
+            .full_generation(&mut tx, &target)
+            .await
+            .expect("read generation in transaction after rejected replacements"),
+        generation
+    );
+    let indexed = PgBinaries
+        .list_package(&mut tx, &target, &package)
+        .await
+        .expect("read original result in transaction after rejected replacements");
+    assert!(indexed.iter().map(|row| &row.file).eq([&original]));
+    tx.commit().await.expect("commit original result");
 }
 
 #[tokio::test]

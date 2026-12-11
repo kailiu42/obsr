@@ -141,7 +141,7 @@ pub trait SigningKeyRepository: Sync {
         key_id: i64,
     ) -> impl Future<Output = Result<Option<PublicSigningKey>, SigningKeyError>> + Send;
 
-    /// Retires the previous key in the scope and inserts the public key and encrypted envelope.
+    /// Retires the previous public key, removes its envelope, and installs the new key pair.
     fn create_or_replace(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -159,7 +159,7 @@ pub trait SigningKeyRepository: Sync {
         expires_at: Option<OffsetDateTime>,
     ) -> impl Future<Output = Result<PublicSigningKey, SigningKeyError>> + Send;
 
-    /// Loads the encrypted material for a key previously selected by the signer.
+    /// Loads the encrypted material for a key, if its envelope has not been retired.
     fn load_secret(
         &self,
         conn: &mut PgConnection,
@@ -236,8 +236,12 @@ impl SigningKeyRepository for PgSigningKeys {
         }
 
         sqlx::query!(
-            "UPDATE signing_keys SET retired_at = clock_timestamp()
-             WHERE (project_id = $1 OR (project_id IS NULL AND $1 IS NULL)) AND retired_at IS NULL",
+            "WITH retired AS (
+                 UPDATE signing_keys SET retired_at = clock_timestamp()
+                 WHERE (project_id = $1 OR (project_id IS NULL AND $1 IS NULL)) AND retired_at IS NULL
+                 RETURNING id
+             )
+             DELETE FROM signing_key_secrets USING retired WHERE key_id = retired.id",
             project_id,
         )
         .execute(&mut **tx)
