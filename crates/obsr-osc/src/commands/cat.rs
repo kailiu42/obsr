@@ -94,7 +94,7 @@ pub(crate) async fn run(context: &Context, args: Args, mode: Mode, no_pager: boo
     if let Some(value) = &args.revision {
         revision(value)?;
     }
-    let host = context.for_path(&cwd)?;
+    let host = context.for_remote(&cwd)?;
     let client = context.client(Some(host))?;
     let terminal = context.terminal(host);
     let remote = Remote::new(&client, &host.apiurl)?.with_ui(terminal.as_ref().map(|ui| ui as _));

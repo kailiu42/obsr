@@ -43,6 +43,7 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
         if path.is_dir() {
             let kind = kind_at(path)?;
             if kind == Some(StoreKind::Package) && options.do_package_tracking {
+                context.check_working_copy_conflict(path, StoreKind::Package)?;
                 println!(
                     "osc: warning: '{}' is already under version control",
                     path.display()
@@ -58,7 +59,7 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
                     .file_name()
                     .and_then(|name| name.to_str())
                     .ok_or_else(|| failure(format!("invalid package path '{}'", path.display())))?;
-                let project = open_project(context, parent, "add", "add").await?;
+                let (project, _) = open_project(context, parent, "add", "add").await?;
                 let added = project.add_package(name, options).map_err(check_error)?;
                 let dir = transaction_path(path);
                 println!("A    {}", dir.join("..").join(name).display());
@@ -78,6 +79,7 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
             }
             continue;
         }
+        context.check_working_copy_conflict(parent, StoreKind::Package)?;
         let (package, filename) = match PackageWc::discover(path) {
             Ok(selected) => selected,
             Err(WcError::NotWorkingCopy { .. }) => {
@@ -89,7 +91,7 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
         let Some(filename) = filename else {
             return Err(failure(format!("'{}' is a directory", path.display())));
         };
-        context.for_path(package.store.root())?;
+        context.for_working_copy(package.store.root())?;
         let relative = transaction_path(parent).join(&filename);
         match package
             .add_file(&filename, options, mode)

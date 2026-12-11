@@ -7,6 +7,7 @@ use obsr_osc_core::store::{Store, StoreKind};
 use obsr_osc_core::wc::update::{self, LinkMode, UpdateOptions};
 use obsr_osc_core::wc::{PackageWc, ProjectWc};
 
+use super::status::package_dir;
 use crate::args;
 use crate::context::Context;
 use crate::errors::{failure, wrong_options};
@@ -68,8 +69,9 @@ pub(crate) async fn run(context: &Context, opts: Args) -> Result<()> {
         if path.is_dir() && store.kind()? == Some(StoreKind::Project) {
             assert_not_git(&store)?;
             if projects.insert(store.root().to_owned()) {
+                context.check_working_copy_conflict(&path, StoreKind::Project)?;
                 let project = ProjectWc::open(&path)?;
-                let host = context.for_path(&path)?;
+                let host = context.for_working_copy(project.store.root())?;
                 let client = context.client(Some(host))?;
                 let terminal = context.terminal(host);
                 let remote = Remote::new(&client, &host.apiurl)?
@@ -99,12 +101,9 @@ pub(crate) async fn run(context: &Context, opts: Args) -> Result<()> {
     let mut unique = HashMap::new();
     let mut selected = Vec::new();
     for path in packages {
-        let parent = if path.is_dir() {
-            &path
-        } else {
-            path.parent().unwrap_or(Path::new("."))
-        };
+        let parent = package_dir(&path);
         assert_not_git(&Store::open_unchecked(parent)?)?;
+        context.check_working_copy_conflict(parent, StoreKind::Package)?;
         let (wc, _) = PackageWc::discover(&path)?;
         let identity = (wc.store.apiurl()?, wc.store.project()?, wc.store.package()?);
         if let Some(previous) = unique.get(&identity) {
@@ -122,7 +121,7 @@ pub(crate) async fn run(context: &Context, opts: Args) -> Result<()> {
     }
     let multiple = selected.len() > 1;
     for (path, wc) in selected {
-        let host = context.for_path(&path)?;
+        let host = context.for_working_copy(wc.store.root())?;
         let client = context.client(Some(host))?;
         let terminal = context.terminal(host);
         let remote =

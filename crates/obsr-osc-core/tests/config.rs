@@ -135,7 +135,7 @@ fn general_options_apply_overrides_without_changing_host_selection() {
     assert_eq!(config.general.exclude_glob, ["*.tmp", "#*#"]);
     assert_eq!(
         config
-            .configured_host("other")
+            .trusted_host("other")
             .expect("alias")
             .expect("host")
             .apiurl
@@ -144,9 +144,99 @@ fn general_options_apply_overrides_without_changing_host_selection() {
     );
     assert!(
         config
-            .configured_host("https://unconfigured.test")
+            .trusted_host("https://unconfigured.test")
             .expect("valid URL")
             .is_none()
+    );
+}
+
+#[test]
+fn trusts_sections_explicit_selection_and_the_effective_default() {
+    let temp = tempfile::tempdir().expect("create oscrc directory");
+    let path = temp.path().join("oscrc");
+    fs::write(
+        &path,
+        "[general]\napiurl=https://default.test/prefix\n\
+         [https://section.test]\naliases=section\n",
+    )
+    .expect("write oscrc");
+
+    for (env_default, expected_default) in [
+        (None, "https://default.test/prefix"),
+        (Some("https://env.test/"), "https://env.test/"),
+    ] {
+        let config = Config::load_with_env(
+            Some(&path),
+            Some("https://explicit.test"),
+            &[],
+            Some("https://wc.test"),
+            |key| match key {
+                "OSC_APIURL" => env_default.map(Into::into),
+                _ => None,
+            },
+        )
+        .expect("load oscrc with explicit selection");
+        for (selector, persistent) in [
+            ("section", true),
+            ("https://section.test/", true),
+            (expected_default, true),
+            ("https://explicit.test/", false),
+        ] {
+            let host = config.trusted_host(selector).unwrap().expect(selector);
+            assert_eq!(config.is_persistent(&host.apiurl), persistent, "{selector}");
+        }
+        assert!(config.trusted_host("https://wc.test").unwrap().is_none());
+        if env_default.is_some() {
+            assert!(
+                config
+                    .trusted_host("https://default.test/prefix")
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn working_copy_selection_does_not_confer_trust() {
+    let temp = tempfile::tempdir().expect("create oscrc directory");
+    let path = temp.path().join("oscrc");
+    let wc = "https://wc.test/prefix";
+    write_config(&path, "https://default.test");
+    let config = Config::load_with_env(Some(&path), None, &[], Some(wc), |_| None)
+        .expect("load working-copy URL");
+    assert_eq!(config.active.apiurl.as_str(), wc);
+    assert!(config.trusted_host(wc).unwrap().is_none());
+    assert!(!config.is_persistent(&config.active.apiurl));
+
+    write_config(&path, "https://wc.test/prefix///");
+    let config = Config::load_with_env(Some(&path), None, &[], Some(wc), |_| None)
+        .expect("load working-copy URL matching the default");
+    assert_eq!(
+        config.trusted_host(wc).unwrap().unwrap().apiurl,
+        config.active.apiurl
+    );
+    assert!(config.is_persistent(&config.active.apiurl));
+}
+
+#[test]
+fn explicit_selection_ignores_an_invalid_inactive_default() {
+    let temp = tempfile::tempdir().expect("create oscrc directory");
+    let path = temp.path().join("oscrc");
+    write_config(&path, "not a URL");
+    let config = Config::load_with_env(
+        Some(&path),
+        Some("https://explicit.test"),
+        &[],
+        None,
+        |_| None,
+    )
+    .expect("valid explicit selector takes precedence");
+    assert!(
+        config
+            .trusted_host("https://explicit.test")
+            .unwrap()
+            .is_some()
     );
 }
 

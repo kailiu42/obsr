@@ -5,11 +5,14 @@ use std::path::Path;
 use anyhow::{Result, anyhow};
 use clap::Args as ClapArgs;
 use obsr_osc_core::auth::DeviceFlowUi;
+use obsr_osc_core::config::Host;
 use obsr_osc_core::diff::{DiffSource, ServerDiff};
 use obsr_osc_core::remote::Remote;
+use obsr_osc_core::store::StoreKind;
 use obsr_osc_core::wc::diff::Unversioned;
 use obsr_osc_core::wc::{PackageWc, WcError, is_scm_managed};
 
+use super::status::package_dir;
 use crate::context::Context;
 use crate::{args, errors, pager};
 
@@ -52,17 +55,19 @@ pub(crate) async fn run(
     reject_scm(Path::new("."), command)?;
     let link = args.link || link_alias;
     if link && let [project, package] = args.paths.as_slice() {
-        return run_link(context, &args, no_pager, Path::new("."), project, package).await;
+        let host = context.for_remote(Path::new("."))?;
+        return run_link(context, &args, no_pager, host, project, package).await;
     }
 
-    let packages = working_packages(&args.paths, command)?;
+    let packages = working_packages(context, &args.paths, command)?;
     if link {
         let selected = &packages[0];
+        let host = context.for_working_copy(selected.working.store.root())?;
         return run_link(
             context,
             &args,
             no_pager,
-            selected.working.store.root(),
+            host,
             &selected.project,
             &selected.package,
         )
@@ -88,7 +93,7 @@ pub(crate) async fn run(
                 .map_err(wc_error)?
                 .into()
         } else {
-            let host = context.for_path(selected.working.store.root())?;
+            let host = context.for_working_copy(selected.working.store.root())?;
             let client = context.client(Some(host))?;
             let terminal = context.terminal(host);
             let remote = Remote::new(&client, &host.apiurl)?
@@ -162,11 +167,10 @@ async fn run_link(
     context: &Context,
     args: &Args,
     no_pager: bool,
-    from: &Path,
+    host: &Host,
     project: &str,
     package: &str,
 ) -> Result<()> {
-    let host = context.for_path(from)?;
     let client = context.client(Some(host))?;
     let terminal = context.terminal(host);
     let remote = Remote::new(&client, &host.apiurl)?
@@ -215,12 +219,13 @@ struct Selection {
     files: Vec<String>,
 }
 
-fn working_packages(paths: &[String], command: &str) -> Result<Vec<Selection>> {
+fn working_packages(context: &Context, paths: &[String], command: &str) -> Result<Vec<Selection>> {
     let mut packages = Vec::<Selection>::new();
     let fallback = paths.is_empty().then_some(".");
     for original in paths.iter().map(String::as_str).chain(fallback) {
         let path = Path::new(original);
         reject_scm(path, command)?;
+        context.check_working_copy_conflict(package_dir(path), StoreKind::Package)?;
         let (working, file) = PackageWc::discover(path).map_err(wc_error)?;
         let project = working
             .store
