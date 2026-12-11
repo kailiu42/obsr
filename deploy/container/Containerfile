@@ -20,17 +20,18 @@ RUN rustup toolchain install
 FROM builder AS binaries
 ARG TARGETARCH
 COPY . .
-RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry \
+# Cargo's package lock is outside this mount, so every stage must lock the mount.
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
     cargo build --release --locked -p obsr-admin -p obsr-backend-server -p obsr-api \
     && install -Dm755 -t /out target/release/obsr-admin target/release/obsr-backend target/release/obsr-api
 
 FROM builder AS licenses
 ARG TARGETARCH
-RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry \
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
     cargo install --locked cargo-about --version 0.9.3 --features cli
 COPY . .
-RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry \
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
     install -Dm644 LICENSE /out/GPL-2.0.txt \
     && install -m644 deploy/container/licenses/GPL-3.0.txt /out/ \
     && cargo about generate --workspace --locked --fail --config deploy/container/about.toml \

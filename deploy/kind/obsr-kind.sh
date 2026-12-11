@@ -366,7 +366,8 @@ image_smoke() (
         k -n obsr describe "job/$job" >&2
         die 'the migration Job did not create a Pod'
     fi
-    # The process may already have exited. A scheduled Pod alone is not proof it ran.
+    # No database is configured, so the process may already have exited.
+    # A scheduled Pod alone is not proof it ran.
     if ! k -n obsr wait --for='jsonpath={.status.containerStatuses[?(@.name=="migrate")].state.*.startedAt}' \
         "$migrate_pod" --timeout=60s ||
        ! k -n obsr get "$migrate_pod" -o json | jq -e '
