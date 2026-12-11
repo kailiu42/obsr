@@ -8,7 +8,6 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
-humantime.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
