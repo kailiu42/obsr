@@ -23,6 +23,16 @@ fn expand() -> Result<()> {
     check_kind(Kind::Expand, "expand")
 }
 
+#[test]
+fn version() -> Result<()> {
+    check_kind(Kind::Version, "version")
+}
+
+#[test]
+fn rich() -> Result<()> {
+    check_kind(Kind::Rich, "rich")
+}
+
 fn check_kind(kind: Kind, name: &str) -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")

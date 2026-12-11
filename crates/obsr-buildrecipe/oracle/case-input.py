@@ -8,7 +8,13 @@ import tomllib
 
 kind, directory = sys.argv[1:]
 root = Path(directory)
-kinds = {"prjconf": "input.conf", "macros": "input.macros", "expand": "input.repo"}
+kinds = {
+    "prjconf": "input.conf",
+    "macros": "input.macros",
+    "expand": "input.repo",
+    "version": "input.txt",
+    "rich": "input.txt",
+}
 with (root / "case.toml").open("rb") as manifest:
     case = tomllib.load(manifest)
 

@@ -17,7 +17,11 @@ if [[ -n ${OBS_BUILD_CHECKOUT:-} ]]; then
         echo "Using explicit host Perl oracle ($tag)" >&2
         exit
     fi
-    [[ $# == 2 ]] || { echo "Usage: $0 KIND CASE_DIR" >&2; exit 2; }
+    if [[ ${1:-} == --batch ]]; then
+        exec env -i "PATH=$PATH" LC_ALL=C PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0 \
+            perl -I "$upstream" "$oracle/dump.pl" --batch
+    fi
+    [[ $# == 2 ]] || { echo "Usage: $0 KIND CASE_DIR | --batch" >&2; exit 2; }
     python3 "$oracle/case-input.py" "$1" "$2" |
         env -i "PATH=$PATH" LC_ALL=C PERL_HASH_SEED=0 PERL_PERTURB_KEYS=0 \
             perl -I "$upstream" "$oracle/dump.pl" "$1"
@@ -39,10 +43,22 @@ if [[ ${1:-} == --build ]]; then
     cat -- "$idfile"
     exit
 fi
-[[ $# == 2 ]] || { echo "Usage: $0 KIND CASE_DIR" >&2; exit 2; }
+batch=false
+if [[ ${1:-} == --batch && $# == 1 ]]; then
+    batch=true
+else
+    [[ $# == 2 ]] || { echo "Usage: $0 KIND CASE_DIR | --batch" >&2; exit 2; }
+fi
 image=${ORACLE_IMAGE:-$("$oracle/run.sh" --build)}
 [[ $image =~ ^(sha256:)?[a-f0-9]{64}$ ]] || { echo "Oracle image ID required" >&2; exit 2; }
+sandbox=(--rm --pull=never -i --network=none --read-only --cap-drop=ALL
+    --security-opt=no-new-privileges --pids-limit=32 --memory=512m --cpus=1
+    --user 65534:65534)
+if $batch; then
+    # Requests and answers are JSON lines; see CANONICAL.md. Replace this
+    # shell so that the caller's SIGTERM reaches the container.
+    exec timeout --foreground "${ORACLE_BATCH_TIMEOUT:-1200s}" \
+        "$runtime" run "${sandbox[@]}" --sig-proxy=true "$image" --batch
+fi
 python3 "$oracle/case-input.py" "$1" "$2" |
-    timeout --foreground 45s "$runtime" run --rm --pull=never -i --network=none --read-only --cap-drop=ALL \
-        --security-opt=no-new-privileges --pids-limit=32 --memory=512m --cpus=1 \
-        --user 65534:65534 "$image" "$1"
+    timeout --foreground 45s "$runtime" run "${sandbox[@]}" "$image" "$1"

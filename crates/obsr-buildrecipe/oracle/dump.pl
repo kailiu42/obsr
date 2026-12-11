@@ -3,16 +3,13 @@ use strict;
 use warnings;
 use Build;
 use Build::Rpm;
+use Build::Deb;
+use Build::Apk;
 use Encode qw(encode_utf8);
 use JSON::PP;
 use MIME::Base64 qw(decode_base64);
 
-my ($kind) = @ARGV;
 my $json = JSON::PP->new->utf8->canonical;
-my $case = $json->decode(do { local $/; <STDIN> });
-my $input = decode_base64($case->{input});
-my @layers = map { decode_base64($_) } @{$case->{configs}};
-my %result;
 
 sub bytes {
   return [unpack('C*', $_[0])];
@@ -98,47 +95,135 @@ sub expand_line {
     : {output => bytes($output)};
 }
 
-for my $arch (@{$case->{arches}}) {
-  die "duplicate architecture $arch\n" if exists $result{$arch};
-  if ($kind eq 'prjconf') {
-    my $input_config = @layers ? Build::combine_configs(@layers, $input) : $input;
-    my ($config, $warnings) = read_config($arch, $input_config);
-    my $value = {config => canonical_config($config, $warnings)};
-    if ($case->{probe_macros}) {
+sub lines {
+  my ($text) = @_;
+  my @lines = split("\n", $text, -1);
+  pop @lines if @lines && $lines[-1] eq '';
+  return @lines;
+}
+
+sub sign {
+  my ($order) = @_;
+  return $order <=> 0;
+}
+
+sub compare_versions {
+  my ($line) = @_;
+  my ($left, $right) = split(/\t/, $line, 2);
+  die "version line without a tab\n" unless defined $right;
+  return {
+    rpm => sign(Build::Rpm::verscmp($left, $right)),
+    rpm_dependency => sign(Build::Rpm::verscmp($left, $right, 1)),
+    deb => sign(Build::Deb::verscmp($left, $right)),
+    apk => sign(Build::Apk::verscmp($left, $right)),
+  };
+}
+
+my @rich_ops = (undef, 'and', 'or', 'if', 'unless', 'else', 'with', 'without');
+
+sub rich_tree {
+  my ($node) = @_;
+  return {atom => bytes($node->[1])} unless $node->[0];
+  my $op = $rich_ops[$node->[0]];
+  die "unexpected rich operator $node->[0]\n" unless defined $op && $op ne 'else';
+  return {op => $op, args => [map { rich_tree($_) } @$node[1 .. $#$node]]};
+}
+
+sub rich_dep {
+  my ($line) = @_;
+  my $tree = Build::Rpm::parse_rich_dep($line);
+  return {
+    tree => $tree ? rich_tree($tree) : undef,
+    testcase => bytes(Build::Rpm::testcaseformat($line)),
+  };
+}
+
+sub evaluate {
+  my ($kind, $case) = @_;
+  my $input = decode_base64($case->{input});
+  my @layers = map { decode_base64($_) } @{$case->{configs} || []};
+  my %result;
+  die "at least one architecture is required\n" unless @{$case->{arches} || []};
+  for my $arch (@{$case->{arches}}) {
+    die "duplicate architecture $arch\n" if exists $result{$arch};
+    if ($kind eq 'prjconf') {
+      my $input_config = @layers ? Build::combine_configs(@layers, $input) : $input;
+      my ($config, $warnings) = read_config($arch, $input_config);
+      my $value = {config => canonical_config($config, $warnings)};
+      if ($case->{probe_macros}) {
+        my (%macros, %args);
+        Build::Rpm::initmacros($config, \%macros, \%args);
+        for my $name (sort keys %macros) {
+          next if exists $args{$name};
+          my (%probe_macros, %probe_args);
+          %probe_macros = %macros;
+          %probe_args = %args;
+          $value->{probes}->{$name} = expand_line('%{' . $name . '}', \%probe_macros, \%probe_args);
+        }
+      }
+      $result{$arch} = $value;
+    } elsif ($kind eq 'macros') {
+      my ($config) = read_config($arch, '');
       my (%macros, %args);
       Build::Rpm::initmacros($config, \%macros, \%args);
-      for my $name (sort keys %macros) {
-        next if exists $args{$name};
-        my (%probe_macros, %probe_args);
-        %probe_macros = %macros;
-        %probe_args = %args;
-        $value->{probes}->{$name} = expand_line('%{' . $name . '}', \%probe_macros, \%probe_args);
+      my @lines = split("\n", $input, -1);
+      pop @lines if @lines && $lines[-1] eq '';
+      $result{$arch} = {lines => [map { expand_line($_, \%macros, \%args) } @lines]};
+    } elsif ($kind eq 'expand') {
+      my ($config) = read_config($arch, Build::combine_configs(@layers));
+      open my $repo, '<', \$input or die "open in-memory repository: $!";
+      Build::readdeps($config, undef, $repo);
+      my @responses;
+      for my $request (@{$case->{requests}}) {
+        my @native;
+        my @prefix = $case->{extract_native} ? ('--extractnative--', \@native) : ();
+        my ($ok, @result) = Build::expand($config, @prefix, map { encode_utf8($_) } @$request);
+        push @responses, $ok
+          ? {packages => bytes_list(\@result), native => bytes_list(\@native)}
+          : {diagnostics => bytes_list(\@result)};
       }
+      $result{$arch} = {requests => \@responses};
+    } elsif ($kind eq 'version') {
+      $result{$arch} = {comparisons => [map { compare_versions($_) } lines($input)]};
+    } elsif ($kind eq 'rich') {
+      $result{$arch} = {deps => [map { rich_dep($_) } lines($input)]};
+    } else {
+      die "unknown recipe kind: $kind\n";
     }
-    $result{$arch} = $value;
-  } elsif ($kind eq 'macros') {
-    my ($config) = read_config($arch, '');
-    my (%macros, %args);
-    Build::Rpm::initmacros($config, \%macros, \%args);
-    my @lines = split("\n", $input, -1);
-    pop @lines if @lines && $lines[-1] eq '';
-    $result{$arch} = {lines => [map { expand_line($_, \%macros, \%args) } @lines]};
-  } elsif ($kind eq 'expand') {
-    my ($config) = read_config($arch, Build::combine_configs(@layers));
-    open my $repo, '<', \$input or die "open in-memory repository: $!";
-    Build::readdeps($config, undef, $repo);
-    my @responses;
-    for my $request (@{$case->{requests}}) {
-      my @native;
-      my @prefix = $case->{extract_native} ? ('--extractnative--', \@native) : ();
-      my ($ok, @result) = Build::expand($config, @prefix, map { encode_utf8($_) } @$request);
-      push @responses, $ok
-        ? {packages => bytes_list(\@result), native => bytes_list(\@native)}
-        : {diagnostics => bytes_list(\@result)};
-    }
-    $result{$arch} = {requests => \@responses};
-  } else {
-    die "unknown recipe kind: $kind\n";
   }
+  return \%result;
 }
-print $json->encode(\%result), "\n";
+
+if (($ARGV[0] // '') eq '--batch') {
+  # One request per line; each answer is one line on a private copy of
+  # STDOUT, so upstream prints cannot corrupt the protocol stream.
+  open(my $protocol, '>&', \*STDOUT) or die "dup stdout: $!";
+  open(STDOUT, '>&', \*STDERR) or die "redirect stdout: $!";
+  $protocol->autoflush(1);
+  $SIG{TERM} = sub { exit 143 };
+  print $protocol $json->encode({ready => 1, protocol => 1}), "\n";
+  while (my $line = <STDIN>) {
+    my $request = eval { $json->decode($line) };
+    my $answer;
+    if (!$request) {
+      $answer = {id => undef, failure => bytes("bad request: $@")};
+    } else {
+      my $result = eval {
+        local $SIG{ALRM} = sub { die "oracle case timed out\n" };
+        alarm 5;
+        my $value = evaluate($request->{kind}, $request);
+        alarm 0;
+        $value;
+      };
+      alarm 0;
+      $answer = defined $result ? {id => $request->{id}, result => $result}
+        : {id => $request->{id}, failure => bytes($@ || 'unknown failure')};
+    }
+    print $protocol $json->encode($answer), "\n";
+  }
+  exit 0;
+}
+
+my ($kind) = @ARGV;
+my $case = $json->decode(do { local $/; <STDIN> });
+print $json->encode(evaluate($kind, $case)), "\n";

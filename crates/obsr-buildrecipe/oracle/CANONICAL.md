@@ -10,7 +10,15 @@ one expansion budget across those calls for each architecture; independent
 `prjconf` macro probes still use a fresh per-line budget. An `expand` case reads
 `input.repo` in Build's Intrepo format and combines the `configs` layers. Each
 entry in `requests` is one argument list for expansion; `extract_native` enables
-native dependency extraction for each request.
+native dependency extraction for each request. A `version` case reads
+`input.txt` as LF-separated `LEFT<TAB>RIGHT` pairs and gives, for each pair,
+`rpm`, `rpm_dependency` (missing version or release parts match anything),
+`deb` and `apk` comparison results of -1, 0 or 1. A `rich` case reads
+`input.txt` as LF-separated dependencies and gives, for each one, the
+`parse_rich_dep` `tree` and the `testcase_format` bytes. A tree is `null` if
+parsing fails, `{"atom": bytes}`, or `{"op": OP, "args": [...]}` where `OP` is
+`and`, `or`, `if`, `unless`, `with` or `without`; `if` and `unless` have a third
+argument for `else`. Their `arches` list is normally `["noarch"]`.
 
 The output is an object keyed by architecture. Configuration keys use the
 upstream spelling where possible. All arbitrary byte strings, including valid
@@ -42,3 +50,16 @@ are minimal behavior examples authored for this suite.
 Known differences use an exact case stem, an RFC 6901 JSON Pointer, and the
 exact old and new outcomes. An expansion request and a macro outcome are
 compared as a unit. A byte string is compared as one value.
+
+## Batch protocol
+
+`run.sh --batch` (and `dump.pl --batch`) starts one oracle process for many
+cases. It first writes `{"ready":1,"protocol":1}`. Each input line is one
+request: the `case-input.py` encoding of a case (the input and each config
+layer in base64) with a numeric `id` and a `kind`. Each request gets one answer
+line, `{"id":ID,"result":OUTPUT}` or `{"id":ID,"failure":BYTES}`; a failure
+means that the oracle died on or timed out (5 s) on that case. Answers go
+through a private copy of standard output, so prints from obs-build go to
+standard error. The container runs with the same limits as for single cases;
+`ORACLE_BATCH_TIMEOUT` (default `1200s`) bounds the whole batch.
+
