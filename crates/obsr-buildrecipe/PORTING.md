@@ -13,7 +13,11 @@ repository query caches in caller-owned objects rather than process globals.
 | `Build::Rpm::parse` metadata | `spec::SpecParser::parse` |
 | `Build::recipe2buildtype`, `Build::parse_typed` | `recipe::RecipeType::from_recipe_name`, `recipe::parse_typed` |
 | `bs_srcserver::rpm_includecallback` | `recipe::PackageIncludes` with a revision-scoped reader |
+| `Build::Deb::parse`, `basearch`, `obsarch` | `recipe::deb::{parse, basearch, obsarch}` |
+| `Build::Arch::parse` | `recipe::arch::parse` |
+| `Build::Apk::parse` | `recipe::apk::parse` |
 | `Build::{Rpm,Deb,Apk}::verscmp` | `version::{rpm,deb,apk}` |
+| Comparator selection in `Build::matchsingledep` and `Build::addproviders` | `version::for_binarytype` |
 | `Build::Rpm::parse_rich_dep`, `testcaseformat`, `shiftrich` | `deps::parse_rich_dep`, `deps::testcase_format`, `deps::shift_rich` |
 | `Build::matchsingledep`, `whatprovides` | `deps::matches`, `expand::RepoQuery::what_provides` |
 | `Build::Intrepo::parse` | `expand::MemRepo::parse` |
@@ -52,3 +56,31 @@ In obs-build `20261204`, the `%[...]` delimiter matcher consumes the rest of
 the expansion fragment. An inline suffix or second `%[...]` can therefore
 produce a syntax diagnostic instead of being emitted. The macro golden tests
 preserve this behavior of the pinned Perl oracle.
+
+## Debian, Arch, and Alpine recipes
+
+The three parsers return `RecipeInfo` with exactly the keys upstream sets.
+Upstream emits no `subpacks` for dsc files or PKGBUILDs (a split PKGBUILD
+reports only `pkgname[0]`) and no `exclarch` for APKBUILDs, and neither do
+these ports. A PKGBUILD's `source`, `source_i686`, and `source_x86_64` arrays
+are kept in `RecipeInfo::source_lists`. An APKBUILD's `subpacks` starts with
+the main package name, which is empty when `subpackages` is set without
+`pkgname`; upstream stores an undefined value there.
+
+Arch dependency versions use the RPM dependency comparator, as in `Build.pm`;
+this intentionally differs from pacman's `vercmp`.
+
+The PKGBUILD and APKBUILD ports keep upstream's percent-encoded quoting model
+privately, so quoting, expansion, and splitting match byte for byte. Static
+patterns use the `regex` crate with Unicode disabled; Perl's `$` anchor is
+reproduced where it can match before a final newline. APKBUILD glob patterns
+are first rendered as the Perl text `glob2re` builds and then translated, so
+character classes keep Perl's meaning, including `[]` and literal `!` and `^`.
+A glob Perl cannot compile, like an `elif` without `if`, makes upstream die;
+the ports return `RecipeError::Malformed`.
+
+Upstream has no work limits. The ports reject recipes over 4 MiB, more than
+32 MiB of expansion output, and expansion nested over 64 levels with
+`RecipeError::ResourceLimit`. An APKBUILD multi-line quoted value is scanned
+for balance incrementally instead of being re-split for each added line.
+The corresponding oracle cases are in `oracle/limits/recipe/`.

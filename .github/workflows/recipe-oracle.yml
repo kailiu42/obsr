@@ -112,3 +112,66 @@ jobs:
             target/recipe-gen-diff/oracle-stderr.log
             target/recipe-gen-diff/cases/
           retention-days: 7
+
+  recipe-corpus:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [debian-dsc, debian-control, arch, alpine, versions]
+    env:
+      CONTAINER_RUNTIME: docker
+      RECIPE_FAMILY: ${{ matrix.family }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: corpus-ref
+        env:
+          CORPUS_HASH: ${{ hashFiles('crates/obsr-buildrecipe/corpus/recipes.toml', 'crates/obsr-buildrecipe/corpus/recipes/*.py', 'crates/obsr-buildrecipe/corpus/manifest.toml') }}
+        run: echo "hash=$CORPUS_HASH" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        id: corpus-cache
+        if: matrix.family != 'versions'
+        with:
+          path: target/recipe-corpus-cache/${{ matrix.family }}
+          key: recipe-corpus-v1-${{ matrix.family }}-${{ steps.corpus-ref.outputs.hash }}
+          restore-keys: recipe-corpus-v1-${{ matrix.family }}-
+      # Versions are collected from parsed inputs; reuse the three input caches.
+      - uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        if: matrix.family == 'versions'
+        with:
+          path: target/recipe-corpus-cache/debian-dsc
+          key: recipe-corpus-v1-debian-dsc-${{ steps.corpus-ref.outputs.hash }}
+          restore-keys: recipe-corpus-v1-debian-dsc-
+      - uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        if: matrix.family == 'versions'
+        with:
+          path: target/recipe-corpus-cache/arch
+          key: recipe-corpus-v1-arch-${{ steps.corpus-ref.outputs.hash }}
+          restore-keys: recipe-corpus-v1-arch-
+      - uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        if: matrix.family == 'versions'
+        with:
+          path: target/recipe-corpus-cache/alpine
+          key: recipe-corpus-v1-alpine-${{ steps.corpus-ref.outputs.hash }}
+          restore-keys: recipe-corpus-v1-alpine-
+      - run: rustup toolchain install
+      - run: crates/obsr-buildrecipe/oracle/corpus-diff.sh --recipes "$RECIPE_FAMILY"
+      - uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        if: ${{ !cancelled() && matrix.family != 'versions' && steps.corpus-cache.outputs.cache-hit != 'true' && hashFiles('target/recipe-oracle/run.*/corpus-ready') != '' }}
+        with:
+          path: target/recipe-corpus-cache/${{ matrix.family }}
+          key: recipe-corpus-v1-${{ matrix.family }}-${{ steps.corpus-ref.outputs.hash }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: recipe-corpus-${{ matrix.family }}
+          path: |
+            target/recipe-oracle/report.md
+            target/recipe-oracle/run.*/prepare.log
+            target/recipe-oracle/run.*/sources.tsv
+            target/recipe-oracle/run.*/version-pairs.tsv
+            target/recipe-oracle/run.*/samples/
+          retention-days: 7
