@@ -592,16 +592,18 @@ struct Balance {
     parens: usize,
     brackets: usize,
     continuation: bool,
+    trailing_backslash: bool,
 }
 
 impl Balance {
     fn add(&mut self, mut line: &[u8]) {
-        self.continuation = false;
+        // Only the separator before this line has been seen so far.
+        self.continuation = std::mem::take(&mut self.trailing_backslash);
         while let Some((&b, rest)) = line.split_first() {
             line = rest;
             match b {
                 b'\\' => {
-                    self.continuation = rest.is_empty();
+                    self.trailing_backslash = rest.is_empty();
                     line = rest.get(1..).unwrap_or_default();
                 }
                 b'%' => match rest {

@@ -30,3 +30,8 @@ selected packages from native requirements and `ExpandError` preserves diagnosti
 The [test mapping](tests/upstream/PROVENANCE.md) identifies the replayed upstream
 assertions. Deliberate parser limits and corresponding oracle outcomes are
 recorded in [`known-differences.toml`](known-differences.toml).
+
+In obs-build `20261204`, the `%[...]` delimiter matcher consumes the rest of
+the expansion fragment. An inline suffix or second `%[...]` can therefore
+produce a syntax diagnostic instead of being emitted. The macro golden tests
+preserve this behavior of the pinned Perl oracle.

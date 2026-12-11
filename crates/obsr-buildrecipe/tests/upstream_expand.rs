@@ -113,6 +113,22 @@ upstream_vectors!(
 );
 
 #[test]
+fn qualified_preferences_do_not_install_an_empty_package() {
+    let config = read_config(b"noarch", b"Type: spec\nPrefer: foo:a foo:b\n");
+    let repo = repo(
+        "P: foo = 1\nR: cap\nP: a = 1 cap\nP: b = 1 cap\n",
+        IntrepoOptions::default(),
+    );
+    let error = BuildExpander::new(&config, &repo)
+        .expand(&ExpandRequest::from_args(["foo"]))
+        .expect_err("only qualified preferences leave no ordered choice");
+    assert_eq!(
+        error.diagnostics,
+        strings(&["have choice for cap needed by foo: "])
+    );
+}
+
+#[test]
 fn intrepo_version_files_and_testcase_notation() {
     let input = b"F:real.path.x86_64-0/0/0: binary\xff location\n\
         R:real.path.x86_64-0/0/0: lib (>> 1) (foo with bar) /file rpmlib(Foo) <= 1 lib (>> 1)\n\

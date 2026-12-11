@@ -614,10 +614,12 @@ impl<'a, 'repo: 'a, R: RepoQuery<'repo>> Solver<'a, 'repo, R> {
             _ if pass != Pass::Report => self.pending.push(pending),
             _ => {
                 let mut message = with_owner(b"have choice for ", pending.dep, pending.owner);
-                message.push(b':');
+                message.extend_from_slice(b": ");
                 choices.sort_unstable();
-                for pkg in choices {
-                    message.push(b' ');
+                for (index, pkg) in choices.into_iter().enumerate() {
+                    if index > 0 {
+                        message.push(b' ');
+                    }
                     message.extend_from_slice(pkg);
                 }
                 self.errors.push(message);
@@ -735,10 +737,8 @@ impl<'a, 'repo: 'a, R: RepoQuery<'repo>> Solver<'a, 'repo, R> {
                         .copied()
                         .find(|&p| p == pref.as_slice() && preferred(p, false))
                 });
-                // obs-build selects the first *unqualified* matching entry; when
-                // all matches were qualified, Perl installs the empty key.
                 choices.clear();
-                choices.push(chosen.unwrap_or_default());
+                choices.extend(chosen);
             }
         }
     }
