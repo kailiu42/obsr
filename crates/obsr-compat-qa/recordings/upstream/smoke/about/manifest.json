@@ -1,0 +1,41 @@
+{
+  "format": 1,
+  "scenario": "smoke/about",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:b94692c4feb4b3a72523af85cba912e60d61515dfc5e9ff2a5ed4d86a1414a1c",
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": [
+    [
+      "http://127.0.0.1:3000",
+      "{{base_url}}"
+    ],
+    [
+      "Admin",
+      "{{login:admin}}"
+    ]
+  ],
+  "steps": [
+    {
+      "name": "about",
+      "method": "GET",
+      "path": "/about",
+      "identity": "anonymous",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "d8e505833753e567024e53a0a2c72ad7",
+      "size": 174,
+      "retained": true
+    }
+  ]
+}

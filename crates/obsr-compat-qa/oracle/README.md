@@ -1,0 +1,46 @@
+# Local upstream OBS oracle
+
+`up.sh` fetches the Git commit in [`UPSTREAM_REF`](../upstream/UPSTREAM_REF)
+with its pinned submodule into `target/compat-oracle/open-build-service/`.
+It uses the pinned checkout's development Compose stack, builds the frontend,
+seeds MariaDB with `dev:bootstrap`, then waits for anonymous `/about` and
+authenticated `/source` and `/source?deleted=1` to return 200. The latter
+checks that requests can reach the backend, not just the frontend database.
+The frontend uses the upstream Procfile commands via Bundler and the image's
+Ruby, so the pinned Ruby-specific binstub shebangs do not prevent startup
+when the upstream image updates Ruby.
+
+Use a disposable development machine or CI runner with Bash, Git, GNU
+`timeout`, curl, jq, a local Docker Engine, and Docker Compose v2.24.4 or later
+(`!override` and `!reset` support). Use a non-root account with permission to
+use the engine; the frontend build uses your UID for its bind mount. The
+upstream worker container is privileged. Use Docker Engine 28 or later on
+shared networks: [older engines may expose loopback-published ports to the
+local network](https://docs.docker.com/engine/network/port-publishing/).
+
+Only `127.0.0.1:3000` is published. MariaDB, memcached, and the frontend's
+mail preview port are not published. `Admin` / `opensuse` is the upstream
+development seed, not a credential to use on other targets.
+
+From the repository root:
+
+```sh
+crates/obsr-compat-qa/oracle/up.sh
+# Run the compatibility harness against --target upstream.
+crates/obsr-compat-qa/oracle/down.sh
+```
+
+Run `down.sh` even if startup fails. It captures service logs to
+`target/compat-oracle/compose.log` before removing the Compose project and
+its volumes. The checkout, bootstrap logs, and `images.json` remain in the
+ignored target directory. Registry images follow the upstream Compose tags;
+`images.json` records the digest for each service actually started. For the
+locally built frontend it records the content-addressed image ID instead of
+a registry digest.
+
+For a compatible non-Docker provider, set `OBSR_COMPAT_COMPOSE` (for example
+`podman compose`) and use the same settings for both scripts. It is split
+into words, not interpreted as shell syntax. Set `OBSR_COMPAT_ENGINE` if
+the executable for inspecting containers and images differs from the first
+word of the Compose command. Alternate providers must honor the port merge
+tags; do not remove the override to work around missing support.

@@ -1,0 +1,398 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use anyhow::{Context, Result, ensure};
+use axum::Router;
+use axum::extract::{Path as RoutePath, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, post};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+const SUITE: &str = r#"
+id = "smoke/example"
+description = "Exercise recording with a captured revision"
+
+[[setup]]
+kind = "http"
+name = "setup"
+identity = "member"
+request = { method = "PUT", path = "/setup" }
+expect = { status = 204 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "revision"
+identity = "member"
+request = { method = "GET", path = "/revision" }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/revision/@time", "/revision/@rev"] }
+capture = { rev = "/revision/@rev" }
+
+[[steps]]
+kind = "http"
+name = "source"
+identity = "member"
+request = { method = "GET", path = "/file/{{rev}}" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "log"
+identity = "member"
+request = { method = "GET", path = "/log" }
+expect = { status = 200 }
+body = { kind = "text" }
+headers = ["x-log"]
+
+[[steps]]
+kind = "http"
+name = "large"
+identity = "member"
+request = { method = "GET", path = "/large" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[teardown]]
+kind = "http"
+name = "teardown"
+identity = "member"
+request = { method = "DELETE", path = "/teardown" }
+expect = { status = 204 }
+body = { kind = "ignore" }
+"#;
+
+const ALLOWANCES: &str = r#"
+[[differences]]
+scenario = "smoke/example"
+step = "source"
+selector = "/file/title"
+reason = "fixture displays a target-specific title"
+ref = "test-1"
+
+[[differences]]
+scenario = "smoke/example"
+step = "source"
+selector = "/file/@srcmd5"
+reason = "must not waive checksum drift"
+ref = "test-2"
+"#;
+
+#[derive(Clone)]
+struct Endpoint {
+    bearer: bool,
+    token_requests: Arc<AtomicUsize>,
+    setups: Arc<AtomicUsize>,
+    teardowns: Arc<AtomicUsize>,
+}
+
+impl Endpoint {
+    fn new(bearer: bool) -> Self {
+        Self {
+            bearer,
+            token_requests: Arc::new(AtomicUsize::new(0)),
+            setups: Arc::new(AtomicUsize::new(0)),
+            teardowns: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn authorized(&self, headers: &HeaderMap) -> bool {
+        let expected = if self.bearer {
+            "Bearer opaque-replay-token"
+        } else {
+            "Basic bWVtYmVyOmJhc2ljLXBhc3N3b3Jk"
+        };
+        headers
+            .get(header::AUTHORIZATION)
+            .is_some_and(|value| value == expected)
+    }
+}
+
+async fn oauth(State(endpoint): State<Endpoint>, body: String) -> Response {
+    if ![
+        "grant_type=client_credentials",
+        "client_id=runner",
+        "client_secret=oauth-secret",
+    ]
+    .into_iter()
+    .all(|field| body.split('&').any(|pair| pair == field))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    endpoint.token_requests.fetch_add(1, Ordering::Relaxed);
+    axum::Json(
+        json!({"access_token": "opaque-replay-token", "token_type": "Bearer", "expires_in": 3600}),
+    )
+    .into_response()
+}
+
+async fn serve(
+    State(endpoint): State<Endpoint>,
+    RoutePath(resource): RoutePath<String>,
+    req: Request,
+) -> Response {
+    if !endpoint.authorized(req.headers()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let xml = |body: &str| {
+        (
+            [
+                (header::CONTENT_TYPE, "application/xml"),
+                (header::SET_COOKIE, "oracle_session=private"),
+            ],
+            body.to_owned(),
+        )
+            .into_response()
+    };
+    match resource.as_str() {
+        "setup" => {
+            endpoint.setups.fetch_add(1, Ordering::Relaxed);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        "teardown" => {
+            endpoint.teardowns.fetch_add(1, Ordering::Relaxed);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        "revision" if endpoint.bearer => xml(r#"<revision time="2" rev="456"/>"#),
+        "revision" => xml(r#"<revision rev="123" time="1"></revision>"#),
+        "file/123" if !endpoint.bearer => xml(r#"<file srcmd5="a"><title>oracle</title></file>"#),
+        "file/456" if endpoint.bearer && endpoint.setups.load(Ordering::Relaxed) == 1 => {
+            xml(r#"<file srcmd5="b"><title>candidate</title></file>"#)
+        }
+        "file/456" if endpoint.bearer => xml(r#"<file srcmd5="a"><title>candidate</title></file>"#),
+        "log" if endpoint.bearer => (
+            StatusCode::ACCEPTED,
+            [("x-log", "2"), ("content-type", "application/x-log")],
+            "build failed\n",
+        )
+            .into_response(),
+        "log" => (
+            StatusCode::OK,
+            [
+                ("x-log", "1"),
+                ("content-type", "text/plain; charset=utf-8"),
+            ],
+            "build passed\n",
+        )
+            .into_response(),
+        "large" => {
+            vec![if endpoint.bearer { b'b' } else { b'a' }; 8 * 1024 * 1024 + 1].into_response()
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn spawn(endpoint: &Endpoint) -> Result<String> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let app = Router::new()
+        .route("/token", post(oauth))
+        .route("/{*resource}", any(serve))
+        .with_state(endpoint.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("loopback test server");
+    });
+    Ok(format!("http://{address}"))
+}
+
+fn cli(root: &Path, args: &[&str], code: i32) -> Result<Output> {
+    let output = Command::new(env!("CARGO_BIN_EXE_obsr-compat-qa"))
+        .current_dir(root)
+        .args(["--root", ".", "--report-dir", "report"])
+        .args(args)
+        .env_remove("GITHUB_STEP_SUMMARY")
+        .output()?;
+    ensure!(
+        output.status.code() == Some(code),
+        "{args:?} returned {}:\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(output)
+}
+
+fn make_config(root: &Path, basic: &str, bearer: &str) -> Result<PathBuf> {
+    let scenarios = root.join("scenarios/smoke");
+    fs::create_dir_all(&scenarios)?;
+    fs::create_dir(root.join("targets"))?;
+    fs::create_dir_all(root.join("upstream/api"))?;
+    fs::write(root.join("schema-catalog.toml"), "[schemas]\n")?;
+    fs::write(root.join("known-differences.toml"), ALLOWANCES)?;
+    fs::write(root.join("oauth-secret"), "oauth-secret\n")?;
+    fs::write(scenarios.join("example.toml"), SUITE)?;
+    fs::write(
+        root.join("targets/basic.toml"),
+        format!(
+            r#"
+base_url = "{basic}"
+[identities.member]
+auth = "basic"
+login = "member"
+password = "basic-password"
+"#
+        ),
+    )?;
+    fs::write(
+        root.join("targets/bearer.toml"),
+        format!(
+            r#"
+base_url = "{bearer}"
+[identities.member]
+auth = "client-credentials"
+token_url = "{bearer}/token"
+client_id = "runner"
+client_secret_file = "../oauth-secret"
+"#
+        ),
+    )?;
+    Ok(root.join("recordings/smoke/example"))
+}
+
+fn assert_no_credentials(text: &[u8]) {
+    let text = String::from_utf8_lossy(text).to_ascii_lowercase();
+    for secret in [
+        "authorization",
+        "set-cookie",
+        "oracle_session",
+        "basic-password",
+        "oauth-secret",
+        "opaque-replay-token",
+    ] {
+        assert!(
+            !text.contains(secret),
+            "credentials or private header in output: {secret}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authenticated_record_replay_diff_and_offline_check() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let basic_endpoint = Endpoint::new(false);
+    let bearer_endpoint = Endpoint::new(true);
+    let basic = spawn(&basic_endpoint).await?;
+    let bearer = spawn(&bearer_endpoint).await?;
+    let recording = make_config(root.path(), &basic, &bearer)?;
+    let root = root.path();
+    let report = root.join("report/report.json");
+    let record = cli(
+        root,
+        &[
+            "record",
+            "--target",
+            "basic",
+            "--suite",
+            "smoke",
+            "--out",
+            "recordings",
+        ],
+        0,
+    )?;
+    for bytes in [
+        record.stdout,
+        record.stderr,
+        fs::read(recording.join("manifest.json"))?,
+    ] {
+        assert_no_credentials(&bytes);
+    }
+    assert!(
+        !recording.join("004-large.body.bin").exists(),
+        "oversized body must not be retained"
+    );
+    cli(root, &["check-recordings", "--recordings", "recordings"], 0)?;
+    cli(
+        root,
+        &[
+            "replay",
+            "--target",
+            "basic",
+            "--suite",
+            "smoke",
+            "--recordings",
+            "recordings",
+        ],
+        0,
+    )?;
+    let replay = cli(
+        root,
+        &[
+            "replay",
+            "--target",
+            "bearer",
+            "--suite",
+            "smoke",
+            "--recordings",
+            "recordings",
+        ],
+        1,
+    )?;
+    for bytes in [replay.stdout, replay.stderr, fs::read(&report)?] {
+        assert_no_credentials(&bytes);
+    }
+    let report_data: Value = serde_json::from_slice(&fs::read(&report)?)?;
+    let steps = report_data["steps"].as_array().context("report steps")?;
+    assert_eq!(
+        steps
+            .iter()
+            .map(|step| step["status"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>(),
+        ["pass", "checksum-mismatch", "diff", "diff"]
+    );
+    for detail in [
+        "HTTP status",
+        "media type",
+        "different response header: x-log",
+        "-build passed",
+        "+build failed",
+    ] {
+        assert!(
+            steps[2]["details"].to_string().contains(detail),
+            "missing report detail {detail}"
+        );
+    }
+    assert_eq!(
+        bearer_endpoint.token_requests.load(Ordering::Relaxed),
+        1,
+        "token should be reused within a run"
+    );
+    cli(
+        root,
+        &[
+            "diff", "--left", "basic", "--right", "bearer", "--suite", "smoke",
+        ],
+        1,
+    )?;
+    let diff: Value = serde_json::from_slice(&fs::read(&report)?)?;
+    assert_eq!(diff["steps"][1]["status"], "expected-diff");
+    assert!(
+        diff["warnings"].to_string().contains("test-2"),
+        "strict allowance should be stale"
+    );
+    assert_eq!(basic_endpoint.setups.load(Ordering::Relaxed), 3);
+    assert_eq!(basic_endpoint.teardowns.load(Ordering::Relaxed), 3);
+    assert_eq!(bearer_endpoint.setups.load(Ordering::Relaxed), 2);
+    assert_eq!(bearer_endpoint.teardowns.load(Ordering::Relaxed), 2);
+
+    let scenario = root.join("scenarios/smoke/example.toml");
+    fs::write(&scenario, SUITE.replace(
+        r#"{ method = "GET", path = "/revision" }"#,
+        r#"{ method = "GET", path = "/revision", headers = { "x-new" = "different-request" } }"#,
+    ))?;
+    cli(root, &["check-recordings", "--recordings", "recordings"], 2)?;
+    fs::write(scenario, SUITE)?;
+
+    fs::write(recording.join("001-revision.c14n.xml"), "<broken/>")?;
+    cli(root, &["check-recordings", "--recordings", "recordings"], 1)?;
+    fs::write(recording.join("001-revision.body.xml"), "<corrupt/>")?;
+    cli(root, &["check-recordings", "--recordings", "recordings"], 2)?;
+    Ok(())
+}

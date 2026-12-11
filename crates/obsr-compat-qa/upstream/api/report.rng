@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<grammar ns="http://buildservice.org/api" xmlns="http://relaxng.org/ns/structure/1.0" datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+
+  <start>
+    <ref name="report-element" />
+  </start>
+
+  <define ns="" name="report-element">
+    <element name="report">
+      <optional>
+        <text />
+      </optional>
+      <optional>
+        <attribute name="id">
+          <data type="string" />
+        </attribute>
+      </optional>
+      <optional>
+        <attribute name="project">
+          <data type="string" />
+        </attribute>
+      </optional>
+      <optional>
+        <attribute name="package">
+          <data type="string" />
+        </attribute>
+      </optional>
+      <optional>
+        <attribute name="comment">
+          <data type="string" />
+        </attribute>
+      </optional>
+      <optional>
+        <attribute name="bsrequest">
+          <data type="string" />
+        </attribute>
+      </optional>
+      <optional>
+        <attribute name="user">
+          <data type="string" />
+        </attribute>
+      </optional>
+      <optional>
+        <attribute name="category">
+          <choice>
+            <value>spam</value>
+            <value>scam</value>
+            <value>forbidden_license</value>
+            <value>illegal_content</value>
+            <value>other</value>
+          </choice>
+        </attribute>
+      </optional>
+      <optional>
+        <attribute name="created_at">
+          <data type="string" />
+        </attribute>
+      </optional>
+      <optional>
+        <attribute name="updated_at">
+          <data type="string" />
+        </attribute>
+      </optional>
+    </element>
+  </define>
+</grammar>

@@ -1,0 +1,9 @@
+base_url = "http://127.0.0.1:3000"
+
+[identities.anonymous]
+auth = "anonymous"
+
+[identities.admin]
+auth = "basic"
+login = "Admin"
+password = "opensuse" # Disposable localhost oracle's upstream development seed.
