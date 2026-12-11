@@ -159,8 +159,12 @@ async fn serve(
             endpoint.teardowns.fetch_add(1, Ordering::Relaxed);
             StatusCode::NO_CONTENT.into_response()
         }
-        "revision" if endpoint.bearer => xml(r#"<revision time="2" rev="456"/>"#),
-        "revision" => xml(r#"<revision rev="123" time="1"></revision>"#),
+        "revision" if endpoint.bearer => {
+            xml(r#"<revision time="2" rev="456" user="robot" note="membership"/>"#)
+        }
+        "revision" => {
+            xml(r#"<revision rev="123" time="1" user="member" note="membership"></revision>"#)
+        }
         "file/123" if !endpoint.bearer => xml(r#"<file srcmd5="a"><title>oracle</title></file>"#),
         "file/456" if endpoint.bearer && endpoint.setups.load(Ordering::Relaxed) == 1 => {
             xml(r#"<file srcmd5="b"><title>candidate</title></file>"#)
@@ -248,6 +252,7 @@ password = "basic-password"
 base_url = "{bearer}"
 [identities.member]
 auth = "client-credentials"
+login = "robot"
 token_url = "{bearer}/token"
 client_id = "runner"
 client_secret_file = "../oauth-secret"
@@ -297,13 +302,24 @@ async fn authenticated_record_replay_diff_and_offline_check() -> Result<()> {
         ],
         0,
     )?;
-    for bytes in [
-        record.stdout,
-        record.stderr,
-        fs::read(recording.join("manifest.json"))?,
-    ] {
-        assert_no_credentials(&bytes);
+    let manifest_path = recording.join("manifest.json");
+    let manifest_bytes = fs::read(&manifest_path)?;
+    for bytes in [&record.stdout, &record.stderr, &manifest_bytes] {
+        assert_no_credentials(bytes);
     }
+    let mut manifest: Value = serde_json::from_slice(&manifest_bytes)?;
+    assert_eq!(manifest["format"], 2);
+    assert_eq!(manifest["rewrites"]["logins"]["member"], "member");
+    let revision_path = recording.join("001-revision.c14n.xml");
+    let revision = fs::read_to_string(&revision_path)?;
+    assert!(
+        revision.contains(r#"user="{{login:member}}""#),
+        "recorded revision should normalize the login: {revision}"
+    );
+    assert!(
+        revision.contains(r#"note="membership""#),
+        "recorded revision should preserve text containing the login: {revision}"
+    );
     assert!(
         !recording.join("004-large.body.bin").exists(),
         "oversized body must not be retained"
@@ -340,6 +356,7 @@ async fn authenticated_record_replay_diff_and_offline_check() -> Result<()> {
     }
     let report_data: Value = serde_json::from_slice(&fs::read(&report)?)?;
     let steps = report_data["steps"].as_array().context("report steps")?;
+    assert_eq!(steps[0]["step"], "revision");
     assert_eq!(
         steps
             .iter()
@@ -390,7 +407,18 @@ async fn authenticated_record_replay_diff_and_offline_check() -> Result<()> {
     cli(root, &["check-recordings", "--recordings", "recordings"], 2)?;
     fs::write(scenario, SUITE)?;
 
-    fs::write(recording.join("001-revision.c14n.xml"), "<broken/>")?;
+    manifest["format"] = json!(1);
+    manifest["rewrites"] = json!([[basic, "{{base_url}}"], ["member", "{{login:member}}"]]);
+    serde_json::to_writer_pretty(fs::File::create(&manifest_path)?, &manifest)?;
+    let legacy = cli(root, &["check-recordings", "--recordings", "recordings"], 2)?;
+    let diagnostic = String::from_utf8_lossy(&legacy.stderr);
+    assert!(
+        diagnostic.contains("format 1") && diagnostic.contains("README"),
+        "expected migration guidance for the legacy recording: {diagnostic}"
+    );
+    fs::write(&manifest_path, manifest_bytes)?;
+
+    fs::write(revision_path, "<broken/>")?;
     cli(root, &["check-recordings", "--recordings", "recordings"], 1)?;
     fs::write(recording.join("001-revision.body.xml"), "<corrupt/>")?;
     cli(root, &["check-recordings", "--recordings", "recordings"], 2)?;

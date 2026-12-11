@@ -3,17 +3,18 @@ use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 
 use crate::checksum::lowercase_hex;
 use crate::http::Response;
+use crate::rewrite::Rewrites;
 use crate::scenario::{Body, Scenario, Step};
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Provenance {
     pub(crate) target: String,
@@ -47,33 +48,35 @@ impl Provenance {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
+struct Manifest<Text, Metadata, RewriteTable, Headers> {
     format: u32,
-    scenario: String,
-    provenance: Provenance,
-    rewrites: Vec<(String, String)>,
-    steps: Vec<RecordedStep>,
+    scenario: Text,
+    provenance: Metadata,
+    rewrites: RewriteTable,
+    steps: Vec<RecordedStep<Text, Headers>>,
 }
+
+type StoredManifest = Manifest<String, Provenance, Rewrites, BTreeMap<String, Vec<String>>>;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RecordedStep {
-    name: String,
-    method: String,
-    path: String,
-    identity: String,
+struct RecordedStep<Text, Headers> {
+    name: Text,
+    method: Text,
+    path: Text,
+    identity: Text,
     request_md5: String,
     status: u16,
-    media_type: Option<String>,
-    headers: BTreeMap<String, Vec<String>>,
-    md5: String,
+    media_type: Option<Text>,
+    headers: Headers,
+    md5: Text,
     size: u64,
     retained: bool,
 }
 
 pub(crate) struct Recording {
     pub(crate) provenance: Provenance,
-    pub(crate) rewrites: Vec<(String, String)>,
+    pub(crate) rewrites: Rewrites,
     pub(crate) steps: Vec<Response>,
 }
 
@@ -87,7 +90,7 @@ pub(crate) fn save(
     responses: &[Response],
     canonicals: &[Option<String>],
     provenance: &Provenance,
-    rewrites: &[(&str, &str)],
+    rewrites: &Rewrites,
 ) -> Result<()> {
     ensure!(
         responses.len() == scenario.steps.len() && canonicals.len() == responses.len(),
@@ -97,12 +100,9 @@ pub(crate) fn save(
     fs::create_dir_all(&directory)?;
     let mut manifest = Manifest {
         format: FORMAT,
-        scenario: scenario.id.clone(),
-        provenance: provenance.clone(),
-        rewrites: rewrites
-            .iter()
-            .map(|(from, to)| ((*from).to_owned(), (*to).to_owned()))
-            .collect(),
+        scenario: scenario.id.as_str(),
+        provenance,
+        rewrites,
         steps: Vec::with_capacity(responses.len()),
     };
     for (index, ((step, response), canonical)) in scenario
@@ -119,15 +119,15 @@ pub(crate) fn save(
             fs::write(directory.join(canonical_name(index, step)), canonical)?;
         }
         manifest.steps.push(RecordedStep {
-            name: step.name.clone(),
-            method: step.request.method.clone(),
-            path: step.request.path.clone(),
-            identity: step.identity.clone(),
+            name: step.name.as_str(),
+            method: step.request.method.as_str(),
+            path: step.request.path.as_str(),
+            identity: step.identity.as_str(),
             request_md5: request_digest(scenario, step)?,
             status: response.status,
-            media_type: response.media_type.clone(),
-            headers: response.headers.clone(),
-            md5: response.md5.clone(),
+            media_type: response.media_type.as_deref(),
+            headers: &response.headers,
+            md5: response.md5.as_str(),
             size: response.size,
             retained: response.body.is_some(),
         });
@@ -141,14 +141,11 @@ pub(crate) fn save(
 
 pub(crate) fn load(directory: &Path, scenario: &Scenario) -> Result<Recording> {
     let path = manifest_path(directory, scenario);
-    let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
-    let manifest: Manifest =
-        serde_json::from_reader(file).with_context(|| format!("parse {}", path.display()))?;
-    ensure!(
-        manifest.format == FORMAT,
-        "unrecognized recording format in {}",
-        path.display()
-    );
+    let manifest = load_manifest(&path)?;
+    manifest
+        .rewrites
+        .validate()
+        .with_context(|| format!("invalid recording rewrites in {}", path.display()))?;
     ensure!(
         manifest.scenario == scenario.id && manifest.steps.len() == scenario.steps.len(),
         "recording does not match scenario {}",
@@ -216,6 +213,26 @@ pub(crate) fn load(directory: &Path, scenario: &Scenario) -> Result<Recording> {
         rewrites: manifest.rewrites,
         steps,
     })
+}
+
+fn load_manifest(path: &Path) -> Result<StoredManifest> {
+    #[derive(Deserialize)]
+    struct Version {
+        format: u32,
+    }
+
+    let input = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let parse_error = || format!("parse {}", path.display());
+    // Older versions use a different shape for rewrites.
+    let version: Version = serde_json::from_slice(&input).with_context(parse_error)?;
+    match version.format {
+        FORMAT => serde_json::from_slice(&input).with_context(parse_error),
+        1 => bail!(
+            "recording format 1 in {} used substring login rewrites; re-record or migrate to format 2 as described in the README",
+            path.display()
+        ),
+        _ => bail!("unrecognized recording format in {}", path.display()),
+    }
 }
 
 fn request_digest(scenario: &Scenario, step: &Step) -> Result<String> {

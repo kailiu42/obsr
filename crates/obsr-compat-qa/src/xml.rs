@@ -15,6 +15,7 @@ use serde::Deserialize;
 pub(crate) use self::diff::Difference;
 use self::selector::{Selector, Target};
 use self::tree::{Content, Tree, is_checksum};
+use crate::rewrite::Rewrites;
 
 const MASKED: &str = "{{masked}}";
 static NEXT_DOCUMENT: AtomicU64 = AtomicU64::new(0);
@@ -120,14 +121,11 @@ pub(crate) fn capture(input: &[u8], selector: &str) -> Result<String> {
 pub(crate) fn normalize(
     input: &[u8],
     options: &Options,
-    rewrites: &[(&str, &str)],
+    rewrites: &Rewrites,
 ) -> Result<Normalized> {
     let (masks, unordered) = options.selectors()?;
-    ensure!(
-        rewrites.iter().all(|(literal, _)| !literal.is_empty()),
-        "XML rewrite source must not be empty"
-    );
     let mut tree = Tree::parse(input, tree::Whitespace::StripFormatting)?;
+    let rewrites = rewrites.compile();
     if !rewrites.is_empty() {
         for element in &mut tree.elements {
             if element.protected {
@@ -135,12 +133,12 @@ pub(crate) fn normalize(
             }
             for attribute in &mut element.attributes {
                 if !is_checksum(&attribute.name) {
-                    rewrite(&mut attribute.value, rewrites);
+                    rewrites.apply(&mut attribute.value);
                 }
             }
             for child in &mut element.children {
                 if let Content::Text(text) = child {
-                    rewrite(text, rewrites);
+                    rewrites.apply(text);
                 }
             }
         }
@@ -212,22 +210,4 @@ pub(crate) fn normalize(
         tree,
         document: NEXT_DOCUMENT.fetch_add(1, Ordering::Relaxed),
     })
-}
-
-fn rewrite(value: &mut String, rules: &[(&str, &str)]) {
-    let mut remaining = value.as_str();
-    let mut rewritten = String::new();
-    while let Some((offset, from, to)) = rules
-        .iter()
-        .filter_map(|&(from, to)| remaining.find(from).map(|offset| (offset, from, to)))
-        .min_by_key(|&(offset, _, _)| offset)
-    {
-        rewritten.push_str(&remaining[..offset]);
-        rewritten.push_str(to);
-        remaining = &remaining[offset + from.len()..];
-    }
-    if remaining.len() != value.len() {
-        rewritten.push_str(remaining);
-        *value = rewritten;
-    }
 }

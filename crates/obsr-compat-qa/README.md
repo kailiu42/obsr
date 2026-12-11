@@ -36,8 +36,9 @@ oracle only checks that run.
 
 To replay against a running OBSR deployment, set `OBSR_COMPAT_OBSR_URL` to its
 API base URL and supply `OBSR_COMPAT_OBSR_TOKEN` in the environment for any
-steps using the bearer-authenticated `admin` identity. The `about` scenario
-itself remains anonymous.
+steps using the bearer-authenticated `admin` identity. If the token's user
+has a public login other than `Admin`, update `login` for that identity in
+`targets/obsr-kind.toml`. The `about` scenario itself remains anonymous.
 
 ```sh
 cargo run -p obsr-compat-qa --locked -- replay \
@@ -96,6 +97,37 @@ Add entries to [known-differences.toml](known-differences.toml) only after a
 difference is approved. A `[[differences]]` entry needs `scenario`, `step`,
 `selector`, `reason`, and `ref` (the authorizing issue or decision). The report
 marks unused entries as stale.
+
+### Placeholder rewrites
+
+Use the same logical identity name on each target, even if the public logins
+or authentication methods differ. Basic identities require `login`; bearer
+and client-credentials identities can declare it as an optional literal.
+Anonymous identities cannot declare a login. If multiple identities declare
+the same login, the lexicographically first identity name supplies the
+placeholder.
+
+- A login is replaced by `{{login:<identity>}}` only at OBS name boundaries.
+  The match is case-sensitive: neither adjacent character can be a Unicode
+  letter or digit or one of `_`, `-`, `.`, `+`. For `login = "Admin"`,
+  `home:Admin`, `/person/Admin` and `userid="Admin"` are rewritten;
+  `Administrator`, `Admin-test`, `home:Admin.sub`, `Admin.` and `admin` are not.
+- The target's base URL is replaced by `{{base_url}}` only if it ends the value
+  or the next character is outside `[A-Za-z0-9._~%:@+-]`. For example, port
+  `3000` followed by `/`, `?` or `#` matches, but `30001` does not.
+- Rewrites apply only to decoded XML text and attribute values, not to names,
+  checksum fields, response headers or `text`/`bytes` bodies. URL-encoded
+  forms of a login (for example, with spaces written as `%20`) are not decoded.
+  The earliest match wins; if matches start together, the longest wins.
+
+Recording manifests use `format: 2` with
+`"rewrites": {"base_url": "http://127.0.0.1:3000", "logins": {"admin": "Admin"}}`.
+Format 1 used substring rewrites and must be re-recorded or migrated. To
+migrate, replace the old `[literal, placeholder]` pairs with the object above,
+mapping each `{{login:<identity>}}` to an identity key and literal login value.
+Use `null` if there was no base URL rule and `{}` if there were no logins.
+Set `format` to `2` and run `check-recordings` against that recording. If the
+saved canonical XML differs under the new rules, re-record from the oracle.
 
 ## Check fixtures offline
 

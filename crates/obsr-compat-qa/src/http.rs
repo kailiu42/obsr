@@ -15,6 +15,7 @@ use reqwest::{Client, RequestBuilder, Url, redirect, retry};
 use serde::{Deserialize, Serialize};
 
 use crate::checksum::lowercase_hex;
+use crate::rewrite::{self, Rewrites};
 use crate::scenario::{self, Step};
 
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
@@ -38,10 +39,12 @@ enum IdentityConfig {
         password_env: Option<String>,
     },
     Bearer {
+        login: Option<String>,
         token_env: Option<String>,
         token_file: Option<PathBuf>,
     },
     ClientCredentials {
+        login: Option<String>,
         token_url: String,
         client_id: String,
         client_secret_file: PathBuf,
@@ -74,13 +77,14 @@ enum Identity {
     Anonymous,
     Basic {
         login: String,
-        placeholder: String,
         password: Secret,
     },
     Bearer {
+        login: Option<String>,
         token: Secret,
     },
     ClientCredentials {
+        login: Option<String>,
         token_url: Url,
         client_id: String,
         client_secret: Secret,
@@ -159,7 +163,7 @@ impl Target {
                     scenario::valid_component(&name),
                     "invalid target identity name"
                 );
-                let identity = Identity::from_config(config, &name, directory, &base_url)
+                let identity = Identity::from_config(config, directory, &base_url)
                     .with_context(|| format!("configuring identity {name:?}"))?;
                 Ok((name, identity))
             })
@@ -189,21 +193,16 @@ impl Target {
         })
     }
 
-    /// Return non-secret target strings and the placeholders that replace them.
-    pub(crate) fn rewrites(&self) -> Vec<(&str, &str)> {
-        let mut rewrites = vec![(self.base_literal(), "{{base_url}}")];
-        rewrites.extend(
-            self.identities
-                .values()
-                .filter_map(|identity| match identity {
-                    Identity::Basic {
-                        login, placeholder, ..
-                    } => Some((login.as_str(), placeholder.as_str())),
-                    _ => None,
-                }),
-        );
-        rewrites.sort_by_key(|(literal, _)| std::cmp::Reverse(literal.len()));
-        rewrites
+    /// Returns the public base URL and known logins keyed by scenario identity.
+    pub(crate) fn rewrites(&self) -> Rewrites {
+        Rewrites {
+            base_url: Some(self.base_literal().to_owned()),
+            logins: self
+                .identities
+                .iter()
+                .filter_map(|(name, identity)| Some((name.clone(), identity.login()?.to_owned())))
+                .collect(),
+        }
     }
 
     pub(crate) async fn execute(
@@ -258,12 +257,7 @@ impl Target {
 }
 
 impl Identity {
-    fn from_config(
-        config: IdentityConfig,
-        name: &str,
-        directory: &Path,
-        base_url: &Url,
-    ) -> Result<Self> {
+    fn from_config(config: IdentityConfig, directory: &Path, base_url: &Url) -> Result<Self> {
         if !matches!(&config, IdentityConfig::Anonymous {}) {
             require_secure_transport(base_url)?;
         }
@@ -274,12 +268,7 @@ impl Identity {
                 password,
                 password_env,
             } => {
-                ensure!(
-                    !login.is_empty()
-                        && !login.contains(':')
-                        && !login.chars().any(char::is_control),
-                    "invalid Basic login"
-                );
+                rewrite::validate_login(&login).context("invalid Basic login")?;
                 let password = match (password, password_env) {
                     (Some(password), None) => Secret::Literal(password),
                     (None, Some(name)) => Secret::Environment(name),
@@ -287,16 +276,16 @@ impl Identity {
                         anyhow::bail!("Basic auth requires exactly one of password or password_env")
                     }
                 };
-                Ok(Self::Basic {
-                    login,
-                    placeholder: format!("{{{{login:{name}}}}}"),
-                    password,
-                })
+                Ok(Self::Basic { login, password })
             }
             IdentityConfig::Bearer {
+                login,
                 token_env,
                 token_file,
             } => {
+                if let Some(login) = &login {
+                    rewrite::validate_login(login).context("invalid Bearer login")?;
+                }
                 let token = match (token_env, token_file) {
                     (Some(name), None) => Secret::Environment(name),
                     (None, Some(path)) => Secret::File(directory.join(path)),
@@ -304,17 +293,22 @@ impl Identity {
                         anyhow::bail!("Bearer auth requires exactly one of token_env or token_file")
                     }
                 };
-                Ok(Self::Bearer { token })
+                Ok(Self::Bearer { login, token })
             }
             IdentityConfig::ClientCredentials {
+                login,
                 token_url,
                 client_id,
                 client_secret_file,
             } => {
+                if let Some(login) = &login {
+                    rewrite::validate_login(login).context("invalid client credentials login")?;
+                }
                 let token_url = parse_url(&token_url).context("invalid token_url")?;
                 require_secure_transport(&token_url).context("invalid token_url")?;
                 ensure!(!client_id.is_empty(), "client_id is empty");
                 Ok(Self::ClientCredentials {
+                    login,
                     token_url,
                     client_id,
                     client_secret: Secret::File(directory.join(client_secret_file)),
@@ -324,12 +318,18 @@ impl Identity {
         }
     }
 
+    fn login(&self) -> Option<&str> {
+        match self {
+            Self::Anonymous => None,
+            Self::Basic { login, .. } => Some(login),
+            Self::Bearer { login, .. } | Self::ClientCredentials { login, .. } => login.as_deref(),
+        }
+    }
+
     async fn apply(&mut self, client: &Client, request: RequestBuilder) -> Result<RequestBuilder> {
         match self {
             Self::Anonymous => Ok(request),
-            Self::Basic {
-                login, password, ..
-            } => {
+            Self::Basic { login, password } => {
                 let password = password.read()?;
                 ensure!(
                     !password.chars().any(char::is_control),
@@ -337,7 +337,7 @@ impl Identity {
                 );
                 Ok(request.basic_auth(login, Some(password)))
             }
-            Self::Bearer { token } => {
+            Self::Bearer { token, .. } => {
                 let token = token.read()?;
                 Ok(request.header(AUTHORIZATION, bearer_header(token.trim())?))
             }
@@ -346,6 +346,7 @@ impl Identity {
                 client_id,
                 client_secret,
                 cached,
+                ..
             } => {
                 if let Some(token) = cached
                     && Instant::now() < token.refresh_at
@@ -573,6 +574,88 @@ impl BoundedBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::xml;
+
+    fn write_admin_target(path: &Path, identity: &str) -> std::io::Result<()> {
+        fs::write(
+            path,
+            format!("base_url = 'https://example.org/api/'\n[identities.admin]\n{identity}"),
+        )
+    }
+
+    #[test]
+    fn normalizes_public_logins_consistently_across_auth_methods() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("target.toml");
+        let options = xml::Options::default();
+        for (config, login) in [
+            ("auth = 'basic'\npassword = 'not-used'", "Admin"),
+            ("auth = 'bearer'\ntoken_file = 'not-used'", "Admin"),
+            (
+                "auth = 'client-credentials'\ntoken_url = 'https://example.org/token'\n\
+                 client_id = 'not-the-login'\nclient_secret_file = 'not-used'",
+                "obsr-admin",
+            ),
+        ] {
+            write_admin_target(&path, &format!("{config}\nlogin = '{login}'"))?;
+            let target = Target::load(&path)?;
+            let input = format!(
+                "<project name='home:{login}'><person userid='{login}'/>\
+                 <url>https://example.org/api/docs</url><title>Administrator</title></project>"
+            );
+            let normalized = xml::normalize(input.as_bytes(), &options, &target.rewrites())?;
+            assert_eq!(
+                normalized.canonical,
+                "<project name=\"home:{{login:admin}}\"><person userid=\"{{login:admin}}\">\
+                 </person><url>{{base_url}}/docs</url><title>Administrator</title></project>",
+                "{config}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bearer_without_a_public_login_leaves_user_ids_unchanged() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("target.toml");
+        write_admin_target(&path, "auth = 'bearer'\ntoken_file = 'not-used'")?;
+        let target = Target::load(&path)?;
+        let rewrites = target.rewrites();
+        assert!(rewrites.logins.is_empty());
+        let normalized = xml::normalize(
+            b"<person userid='Admin'/>",
+            &xml::Options::default(),
+            &rewrites,
+        )?;
+        assert_eq!(normalized.canonical, "<person userid=\"Admin\"></person>");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_anonymous_and_invalid_bearer_logins() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("target.toml");
+        write_admin_target(&path, "auth = 'anonymous'\nlogin = 'Admin'")?;
+        let error = Target::load(&path)
+            .err()
+            .context("expected anonymous login to be rejected")?;
+        assert!(error.to_string().contains("invalid target config"));
+
+        for login in ["''", "'ad:min'", r#""ad\u0009min""#] {
+            write_admin_target(
+                &path,
+                &format!("auth = 'bearer'\ntoken_file = 'not-used'\nlogin = {login}"),
+            )?;
+            let error = Target::load(&path)
+                .err()
+                .with_context(|| format!("expected invalid Bearer login {login} to be rejected"))?;
+            assert!(
+                format!("{error:#}").contains("invalid Bearer login"),
+                "{login}: {error:#}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn refuses_plaintext_credentials_except_on_loopback() -> Result<()> {

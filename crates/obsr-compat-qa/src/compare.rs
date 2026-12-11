@@ -9,6 +9,7 @@ use similar::TextDiff;
 
 use crate::http::Response;
 use crate::report::{MaskHits, Status, StepReport};
+use crate::rewrite::Rewrites;
 use crate::scenario::{Body, Step};
 use crate::xml::{self, Normalized};
 
@@ -74,7 +75,7 @@ impl Known {
 pub(crate) fn normalize(
     step: &Step,
     response: &Response,
-    rewrites: &[(&str, &str)],
+    rewrites: &Rewrites,
 ) -> Result<Option<Normalized>> {
     match (&step.body, &response.body) {
         (Body::Xml(options), Some(body)) => xml::normalize(body, options, rewrites).map(Some),
