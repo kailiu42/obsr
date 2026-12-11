@@ -1,0 +1,65 @@
+{{- define "obsr.networkPolicy" -}}
+{{- $policy := .root.Values.networkPolicy -}}
+{{- $allow := get $policy.allow .component | default dict -}}
+{{- $appIngress := or $allow.components $allow.gateway -}}
+{{- $ingress := or $appIngress $allow.metrics -}}
+{{- $egress := and $policy.egress.enabled $allow.egress -}}
+{{- if or $ingress $egress }}
+{{- if and $appIngress (not $allow.ports) -}}
+{{- fail (printf "networkPolicy.allow.%s.ports must list the destination ports for component or Gateway traffic" .component) -}}
+{{- end }}
+{{- if and $allow.gateway (not $policy.gatewayFrom) -}}
+{{- fail "networkPolicy.gatewayFrom must select the Gateway data plane" -}}
+{{- end }}
+{{- if and $allow.metrics (not $policy.metricsFrom) -}}
+{{- fail "networkPolicy.metricsFrom must select a peer when allowing metrics" -}}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "obsr.componentFullname" . }}
+  labels:
+    {{- include "obsr.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "obsr.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    {{- if $ingress }}
+    - Ingress
+    {{- end }}
+    {{- if $egress }}
+    - Egress
+    {{- end }}
+  {{- if $ingress }}
+  ingress:
+    {{- if $appIngress }}
+    - from:
+        {{- range $allow.components }}
+        - podSelector:
+            matchLabels:
+              {{- include "obsr.selectorLabels" (dict "root" $.root "component" .) | nindent 14 }}
+        {{- end }}
+        {{- if $allow.gateway }}
+        - {{ toYaml $policy.gatewayFrom | indent 10 | trim }}
+        {{- end }}
+      ports:
+        {{- range $allow.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+    {{- if $allow.metrics }}
+    - from:
+        - {{ toYaml $policy.metricsFrom | indent 10 | trim }}
+      ports:
+        - protocol: TCP
+          port: {{ include "obsr.adminPort" . }}
+    {{- end }}
+  {{- end }}
+  {{- if $egress }}
+  egress:
+    {{- toYaml $allow.egress | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- end -}}

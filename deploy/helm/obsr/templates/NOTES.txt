@@ -1,0 +1,18 @@
+OBSR release {{ .Release.Name }} in namespace {{ .Release.Namespace }}.
+{{- if .Values.migrations.enabled }}
+
+This release runs `obsr-admin migrate` before installation and upgrades. The admin
+image and a working database configuration must already be available. Secret
+references, including the database CA, must exist in {{ .Release.Namespace }}.
+For CloudNativePG, use the read-write Service hostname and `verify-full` with
+`database.tls.caSecret`.
+{{- if not .Values.database.existingSecret }}
+No database Secret is configured; the hook requires database settings from its
+runtime configuration. For an infrastructure-only release, disable the hook with
+`migrations.enabled=false`.
+{{- end }}
+{{- end }}
+{{- if eq .Values.routing.mode "gateway" }}
+
+The chart uses externally managed Gateway listeners; it does not create a Gateway.
+{{- end }}

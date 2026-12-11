@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: obsr-valkey
+  namespace: obsr-deps
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: obsr-valkey
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: obsr-valkey
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: valkey
+          image: "@@VALKEY_IMAGE@@"
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              password_hash=$(printf '%s' "$VALKEY_PASSWORD" | sha256sum)
+              exec valkey-server - <<EOF
+              save ""
+              appendonly no
+              user default on #${password_hash%% *} ~* &* +@all
+              EOF
+          env:
+            - name: VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: obsr-valkey
+                  key: password
+          ports:
+            - name: valkey
+              containerPort: 6379
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - VALKEYCLI_AUTH="$VALKEY_PASSWORD" valkey-cli ping | grep -qx PONG
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: obsr-valkey
+  namespace: obsr-deps
+spec:
+  selector:
+    app.kubernetes.io/name: obsr-valkey
+  ports:
+    - name: valkey
+      port: 6379
+      targetPort: valkey

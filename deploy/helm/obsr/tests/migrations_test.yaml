@@ -1,0 +1,92 @@
+suite: database migrations
+templates:
+  - templates/migrate/configmap.yaml
+  - templates/migrate/job.yaml
+release:
+  name: check
+  namespace: obsr
+tests:
+  - it: creates the runtime config before running the blocking migration hook
+    asserts:
+      - isSubset:
+          path: metadata.annotations
+          content:
+            helm.sh/hook: pre-install,pre-upgrade
+            helm.sh/hook-weight: "-10"
+            helm.sh/hook-delete-policy: before-hook-creation
+        template: templates/migrate/configmap.yaml
+      - isSubset:
+          path: metadata.annotations
+          content:
+            helm.sh/hook: pre-install,pre-upgrade
+            helm.sh/hook-weight: "-5"
+            helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+        template: templates/migrate/job.yaml
+      - equal:
+          path: spec.template.spec.volumes
+          value:
+            - name: config
+              configMap:
+                name: check-migrate-config
+        template: templates/migrate/job.yaml
+      - isSubset:
+          path: spec.template.spec.containers[0]
+          content:
+            command: [obsr-admin]
+            args: [migrate]
+        template: templates/migrate/job.yaml
+
+  - it: projects operator-supplied database and CA Secret keys to the configured read-only paths
+    values: [../ci/gateway-values.yaml]
+    asserts:
+      - isSubset:
+          path: data["admin.yaml"]
+          parse: yaml
+          innerPath: database
+          content:
+            url_file: /etc/obsr/secrets/database/uri
+            ssl_mode: verify-full
+            ssl_root_cert_file: /etc/obsr/secrets/database-ca/ca.crt
+        template: templates/migrate/configmap.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: database
+            secret:
+              secretName: ci-database
+              defaultMode: 288
+              items:
+                - key: dsn
+                  path: uri
+        template: templates/migrate/job.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: database-ca
+            secret:
+              secretName: ci-db-ca
+              defaultMode: 288
+              items:
+                - key: bundle.pem
+                  path: ca.crt
+        template: templates/migrate/job.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: database
+            mountPath: /etc/obsr/secrets/database
+            readOnly: true
+        template: templates/migrate/job.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: database-ca
+            mountPath: /etc/obsr/secrets/database-ca
+            readOnly: true
+        template: templates/migrate/job.yaml
+
+  - it: disables both hooks in the development environment
+    values: [../../../kind/values-dev.yaml]
+    asserts:
+      - hasDocuments:
+          count: 0

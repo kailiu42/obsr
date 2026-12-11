@@ -1,0 +1,76 @@
+# OBSR on kind
+
+This development cluster runs Traefik with Gateway API, single-instance
+CloudNativePG, authenticated Valkey, Keycloak and the kind `standard`
+local-path StorageClass. It does not deploy OBSR business services.
+Keycloak's development database and the node-local volumes are disposable.
+Do not use this setup in production.
+
+## Start and inspect
+
+Install kind 0.33+, Helm 4.3.3+, kubectl 1.36+ (within one minor of the
+Kubernetes version in `versions.env`), OpenSSL, `jq`, curl 7.77+ and a
+running Docker or Podman engine. For Podman, set
+`KIND_EXPERIMENTAL_PROVIDER=podman` for every command; see
+[kind's rootless setup](https://kind.sigs.k8s.io/docs/user/rootless/) if
+running rootless. The first `up` pulls all the cluster images.
+
+```sh
+deploy/kind/obsr-kind.sh up
+deploy/kind/obsr-kind.sh status
+deploy/kind/obsr-kind.sh check
+deploy/kind/obsr-kind.sh deploy
+```
+
+The cluster publishes HTTPS on loopback `:8443` and worker gRPC on
+loopback `:9443`. The issuer is
+`https://id.obsr.localhost:8443/realms/obsr`. Browser testing may require
+trusting `deploy/kind/.state/ca.crt` in a dedicated development profile.
+With curl, pass its path via `--cacert`; do not disable TLS verification.
+If a host resolver cannot resolve `.localhost` subdomains, run
+`OBSR_DEV_DOMAIN=obsr.test deploy/kind/obsr-kind.sh up` for a new environment
+and map `id`, `api`, `build`, `worker`, `storage`, and `download` under
+`obsr.test` to `127.0.0.1` in the hosts file. The chosen domain is kept in
+the local state; changing it requires `down --purge`.
+
+Run `deploy/kind/obsr-kind.sh creds` in a private terminal to view the
+generated test credentials. Use `alice` or `bob` to test user login and
+`admin` for the OBSR administrator group. `obsr-osc` is a public device
+client. `obsr-webui` uses Authorization Code with PKCE S256;
+`obsr-worker-default` and `obsr-ci` use client credentials. Do not publish
+the output, the kubeconfig or any `.state/` files.
+
+The script writes its own kubeconfig and never changes the current context
+in your usual kubeconfig. To access dependencies from the host:
+
+```sh
+export KUBECONFIG="$PWD/deploy/kind/.state/kubeconfig"
+kubectl -n obsr-deps port-forward svc/obsr-pg-rw 5432:5432
+# In another terminal with the same kubeconfig:
+kubectl -n obsr-deps port-forward svc/obsr-valkey 6379:6379
+```
+
+PostgreSQL requires its generated app credentials and CA. For local `psql`
+with `verify-full`, use the PostgreSQL Service's DNS name in `host`, the
+loopback address in `hostaddr`, and `ca.crt` from Secret `obsr-pg-ca` as
+`sslrootcert`. Valkey requires the generated password.
+
+## Load images and tear down
+
+```sh
+deploy/kind/obsr-kind.sh load-image obsr-api:dev
+# Once the corresponding component templates and images exist, pass
+# additional values or --set options to the Helm upgrade:
+deploy/kind/obsr-kind.sh deploy
+deploy/kind/obsr-kind.sh down --purge
+```
+
+Use a distinct non-`latest` tag with `IfNotPresent` and configure the chart
+to reference that exact image name and tag. `down` removes the cluster and
+its volumes; use `--purge` to also delete local credentials and CA. Repeated
+`up` reuses both the cluster and the stored credentials. If a command
+fails, run `status` and use the isolated kubeconfig to inspect the
+`kube-system`, `cnpg-system`, and `obsr-deps` workloads, Gateway conditions,
+and namespace events. `check` exercises the dependencies, OIDC flows,
+filesystem operations and default-deny policy independently of OBSR
+application Pods.

@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+state=$here/.state
+cluster=obsr-dev
+context=kind-$cluster
+export KUBECONFIG=$state/kubeconfig
+export KIND_EXPERIMENTAL_PROVIDER=${KIND_EXPERIMENTAL_PROVIDER:-docker}
+
+# shellcheck source=versions.env
+source "$here/versions.env"
+
+die() { printf 'obsr-kind: %s\n' "$*" >&2; exit 1; }
+stage() { printf '\n==> %s\n' "$*"; }
+k() { kubectl --context "$context" "$@"; }
+h() { helm --kube-context "$context" "$@"; }
+need() {
+    local tool
+    for tool in "$@"; do
+        command -v "$tool" >/dev/null || die "install $tool and add it to PATH"
+    done
+}
+min_version() {
+    local tool=$1 minimum=$2 output=$3
+    [[ $output =~ v?([0-9]+[.][0-9]+[.][0-9]+) ]] ||
+        die "cannot determine $tool version"
+    local version=${BASH_REMATCH[1]}
+    [[ $(printf '%s\n' "$minimum" "$version" | sort -V | head -n 1) == "$minimum" ]] ||
+        die "$tool $minimum or newer required (found $version)"
+}
+provider() {
+    case $KIND_EXPERIMENTAL_PROVIDER in
+        docker|podman) ;;
+        *) die "KIND_EXPERIMENTAL_PROVIDER must be docker or podman" ;;
+    esac
+    need kind "$KIND_EXPERIMENTAL_PROVIDER"
+}
+require_cluster() {
+    [[ -s $KUBECONFIG ]] || die "no managed cluster; run $0 up first"
+}
+credentials() {
+    # This file is generated below with shell-safe hex values and mode 0600.
+    [[ -s $state/credentials.env ]] || die 'development credentials not found'
+    # shellcheck disable=SC1091
+    source "$state/credentials.env"
+}
+choose_domain() {
+    domain=${OBSR_DEV_DOMAIN:-obsr.localhost}
+    if [[ -f $state/domain && -z ${OBSR_DEV_DOMAIN:-} ]]; then
+        read -r domain <"$state/domain"
+    fi
+    [[ $domain == obsr.localhost || $domain =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.test$ ]] ||
+        die 'OBSR_DEV_DOMAIN must be obsr.localhost or a DNS label followed by .test'
+    issuer=https://id.$domain:8443/realms/obsr
+}
+render() {
+    sed -e "s|@@DOMAIN@@|$domain|g" \
+        -e "s|@@POSTGRES_IMAGE@@|$POSTGRES_IMAGE|g" \
+        -e "s|@@VALKEY_IMAGE@@|$VALKEY_IMAGE|g" \
+        -e "s|@@KEYCLOAK_IMAGE@@|$KEYCLOAK_IMAGE|g" "$1"
+}
+download() {
+    local url=$1 checksum=$2 destination=$3
+    if [[ ! -f $destination ]] ||
+        ! printf '%s  %s\n' "$checksum" "$destination" | sha256sum --check --status; then
+        curl --fail --silent --show-error --location --max-time 120 "$url" -o "$destination"
+    fi
+    printf '%s  %s\n' "$checksum" "$destination" | sha256sum --check --status ||
+        die "checksum mismatch: $url"
+}
+make_tls() {
+    if [[ -s $state/tls.crt && -s $state/tls.key && -s $state/ca.crt ]] &&
+        openssl x509 -in "$state/tls.crt" -checkend 86400 -noout >/dev/null &&
+        openssl x509 -in "$state/ca.crt" -checkend 86400 -noout >/dev/null; then
+        return
+    fi
+    # Rotate an expiring leaf without making already-trusted CA copies stale.
+    if [[ ! -s $state/ca.key || ! -s $state/ca.crt ]] ||
+        ! openssl x509 -in "$state/ca.crt" -checkend 86400 -noout >/dev/null; then
+        openssl req -new -x509 -nodes -newkey rsa:3072 -sha256 -days 365 \
+            -subj '/CN=OBSR kind development CA' \
+            -addext 'basicConstraints=critical,CA:true,pathlen:0' \
+            -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+            -keyout "$state/ca.key" -out "$state/ca.crt"
+    fi
+    openssl req -new -nodes -newkey rsa:2048 -sha256 -subj "/CN=*.$domain" \
+        -keyout "$state/tls.key.next" -out "$state/tls.csr"
+    openssl x509 -req -sha256 -days 30 -in "$state/tls.csr" \
+        -CA "$state/ca.crt" -CAkey "$state/ca.key" \
+        -set_serial "0x$(openssl rand -hex 16)" -out "$state/tls.crt.next" \
+        -extfile <(printf 'subjectAltName=DNS:*.%s\nextendedKeyUsage=serverAuth\n' "$domain")
+    mv "$state/tls.key.next" "$state/tls.key"
+    mv "$state/tls.crt.next" "$state/tls.crt"
+    rm "$state/tls.csr"
+}
+namespace() {
+    k create namespace "$1" --dry-run=client -o yaml | k apply -f -
+}
+secret_stream() {
+    # Client-side apply would persist an extra copy in the last-applied annotation.
+    k apply --server-side --field-manager=obsr-kind -f -
+}
+copy_secret() {
+    k -n obsr-deps get secret "$1" -o json |
+        jq '{apiVersion, kind, type, data, metadata: {name: .metadata.name, namespace: "obsr"}}' |
+        secret_stream
+}
+copy_postgres_secret() {
+    # Keep CNPG's fully qualified Service DNS name, but require verification
+    # of both the certificate chain and hostname.
+    k -n obsr-deps get secret obsr-pg-app -o json |
+        jq '{
+            apiVersion, kind, type, data,
+            metadata: {name: .metadata.name, namespace: "obsr"}
+        } | .data["fqdn-uri"] |= (
+            @base64d
+            | split("?")[0]
+            | . + "?sslmode=verify-full&sslrootcert=/etc/obsr/secrets/database-ca/ca.crt"
+            | @base64
+        )' | secret_stream
+}
+ensure_cluster() {
+    local clusters
+    clusters=$(kind get clusters)
+    if grep -Fxq "$cluster" <<<"$clusters"; then
+        require_cluster
+        [[ $(<"$state/provider") == "$KIND_EXPERIMENTAL_PROVIDER" ]] ||
+            die "cluster was created with $(<"$state/provider")"
+        k get namespace kube-system >/dev/null
+    else
+        printf '%s\n' "$KIND_EXPERIMENTAL_PROVIDER" >"$state/provider"
+        kind create cluster --name "$cluster" --image "$KIND_NODE_IMAGE" \
+            --config "$here/kind-config.yaml" --kubeconfig "$KUBECONFIG" --wait 180s
+    fi
+}
+configure_dns() {
+    local corefile rewrite
+    corefile=$(k -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}')
+    # Use the existing ConfigMap volume, without replacing kind's Corefile defaults.
+    if ! grep -Fq 'import /etc/coredns/obsr-rewrite.conf' <<<"$corefile"; then
+        grep -q '^\.:53 {' <<<"$corefile" || die 'unexpected kind CoreDNS configuration'
+        corefile=$(sed '/^\.:53 {/a\    import /etc/coredns/obsr-rewrite.conf' <<<"$corefile")
+    fi
+    rewrite=$(render "$here/manifests/coredns-rewrite.conf")
+    k -n kube-system patch configmap coredns --type merge --patch "$(
+        jq -n --arg corefile "$corefile" --arg rewrite "$rewrite" \
+            '{data: {Corefile: $corefile, "obsr-rewrite.conf": $rewrite}}'
+    )"
+    # The kubeadm CoreDNS deployment mounts only the Corefile key by default.
+    k -n kube-system patch deployment coredns --type strategic --patch \
+        '{"spec":{"template":{"spec":{"volumes":[{"name":"config-volume","configMap":{"name":"coredns","items":[{"key":"Corefile","path":"Corefile"},{"key":"obsr-rewrite.conf","path":"obsr-rewrite.conf"}]}}]}}}}'
+    k -n kube-system rollout status deployment/coredns --timeout=120s
+}
+up() {
+    need kubectl helm openssl jq curl sha256sum
+    provider
+    min_version kind "${KIND_VERSION#v}" "$(kind version)"
+    min_version kubectl "$KUBECTL_MIN_VERSION" "$(kubectl version --client -o json | jq -r .clientVersion.gitVersion)"
+    min_version helm "$HELM_MIN_VERSION" "$(helm version --short)"
+    min_version curl "$CURL_MIN_VERSION" "$(curl --version)"
+    "$KIND_EXPERIMENTAL_PROVIDER" info >/dev/null
+    mkdir -p "$state"
+    if [[ -f $state/domain && $(<"$state/domain") != "$domain" ]]; then
+        die 'domain differs from the existing state; use down --purge before changing it'
+    fi
+    printf '%s\n' "$domain" >"$state/domain"
+    if [[ ! -s $state/credentials.env ]]; then
+        local key value
+        for key in VALKEY_PASSWORD WEBUI_SECRET WORKER_SECRET CI_SECRET ADMIN_PASSWORD ALICE_PASSWORD BOB_PASSWORD; do
+            value=$(openssl rand -hex 32)
+            printf 'OBSR_%s=%s\n' "$key" "$value"
+        done >"$state/credentials.env.next"
+        mv "$state/credentials.env.next" "$state/credentials.env"
+    fi
+    credentials
+
+    stage 'Create the kind cluster and development namespaces'
+    ensure_cluster
+    namespace obsr
+    namespace obsr-deps
+    k label --overwrite namespace obsr pod-security.kubernetes.io/enforce=restricted
+    k label --overwrite namespace obsr obsr-deps obsr.dev/gateway-access=true
+    make_tls
+    k -n kube-system create secret tls obsr-dev-tls --cert="$state/tls.crt" \
+        --key="$state/tls.key" --dry-run=client -o yaml | secret_stream
+    k -n obsr create configmap obsr-dev-ca --from-file="ca.crt=$state/ca.crt" \
+        --dry-run=client -o yaml | k apply -f -
+
+    stage 'Install Gateway API and the Traefik data plane'
+    download "$GATEWAY_API_MANIFEST_URL" "$GATEWAY_API_MANIFEST_SHA256" "$state/gateway-api.yaml"
+    k apply --server-side -f "$state/gateway-api.yaml"
+    k wait --for=condition=Established crd/gateways.gateway.networking.k8s.io \
+        crd/httproutes.gateway.networking.k8s.io crd/grpcroutes.gateway.networking.k8s.io --timeout=120s
+    download "$TRAEFIK_CHART_URL" "$TRAEFIK_CHART_SHA256" "$state/traefik.tgz"
+    h upgrade --install rke2-traefik "$state/traefik.tgz" \
+        --namespace kube-system --skip-crds \
+        -f "$here/manifests/traefik-values.yaml" --set-string "image.digest=$TRAEFIK_IMAGE_DIGEST" \
+        --wait --timeout 5m
+    render "$here/manifests/gateway.yaml" | k apply -f -
+    k -n kube-system wait --for=condition=Programmed gateway/obsr --timeout=120s
+    configure_dns
+
+    stage 'Install CloudNativePG and provision PostgreSQL'
+    download "$CNPG_MANIFEST_URL" "$CNPG_MANIFEST_SHA256" "$state/cnpg.yaml"
+    # Pin the operator before applying, not after a tag-based Pod may have run.
+    sed -E "s|^([[:space:]]+image:) .*cloudnative-pg[^ ]*$|\1 $CNPG_OPERATOR_IMAGE|" \
+        "$state/cnpg.yaml" | k apply --server-side -f -
+    k wait --for=condition=Established crd/clusters.postgresql.cnpg.io --timeout=120s
+    k -n cnpg-system rollout status deployment/cnpg-controller-manager --timeout=600s
+    render "$here/manifests/postgres.yaml" | k apply -f -
+    k -n obsr-deps wait --for=condition=Ready cluster/obsr-pg --timeout=600s
+    copy_postgres_secret
+    copy_secret obsr-pg-ca
+
+    stage 'Start authenticated Valkey and import the Keycloak realm'
+    jq -n --rawfile env "$state/credentials.env" '
+        ($env | split("\n") | map(select(length > 0) | split("=") | {key: .[0], value: .[1]}) | from_entries) as $creds
+        | {apiVersion: "v1", kind: "Secret", metadata: {name: "obsr-valkey", namespace: "obsr-deps"},
+           data: {password: ($creds.OBSR_VALKEY_PASSWORD | @base64),
+                  uri: ("redis://:" + $creds.OBSR_VALKEY_PASSWORD + "@obsr-valkey.obsr-deps.svc.cluster.local:6379/0" | @base64)}},
+          {apiVersion: "v1", kind: "Secret", metadata: {name: "obsr-oidc", namespace: "obsr"},
+           data: {"client-secret": ($creds.OBSR_WEBUI_SECRET | @base64)}}
+    ' | secret_stream
+    copy_secret obsr-valkey
+    grep -v '^OBSR_VALKEY_PASSWORD=' "$state/credentials.env" |
+        k -n obsr-deps create secret generic obsr-keycloak \
+            --from-env-file=/dev/stdin --dry-run=client -o yaml | secret_stream
+    render "$here/keycloak/obsr-realm.json" |
+        k -n obsr-deps create configmap obsr-keycloak-realm \
+            --from-file=obsr-realm.json=/dev/stdin --dry-run=client -o yaml | k apply -f -
+    render "$here/manifests/valkey.yaml" | k apply -f -
+    render "$here/manifests/keycloak.yaml" | k apply -f -
+    render "$here/manifests/keycloak-route.yaml" | k apply -f -
+    local app
+    for app in obsr-valkey obsr-keycloak; do
+        k -n obsr-deps rollout status "deployment/$app" --timeout=300s
+    done
+    curl --fail --silent --show-error --retry 10 --retry-all-errors --retry-max-time 40 \
+        --connect-timeout 2 --max-time 5 --cacert "$state/ca.crt" \
+        --resolve "id.$domain:8443:127.0.0.1" --noproxy '*' \
+        "$issuer/.well-known/openid-configuration" |
+        jq -e --arg issuer "$issuer" '.issuer == $issuer' >/dev/null
+    printf '\nOIDC issuer: %s\nCA: %s\nRun %s check to verify the development environment.\n' \
+        "$issuer" "$state/ca.crt" "$0"
+}
+down() {
+    if [[ -s $KUBECONFIG ]]; then
+        provider
+        [[ $(<"$state/provider") == "$KIND_EXPERIMENTAL_PROVIDER" ]] ||
+            die "cluster was created with $(<"$state/provider")"
+        kind delete cluster --name "$cluster" --kubeconfig "$KUBECONFIG"
+        rm -f "$KUBECONFIG"
+    fi
+    if [[ ${1:-} == --purge ]]; then
+        rm -rf -- "$state"
+    fi
+}
+deploy() {
+    require_cluster
+    h upgrade --install obsr "$here/../helm/obsr" --namespace obsr \
+        -f "$here/values-dev.yaml" --set-string "global.domain=$domain" \
+        --set-string "api.config.oidc.issuer=$issuer" "$@"
+}
+load_image() {
+    require_cluster
+    provider
+    [[ $(<"$state/provider") == "$KIND_EXPERIMENTAL_PROVIDER" ]] ||
+        die "cluster was created with $(<"$state/provider")"
+    if [[ $KIND_EXPERIMENTAL_PROVIDER == docker ]]; then
+        kind load docker-image --name "$cluster" "$@"
+    else
+        (
+            archive=$(mktemp "$state/image.XXXXXXXX")
+            trap 'rm -f "$archive"' EXIT
+            for image in "$@"; do
+                podman save --format docker-archive -o "$archive" "$image"
+                kind load image-archive --name "$cluster" "$archive"
+            done
+        )
+    fi
+}
+
+usage() {
+    printf 'Usage: %s {up|down [--purge]|status|check|deploy [helm args]|load-image IMAGE...|creds}\n' "$0"
+}
+choose_domain
+case ${1:-} in
+    up) [[ $# == 1 ]] || die 'up takes no arguments'; up ;;
+    down) [[ $# == 1 || ( $# == 2 && $2 == --purge ) ]] || die 'use down [--purge]'; down "${2:-}" ;;
+    status)
+        [[ $# == 1 ]] || die 'status takes no arguments'
+        require_cluster
+        k get nodes
+        k -n kube-system get gateway obsr
+        k -n obsr-deps get clusters,pods
+        h list -n obsr
+        ;;
+    check)
+        [[ $# == 1 ]] || die 'check takes no arguments'
+        need kubectl helm curl jq openssl
+        require_cluster
+        credentials
+        # shellcheck source=check.sh
+        source "$here/check.sh"
+        check_environment
+        ;;
+    deploy) shift; deploy "$@" ;;
+    load-image) shift; [[ $# -gt 0 ]] || die 'supply at least one image'; load_image "$@" ;;
+    creds)
+        [[ $# == 1 ]] || die 'creds takes no arguments'
+        [[ -s $state/credentials.env ]] || die 'development credentials not found'
+        printf 'Realm users: admin, alice, bob. Confidential clients: obsr-webui, obsr-worker-default, obsr-ci.\n'
+        cat "$state/credentials.env"
+        ;;
+    -h|--help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac

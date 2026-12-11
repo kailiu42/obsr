@@ -1,0 +1,108 @@
+{{- $root := . -}}
+{{- $routing := .Values.routing -}}
+{{- if ne $routing.mode "none" -}}
+{{- $hostKinds := dict -}}
+{{- range $name, $route := $routing.routes -}}
+{{- $owner := get $root.Values $route.component -}}
+{{- if and $owner $owner.enabled -}}
+{{- $hostname := include "obsr.routeHostname" (dict "root" $root "host" $route.host "name" $name) -}}
+{{- range $otherHost, $otherKind := $hostKinds -}}
+  {{- if and (ne $route.kind $otherKind) (include "obsr.routeHostnamesOverlap" (list $hostname $otherHost)) -}}
+    {{- fail (printf "HTTP and gRPC routes must use distinct hostnames: routing.routes.%s hostname %q overlaps %q" $name $hostname $otherHost) -}}
+  {{- end -}}
+{{- end -}}
+{{- $_ := set $hostKinds $hostname $route.kind -}}
+{{- $grpc := eq $route.kind "grpc" -}}
+{{- $component := dict "root" $root "component" $route.component -}}
+{{- $service := include "obsr.componentFullname" $component -}}
+{{- $paths := list "/" -}}
+{{- if not $grpc -}}
+  {{- $paths = default $paths $route.paths -}}
+{{- end }}
+---
+{{- if eq $routing.mode "gateway" }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: {{ ternary "GRPCRoute" "HTTPRoute" $grpc }}
+{{- else }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+{{- end }}
+metadata:
+  name: {{ include "obsr.routeName" (dict "root" $root "name" $name) | quote }}
+  labels:
+    {{- include "obsr.labels" $component | nindent 4 }}
+  {{- if eq $routing.mode "ingress" }}
+    {{- $annotations := dict }}
+    {{- if eq $routing.ingress.preset "traefik" }}
+      {{- if $grpc }}
+        {{- $_ := set $annotations "traefik.ingress.kubernetes.io/router.entrypoints" "obsr-grpc" }}
+      {{- end }}
+      {{- if $routing.ingress.tlsSecret }}
+        {{- $_ := set $annotations "traefik.ingress.kubernetes.io/router.tls" "true" }}
+      {{- end }}
+    {{- end }}
+    {{- with $route.ingress }}
+      {{- range $key, $value := .annotations }}
+        {{- $_ := set $annotations $key $value }}
+      {{- end }}
+    {{- end }}
+    {{- with $annotations }}
+  annotations:
+      {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  {{- if eq $routing.mode "gateway" }}
+  parentRefs:
+    {{- if $grpc }}
+    {{- toYaml $routing.gateway.grpcParentRefs | nindent 4 }}
+    {{- else }}
+    {{- toYaml $routing.gateway.parentRefs | nindent 4 }}
+    {{- end }}
+  hostnames:
+    - {{ $hostname | quote }}
+  rules:
+    - backendRefs:
+        - name: {{ $service | quote }}
+          port: {{ $route.backend.port }}
+      {{- if not $grpc }}
+      matches:
+        {{- range $paths }}
+        - path:
+            type: PathPrefix
+            value: {{ . | quote }}
+        {{- end }}
+      {{- with $route.timeouts }}
+        {{- with .request }}
+      timeouts:
+        request: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      {{- end }}
+  {{- else }}
+  {{- with $routing.ingress.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  {{- with $routing.ingress.tlsSecret }}
+  tls:
+    - hosts:
+        - {{ $hostname | quote }}
+      secretName: {{ . | quote }}
+  {{- end }}
+  rules:
+    - host: {{ $hostname | quote }}
+      http:
+        paths:
+          {{- range $paths }}
+          - path: {{ . | quote }}
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $service | quote }}
+                port:
+                  number: {{ $route.backend.port }}
+          {{- end }}
+  {{- end }}
+{{- end -}}
+{{- end -}}
+{{- end -}}

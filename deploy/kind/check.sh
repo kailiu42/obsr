@@ -1,0 +1,340 @@
+#!/usr/bin/env bash
+# Sourced by obsr-kind.sh; keep smoke resources and traps scoped to this subshell.
+check_environment() (
+    set +x
+    set -euo pipefail
+    : "${domain:?}" "${issuer:?}" "${state:?}" "${here:?}"
+    : "${POSTGRES_IMAGE:?}" "${VALKEY_IMAGE:?}" "${CHECK_CURL_IMAGE:?}" "${CHECK_FS_IMAGE:?}"
+    : "${OBSR_WORKER_SECRET:?}" "${OBSR_CI_SECRET:?}"
+
+    local namespace='' probe='' claim=''
+    local issuer_host=${issuer#https://}
+    issuer_host=${issuer_host%%:*}
+    local gateway_host=rke2-traefik.kube-system.svc.cluster.local
+    local gateway_ip discovery="$issuer/.well-known/openid-configuration"
+    local oidc="$issuer/protocol/openid-connect"
+    local callback="https://build.$domain:8443/callback"
+    local tool
+
+    check_fail() {
+        printf 'Smoke: %s\n' "$*" >&2
+        exit 1
+    }
+
+    # Invoked by the EXIT trap once the smoke resources begin provisioning.
+    # shellcheck disable=SC2317,SC2329
+    check_cleanup() {
+        local status=$?
+        trap - EXIT
+        if [[ -n $probe ]]; then
+            k -n obsr-deps delete "$probe" --ignore-not-found --timeout=30s >/dev/null || status=1
+        fi
+        if [[ -n $claim ]]; then
+            k -n obsr-deps delete "$claim" --ignore-not-found --timeout=30s >/dev/null || status=1
+        fi
+        if [[ -n $namespace ]]; then
+            k delete namespace "$namespace" --ignore-not-found --timeout=30s >/dev/null || status=1
+        fi
+        exit "$status"
+    }
+
+    check_host_curl() {
+        curl --disable --noproxy '*' --silent --show-error --fail \
+            --connect-timeout 5 --max-time 15 --cacert "$state/ca.crt" \
+            --connect-to "$issuer_host:8443:127.0.0.1:8443" "$@"
+    }
+
+    check_client_claim() {
+        local client=$1 secret=$2 key=$3 value=$4
+        printf '%s' "$secret" |
+            check_host_curl --data grant_type=client_credentials --data "client_id=$client" \
+                --data-urlencode 'client_secret@-' "$oidc/token" |
+            jq -e --arg issuer "$issuer" --arg client "$client" --arg key "$key" --arg value "$value" '
+                .access_token | split(".") | select(length == 3) | .[1]
+                | gsub("-"; "+") | gsub("_"; "/")
+                | . + ("=" * ((4 - (length % 4)) % 4))
+                | @base64d | fromjson
+                | .iss == $issuer and .azp == $client
+                  and ([.aud] | flatten | index("obsr-api") != null)
+                  and (.[$key] | arrays | index($value) != null)
+            ' >/dev/null 2>&1
+    }
+
+    for tool in curl jq openssl; do
+        command -v "$tool" >/dev/null || check_fail "$tool is required"
+    done
+    [[ -r $state/ca.crt ]] || check_fail 'development CA is missing; run up first'
+
+    k -n obsr-deps wait --for=condition=Ready cluster.postgresql.cnpg.io/obsr-pg --timeout=120s ||
+        check_fail 'CloudNativePG cluster obsr-pg is not Ready'
+    k -n obsr-deps rollout status deployment/obsr-valkey --timeout=120s ||
+        check_fail 'Valkey deployment is not ready'
+    k -n obsr-deps rollout status deployment/obsr-keycloak --timeout=120s ||
+        check_fail 'Keycloak deployment is not ready'
+    k wait --for=condition=Accepted gatewayclass/obsr --timeout=120s ||
+        check_fail 'GatewayClass obsr is not Accepted'
+    k -n kube-system wait --for=condition=Programmed gateway/obsr --timeout=120s ||
+        check_fail 'Gateway kube-system/obsr is not Programmed'
+    k -n obsr-deps wait \
+        --for='jsonpath={.status.parents[?(@.parentRef.name=="obsr")].conditions[?(@.type=="Accepted")].status}=True' \
+        httproute/obsr-keycloak --timeout=120s ||
+        check_fail 'Keycloak HTTPRoute is not Accepted by Gateway obsr'
+    printf '  ok GatewayClass, Gateway and Keycloak HTTPRoute\n'
+
+    local provisioner
+    provisioner=$(k get storageclass/standard -o jsonpath='{.provisioner}') ||
+        check_fail 'could not find the standard StorageClass'
+    [[ $provisioner == rancher.io/local-path ]] ||
+        check_fail 'standard StorageClass is not backed by local-path'
+    trap check_cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    namespace=$(k create -f - -o jsonpath='{.metadata.name}' <<'YAML'
+apiVersion: v1
+kind: Namespace
+metadata:
+  generateName: obsr-check-
+YAML
+    ) || check_fail 'could not create a disposable smoke namespace'
+    claim=$(k -n obsr-deps create -f - -o name <<YAML
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: $namespace
+spec:
+  storageClassName: standard
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 8Mi
+YAML
+    ) || check_fail 'could not create a local-path smoke claim'
+    probe=$(k -n obsr-deps create -f - -o name <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $namespace
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: postgres
+      image: $POSTGRES_IMAGE
+      command: [sleep, "3600"]
+      volumeMounts:
+        - {name: postgres-app, mountPath: /check/app, readOnly: true}
+        - {name: postgres-ca, mountPath: /check/ca, readOnly: true}
+    - name: valkey
+      image: $VALKEY_IMAGE
+      command: [sleep, "3600"]
+      volumeMounts:
+        - {name: valkey-auth, mountPath: /check/valkey, readOnly: true}
+    - name: fs
+      image: $CHECK_FS_IMAGE
+      command: [sleep, "3600"]
+      volumeMounts:
+        - {name: local-path, mountPath: /check/storage}
+    - name: curl
+      image: $CHECK_CURL_IMAGE
+      command: [sleep, "3600"]
+  volumes:
+    - name: postgres-app
+      secret:
+        secretName: obsr-pg-app
+        items:
+          - {key: username, path: username}
+          - {key: password, path: password}
+    - name: postgres-ca
+      secret:
+        secretName: obsr-pg-ca
+        items:
+          - {key: ca.crt, path: ca.crt}
+    - name: valkey-auth
+      secret:
+        secretName: obsr-valkey
+        items:
+          - {key: password, path: password}
+    - name: local-path
+      persistentVolumeClaim:
+        claimName: $namespace
+YAML
+    ) || check_fail 'could not create dependency smoke clients'
+    k -n obsr-deps wait --for=condition=Ready "$probe" --timeout=180s ||
+        check_fail 'dependency smoke clients are not ready (check image pulls, Secret mounts and PVC binding)'
+
+    k -n obsr-deps exec -i "$probe" -c postgres -- sh -es \
+        <<'SH' || check_fail 'PostgreSQL authenticated SELECT version() with verify-full failed'
+PGUSER=$(cat /check/app/username)
+PGPASSWORD=$(cat /check/app/password)
+PGHOST=obsr-pg-rw.obsr-deps.svc.cluster.local
+PGDATABASE=obsr
+PGCONNECT_TIMEOUT=5
+PGSSLMODE=verify-full
+PGSSLROOTCERT=/check/ca/ca.crt
+export PGUSER PGPASSWORD PGHOST PGDATABASE PGCONNECT_TIMEOUT PGSSLMODE PGSSLROOTCERT
+version=$(psql -X -w -Atq -v ON_ERROR_STOP=1 -c "SELECT version()")
+case "$version" in PostgreSQL\ *) ;; *) exit 1 ;; esac
+SH
+    printf '  ok CloudNativePG authenticated SELECT version() with verify-full\n'
+
+    k -n obsr-deps exec -i "$probe" -c valkey -- sh -es \
+        <<'SH' || check_fail 'Valkey did not reject anonymous PING and return authenticated PONG'
+ping() { valkey-cli --raw -t 5 -h obsr-valkey.obsr-deps.svc.cluster.local PING; }
+unauthenticated=$(ping)
+case "$unauthenticated" in NOAUTH\ *) ;; *) exit 1 ;; esac
+VALKEYCLI_AUTH=$(cat /check/valkey/password)
+export VALKEYCLI_AUTH
+[ "$(ping)" = PONG ]
+SH
+    printf '  ok Valkey authentication and PING\n'
+
+    k -n obsr-deps exec -i "$probe" -c fs -- sh -es \
+        <<'SH' || check_fail 'local-path mount failed hard link, atomic rename or symbolic link checks'
+cd /check/storage
+printf old > current
+exec 3< current
+printf new > next
+ln next hard
+[ "$(stat -c %i next)" = "$(stat -c %i hard)" ]
+mv -f next current
+[ ! -e next ]
+[ "$(stat -c %i current)" = "$(stat -c %i hard)" ]
+[ "$(cat <&3)" = old ]
+ln -s current link
+[ -L link ] && [ "$(cat link)" = new ]
+SH
+    printf '  ok local-path PVC hard link, atomic rename and symbolic link\n'
+
+    check_host_curl "$discovery" |
+        jq -e --arg issuer "$issuer" '
+            .issuer == $issuer
+            and .authorization_endpoint == ($issuer + "/protocol/openid-connect/auth")
+            and .token_endpoint == ($issuer + "/protocol/openid-connect/token")
+            and .device_authorization_endpoint == ($issuer + "/protocol/openid-connect/auth/device")
+        ' >/dev/null ||
+        check_fail 'host TLS discovery does not advertise the expected issuer and endpoints'
+    gateway_ip=$(k -n kube-system get svc rke2-traefik -o jsonpath='{.spec.clusterIP}') ||
+        check_fail 'could not find the Traefik Service address'
+    k -n obsr-deps exec -i "$probe" -c fs -- sh -es -- "$issuer_host." "$gateway_ip" \
+        <<'SH' || check_fail 'in-cluster DNS does not resolve the issuer to the Traefik Service'
+nslookup "$1" | awk -v ip="$2" '$NF == ip { found = 1 } END { exit !found }'
+SH
+    # curl special-cases .localhost as loopback. Connect to Traefik without
+    # changing the URL, TLS server name, or name checked against the certificate.
+    k -n obsr-deps exec -i "$probe" -c curl -- sh -ec '
+        cat > /tmp/obsr-dev-ca.crt
+        exec curl --disable --noproxy "*" --silent --show-error --fail \
+            --connect-timeout 5 --max-time 15 --cacert /tmp/obsr-dev-ca.crt "$@"
+    ' sh --connect-to "$issuer_host:8443:$gateway_host:8443" "$discovery" < "$state/ca.crt" |
+        jq -e --arg issuer "$issuer" '.issuer == $issuer' >/dev/null ||
+        check_fail 'in-cluster TLS discovery does not advertise the expected issuer'
+    printf '  ok matching host and in-cluster OIDC discovery over verified TLS\n'
+
+    check_client_claim obsr-worker-default "$OBSR_WORKER_SECRET" roles obsr-worker ||
+        check_fail 'worker client credentials failed or access token lacks the OBSR audience and worker role'
+    check_client_claim obsr-ci "$OBSR_CI_SECRET" groups obsr-bots ||
+        check_fail 'CI client credentials failed or access token lacks the OBSR audience and bots group'
+    check_host_curl --data client_id=obsr-osc "$oidc/auth/device" |
+        jq -e '[.user_code, .device_code] | all(type == "string" and length > 0)' >/dev/null 2>&1 ||
+        check_fail 'osc device authorization did not issue device and user codes'
+    printf '  ok worker and CI token claims and osc device authorization\n'
+
+    local verifier challenge page rejected
+    local -a auth=(
+        --get --data client_id=obsr-webui --data response_type=code --data scope=openid
+        --data-urlencode "redirect_uri=$callback" --data code_challenge_method=S256
+    )
+    verifier=$(openssl rand -hex 32) || check_fail 'could not generate PKCE verifier'
+    challenge=$(printf '%s' "$verifier" | openssl dgst -sha256 -binary |
+        openssl base64 -A | tr '/+' '_-' | tr -d '=') ||
+        check_fail 'could not derive S256 PKCE challenge'
+    page=$(check_host_curl "${auth[@]}" --data-urlencode "code_challenge=$challenge" "$oidc/auth") ||
+        check_fail 'Web UI authorization request with S256 failed'
+    [[ $page == *'id="kc-form-login"'* ]] ||
+        check_fail 'Web UI authorization with S256 did not reach the login page'
+    # At the authorization endpoint, the challenge is required. The verifier
+    # is presented only after interactive login at the token endpoint.
+    rejected=$(check_host_curl "${auth[@]}" --output /dev/null --write-out '%{redirect_url}' "$oidc/auth") ||
+        check_fail 'could not check rejection of authorization without a PKCE challenge'
+    [[ $rejected == "$callback?"*error=invalid_request* && $rejected == *code_challenge* ]] ||
+        check_fail 'Web UI authorization without a PKCE challenge was not rejected'
+    printf '  ok Web UI authorization requires PKCE and accepts S256\n'
+
+    local policy_host="$namespace.$domain"
+    k label namespace "$namespace" obsr.dev/gateway-access=true >/dev/null
+    h -n "$namespace" install obsr-check "$here/../helm/obsr" \
+        --values "$here/values-dev.yaml" \
+        --set api.enabled=true --set-string "routing.hosts.api=$policy_host" \
+        --set routing.routes.api.component=api --set routing.routes.api.kind=http \
+        --set routing.routes.api.host=api --set routing.routes.api.backend.port=8080 \
+        --set networkPolicy.allow.api.gateway=true --set 'networkPolicy.allow.api.ports={8080}' >/dev/null ||
+        check_fail 'could not install the chart for the NetworkPolicy smoke check'
+    local variant label
+    for variant in selected control; do
+        label=obsr-check
+        [[ $variant == selected ]] || label=obsr-check-control
+        k -n "$namespace" create -f - >/dev/null <<YAML || check_fail "could not create $variant NetworkPolicy target"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $variant
+  labels:
+    app.kubernetes.io/instance: $label
+    app.kubernetes.io/part-of: obsr
+    app.kubernetes.io/component: api
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: http
+      image: $CHECK_FS_IMAGE
+      command: [sh, -ec, 'mkdir /tmp/check; printf ready > /tmp/check/index.html; exec httpd -f -p 8080 -h /tmp/check']
+      readinessProbe:
+        httpGet: {port: 8080, path: /}
+        periodSeconds: 1
+YAML
+    done
+    k -n "$namespace" wait --for=condition=Ready pod/selected pod/control --timeout=90s ||
+        check_fail 'NetworkPolicy HTTP targets are not ready'
+    local control_ip selected_ip result
+    control_ip=$(k -n "$namespace" get pod/control -o jsonpath='{.status.podIP}') ||
+        check_fail 'could not find the control target address'
+    selected_ip=$(k -n "$namespace" get pod/selected -o jsonpath='{.status.podIP}') ||
+        check_fail 'could not find the chart-selected target address'
+    result=$(k -n obsr-deps exec "$probe" -c curl -- curl --disable --noproxy '*' --silent \
+        --show-error --fail --connect-timeout 2 --max-time 3 "http://$control_ip:8080/") ||
+        check_fail 'unselected NetworkPolicy control target is unreachable'
+    [[ $result == ready ]] || check_fail 'unselected NetworkPolicy control did not serve the expected response'
+    result=$(k -n obsr-deps exec -i "$probe" -c curl -- sh -s -- "http://$selected_ip:8080/" <<'SH'
+attempt=0
+while :; do
+    status=0
+    time=$(curl --disable --noproxy "*" --silent --output /dev/null --write-out "%{time_connect}" \
+        --connect-timeout 2 --max-time 3 "$1") || status=$?
+    attempt=$((attempt + 1))
+    # Pod Ready does not mean the CNI has programmed its policy yet.
+    [ "$status" = 0 ] && [ "$attempt" -lt 8 ] || break
+    sleep 1
+done
+printf "%s:%s\n" "$status" "$time"
+SH
+    ) || check_fail 'could not probe the chart-selected NetworkPolicy target'
+    [[ $result == 28:0.000000 ]] ||
+        check_fail "chart-selected Pod must time out before connecting from obsr-deps (curl exit:connect time = $result)"
+    printf '  ok chart default-deny blocks the selected Pod; unselected control is reachable\n'
+
+    k -n "$namespace" expose pod selected --name obsr-check-api --port=8080 >/dev/null
+    k -n "$namespace" wait \
+        --for='jsonpath={.status.parents[?(@.parentRef.name=="obsr")].conditions[?(@.type=="Accepted")].status}=True' \
+        httproute/obsr-check-api --timeout=30s ||
+        check_fail 'NetworkPolicy smoke HTTPRoute was not accepted'
+    result=$(curl --disable --noproxy '*' --silent --show-error --fail \
+        --retry 5 --retry-delay 1 --retry-max-time 20 \
+        --connect-timeout 2 --max-time 4 --cacert "$state/ca.crt" \
+        --resolve "$policy_host:8443:127.0.0.1" "https://$policy_host:8443/") ||
+        check_fail 'Traefik cannot reach the chart-selected Pod'
+    [[ $result == ready ]] || check_fail 'Traefik did not serve the selected Pod response'
+    printf '  ok chart allows Traefik to reach the selected Pod over Gateway\n'
+)

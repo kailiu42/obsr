@@ -1,0 +1,77 @@
+global:
+  domain: ci.example.test
+api:
+  enabled: true
+webui:
+  enabled: true
+dispatcher:
+  enabled: true
+database:
+  existingSecret: ci-database
+  uriKey: dsn
+  tls:
+    caSecret: ci-db-ca
+    caKey: bundle.pem
+routing:
+  mode: gateway
+  gateway:
+    parentRefs:
+      - name: ci-edge
+        namespace: edge
+        sectionName: ci-http
+    grpcParentRefs:
+      - name: ci-worker-edge
+        namespace: edge
+        sectionName: ci-grpc
+  routes:
+    api:
+      component: api
+      kind: http
+      host: api
+      paths: [/source, /build]
+      backend:
+        port: 8080
+      timeouts:
+        request: 35s
+    ui:
+      component: webui
+      kind: http
+      host: build
+      backend:
+        port: 3000
+    worker:
+      component: dispatcher
+      kind: grpc
+      host: worker
+      backend:
+        port: 9090
+networkPolicy:
+  gatewayFrom:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: edge
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: ci-gateway
+        app.kubernetes.io/instance: ci-edge
+  metricsFrom:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: monitoring
+    podSelector:
+      matchLabels:
+        app: ci-scraper
+  egress:
+    enabled: true
+  allow:
+    api:
+      gateway: true
+      metrics: true
+      ports: [8080]
+      egress:
+        - to:
+            - ipBlock:
+                cidr: 192.0.2.0/24
+          ports:
+            - protocol: TCP
+              port: 443

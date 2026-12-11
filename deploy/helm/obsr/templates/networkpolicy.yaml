@@ -1,0 +1,43 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "obsr.suffixedName" (dict "root" . "suffix" "default-deny") }}
+  labels:
+    {{- include "obsr.labels" (dict "root" . "component" "networkpolicy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "obsr.releaseSelectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress: []
+{{- if .Values.networkPolicy.egress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "obsr.suffixedName" (dict "root" . "suffix" "default-deny-egress") }}
+  labels:
+    {{- include "obsr.labels" (dict "root" . "component" "networkpolicy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "obsr.releaseSelectorLabels" . | nindent 6 }}
+    # A policy left by the old release must not block the pre-upgrade hook.
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: NotIn
+        values: [migrate]
+  policyTypes: [Egress]
+  egress: []
+{{- end }}
+{{- range $name, $_ := .Values.networkPolicy.allow }}
+  {{- $component := get $.Values $name }}
+  {{- if $component.enabled }}
+    {{- with include "obsr.networkPolicy" (dict "root" $ "component" $name) | trim }}
+---
+{{ . }}
+    {{- end }}
+  {{- end }}
+{{- end }}
+{{- end }}
