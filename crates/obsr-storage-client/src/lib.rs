@@ -9,6 +9,8 @@ pub mod routes;
 mod routing;
 #[cfg(feature = "server")]
 pub mod server;
+#[cfg(feature = "sign")]
+pub mod sign;
 pub mod v1;
 pub mod worker;
 

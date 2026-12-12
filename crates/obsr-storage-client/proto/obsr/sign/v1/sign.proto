@@ -1,0 +1,76 @@
+syntax = "proto3";
+
+package obsr.sign.v1;
+
+// Internal h2c service. All RPCs require a projected service-account bearer token.
+service SignService {
+  rpc PrepareSignature(PrepareSignatureRequest) returns (PrepareSignatureResponse);
+  rpc SignDigest(SignDigestRequest) returns (SignDigestResponse);
+  rpc CreateKey(CreateKeyRequest) returns (CreateKeyResponse);
+  rpc ExtendKey(ExtendKeyRequest) returns (ExtendKeyResponse);
+}
+
+enum SignatureType {
+  SIGNATURE_TYPE_UNSPECIFIED = 0;
+  SIGNATURE_TYPE_BINARY = 1;
+  SIGNATURE_TYPE_TEXT = 2;
+}
+
+enum PublicKeyAlgorithm {
+  PUBLIC_KEY_ALGORITHM_UNSPECIFIED = 0;
+  PUBLIC_KEY_ALGORITHM_RSA = 1;
+}
+
+enum HashAlgorithm {
+  HASH_ALGORITHM_UNSPECIFIED = 0;
+  HASH_ALGORITHM_SHA256 = 8;
+}
+
+message PrepareSignatureRequest {
+  string project = 1;
+  SignatureType type = 2;
+  optional uint32 created = 3;  // Unix seconds; the service may clamp it.
+}
+
+message PrepareSignatureResponse {
+  int64 key_id = 1;  // Opaque database record identifier, distinct from the OpenPGP key ID.
+  string fingerprint = 2;  // Ungrouped, hexadecimal OpenPGP v4 fingerprint.
+  uint64 v4_key_id = 3;
+  PublicKeyAlgorithm algorithm = 4;
+  HashAlgorithm hash = 5;
+  uint32 created = 6;  // Authoritative signature creation time, in Unix seconds.
+  string public_key = 7;  // OpenPGP ASCII-armored certificate.
+}
+
+message SignDigestRequest {
+  int64 key_id = 1;
+  string fingerprint = 2;
+  HashAlgorithm hash = 3;
+  bytes digest = 4;  // Full OpenPGP signature digest, including the hashed subpackets and trailer.
+}
+
+message SignDigestResponse {
+  bytes signature = 1;  // Raw, unsigned big-endian RSA signature, without MPI framing.
+}
+
+message CreateKeyRequest {
+  string project = 1;
+  optional uint32 expire_days = 2;
+}
+
+message CreateKeyResponse {
+  int64 key_id = 1;
+  string fingerprint = 2;
+  string public_key = 3;
+}
+
+message ExtendKeyRequest {
+  string project = 1;
+  optional uint32 days = 2;
+}
+
+message ExtendKeyResponse {
+  int64 key_id = 1;
+  string fingerprint = 2;
+  string public_key = 3;
+}

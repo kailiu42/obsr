@@ -9,6 +9,23 @@ repository.workspace = true
 
 [features]
 server = ["dep:axum"]
+sign = [
+    "dep:pgp",
+    "dep:prost",
+    "dep:protox",
+    "dep:rsa",
+    "dep:tonic",
+    "dep:tonic-prost",
+    "dep:tonic-prost-build",
+]
+sign-testing = [
+    "sign",
+    "dep:rand",
+    "dep:tempfile",
+    "dep:tokio-stream",
+    "tonic/router",
+    "tonic/server",
+]
 
 [dependencies]
 axum = { workspace = true, optional = true }
@@ -18,16 +35,29 @@ futures-util.workspace = true
 md-5.workspace = true
 obsr-model.workspace = true
 obsr-proto.workspace = true
+pgp = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["stream"] }
+rsa = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "sync"] }
+tokio-stream = { workspace = true, features = ["net"], optional = true }
+tonic = { workspace = true, features = ["channel"], optional = true }
+tonic-prost = { workspace = true, optional = true }
 url.workspace = true
+
+[build-dependencies]
+protox = { workspace = true, optional = true }
+tonic-prost-build = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http2"] }
+proptest.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 tempfile.workspace = true
