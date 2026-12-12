@@ -67,10 +67,18 @@ pub(crate) async fn packages(
     Ok(state.sources.list_packages(project, visibility).await?)
 }
 
-pub(crate) fn ok() -> Response {
+pub(crate) fn api_ok() -> Response {
     (
         [(header::CONTENT_TYPE, XML_CONTENT_TYPE)],
-        r#"<status code="ok"/>"#,
+        "<status code=\"ok\">\n  <summary>Ok</summary>\n</status>\n",
+    )
+        .into_response()
+}
+
+pub(crate) fn backend_ok() -> Response {
+    (
+        [(header::CONTENT_TYPE, crate::xml::BACKEND_XML_CONTENT_TYPE)],
+        "<status code=\"ok\" />\n",
     )
         .into_response()
 }

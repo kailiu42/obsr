@@ -15,7 +15,7 @@ async fn instance_xml_and_authentication_contract() {
     let api = SourceApi::start().await;
 
     let response = api.call(Method::GET, "/about", None, "").await;
-    response.assert_xml(StatusCode::OK, "about.xsd");
+    response.assert_api_xml(StatusCode::OK, "about.xsd");
     let about: About = xml::from_str(response.text()).expect("decode /about");
     assert_eq!(about.title, "Open Build Service API");
     assert_eq!(about.description, "API to the Open Build Service");
@@ -40,7 +40,7 @@ async fn instance_xml_and_authentication_contract() {
     let response = api
         .call(Method::GET, "/architectures", Some(ALICE), "")
         .await;
-    response.assert_xml(StatusCode::OK, "directory.xsd");
+    response.assert_api_xml(StatusCode::OK, "directory.xsd");
     let directory: Directory = xml::from_str(response.text()).expect("decode architecture list");
     let names: Vec<_> = directory
         .items
@@ -59,7 +59,7 @@ async fn instance_xml_and_authentication_contract() {
     let response = api
         .call(Method::GET, "/architectures/local", Some(BOB), "")
         .await;
-    response.assert_xml(StatusCode::OK, "architecture.rng");
+    response.assert_api_xml(StatusCode::OK, "architecture.rng");
     let arch: Architecture = xml::from_str(response.text()).expect("decode architecture");
     assert_eq!(arch.name.as_str(), "local");
     api.call(Method::GET, "/architectures/LOCAL", Some(BOB), "")
@@ -80,7 +80,7 @@ async fn configuration_updates_schedulers_and_immediately_changes_authorization(
     let original = api
         .call(Method::GET, "/configuration", Some(ALICE), "")
         .await;
-    original.assert_xml(StatusCode::OK, "configuration.rng");
+    original.assert_api_xml(StatusCode::OK, "configuration.rng");
     let original: Configuration =
         xml::from_str(original.text()).expect("decode seeded configuration");
     assert!(
@@ -111,7 +111,7 @@ async fn configuration_updates_schedulers_and_immediately_changes_authorization(
         .await
         .assert_error(StatusCode::UNAUTHORIZED, "authentication_required");
     let response = api.call(Method::GET, "/configuration", Some(BOB), "").await;
-    response.assert_xml(StatusCode::OK, "configuration.rng");
+    response.assert_api_xml(StatusCode::OK, "configuration.rng");
     let current: Configuration =
         xml::from_str(response.text()).expect("decode updated configuration");
     assert!(
@@ -156,7 +156,7 @@ async fn configuration_updates_schedulers_and_immediately_changes_authorization(
     );
     api.call(Method::GET, "/architectures/x86_64", Some(BOB), "")
         .await
-        .assert_xml(StatusCode::OK, "architecture.rng");
+        .assert_api_xml(StatusCode::OK, "architecture.rng");
 
     for (body, code) in [
         ("<not-configuration/>", "validation_failed"),
@@ -174,7 +174,7 @@ async fn configuration_updates_schedulers_and_immediately_changes_authorization(
     let after_rejection = api
         .call(Method::GET, "/configuration", Some(ALICE), "")
         .await;
-    after_rejection.assert_xml(StatusCode::OK, "configuration.rng");
+    after_rejection.assert_api_xml(StatusCode::OK, "configuration.rng");
     assert_eq!(
         xml::from_str::<Configuration>(after_rejection.text())
             .expect("decode unchanged configuration"),

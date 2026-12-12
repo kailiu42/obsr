@@ -176,7 +176,7 @@ async fn conditional_edits_require_csrf_and_visibility_and_share_the_xml_documen
         "/source/Core/_project/_history?limit=1",
     ] {
         let response = api.call(Method::GET, path, Some(ALICE), "").await;
-        response.assert_status(StatusCode::OK);
+        response.assert_backend_wire_xml(StatusCode::OK);
         let revisions = xml::from_str::<RevisionList>(response.text())
             .expect("metadata history")
             .revisions;
@@ -245,9 +245,12 @@ async fn concurrent_replacements_have_one_winner_and_xml_updates_invalidate_the_
         let saved = document(&winner);
         assert!(saved.0.contains(expected), "{}", saved.0);
         assert_eq!(document(&get(&api, &alice.cookie, path).await), saved);
-        api.call(Method::PUT, xml_path, Some(ALICE), original)
-            .await
-            .assert_ok();
+        let restored = api.call(Method::PUT, xml_path, Some(ALICE), original).await;
+        if xml_path == CONFIG_XML {
+            restored.assert_backend_ok();
+        } else {
+            restored.assert_ok();
+        }
         problem(
             &api.send(alice.put(path, one, &saved.1)).await,
             StatusCode::PRECONDITION_FAILED,

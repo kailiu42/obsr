@@ -67,7 +67,7 @@ fn parse_directory(response: &TestResponse) -> Directory {
 }
 
 fn directory(response: &TestResponse) -> Directory {
-    response.assert_xml(StatusCode::OK, "directory.xsd");
+    response.assert_backend_xml(StatusCode::OK, "directory.xsd");
     parse_directory(response)
 }
 
@@ -92,7 +92,7 @@ fn assert_digest(directory: &Directory, digest: &str) {
 }
 
 fn history(response: &TestResponse) -> RevisionList {
-    response.assert_xml(StatusCode::OK, "revisionlist.rng");
+    response.assert_backend_xml(StatusCode::OK, "revisionlist.rng");
     xml::from_str(response.text()).expect("OBS source history")
 }
 
@@ -106,7 +106,7 @@ struct WriteRevision {
 
 fn revision(response: &TestResponse, rev: &str) -> WriteRevision {
     // The history RNG does not accept a standalone revision document.
-    response.assert_wire_xml(StatusCode::OK);
+    response.assert_backend_wire_xml(StatusCode::OK);
     assert!(
         response.text().starts_with("<revision "),
         "{}",
@@ -119,7 +119,7 @@ fn revision(response: &TestResponse, rev: &str) -> WriteRevision {
 
 fn missing(response: &TestResponse) -> Directory {
     // directory@error is emitted by OBS but absent from directory.xsd.
-    response.assert_wire_xml(StatusCode::OK);
+    response.assert_backend_wire_xml(StatusCode::OK);
     assert!(
         response.text().starts_with("<directory "),
         "{}",
@@ -150,10 +150,11 @@ async fn osc_checkout_add_commit_negotiates_missing_and_matches_upstream_srcmd5(
     let projects = api
         .call(Method::GET, "/source/home:alice?deleted=0", Some(ALICE), "")
         .await;
-    assert_eq!(entry_names(&directory(&projects)), ["simple"]);
+    projects.assert_api_xml(StatusCode::OK, "directory.xsd");
+    assert_eq!(entry_names(&parse_directory(&projects)), ["simple"]);
     api.call(Method::GET, METADATA, Some(ALICE), "")
         .await
-        .assert_xml(StatusCode::OK, "package.rng");
+        .assert_api_xml(StatusCode::OK, "package.rng");
     let checkout = api
         .call(
             Method::GET,
@@ -165,6 +166,11 @@ async fn osc_checkout_add_commit_negotiates_missing_and_matches_upstream_srcmd5(
     let empty = directory(&checkout);
     assert_digest(&empty, EMPTY_TREE);
     assert!(empty.items.is_empty());
+    assert!(
+        checkout.text().trim_end().ends_with(">\n</directory>"),
+        "{}",
+        checkout.text()
+    );
     let services = api
         .call(
             Method::POST,
@@ -173,7 +179,7 @@ async fn osc_checkout_add_commit_negotiates_missing_and_matches_upstream_srcmd5(
             "",
         )
         .await;
-    services.assert_wire_xml(StatusCode::OK);
+    services.assert_backend_wire_xml(StatusCode::OK);
     assert_eq!(services.text().trim_end(), "<services/>");
 
     // osc sends the complete desired tree, initially without the SHA256 hashes.
@@ -205,6 +211,7 @@ async fn osc_checkout_add_commit_negotiates_missing_and_matches_upstream_srcmd5(
         history(&before).revisions.is_empty(),
         "negotiation must not commit an incomplete tree"
     );
+    assert_eq!(before.text().trim_end(), "<revisionlist>\n</revisionlist>");
 
     for (item, (name, contents)) in filelist.items.iter_mut().zip(FILES) {
         let DirectoryItem::Entry(entry) = item else {
@@ -331,6 +338,8 @@ async fn streamed_upload_staging_and_ranges_preserve_files_and_revisions() {
         )
         .await;
     let head = revision(&put, "1");
+    assert!(put.text().contains("<comment></comment>"), "{}", put.text());
+    assert!(put.text().contains("<requestid/>"), "{}", put.text());
     let initial = api.call(Method::GET, FILE, Some(ALICE), "").await;
     initial.assert_status(StatusCode::OK);
     let content_len = chunk_len * 2;
@@ -404,7 +413,7 @@ async fn streamed_upload_staging_and_ranges_preserve_files_and_revisions() {
         "",
     )
     .await
-    .assert_ok();
+    .assert_backend_ok();
     let after_discard = api.call(Method::GET, FILE, Some(ALICE), "").await;
     after_discard.assert_status(StatusCode::OK);
     assert_eq!(after_discard.body, initial.body);
@@ -427,6 +436,16 @@ async fn streamed_upload_staging_and_ranges_preserve_files_and_revisions() {
         )
         .await;
     assert_eq!(revision(&published, "2").srcmd5, staged.srcmd5);
+    assert!(
+        published.text().contains("<comment>staged</comment>"),
+        "{}",
+        published.text()
+    );
+    assert!(
+        published.text().contains("<requestid/>"),
+        "{}",
+        published.text()
+    );
     let latest = api
         .call(
             Method::GET,
@@ -737,7 +756,7 @@ async fn expanded_link_can_be_downloaded_by_digest_but_not_through_source_protec
     }
     api.call(Method::GET, METADATA, Some(BOB), "")
         .await
-        .assert_xml(StatusCode::OK, "package.rng");
+        .assert_api_xml(StatusCode::OK, "package.rng");
     let services = api
         .call(
             Method::POST,
@@ -746,7 +765,7 @@ async fn expanded_link_can_be_downloaded_by_digest_but_not_through_source_protec
             "",
         )
         .await;
-    services.assert_wire_xml(StatusCode::OK);
+    services.assert_backend_wire_xml(StatusCode::OK);
     assert_eq!(services.text().trim_end(), "<services/>");
     let allowed = api.call(Method::GET, linked_source, Some(ALICE), "").await;
     allowed.assert_status(StatusCode::OK);

@@ -55,7 +55,7 @@ async fn fixture() -> SourceApi {
 }
 
 fn names(response: &TestResponse) -> Vec<String> {
-    response.assert_xml(StatusCode::OK, "directory.xsd");
+    response.assert_api_xml(StatusCode::OK, "directory.xsd");
     let directory: Directory = xml::from_str(response.text()).expect("directory XML");
     directory
         .items
@@ -140,7 +140,7 @@ async fn published_endpoints_require_bearer_and_hide_inaccessible_resources() {
     let api = fixture().await;
     for path in ["/published", "/published/Core", REPO, REPODATA, XML] {
         let response = api.call(Method::GET, path, None, "").await;
-        response.assert_xml(StatusCode::UNAUTHORIZED, "status.rng");
+        response.assert_api_xml(StatusCode::UNAUTHORIZED, "status.rng");
         assert!(
             response.headers[header::WWW_AUTHENTICATE]
                 .to_str()

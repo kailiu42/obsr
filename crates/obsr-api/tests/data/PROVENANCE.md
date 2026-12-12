@@ -19,11 +19,15 @@ service. The empty tree has the MD5 of zero bytes.
 The response tests use the unmodified OBS schemas from `obsr-model` where
 they describe the endpoint. The published `directory.xsd` omits `@error`
 on a `missing` directory. Link listings follow the schema's order (entries
-before `<linkinfo>`). The published `revisionlist.rng` describes source history, not
-standalone write receipts or meta/prjconf history (which omit version and
-`vrev`). Those tests check the original XML for well-formedness with
-`xmllint` and separately assert the actual wire fields and order. The empty
-`<services/>` response has no corresponding schema in the model fixtures.
+before `<linkinfo>`). The published `revisionlist.rng` describes source history,
+not standalone write receipts or meta/prjconf history. The latter include
+`vrev=""` and `<version></version>` in the upstream p1 recordings; the schema
+requires a non-negative integer for `vrev`. Those tests check the original XML
+for well-formedness with `xmllint` and separately assert the actual wire fields
+and order. The Rails and backend success receipts are compared byte for byte
+against the upstream p1 recordings for package metadata creation and project
+configuration writes, respectively. The empty `<services/>` response has no
+corresponding schema in the model fixtures.
 
 [obs]: https://github.com/openSUSE/open-build-service/tree/d0db5019b21101973cd2024a11ad0dc3c11525c8
 [osc]: https://github.com/openSUSE/osc/tree/5471c710af05139f9e39b2fad3b43e425629e69f

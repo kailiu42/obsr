@@ -58,7 +58,7 @@ async fn aliases_share_an_unpartitioned_snapshot_without_private_assignments_or_
                 "",
             )
             .await;
-        result.assert_wire_xml(StatusCode::OK);
+        result.assert_api_wire_xml(StatusCode::OK);
         assert_eq!(
             xml::from_str::<WorkerStatus>(result.text()).expect("snapshot"),
             sample

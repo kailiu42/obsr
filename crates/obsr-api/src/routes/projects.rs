@@ -27,9 +27,9 @@ use crate::{
     authz::{Denial, LockMode, Subject},
     error::ApiError,
     source::{
-        self, invalid,
+        self, api_ok, backend_ok, invalid,
         meta::{self, LockAction},
-        ok, unsupported, xml,
+        unsupported, xml,
     },
     ui::events::results_changed,
 };
@@ -250,7 +250,8 @@ async fn put_config(
         },
     )
     .await?;
-    Ok(ok())
+    // source_project_config_controller.rb:38 forwards the config write receipt.
+    Ok(backend_ok())
 }
 
 pub(crate) async fn write_config(
@@ -341,7 +342,8 @@ async fn delete_project(
         .delete_project(&authorized.target().name)
         .await?;
     state.authz.invalidate().await;
-    Ok(ok())
+    // source_project_controller.rb:117 renders project deletion locally.
+    Ok(api_ok())
 }
 
 async fn delete_package(
@@ -383,7 +385,8 @@ async fn remove_package(
         .delete_package(&target.project, &target.package)
         .await?;
     state.authz.invalidate().await;
-    Ok(ok())
+    // source_package_controller.rb:64 also defines the receipt for our deletepac alias.
+    Ok(api_ok())
 }
 
 #[derive(Deserialize)]
@@ -473,7 +476,8 @@ async fn restore_project(
         return Err(error.into());
     }
     state.authz.invalidate().await;
-    Ok(ok())
+    // source_project_command_controller.rb:127 renders undelete locally.
+    Ok(api_ok())
 }
 
 async fn package_command(
@@ -545,7 +549,8 @@ async fn package_command(
             } else {
                 state.authz.package(&subject, &project, &package).await?;
             }
-            xml(&Services {})
+            // source_package_command_controller.rb:113 forwards getprojectservices.
+            crate::xml::backend_response(&Services {})
         }
         "updatepatchinfo"
         | "importchannel"
@@ -619,7 +624,8 @@ async fn restore_package(
         .undelete_package(&target.project, &target.package)
         .await?;
     state.authz.invalidate().await;
-    Ok(ok())
+    // source_package_command_controller.rb:160 renders undelete locally.
+    Ok(api_ok())
 }
 
 async fn command_lock(

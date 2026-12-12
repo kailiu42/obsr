@@ -18,7 +18,7 @@ use crate::{
     build::uploads,
     error::ApiError,
     routes::files::binary_flag,
-    source::{invalid, ok},
+    source::{backend_ok, invalid},
 };
 
 #[derive(Deserialize)]
@@ -125,7 +125,8 @@ pub(super) async fn put(
     uploads(&state)?
         .put(&file.target, &file.file, Box::pin(body), options)
         .await?;
-    Ok(ok())
+    // build/file_controller.rb:23 forwards uploads.
+    Ok(backend_ok())
 }
 
 pub(super) async fn delete(
@@ -161,5 +162,6 @@ pub(super) async fn delete(
     }
     file.preflight(&state, id).await?;
     uploads(&state)?.delete(&file.target, &file.file).await?;
-    Ok(ok())
+    // build/file_controller.rb:35 forwards deletion.
+    Ok(backend_ok())
 }

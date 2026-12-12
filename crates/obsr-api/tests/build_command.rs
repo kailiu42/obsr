@@ -80,7 +80,7 @@ async fn requires_project_change_and_checks_visibility_then_command_then_permiss
     let anonymous = api
         .call(Method::POST, "/build/Example?cmd=rebuild", None, "")
         .await;
-    anonymous.assert_xml(StatusCode::UNAUTHORIZED, "status.rng");
+    anonymous.assert_api_xml(StatusCode::UNAUTHORIZED, "status.rng");
     assert!(
         anonymous.headers[header::WWW_AUTHENTICATE]
             .to_str()
@@ -159,7 +159,7 @@ async fn requires_project_change_and_checks_visibility_then_command_then_permiss
             "",
         )
         .await
-        .assert_ok();
+        .assert_backend_ok();
         let query = BuildControlQuery::new(project.parse().expect("test project"));
         assert_eq!(control.take_calls(), [Call::Rebuild(query)]);
     }
@@ -179,7 +179,7 @@ async fn dispatches_distinct_filter_combinations_and_unpublishes_whole_repositor
         "",
     )
     .await
-    .assert_ok();
+    .assert_backend_ok();
     let project: ProjectName = "Example".parse().expect("test project");
     let mut expected = Vec::new();
     for repo in ["extra", "standard"] {
@@ -205,12 +205,12 @@ async fn dispatches_distinct_filter_combinations_and_unpublishes_whole_repositor
             "",
         )
         .await
-        .assert_ok();
+        .assert_backend_ok();
         assert_eq!(control.take_calls(), [Call::Abort(query.clone())]);
     }
     api.call(Method::POST, "/build/Example?cmd=wipe", Some(ALICE), "")
         .await
-        .assert_ok();
+        .assert_backend_ok();
     assert_eq!(control.take_calls(), [Call::Wipe(query)]);
 
     for (query, repositories) in [
@@ -224,7 +224,7 @@ async fn dispatches_distinct_filter_combinations_and_unpublishes_whole_repositor
             "",
         )
         .await
-        .assert_ok();
+        .assert_backend_ok();
         let expected: Vec<_> = repositories
             .iter()
             .map(|repo| {
@@ -247,7 +247,7 @@ async fn bounds_distinct_command_combinations_before_any_dispatch() {
     }
     api.call(Method::POST, &path, Some(ALICE), "")
         .await
-        .assert_ok();
+        .assert_backend_ok();
     assert_eq!(control.take_calls().len(), 256);
 
     for extra in ["&code=failed", "&arch=x86_64&arch=aarch64"] {
@@ -327,7 +327,7 @@ async fn rejects_invalid_parameters_and_missing_resources_before_dispatch() {
                 "",
             )
             .await;
-        response.assert_xml(StatusCode::BAD_REQUEST, "status.rng");
+        response.assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
         if query.ends_with("&other=1") {
             assert!(response.text().contains("unknown parameter 'other'"));
         }
@@ -363,7 +363,7 @@ async fn successful_command_wakes_an_already_subscribed_results_stream() {
     reads.set_results(snapshot(PackageCode::Scheduled));
     api.call(Method::POST, "/build/Example?cmd=rebuild", Some(ALICE), "")
         .await
-        .assert_ok();
+        .assert_backend_ok();
     let changed = stream.next("result").await;
     assert_ne!(changed.id, initial.id);
     assert_eq!(
