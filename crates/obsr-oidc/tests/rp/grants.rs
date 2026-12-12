@@ -368,10 +368,15 @@ async fn refresh_accepts_an_omitted_id_token_and_checks_one_if_returned() {
         .expect(1)
         .mount_as_scoped(&server)
         .await;
-    let tokens = rp
+    let response = rp
         .refresh("old+refresh")
         .await
         .expect("refresh without rotation");
+    assert!(response.refresh_token().is_none());
+    let tokens = rp
+        .verify_refresh(response)
+        .await
+        .expect("verify refresh without an ID token");
     assert_eq!(tokens.access_token, "refreshed-access-token");
     assert!(tokens.id_token.is_none());
     assert!(tokens.refresh_token.is_none());
@@ -398,8 +403,14 @@ async fn refresh_accepts_an_omitted_id_token_and_checks_one_if_returned() {
         .expect(1)
         .mount_as_scoped(&server)
         .await;
+    let response = rp
+        .refresh("old+refresh")
+        .await
+        .expect("response shape is valid despite the empty subject");
     assert_eq!(
-        rp.refresh("old+refresh").await.expect_err("empty subject"),
+        rp.verify_refresh(response)
+            .await
+            .expect_err("empty subject"),
         RpError::InvalidIdToken(VerifyError::InvalidClaims)
     );
     drop(invalid_id);
@@ -411,12 +422,98 @@ async fn refresh_accepts_an_omitted_id_token_and_checks_one_if_returned() {
         .expect(1)
         .mount(&server)
         .await;
-    let tokens = rp
+    let response = rp
         .refresh("old+refresh")
         .await
         .expect("refresh with rotation");
+    assert_eq!(response.refresh_token(), Some("test-refresh-token"));
+    let debug = format!("{response:?}");
+    for (field, secret) in [
+        ("access token", "test-access-token"),
+        ("refresh token", "test-refresh-token"),
+        ("ID token", refreshed.as_str()),
+    ] {
+        assert!(!debug.contains(secret), "refresh Debug leaked the {field}");
+    }
+    let tokens = rp
+        .verify_refresh(response)
+        .await
+        .expect("verify refresh with an ID token");
     assert_eq!(tokens.refresh_token.as_deref(), Some("test-refresh-token"));
     let id = tokens.id_token.expect("verified ID token without a nonce");
     // Session owners use this claim to reject a change relative to the authenticated subject.
     assert_eq!(id.subject, "refreshed-subject");
+}
+
+#[tokio::test]
+async fn refresh_returns_rotated_token_even_when_signing_keys_are_unavailable() {
+    let server = MockServer::start().await;
+    discovery(provider_metadata(&server)).mount(&server).await;
+    let (verifier, rp) = party(&server);
+    let initial_keys = jwks_mock(jwks_response(vec![rsa_jwk(KID)]))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let known = sign_rsa(KID, &claims(&server.uri()));
+    verifier
+        .verify(&known)
+        .await
+        .expect("cache the original key");
+    drop(initial_keys);
+    advance(30).await;
+
+    let id = sign_rsa("rotated-key", &id_claims(&server.uri()));
+    token_post()
+        .respond_with(ResponseTemplate::new(200).set_body_json(token_response(Some(&id))))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let keys_during_refresh = jwks_mock(ResponseTemplate::new(503))
+        .expect(0)
+        .mount_as_scoped(&server)
+        .await;
+    let response = rp
+        .refresh("old+refresh")
+        .await
+        .expect("token endpoint success does not depend on signing keys");
+    assert_eq!(response.refresh_token(), Some("test-refresh-token"));
+    drop(keys_during_refresh);
+
+    jwks_mock(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = rp
+        .verify_refresh(response)
+        .await
+        .expect_err("the new signing key cannot be fetched");
+    assert!(error.is_unavailable(), "verification error: {error:?}");
+}
+
+#[tokio::test]
+async fn verify_refresh_does_not_use_another_verifiers_metadata() {
+    let server = MockServer::start().await;
+    discovery(provider_metadata(&server)).mount(&server).await;
+    let (_, rp) = party(&server);
+    let other_server = MockServer::start().await;
+    let (_, other_rp) = party(&other_server);
+    jwks_mock(jwks_response(vec![rsa_jwk(KID)]))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let id = sign_rsa(KID, &id_claims(&server.uri()));
+    token_post()
+        .respond_with(ResponseTemplate::new(200).set_body_json(token_response(Some(&id))))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let response = rp.refresh("old+refresh").await.expect("token response");
+    assert_eq!(
+        other_rp
+            .verify_refresh(response)
+            .await
+            .expect_err("a verifier cannot use another issuer's keys"),
+        RpError::InvalidResponse
+    );
 }

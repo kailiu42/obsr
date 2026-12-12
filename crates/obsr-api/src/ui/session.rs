@@ -12,8 +12,12 @@ use obsr_model::types::GlobalRole;
 use obsr_oidc::{RpError, TokenSet, VerifiedToken};
 use sqlx::{PgPool, PgTransaction};
 use time::OffsetDateTime;
-use tokio::sync::Mutex;
+use tokio::{
+    sync::Mutex,
+    time::{Instant, timeout_at},
+};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use super::{Bff, seal};
 use crate::{
@@ -180,11 +184,22 @@ async fn expire(
 }
 
 pub(super) async fn refresh(
-    state: &AppState,
-    bff: &Bff,
+    state: AppState,
     hash: SessionHash,
     previous_expiry: OffsetDateTime,
 ) -> Result<Session, ApiError> {
+    // Dropping the request must not cancel a grant after the IdP rotates its token.
+    tokio::spawn(refresh_inner(state, hash, previous_expiry).in_current_span())
+        .await
+        .map_err(ApiError::internal)?
+}
+
+async fn refresh_inner(
+    state: AppState,
+    hash: SessionHash,
+    previous_expiry: OffsetDateTime,
+) -> Result<Session, ApiError> {
+    let bff = state.ui.as_ref().ok_or_else(expired)?;
     let lock = bff
         .refresh_locks
         .get_with(hash, async { Arc::new(Mutex::new(())) })
@@ -222,26 +237,42 @@ pub(super) async fn refresh(
     else {
         return expire(tx, hash, expired()).await;
     };
-    let grant = tokio::time::timeout(REFRESH_BUDGET, async {
-        let tokens = bff.rp.refresh(&refresh).await.map_err(|error| {
-            if error.is_unavailable() || matches!(error, RpError::Rejected(_)) {
+    let deadline = Instant::now() + REFRESH_BUDGET;
+    let response = match timeout_at(deadline, bff.rp.refresh(&refresh)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) if error.is_unavailable() || matches!(error, RpError::Rejected(_)) => {
+            return Err(unavailable());
+        }
+        Err(_) => return Err(unavailable()),
+        Ok(Err(_)) => return expire(tx, hash, expired()).await,
+    };
+    let rotated = response
+        .refresh_token()
+        .map(|token| bff.keys.seal(REFRESH_LABEL, &hash.0, token))
+        .transpose()
+        .inspect_err(|error| tracing::warn!(%error, "could not seal rotated refresh token"));
+    let grant = timeout_at(deadline, async {
+        let tokens = bff.rp.verify_refresh(response).await.map_err(|error| {
+            if error.is_unavailable() {
                 unavailable()
             } else {
                 expired()
             }
         })?;
-        let verified = verify(state, bff, &tokens).await?;
+        let verified = verify(&state, bff, &tokens).await?;
         Ok::<_, ApiError>((tokens, verified))
     })
     .await
-    .map_err(|_| unavailable())?;
+    .unwrap_or_else(|_| Err(unavailable()));
     let (tokens, verified) = match grant {
         Ok(result) => result,
-        Err(error) if error.status() == StatusCode::SERVICE_UNAVAILABLE => return Err(error),
+        Err(error) if error.status() == StatusCode::SERVICE_UNAVAILABLE => {
+            return retain(tx, hash, &row, rotated, error).await;
+        }
         Err(_) => return expire(tx, hash, expired()).await,
     };
-    row.access_expires_at = access_expiry(now, tokens.expires_in, &verified);
-    if row.access_expires_at <= OffsetDateTime::now_utc() {
+    let expiry = access_expiry(now, tokens.expires_in, &verified);
+    if expiry <= OffsetDateTime::now_utc() {
         return expire(tx, hash, expired()).await;
     }
     let authz_changed = match state
@@ -251,17 +282,16 @@ pub(super) async fn refresh(
         .await
     {
         Ok(Some(changed)) => changed,
-        Err(error) if error.status().is_server_error() => return Err(error),
+        Err(error) if error.status().is_server_error() => {
+            return retain(tx, hash, &row, rotated, error).await;
+        }
         Err(error) if error.code() == "inactive_user" => return expire(tx, hash, error).await,
         Ok(None) | Err(_) => return expire(tx, hash, expired()).await,
     };
 
-    if let Some(refresh) = tokens.refresh_token {
-        row.refresh_token_sealed = Some(
-            bff.keys
-                .seal(REFRESH_LABEL, &hash.0, &refresh)
-                .map_err(ApiError::internal)?,
-        );
+    row.access_expires_at = expiry;
+    if let Some(sealed) = rotated.map_err(ApiError::internal)? {
+        row.refresh_token_sealed = Some(sealed);
     }
     if let Some(id) = tokens.id_token {
         row.id_token_sealed = Some(
@@ -272,16 +302,7 @@ pub(super) async fn refresh(
         row.idp_sid = id.sid;
     }
     let updated = PgSessions
-        .update_tokens(
-            &mut tx,
-            hash,
-            SessionTokens {
-                refresh_token_sealed: row.refresh_token_sealed.as_deref(),
-                id_token_sealed: row.id_token_sealed.as_deref(),
-                access_expires_at: row.access_expires_at,
-                idp_sid: row.idp_sid.as_deref(),
-            },
-        )
+        .update_tokens(&mut tx, hash, session_tokens(&row))
         .await
         .map_err(ApiError::internal)?;
     if !updated {
@@ -299,6 +320,43 @@ pub(super) async fn refresh(
     bff.accounts.invalidate(&row.user_id).await;
     state.bearer.identity.invalidate(verified).await;
     Ok(row)
+}
+
+fn session_tokens(row: &Session) -> SessionTokens<'_> {
+    SessionTokens {
+        refresh_token_sealed: row.refresh_token_sealed.as_deref(),
+        id_token_sealed: row.id_token_sealed.as_deref(),
+        access_expires_at: row.access_expires_at,
+        idp_sid: row.idp_sid.as_deref(),
+    }
+}
+
+// Commit only the opaque credential under the refresh lock. The old expiry
+// forces the next request to refresh and verify before granting access.
+async fn retain(
+    mut tx: PgTransaction<'_>,
+    hash: SessionHash,
+    row: &Session,
+    rotated: anyhow::Result<Option<Vec<u8>>>,
+    error: ApiError,
+) -> Result<Session, ApiError> {
+    let Ok(Some(sealed)) = rotated else {
+        return Err(error);
+    };
+    let tokens = SessionTokens {
+        refresh_token_sealed: Some(&sealed),
+        ..session_tokens(row)
+    };
+    match PgSessions.update_tokens(&mut tx, hash, tokens).await {
+        Ok(false) => return Err(expired()),
+        Ok(true) => {
+            if let Err(cause) = tx.commit().await {
+                tracing::warn!(%cause, "could not commit rotated refresh token");
+            }
+        }
+        Err(cause) => tracing::warn!(%cause, "could not persist rotated refresh token"),
+    }
+    Err(error)
 }
 
 pub(crate) async fn cleanup(pool: &PgPool, shutdown: CancellationToken) {

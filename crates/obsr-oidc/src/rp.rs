@@ -58,6 +58,28 @@ impl fmt::Debug for AuthorizationRequest {
     }
 }
 
+/// A refresh grant response whose ID token has not yet been verified.
+#[must_use = "verify the refresh response before using its credentials"]
+pub struct RefreshResponse {
+    raw: TokenResponse,
+    metadata: Arc<Metadata>,
+    verifier: Arc<Verifier>,
+}
+
+impl RefreshResponse {
+    /// Returns the rotated refresh token, if the provider issued one.
+    #[must_use]
+    pub fn refresh_token(&self) -> Option<&str> {
+        self.raw.refresh_token.as_deref()
+    }
+}
+
+impl fmt::Debug for RefreshResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefreshResponse").finish_non_exhaustive()
+    }
+}
+
 /// Credentials returned by the token endpoint, omitted from debug output.
 pub struct TokenSet {
     /// Access token, which still needs to be checked by the resource-server verifier.
@@ -110,7 +132,7 @@ pub enum RpError {
     /// A required provider request failed or the provider could not serve it.
     #[error("identity provider unavailable")]
     IdpUnavailable,
-    /// The token endpoint returned an unexpected status or invalid response body.
+    /// The token endpoint returned an invalid response, or the response belongs to another verifier.
     #[error("invalid identity provider token response")]
     InvalidResponse,
     /// The returned ID token failed verification.
@@ -239,24 +261,54 @@ impl RelyingParty {
         pkce_verifier: &str,
         nonce: &str,
     ) -> Result<TokenSet, RpError> {
-        self.grant(Grant::Code {
+        let grant = Grant::Code {
             code,
             pkce_verifier,
-            nonce,
-        })
-        .await
+        };
+        let grant_type = grant.name();
+        let result = match self.token_request(grant).await {
+            Ok((response, metadata)) => self.finish(response, &metadata, Some(nonce)).await,
+            Err(error) => Err(error),
+        };
+        record_token_request(grant_type, &result);
+        result
     }
 
-    /// Refreshes the credentials and verifies any returned ID token without checking a nonce.
+    /// Redeems a refresh token and checks the token endpoint response without verifying identity.
+    ///
+    /// The caller can save a rotated refresh token before calling [`Self::verify_refresh`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the grant is rejected, the provider cannot serve the request,
+    /// or the response has an invalid format.
+    pub async fn refresh(&self, refresh_token: &str) -> Result<RefreshResponse, RpError> {
+        let grant = Grant::Refresh(refresh_token);
+        let grant_type = grant.name();
+        let result = self.token_request(grant).await;
+        record_token_request(grant_type, &result);
+        let (raw, metadata) = result?;
+        Ok(RefreshResponse {
+            raw,
+            metadata,
+            verifier: Arc::clone(&self.verifier),
+        })
+    }
+
+    /// Verifies any returned ID token without checking a nonce.
     ///
     /// The caller must compare the returned subject with the session identity.
     ///
     /// # Errors
     ///
-    /// Returns an error if the grant is rejected, the provider cannot serve the request,
-    /// or the response or ID token is invalid.
-    pub async fn refresh(&self, refresh_token: &str) -> Result<TokenSet, RpError> {
-        self.grant(Grant::Refresh(refresh_token)).await
+    /// Returns an error if the response came from another verifier, the ID token is invalid,
+    /// or the provider cannot serve the keys needed to verify the token.
+    pub async fn verify_refresh(&self, response: RefreshResponse) -> Result<TokenSet, RpError> {
+        // Never use discovery from a different verifier to fetch or cache signing keys.
+        if !Arc::ptr_eq(&self.verifier, &response.verifier) {
+            return Err(RpError::InvalidResponse);
+        }
+        self.finish(response.raw, &response.metadata, None).await
     }
 
     /// Builds a provider logout URL, or returns `None` if the endpoint is not advertised.
@@ -293,20 +345,10 @@ impl RelyingParty {
         })
     }
 
-    async fn grant(&self, grant: Grant<'_>) -> Result<TokenSet, RpError> {
-        let grant_type = grant.name();
-        let result = self.request_tokens(grant).await;
-        let label = match &result {
-            Ok(_) => "success",
-            Err(error) if error.is_unavailable() => "unavailable",
-            Err(_) => "rejected",
-        };
-        metrics::counter!("obsr_oidc_token_requests_total", "grant" => grant_type, "result" => label)
-            .increment(1);
-        result
-    }
-
-    async fn request_tokens(&self, grant: Grant<'_>) -> Result<TokenSet, RpError> {
+    async fn token_request(
+        &self,
+        grant: Grant<'_>,
+    ) -> Result<(TokenResponse, Arc<Metadata>), RpError> {
         let metadata = self.metadata().await?;
         let endpoint = metadata
             .token_endpoint
@@ -318,24 +360,19 @@ impl RelyingParty {
             .post(endpoint.clone())
             .header(AUTHORIZATION, self.auth.clone());
         let grant_type = grant.name();
-        let (request, expected_nonce) = match grant {
+        let request = match grant {
             Grant::Code {
                 code,
                 pkce_verifier,
-                nonce,
-            } => (
-                request.form(&[
-                    ("grant_type", grant_type),
-                    ("code", code),
-                    ("redirect_uri", self.redirect_uri.as_str()),
-                    ("code_verifier", pkce_verifier),
-                ]),
-                Some(nonce),
-            ),
-            Grant::Refresh(refresh_token) => (
-                request.form(&[("grant_type", grant_type), ("refresh_token", refresh_token)]),
-                None,
-            ),
+            } => request.form(&[
+                ("grant_type", grant_type),
+                ("code", code),
+                ("redirect_uri", self.redirect_uri.as_str()),
+                ("code_verifier", pkce_verifier),
+            ]),
+            Grant::Refresh(refresh_token) => {
+                request.form(&[("grant_type", grant_type), ("refresh_token", refresh_token)])
+            }
         };
         let response = token_response(request).await;
         if matches!(response, Err(RpError::IdpUnavailable)) {
@@ -351,8 +388,17 @@ impl RelyingParty {
         {
             return Err(RpError::InvalidResponse);
         }
+        Ok((response, metadata))
+    }
+
+    async fn finish(
+        &self,
+        response: TokenResponse,
+        metadata: &Arc<Metadata>,
+        expected_nonce: Option<&str>,
+    ) -> Result<TokenSet, RpError> {
         let id_token = match response.id_token {
-            Some(raw) => Some(self.verify_id_token(raw, &metadata, expected_nonce).await?),
+            Some(raw) => Some(self.verify_id_token(raw, metadata, expected_nonce).await?),
             None if expected_nonce.is_some() => return Err(RpError::InvalidResponse),
             None => None,
         };
@@ -423,7 +469,6 @@ enum Grant<'a> {
     Code {
         code: &'a str,
         pkce_verifier: &'a str,
-        nonce: &'a str,
     },
     Refresh(&'a str),
 }
@@ -435,6 +480,16 @@ impl Grant<'_> {
             Self::Refresh(_) => "refresh_token",
         }
     }
+}
+
+fn record_token_request<T>(grant_type: &'static str, result: &Result<T, RpError>) {
+    let label = match result {
+        Ok(_) => "success",
+        Err(error) if error.is_unavailable() => "unavailable",
+        Err(_) => "rejected",
+    };
+    metrics::counter!("obsr_oidc_token_requests_total", "grant" => grant_type, "result" => label)
+        .increment(1);
 }
 
 #[derive(Deserialize)]

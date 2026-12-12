@@ -27,6 +27,7 @@ pub(crate) const ROTATED_SID: &str = "fixture-sid-rotated";
 const TOKEN: &str = "/token";
 const AUTHORIZE: &str = "/authorize";
 const KID: &str = "fixture-rsa";
+const UNPUBLISHED_KID: &str = "fixture-unpublished-rsa";
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum CodeReply {
@@ -47,6 +48,9 @@ pub(crate) enum CodeReply {
 pub(crate) enum RefreshReply {
     #[default]
     Rotate,
+    RotateUnpublishedKey {
+        id_token: bool,
+    },
     Retain,
     InvalidGrant,
     Unavailable,
@@ -72,6 +76,8 @@ struct State {
     codes: HashMap<String, Code>,
     refresh_tokens: HashSet<String>,
     refresh_reply: RefreshReply,
+    refresh_delay: Duration,
+    jwks_unavailable: bool,
     last_tokens: Option<Tokens>,
 }
 
@@ -97,6 +103,7 @@ impl State {
         } else {
             ["build", "site-staff"]
         };
+        let (kid, key) = issue.signing_key();
         let access = sign(
             &json!({
                 "iss": issue.issuer,
@@ -112,10 +119,15 @@ impl State {
                 "email_verified": true,
                 "groups": groups,
             }),
-            signing_key(),
+            kid,
+            key,
         );
         let id = match issue.refresh_reply {
-            Some(RefreshReply::Retain | RefreshReply::DifferentUser) => None,
+            Some(
+                RefreshReply::Retain
+                | RefreshReply::DifferentUser
+                | RefreshReply::RotateUnpublishedKey { id_token: false },
+            ) => None,
             _ => Some(id_token(&issue, id_subject, now)),
         };
         let refresh = if matches!(issue.refresh_reply, Some(RefreshReply::Retain)) {
@@ -152,6 +164,19 @@ struct Issuance<'a> {
     refresh_reply: Option<RefreshReply>,
 }
 
+impl Issuance<'_> {
+    fn signing_key(&self) -> (&'static str, &'static RsaKeyPair) {
+        if matches!(
+            self.refresh_reply,
+            Some(RefreshReply::RotateUnpublishedKey { .. })
+        ) {
+            (UNPUBLISHED_KID, unpublished_key())
+        } else {
+            (KID, signing_key())
+        }
+    }
+}
+
 fn id_token(issue: &Issuance<'_>, subject: &str, now: u64) -> String {
     let mut claims = json!({
         "iss": issue.issuer,
@@ -178,13 +203,12 @@ fn id_token(issue: &Issuance<'_>, subject: &str, now: u64) -> String {
         }
         _ => {}
     }
-    let key = if matches!(issue.code_reply, CodeReply::WrongSignature) {
-        static UNTRUSTED: OnceLock<RsaKeyPair> = OnceLock::new();
-        UNTRUSTED.get_or_init(generate_key)
+    let (kid, key) = if matches!(issue.code_reply, CodeReply::WrongSignature) {
+        (KID, unpublished_key())
     } else {
-        signing_key()
+        issue.signing_key()
     };
-    sign(&claims, key)
+    sign(&claims, kid, key)
 }
 
 fn generate_key() -> RsaKeyPair {
@@ -196,11 +220,16 @@ fn signing_key() -> &'static RsaKeyPair {
     KEY.get_or_init(generate_key)
 }
 
-fn sign(claims: &Value, key: &RsaKeyPair) -> String {
+fn unpublished_key() -> &'static RsaKeyPair {
+    static KEY: OnceLock<RsaKeyPair> = OnceLock::new();
+    KEY.get_or_init(generate_key)
+}
+
+fn sign(claims: &Value, kid: &str, key: &RsaKeyPair) -> String {
     let encode = BASE64_URL_SAFE_NO_PAD;
     let input = format!(
         "{}.{}",
-        encode.encode(json!({"alg": "RS256", "kid": KID}).to_string()),
+        encode.encode(json!({"alg": "RS256", "kid": kid}).to_string()),
         encode.encode(claims.to_string()),
     );
     let mut signature = vec![0; key.public_modulus_len()];
@@ -277,6 +306,7 @@ impl Respond for TokenEndpoint {
                 if matches!(reply, RefreshReply::InvalidGrant) {
                     return error(400, "invalid_grant");
                 }
+                let delay = state.refresh_delay;
                 state
                     .issue(Issuance {
                         issuer: &self.issuer,
@@ -284,8 +314,7 @@ impl Respond for TokenEndpoint {
                         code_reply: CodeReply::Valid,
                         refresh_reply: Some(reply),
                     })
-                    // Keep the refresh in flight while requests arrive at both replicas.
-                    .set_delay(Duration::from_millis(75))
+                    .set_delay(delay)
             }
             _ => error(400, "unsupported_grant_type"),
         }
@@ -315,22 +344,36 @@ impl FakeIdp {
             })))
             .mount(&server)
             .await;
+        let state = Arc::new(Mutex::new(State {
+            // Keep refresh in flight while requests arrive at both replicas.
+            refresh_delay: Duration::from_millis(75),
+            ..State::default()
+        }));
         let key = signing_key().public_key();
+        let jwks = ResponseTemplate::new(200).set_body_json(json!({
+            "keys": [{
+                "kid": KID,
+                "kty": "RSA",
+                "alg": "RS256",
+                "use": "sig",
+                "n": BASE64_URL_SAFE_NO_PAD.encode(key.modulus().big_endian_without_leading_zero()),
+                "e": BASE64_URL_SAFE_NO_PAD.encode(key.exponent().big_endian_without_leading_zero()),
+            }],
+        }));
         Mock::given(method("GET"))
             .and(path("/jwks"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "keys": [{
-                    "kid": KID,
-                    "kty": "RSA",
-                    "alg": "RS256",
-                    "use": "sig",
-                    "n": BASE64_URL_SAFE_NO_PAD.encode(key.modulus().big_endian_without_leading_zero()),
-                    "e": BASE64_URL_SAFE_NO_PAD.encode(key.exponent().big_endian_without_leading_zero()),
-                }],
-            })))
+            .respond_with({
+                let state = Arc::clone(&state);
+                move |_: &Request| {
+                    if state.lock().expect("fixture token state").jwks_unavailable {
+                        error(503, "temporarily_unavailable")
+                    } else {
+                        jwks.clone()
+                    }
+                }
+            })
             .mount(&server)
             .await;
-        let state = Arc::new(Mutex::new(State::default()));
         Mock::given(method("POST"))
             .and(path(TOKEN))
             .respond_with(TokenEndpoint {
@@ -387,6 +430,20 @@ impl FakeIdp {
             .lock()
             .expect("fixture token state")
             .refresh_reply = reply;
+    }
+
+    pub(crate) fn delay_refresh(&self, delay: Duration) {
+        self.state
+            .lock()
+            .expect("fixture token state")
+            .refresh_delay = delay;
+    }
+
+    pub(crate) fn jwks_available(&self, available: bool) {
+        self.state
+            .lock()
+            .expect("fixture token state")
+            .jwks_unavailable = !available;
     }
 
     pub(crate) fn last_tokens(&self) -> Tokens {

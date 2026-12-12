@@ -166,7 +166,7 @@ async fn load(
         return Err(csrf_error());
     }
     if !logout && session::needs_refresh(&row, now) {
-        row = session::refresh(state, bff, hash, row.access_expires_at)
+        row = session::refresh(state.clone(), hash, row.access_expires_at)
             .await
             .inspect_err(|error| {
                 *clear = matches!(
