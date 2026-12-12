@@ -1,0 +1,191 @@
+// Induction on the live footprint. Check the actual write *before* forgetting
+// history: in particular, a bad seal, GC, edge or CAS must not be projected
+// away. See README for the frame argument for directories outside the footprint.
+module publish_induction {
+  import publish_core.* from "./publish"
+  import publish_bounds.TLC from "./publish"
+  import publish_progress_relation.* from "./progress"
+
+  pure def bit(b: bool): int = if (b) 1 else 0
+  pure def owes(p: PubState): bool = not(withdrawn(p)) and visible(p) < requested(p)
+  pure def disruptionsLeft(f: Faults): int = TLC.budget - f.count - f.seen.size()
+
+  pure def actorRank(a: Publisher, pending: bool, dirty: bool): int =
+    if (a.phase == "down") 13
+    else if (a.phase == "needsRecover") 12
+    else if (a.phase == "begun") 11
+    else if (a.phase == "staged") 10
+    else if (a.phase == "meta") 9
+    else if (a.phase == "signed") 8
+    else if (a.phase == "sealed") 7
+    else if (a.phase == "switched") 5
+    else if (a.phase == "flipped") 4
+    else if (a.phase == "idle") (if (pending or dirty) 3 else 0)
+    else if (a.phase == "acquired") 2
+    // A dirty, nonpending ready actor can Ack without clearing dirt. RecoverPub
+    // from acquired cannot produce such a ready actor: it repairs and exits.
+    else if (a.phase == "ready") (if (dirty and not(pending)) 4 else 1)
+    else 0
+
+  // Mixed-radix encoding of (remaining faults + imports, remaining PG writes,
+  // dirty, pending, actor sum). A PG write or an external change may reset
+  // lower digits; otherwise repair, Ack, and actor phase progress descend.
+  pure def rank(p: PubState, f: Faults): int = {
+    val external = disruptionsLeft(f) + ids.size() - requested(p)
+    val writes = MAX_GEN - 1 - p.generation
+    val dirty = not(converged(p))
+    val actorsLeft = ids.fold(0, (n, i) => n + actorRank(p.actors.get(i), p.pending, dirty))
+    (((external * MAX_GEN + writes) * 2 + bit(dirty)) * 2 + bit(p.pending))
+      * (ids.size() * 13 + 1) + actorsLeft
+  }
+
+  // The abstract fuel bounds the rank, rather than equaling it after each
+  // step. Descending by one on the abstract side is enough even when a
+  // concrete step drops several rank units.
+  pure def rankState(p: PubState, f: Faults): Progress =
+    { fuel: rank(p, f), dirty: not(converged(p)), owed: owes(p) }
+  pure def rankDomain(p: PubState, f: Faults): bool = all {
+    f.count >= 0 and disruptionsLeft(f) >= 0,
+    p.inputs.subseteq(ids),
+    p.generation >= 0 and p.generation < MAX_GEN,
+  }
+  pure val initialRefines: bool = all {
+    rankDomain(pubInit, clean),
+    rankState(pubInit, clean) == startProgress,
+    validProgress(startProgress),
+  }
+
+  // Pick enabled concrete weak-fair actions; no witness spends a fault.
+  // SignMeta is a candidate only for demand, whose transfer assumes the
+  // signer is permanently available on a suffix.
+  pure def witnessKind(p: PubState, i: int): str = {
+    val phase = p.actors.get(i).phase
+    if (phase == "idle") "Acquire"
+    else if (phase == "down") "RestartPub"
+    else if (phase == "needsRecover" or phase == "acquired") "RecoverPub"
+    else if (phase == "ready") (if (needsBuild(p)) "Begin" else "Ack")
+    else if (phase == "begun") "Stage"
+    else if (phase == "staged") "Meta"
+    else if (phase == "meta") "SignMeta"
+    else if (phase == "signed") "Seal"
+    else if (phase == "sealed") "Switch"
+    else if (phase == "switched") "Flip"
+    else if (phase == "flipped") "Ack"
+    else "Idle"
+  }
+  pure def witnessEvents(p: PubState): Set[Event] =
+    ids.map(i => at(witnessKind(p, i), i)).filter(e =>
+      e.kind != "Idle" and not(crashes.contains(e.kind) or disruptions.contains(e.kind))
+        and canPub(p, e, TLC))
+
+  pure def witnesses(p: PubState): bool =
+    if (converged(p) and not(owes(p))) true
+    else {
+      val ws = witnessEvents(p)
+      all {
+        converged(p) or ws.exists(e => Set("RestartPub", "RecoverPub", "Flip").contains(e.kind)),
+        not(owes(p)) or ws.size() > 0,
+      }
+    }
+
+  pure def refines(p: PubState, f: Faults, e: Event, q: PubState, h: Faults): bool = {
+    val a = rankState(p, f)
+    val b = rankState(q, h)
+    all {
+      rankDomain(p, f), rankDomain(q, h), validProgress(a), validProgress(b),
+      if (Set("Tick", "GC", "Idle").contains(e.kind)) all {
+        b == a,
+        // On a stuttering suffix the same event stays enabled, not merely
+        // some possibly changing member of the weak-fair action families.
+        not(a.dirty or a.owed) or witnessEvents(p) == witnessEvents(q),
+      } else all {
+        b.fuel < a.fuel,
+        advances(a, b.with("fuel", a.fuel - 1)),
+      },
+    }
+  }
+
+  var p: PubState
+  var f: Faults
+  var checked: bool
+
+  pure def activeDirs(s: PubState): Set[int] =
+    ids.filter(i => building(s.actors.get(i))).map(i => s.actors.get(i).generation)
+  pure def footprint(s: PubState): Set[int] =
+    activeDirs(s).union(Set(s.pg, s.current)).exclude(Set(0))
+
+  // Begin allocates above every existing name. An orphan cannot alias a
+  // later Stage. A switched actor must re-read PG, never use its old target.
+  pure def shape(s: PubState): bool = all {
+    s.snapshots.keys().forall(g => g > 0 and g <= s.generation),
+    s.pg == 0 or s.pg < s.generation,
+    s.current == 0 or s.current < s.generation,
+    ids.forall(i => {
+      val a = s.actors.get(i)
+      val g = a.generation
+      if (building(a)) all {
+        g > 0, g <= s.generation,
+        a.phase != "begun" or not(s.snapshots.keys().contains(g)),
+        if (s.snapshots.keys().contains(g)) s.snapshots.get(g).owner == i
+        else a.phase == "begun" or g < s.generation,
+      } else true
+    }),
+  }
+  pure def representative(s: PubState): PubState = {
+    val live = s.snapshots.keys().intersect(footprint(s))
+    val actorsKept = ids.mapBy(i => {
+      val a = s.actors.get(i)
+      if (building(a)) a else idlePublisher.with("phase", a.phase)
+    })
+    { ...s, actors: actorsKept, snapshots: live.mapBy(g => s.snapshots.get(g)),
+      ghost: s.ghost.with("edges", Set()) }
+  }
+
+  // An omitted directory is not referenced or writable. Its only possible
+  // non-stuttering local operation is removal. Exercise the actual guard
+  // and deletion for both grace values and all three generation comparisons.
+  pure def frameCase(g: int, grace: int): bool = {
+    val dir = { owner: 1, inputs: Set(1), sealed: true, grace: grace }
+    val s = { ...pubInit, generation: 2, inputs: Set(1), pending: true, snapshots: Map(g -> dir) }
+    val gc = event("GC", 1, g)
+    val t = age(s)
+    all {
+      representative(t) == representative(s),
+      t.snapshots.get(g).grace == 0,
+      canPub(s, gc, TLC) == (g < s.generation and grace == 0),
+      if (canPub(s, gc, TLC)) {
+        val q = pubNext(s, gc, TLC)
+        ps5(q) and representative(q) == representative(s) and refines(s, clean, gc, q, clean)
+      } else true,
+    }
+  }
+  action init = all {
+    p' = pubInit, f' = clean,
+    checked' = (initialRefines and representative(pubInit) == pubInit and
+      1.to(3).forall(g => 0.to(GRACE_TICKS).forall(t => frameCase(g, t)))),
+  }
+
+  // The two RPM identifiers have no distinguished meaning on the publish
+  // side: import them in first-seen order. Include every phase of both
+  // publishers, even the replica whose advisory session was disconnected.
+  pure val controls = actors(publisherActions.exclude(Set("Redeliver")))
+    .union(Set(at("Tick", 1), at("Redeliver", 1)))
+  action step = {
+    nondet e = controls.union(Set(env(requested(p) + 1)))
+      .union(ids.map(i => p.snapshots.keys().map(g => event("GC", i, g))).flatten()).oneOf()
+    all {
+      allowed(f, e.kind, TLC), canPub(p, e, TLC),
+      {
+        val q = pubNext(p, e, TLC)
+        val h = spend(f, e.kind)
+        all {
+          checked' = (safePub(q) and shape(q) and refines(p, f, e, q, h)),
+          p' = representative(q), f' = h,
+        }
+      },
+    }
+  }
+  invariant safety = checked and safePub(p) and shape(p) and witnesses(p)
+  observation fenced = f.seen.contains("LockLoss") and f.count == 2 and p.pg != 0
+  observation interruptedFlip = p.pg != p.current and ids.exists(i => p.actors.get(i).phase == "down")
+}
