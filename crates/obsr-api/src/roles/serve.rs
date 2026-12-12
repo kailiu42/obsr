@@ -3,7 +3,7 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Context;
-use obsr_backend::source::BackendSourceService;
+use obsr_backend::{SigningKeys, source::BackendSourceService};
 use obsr_config::{FileSource, LoadOptions, components::ApiConfig};
 use obsr_db::pool::{Db, DbOptions};
 use obsr_db::redis::{Redis, RedisConnection, RedisOptions};
@@ -12,6 +12,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 const STORAGE_CLIENT_TOKEN: &str = "/var/run/secrets/obsr/storage/token";
+const SIGNER_CLIENT_TOKEN: &str = "/var/run/secrets/obsr/signer/token";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -56,7 +57,13 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         builds = builds.with_redis(redis.clone());
     }
     let builds = Arc::new(builds);
-    let api = obsr_api::Api::new(&config, db.pool().clone(), cache, Arc::new(sources))?
+    let pool = db.pool().clone();
+    let keys = match &config.signer {
+        Some(signer) => SigningKeys::new(db, signer.endpoint.as_str(), SIGNER_CLIENT_TOKEN.into())?,
+        None => SigningKeys::read_only(db),
+    };
+    let api = obsr_api::Api::new(&config, pool, cache, Arc::new(sources))?
+        .with_signing_keys(Arc::new(keys))
         .with_build_reads(builds.clone())
         .with_build_control(builds.clone())
         .with_published(builds.clone())

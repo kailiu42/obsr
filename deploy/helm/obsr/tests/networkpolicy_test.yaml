@@ -156,6 +156,27 @@ tests:
                 - protocol: TCP
                   port: 9443
 
+  - it: allows API egress to the same-release signer only on 9443
+    values: [../ci/signer-values.yaml]
+    set:
+      networkPolicy.egress.enabled: true
+    documentSelector:
+      path: metadata.name
+      value: check-api
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/component: signer
+                      app.kubernetes.io/instance: check
+                      app.kubernetes.io/part-of: obsr
+              ports:
+                - protocol: TCP
+                  port: 9443
+
   - it: denies unapproved ingress for release pods without cutting off their egress
     documentSelector:
       path: metadata.name

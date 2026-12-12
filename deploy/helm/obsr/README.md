@@ -276,7 +276,8 @@ rules apply to both signer and bootstrap pods even when chart-wide
 used by your cluster; the API Service address or its backend address may
 be needed depending on your CNI. Do not allow arbitrary egress or create
 a Gateway route. If enabling default-deny egress for other roles, the
-chart adds repostore-to-signer traffic for a signer in the same release.
+chart allows repostore and API Pods to reach the same release's signer
+Pods on TCP 9443.
 
 ### Global signing key
 
@@ -542,6 +543,23 @@ to `oidc.identity_cache_ttl` (60 seconds by default) to take effect.
 Positive introspection results are cached for at most
 `oidc.introspection.cache_ttl` (60 seconds by default), and no longer than
 the token's remaining lifetime when it has an expiry.
+
+### Project signing keys
+
+When `signer.enabled` is true, the API uses the signer Service in the
+same release for `createkey` and `extendkey`. With no signer endpoint
+configured, those commands return HTTP 503; `_pubkey` and `_keyinfo`
+still read from PostgreSQL.
+
+For a separately managed signer, set `api.config.signer.endpoint` to its
+HTTP(S) URL without credentials. This overrides the same-release default
+when both are configured. The chart projects a read-only token at
+`/var/run/secrets/obsr/signer/token` only when the rendered API configuration
+includes `signer`. Match `signer.serviceAuth.audience` to the external
+signer's audience and add the API ServiceAccount to the external signer's
+key administration allowlist, not its signing allowlist. If API egress is
+restricted, allow traffic to the external signer in
+`networkPolicy.allow.api.egress`.
 
 ### Browser login
 

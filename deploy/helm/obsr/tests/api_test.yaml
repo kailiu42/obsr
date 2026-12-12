@@ -145,6 +145,87 @@ tests:
           innerPath: probes.listen
           value: "0.0.0.0:9464"
         template: templates/api/configmap.yaml
+      - notExists:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: signer
+        template: templates/api/configmap.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          any: true
+          content: {name: signer-client-token}
+        template: templates/api/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          any: true
+          content: {name: signer-client-token}
+        template: templates/api/deployment.yaml
+
+  - it: uses the same-release signer with a dedicated read-only token
+    values: [../ci/signer-values.yaml]
+    asserts:
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: signer.endpoint
+          value: http://check-signer.obsr.svc:9443/
+        template: templates/api/configmap.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: signer-client-token
+            projected:
+              defaultMode: 288
+              sources:
+                - serviceAccountToken:
+                    audience: ci-signing
+                    path: token
+                    expirationSeconds: 3600
+        template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: signer-client-token
+            mountPath: /var/run/secrets/obsr/signer
+            readOnly: true
+        template: templates/api/deployment.yaml
+
+  - it: projects a signer token when only an external signer endpoint is set
+    set:
+      api.enabled: true
+      global.domain: ci.example.test
+      api.config.signer.endpoint: http://signer.signing.svc:9443/
+    asserts:
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: signer.endpoint
+          value: http://signer.signing.svc:9443/
+        template: templates/api/configmap.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          any: true
+          content: {name: signer-client-token}
+        template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: signer-client-token
+            mountPath: /var/run/secrets/obsr/signer
+            readOnly: true
+        template: templates/api/deployment.yaml
+
+  - it: lets the API override the same-release signer endpoint
+    values: [../ci/signer-values.yaml]
+    set:
+      api.config.signer.endpoint: http://signer.signing.svc:9443/
+    asserts:
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: signer.endpoint
+          value: http://signer.signing.svc:9443/
+        template: templates/api/configmap.yaml
 
   - it: keeps XML and UI API paths separate on the shared Ingress host
     values: [../ci/gateway-values.yaml, ../ci/single-values.yaml, ../ci/ingress-generic-values.yaml]

@@ -1,5 +1,7 @@
 {{- if .Values.api.enabled -}}
 {{- $context := dict "root" . "component" "api" "dependencies" (list "database" "redis" "oidc") -}}
+{{- $_ := set $context "configData" (include "obsr.configData" $context) -}}
+{{- $hasSigner := hasKey ($context.configData | fromYaml) "signer" -}}
 {{- $api := .Values.api -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -36,6 +38,9 @@ spec:
           {{- include "obsr.adminProbes" $context | nindent 10 }}
           {{- include "obsr.volumeMounts" $context | nindent 10 }}
           {{- include "obsr.storageClientTokenMount" $context | nindent 12 }}
+          {{- if $hasSigner }}
+          {{- include "obsr.signer.tokenMount" $context | nindent 12 }}
+          {{- end }}
           {{- with $api.extraEnv }}
           env:
             {{- toYaml . | nindent 12 }}
@@ -46,6 +51,9 @@ spec:
           {{- end }}
       {{- include "obsr.volumes" $context | nindent 6 }}
       {{- include "obsr.storageClientTokenVolume" $context | nindent 8 }}
+      {{- if $hasSigner }}
+      {{- include "obsr.signer.tokenVolume" $context | nindent 8 }}
+      {{- end }}
       {{- with $api.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
