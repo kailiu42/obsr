@@ -2,22 +2,25 @@
 
 from argparse import ArgumentParser
 from bz2 import BZ2File
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from errno import EXDEV
+from fcntl import LOCK_EX, flock
 from gzip import GzipFile
 from hashlib import sha256
 from http.client import HTTPException
 from io import BytesIO
 from lzma import LZMAFile
 from pathlib import Path
-from random import Random
+from random import Random, random
 from tempfile import NamedTemporaryFile, TemporaryFile
-from time import sleep
+from threading import Lock
+from time import monotonic, sleep, time
 from urllib.error import HTTPError
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 import json
 import re
@@ -67,6 +70,72 @@ class InvalidDownload(Exception):
     pass
 
 
+class FetchDeadline(Exception):
+    """Stop starting requests, but finish caching in-flight responses."""
+
+
+deadline = None
+
+
+def backoff(attempt):
+    return min(600, 2 ** (attempt + 1) + random())
+
+
+def retry_delay(headers, attempt):
+    value = headers.get("Retry-After", "").strip()
+    if value.isdecimal():
+        return int(value)
+    if value:
+        try:
+            return max(0, parsedate_to_datetime(value).timestamp() - time())
+        except (ValueError, OverflowError):
+            pass
+    reset = headers.get("RateLimit-Reset", "")
+    if reset.isdecimal() and int(reset) > time():
+        return int(reset) - time()
+    return backoff(attempt)
+
+
+class HostThrottle:
+    def __init__(self, interval=0, workers=WORKERS):
+        self.lock = Lock()
+        self.interval = interval
+        self.workers = workers
+        self.next_request = self.cooldown = 0
+        self.requests = self.rejections = 0
+        self.cooldown_seconds = 0
+
+    def wait(self):
+        while True:
+            with self.lock:
+                now = monotonic()
+                start = max(now, self.next_request, self.cooldown)
+                if deadline is not None and start >= deadline:
+                    raise FetchDeadline
+                if start == now:
+                    self.next_request = now + self.interval
+                    self.requests += 1
+                    return
+            # A different worker may extend the cooldown while we sleep.
+            sleep(start - now)
+
+    def pause(self, seconds, *, rejected=False):
+        with self.lock:
+            now = monotonic()
+            self.rejections += rejected
+            self.cooldown_seconds += max(0, now + seconds - max(now, self.cooldown))
+            self.cooldown = max(self.cooldown, now + seconds)
+
+    def observe(self, headers):
+        remaining = headers.get("RateLimit-Remaining", "")
+        reset = headers.get("RateLimit-Reset", "")
+        if remaining.isdecimal() and int(remaining) <= self.workers and reset.isdecimal():
+            self.pause(int(reset) - time())
+
+
+throttles = defaultdict(HostThrottle)
+
+
 def open_url(url):
     request = Request(url, headers={"User-Agent": "obsr-recipe-oracle"})
     return urlopen(request, timeout=15)
@@ -79,12 +148,16 @@ def download(urls, limit, *, digest=None, size=None):
     failures = []
     with (BytesIO() if limit <= RECIPE_LIMIT else TemporaryFile()) as file:
         for url in urls:
-            for attempt in range(3):
+            throttle = throttles[urlsplit(url).hostname]
+            attempt = rejections = 0
+            while True:
+                throttle.wait()
                 file.seek(0)
                 file.truncate()
                 try:
                     checksum = sha256() if digest is not None else None
                     with open_url(url) as response:
+                        throttle.observe(response.headers)
                         if response.headers.get_content_type() == "text/html":
                             raise InvalidDownload("unexpected HTML response")
                         while chunk := response.read(65536):
@@ -101,12 +174,18 @@ def download(urls, limit, *, digest=None, size=None):
                         raise InvalidDownload(f"SHA-256 mismatch: expected {digest}, got {checksum.hexdigest()}")
                 except (HTTPError, OSError, HTTPException, InvalidDownload) as error:
                     if isinstance(error, HTTPError):
-                        transient = error.code == 429 or error.code >= 500
                         error.close()
+                        if error.code == 429:
+                            throttle.pause(retry_delay(error.headers, rejections), rejected=True)
+                            rejections += 1
+                            if rejections < 8:
+                                continue
+                        transient = error.code >= 500
                     else:
                         transient = not isinstance(error, InvalidDownload)
                     if transient and attempt < 2:
                         sleep(2**attempt)
+                        attempt += 1
                         continue
                     failures.append(f"{url}: {error}")
                     break
@@ -225,17 +304,33 @@ class Recipe:
     reason: str | None = None
 
 
-def parallel(fetch, rows):
-    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+def parallel(fetch, rows, workers=WORKERS):
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         result = []
         # Keep the work that must drain after a failed download bounded.
-        batch = WORKERS * 8
+        batch = workers * 8
         for i in range(0, len(rows), batch):
-            result.extend(pool.map(fetch, rows[i:i + batch]))
+            pending = [pool.submit(fetch, row) for row in rows[i:i + batch]]
+            expired = False
+            for future in pending:
+                try:
+                    result.append(future.result())
+                except FetchDeadline:
+                    # Inspect the whole batch: a real failure takes precedence.
+                    expired = True
+            if expired:
+                print(f"cached {len(result)}/{len(rows)}", file=sys.stderr)
+                raise FetchDeadline
         return result
 
 
 def collect(family, manifest, cache, limit):
+    with (cache.refs.parent / ".fetch.lock").open("a") as lock:
+        flock(lock, LOCK_EX)
+        return collect_locked(family, manifest, cache, limit)
+
+
+def collect_locked(family, manifest, cache, limit):
     if family.startswith("debian-"):
         import debian
 
@@ -245,7 +340,23 @@ def collect(family, manifest, cache, limit):
         import arch
 
         section = manifest[family]
-        rows = arch.collect(section, cache, limit)
+        host = urlsplit(section["packaging"]).hostname
+        throttle = HostThrottle(60 / section["requests_per_minute"], section["workers"])
+        throttles[host] = throttle
+        # Carry a server-imposed pause across bounded fetch invocations.
+        pause = cache.refs.parent / ".retry-at"
+        if pause.exists():
+            throttle.pause(float(pause.read_text()) - time())
+        try:
+            rows = arch.collect(section, cache, limit)
+        finally:
+            remaining = throttle.cooldown - monotonic()
+            if remaining > 0:
+                cache.put(pause, str(time() + remaining).encode())
+            else:
+                pause.unlink(missing_ok=True)
+            print(f"{host}: requests={throttle.requests} 429={throttle.rejections} "
+                  f"cooldown={throttle.cooldown_seconds:.1f}s", file=sys.stderr)
     else:
         import alpine
 
@@ -461,6 +572,10 @@ def describe(report, family, rows, limit):
     qualifier = f"sample, limit {limit}" if limit is not None else "pinned corpus"
     print(f"\n## {family}\n\n{len(rows) - len(excluded)} recipes ({qualifier}), "
           f"{len(excluded)} exclusions.\n", file=report)
+    if family == "arch":
+        counts = Counter(row.identity.split("/", 1)[0] for row in rows)
+        for repo, count in sorted(counts.items()):
+            print(f"- `{repo}`: {count} packages", file=report)
     for row in excluded:
         print(f"- `{row.identity}`: {row.reason}", file=report)
 
@@ -516,8 +631,13 @@ def split(case, source, dest, usage):
 
 
 def main():
+    global deadline
     parser = ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    fetch = commands.add_parser("fetch")
+    fetch.add_argument("family", choices=FAMILIES)
+    fetch.add_argument("cache", type=Path)
+    fetch.add_argument("--max-seconds", type=int)
     setup = commands.add_parser("prepare")
     setup.add_argument("family", choices=(*FAMILIES, "versions"))
     setup.add_argument("cache", type=Path)
@@ -531,13 +651,30 @@ def main():
     unpack.add_argument("--usage", type=Path, help="extract Rust recipe measurements as NDJSON")
     args = parser.parse_args()
     try:
-        if args.command == "prepare":
+        if args.command == "fetch":
+            if args.max_seconds is not None:
+                if args.max_seconds < 1:
+                    parser.error("--max-seconds must be positive")
+                deadline = monotonic() + args.max_seconds
+            with (HERE / "recipes.toml").open("rb") as file:
+                manifest = tomllib.load(file)
+            cache = Cache(args.cache / args.family)
+            section, rows = collect(args.family, manifest, cache, None)
+            if args.family.startswith("debian-"):
+                debian_config(section["config"], cache)
+            print(f"cached {len(rows)}/{len(rows)}", file=sys.stderr)
+        elif args.command == "prepare":
             if args.limit is not None and args.limit < 1:
                 parser.error("--limit must be positive")
             prepare(args)
         else:
             split(args.case, args.source, args.dest, args.usage)
+    except FetchDeadline:
+        print("recipe corpus fetch: time limit reached", file=sys.stderr)
+        return 75
     except (ValueError, OSError, tarfile.TarError, Excluded, subprocess.SubprocessError) as error:
         print(f"recipe corpus {args.command}: {error}", file=sys.stderr)
         return 1
+    finally:
+        deadline = None
     return 0

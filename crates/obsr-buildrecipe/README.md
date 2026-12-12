@@ -49,6 +49,19 @@ the input fingerprint and separate timeout and runner failure counts. Recipe
 reports also show per-parse budget peaks and their case IDs. A stale recipe
 difference or a resource limit on a corpus recipe fails the run.
 
+To fill the pinned Arch cache in stages, run from the workspace root:
+
+```sh
+cache="$HOME/.cache/obsr/recipe-corpus-cache"
+python3 -B crates/obsr-buildrecipe/corpus/recipes fetch arch "$cache" --max-seconds 540
+```
+
+Exit 75 means the next request would exceed the time window. Repeat the
+command until it returns 0; investigate other failures. Completed downloads
+and the pinned package index survive interruptions. Use the same `--cache
+"$cache"` for both `--recipes arch` and `--recipes versions`. Fetching alone
+does not run the oracle or qualify a sample as a full comparison.
+
 See [the canonical format](oracle/CANONICAL.md) for inputs and comparison rules.
 
 ## Generative differences
