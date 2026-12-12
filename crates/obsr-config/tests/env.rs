@@ -155,6 +155,16 @@ fn whole_flow_lists_and_case_sensitive_maps_replace_file_values() {
 }
 
 #[test]
+fn api_signer_can_be_enabled_by_environment_alone() {
+    let endpoint = "https://signer.example.test:9443/";
+    let config = load_api(API, &[("OBSR__SIGNER__ENDPOINT", endpoint)]).expect("load signer");
+    assert_eq!(
+        config.signer.expect("enabled signer").endpoint.as_str(),
+        endpoint
+    );
+}
+
+#[test]
 fn api_request_guard_settings_accept_environment_overrides() {
     let yaml = format!("{API}api:\n  trusted_proxies: [192.0.2.0/24]\n");
     let config = load_api(

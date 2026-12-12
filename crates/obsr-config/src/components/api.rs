@@ -4,10 +4,14 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use ipnet::IpNet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::{
     Component, ComponentConfig, Validate, ValidationIssues,
-    sections::{ApiOidcConfig, DatabaseConfig, LogConfig, ProbesConfig, PublicConfig, RedisConfig},
+    sections::{
+        ApiOidcConfig, DatabaseConfig, LogConfig, ProbesConfig, PublicConfig, RedisConfig,
+        validate_http_endpoint,
+    },
 };
 
 /// Configuration for the API server and its background tasks.
@@ -32,6 +36,21 @@ pub struct ApiConfig {
     pub api: ApiSettings,
     /// Authentication and identity settings.
     pub oidc: ApiOidcConfig,
+    /// Signer client settings for project key administration. If omitted,
+    /// `createkey` and `extendkey` return 503 on this replica, while `_pubkey`
+    /// and `_keyinfo` continue to read from PostgreSQL.
+    pub signer: Option<SignerClientConfig>,
+}
+
+/// Connection to the signer for project key administration.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct SignerClientConfig {
+    /// HTTP(S) signer address without credentials. The API authenticates with
+    /// the projected token at `/var/run/secrets/obsr/signer/token`. Its
+    /// ServiceAccount must be listed in the signer's `key_admin_service_accounts`.
+    pub endpoint: Url,
 }
 
 impl ComponentConfig for ApiConfig {
@@ -45,6 +64,9 @@ impl Validate for ApiConfig {
         self.public.validate(issues);
         self.api.validate(issues);
         self.oidc.validate(issues);
+        if let Some(signer) = &self.signer {
+            validate_http_endpoint(&signer.endpoint, "signer.endpoint", issues);
+        }
     }
 }
 

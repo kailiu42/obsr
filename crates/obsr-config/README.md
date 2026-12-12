@@ -237,6 +237,14 @@ export OBSR__SIGNER__KEY_ADMIN_SERVICE_ACCOUNTS='["system:serviceaccount:obsr:ob
 
 ## API server
 
+Set `signer.endpoint` in `api.yaml` to an HTTP(S) URL without credentials,
+or set `OBSR__SIGNER__ENDPOINT=http://obsr-signer.obsr.svc:9443/` in the API
+process. This client setting is separate from `signer.*` in `signer.yaml`.
+List the API ServiceAccount in the signer's `key_admin_service_accounts`
+and mount its projected token at the fixed path `/var/run/secrets/obsr/signer/token`.
+If you omit the `signer` section, `createkey` and `extendkey` return 503 on
+this replica. `_pubkey` and `_keyinfo` still read from PostgreSQL.
+
 `api.max_body_size` sets the default XML request body limit in bytes. It must
 be positive and defaults to `16777216` (16 MiB).
 

@@ -29,6 +29,9 @@ api:
     enabled: true
     authenticated: { per_second: 50, burst: 200 }
     anonymous: { per_second: 10, burst: 50 }
+# Omit this section to disable project key administration on this replica.
+signer:
+  endpoint: http://obsr-signer.obsr.svc:9443/
 oidc:
   issuer: https://idp.example.test/realms/obsr
   audiences: [obsr-api]

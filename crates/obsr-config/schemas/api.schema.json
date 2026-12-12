@@ -524,6 +524,21 @@
       "description": "Sensitive text whose debug and display representations never reveal its value.",
       "type": "string"
     },
+    "SignerClientConfig": {
+      "additionalProperties": false,
+      "description": "Connection to the signer for project key administration.",
+      "properties": {
+        "endpoint": {
+          "description": "HTTP(S) signer address without credentials. The API authenticates with\nthe projected token at `/var/run/secrets/obsr/signer/token`. Its\nServiceAccount must be listed in the signer's `key_admin_service_accounts`.",
+          "format": "uri",
+          "type": "string"
+        }
+      },
+      "required": [
+        "endpoint"
+      ],
+      "type": "object"
+    },
     "WebClientConfig": {
       "additionalProperties": false,
       "description": "Confidential client used by the Web UI backend.",
@@ -648,6 +663,17 @@
     "redis": {
       "$ref": "#/$defs/RedisConfig",
       "description": "Redis-compatible service settings."
+    },
+    "signer": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SignerClientConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Signer client settings for project key administration. If omitted,\n`createkey` and `extendkey` return 503 on this replica, while `_pubkey`\nand `_keyinfo` continue to read from PostgreSQL."
     }
   },
   "required": [

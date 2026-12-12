@@ -126,6 +126,7 @@ fn api_defaults_keep_separate_domains_and_enable_probes() {
     let (_file, options) = write_config(&format!("{DATABASE}{REDIS}{SPLIT}{OIDC}"));
     let config = load::<ApiConfig>(&options).expect("load API configuration with omitted defaults");
     assert_eq!(config.public.domain_mode, DomainMode::Split);
+    assert!(config.signer.is_none());
     assert_eq!(config.api.listen, SocketAddr::from(([0, 0, 0, 0], 8080)));
     assert_eq!(config.probes.listen, SocketAddr::from(([0, 0, 0, 0], 9464)));
     assert_eq!(config.log.format, LogFormat::Auto);
@@ -151,6 +152,33 @@ fn api_defaults_keep_separate_domains_and_enable_probes() {
         Duration::from_secs(60)
     );
     assert!(config.oidc.ca_file.is_none());
+}
+
+#[test]
+fn api_signer_section_is_optional_and_validated() {
+    let api = format!("{DATABASE}{REDIS}{SPLIT}{OIDC}signer:");
+    for endpoint in ["http://obsr-signer:9443/", "https://signer.example.test/"] {
+        let (_file, options) = write_config(&format!("{api}\n  endpoint: {endpoint}\n"));
+        let config = load::<ApiConfig>(&options).expect("valid signer endpoint");
+        assert_eq!(
+            config.signer.expect("configured signer").endpoint.as_str(),
+            endpoint
+        );
+    }
+    for endpoint in [
+        "ftp://signer.example.test",
+        "unix:/run/signer.sock",
+        "not-a-url",
+    ] {
+        let yaml = format!("{api}\n  endpoint: {endpoint}\n");
+        assert_failure(check_yaml(Component::Api, &yaml), "signer.endpoint");
+    }
+    assert_failure(
+        check_yaml(Component::Api, &format!("{api} {{}}\n")),
+        "signer",
+    );
+    let yaml = format!("{api}\n  endpoint: https://signer.example.test\n  token_file: /token\n");
+    assert_failure(check_yaml(Component::Api, &yaml), "signer.token_file");
 }
 
 #[test]
@@ -1003,7 +1031,18 @@ fn publisher_max_concurrency_must_be_positive() {
 #[test]
 fn signer_endpoints_cannot_carry_authentication_credentials() {
     let endpoint = "signer_endpoint: https://signer.example.test?token=must-not-echo\n";
+    let api = format!("{DATABASE}{REDIS}{SPLIT}{OIDC}signer:\n  endpoint:");
     let cases = [
+        (
+            Component::Api,
+            format!("{api} https://signer.example.test?token=must-not-echo\n"),
+            "signer.endpoint",
+        ),
+        (
+            Component::Api,
+            format!("{api} https://u:must-not-echo@signer.example.test\n"),
+            "signer.endpoint",
+        ),
         (
             Component::Repostore,
             format!("{DATABASE}{STORAGE}{endpoint}"),
