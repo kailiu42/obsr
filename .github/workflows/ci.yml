@@ -289,15 +289,33 @@ jobs:
 
   webui:
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: webui
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check for a Web UI build
-        shell: bash
-        run: |
-          if [[ -f webui/package.json ]]; then
-            echo "::error::Enable Web UI checks alongside package.json (OBSR-29)"
-            exit 1
-          fi
-          echo "Skipped: no webui/package.json"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          package_json_file: webui/package.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: webui/.node-version
+          cache: pnpm
+          cache-dependency-path: webui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+      - run: pnpm licenses:check
+      - run: pnpm audit --prod --audit-level high
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test:e2e
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: failure()
+        with:
+          name: webui-playwright
+          path: webui/playwright-report/
+          retention-days: 7
