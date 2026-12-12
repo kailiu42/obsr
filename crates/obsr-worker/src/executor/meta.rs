@@ -1,0 +1,74 @@
+//! Flat worker metadata for the result importer.
+
+use std::fmt::Write;
+
+use anyhow::{Context, Result};
+use obsr_model::xml::BuildInfo;
+
+use super::rpmlist::{dependency_name, is_extra_source};
+
+/// Renders the verified source checksum and direct dependency header checksums.
+///
+/// The scheduler owns transitive rebuild metadata. The worker does not obtain
+/// dependency `.meta` files from `ResolveInputs`.
+pub(crate) fn render(info: &BuildInfo) -> Result<String> {
+    let package = info.package.as_ref().context("buildinfo has no package")?;
+    let source = info
+        .verifymd5
+        .as_ref()
+        .or(info.srcmd5.as_ref())
+        .context("buildinfo has no source checksum")?;
+    let mut deps = info
+        .build_dependencies
+        .iter()
+        .filter(|dep| dep.notmeta != Some(true) && !is_extra_source(dep))
+        .map(|dep| {
+            let name = dependency_name(dep)?;
+            let checksum = dep
+                .hdrmd5
+                .as_ref()
+                .with_context(|| format!("missing hdrmd5 for {name}"))?;
+            Ok((name, checksum.as_str()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // All direct dependency paths have depth zero. BSBuild::gen_meta sorts
+    // them by binary name, then by the complete line as a tiebreaker.
+    deps.sort_unstable();
+    let mut meta = format!("{source}  {package}\n");
+    for (name, checksum) in deps {
+        writeln!(meta, "{checksum}  {name}").expect("writing to String cannot fail");
+    }
+    Ok(meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use obsr_model::xml::buildinfo::BuildDependency;
+
+    use super::*;
+
+    #[test]
+    fn golden_meta_uses_verified_source_and_sorts_direct_binary_names() {
+        let mut info = BuildInfo::default();
+        info.package = Some("sample:flavor".parse().unwrap());
+        info.srcmd5 = Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse().unwrap());
+        info.verifymd5 = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".parse().unwrap());
+        let mut zlib = BuildDependency::default();
+        zlib.name = Some("zlib".into());
+        zlib.hdrmd5 = Some("11111111111111111111111111111111".parse().unwrap());
+        let mut bash_completion = BuildDependency::default();
+        bash_completion.name = Some("bash-completion".into());
+        bash_completion.hdrmd5 = Some("22222222222222222222222222222222".parse().unwrap());
+        let mut bash = BuildDependency::default();
+        bash.name = Some("bash".into());
+        bash.hdrmd5 = Some("33333333333333333333333333333333".parse().unwrap());
+        let mut ignored = BuildDependency::default();
+        ignored.name = Some("vm-only".into());
+        ignored.notmeta = Some(true);
+        info.build_dependencies = vec![zlib, bash_completion, bash, ignored];
+        assert_eq!(
+            render(&info).unwrap(),
+            include_str!("../../tests/golden/meta.txt")
+        );
+    }
+}
