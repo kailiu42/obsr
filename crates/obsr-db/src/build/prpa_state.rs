@@ -49,7 +49,7 @@ pub struct PrpaStateUpdate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PrpaState {
-    /// Scheduler epoch that last changed the stored content.
+    /// Scheduler epoch that last stored a check, not a dirty notification.
     pub epoch: i64,
     /// Scheduler state and snapshot.
     pub content: PrpaStateUpdate,
@@ -71,6 +71,22 @@ pub trait PrpaStateRepository: Sync {
         conn: &mut PgConnection,
         target: &Target,
     ) -> impl Future<Output = Result<Option<PrpaState>, BuildError>> + Send;
+
+    /// Mark existing clean targets dirty and return the number changed.
+    ///
+    /// Missing targets already need a check. Serialize notifications with the
+    /// entire read/check/store cycle per target: a later snapshot can clear dirty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::Fenced`] for a stale epoch or any mismatched
+    /// architecture, or a database error if the update fails.
+    fn mark_dirty(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        epoch: &SchedulerEpoch,
+        targets: &[Target],
+    ) -> impl Future<Output = Result<u64, BuildError>> + Send;
 
     /// Stores changed content after fencing the caller's scheduler epoch.
     ///
@@ -124,6 +140,36 @@ impl PrpaStateRepository for PgPrpaState {
         }))
     }
 
+    async fn mark_dirty(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        epoch: &SchedulerEpoch,
+        targets: &[Target],
+    ) -> Result<u64, BuildError> {
+        epoch.fence(tx).await?;
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        if targets.iter().any(|target| target.arch != epoch.arch) {
+            return Err(BuildError::Fenced);
+        }
+        let ids: Vec<_> = targets.iter().map(|target| target.repository_id).collect();
+        let result = sqlx::query!(
+            "WITH locked AS MATERIALIZED (
+                 SELECT repository_id FROM prpa_state
+                 WHERE repository_id = ANY($1::bigint[]) AND arch = $2 AND NOT dirty
+                 ORDER BY repository_id FOR UPDATE
+             )
+             UPDATE prpa_state s SET dirty = true, updated_at = clock_timestamp()
+             FROM locked WHERE s.repository_id = locked.repository_id AND s.arch = $2",
+            &ids,
+            epoch.arch.as_str(),
+        )
+        .execute(&mut **tx)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     async fn store_if_changed(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -131,7 +177,7 @@ impl PrpaStateRepository for PgPrpaState {
         target: &Target,
         update: &PrpaStateUpdate,
     ) -> Result<bool, BuildError> {
-        epoch.fence(tx, &target.arch).await?;
+        epoch.fence_arch(tx, &target.arch).await?;
         // Hash PostgreSQL's normalized JSONB representation, not the input JSON spelling.
         let changed = sqlx::query!(
             "INSERT INTO prpa_state

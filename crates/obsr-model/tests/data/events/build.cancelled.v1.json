@@ -1,0 +1,8 @@
+{
+  "project": "home:alice",
+  "repository": "Factory",
+  "arch": "x86_64",
+  "package": "hello:extra",
+  "job_id": 4294967297,
+  "attempt": 0
+}

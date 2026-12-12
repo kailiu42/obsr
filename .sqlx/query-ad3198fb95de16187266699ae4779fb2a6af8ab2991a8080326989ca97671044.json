@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT j.id, j.attempt, j.repository_id, j.arch, j.package_name, j.job_name,\n                   j.srcmd5, j.verifymd5,\n                   j.result AS \"result!\", j.manifest AS \"manifest!: Json<Vec<ResultFile>>\"\n               FROM repositories r JOIN build_jobs j ON j.repository_id = r.id\n               WHERE j.repo_shard_id = $1 AND j.state = 'finished'\n               ORDER BY j.id LIMIT $2 FOR KEY SHARE OF r SKIP LOCKED FOR UPDATE OF j SKIP LOCKED",
+  "query": "SELECT id, attempt, package_name, state, srcmd5, job_name, cancel_mode, worker_id,\n                ready_at, result\n         FROM build_jobs\n         WHERE repository_id = $1 AND arch = $2\n           AND state IN ('scheduled', 'dispatched', 'building', 'signing', 'finished')\n         ORDER BY package_name, id",
   "describe": {
     "columns": [
       {
@@ -27,34 +27,34 @@
       },
       {
         "ordinal": 2,
-        "name": "repository_id",
-        "type_info": "Int8",
-        "origin": {
-          "Table": {
-            "table": "build_jobs",
-            "name": "repository_id"
-          }
-        }
-      },
-      {
-        "ordinal": 3,
-        "name": "arch",
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "build_jobs",
-            "name": "arch"
-          }
-        }
-      },
-      {
-        "ordinal": 4,
         "name": "package_name",
         "type_info": "Text",
         "origin": {
           "Table": {
             "table": "build_jobs",
             "name": "package_name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "srcmd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "srcmd5"
           }
         }
       },
@@ -71,29 +71,40 @@
       },
       {
         "ordinal": 6,
-        "name": "srcmd5",
+        "name": "cancel_mode",
         "type_info": "Text",
         "origin": {
           "Table": {
             "table": "build_jobs",
-            "name": "srcmd5"
+            "name": "cancel_mode"
           }
         }
       },
       {
         "ordinal": 7,
-        "name": "verifymd5",
+        "name": "worker_id",
         "type_info": "Text",
         "origin": {
           "Table": {
             "table": "build_jobs",
-            "name": "verifymd5"
+            "name": "worker_id"
           }
         }
       },
       {
         "ordinal": 8,
-        "name": "result!",
+        "name": "ready_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "ready_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "result",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -101,23 +112,12 @@
             "name": "result"
           }
         }
-      },
-      {
-        "ordinal": 9,
-        "name": "manifest!: Json<Vec<ResultFile>>",
-        "type_info": "Jsonb",
-        "origin": {
-          "Table": {
-            "table": "build_jobs",
-            "name": "manifest"
-          }
-        }
       }
     ],
     "parameters": {
       "Left": [
         "Int8",
-        "Int8"
+        "Text"
       ]
     },
     "nullable": [
@@ -127,11 +127,11 @@
       false,
       false,
       false,
+      true,
+      true,
       false,
-      true,
-      true,
       true
     ]
   },
-  "hash": "4b27228d8c34177fc85ced272c0abf1ff879827c2473c1403e953a5ecdad2366"
+  "hash": "ad3198fb95de16187266699ae4779fb2a6af8ab2991a8080326989ca97671044"
 }

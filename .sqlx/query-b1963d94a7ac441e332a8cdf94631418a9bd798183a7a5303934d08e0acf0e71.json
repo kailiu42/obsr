@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT path.repository_id, path.kind, path.target_repository_id,\n                project.name AS target_project, repo.name AS target_repository\n         FROM repository_paths path\n         JOIN repositories repo ON repo.id = path.target_repository_id\n         JOIN projects project ON project.id = repo.project_id\n         WHERE path.repository_id = ANY($1)\n         ORDER BY path.repository_id, path.kind DESC, path.position",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "repository_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "repository_paths",
+            "name": "repository_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repository_paths",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "target_repository_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "repository_paths",
+            "name": "target_repository_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "target_project",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "target_repository",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "b1963d94a7ac441e332a8cdf94631418a9bd798183a7a5303934d08e0acf0e71"
+}

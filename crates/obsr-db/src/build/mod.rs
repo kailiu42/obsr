@@ -5,6 +5,8 @@ pub mod history;
 pub mod jobs;
 pub mod meta;
 pub mod prpa_state;
+pub mod scheduling;
+pub mod success_meta;
 pub mod workers;
 
 use obsr_model::types::{Arch, Prpa};
@@ -47,7 +49,7 @@ impl SchedulerEpoch {
         format!("scheduler:{arch}")
     }
 
-    pub(super) async fn fence(
+    pub(super) async fn fence_arch(
         &self,
         tx: &mut PgTransaction<'_>,
         arch: &Arch,
@@ -55,7 +57,17 @@ impl SchedulerEpoch {
         if &self.arch != arch {
             return Err(BuildError::Fenced);
         }
-        leader::fence(tx, &Self::election_name(arch), self.epoch)
+        self.fence(tx).await
+    }
+
+    /// Fence scheduler writes such as `repo.finished` in this transaction.
+    /// The caller must restrict subsequent writes to this epoch's architecture.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::Fenced`] for stale leadership, or a database error.
+    pub async fn fence(&self, tx: &mut PgTransaction<'_>) -> Result<(), BuildError> {
+        leader::fence(tx, &Self::election_name(&self.arch), self.epoch)
             .await
             .map_err(BuildError::from)
     }

@@ -1,0 +1,161 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.id, j.attempt, j.repository_id, j.arch, j.package_name, j.job_name,\n                   j.srcmd5, j.verifymd5, j.meta, j.meta_md5,\n                   j.result AS \"result!\", j.manifest AS \"manifest!: Json<Vec<ResultFile>>\"\n               FROM repositories r JOIN build_jobs j ON j.repository_id = r.id\n               WHERE j.repo_shard_id = $1 AND j.state = 'finished'\n               ORDER BY j.id LIMIT $2 FOR KEY SHARE OF r SKIP LOCKED FOR UPDATE OF j SKIP LOCKED",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "repository_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "repository_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "arch"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "package_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "package_name"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "job_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "job_name"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "srcmd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "srcmd5"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "verifymd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "verifymd5"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "meta",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "meta"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "meta_md5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "meta_md5"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "result!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "result"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "manifest!: Json<Vec<ResultFile>>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "manifest"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "ce7834aca17b0d4572dc842e23f740db7abaa7cb7aba26ea0c4bfca02c47a8ce"
+}

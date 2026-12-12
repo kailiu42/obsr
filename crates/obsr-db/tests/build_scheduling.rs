@@ -1,0 +1,608 @@
+#![cfg(feature = "testing")]
+
+use obsr_db::build::Target;
+use obsr_db::build::jobs::{BuildJobState, CancelMode, JobAttempt};
+use obsr_db::build::scheduling::{
+    list_scheduled_for_scoring, list_scheduling_targets, list_target_jobs,
+    load_project_build_inputs, recent_builds,
+};
+use obsr_db::source::meta::{FlagSpec, RepositoryPathKind};
+use obsr_db::source::projects::LinkRevisionMode;
+use obsr_db::testing::TestDb;
+use obsr_model::types::{
+    Arch, Attempt, BlockMode, BuildOutcome, FlagKind, FlagState, JobId, LinkedBuildMode,
+    ProjectKind, RebuildMode, RepoName, Rev, VRev,
+};
+use sqlx::PgConnection;
+use time::OffsetDateTime;
+
+const SOURCE: &str = "0123456789abcdef0123456789abcdef";
+const OLD_SOURCE: &str = "fedcba9876543210fedcba9876543210";
+const EMPTY_MD5: &str = "d41d8cd98f00b204e9800998ecf8427e";
+
+struct Fixture {
+    project: i64,
+    archived: i64,
+    src_shard: i64,
+    repo_shard: i64,
+    standard: i64,
+    ports: i64,
+    host: i64,
+    archived_repo: i64,
+}
+
+#[tokio::test]
+async fn bulk_reads_preserve_scheduler_inputs_and_filter_each_scope() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let mut conn = pool.acquire().await.expect("acquire fixture connection");
+    let fixture = seed_targets(&mut conn).await;
+    let packages = seed_project_inputs(&mut conn, &fixture).await;
+    let jobs = seed_jobs(&mut conn, &fixture).await;
+    seed_history(&mut conn).await;
+    drop(conn);
+
+    let mut tx = pool.begin().await.expect("begin scheduler snapshot");
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .expect("configure a consistent read snapshot");
+    let arch = Arch::try_from("x86_64").expect("valid target architecture");
+    check_targets(&mut tx, &fixture, &arch).await;
+    check_project_inputs(&mut tx, &fixture, &packages).await;
+    check_jobs(&mut tx, &fixture, &arch, &jobs).await;
+    check_history(&mut tx, &arch).await;
+    tx.rollback().await.expect("close read snapshot");
+    db.close().await;
+}
+
+async fn check_targets(conn: &mut PgConnection, fixture: &Fixture, arch: &Arch) {
+    let targets = list_scheduling_targets(conn, arch)
+        .await
+        .expect("list x86_64 targets");
+    assert_eq!(
+        targets.len(),
+        2,
+        "only live repositories configured for x86_64"
+    );
+    let standard = targets
+        .iter()
+        .find(|entry| entry.target.repository_id == fixture.standard)
+        .expect("standard target");
+    assert_eq!(&standard.target.arch, arch);
+    assert_eq!(standard.project_id, fixture.project);
+    assert_eq!(standard.project.as_str(), "Build");
+    assert_eq!(standard.project_kind, ProjectKind::Maintenance);
+    assert_eq!(standard.repo_shard_id, fixture.repo_shard);
+    assert_eq!(standard.repository.as_str(), "standard");
+    assert_eq!(standard.rebuild, Some(RebuildMode::Direct));
+    assert_eq!(standard.block, Some(BlockMode::Never));
+    assert_eq!(
+        standard.linked_build,
+        Some(LinkedBuildMode::AllDirectOrLocalDep)
+    );
+    assert_eq!(
+        standard
+            .architectures
+            .iter()
+            .map(Arch::as_str)
+            .collect::<Vec<_>>(),
+        ["x86_64", "aarch64"],
+        "retain every configured architecture in declaration order"
+    );
+    let paths: Vec<_> = standard
+        .paths
+        .iter()
+        .map(|path| {
+            (
+                path.kind,
+                path.repository_id,
+                path.target.project().as_str(),
+                path.target.repository().as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            (RepositoryPathKind::Path, fixture.ports, "Build", "ports"),
+            (
+                RepositoryPathKind::Path,
+                fixture.archived_repo,
+                "Archived",
+                "base"
+            ),
+            (
+                RepositoryPathKind::HostSystem,
+                fixture.host,
+                "Build",
+                "host"
+            ),
+        ],
+        "keep ordered paths even when an endpoint is not an active target"
+    );
+
+    let host = targets
+        .iter()
+        .find(|entry| entry.target.repository_id == fixture.host)
+        .expect("host target");
+    assert_eq!(&host.target.arch, arch);
+    assert_eq!(host.repository.as_str(), "host");
+    assert_eq!(host.rebuild, None);
+    assert_eq!(host.block, None);
+    assert_eq!(host.linked_build, None);
+    assert!(host.paths.is_empty());
+    assert_eq!(host.architectures.as_slice(), std::slice::from_ref(arch));
+}
+
+async fn check_project_inputs(
+    conn: &mut PgConnection,
+    fixture: &Fixture,
+    packages: &[(i64, String)],
+) {
+    let inputs = load_project_build_inputs(conn, fixture.project)
+        .await
+        .expect("load scheduler inputs")
+        .expect("live project");
+    assert_eq!(inputs.project_id, fixture.project);
+    assert_eq!(inputs.project.as_str(), "Build");
+    assert_eq!(inputs.project_kind, ProjectKind::Maintenance);
+    assert_eq!(inputs.src_shard_id, fixture.src_shard);
+    let links: Vec<_> = inputs
+        .links
+        .iter()
+        .map(|link| (link.project_id, link.project.as_str(), link.vrevmode))
+        .collect();
+    assert_eq!(
+        links,
+        [
+            (fixture.project, "Build", LinkRevisionMode::Unextend),
+            (fixture.archived, "Archived", LinkRevisionMode::Extend),
+        ],
+        "preserve link order, identity, and revision modes"
+    );
+    let config = inputs.prjconf.expect("latest project config revision");
+    assert_eq!(config.project_id, fixture.project);
+    assert_eq!(config.rev, Rev::new(2));
+    assert_eq!(
+        config.content, "",
+        "an empty latest config records deletion"
+    );
+    assert_eq!(config.md5.as_str(), EMPTY_MD5);
+    assert_eq!(config.time, stamp(2));
+    assert_eq!(config.user_login.as_str(), "cleaner");
+    assert_eq!(config.comment.as_deref(), Some("drop local configuration"));
+    assert_eq!(config.request_id, Some(42));
+
+    let repo = RepoName::try_from("standard").expect("valid repository name");
+    let arm = Arch::try_from("aarch64").expect("valid architecture");
+    assert_eq!(
+        inputs.flags,
+        [
+            FlagSpec {
+                kind: FlagKind::Build,
+                state: FlagState::Disable,
+                repository: None,
+                arch: None,
+            },
+            FlagSpec {
+                kind: FlagKind::Publish,
+                state: FlagState::Enable,
+                repository: Some(repo.clone()),
+                arch: None,
+            },
+            FlagSpec {
+                kind: FlagKind::Lock,
+                state: FlagState::Disable,
+                repository: None,
+                arch: Some(arm.clone()),
+            },
+        ],
+        "return only project-scoped scheduling flags in position order"
+    );
+
+    assert_eq!(inputs.packages.len(), 3, "exclude the deleted package");
+    let linked = inputs
+        .packages
+        .iter()
+        .find(|package| package.package.as_str() == "linked")
+        .expect("linked package");
+    assert_eq!(linked.package_id, fixture_id(packages, "linked"));
+    let revision = linked.revision.as_ref().expect("latest source revision");
+    assert_eq!(revision.rev, Rev::new(2));
+    assert_eq!(revision.srcmd5.as_str(), SOURCE);
+    assert_eq!(revision.vrev.as_ref().map(VRev::as_str), Some("3.1"));
+    assert_eq!(revision.version.as_deref(), Some("2.0"));
+    assert_eq!(revision.time, stamp(2));
+    assert!(revision.has_link, "latest source tree contains /LINK");
+    assert_eq!(
+        linked.flags,
+        [
+            FlagSpec {
+                kind: FlagKind::UseForBuild,
+                state: FlagState::Enable,
+                repository: None,
+                arch: Some(arm),
+            },
+            FlagSpec {
+                kind: FlagKind::Debuginfo,
+                state: FlagState::Disable,
+                repository: Some(repo),
+                arch: None,
+            },
+        ],
+        "return only this package's scheduling flags in position order"
+    );
+
+    let plain = inputs
+        .packages
+        .iter()
+        .find(|package| package.package.as_str() == "plain")
+        .expect("plain package");
+    assert_eq!(plain.package_id, fixture_id(packages, "plain"));
+    assert!(plain.flags.is_empty());
+    let revision = plain.revision.as_ref().expect("plain source revision");
+    assert_eq!(revision.srcmd5.as_str(), SOURCE);
+    assert!(
+        !revision.has_link,
+        "/SERVICE is not /LINK, even with a shared srcmd5"
+    );
+
+    let empty = inputs
+        .packages
+        .iter()
+        .find(|package| package.package.as_str() == "empty")
+        .expect("package without revisions");
+    assert_eq!(empty.package_id, fixture_id(packages, "empty"));
+    assert!(empty.revision.is_none());
+    assert!(empty.flags.is_empty());
+
+    assert!(
+        load_project_build_inputs(conn, fixture.archived)
+            .await
+            .expect("look up archived project")
+            .is_none()
+    );
+}
+
+async fn check_jobs(
+    conn: &mut PgConnection,
+    fixture: &Fixture,
+    arch: &Arch,
+    jobs: &[(i64, String)],
+) {
+    let target = Target {
+        repository_id: fixture.standard,
+        arch: arch.clone(),
+    };
+    let target_jobs = list_target_jobs(conn, &target)
+        .await
+        .expect("list target jobs");
+    use BuildJobState::{Building, Dispatched, Finished, Scheduled, Signing};
+    let expected = [
+        ("pkg:flavor", Scheduled, 0, None, None, None),
+        (
+            "assigned",
+            Dispatched,
+            1,
+            None,
+            Some("dispatch-worker"),
+            None,
+        ),
+        (
+            "running",
+            Building,
+            2,
+            Some(CancelMode::Kill),
+            Some("build-worker"),
+            None,
+        ),
+        (
+            "signed",
+            Signing,
+            3,
+            None,
+            Some("sign-worker"),
+            Some(BuildOutcome::Succeeded),
+        ),
+        (
+            "complete",
+            Finished,
+            4,
+            None,
+            None,
+            Some(BuildOutcome::Unchanged),
+        ),
+    ];
+    assert_eq!(
+        target_jobs.len(),
+        expected.len(),
+        "exclude done, failed, and cancelled jobs, other repositories, and other architectures"
+    );
+    for (name, state, attempt, cancel_mode, worker_id, result) in expected {
+        let job = target_jobs
+            .iter()
+            .find(|job| job.package_name.as_str() == name)
+            .unwrap_or_else(|| panic!("missing live job {name}"));
+        assert_eq!(
+            job.job,
+            JobAttempt {
+                id: JobId::new(fixture_id(jobs, name)),
+                attempt: Attempt::new(attempt),
+            },
+            "{name}"
+        );
+        assert_eq!(job.state, state, "{name}");
+        assert_eq!(job.srcmd5.as_str(), SOURCE, "{name}");
+        assert_eq!(job.job_name, format!("{name}.job"));
+        assert_eq!(job.cancel_mode, cancel_mode, "{name}");
+        assert_eq!(job.worker_id.as_deref(), worker_id, "{name}");
+        assert_eq!(job.ready_at, stamp(attempt.into()), "{name}");
+        assert_eq!(job.result, result, "{name}");
+    }
+
+    let scoring = list_scheduled_for_scoring(conn, arch)
+        .await
+        .expect("list scoring candidates");
+    let expected = [
+        (
+            "pkg:flavor",
+            fixture.standard,
+            0,
+            Some("source changed"),
+            2.5,
+        ),
+        ("other-repository", fixture.host, 1, None, -0.5),
+    ];
+    assert_eq!(
+        scoring.len(),
+        expected.len(),
+        "include scheduled jobs from every repository but only the requested architecture"
+    );
+    for (name, repository_id, ready_offset, reason, score) in expected {
+        let id = JobId::new(fixture_id(jobs, name));
+        let candidate = scoring
+            .iter()
+            .find(|job| job.id == id)
+            .unwrap_or_else(|| panic!("missing scoring candidate {name}"));
+        assert_eq!(candidate.repository_id, repository_id, "{name}");
+        assert_eq!(candidate.project_id, fixture.project, "{name}");
+        assert_eq!(candidate.ready_at, stamp(ready_offset), "{name}");
+        assert_eq!(candidate.reason.as_deref(), reason, "{name}");
+        assert_eq!(candidate.dispatch_score, score, "{name}");
+    }
+}
+
+async fn check_history(conn: &mut PgConnection, arch: &Arch) {
+    let mut history = recent_builds(conn, arch, stamp(0))
+        .await
+        .expect("read recent build history");
+    history.sort_unstable_by_key(|entry| entry.finished_at);
+    let rows: Vec<_> = history
+        .iter()
+        .map(|entry| {
+            (
+                entry.prp.project().as_str(),
+                entry.prp.repository().as_str(),
+                entry.started_at,
+                entry.finished_at,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("Build", "standard", Some(stamp(-5)), stamp(0)),
+            ("Historical", "removed", None, stamp(1)),
+        ],
+        "include the exact lower boundary and unstarted builds; exclude older rows and other arches"
+    );
+}
+
+fn stamp(seconds: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(1_700_000_000 + seconds).expect("valid fixture timestamp")
+}
+
+fn fixture_id(rows: &[(i64, String)], name: &str) -> i64 {
+    rows.iter()
+        .find_map(|(id, key)| (key == name).then_some(*id))
+        .unwrap_or_else(|| panic!("fixture does not contain {name}"))
+}
+
+async fn seed_targets(conn: &mut PgConnection) -> Fixture {
+    let (project, archived, src_shard, repo_shard, standard, ports, host, archived_repo) =
+        sqlx::query_as(
+            "WITH shards AS (
+                 INSERT INTO storage_shards (kind, name, internal_url, external_url)
+                 VALUES ('src', 'main', 'https://src.example', 'https://src.example'),
+                        ('repo', 'main', 'https://repo.example', 'https://repo.example')
+                 RETURNING id, kind
+             ), new_projects AS (
+                 INSERT INTO projects (name, kind, src_shard_id, repo_shard_id, deleted_at)
+                 SELECT specs.name, specs.kind, src.id, repo.id, specs.deleted_at
+                 FROM shards src CROSS JOIN shards repo CROSS JOIN (
+                     VALUES ('Archived', 'standard', $1::timestamptz),
+                            ('Build', 'maintenance', NULL)
+                 ) specs(name, kind, deleted_at)
+                 WHERE src.kind = 'src' AND repo.kind = 'repo'
+                 RETURNING id, name, src_shard_id, repo_shard_id
+             ), repos AS (
+                 INSERT INTO repositories (project_id, name, rebuild, block, linkedbuild)
+                 SELECT p.id, specs.repository, specs.rebuild, specs.block, specs.linkedbuild
+                 FROM new_projects p JOIN (
+                     VALUES ('Archived', 'base', NULL, NULL, NULL),
+                            ('Build', 'host', NULL, NULL, NULL),
+                            ('Build', 'ports', NULL, NULL, NULL),
+                            ('Build', 'standard', 'direct', 'never', 'alldirect_or_localdep')
+                 ) specs(project, repository, rebuild, block, linkedbuild) ON specs.project = p.name
+                 RETURNING id, name
+             ), arches AS (
+                 INSERT INTO repository_architectures (repository_id, arch, position)
+                 SELECT r.id, specs.arch, specs.position FROM repos r JOIN (
+                     VALUES ('base', 'x86_64', 0), ('host', 'x86_64', 0), ('ports', 'aarch64', 0),
+                            ('standard', 'aarch64', 1), ('standard', 'x86_64', 0)
+                 ) specs(repository, arch, position) ON specs.repository = r.name
+             ), paths AS (
+                 INSERT INTO repository_paths (repository_id, kind, position, target_repository_id)
+                 SELECT r.id, specs.kind, specs.position, t.id
+                 FROM repos r CROSS JOIN (
+                     VALUES ('base', 'path', 1), ('host', 'hostsystem', 0), ('ports', 'path', 0)
+                 ) specs(target, kind, position) JOIN repos t ON t.name = specs.target
+                 WHERE r.name = 'standard'
+             )
+             SELECT p.id, a.id, p.src_shard_id, p.repo_shard_id, standard.id, ports.id, host.id, base.id
+             FROM new_projects p, new_projects a, repos standard, repos ports, repos host, repos base
+             WHERE p.name = 'Build' AND a.name = 'Archived' AND standard.name = 'standard'
+               AND ports.name = 'ports' AND host.name = 'host' AND base.name = 'base'",
+        )
+        .bind(stamp(0))
+        .fetch_one(conn)
+        .await
+        .expect("seed scheduling targets");
+    Fixture {
+        project,
+        archived,
+        src_shard,
+        repo_shard,
+        standard,
+        ports,
+        host,
+        archived_repo,
+    }
+}
+
+async fn seed_project_inputs(conn: &mut PgConnection, fixture: &Fixture) -> Vec<(i64, String)> {
+    sqlx::query_as(
+        "WITH links AS (
+             INSERT INTO project_links (project_id, position, linked_project_id, vrevmode)
+             VALUES ($1, 1, $2, 'extend'), ($1, 0, $1, 'unextend')
+         ), configs AS (
+             INSERT INTO project_config_revisions (
+                 project_id, rev, content, md5, time, user_login, comment, requestid
+             )
+             VALUES ($1, 1, 'Macros:', md5('Macros:'), $3::timestamptz, 'builder', NULL, NULL),
+                    ($1, 2, '', $4, $3 + interval '2 seconds', 'cleaner', 'drop local configuration', 42)
+         ), pkgs AS (
+             INSERT INTO packages (project_id, name, deleted_at)
+             VALUES ($1, 'linked', NULL), ($1, 'plain', NULL), ($1, 'empty', NULL),
+                    ($1, 'retired', $3)
+             RETURNING id, name
+         ), trees AS (
+             INSERT INTO source_trees (package_id, srcmd5)
+             SELECT id, $5 FROM pkgs WHERE name IN ('linked', 'plain')
+             UNION ALL SELECT id, $6 FROM pkgs WHERE name = 'linked'
+             RETURNING package_id, srcmd5
+         ), entries AS (
+             INSERT INTO source_tree_entries (package_id, srcmd5, name, md5)
+             SELECT t.package_id, t.srcmd5,
+                    CASE p.name WHEN 'linked' THEN '/LINK' ELSE '/SERVICE' END, $5
+             FROM trees t JOIN pkgs p ON p.id = t.package_id WHERE t.srcmd5 = $5
+         ), revisions AS (
+             INSERT INTO source_revisions (package_id, rev, vrev, srcmd5, version, time, user_login)
+             SELECT t.package_id, specs.rev, specs.vrev, t.srcmd5, specs.version,
+                    $3 + specs.offset_seconds * interval '1 second', 'builder'
+             FROM trees t JOIN pkgs p ON p.id = t.package_id JOIN (
+                 VALUES ('linked', 2, '3.1', $5, '2.0', 2),
+                        ('linked', 1, NULL, $6, '1.0', 3),
+                        ('plain', 1, NULL, $5, NULL, 1)
+             ) specs(package, rev, vrev, srcmd5, version, offset_seconds)
+                 ON p.name = specs.package AND t.srcmd5 = specs.srcmd5
+         ), project_flags AS (
+             INSERT INTO flags (project_id, kind, state, repository, arch, position)
+             VALUES ($1, 'lock', 'disable', NULL, 'aarch64', 3),
+                    ($1, 'publish', 'enable', 'standard', NULL, 2),
+                    ($1, 'access', 'disable', NULL, NULL, 1),
+                    ($1, 'build', 'disable', NULL, NULL, 0)
+         ), package_flags AS (
+             INSERT INTO flags (project_id, package_id, kind, state, repository, arch, position)
+             SELECT $1, p.id, specs.kind, specs.state, specs.repository, specs.arch, specs.position
+             FROM pkgs p JOIN (
+                 VALUES ('linked', 'debuginfo', 'disable', 'standard', NULL, 3),
+                        ('linked', 'sourceaccess', 'disable', NULL, NULL, 2),
+                        ('linked', 'useforbuild', 'enable', NULL, 'aarch64', 1),
+                        ('linked', 'binarydownload', 'enable', NULL, NULL, 0),
+                        ('retired', 'publish', 'disable', NULL, NULL, 0)
+             ) specs(package, kind, state, repository, arch, position) ON p.name = specs.package
+         ) SELECT id, name FROM pkgs",
+    )
+    .bind(fixture.project)
+    .bind(fixture.archived)
+    .bind(stamp(0))
+    .bind(EMPTY_MD5)
+    .bind(SOURCE)
+    .bind(OLD_SOURCE)
+    .fetch_all(conn)
+    .await
+    .expect("seed project links, configuration, sources, and mixed flag scopes")
+}
+
+async fn seed_jobs(conn: &mut PgConnection, fixture: &Fixture) -> Vec<(i64, String)> {
+    sqlx::query_as(
+        "INSERT INTO build_jobs (
+             repository_id, arch, package_name, repo_shard_id, job_name, srcmd5, versrel,
+             bcnt, buildinfo, epoch, state, attempt, ready_at, reason, dispatch_score,
+             worker_id, lease_id, session_id, lease_expires_at, cancel_mode, cancel_requested_at,
+             result, finished_at, committed_lease_id, manifest_digest, committed_at, manifest
+         )
+         SELECT repo, arch, package, $3, package || '.job', $4, '1-1', 1, '<buildinfo/>', 1,
+                state, attempt, $5::timestamptz + attempt * interval '1 second', reason, score,
+                worker, CASE WHEN active THEN nextval('build_job_lease_seq') END,
+                CASE WHEN active THEN 'session' END, CASE WHEN active THEN $5 END,
+                cancel_mode, CASE WHEN cancel_mode IS NOT NULL THEN $5 END,
+                result, CASE WHEN result IS NOT NULL THEN $5 END,
+                CASE WHEN result IS NOT NULL THEN nextval('build_job_lease_seq') END,
+                CASE WHEN result IS NOT NULL THEN sha256('fixture'::bytea) END,
+                CASE WHEN result IS NOT NULL THEN $5 END,
+                CASE WHEN result IS NOT NULL THEN '[]'::jsonb END
+         FROM (
+             VALUES ($1::bigint, 'x86_64', 'pkg:flavor', 'scheduled', 0, 'source changed', 2.5,
+                     NULL, false, NULL, NULL),
+                    ($1, 'x86_64', 'assigned', 'dispatched', 1, NULL, 99,
+                     'dispatch-worker', true, NULL, NULL),
+                    ($1, 'x86_64', 'running', 'building', 2, NULL, 0,
+                     'build-worker', true, 'kill', NULL),
+                    ($1, 'x86_64', 'signed', 'signing', 3, NULL, 0,
+                     'sign-worker', false, NULL, 'succeeded'),
+                    ($1, 'x86_64', 'complete', 'finished', 4, NULL, 0,
+                     NULL, false, NULL, 'unchanged'),
+                    ($1, 'x86_64', 'cancelled', 'cancelled', 0, NULL, 0, NULL, false, NULL, NULL),
+                    ($1, 'x86_64', 'failure', 'failed', 0, NULL, 0, NULL, false, NULL, NULL),
+                    ($1, 'x86_64', 'imported', 'done', 3, NULL, 0, NULL, false, NULL, 'succeeded'),
+                    ($1, 'aarch64', 'other-arch', 'scheduled', 0, NULL, 100, NULL, false, NULL, NULL),
+                    ($2, 'x86_64', 'other-repository', 'scheduled', 1, NULL, -0.5, NULL, false, NULL, NULL)
+         ) specs(repo, arch, package, state, attempt, reason, score, worker, active, cancel_mode, result)
+         RETURNING id, package_name",
+    )
+    .bind(fixture.standard)
+    .bind(fixture.host)
+    .bind(fixture.repo_shard)
+    .bind(SOURCE)
+    .bind(stamp(0))
+    .fetch_all(conn)
+    .await
+    .expect("seed jobs across states, repositories, and architectures")
+}
+
+async fn seed_history(conn: &mut PgConnection) {
+    sqlx::query(
+        "INSERT INTO build_job_history (
+             project_name, repository_name, arch, package_name, job_id, attempt,
+             srcmd5, versrel, bcnt, ready_at, started_at, finished_at, code
+         )
+         SELECT project, repo, arch, 'pkg', job_id, 1, $1, '1-1', 1,
+                $2::timestamptz - interval '10 seconds',
+                CASE WHEN started THEN $2 - interval '5 seconds' END,
+                $2 + offset_seconds * interval '1 second', 'succeeded'
+         FROM (
+             VALUES ('Build', 'standard', 'x86_64', 1, true, 0),
+                    ('Historical', 'removed', 'x86_64', 2, false, 1),
+                    ('Build', 'standard', 'x86_64', 3, true, -1),
+                    ('Build', 'standard', 'aarch64', 4, true, 1)
+         ) specs(project, repo, arch, job_id, started, offset_seconds)",
+    )
+    .bind(SOURCE)
+    .bind(stamp(0))
+    .execute(conn)
+    .await
+    .expect("seed recent history around the time window boundary");
+}

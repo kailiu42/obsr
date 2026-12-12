@@ -4,8 +4,9 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::time::Duration;
 
+use obsr_model::events::{BuildCancelledV1, EventPayload};
 use obsr_model::types::{
-    Arch, Attempt, BuildOutcome, JobId, LeaseId, Md5, MultibuildName, RevSpec, Sha256, SrcMd5,
+    Arch, Attempt, BuildOutcome, JobId, LeaseId, Md5, MultibuildName, Prpa, RevSpec, Sha256, SrcMd5,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
@@ -13,9 +14,11 @@ use sqlx::postgres::PgTransaction;
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
+use super::meta::meta_md5;
 use super::{BuildError, ReaperEpoch, SchedulerEpoch, Target, history};
 use crate::dispatch::DispatchQueue;
 use crate::error::constraint;
+use crate::events::{self, NewEvent};
 use crate::lease::{Attempt as QueueAttempt, Claim};
 use crate::pool::Db;
 use crate::transitions::StateMachine;
@@ -55,7 +58,7 @@ pub enum BuildJobState {
 }
 
 impl BuildJobState {
-    fn parse(value: &str) -> Result<Self, BuildError> {
+    pub(super) fn parse(value: &str) -> Result<Self, BuildError> {
         Self::from_db_str(value).ok_or(BuildError::InvalidInput)
     }
 }
@@ -130,6 +133,10 @@ pub struct NewBuildJob<'data> {
     pub reason: Option<&'data str>,
     /// Complete OBS buildinfo XML.
     pub buildinfo: &'data str,
+    /// Build dependency metadata computed at scheduling time.
+    pub meta: &'data str,
+    /// Checksum of `meta` as computed by [`meta_md5`].
+    pub meta_md5: &'data Md5,
     /// Merged `_constraints` XML, if any.
     pub constraints: Option<&'data str>,
     /// Whether successful results must be signed before import.
@@ -247,7 +254,7 @@ impl CancelMode {
         }
     }
 
-    fn parse(value: &str) -> Result<Self, BuildError> {
+    pub(super) fn parse(value: &str) -> Result<Self, BuildError> {
         match value {
             "kill" => Ok(Self::Kill),
             "discard" => Ok(Self::Discard),
@@ -278,6 +285,15 @@ pub enum CancelOutcome {
         /// Whether the request changed and a notification was queued.
         changed: bool,
     },
+}
+
+/// The current runnable attempt selected by package cancellation and its outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackageCancel {
+    /// Attempt observed under the job row lock.
+    pub job: JobAttempt,
+    /// Whether cancellation was immediate or requested from a worker.
+    pub outcome: CancelOutcome,
 }
 
 /// Lease deadline and any cancellation the dispatcher must forward to the worker.
@@ -333,6 +349,7 @@ pub enum FailureStage<'epoch> {
 
 /// A committed result held under the shard importer's transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BuildImport {
     /// Attempt to fence when finishing the import.
     pub job: JobAttempt,
@@ -346,6 +363,10 @@ pub struct BuildImport {
     pub srcmd5: SrcMd5,
     /// Separate verification checksum recorded at scheduling, if provided.
     pub verifymd5: Option<SrcMd5>,
+    /// Dependency metadata recorded when the job was scheduled, absent for older jobs.
+    pub meta: Option<String>,
+    /// Checksum of `meta` as computed by [`meta_md5`], absent for older jobs.
+    pub meta_md5: Option<Md5>,
     /// Result after signing, if signing was required.
     pub outcome: BuildOutcome,
     /// Verified staging entries.
@@ -451,6 +472,21 @@ pub trait BuildJobRepository: Sync {
         scores: &[(JobId, f64)],
     ) -> impl Future<Output = Result<(), BuildError>> + Send;
 
+    /// Updates changed scores on unlocked jobs still scheduled on the epoch's architecture.
+    ///
+    /// Returns the number of updated jobs. Missing, busy, and ineligible jobs are skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::Fenced`] for a stale epoch, [`BuildError::InvalidInput`] for
+    /// duplicate or nonpositive IDs or nonfinite scores, or a database error.
+    fn refresh_dispatch_scores(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        epoch: &SchedulerEpoch,
+        scores: &[(JobId, f64)],
+    ) -> impl Future<Output = Result<u64, BuildError>> + Send;
+
     /// Cancels an unleased job or requests cancellation from the worker holding the lease.
     fn cancel(
         &self,
@@ -459,6 +495,25 @@ pub trait BuildJobRepository: Sync {
         job: JobAttempt,
         mode: CancelMode,
     ) -> impl Future<Output = Result<CancelOutcome, BuildError>> + Send;
+
+    /// Cancels the package's current scheduled, dispatched, or building attempt, if any.
+    ///
+    /// Use a `READ COMMITTED` transaction so the row lock can observe a concurrent assignment's
+    /// new attempt. At `REPEATABLE READ` a concurrent row change may cause a serialization error.
+    /// Use [`Self::cancel`] for attempts already awaiting signing or import.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::Fenced`] for a stale epoch or mismatched architecture, or an
+    /// error if locking the job, cancelling it, or recording the cancellation fails.
+    fn cancel_package(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        epoch: &SchedulerEpoch,
+        target: &Target,
+        package: &MultibuildName,
+        mode: CancelMode,
+    ) -> impl Future<Output = Result<Option<PackageCancel>, BuildError>> + Send;
 
     /// Transitions a live dispatched attempt to building.
     fn mark_started(
@@ -654,12 +709,17 @@ impl BuildJobRepository for PgBuildJobs {
         epoch: &SchedulerEpoch,
         job: NewBuildJob<'_>,
     ) -> Result<JobId, BuildError> {
-        epoch.fence(tx, &job.target.arch).await?;
+        epoch.fence_arch(tx, &job.target.arch).await?;
+        if &meta_md5(job.meta) != job.meta_md5 {
+            return Err(BuildError::InvalidInput);
+        }
         let id = sqlx::query_scalar!(
             "INSERT INTO build_jobs
                  (repository_id, arch, package_name, repo_shard_id, job_name, srcmd5,
-                  verifymd5, rev, versrel, bcnt, reason, buildinfo, constraints, sign, epoch, dispatch_score)
-             SELECT r.id, $2, $3, p.repo_shard_id, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
+                  verifymd5, rev, versrel, bcnt, reason, buildinfo, constraints, sign, epoch,
+                  dispatch_score, meta, meta_md5)
+             SELECT r.id, $2, $3, p.repo_shard_id, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+                    $14, $15, $16, $17
              FROM repositories r JOIN projects p ON p.id = r.project_id
              WHERE r.id = $1 AND p.deleted_at IS NULL
              RETURNING id",
@@ -678,6 +738,8 @@ impl BuildJobRepository for PgBuildJobs {
             job.sign,
             epoch.epoch,
             job.dispatch_score,
+            job.meta,
+            job.meta_md5.as_str(),
         )
         .fetch_optional(&mut **tx)
         .await
@@ -693,7 +755,7 @@ impl BuildJobRepository for PgBuildJobs {
         epoch: &SchedulerEpoch,
         scores: &[(JobId, f64)],
     ) -> Result<(), BuildError> {
-        epoch.fence(tx, &epoch.arch).await?;
+        epoch.fence(tx).await?;
         if scores.is_empty() {
             return Ok(());
         }
@@ -729,6 +791,46 @@ impl BuildJobRepository for PgBuildJobs {
         eligible.then_some(()).ok_or(BuildError::InvalidTransition)
     }
 
+    async fn refresh_dispatch_scores(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        epoch: &SchedulerEpoch,
+        scores: &[(JobId, f64)],
+    ) -> Result<u64, BuildError> {
+        epoch.fence(tx).await?;
+        if scores.is_empty() {
+            return Ok(0);
+        }
+        let mut seen = HashSet::with_capacity(scores.len());
+        let mut ids = Vec::with_capacity(scores.len());
+        let mut values = Vec::with_capacity(scores.len());
+        for &(id, score) in scores {
+            if id.get() <= 0 || !score.is_finite() || !seen.insert(id) {
+                return Err(BuildError::InvalidInput);
+            }
+            ids.push(id.get());
+            values.push(score);
+        }
+        let updated = sqlx::query!(
+            "WITH locked AS MATERIALIZED (
+                 SELECT id FROM build_jobs
+                 WHERE id = ANY($1::bigint[]) AND arch = $3 AND state = 'scheduled'
+                 ORDER BY id FOR UPDATE SKIP LOCKED
+             )
+             UPDATE build_jobs j SET dispatch_score = scores.score, updated_at = clock_timestamp()
+             FROM locked JOIN unnest($1::bigint[], $2::double precision[]) AS scores(id, score)
+                 ON scores.id = locked.id
+             WHERE j.id = locked.id AND j.dispatch_score IS DISTINCT FROM scores.score",
+            &ids,
+            &values,
+            epoch.arch.as_str(),
+        )
+        .execute(&mut **tx)
+        .await
+        .map_err(job_write)?;
+        Ok(updated.rows_affected())
+    }
+
     async fn cancel(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -736,7 +838,7 @@ impl BuildJobRepository for PgBuildJobs {
         job: JobAttempt,
         mode: CancelMode,
     ) -> Result<CancelOutcome, BuildError> {
-        epoch.fence(tx, &epoch.arch).await?;
+        epoch.fence(tx).await?;
         let (id, attempt) = job.db()?;
         let row = sqlx::query!(
             "SELECT state, cancel_mode FROM build_jobs
@@ -748,62 +850,49 @@ impl BuildJobRepository for PgBuildJobs {
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(BuildError::Fenced)?;
-        let state = BuildJobState::parse(&row.state)?;
-        match state {
-            BuildJobState::Dispatched | BuildJobState::Building => {
-                if let Some(current) = row.cancel_mode.as_deref() {
-                    let current = CancelMode::parse(current)?;
-                    if current.stronger(mode) == current {
-                        return Ok(CancelOutcome::Requested {
-                            mode: current,
-                            changed: false,
-                        });
-                    }
-                }
-                sqlx::query!(
-                    "UPDATE build_jobs SET cancel_mode = $2,
-                         cancel_requested_at = coalesce(cancel_requested_at, clock_timestamp()),
-                         updated_at = clock_timestamp()
-                     WHERE id = $1",
-                    id,
-                    mode.as_str(),
-                )
-                .execute(&mut **tx)
-                .await
-                .map_err(job_write)?;
-                wakeup::notify(tx, Topic::Dispatch, &format!("cancel:{id}")).await?;
-                Ok(CancelOutcome::Requested {
-                    mode,
-                    changed: true,
-                })
-            }
-            BuildJobState::Scheduled | BuildJobState::Signing | BuildJobState::Finished => {
-                sqlx::query!(
-                    "UPDATE build_jobs SET state = 'cancelled', result = NULL,
-                         cancel_mode = $2, cancel_requested_at = clock_timestamp(),
-                         finished_at = coalesce(finished_at, clock_timestamp()),
-                         updated_at = clock_timestamp() WHERE id = $1",
-                    id,
-                    mode.as_str(),
-                )
-                .execute(&mut **tx)
-                .await
-                .map_err(job_write)?;
-                if state == BuildJobState::Signing {
-                    sqlx::query!(
-                        "UPDATE sign_tasks SET state = 'cancelled',
-                             finished_at = clock_timestamp(), updated_at = clock_timestamp()
-                         WHERE job_id = $1 AND job_attempt = $2 AND state = 'pending'",
-                        id,
-                        attempt,
-                    )
-                    .execute(&mut **tx)
-                    .await?;
-                }
-                Ok(CancelOutcome::Cancelled)
-            }
-            _ => Err(BuildError::InvalidTransition),
-        }
+        cancel_locked(
+            tx,
+            (id, attempt),
+            &row.state,
+            row.cancel_mode.as_deref(),
+            mode,
+        )
+        .await
+    }
+
+    async fn cancel_package(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        epoch: &SchedulerEpoch,
+        target: &Target,
+        package: &MultibuildName,
+        mode: CancelMode,
+    ) -> Result<Option<PackageCancel>, BuildError> {
+        epoch.fence_arch(tx, &target.arch).await?;
+        let row = sqlx::query!(
+            "SELECT id, attempt, state, cancel_mode FROM build_jobs
+             WHERE repository_id = $1 AND arch = $2 AND package_name = $3
+                 AND state IN ('scheduled', 'dispatched', 'building')
+             FOR UPDATE",
+            target.repository_id,
+            target.arch.as_str(),
+            package.as_str(),
+        )
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let job = from_db_attempt(row.id, row.attempt)?;
+        let outcome = cancel_locked(
+            tx,
+            (row.id, row.attempt),
+            &row.state,
+            row.cancel_mode.as_deref(),
+            mode,
+        )
+        .await?;
+        Ok(Some(PackageCancel { job, outcome }))
     }
 
     async fn mark_started(
@@ -1026,6 +1115,8 @@ impl BuildJobRepository for PgBuildJobs {
         .ok_or(BuildError::Fenced)?;
         if row.state == "scheduled" {
             notify_job(tx, &row.arch, attempt >= row.max_attempts).await?;
+        } else {
+            emit_cancelled(tx, &[(id, attempt)]).await?;
         }
         Ok(())
     }
@@ -1038,7 +1129,7 @@ impl BuildJobRepository for PgBuildJobs {
     ) -> Result<Vec<BuildImport>, BuildError> {
         let rows = sqlx::query!(
             r#"SELECT j.id, j.attempt, j.repository_id, j.arch, j.package_name, j.job_name,
-                   j.srcmd5, j.verifymd5,
+                   j.srcmd5, j.verifymd5, j.meta, j.meta_md5,
                    j.result AS "result!", j.manifest AS "manifest!: Json<Vec<ResultFile>>"
                FROM repositories r JOIN build_jobs j ON j.repository_id = r.id
                WHERE j.repo_shard_id = $1 AND j.state = 'finished'
@@ -1060,6 +1151,8 @@ impl BuildJobRepository for PgBuildJobs {
                     job_name: row.job_name,
                     srcmd5: row.srcmd5.try_into()?,
                     verifymd5: row.verifymd5.map(SrcMd5::try_from).transpose()?,
+                    meta: row.meta,
+                    meta_md5: row.meta_md5.map(Md5::try_from).transpose()?,
                     outcome: row.result.into(),
                     manifest: row.manifest.0,
                 })
@@ -1105,7 +1198,7 @@ impl BuildJobRepository for PgBuildJobs {
         let (id, attempt) = job.db()?;
         match stage {
             FailureStage::Scheduling(epoch) => {
-                epoch.fence(tx, &epoch.arch).await?;
+                epoch.fence(tx).await?;
                 fail_job(
                     tx,
                     id,
@@ -1153,6 +1246,112 @@ impl BuildJobRepository for PgBuildJobs {
         .await?;
         Ok(deleted.rows_affected())
     }
+}
+
+async fn cancel_locked(
+    tx: &mut PgTransaction<'_>,
+    job: (i64, i32),
+    state: &str,
+    cancel_mode: Option<&str>,
+    mode: CancelMode,
+) -> Result<CancelOutcome, BuildError> {
+    let (id, attempt) = job;
+    let state = BuildJobState::parse(state)?;
+    match state {
+        BuildJobState::Dispatched | BuildJobState::Building => {
+            if let Some(current) = cancel_mode {
+                let current = CancelMode::parse(current)?;
+                if current.stronger(mode) == current {
+                    return Ok(CancelOutcome::Requested {
+                        mode: current,
+                        changed: false,
+                    });
+                }
+            }
+            sqlx::query!(
+                "UPDATE build_jobs SET cancel_mode = $2,
+                     cancel_requested_at = coalesce(cancel_requested_at, clock_timestamp()),
+                     updated_at = clock_timestamp()
+                 WHERE id = $1",
+                id,
+                mode.as_str(),
+            )
+            .execute(&mut **tx)
+            .await
+            .map_err(job_write)?;
+            wakeup::notify(tx, Topic::Dispatch, &format!("cancel:{id}")).await?;
+            Ok(CancelOutcome::Requested {
+                mode,
+                changed: true,
+            })
+        }
+        BuildJobState::Scheduled | BuildJobState::Signing | BuildJobState::Finished => {
+            sqlx::query!(
+                "UPDATE build_jobs SET state = 'cancelled', result = NULL,
+                     cancel_mode = $2, cancel_requested_at = clock_timestamp(),
+                     finished_at = coalesce(finished_at, clock_timestamp()),
+                     updated_at = clock_timestamp() WHERE id = $1",
+                id,
+                mode.as_str(),
+            )
+            .execute(&mut **tx)
+            .await
+            .map_err(job_write)?;
+            if state == BuildJobState::Signing {
+                sqlx::query!(
+                    "UPDATE sign_tasks SET state = 'cancelled',
+                         finished_at = clock_timestamp(), updated_at = clock_timestamp()
+                     WHERE job_id = $1 AND job_attempt = $2 AND state = 'pending'",
+                    id,
+                    attempt,
+                )
+                .execute(&mut **tx)
+                .await?;
+            }
+            emit_cancelled(tx, &[job]).await?;
+            Ok(CancelOutcome::Cancelled)
+        }
+        _ => Err(BuildError::InvalidTransition),
+    }
+}
+
+async fn emit_cancelled(tx: &mut PgTransaction<'_>, jobs: &[(i64, i32)]) -> Result<(), BuildError> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let (ids, attempts): (Vec<_>, Vec<_>) = jobs.iter().copied().unzip();
+    let rows = sqlx::query!(
+        "SELECT j.id, j.attempt, p.name AS project, r.name AS repository, j.arch, j.package_name
+         FROM unnest($1::bigint[], $2::integer[]) AS cancelled(id, attempt)
+         JOIN build_jobs j ON j.id = cancelled.id AND j.attempt = cancelled.attempt
+         JOIN repositories r ON r.id = j.repository_id
+         JOIN projects p ON p.id = r.project_id
+         ORDER BY j.id",
+        &ids,
+        &attempts,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    for row in rows {
+        let job = from_db_attempt(row.id, row.attempt)?;
+        let target = Prpa::new(
+            row.project.try_into()?,
+            row.repository.try_into()?,
+            row.arch.try_into()?,
+        );
+        let event =
+            BuildCancelledV1::new(target, row.package_name.try_into()?, job.id, job.attempt);
+        events::append(
+            tx,
+            &NewEvent {
+                kind: BuildCancelledV1::TYPE,
+                version: BuildCancelledV1::VERSION as i16,
+                payload: &serde_json::to_value(event)?,
+            },
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn fail_job(
@@ -1434,10 +1633,13 @@ impl PgBuildJobQueue {
         .await
         .map_err(job_write)?;
         let mut hints = HashSet::new();
+        let mut cancelled = Vec::new();
         for row in &rows {
             let state = BuildJobState::parse(&row.state)?;
             if state == BuildJobState::Scheduled {
                 hints.insert((&row.arch, row.attempt >= row.max_attempts));
+            } else {
+                cancelled.push((row.id, row.attempt));
             }
             if let Some(output) = &mut output {
                 output.push(Reaped {
@@ -1449,6 +1651,7 @@ impl PgBuildJobQueue {
         for (arch, exhausted) in hints {
             notify_job(&mut tx, arch, exhausted).await?;
         }
+        emit_cancelled(&mut tx, &cancelled).await?;
         tx.commit().await?;
         Ok(rows.len() as u64)
     }
@@ -1554,7 +1757,7 @@ async fn notify_shard(
     Ok(())
 }
 
-fn from_db_attempt(id: i64, attempt: i32) -> Result<JobAttempt, BuildError> {
+pub(super) fn from_db_attempt(id: i64, attempt: i32) -> Result<JobAttempt, BuildError> {
     let attempt = u32::try_from(attempt).map_err(|_| BuildError::Fenced)?;
     Ok(JobAttempt {
         id: JobId::new(id),
@@ -1599,6 +1802,7 @@ fn job_write(error: sqlx::Error) -> BuildError {
             "build_jobs_arch_fkey"
             | "build_jobs_bcnt_check"
             | "build_jobs_score_check"
+            | "build_jobs_meta_check"
             | "build_jobs_attempt_limit_check"
             | "build_jobs_badhosts_check",
         ) => BuildError::InvalidInput,

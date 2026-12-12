@@ -379,6 +379,8 @@ impl Fixture {
                     srcmd5: &"0123456789abcdef0123456789abcdef"
                         .parse()
                         .expect("source checksum"),
+                    meta: "",
+                    meta_md5: &obsr_db::build::meta::meta_md5(""),
                     verifymd5: None,
                     rev: None,
                     versrel: "1-1",

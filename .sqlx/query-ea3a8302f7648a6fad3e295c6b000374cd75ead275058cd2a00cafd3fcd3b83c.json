@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH locked AS MATERIALIZED (\n                 SELECT id FROM build_jobs\n                 WHERE id = ANY($1::bigint[]) AND arch = $3 AND state = 'scheduled'\n                 ORDER BY id FOR UPDATE SKIP LOCKED\n             )\n             UPDATE build_jobs j SET dispatch_score = scores.score, updated_at = clock_timestamp()\n             FROM locked JOIN unnest($1::bigint[], $2::double precision[]) AS scores(id, score)\n                 ON scores.id = locked.id\n             WHERE j.id = locked.id AND j.dispatch_score IS DISTINCT FROM scores.score",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "Float8Array",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ea3a8302f7648a6fad3e295c6b000374cd75ead275058cd2a00cafd3fcd3b83c"
+}

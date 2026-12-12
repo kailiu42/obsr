@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH locked AS MATERIALIZED (\n                 SELECT repository_id FROM prpa_state\n                 WHERE repository_id = ANY($1::bigint[]) AND arch = $2 AND NOT dirty\n                 ORDER BY repository_id FOR UPDATE\n             )\n             UPDATE prpa_state s SET dirty = true, updated_at = clock_timestamp()\n             FROM locked WHERE s.repository_id = locked.repository_id AND s.arch = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "81389438c85c636799788108b260cfd0f4c671ac8f251f8a80abd6b153a8614c"
+}

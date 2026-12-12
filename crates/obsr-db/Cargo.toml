@@ -13,6 +13,7 @@ testing = ["dep:rcgen", "dep:tempfile", "dep:testcontainers-modules", "dep:url"]
 
 [dependencies]
 futures-util.workspace = true
+md-5.workspace = true
 metrics.workspace = true
 obsr-config.workspace = true
 obsr-model.workspace = true
