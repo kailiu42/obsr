@@ -1,10 +1,11 @@
 # OBSR service images
 
 Build from the repository root with a running Docker daemon and Buildx, or
-with Podman using Buildah 1.38 or newer. Cold builds need registry and package repository access (Docker
-Hub, SUSE, Rust, and, for `webui`, npm). Node.js 24 and pnpm 12.29.0 are
-installed inside the asset build stage; no host Node.js, pnpm, or prebuilt
-frontend assets are needed.
+with Podman using Buildah 1.38 or newer. Cold builds need registry and package
+repository access (Docker Hub, SUSE, Rust, plus npm for `webui` and
+openSUSE:Tools for `worker`). Node.js 24 and pnpm 12.29.0 are installed inside
+the asset build stage; no host Node.js, pnpm, or prebuilt frontend assets
+are needed.
 
 ```sh
 tag=dev-$(git rev-parse --short=12 HEAD)
@@ -18,6 +19,15 @@ done
 podman build -f deploy/container/Containerfile --target admin \
   -t "localhost/obsr-admin:$tag" .
 deploy/container/smoke.sh podman "localhost/obsr-admin:$tag" obsr-admin
+```
+
+Build and smoke-test the worker separately; it is not part of the GHCR
+publication matrix:
+
+```sh
+podman build -f deploy/container/Containerfile --target worker \
+  -t "obsr-worker:$tag" .
+deploy/container/smoke.sh podman "obsr-worker:$tag" obsr-worker
 ```
 
 To load the Docker-built admin image and exercise the migration Job in a
@@ -53,12 +63,18 @@ the same origin; `obsr-webui` only serves static content.
 ## Image contract
 
 - Image names follow their binaries: `obsr-admin`, `obsr-backend`,
-  `obsr-api`, and `obsr-webui`. Entrypoints are `/usr/bin/obsr-<name>` with no
-  default arguments. The migrate hook uses `admin`; backend role templates pass
-  `imageName: backend` to the chart's image helper.
-- Images declare numeric `USER 10001:10001` and contain no setuid files.
+  `obsr-api`, `obsr-webui`, and `obsr-worker`. Entrypoints are
+  `/usr/bin/obsr-<name>` with no default arguments. The migrate hook uses
+  `admin`; backend role templates pass `imageName: backend` to the chart's
+  image helper.
+- The `admin`, `backend`, `api`, and `webui` images declare numeric
+  `USER 10001:10001` and contain no setuid files.
   They support a read-only root filesystem and dropped capabilities. Mount
   an `emptyDir` at `/tmp` in the workload if it requires temporary writes.
+- The **worker is the exception**: it runs as UID 0 on `bci-base`, with
+  signature-verified, version-pinned obs-build, Podman and QEMU with KVM
+  support. Its Podman storage uses `vfs` for nested containers. Run builds
+  only on isolated nodes with the [worker chart settings](../helm/obsr/README.md#build-workers).
 - The chart mounts configuration at `/etc/obsr/<component>.yaml`,
   credentials at `/etc/obsr/secrets/<name>/<key>`, and CA bundles at
   `/etc/obsr/ca/ca.crt` where required. None are baked into the image.

@@ -166,6 +166,7 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" dev --values "$chart_dir/../../kind/values-dev.yaml"
   render_case "$version" "$render_dir" dev-storage --values "$chart_dir/../../kind/values-dev.yaml" \
     --values "$chart_dir/../../kind/values-storage.yaml"
+  render_case "$version" "$render_dir" dev-worker --values "$chart_dir/../../kind/values-worker.yaml"
 
   if [[ -n ${OBSR_ADMIN_BIN:-} ]]; then
     printf '\n==> Validate migration and API configuration (Kubernetes %s)\n' "$version"

@@ -1,0 +1,21 @@
+[Unit]
+Description=OBSR build worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=root
+StateDirectory=obsr-worker
+CacheDirectory=obsr-worker
+ExecStartPre=/usr/bin/obsr-worker config validate --config /etc/obsr/worker.yaml
+ExecStart=/usr/bin/obsr-worker run --config /etc/obsr/worker.yaml
+Restart=on-failure
+RestartSec=5s
+# Signal the daemon first so it can drain, then reap any remaining children.
+KillMode=mixed
+TimeoutStopSec=12min
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
