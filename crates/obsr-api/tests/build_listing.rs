@@ -47,7 +47,11 @@ async fn walk_visible_targets_and_list_scheduler_flavors() {
             .await
             .assert_status(StatusCode::UNAUTHORIZED);
         let response = api.call(Method::GET, path, Some(BOB), "").await;
-        response.assert_api_xml(StatusCode::OK, "directory.xsd");
+        if path == "/build" {
+            response.assert_api_xml(StatusCode::OK, "directory.xsd");
+        } else {
+            response.assert_backend_xml(StatusCode::OK, "directory.xsd");
+        }
         assert!(response.text().contains(&format!("name=\"{expected}\"")));
         assert!(!response.text().contains("Hidden"));
         api.call(Method::GET, &format!("{path}?extra=1"), Some(BOB), "")

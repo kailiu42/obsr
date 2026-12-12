@@ -52,6 +52,25 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn xml_origin_changes_only_the_media_type() {
+        let directory = Directory::default();
+        let rails = response(&directory).expect("render Rails directory");
+        let backend = backend_response(&directory).expect("render backend directory");
+
+        assert_eq!(
+            rails.headers()[CONTENT_TYPE],
+            "application/xml; charset=utf-8"
+        );
+        assert_eq!(backend.headers()[CONTENT_TYPE], "text/xml");
+        assert_eq!(
+            to_bytes(rails.into_body(), 4096).await.expect("Rails body"),
+            to_bytes(backend.into_body(), 4096)
+                .await
+                .expect("backend body")
+        );
+    }
+
+    #[tokio::test]
     async fn only_empty_backend_lists_expand_the_root() {
         let mut directory = Directory {
             name: Some("a&b".into()),

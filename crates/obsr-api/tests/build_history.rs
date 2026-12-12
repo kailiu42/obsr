@@ -48,7 +48,7 @@ async fn get(api: &SourceApi, uri: &str) -> TestResponse {
 }
 
 fn builds(response: &TestResponse) -> BuildHistory {
-    response.assert_api_wire_xml(StatusCode::OK);
+    response.assert_backend_wire_xml(StatusCode::OK);
     let history: BuildHistory = xml::from_str(response.text()).expect("build history");
     let mut schema_history = history.clone();
     // The backend emits duration; the upstream XSD predates the attribute.
@@ -61,7 +61,7 @@ fn builds(response: &TestResponse) -> BuildHistory {
 }
 
 fn jobs(response: &TestResponse) -> JobHistList {
-    response.assert_api_wire_xml(StatusCode::OK);
+    response.assert_backend_wire_xml(StatusCode::OK);
     let list: JobHistList = xml::from_str(response.text()).expect("job history");
     let serialized = xml::to_string(&list).expect("serialize job history");
     assert_eq!(

@@ -30,7 +30,7 @@ use crate::{
     build::access::source_package,
     error::ApiError,
     source::invalid,
-    xml,
+    xml::backend_response,
 };
 
 const DEFAULT_LIMIT: u32 = 100;
@@ -60,7 +60,7 @@ pub(crate) async fn package(
         .rev()
         .map(package_entry)
         .collect::<Result<_, _>>()?;
-    xml::response(&BuildHistory { entries })
+    backend_response(&BuildHistory { entries })
 }
 
 pub(crate) async fn jobs(
@@ -82,7 +82,7 @@ pub(crate) async fn jobs(
         .rev()
         .map(|row| job_entry(row, None))
         .collect::<Result<_, _>>()?;
-    xml::response(&JobHistList { jobs })
+    backend_response(&JobHistList { jobs })
 }
 
 pub(crate) async fn project_jobs(
@@ -133,7 +133,7 @@ pub(crate) async fn project_jobs(
         .skip(skip)
         .map(|(row, repo, arch)| job_entry(row, Some((repo, arch))))
         .collect::<Result<_, _>>()?;
-    xml::response(&JobHistList { jobs })
+    backend_response(&JobHistList { jobs })
 }
 
 async fn configured_target(conn: &mut PgConnection, prpa: &Prpa) -> Result<Target, ApiError> {

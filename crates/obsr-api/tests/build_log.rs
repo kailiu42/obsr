@@ -89,7 +89,7 @@ fn assert_summary(response: &TestResponse, expected: &str) {
 }
 
 fn assert_entry(response: &TestResponse, size: u64) {
-    response.assert_api_xml(StatusCode::OK, "directory.xsd");
+    response.assert_backend_xml(StatusCode::OK, "directory.xsd");
     let directory: Directory = xml::from_str(response.text()).expect("log entry directory");
     let [DirectoryItem::Entry(entry)] = directory.items.as_slice() else {
         panic!("expected a single log entry: {:?}", directory.items);

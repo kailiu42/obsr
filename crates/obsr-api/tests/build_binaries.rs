@@ -145,7 +145,7 @@ async fn lists_flavor_artifacts_and_repository_aliases_and_downloads_ranges() {
 
     for (path, expected_name) in [(PACKAGE, "app-1-1.x86_64.rpm"), (REPOSITORY, "app.deb")] {
         let response = api.call(Method::GET, path, Some(BOB), "").await;
-        response.assert_api_wire_xml(StatusCode::OK);
+        response.assert_backend_wire_xml(StatusCode::OK);
         let binarylist: BinaryList = xml::from_str(response.text()).expect("binarylist XML");
         assert_eq!(binarylist.package, None);
         let [entry] = binarylist.binaries.as_slice() else {
@@ -212,22 +212,13 @@ async fn binary_lists_do_not_require_download_permission_and_reject_unsupported_
         );
     }
     for package in ["app", "_repository"] {
-        api.call(
-            Method::GET,
-            &format!("{RESTRICTED}/{package}"),
-            Some(BOB),
-            "",
-        )
-        .await
-        .assert_api_wire_xml(StatusCode::OK);
-        api.call(
-            Method::GET,
-            &format!("{RESTRICTED}/{package}/x.rpm"),
-            Some(BOB),
-            "",
-        )
-        .await
-        .assert_error(StatusCode::FORBIDDEN, "download_binary_no_permission");
+        let path = format!("{RESTRICTED}/{package}");
+        let response = api.call(Method::GET, &path, Some(BOB), "").await;
+        response.assert_backend_wire_xml(StatusCode::OK);
+        assert_eq!(response.text(), "<binarylist/>\n", "{path}");
+        api.call(Method::GET, &format!("{path}/x.rpm"), Some(BOB), "")
+            .await
+            .assert_error(StatusCode::FORBIDDEN, "download_binary_no_permission");
     }
     for (path, code) in [
         (

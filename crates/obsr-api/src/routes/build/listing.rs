@@ -8,7 +8,10 @@ use obsr_backend::ResultQuery;
 use obsr_db::source::Visibility;
 use obsr_model::{
     types::{Arch, ProjectName, RepoName},
-    xml::result::ResultEntry,
+    xml::{
+        directory::{Directory, DirectoryItem},
+        result::ResultEntry,
+    },
 };
 
 use super::query::Query;
@@ -19,10 +22,11 @@ use crate::{
     error::ApiError,
     routes::projects::{directory, entry},
     source::{self, invalid},
+    xml::backend_response,
 };
 
-fn names<T: Into<String>>(items: impl Iterator<Item = T>) -> Result<Response, ApiError> {
-    directory(items.map(|item| entry(item.into(), None)).collect(), false)
+fn entries<T: Into<String>>(names: impl Iterator<Item = T>) -> Vec<DirectoryItem> {
+    names.map(|name| entry(name.into(), None)).collect()
 }
 
 pub(super) async fn projects(
@@ -32,7 +36,10 @@ pub(super) async fn projects(
 ) -> Result<Response, ApiError> {
     Query::parse(raw.as_deref(), &[], &[], &[])?;
     let projects = source::projects(&state, &subject, Visibility::Live).await?;
-    names(projects.into_iter().map(|project| project.name))
+    directory(
+        entries(projects.into_iter().map(|project| project.name)),
+        false,
+    )
 }
 
 pub(super) async fn repositories(
@@ -45,7 +52,10 @@ pub(super) async fn repositories(
     state.authz.project(&subject, &project).await?;
     Query::parse(raw.as_deref(), &[], &[], &[])?;
     let meta = state.sources.project_meta(&project).await?;
-    names(meta.children.repositories.into_iter().map(|repo| repo.name))
+    backend_response(&Directory {
+        items: entries(meta.children.repositories.into_iter().map(|repo| repo.name)),
+        ..Directory::default()
+    })
 }
 
 pub(super) async fn architectures(
@@ -70,7 +80,10 @@ pub(super) async fn architectures(
                 format!("unknown repository '{repository}'"),
             )
         })?;
-    names(repo.architectures.into_iter())
+    backend_response(&Directory {
+        items: entries(repo.architectures.into_iter()),
+        ..Directory::default()
+    })
 }
 
 pub(super) async fn packages(
@@ -91,8 +104,11 @@ pub(super) async fn packages(
         .into_iter()
         .next()
         .ok_or_else(ApiError::missing)?;
-    names(target.entries.into_iter().filter_map(|entry| match entry {
-        ResultEntry::Status(status) => status.package,
-        _ => None,
-    }))
+    backend_response(&Directory {
+        items: entries(target.entries.into_iter().filter_map(|entry| match entry {
+            ResultEntry::Status(status) => status.package,
+            _ => None,
+        })),
+        ..Directory::default()
+    })
 }

@@ -122,7 +122,7 @@ async fn response(api: &SourceApi, suffix: &str) -> TestResponse {
 
 async fn result(api: &SourceApi, suffix: &str) -> ResultList {
     let response = response(api, suffix).await;
-    response.assert_api_xml(StatusCode::OK, "buildresult.rng");
+    response.assert_backend_xml(StatusCode::OK, "buildresult.rng");
     xml::from_str(response.text()).expect("OBS result list")
 }
 
