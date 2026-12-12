@@ -20,7 +20,25 @@ env:
   SQLX_OFFLINE: 'true'
 
 jobs:
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    outputs:
+      helm: ${{ steps.plan.outputs.helm }}
+      proto: ${{ steps.plan.outputs.proto }}
+      kani: ${{ steps.plan.outputs.kani }}
+      fuzz: ${{ steps.plan.outputs.fuzz }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/ci-changes
+        id: plan
+
   helm:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.helm == 'true') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -77,6 +95,8 @@ jobs:
       - run: cargo run -p obsr-compat-qa --locked -- check-recordings
 
   kani:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.kani == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -113,6 +133,8 @@ jobs:
             -Z unstable-options --harness-timeout 120s
 
   fuzz-smoke:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.fuzz == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -193,6 +215,8 @@ jobs:
       - run: cargo xtask check-arch
 
   proto:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.proto == 'true') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -280,12 +304,12 @@ jobs:
       - run: cargo install sqlx-cli --version 0.9.1 --locked --no-default-features --features postgres,rustls
       - run: cargo run --locked -p obsr-admin -- migrate
         env:
-          OBSR__DATABASE__URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/obsr
+          OBSR__DATABASE__URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/obsr
           OBSR__DATABASE__SSL_MODE: disable
       - run: cargo sqlx prepare --workspace --check -- --all-targets --all-features --locked
         env:
           SQLX_OFFLINE: 'false'
-          DATABASE_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/obsr?sslmode=disable
+          DATABASE_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/obsr?sslmode=disable
 
   webui:
     runs-on: ubuntu-24.04

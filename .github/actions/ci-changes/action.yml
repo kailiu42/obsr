@@ -1,0 +1,63 @@
+name: Select checks for changed paths
+description: Plan optional CI checks from the pull request merge diff.
+
+outputs:
+  images:
+    description: JSON array of image smoke targets
+    value: ${{ steps.plan.outputs.images }}
+  helm:
+    description: Whether to verify the Helm chart
+    value: ${{ steps.plan.outputs.helm }}
+  proto:
+    description: Whether to verify the protobuf contract
+    value: ${{ steps.plan.outputs.proto }}
+  kani:
+    description: Whether to run Kani verification
+    value: ${{ steps.plan.outputs.kani }}
+  fuzz:
+    description: Whether to run fuzz smoke verification
+    value: ${{ steps.plan.outputs.fuzz }}
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: rustup toolchain install
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        shared-key: ci-changes
+    - name: Plan checks
+      id: plan
+      shell: bash
+      run: |
+        set -euo pipefail
+        gates='["helm","proto","kani","fuzz"]'
+        targets='["admin","backend","api","webui"]'
+        plan=$(git diff --name-only --no-renames -z HEAD^1 HEAD -- | cargo xtask ci-changes \
+          | jq -ces --argjson gates "$gates" --argjson targets "$targets" '
+              def valid:
+                . as $plan
+                | type == "object" and .schema == 1
+                  and (.images | type == "array" and (. - $targets | length == 0)
+                    and length == (unique | length))
+                  and all($gates[]; ($plan[.] | type) == "boolean")
+                  and (.reasons | type == "object" and all(.[]; type == "string" and length > 0))
+                  and ((.reasons | keys) == ([$gates[] | select($plan[.])] + .images | sort));
+              if length == 1 and (.[0] | valid) then .[0]
+              else error("ci-changes must emit one valid schema-1 plan")
+              end')
+
+        # Keep filenames on single ASCII JSON lines inside a Markdown code block.
+        {
+          printf '### CI change selection\n\n```json\n'
+          jq -cae --argjson gates "$gates" --argjson targets "$targets" '
+            .reasons | ($gates[], $targets[]) as $key
+            | {check: $key, run: has($key), path: .[$key]}
+          ' <<< "$plan"
+          printf '```\n'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        jq -er --argjson gates "$gates" '
+          "images=\(.images | tojson)",
+          (. as $plan | $gates[] | "\(.)=\($plan[.])")
+        ' <<< "$plan" >> "$GITHUB_OUTPUT"

@@ -65,7 +65,7 @@ Dependabot (account ID `49699333`) as the PR opener and the commit has the
 exact author email `49699333+dependabot[bot]@users.noreply.github.com` and
 committer email `noreply@github.com`. Human commits in bot PRs still need
 their own matching sign-offs. Kai manually rebase-merges bot PRs after the
-required checks and the Images smoke check pass.
+required checks pass and, when triggered, the Images smoke checks pass.
 
 For changes under `deploy/`, install Python 3 with PyYAML and `jq`, then run:
 
@@ -87,6 +87,44 @@ For protobuf changes, use Buf 1.76.0 and run `buf lint crates/obsr-proto` and
 against the base commit. Follow the
 [worker protocol versioning rules](crates/obsr-proto/proto/obsr/worker/v1/README.md)
 when evolving an existing schema.
+
+## CI path conditions
+
+On PRs, the CI and Images workflows use `cargo xtask ci-changes` to select
+jobs and image smoke targets. The `changes` job summary shows the selection
+and the first matching path for each selected job or target. The eight
+required checks (`fmt`, `clippy`, `test`, `arch`, `deny`, `dco`,
+`sqlx-offline`, and `webui`) do not depend on `changes`.
+
+Paths in the table are relative to the repository root. A crate's
+dependency closure includes the crate itself and its transitive workspace
+dependencies through normal and build dependencies. Kani also follows
+dev dependencies of the crates listed in `verify-plan.kani.pr`.
+
+| Runs | Changed inputs |
+| --- | --- |
+| All conditional jobs and all image targets | Root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/**`, `xtask/**`, `.github/actions/ci-changes/**`, or any path under `crates/` that no longer maps to a workspace member |
+| All image targets | Any member's `Cargo.toml`, `.sqlx/**`, `deploy/container/**`, `.dockerignore`, `LICENSE`, `.github/actions/build-image/**`, or `.github/workflows/images.yml` |
+| A specific image target | Its package's dependency closure: `admin` → `obsr-admin`, `backend` → `obsr-backend-server`, `api` → `obsr-api`, `webui` → `obsr-webui`. Changes to `webui/**` select `webui` only. |
+| `helm` | `deploy/helm/**`, `deploy/kind/**`, `deploy/container/*.sh`, or the `obsr-admin` dependency closure |
+| `proto` | `crates/obsr-proto/**` |
+| `kani` | Dependency closures of the crates in `verify-plan.kani.pr`, or `.github/actions/setup-kani/**` |
+| `fuzz-smoke` | Dependency closures of the packages in `verify-plan.fuzz`; changes under a crate's `fuzz/` count as changes to that crate |
+| `kani` and `fuzz-smoke` | `architecture.toml`, `.github/verify-tools.env`, or `.github/scripts/verify-plan.jq` |
+| `helm`, `proto`, `kani`, and `fuzz-smoke` | `.github/workflows/ci.yml` |
+
+The filters fail open: if `changes` fails or is skipped, eligible jobs run
+without path filtering. CI runs all four conditional jobs on pushes to
+`main`, nightly runs, and manual runs. Manual Images runs smoke-test all
+four targets; pushes to `main` build and smoke-test all targets as part of
+publication instead.
+
+To preview the selection locally, pass NUL-separated paths from the
+repository root:
+
+```sh
+printf '%s\0' crates/obsr-proto/src/lib.rs | cargo xtask ci-changes
+```
 
 ## Verification (RFC-0002)
 

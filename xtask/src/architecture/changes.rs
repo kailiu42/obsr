@@ -1,0 +1,141 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use anyhow::{Context, Result, ensure};
+
+use super::{Plan, Workspace};
+use crate::ci_changes::ChangePlan;
+
+const IMAGE_TARGETS: [(&str, &str); 4] = [
+    ("admin", "obsr-admin"),
+    ("backend", "obsr-backend-server"),
+    ("api", "obsr-api"),
+    ("webui", "obsr-webui"),
+];
+
+// Include optional and target-specific edges conservatively. Dev dependencies
+// are inputs only for a root tested directly, never for its dependencies.
+fn closure<'a, 'r>(
+    workspace: &'a Workspace,
+    roots: impl IntoIterator<Item = &'r str>,
+    root_dev: bool,
+) -> Result<BTreeSet<&'a str>> {
+    let mut seen = BTreeSet::new();
+    let mut pending = Vec::new();
+    for root in roots {
+        let (name, _) = workspace
+            .crates
+            .get_key_value(root)
+            .with_context(|| format!("unknown CI package {root}"))?;
+        if seen.insert(name.as_str()) {
+            pending.push((name.as_str(), root_dev));
+        }
+    }
+    while let Some((name, dev)) = pending.pop() {
+        for edge in &workspace.crates[name].dependencies {
+            let dep = edge.package.as_str();
+            if (dev || edge.kind != "dev") && workspace.crates.contains_key(dep) && seen.insert(dep)
+            {
+                pending.push((dep, false));
+            }
+        }
+    }
+    Ok(seen)
+}
+
+pub(super) fn select<'a>(
+    workspace: &Workspace,
+    plan: &Plan,
+    input: &'a str,
+) -> Result<ChangePlan<'a>> {
+    ensure!(!input.is_empty(), "empty change list");
+    let mut members = BTreeMap::new();
+    for (name, info) in &workspace.crates {
+        members.insert(info.dir.strip_prefix(&workspace.root)?, name.as_str());
+    }
+    let mut images = BTreeMap::new();
+    for (target, package) in IMAGE_TARGETS {
+        images.insert(target, closure(workspace, [package], false)?);
+    }
+    let kani = closure(workspace, plan.kani.pr.iter().map(String::as_str), true)?;
+    let fuzz = closure(
+        workspace,
+        plan.fuzz.iter().map(|f| f.package.as_str()),
+        false,
+    )?;
+    let mut reasons = BTreeMap::new();
+    for path in input.split_terminator('\0') {
+        ensure!(
+            path.split('/').all(|part| !matches!(part, "" | "." | "..")),
+            "invalid repository path: {path:?}"
+        );
+        let file = Path::new(path);
+        let member = file.ancestors().find_map(|dir| members.get(dir));
+        let affected =
+            |packages: &BTreeSet<&str>| member.is_some_and(|name| packages.contains(name));
+        let all = matches!(path, "Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml")
+            || path.starts_with(".cargo/")
+            || path.starts_with("xtask/")
+            || path.starts_with(".github/actions/ci-changes/")
+            || (path.starts_with("crates/") && member.is_none());
+        let all_images = all
+            || (file.ends_with("Cargo.toml")
+                && file.parent().is_some_and(|dir| members.contains_key(dir)))
+            || matches!(
+                path,
+                ".dockerignore" | "LICENSE" | ".github/workflows/images.yml"
+            )
+            || path.starts_with(".sqlx/")
+            || path.starts_with("deploy/container/")
+            || path.starts_with(".github/actions/build-image/");
+        for (target, packages) in &images {
+            if all_images
+                || affected(packages)
+                || (*target == "webui" && path.starts_with("webui/"))
+            {
+                reasons.entry(*target).or_insert(path);
+            }
+        }
+        let ci = all || path == ".github/workflows/ci.yml";
+        let verify = ci
+            || matches!(
+                path,
+                "architecture.toml" | ".github/verify-tools.env" | ".github/scripts/verify-plan.jq"
+            );
+        if ci
+            || affected(&images["admin"])
+            || path.starts_with("deploy/helm/")
+            || path.starts_with("deploy/kind/")
+            || path
+                .strip_prefix("deploy/container/")
+                .is_some_and(|file| !file.contains('/') && file.ends_with(".sh"))
+        {
+            reasons.entry("helm").or_insert(path);
+        }
+        if ci || path.starts_with("crates/obsr-proto/") {
+            reasons.entry("proto").or_insert(path);
+        }
+        if verify || affected(&kani) || path.starts_with(".github/actions/setup-kani/") {
+            reasons.entry("kani").or_insert(path);
+        }
+        if verify || affected(&fuzz) {
+            reasons.entry("fuzz").or_insert(path);
+        }
+    }
+
+    Ok(ChangePlan {
+        schema: 1,
+        images: IMAGE_TARGETS
+            .into_iter()
+            .filter_map(|(target, _)| reasons.contains_key(target).then_some(target))
+            .collect(),
+        helm: reasons.contains_key("helm"),
+        proto: reasons.contains_key("proto"),
+        kani: reasons.contains_key("kani"),
+        fuzz: reasons.contains_key("fuzz"),
+        reasons,
+    })
+}
+
+#[cfg(test)]
+mod tests;
