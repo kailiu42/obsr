@@ -27,7 +27,8 @@ use crate::{
     build::{access::source_package, reads},
     error::ApiError,
     routes::files,
-    source::{invalid, xml},
+    source::invalid,
+    xml::backend_response,
 };
 
 #[derive(Deserialize)]
@@ -102,7 +103,7 @@ pub(crate) async fn list(
             })
             .collect()
     };
-    xml(&BinaryList {
+    backend_response(&BinaryList {
         package: None,
         binaries,
     })

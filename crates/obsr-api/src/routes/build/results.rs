@@ -32,8 +32,9 @@ use crate::{
     app::AppState,
     authz::{Denial, Subject},
     build::{BuildReads, access, reads},
-    error::{ApiError, XML_CONTENT_TYPE},
+    error::ApiError,
     source::invalid,
+    xml::BACKEND_XML_CONTENT_TYPE,
 };
 
 const OLDSTATE_WAIT: Duration = Duration::from_secs(55);
@@ -453,6 +454,6 @@ impl Rendered {
     }
 
     fn into_response(self) -> Response {
-        ([(CONTENT_TYPE, XML_CONTENT_TYPE)], self.body).into_response()
+        ([(CONTENT_TYPE, BACKEND_XML_CONTENT_TYPE)], self.body).into_response()
     }
 }

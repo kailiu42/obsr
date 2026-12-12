@@ -10,7 +10,7 @@ use axum::{
 use obsr_backend::{BackendErrorKind, ByteRange, LogEntry, LogSelect};
 use obsr_model::{
     types::{Arch, MultibuildName, ProjectName, Prpa, RepoName},
-    xml::directory::{DirectoryEntry, DirectoryItem},
+    xml::directory::{Directory, DirectoryEntry, DirectoryItem},
 };
 use serde::Deserialize;
 
@@ -23,8 +23,8 @@ use crate::{
         live::{self, Mode, Offsets},
     },
     error::ApiError,
-    routes::projects::directory,
     source::invalid,
+    xml::backend_response,
 };
 
 #[derive(Deserialize)]
@@ -185,15 +185,15 @@ fn log_entry(info: LogEntry) -> Result<Response, ApiError> {
         .last_modified
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |elapsed| elapsed.as_secs());
-    directory(
-        vec![DirectoryItem::Entry(DirectoryEntry {
+    backend_response(&Directory {
+        items: vec![DirectoryItem::Entry(DirectoryEntry {
             name: Some("_log".into()),
             size: Some(info.len),
             mtime: Some(mtime),
             ..DirectoryEntry::default()
         })],
-        false,
-    )
+        ..Directory::default()
+    })
 }
 
 fn text(body: Body, len: Option<u64>) -> Response {

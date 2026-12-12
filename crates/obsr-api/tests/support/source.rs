@@ -31,6 +31,7 @@ pub const ADMIN: &str = "source-admin";
 pub const XML_BODY_LIMIT: usize = 4096;
 
 const API_XML: &str = "application/xml; charset=utf-8";
+// See crates/obsr-compat-qa/recordings/upstream/p1/{build-results,buildinfo}/manifest.json.
 const BACKEND_XML: &str = "text/xml";
 const API_OK: &[u8] = include_bytes!(
     "../../../obsr-compat-qa/recordings/upstream/p1/package-meta/001-create-package.body.xml"
