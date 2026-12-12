@@ -1,4 +1,4 @@
-import type { Schema } from "../src/api/draft";
+import type { Schema } from "../src/api/client";
 import { checkA11y, expect, test } from "./support/mockApi";
 
 test("searches public projects, browses packages and reopens a historical revision", async ({
@@ -84,12 +84,12 @@ test("loads another page of projects and resets the list when visibility changes
     (route) => {
       const params = new URL(route.request().url()).searchParams;
       const all = params.get("all") === "true";
-      const next = params.get("cursor") === "page2";
+      const next = params.get("cursor") === "Factory";
       return route.fulfill({
         json: {
           items: [{ name: next ? "home:alice" : "Factory", title: "" }],
-          next_cursor: all && !next ? "page2" : null,
-        } satisfies Schema["ProjectList"],
+          next_cursor: all && !next ? "Factory" : null,
+        } satisfies Schema["ProjectPage"],
       });
     },
   );

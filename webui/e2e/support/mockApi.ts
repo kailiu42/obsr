@@ -41,10 +41,12 @@ export async function mockProjects(page: Page) {
     switch (resource) {
       case "packages":
         return route.fulfill({ json: packages });
-      case "files":
+      case "files": {
+        const rev = searchParams.get("rev");
         return route.fulfill({
-          json: { ...files, rev: searchParams.get("rev") ?? files.rev },
+          json: rev && rev !== "latest" ? { ...files, rev } : files,
         });
+      }
       case "revisions":
         return route.fulfill({ json: revisions });
       case "events":

@@ -1,6 +1,6 @@
 import { useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
 import { useEffect } from "react";
-import type { Schema } from "../api/draft";
+import type { Schema } from "../api/client";
 import { resultsOptions } from "../api/queries/results";
 import { subscribe } from "../api/sse";
 
@@ -13,7 +13,9 @@ export function useResultsStream(
   const { data, error, isFetching } = useSuspenseQuery(
     resultsOptions(project, pkg, view),
   );
-  const { cursor, rowIndex } = data;
+  const { cursor } = data;
+  // Summary snapshots are replaced wholesale. Matrix patches preserve the index.
+  const snapshot = "rowIndex" in data ? data.rowIndex : data;
 
   useEffect(() => {
     const { queryKey } = resultsOptions(project, pkg, view);
@@ -30,9 +32,18 @@ export function useResultsStream(
       unsubscribe();
     }
 
+    function currentSnapshot() {
+      const current = client.getQueryData(queryKey);
+      if (
+        current &&
+        ("rowIndex" in current ? current.rowIndex : current) === snapshot
+      ) {
+        return current;
+      }
+    }
+
     function refresh() {
-      if (closed || client.getQueryData(queryKey)?.rowIndex !== rowIndex)
-        return;
+      if (closed || !currentSnapshot()) return;
       close();
       void client.invalidateQueries({ queryKey, exact: true });
     }
@@ -53,9 +64,9 @@ export function useResultsStream(
         if (closed) return;
         if (event === "reset") return refresh();
         if (event !== "result" && event !== "target") return;
-        const current = client.getQueryData(queryKey);
-        if (current?.rowIndex !== rowIndex) return;
-        if (view === "summary") {
+        const current = currentSnapshot();
+        if (!current) return;
+        if (!("rowIndex" in current)) {
           clearTimeout(timer);
           timer = setTimeout(refresh, 2_000);
           return;
@@ -70,44 +81,43 @@ export function useResultsStream(
         const target = current.targets[column];
         if (!target) return refresh();
         if ("state" in change) {
-          if (target.state !== change.state) {
+          if (
+            target.state !== change.state ||
+            target.dirty !== change.dirty ||
+            target.details !== change.details
+          ) {
             client.setQueryData(queryKey, {
               ...current,
-              targets: current.targets.with(column, {
-                ...target,
-                state: change.state,
-              }),
+              targets: current.targets.with(column, change),
             });
           }
           return;
         }
 
-        const index = rowIndex.get(change.package);
+        const index = current.rowIndex.get(change.package);
         if (index === undefined) return refresh();
         const row = current.rows[index]!;
-        if (
-          row.codes[column] === change.code &&
-          row.details?.[column] === change.details
-        )
-          return;
+        const sameCode = row.codes[column] === change.code;
+        const sameDetails = (row.details[column] ?? null) === change.details;
+        if (sameCode && sameDetails) return;
         let details = row.details;
-        if (details?.[column] !== change.details) {
+        if (!sameDetails) {
           details = { ...details };
-          if (change.details === undefined) delete details[column];
+          if (change.details === null) delete details[column];
           else details[column] = change.details;
         }
         client.setQueryData(queryKey, {
           ...current,
           rows: current.rows.with(index, {
             ...row,
-            codes: row.codes.with(column, change.code),
+            codes: sameCode ? row.codes : row.codes.with(column, change.code),
             details,
           }),
         });
       },
     });
     return close;
-  }, [client, cursor, pkg, project, rowIndex, view]);
+  }, [client, cursor, pkg, project, snapshot, view]);
 
   if (error && !isFetching) throw error;
   return data;

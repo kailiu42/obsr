@@ -5,5 +5,4 @@ test-results/
 coverage/
 *.tsbuildinfo
 src/api/schema.gen.ts
-src/api/draft.gen.ts
 THIRD-PARTY-NOTICES.txt

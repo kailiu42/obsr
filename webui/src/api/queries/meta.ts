@@ -1,15 +1,18 @@
 import { queryOptions, useMutation } from "@tanstack/react-query";
-import { draftApi, type Schema, unwrap } from "../draft";
+import { api, sessionOptions, type Schema, unwrap } from "../client";
 import { keys } from "../keys";
 
 type Kind = "meta" | "prjconf";
-export type SourceDocument = Schema["Document"] & { etag: string | null };
+export type SourceDocument = Schema["MetaDocument"] & { etag: string };
 
 function readDocument(result: {
-  data?: Schema["Document"];
+  data?: Schema["MetaDocument"];
   response: Response;
 }): SourceDocument {
-  return { ...unwrap(result), etag: result.response.headers.get("ETag") };
+  const etag = result.response.headers.get("ETag");
+  if (!etag)
+    throw new Error("Missing document version. Reload before editing.");
+  return { ...unwrap(result), etag };
 }
 
 export function documentOptions(
@@ -22,11 +25,11 @@ export function documentOptions(
     async queryFn({ signal }) {
       const result =
         pkg === undefined
-          ? await draftApi.GET(`/ui-api/v1/projects/{project}/${kind}`, {
+          ? await api.GET(`/ui-api/v1/projects/{project}/${kind}`, {
               params: { path: { project } },
               signal,
             })
-          : await draftApi.GET(
+          : await api.GET(
               "/ui-api/v1/projects/{project}/packages/{package}/meta",
               {
                 params: { path: { project, package: pkg } },
@@ -47,16 +50,18 @@ export function useSaveDocument(
 ) {
   const { queryKey } = documentOptions(project, pkg, kind);
   return useMutation({
-    async mutationFn({ content, etag }: SourceDocument) {
-      const header = etag === null ? undefined : { "If-Match": etag };
+    async mutationFn({ content, etag }: SourceDocument, { client }) {
+      const session = await client.ensureQueryData(sessionOptions);
+      if (!session.csrf_token) throw new Error("Sign in again before saving.");
+      const header = { "If-Match": etag, "X-CSRF-Token": session.csrf_token };
       const body = { content };
       const result =
         pkg === undefined
-          ? await draftApi.PUT(`/ui-api/v1/projects/{project}/${kind}`, {
+          ? await api.PUT(`/ui-api/v1/projects/{project}/${kind}`, {
               params: { path: { project }, header },
               body,
             })
-          : await draftApi.PUT(
+          : await api.PUT(
               "/ui-api/v1/projects/{project}/packages/{package}/meta",
               {
                 params: { path: { project, package: pkg }, header },

@@ -1,11 +1,11 @@
-import type { Schema } from "../api/draft";
+import type { Schema } from "../api/client";
 
 const maxLines = 100_000;
 const maxBytes = 16 * 1024 * 1024;
 const pageSize = 256;
 
 export type LogBuffer = {
-  attempt: string;
+  attempt: Schema["BuildLog"]["attempt"];
   offset: number;
   truncated: boolean;
   firstLine: number;
@@ -16,7 +16,7 @@ export type LogBuffer = {
   pages: readonly (readonly string[])[];
 };
 
-export function restartLog(attempt: string): LogBuffer {
+export function restartLog(attempt: LogBuffer["attempt"]): LogBuffer {
   return {
     attempt,
     offset: 0,
@@ -52,22 +52,30 @@ export function logLine(buffer: LogBuffer, index: number) {
 
 export function appendChunk(
   previous: LogBuffer,
-  { attempt, offset, text }: Schema["Chunk"],
-  endOffset?: number,
+  { attempt, offset, text }: Schema["LogChunk"],
+  end: number,
 ): LogBuffer {
   const buffer = previous.attempt === attempt ? previous : restartLog(attempt);
-  const end = endOffset ?? offset + byteLength(text);
+  return appendBytes(buffer, offset, end, text);
+}
+
+function appendBytes(
+  buffer: LogBuffer,
+  offset: number,
+  end: number,
+  text: string,
+): LogBuffer {
   if (end <= buffer.offset) return buffer;
 
   const gap = offset - buffer.offset;
   if (gap < 0) {
     // A resumed stream can replay a chunk overlapping the current tail.
     const bytes = new TextEncoder().encode(text);
-    text = new TextDecoder().decode(bytes.subarray(-gap));
+    text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(
+      bytes.subarray(-gap),
+    );
   }
-  let bytes =
-    buffer.bytes +
-    (gap < 0 || endOffset !== undefined ? byteLength(text) : end - offset);
+  let bytes = buffer.bytes + byteLength(text);
   let count = buffer.count;
   const pages = buffer.pages.slice(0, -1);
   let tail = buffer.pages.at(-1)?.slice() ?? [];
@@ -108,7 +116,7 @@ export function appendChunk(
     if (remaining) pages[0] = pages[0]!.slice(remaining);
   }
   return {
-    attempt,
+    attempt: buffer.attempt,
     offset: end,
     truncated: buffer.truncated || drop > 0,
     firstLine: buffer.firstLine + drop,
@@ -118,14 +126,21 @@ export function appendChunk(
   };
 }
 
-export function appendSnapshot(buffer: LogBuffer, log: Schema["Log"]) {
-  const fresh =
-    buffer.attempt !== log.attempt ? restartLog(log.attempt) : buffer;
-  return appendChunk(
-    log.truncated_before
-      ? { ...fresh, truncated: true, offset: fresh.offset || log.start_offset }
-      : fresh,
-    { attempt: log.attempt, offset: log.start_offset, text: log.text },
-    log.end_offset,
-  );
+export function appendSnapshot(
+  previous: LogBuffer,
+  log: Schema["BuildLog"],
+  requestedOffset = previous.offset,
+) {
+  // The server rewinds to zero if the cursor is beyond the current log.
+  // An archive has no active attempt but continues the live bytes otherwise.
+  let buffer =
+    log.start_offset < requestedOffset ||
+    (log.state === "live" && previous.attempt !== log.attempt)
+      ? restartLog(log.attempt)
+      : previous;
+  if (buffer.attempt !== log.attempt)
+    buffer = { ...buffer, attempt: log.attempt };
+  if (log.truncated_before && buffer.offset === 0)
+    buffer = { ...buffer, truncated: true, offset: log.start_offset };
+  return appendBytes(buffer, log.start_offset, log.end_offset, log.text);
 }

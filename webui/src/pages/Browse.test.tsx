@@ -4,10 +4,9 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { expect, test } from "vitest";
-import { queryClient } from "../api/client";
-import type { Schema } from "../api/draft";
+import { queryClient, type Schema } from "../api/client";
 import { createAppRouter } from "../router";
-import { pkg, project, revisions } from "../test/fixtures/p1";
+import { files, pkg, project, revisions } from "../test/fixtures/p1";
 import { problemResponse, server } from "../test/server";
 
 function browse(url: string) {
@@ -56,36 +55,71 @@ test("shows package metadata, source details and a broken source link", async ()
     http.get(packagePath, () =>
       HttpResponse.json({
         ...pkg,
+        current: { ...pkg.current, time: 1_700_000_000 },
         linkinfo: {
           project: "Base",
           package: "hello",
+          rev: null,
           error: "Missing target",
         },
-      } satisfies Schema["Package"]),
+      } satisfies Schema["PackageDetail"]),
+    ),
+    http.get(`${packagePath}/files`, () =>
+      HttpResponse.json({
+        ...files,
+        files: files.files.map((file) => ({ ...file, mtime: 0 })),
+      } satisfies Schema["SourceFiles"]),
     ),
   );
   browse("/package/show/Factory/hello");
   await screen.findByRole("heading", { name: pkg.title });
   expect(screen.getByText(pkg.description)).toBeVisible();
-  expect(screen.getByText(/Current revision:/)).toHaveTextContent(
-    "Current revision: 2",
+  const current = screen.getByText(/Current revision:/);
+  expect(current).toHaveTextContent("Current revision: 2");
+  expect(current.querySelector("time")).toHaveAttribute(
+    "datetime",
+    "2023-11-14T22:13:20.000Z",
   );
   expect(screen.getByRole("link", { name: "Base/hello" })).toHaveAttribute(
     "href",
     "/package/show/Base/hello",
   );
   expect(screen.getByText(/Missing target/)).toBeVisible();
-  const files = within(
-    screen.getByRole("table", { name: "Source files at revision 2" }),
+  const table = screen.getByRole("table", {
+    name: "Source files at revision 2",
+  });
+  expect(
+    within(table).getByRole("rowheader", { name: "hello.spec" }),
+  ).toBeVisible();
+  expect(within(table).getByText(pkg.current.srcmd5)).toBeVisible();
+  expect(table.querySelector("time")).toHaveAttribute(
+    "datetime",
+    "1970-01-01T00:00:00.000Z",
   );
-  expect(files.getByRole("rowheader", { name: "hello.spec" })).toBeVisible();
-  expect(files.getByText(pkg.current.srcmd5)).toBeVisible();
+});
+
+test("shows source link errors without inventing a missing target", async () => {
+  server.use(
+    http.get(packagePath, () =>
+      HttpResponse.json({
+        ...pkg,
+        linkinfo: { project: null, error: "Invalid _link" },
+      } satisfies Schema["PackageDetail"]),
+    ),
+  );
+  browse("/package/show/Factory/hello");
+  const warning = await screen.findByText("Source link: Invalid _link");
+  expect(warning).toBeVisible();
+  expect(within(warning).queryByRole("link")).toBeNull();
 });
 
 test("an empty package does not depend on a files endpoint for the latest revision", async () => {
   server.use(
     http.get(packagePath, () =>
-      HttpResponse.json({ ...pkg, current: null } satisfies Schema["Package"]),
+      HttpResponse.json({
+        ...pkg,
+        current: null,
+      } satisfies Schema["PackageDetail"]),
     ),
     http.get(
       `${packagePath}/files`,
@@ -98,20 +132,79 @@ test("an empty package does not depend on a files endpoint for the latest revisi
   ).toBeVisible();
 });
 
-test("loads older revisions with the returned before token, preserving newest first", async () => {
+test("reopens revision zero when the files response has no resolved revision", async () => {
+  server.use(
+    http.get(`${packagePath}/files`, ({ request }) =>
+      new URL(request.url).searchParams.get("rev") === "0"
+        ? HttpResponse.json({
+            rev: null,
+            vrev: null,
+            srcmd5: "d41d8cd98f00b204e9800998ecf8427e",
+            files: [],
+          } satisfies Schema["SourceFiles"])
+        : HttpResponse.json(files),
+    ),
+  );
+  browse("/package/show/Factory/hello?rev=0");
+  expect(await screen.findByText("No files in this revision.")).toBeVisible();
+  expect(screen.getByText(/Showing revision 0/)).toBeVisible();
+});
+
+test.each([
+  "/package/show/Factory/hello?rev=1",
+  "/package/revisions/Factory/hello",
+])("shows restricted source without requesting it at %s", async (url) => {
+  let sourceReads = 0;
+  const denied = () => {
+    sourceReads++;
+    return problemResponse({
+      status: 403,
+      title: "Source access denied",
+      type: "about:blank",
+      code: "source_access_no_permission",
+    });
+  };
+  server.use(
+    http.get(packagePath, () =>
+      HttpResponse.json({
+        ...pkg,
+        current: null,
+        linkinfo: null,
+        permissions: { ...pkg.permissions, source_access: false },
+      } satisfies Schema["PackageDetail"]),
+    ),
+    http.get(`${packagePath}/files`, denied),
+    http.get(`${packagePath}/revisions`, denied),
+  );
+  browse(url);
+  expect(
+    await screen.findByText("Access to this package's source is restricted."),
+  ).toBeVisible();
+  expect(screen.queryByText("This package has no revisions.")).toBeNull();
+  expect(sourceReads).toBe(0);
+});
+
+test("loads older revisions with the numeric before cursor, preserving newest first", async () => {
   const user = userEvent.setup();
   server.use(
     http.get(`${packagePath}/revisions`, ({ request }) => {
-      const older =
-        new URL(request.url).searchParams.get("before") === "previous+page";
+      const older = new URL(request.url).searchParams.get("before") === "2";
       return HttpResponse.json({
-        items: older ? revisions.items.slice(1) : revisions.items.slice(0, 1),
-        next_before: older ? null : "previous+page",
-      } satisfies Schema["Revisions"]);
+        items: older
+          ? revisions.items.slice(1)
+          : [{ ...pkg.current, time: -1 }],
+        next_before: older ? null : 2,
+      } satisfies Schema["RevisionPage"]);
     }),
   );
   browse("/package/revisions/Factory/hello");
   await screen.findByText("Update hello");
+  const newest = screen.getByRole("link", { name: "Revision 2" });
+  expect(newest).toHaveAttribute("href", "/package/show/Factory/hello?rev=2");
+  expect(newest.closest("li")?.querySelector("time")).toHaveAttribute(
+    "datetime",
+    "1969-12-31T23:59:59.000Z",
+  );
   expect(screen.queryByText("Initial package")).toBeNull();
   await user.click(screen.getByRole("button", { name: "Load more" }));
   await screen.findByText("Initial package");

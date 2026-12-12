@@ -1,4 +1,4 @@
-import type { Schema } from "../src/api/draft";
+import type { Schema } from "../src/api/client";
 import { checkA11y, expect, test } from "./support/mockApi";
 
 const monitor = "/project/monitor/Factory";
@@ -99,4 +99,70 @@ test("links target counts to the monitor and package results to the matching log
       name: "building: hello standard x86_64 build log",
     }),
   ).toHaveAttribute("href", log);
+});
+
+test("keeps future codes visible and filterable and renders null cells without a log link", async ({
+  page,
+}) => {
+  // An unrecognized code can also be a name inherited from Object.prototype.
+  const code = "constructor";
+  const standard = {
+    repository: "standard",
+    arch: "x86_64",
+    state: "building",
+    details: null,
+    dirty: false,
+  } satisfies Schema["TargetEvent"];
+  const testing = { ...standard, repository: "testing" };
+  await page.route("**/results?*", (route) => {
+    const { searchParams } = new URL(route.request().url());
+    return route.fulfill({
+      json:
+        searchParams.get("view") === "summary"
+          ? ({
+              cursor: "future",
+              targets: [
+                { ...standard, counts: { [code]: 1, succeeded: 1 } },
+                { ...testing, counts: { succeeded: 1 } },
+              ],
+            } satisfies Schema["ResultSummary"])
+          : {
+              cursor: "future",
+              targets: [standard, testing],
+              rows: [
+                { package: "hello", codes: [code, null], details: {} },
+                {
+                  package: "other",
+                  codes: ["succeeded", "succeeded"],
+                  details: {},
+                },
+              ],
+            },
+    });
+  });
+  await page.goto("/project/show/Factory");
+  const count = page.getByRole("link", {
+    name: `1 ${code}: standard x86_64`,
+  });
+  await expect(count.locator(".build-state-neutral")).toHaveText(`1 ${code}`);
+  await count.click();
+  await expect(page).toHaveURL(new RegExp(`[?&]status=${code}`));
+  await expect(page.getByText("1 of 2 packages")).toBeVisible();
+  const status = page.getByLabel("Status", { exact: true });
+  await expect(status).toHaveValue(code);
+  const hello = page.getByRole("row").filter({
+    has: page.getByRole("rowheader", { name: "hello", exact: true }),
+  });
+  const badge = hello.getByRole("link", {
+    name: `${code}: hello standard x86_64 build log`,
+  });
+  await expect(badge.locator(".build-state-neutral")).toHaveText(code);
+  await expect(badge).toHaveAttribute("href", log);
+
+  await page.getByRole("button", { name: "Clear filters" }).click();
+  const emptyCell = hello.getByRole("cell", { name: "No result", exact: true });
+  await expect(emptyCell).toBeVisible();
+  await expect(emptyCell.getByRole("link")).toHaveCount(0);
+  await status.selectOption(code);
+  await expect(page.getByText("1 of 2 packages")).toBeVisible();
 });

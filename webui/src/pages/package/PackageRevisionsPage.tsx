@@ -1,45 +1,55 @@
-import { useSuspenseInfiniteQuery } from "@tanstack/react-query";
+import {
+  useSuspenseInfiniteQuery,
+  useSuspenseQuery,
+} from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
-import { revisionsOptions } from "../../api/queries/packages";
+import { packageOptions, revisionsOptions } from "../../api/queries/packages";
 
 const created = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
   timeStyle: "short",
 });
 
-export function PackageRevisionsPage() {
-  const params = useParams({ from: "/package/revisions/$project/$package" });
+function Revisions({
+  params,
+}: {
+  params: { project: string; package: string };
+}) {
   const revisions = useSuspenseInfiniteQuery(
     revisionsOptions(params.project, params.package),
   );
   return (
     <>
-      <h2>Revisions</h2>
       {revisions.data.pages.some((page) => page.items.length > 0) ? (
         <ol className="browse-revisions" role="list">
           {revisions.data.pages.map(({ items }) =>
-            items.map(({ rev, time, user, version, comment, srcmd5 }) => (
-              <li key={rev}>
-                <div className="page-actions">
-                  <Link
-                    to="/package/show/$project/$package"
-                    params={params}
-                    search={{ rev }}
-                  >
-                    Revision {rev}
-                  </Link>
-                  {version && <span>Version {version}</span>}
-                  <span>{user}</span>
-                  <time dateTime={time}>{created.format(new Date(time))}</time>
-                </div>
-                {comment && (
-                  <p className="browse-description my-2">{comment}</p>
-                )}
-                <small>
-                  Source MD5: <span className="font-monospace">{srcmd5}</span>
-                </small>
-              </li>
-            )),
+            items.map(({ rev, time, user, version, comment, srcmd5 }) => {
+              const date = new Date(time * 1000);
+              return (
+                <li key={rev}>
+                  <div className="page-actions">
+                    <Link
+                      to="/package/show/$project/$package"
+                      params={params}
+                      search={{ rev }}
+                    >
+                      Revision {rev}
+                    </Link>
+                    {version && <span>Version {version}</span>}
+                    <span>{user}</span>
+                    <time dateTime={date.toISOString()}>
+                      {created.format(date)}
+                    </time>
+                  </div>
+                  {comment && (
+                    <p className="browse-description my-2">{comment}</p>
+                  )}
+                  <small>
+                    Source MD5: <span className="font-monospace">{srcmd5}</span>
+                  </small>
+                </li>
+              );
+            }),
           )}
         </ol>
       ) : (
@@ -57,6 +67,23 @@ export function PackageRevisionsPage() {
         >
           {revisions.isFetchingNextPage ? "Loading…" : "Load more"}
         </button>
+      )}
+    </>
+  );
+}
+
+export function PackageRevisionsPage() {
+  const params = useParams({ from: "/package/revisions/$project/$package" });
+  const { data } = useSuspenseQuery(
+    packageOptions(params.project, params.package),
+  );
+  return (
+    <>
+      <h2>Revisions</h2>
+      {data.permissions.source_access ? (
+        <Revisions params={params} />
+      ) : (
+        <p>Access to this package's source is restricted.</p>
       )}
     </>
   );

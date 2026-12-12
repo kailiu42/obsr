@@ -1,12 +1,10 @@
 import { QueryClient, queryOptions } from "@tanstack/react-query";
-import createClient, {
-  type Middleware,
-  type ClientOptions,
-} from "openapi-fetch";
+import createClient from "openapi-fetch";
 import { ProblemError } from "./problem";
 import type { components, paths } from "./schema.gen";
 
-export type Session = components["schemas"]["Session"];
+export type Schema = components["schemas"];
+export type Session = Schema["Session"];
 
 export const sessionPath = "/ui-api/v1/session";
 export const loginPath = "/ui-api/v1/auth/login";
@@ -16,14 +14,19 @@ const safeMethods = new Set(["GET", "HEAD", "OPTIONS"]);
 
 export const queryClient = new QueryClient();
 
-export const clientOptions: ClientOptions = {
+export const api = createClient<paths>({
   baseUrl: window.location.origin,
   credentials: "same-origin",
   mode: "same-origin",
   redirect: "error",
   fetch: (request) => globalThis.fetch(request),
-};
-export const api = createClient<paths>(clientOptions);
+});
+
+// The middleware throws ProblemError for non-success responses.
+export function unwrap<T>({ data }: { data?: T }): T {
+  if (data === undefined) throw new Error("Missing API response");
+  return data;
+}
 
 export const sessionOptions = queryOptions({
   queryKey: ["session"],
@@ -38,6 +41,7 @@ export const sessionOptions = queryOptions({
 
 export const sessionExpiredOptions = queryOptions({
   queryKey: ["sessionExpired"],
+  queryFn: () => false,
   initialData: false,
   enabled: false,
 });
@@ -69,7 +73,7 @@ export function recordSessionExpired(refetch: boolean): void {
 
 const writes = new WeakMap<Request, { replay: Request; login?: string }>();
 
-export const sessionMiddleware: Middleware = {
+api.use({
   async onRequest({ request }) {
     if (safeMethods.has(request.method)) return;
 
@@ -121,5 +125,4 @@ export const sessionMiddleware: Middleware = {
     }
     throw problem;
   },
-};
-api.use(sessionMiddleware);
+});

@@ -1,5 +1,5 @@
 import { infiniteQueryOptions, queryOptions } from "@tanstack/react-query";
-import { draftApi, unwrap } from "../draft";
+import { api, unwrap } from "../client";
 import { keys } from "../keys";
 
 export function packageOptions(project: string, pkg: string) {
@@ -7,7 +7,7 @@ export function packageOptions(project: string, pkg: string) {
     queryKey: keys.package(project, pkg),
     async queryFn({ signal }) {
       return unwrap(
-        await draftApi.GET("/ui-api/v1/projects/{project}/packages/{package}", {
+        await api.GET("/ui-api/v1/projects/{project}/packages/{package}", {
           params: { path: { project, package: pkg } },
           signal,
         }),
@@ -18,12 +18,13 @@ export function packageOptions(project: string, pkg: string) {
   });
 }
 
-export function filesOptions(project: string, pkg: string, rev?: string) {
+// Without a selector, the API prefers a staged upload to the committed head.
+export function filesOptions(project: string, pkg: string, rev = "latest") {
   return queryOptions({
     queryKey: keys.files(project, pkg, rev),
     async queryFn({ signal }) {
       return unwrap(
-        await draftApi.GET(
+        await api.GET(
           "/ui-api/v1/projects/{project}/packages/{package}/files",
           {
             params: { path: { project, package: pkg }, query: { rev } },
@@ -40,10 +41,10 @@ export function filesOptions(project: string, pkg: string, rev?: string) {
 export function revisionsOptions(project: string, pkg: string) {
   return infiniteQueryOptions({
     queryKey: keys.revisions(project, pkg),
-    initialPageParam: undefined as string | undefined,
+    initialPageParam: undefined as number | undefined,
     async queryFn({ pageParam: before, signal }) {
       return unwrap(
-        await draftApi.GET(
+        await api.GET(
           "/ui-api/v1/projects/{project}/packages/{package}/revisions",
           {
             params: {

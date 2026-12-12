@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import type { Schema } from "../api/draft";
+import type { Schema } from "../api/client";
 import { ProblemError } from "../api/problem";
 import { logUrl, readLog, type LogTarget } from "../api/queries/logs";
 import { subscribe } from "../api/sse";
@@ -12,14 +12,14 @@ import {
 
 type LiveLog = {
   buffer: LogBuffer;
-  job: Schema["Job"];
-  mode: Schema["Log"]["state"] | "polling" | "stopped";
+  job: Schema["LogStatus"];
+  mode: Schema["LogState"] | "polling" | "catching-up" | "stopped";
   error?: string;
 };
 
 export function useLiveLog(
   { project, package: pkg, repository, arch }: LogTarget,
-  snapshot: Schema["Log"],
+  snapshot: Schema["BuildLog"],
 ) {
   const initial = useMemo<LiveLog>(
     () => ({
@@ -35,7 +35,9 @@ export function useLiveLog(
     if (initial.mode !== "live") return;
     const target = { project, package: pkg, repository, arch };
     const controller = new AbortController();
+    const { signal } = controller;
     let timer: number | undefined;
+    let unsubscribe: () => void;
     // Keep the latest cursor synchronously: multiple events and fallback can
     // arrive before React commits the next render.
     let current = initial;
@@ -51,70 +53,118 @@ export function useLiveLog(
       });
     }
 
-    async function poll() {
+    async function poll(offset: number) {
       try {
-        const next = await readLog(
-          target,
-          { offset: current.buffer.offset },
-          controller.signal,
-        );
-        if (controller.signal.aborted) return;
-        update({
-          buffer: appendSnapshot(current.buffer, next),
-          job: next.job,
-          mode: next.state === "live" ? "polling" : next.state,
-          error: undefined,
-        });
+        for (;;) {
+          const next = await readLog(target, { offset }, signal);
+          if (signal.aborted) return;
+          const catchingUp = current.mode === "catching-up";
+          const newLiveLog =
+            next.state === "live" &&
+            (catchingUp || next.attempt !== current.buffer.attempt);
+          if (newLiveLog && offset !== 0 && next.start_offset !== 0) {
+            // The old cursor can land inside the new attempt. Re-read its head.
+            update({ buffer: restartLog(next.attempt), job: next.job });
+            offset = 0;
+            continue;
+          }
+          const buffer = appendSnapshot(
+            catchingUp && next.state === "live"
+              ? restartLog(next.attempt)
+              : current.buffer,
+            next,
+            offset,
+          );
+          const archiveHasMore =
+            next.state === "archived" && next.end_offset > next.start_offset;
+          update({
+            buffer,
+            job: next.job,
+            mode:
+              next.state === "live"
+                ? catchingUp
+                  ? "live"
+                  : "polling"
+                : archiveHasMore
+                  ? "catching-up"
+                  : next.state,
+            error: undefined,
+          });
+          if (next.state === "live") {
+            if (catchingUp) follow();
+            else timer = window.setTimeout(poll, 2_000, buffer.offset);
+            return;
+          }
+          if (!archiveHasMore) return;
+          offset = next.end_offset;
+        }
       } catch (error) {
-        if (controller.signal.aborted) return;
+        if (signal.aborted) return;
         if (error instanceof ProblemError && error.status < 500) {
           stop(error.status);
           return;
         }
         update({ error: "Could not update the log. Retrying in 2 seconds." });
+        timer = window.setTimeout(poll, 2_000, offset);
       }
-      if (current.mode === "polling") timer = window.setTimeout(poll, 2_000);
     }
 
-    const unsubscribe = subscribe(
-      `${logUrl(target)}/events?offset=${initial.buffer.offset}`,
-      {
-        onEvent({ event, data }) {
-          if (controller.signal.aborted || current.mode !== "live") return;
+    function follow() {
+      const search = new URLSearchParams({
+        offset: String(current.buffer.offset),
+      });
+      unsubscribe = subscribe(`${logUrl(target)}/events?${search}`, {
+        onEvent({ event, data, id }) {
+          if (signal.aborted || current.mode !== "live") return;
           switch (event) {
-            case "chunk":
+            case "chunk": {
+              const chunk = JSON.parse(data) as Schema["LogChunk"];
+              if (
+                chunk.attempt !== current.buffer.attempt &&
+                chunk.offset !== 0
+              ) {
+                // An attempt can change between the snapshot and first stream.
+                unsubscribe();
+                update({ buffer: restartLog(chunk.attempt) });
+                follow();
+                break;
+              }
+              // The ID is job:attempt:end. Lossy UTF-8 can change the size of
+              // the displayed string, so its encoded length is not a cursor.
+              if (!id) throw new Error("Missing build log chunk cursor");
+              const end = Number(id.slice(id.lastIndexOf(":") + 1));
               update({
-                buffer: appendChunk(
-                  current.buffer,
-                  JSON.parse(data) as Schema["Chunk"],
-                ),
+                buffer: appendChunk(current.buffer, chunk, end),
               });
               break;
+            }
             case "restart":
               update({
                 buffer: restartLog(
-                  (JSON.parse(data) as { attempt: string }).attempt,
+                  (JSON.parse(data) as Schema["LogRestart"]).attempt,
                 ),
-                job: { code: "building", details: "" },
               });
               break;
             case "status":
-              update({ job: JSON.parse(data) as Schema["Job"] });
+              update({ job: JSON.parse(data) as Schema["LogStatus"] });
               break;
-            case "end":
+            case "end": {
+              const { offset } = JSON.parse(data) as Schema["LogEnd"];
               unsubscribe();
-              update({ mode: "archived" });
+              update({ mode: "catching-up" });
+              void poll(offset);
               break;
+            }
           }
         },
         onFallback() {
-          unsubscribe();
           update({ mode: "polling" });
-          timer = window.setTimeout(poll, 2_000);
+          timer = window.setTimeout(poll, 2_000, current.buffer.offset);
         },
         onStop: stop,
-      },
-    );
+      });
+    }
+    follow();
     return () => {
       unsubscribe();
       controller.abort();

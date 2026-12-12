@@ -1,10 +1,11 @@
-import type { Schema } from "../../api/draft";
+import type { Schema } from "../../api/client";
 
 export const project = {
   name: "Factory",
   title: "Factory distribution",
   description: "Development packages",
   locked: false,
+  url: null,
   repositories: [
     {
       name: "standard",
@@ -13,17 +14,17 @@ export const project = {
     },
   ],
   permissions: { edit_meta: true, edit_prjconf: true },
-} satisfies Schema["Project"];
+} satisfies Schema["ProjectDetail"];
 export const projects = {
   items: [{ name: project.name, title: project.title }],
   next_cursor: null,
-} satisfies Schema["ProjectList"];
+} satisfies Schema["ProjectPage"];
 const current = {
-  rev: "2",
+  rev: 2,
   vrev: "1",
   srcmd5: "1234567890abcdef1234567890abcdef",
   version: "1.0",
-  time: "2026-12-11T10:00:00Z",
+  time: Date.parse("2026-12-11T10:00:00Z") / 1000,
   user: "alice",
   comment: "Update hello",
 } satisfies Schema["Revision"];
@@ -32,8 +33,10 @@ export const pkg = {
   title: "Hello world",
   description: "A greeting",
   current,
-  permissions: { edit_meta: true },
-} satisfies Schema["Package"];
+  url: null,
+  linkinfo: null,
+  permissions: { edit_meta: true, source_access: true },
+} satisfies Schema["PackageDetail"];
 export const packages = {
   items: [{ name: pkg.name, title: pkg.title }],
 } satisfies Schema["PackageList"];
@@ -42,15 +45,16 @@ export const revisions = {
     current,
     {
       ...current,
-      rev: "1",
+      rev: 1,
       comment: "Initial package",
-      time: "2026-12-10T10:00:00Z",
+      time: Date.parse("2026-12-10T10:00:00Z") / 1000,
     },
   ],
   next_before: null,
-} satisfies Schema["Revisions"];
+} satisfies Schema["RevisionPage"];
 export const files = {
-  rev: current.rev,
+  rev: String(current.rev),
+  vrev: current.vrev,
   srcmd5: current.srcmd5,
   files: [
     {
@@ -60,47 +64,46 @@ export const files = {
       md5: current.srcmd5,
     },
   ],
-} satisfies Schema["Files"];
+} satisfies Schema["SourceFiles"];
 const targets = ["standard", "testing"].flatMap((repository) =>
   ["x86_64", "aarch64"].map((arch) => ({
     repository,
     arch,
-    state: "building",
+    state: "building" as const,
+    dirty: false,
+    details: null,
   })),
 );
 export const matrix = {
   cursor: "snapshot-1",
   targets,
-  rows: Array.from(
-    { length: 5000 },
-    (_, i): Schema["Results"]["rows"][number] => ({
-      package: i === 0 ? "hello" : `pkg-${i}`,
-      codes: [
-        i === 0 ? "building" : "succeeded",
-        "succeeded",
-        "succeeded",
-        "succeeded",
-      ],
-    }),
-  ),
-} satisfies Schema["Results"];
+  rows: Array.from({ length: 5000 }, (_, i): Schema["ResultRow"] => ({
+    details: {},
+    package: i === 0 ? "hello" : `pkg-${i}`,
+    codes: [
+      i === 0 ? "building" : "succeeded",
+      "succeeded",
+      "succeeded",
+      "succeeded",
+    ],
+  })),
+} satisfies Schema["ResultMatrix"];
 export const summary = {
   cursor: matrix.cursor,
   targets: targets.map((target, i) => ({
     ...target,
     counts: { building: i === 0 ? 1 : 0, succeeded: i === 0 ? 4999 : 5000 },
   })),
-  rows: [],
-} satisfies Schema["Results"];
+} satisfies Schema["ResultSummary"];
 export const log = {
   state: "archived",
-  attempt: "1",
+  attempt: null,
   start_offset: 0,
   end_offset: 6,
   text: "Done.\n",
   truncated_before: false,
-  job: { code: "succeeded", details: "" },
-} satisfies Schema["Log"];
+  job: { code: "succeeded", details: null, worker: null, started_at: null },
+} satisfies Schema["BuildLog"];
 export const meta = {
   content: '<project name="Factory"/>',
-} satisfies Schema["Document"];
+} satisfies Schema["MetaDocument"];

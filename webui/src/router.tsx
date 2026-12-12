@@ -4,6 +4,7 @@ import {
   createRouter,
   lazyRouteComponent,
   type RouterHistory,
+  type SearchSchemaInput,
 } from "@tanstack/react-router";
 import { queryClient } from "./api/client";
 import {
@@ -105,14 +106,19 @@ const routes = [
     getParentRoute,
     path: "/package/show/$project/$package",
     component: withTabs(PackageOverviewPage),
-    validateSearch: (s): { rev?: string } => ({ rev: text(s.rev) }),
+    validateSearch: (
+      s: SearchSchemaInput & { rev?: number | string },
+    ): { rev?: string } => ({ rev: text(s.rev) }),
     loaderDeps: ({ search }) => ({ rev: search.rev }),
     loader: async ({ params: { project, package: pkg }, deps }) => {
       await Promise.all([
         queryClient
           .ensureQueryData(packageOptions(project, pkg))
           .then(async (data) => {
-            if (data.current || deps.rev)
+            if (
+              data.permissions.source_access &&
+              (data.current || deps.rev !== undefined)
+            )
               await queryClient.ensureQueryData(
                 filesOptions(project, pkg, deps.rev),
               );
@@ -126,7 +132,13 @@ const routes = [
     path: "/package/revisions/$project/$package",
     component: withTabs(PackageRevisionsPage),
     loader: async ({ params: { project, package: pkg } }) => {
-      await queryClient.ensureInfiniteQueryData(revisionsOptions(project, pkg));
+      const data = await queryClient.ensureQueryData(
+        packageOptions(project, pkg),
+      );
+      if (data.permissions.source_access)
+        await queryClient.ensureInfiniteQueryData(
+          revisionsOptions(project, pkg),
+        );
     },
   }),
   createRoute({

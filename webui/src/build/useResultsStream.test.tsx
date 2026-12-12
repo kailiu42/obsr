@@ -2,8 +2,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { afterEach, expect, it, vi } from "vitest";
-import { queryClient } from "../api/client";
-import type { Schema } from "../api/draft";
+import { queryClient, type Schema } from "../api/client";
 import { resultsOptions } from "../api/queries/results";
 import * as sse from "../api/sse";
 import { matrix, summary } from "../test/fixtures/p1";
@@ -16,6 +15,7 @@ const change = {
   ...target,
   package: "hello",
   code: "failed",
+  details: null,
 } satisfies Schema["ResultEvent"];
 const snapshot = { ...matrix, rows: matrix.rows.slice(0, 2) };
 
@@ -23,6 +23,11 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
+
+function asMatrix(results: ReturnType<typeof useResultsStream> | undefined) {
+  if (!results || !("rows" in results)) throw new Error("Expected a matrix");
+  return results;
+}
 
 async function start(view: "matrix" | "summary" = "matrix") {
   const stream = vi.spyOn(sse, "subscribe").mockImplementation(() => vi.fn());
@@ -48,6 +53,7 @@ async function start(view: "matrix" | "summary" = "matrix") {
 it("patches a non-first cell and its details without replacing other rows or targets", async () => {
   server.use(http.get(path, () => HttpResponse.json(snapshot)));
   const { initial, callbacks, result } = await start();
+  const before = asMatrix(initial);
   act(() => {
     callbacks.onEvent({
       event: "result",
@@ -55,34 +61,70 @@ it("patches a non-first cell and its details without replacing other rows or tar
     });
   });
   await waitFor(() =>
-    expect(result.current.rows[0]?.details).toEqual({ 3: "Build failed" }),
+    expect(asMatrix(result.current).rows[0]?.details).toEqual({
+      3: "Build failed",
+    }),
   );
-  expect(result.current.rows[0]?.codes).toEqual([
+  const after = asMatrix(result.current);
+  expect(after.rows[0]?.codes).toEqual([
     "building",
     "succeeded",
     "succeeded",
     "failed",
   ]);
-  expect(result.current.rows[1]).toBe(initial.rows[1]);
-  expect(result.current.targets).toBe(initial.targets);
-  expect(initial.rows[0]?.codes[3]).toBe("succeeded");
+  expect(after.rows[1]).toBe(before.rows[1]);
+  expect(after.targets).toBe(before.targets);
+  expect(before.rows[0]?.codes[3]).toBe("succeeded");
 
   act(() => {
     callbacks.onEvent({
       event: "result",
-      data: JSON.stringify({ ...change, code: "building" }),
-    });
-    callbacks.onEvent({
-      event: "target",
-      data: JSON.stringify({ ...target, state: "publishing" }),
+      data: JSON.stringify({
+        ...change,
+        code: null,
+      } satisfies Schema["ResultEvent"]),
     });
   });
   await waitFor(() =>
-    expect(result.current.targets[3]?.state).toBe("publishing"),
+    expect(asMatrix(result.current).rows[0]?.codes[3]).toBeNull(),
   );
+  expect(asMatrix(result.current).rows[0]?.details[3]).toBeUndefined();
+});
+
+it("patches target details and dirty state even when its status is unchanged", async () => {
+  server.use(http.get(path, () => HttpResponse.json(snapshot)));
+  const { callbacks, initial, result } = await start();
+  const change = {
+    ...target,
+    state: snapshot.targets[3]!.state,
+    dirty: true,
+    details: "Rebuilding metadata",
+  } satisfies Schema["TargetEvent"];
+  act(() => {
+    callbacks.onEvent({ event: "target", data: JSON.stringify(change) });
+  });
+  await waitFor(() => expect(result.current.targets[3]).toEqual(change));
   expect(result.current.targets[0]).toBe(initial.targets[0]);
-  expect(result.current.rows[0]?.codes[3]).toBe("building");
-  expect(result.current.rows[0]?.details?.[3]).toBeUndefined();
+  expect(asMatrix(result.current).rows).toBe(asMatrix(initial).rows);
+
+  act(() => {
+    callbacks.onEvent({
+      event: "target",
+      data: JSON.stringify({
+        ...change,
+        state: "published",
+        dirty: false,
+        details: null,
+      } satisfies Schema["TargetEvent"]),
+    });
+  });
+  await waitFor(() =>
+    expect(result.current.targets[3]).toMatchObject({
+      state: "published",
+      dirty: false,
+      details: null,
+    }),
+  );
 });
 
 it.each(["unknown package", "reset", "fallback"])(
@@ -121,7 +163,7 @@ it("rejects an old event even before cleanup when a fresh snapshot has the same 
   });
   const next = queryClient.getQueryData(queryKey);
   expect(next).not.toBe(initial);
-  expect(next?.rows[0]?.codes[3]).toBe("succeeded");
+  expect(asMatrix(next).rows[0]?.codes[3]).toBe("succeeded");
 });
 
 it("refreshes summary counts only after two quiet seconds across target and result events", async () => {
@@ -131,8 +173,16 @@ it("refreshes summary counts only after two quiet seconds across target and resu
       reads++;
       return HttpResponse.json({
         ...summary,
-        targets: [{ ...target, state: "building", counts: { failed: reads } }],
-      } satisfies Schema["Results"]);
+        targets: [
+          {
+            ...target,
+            state: "building",
+            dirty: false,
+            details: null,
+            counts: { failed: reads },
+          },
+        ],
+      } satisfies Schema["ResultSummary"]);
     }),
   );
   const { callbacks, result } = await start("summary");
@@ -143,7 +193,12 @@ it("refreshes summary counts only after two quiet seconds across target and resu
     await vi.advanceTimersByTimeAsync(1_000);
     callbacks.onEvent({
       event: "target",
-      data: JSON.stringify({ ...target, state: "published" }),
+      data: JSON.stringify({
+        ...target,
+        state: "published",
+        dirty: false,
+        details: null,
+      } satisfies Schema["TargetEvent"]),
     });
     await vi.advanceTimersByTimeAsync(1_999);
     expect(invalidate).not.toHaveBeenCalled();
@@ -154,6 +209,6 @@ it("refreshes summary counts only after two quiet seconds across target and resu
   });
   vi.useRealTimers();
   await waitFor(() =>
-    expect(result.current.targets[0]?.counts?.failed).toBe(2),
+    expect(result.current.targets[0]).toMatchObject({ counts: { failed: 2 } }),
   );
 });
