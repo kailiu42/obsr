@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT p.id, p.name, p.src_shard_id, p.repo_shard_id, p.deleted_at\n             FROM projects p\n             WHERE p.deleted_at IS NULL\n               AND NOT EXISTS (\n                   SELECT 1 FROM flags f\n                   WHERE f.project_id = p.id AND f.package_id IS NULL\n                     AND f.kind = 'access' AND f.state = 'disable'\n                     AND NOT EXISTS (\n                         SELECT 1 FROM role_assignments ra\n                         WHERE ra.project_id = f.project_id AND ra.package_id IS NULL\n                           AND (ra.user_id = $1 OR ra.group_id IN (\n                               SELECT gm.group_id FROM group_members gm WHERE gm.user_id = $1\n                           ))\n                     )\n               )\n             ORDER BY p.name, p.id",
+  "query": "SELECT p.id, p.name, p.src_shard_id, p.repo_shard_id, p.deleted_at\n             FROM projects p\n             WHERE p.deleted_at IS NULL\n               AND NOT EXISTS (\n                   SELECT 1 FROM flags f\n                   WHERE f.project_id = p.id AND f.package_id IS NULL\n                     AND f.kind = 'access' AND f.state = 'disable'\n                     AND NOT EXISTS (\n                         SELECT 1 FROM role_assignments ra\n                         WHERE ra.project_id = f.project_id AND ra.package_id IS NULL\n                           AND ra.user_id = $1\n                     )\n                     AND NOT EXISTS (\n                         SELECT 1 FROM role_assignments ra\n                         JOIN group_members gm ON gm.group_id = ra.group_id\n                         WHERE ra.project_id = f.project_id AND ra.package_id IS NULL\n                           AND gm.user_id = $1\n                     )\n               )\n             ORDER BY p.name, p.id",
   "describe": {
     "columns": [
       {
@@ -72,5 +72,5 @@
       true
     ]
   },
-  "hash": "7dd67bc334654fac5d61194b7a4ce59c6ffe2e3533c5045775b681fcb2090e17"
+  "hash": "590fa92fcfac614f4757f8012b24ec72f5196815d5da7f2dee17352ed09b3f79"
 }

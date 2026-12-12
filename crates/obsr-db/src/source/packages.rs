@@ -43,6 +43,15 @@ impl TryFrom<PackageRow> for Package {
     }
 }
 
+/// The name and display title of a live package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageSummary {
+    /// Case-sensitive name within its project.
+    pub name: PackageName,
+    /// Display title, which may be empty.
+    pub title: String,
+}
+
 /// Named external reference to the package used for development.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevelopmentPackage {
@@ -152,6 +161,20 @@ pub trait PackageRepository: Sync {
         project_id: i64,
         visibility: Visibility,
     ) -> impl Future<Output = Result<Vec<Package>, PackageError>> + Send;
+
+    /// Lists live packages by name and then by ID within a live project.
+    ///
+    /// Returns an empty list if the project does not exist or is archived.
+    /// The caller is responsible for checking access to the project.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails or a stored package name is invalid.
+    fn list_summaries(
+        &self,
+        conn: &mut PgConnection,
+        project_id: i64,
+    ) -> impl Future<Output = Result<Vec<PackageSummary>, PackageError>> + Send;
 
     /// Locks a live package for writes, after locking its project against deletion.
     fn lock(
@@ -264,6 +287,30 @@ impl PackageRepository for PgPackages {
         .await?
         .into_iter()
         .map(|row| Ok(row.try_into()?))
+        .collect()
+    }
+
+    async fn list_summaries(
+        &self,
+        conn: &mut PgConnection,
+        project_id: i64,
+    ) -> Result<Vec<PackageSummary>, PackageError> {
+        sqlx::query!(
+            "SELECT p.name, p.title FROM packages p
+             JOIN projects j ON j.id = p.project_id
+             WHERE p.project_id = $1 AND p.deleted_at IS NULL AND j.deleted_at IS NULL
+             ORDER BY p.name, p.id",
+            project_id,
+        )
+        .fetch_all(conn)
+        .await?
+        .into_iter()
+        .map(|row| {
+            Ok(PackageSummary {
+                name: row.name.try_into()?,
+                title: row.title,
+            })
+        })
         .collect()
     }
 

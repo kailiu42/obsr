@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 
 use super::Visibility;
 use super::meta::{self, MetaError, ProjectMetaChildren};
-use crate::error::constraint;
+use crate::error::{constraint, sqlstate};
 use crate::storage::{ShardError, resolve_project_shards};
 
 /// A project record. IDs distinguish different incarnations of a reused name.
@@ -41,6 +41,58 @@ pub enum ProjectViewer {
     },
     /// A viewer authorized as a global administrator by the caller.
     Admin,
+}
+
+/// Number of projects requested per page, from 1 through 500.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageLimit(u16);
+
+impl PageLimit {
+    /// Largest accepted page size.
+    pub const MAX: u16 = 500;
+
+    /// Rejects zero and oversized requests rather than silently clamping them.
+    #[must_use]
+    pub fn new(limit: u16) -> Option<Self> {
+        (1..=Self::MAX).contains(&limit).then_some(Self(limit))
+    }
+}
+
+/// Filters applied before taking a page of visible projects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectListQuery<'a> {
+    /// Case-insensitive literal substring of name or title. Empty matches all.
+    pub search: Option<&'a str>,
+    /// Exclude names matching this PostgreSQL ARE. Blank or `None` lists all
+    /// visible names, as for the Web UI's `all=true`.
+    pub exclude_pattern: Option<&'a str>,
+    /// Exclusive bytewise lower bound, even if that project no longer exists.
+    pub after: Option<&'a ProjectName>,
+    /// Maximum number of results.
+    pub limit: PageLimit,
+}
+
+/// Display fields of a visible project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectSummary {
+    /// Live project name.
+    pub name: ProjectName,
+    /// Display title, possibly empty.
+    pub title: String,
+}
+
+struct ProjectSummaryRow {
+    name: String,
+    title: String,
+}
+
+/// A page in bytewise name order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectPage {
+    /// Matching live projects.
+    pub items: Vec<ProjectSummary>,
+    /// Last returned name if another match exists, otherwise `None`.
+    pub next_after: Option<ProjectName>,
 }
 
 struct ProjectRow {
@@ -138,6 +190,15 @@ pub struct ProjectMetaSpec {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProjectError {
+    /// PostgreSQL rejected the configured exclusion expression.
+    #[error("invalid project exclusion pattern: {message}")]
+    InvalidExcludePattern {
+        /// PostgreSQL's regular expression diagnostic.
+        message: String,
+    },
+    /// PostgreSQL text cannot represent a NUL byte.
+    #[error("project search contains a NUL byte")]
+    InvalidSearch,
     /// A live project already uses the name.
     #[error("project name already exists")]
     ProjectExists,
@@ -183,6 +244,37 @@ impl From<sqlx::Error> for ProjectError {
             _ => Self::Database(error),
         }
     }
+}
+
+fn listing_error(error: sqlx::Error) -> ProjectError {
+    if sqlstate(&error).as_deref() == Some("2201B")
+        && let sqlx::Error::Database(db) = &error
+    {
+        return ProjectError::InvalidExcludePattern {
+            message: db.message().to_owned(),
+        };
+    }
+    error.into()
+}
+
+/// Checks a project name filter using PostgreSQL ARE syntax, without translating
+/// MySQL `RLIKE` (ICU) patterns. For instance, `\b` denotes backspace rather
+/// than a word boundary, and ICU named groups are unsupported.
+///
+/// # Errors
+///
+/// Returns [`ProjectError::InvalidExcludePattern`] for a malformed expression,
+/// or a database error if the validation query fails.
+pub async fn validate_exclude_pattern(
+    conn: &mut PgConnection,
+    pattern: &str,
+) -> Result<(), ProjectError> {
+    // A generic plan may never evaluate the filter on an empty result set.
+    sqlx::query_scalar!(r#"SELECT '' COLLATE "C" ~ $1"#, pattern)
+        .fetch_one(conn)
+        .await
+        .map_err(listing_error)?;
+    Ok(())
 }
 
 /// Builds the home project name without looking up or creating a project.
@@ -239,6 +331,21 @@ pub trait ProjectRepository: Sync {
         conn: &mut PgConnection,
         viewer: ProjectViewer,
     ) -> impl Future<Output = Result<Vec<Project>, ProjectError>> + Send;
+
+    /// Lists summaries with the same visibility predicate as [`Self::list_visible`].
+    /// Keep both predicates in sync. Live names are unique, so a recreated name
+    /// at the cursor does not reappear even though its ID has changed.
+    ///
+    /// # Errors
+    ///
+    /// Rejects NUL in search and invalid exclusion expressions, and propagates
+    /// database and stored name errors.
+    fn list_visible_page(
+        &self,
+        conn: &mut PgConnection,
+        viewer: ProjectViewer,
+        query: &ProjectListQuery<'_>,
+    ) -> impl Future<Output = Result<ProjectPage, ProjectError>> + Send;
 
     /// Locks a live project for changes until the caller ends the transaction.
     fn lock(
@@ -368,9 +475,13 @@ impl ProjectRepository for PgProjects {
                      AND NOT EXISTS (
                          SELECT 1 FROM role_assignments ra
                          WHERE ra.project_id = f.project_id AND ra.package_id IS NULL
-                           AND (ra.user_id = $1 OR ra.group_id IN (
-                               SELECT gm.group_id FROM group_members gm WHERE gm.user_id = $1
-                           ))
+                           AND ra.user_id = $1
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 FROM role_assignments ra
+                         JOIN group_members gm ON gm.group_id = ra.group_id
+                         WHERE ra.project_id = f.project_id AND ra.package_id IS NULL
+                           AND gm.user_id = $1
                      )
                )
              ORDER BY p.name, p.id",
@@ -381,6 +492,81 @@ impl ProjectRepository for PgProjects {
         .into_iter()
         .map(|row| Ok(row.try_into()?))
         .collect()
+    }
+
+    async fn list_visible_page(
+        &self,
+        conn: &mut PgConnection,
+        viewer: ProjectViewer,
+        query: &ProjectListQuery<'_>,
+    ) -> Result<ProjectPage, ProjectError> {
+        let search = query.search.filter(|s| !s.is_empty());
+        if search.is_some_and(|s| s.contains('\0')) {
+            return Err(ProjectError::InvalidSearch);
+        }
+        let exclude = query.exclude_pattern.filter(|s| !s.trim().is_empty());
+        if let Some(pattern) = exclude {
+            validate_exclude_pattern(conn, pattern).await?;
+        }
+        let user_id = match viewer {
+            ProjectViewer::User { user_id } => Some(user_id),
+            ProjectViewer::Anonymous | ProjectViewer::Admin => None,
+        };
+        let limit = query.limit.0;
+        let mut rows = sqlx::query_as!(
+            ProjectSummaryRow,
+            r#"SELECT p.name, p.title FROM projects p
+               WHERE p.deleted_at IS NULL
+                 AND p.name > COALESCE($1, '')
+                 AND ($2::text IS NULL
+                      OR strpos(lower(p.name), lower($2 COLLATE "C")) > 0
+                      OR strpos(lower(p.title COLLATE "und-x-icu"), lower($2 COLLATE "und-x-icu")) > 0)
+                 AND ($3::text IS NULL OR p.name !~ $3)
+                 AND ($4 OR NOT EXISTS (
+                     SELECT 1 FROM flags f
+                     WHERE f.project_id = p.id AND f.package_id IS NULL
+                       AND f.kind = 'access' AND f.state = 'disable'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM role_assignments ra
+                           WHERE ra.project_id = f.project_id AND ra.package_id IS NULL
+                             AND ra.user_id = $5
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM role_assignments ra
+                           JOIN group_members gm ON gm.group_id = ra.group_id
+                           WHERE ra.project_id = f.project_id AND ra.package_id IS NULL
+                             AND gm.user_id = $5
+                       )
+                 ))
+               ORDER BY p.name, p.id LIMIT $6"#,
+            query.after.map(ProjectName::as_str),
+            search,
+            exclude,
+            viewer == ProjectViewer::Admin,
+            user_id,
+            i64::from(limit) + 1,
+        )
+        .fetch_all(conn)
+        .await
+        .map_err(listing_error)?;
+
+        let has_more = rows.len() > usize::from(limit);
+        rows.truncate(usize::from(limit));
+        let items = rows
+            .into_iter()
+            .map(|row| {
+                Ok(ProjectSummary {
+                    name: row.name.try_into()?,
+                    title: row.title,
+                })
+            })
+            .collect::<Result<Vec<_>, NameError>>()?;
+        let next_after = if has_more {
+            items.last().map(|item| item.name.clone())
+        } else {
+            None
+        };
+        Ok(ProjectPage { items, next_after })
     }
 
     async fn lock(&self, tx: &mut PgTransaction<'_>, id: i64) -> Result<Project, ProjectError> {
@@ -554,4 +740,17 @@ async fn live_project_id(conn: &mut PgConnection, name: &ProjectName) -> Result<
     .fetch_optional(conn)
     .await?
     .ok_or_else(|| ProjectError::UnknownProject(name.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PageLimit;
+
+    #[test]
+    fn page_limit_rejects_out_of_range_sizes() {
+        assert_eq!(PageLimit::new(0), None);
+        assert_eq!(PageLimit::new(1), Some(PageLimit(1)));
+        assert_eq!(PageLimit::new(500), Some(PageLimit(500)));
+        assert_eq!(PageLimit::new(501), None);
+    }
 }
