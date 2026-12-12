@@ -64,7 +64,42 @@
 
 {{- define "obsr.storageReviewerDirectory" -}}/var/run/secrets/obsr/kubernetes{{- end -}}
 
-{{- define "obsr.storageKeyDirectory" -}}/etc/obsr/keys{{- end -}}
+{{- define "obsr.capabilityKeyDirectory" -}}/etc/obsr/keys{{- end -}}
+
+{{- define "obsr.capabilityKeyConfig" -}}
+{{- $keys := list -}}
+{{- $kids := dict -}}
+{{- range .refs -}}
+  {{- if hasKey $kids .kid -}}
+    {{- fail (printf "%s repeats kid %q" $.valuesPath .kid) -}}
+  {{- end -}}
+  {{- $_ := set $kids .kid true -}}
+  {{- $keys = append $keys (dict "kid" .kid "public_key_file" (printf "%s/%s.pem" (include "obsr.capabilityKeyDirectory" $) .kid)) -}}
+{{- end -}}
+{{- if and .signingKid (not (hasKey $kids .signingKid)) -}}
+  {{- fail (printf "dispatcher.capability.signingKid must match a kid in %s" .valuesPath) -}}
+{{- end -}}
+{{- toYaml $keys -}}
+{{- end -}}
+
+{{- define "obsr.capabilityKeyVolume" -}}
+- name: capability-keys
+  projected:
+    sources:
+      {{- range . }}
+      - secret:
+          name: {{ .existingSecret | quote }}
+          items:
+            - key: {{ .publicKeyKey | quote }}
+              path: {{ printf "%s.pem" .kid | quote }}
+      {{- end }}
+{{- end -}}
+
+{{- define "obsr.capabilityKeyMount" -}}
+- name: capability-keys
+  mountPath: {{ include "obsr.capabilityKeyDirectory" . }}
+  readOnly: true
+{{- end -}}
 
 {{- define "obsr.storageConfigData" -}}
 {{- $config := include "obsr.configData" . | fromYaml -}}
@@ -76,15 +111,7 @@
 {{- if and (eq .component "repostore") (not $config.signer_endpoint) -}}
   {{- fail "repostore requires repostore.config.signer_endpoint" -}}
 {{- end -}}
-{{- $keys := list -}}
-{{- $kids := dict -}}
-{{- range $role.capabilityKeys -}}
-  {{- if hasKey $kids .kid -}}
-    {{- fail (printf "%s.capabilityKeys repeats kid %q" $.component .kid) -}}
-  {{- end -}}
-  {{- $_ := set $kids .kid true -}}
-  {{- $keys = append $keys (dict "kid" .kid "public_key_file" (printf "%s/%s.pem" (include "obsr.storageKeyDirectory" $) .kid)) -}}
-{{- end -}}
+{{- $keys := include "obsr.capabilityKeyConfig" (dict "refs" $role.capabilityKeys "valuesPath" (printf "%s.capabilityKeys" .component)) | fromYamlArray -}}
 {{- $probes := $config.probes | default dict -}}
 {{- $_ := set $probes "listen" (printf "0.0.0.0:%s" (include "obsr.adminPort" .)) -}}
 {{- $_ := set $config "probes" $probes -}}
@@ -92,7 +119,15 @@
 {{- $storage := $config.storage | default dict -}}
 {{- $auth := $storage.service_auth | default dict -}}
 {{- $_ := set $auth "audience" .root.Values.storageAuth.audience -}}
-{{- $_ := set $auth "allowed_service_accounts" $role.serviceAuth.allowedServiceAccounts -}}
+{{- $accounts := $role.serviceAuth.allowedServiceAccounts -}}
+{{- if and (eq .component "repostore") .root.Values.dispatcher.enabled -}}
+  {{- $dispatcher := include "obsr.componentFullname" (dict "root" .root "component" "dispatcher") -}}
+  {{- $accounts = append $accounts (printf "system:serviceaccount:%s:%s" .root.Release.Namespace $dispatcher) | uniq -}}
+{{- end -}}
+{{- if not $accounts -}}
+  {{- fail (printf "%s.serviceAuth.allowedServiceAccounts must list at least one caller" .component) -}}
+{{- end -}}
+{{- $_ := set $auth "allowed_service_accounts" $accounts -}}
 {{- $_ := set $auth "token_review" (dict "api_server" "https://kubernetes.default.svc/" "ca_file" (printf "%s/ca.crt" $reviewer) "token_file" (printf "%s/token" $reviewer)) -}}
 {{- $_ := set $storage "service_auth" $auth -}}
 {{- $_ := set $storage "capability_keys" $keys -}}
@@ -122,16 +157,7 @@
               - key: ca.crt
                 path: ca.crt
   {{- with (get .root.Values .component).capabilityKeys }}
-  - name: capability-keys
-    projected:
-      sources:
-        {{- range . }}
-        - secret:
-            name: {{ .existingSecret | quote }}
-            items:
-              - key: {{ .publicKeyKey | quote }}
-                path: {{ printf "%s.pem" .kid | quote }}
-        {{- end }}
+  {{- include "obsr.capabilityKeyVolume" . | nindent 2 }}
   {{- end }}
 {{- end -}}
 
@@ -143,9 +169,7 @@
     mountPath: {{ include "obsr.storageReviewerDirectory" . }}
     readOnly: true
   {{- if (get .root.Values .component).capabilityKeys }}
-  - name: capability-keys
-    mountPath: {{ include "obsr.storageKeyDirectory" . }}
-    readOnly: true
+  {{- include "obsr.capabilityKeyMount" . | nindent 2 }}
   {{- end }}
 {{- end -}}
 

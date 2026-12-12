@@ -1,0 +1,110 @@
+{{- if .Values.dispatcher.enabled -}}
+{{- $context := dict "root" . "component" "dispatcher" "imageName" "backend" "dependencies" (list "database" "redis") -}}
+{{- $_ := set $context "configData" (include "obsr.dispatcher.configData" $context) -}}
+{{- $dispatcher := .Values.dispatcher -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "obsr.componentFullname" $context }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+spec:
+  replicas: {{ $dispatcher.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "obsr.selectorLabels" $context | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "obsr.labels" $context | nindent 8 }}
+      annotations:
+        {{- include "obsr.podAnnotations" $context | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "obsr.componentFullname" $context }}
+      terminationGracePeriodSeconds: 60
+      {{- include "obsr.podSecurity" $context | nindent 6 }}
+      affinity:
+        {{- with $dispatcher.affinity }}
+        {{- toYaml . | nindent 8 }}
+        {{- else }}
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "obsr.selectorLabels" $context | nindent 20 }}
+        {{- end }}
+      {{- with $dispatcher.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $dispatcher.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: dispatcher
+          image: {{ include "obsr.image" $context | quote }}
+          imagePullPolicy: {{ default "IfNotPresent" $dispatcher.image.pullPolicy }}
+          command: [obsr-backend]
+          args: [dispatcher, --config, /etc/obsr/dispatcher.yaml]
+          ports:
+            - name: grpc
+              containerPort: {{ include "obsr.dispatcher.port" $context }}
+            {{- include "obsr.adminContainerPort" $context | nindent 12 }}
+          {{- include "obsr.containerSecurity" $context | nindent 10 }}
+          {{- include "obsr.adminProbes" $context | nindent 10 }}
+          {{- include "obsr.volumeMounts" $context | nindent 10 }}
+          {{- include "obsr.storageClientTokenMount" $context | nindent 12 }}
+          {{- include "obsr.capabilityKeyMount" $context | nindent 12 }}
+            - name: capability-signing
+              mountPath: {{ include "obsr.dispatcher.signingDirectory" $context }}
+              readOnly: true
+            {{- if $dispatcher.tls.existingSecret }}
+            - name: dispatcher-tls
+              mountPath: {{ include "obsr.dispatcher.tlsDirectory" $context }}
+              readOnly: true
+            {{- end }}
+          {{- with $dispatcher.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $dispatcher.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- include "obsr.volumes" $context | nindent 6 }}
+      {{- include "obsr.storageClientTokenVolume" $context | nindent 8 }}
+      {{- include "obsr.capabilityKeyVolume" $dispatcher.capability.verificationKeys | nindent 8 }}
+        - name: capability-signing
+          secret:
+            secretName: {{ $dispatcher.capability.existingSecret | quote }}
+            defaultMode: 288 # 0440
+            items:
+              - key: {{ $dispatcher.capability.privateKeyKey | quote }}
+                path: private.pem
+        {{- with $dispatcher.tls }}
+        {{- if .existingSecret }}
+        - name: dispatcher-tls
+          secret:
+            secretName: {{ .existingSecret | quote }}
+            defaultMode: 288 # 0440
+            items:
+              - key: {{ .certKey | quote }}
+                path: tls.crt
+              - key: {{ .keyKey | quote }}
+                path: tls.key
+              {{- with .clientCaKey }}
+              - key: {{ . | quote }}
+                path: ca.crt
+              {{- end }}
+        {{- end }}
+        {{- end }}
+{{- end -}}

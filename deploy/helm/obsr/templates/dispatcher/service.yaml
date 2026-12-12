@@ -1,0 +1,25 @@
+{{- if .Values.dispatcher.enabled -}}
+{{- $context := dict "root" . "component" "dispatcher" -}}
+{{- $h2c := not .Values.dispatcher.tls.existingSecret -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "obsr.componentFullname" $context }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+  {{- if and $h2c (eq .Values.routing.mode "ingress") (eq .Values.routing.ingress.preset "traefik") }}
+  annotations:
+    traefik.ingress.kubernetes.io/service.serversscheme: h2c
+  {{- end }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "obsr.selectorLabels" $context | nindent 4 }}
+  ports:
+    - name: grpc
+      port: {{ include "obsr.dispatcher.port" $context }}
+      targetPort: grpc
+      {{- if $h2c }}
+      appProtocol: kubernetes.io/h2c
+      {{- end }}
+{{- end -}}

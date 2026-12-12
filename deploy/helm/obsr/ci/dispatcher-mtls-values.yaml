@@ -1,0 +1,9 @@
+routing:
+  routes:
+    worker: null
+dispatcher:
+  tls:
+    existingSecret: ci-dispatcher-tls
+    certKey: certificate.pem
+    keyKey: server.pem
+    clientCaKey: clients.pem

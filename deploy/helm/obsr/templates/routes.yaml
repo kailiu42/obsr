@@ -6,6 +6,9 @@
 {{- range $name, $route := $routing.routes -}}
 {{- $owner := get $root.Values $route.component -}}
 {{- if and $owner $owner.enabled -}}
+{{- if and (eq $route.component "dispatcher") $root.Values.dispatcher.tls.existingSecret -}}
+  {{- fail (printf "routing.routes.%s requires h2c; remove the route when enabling dispatcher.tls" $name) -}}
+{{- end -}}
 {{- $hostname := include "obsr.routeHostname" (dict "root" $root "host" $route.host "name" $name) -}}
 {{- range $otherHost, $otherKind := $hostKinds -}}
   {{- if and (ne $route.kind $otherKind) (include "obsr.routeHostnamesOverlap" (list $hostname $otherHost)) -}}

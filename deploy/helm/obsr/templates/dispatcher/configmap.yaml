@@ -1,0 +1,5 @@
+{{- if .Values.dispatcher.enabled -}}
+{{- $context := dict "root" . "component" "dispatcher" "dependencies" (list "database" "redis") -}}
+{{- $_ := set $context "configData" (include "obsr.dispatcher.configData" $context) -}}
+{{- include "obsr.configMap" $context -}}
+{{- end -}}

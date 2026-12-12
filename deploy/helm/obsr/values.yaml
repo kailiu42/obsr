@@ -94,6 +94,12 @@ routing:
       paths: [/ui-api/]
       backend:
         port: 8080
+    worker:
+      component: dispatcher
+      kind: grpc
+      host: worker
+      backend:
+        port: 9090
 
 networkPolicy:
   enabled: true
@@ -118,6 +124,11 @@ networkPolicy:
     webui:
       gateway: true
       ports: [8080]
+    dispatcher:
+      gateway: true
+      ports: [9090]
+    # Dispatcher-to-repostore access is added when both roles are enabled.
+    repostore: {}
 
 rbac:
   # Grant TokenReview only to chart-managed srcstore/repostore ServiceAccounts.
@@ -163,12 +174,30 @@ repostore:
   enabled: false
   shards: []
   serviceAuth:
+    # The dispatcher ServiceAccount from this release is included when enabled.
     allowedServiceAccounts: []
   capabilityKeys: []
 scheduler:
   enabled: false
 dispatcher:
   enabled: false
+  replicas: 2
+  image: {}
+  config: {}
+  capability:
+    signingKid: ""
+    # Existing Secret with the Ed25519 PKCS#8 private PEM.
+    existingSecret: ""
+    privateKeyKey: private.pem
+    # Include signingKid and any old public keys still in use.
+    verificationKeys: []
+  tls:
+    # Leave empty for h2c behind the Gateway. Set only for native gRPC TLS.
+    existingSecret: ""
+    certKey: tls.crt
+    keyKey: tls.key
+    # Optional key in the TLS Secret; setting it requires a client certificate.
+    clientCaKey: ""
 signer:
   enabled: false
 publisher:

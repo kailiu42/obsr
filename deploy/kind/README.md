@@ -60,23 +60,27 @@ the chart reads it from the copied `obsr-valkey` Secret's `password` key.
 
 ## Deploy and try the browser UI
 
-`up` creates the browser session encryption key in `obsr-api-session`
-and reuses it from local state on later runs. After `up`, load images
+`up` creates Secrets for the browser session encryption key and the
+dispatcher's Ed25519 key pair, reusing the keys from local state on later
+runs. Rerun `up` on an older development cluster to provision the
+dispatcher Secrets. After `up`, load images
 ([build instructions](../container/README.md)) and run the chart with
 migrations enabled. For example, with local images tagged `dev-1`:
 
 ```sh
-deploy/kind/obsr-kind.sh load-image obsr-admin:dev-1 obsr-api:dev-1 obsr-webui:dev-1
+deploy/kind/obsr-kind.sh load-image obsr-admin:dev-1 obsr-api:dev-1 obsr-webui:dev-1 obsr-backend:dev-1
 deploy/kind/obsr-kind.sh deploy \
   --set-string global.image.registry= \
   --set migrations.enabled=true \
   --set-string migrations.image.tag=dev-1 \
   --set-string api.image.tag=dev-1 \
-  --set-string webui.image.tag=dev-1
+  --set-string webui.image.tag=dev-1 \
+  --set-string dispatcher.image.tag=dev-1
 
 export KUBECONFIG="$PWD/deploy/kind/.state/kubeconfig"
 kubectl -n obsr rollout status deployment/obsr-api --timeout=180s
 kubectl -n obsr rollout status deployment/obsr-webui --timeout=180s
+kubectl -n obsr rollout status deployment/obsr-dispatcher --timeout=180s
 ```
 
 Open `https://build.obsr.localhost:8443/` in a browser that trusts the
@@ -116,6 +120,7 @@ deploy/kind/obsr-kind.sh deploy -f deploy/kind/values-storage.yaml \
   --set-string global.image.registry= \
   --set api.enabled=false --set webui.enabled=false \
   --set-string migrations.image.tag=dev-1 \
+  --set-string dispatcher.image.tag=dev-1 \
   --set-string srcstore.image.tag=dev-1 \
   --set-string repostore.image.tag=dev-1 \
   --set-string 'srcstore.shards[0].externalOrigin=https://storage.obsr.localhost:8443' \
@@ -145,8 +150,9 @@ kubectl -n obsr create token obsr-storage-smoke --audience=obsr-storage --durati
 kubectl -n obsr delete serviceaccount obsr-storage-smoke
 ```
 
-The overlay does not provision worker capability keys or a signer. It checks
-storage startup and internal authentication, not builds or artifact signing.
+The storage overlay uses the dispatcher's public capability key, but does
+not deploy a signer. This smoke test checks storage startup and internal
+authentication, not builds or artifact signing.
 
 ## Deploy a development worker
 
@@ -164,10 +170,10 @@ export KUBECONFIG="$PWD/deploy/kind/.state/kubeconfig"
 kubectl -n obsr-workers logs daemonset/obsr-worker
 ```
 
-The worker only becomes ready once it connects to a running WorkerGateway.
-This overlay does not provide a dispatcher, storage capability signer or
-build queue. For builds, bring up those services and the storage routes;
-override `worker.config.gateway.url` and
+The worker only becomes ready once it connects to a running WorkerGateway
+(`https://worker.obsr.localhost:9443` with the default domain). Start the
+dispatcher with `deploy` as shown above. To run builds, also configure the
+build queue, storage shards and signer. Override `worker.config.gateway.url` and
 `worker.config.storage.trusted_origins` if using different endpoints.
 Use the same kind provider for all commands, and do not enable privileged
 workloads on a shared cluster.
