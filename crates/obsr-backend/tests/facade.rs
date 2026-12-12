@@ -26,7 +26,9 @@ use obsr_db::testing::{TestDb, TestRedis};
 use obsr_model::types::{Attempt, BuildOutcome, FileName, JobId, MultibuildName, Prpa};
 use obsr_source::placement::PgShardCatalog;
 use obsr_storage_client::{ServiceToken, ShardRouter, StorageClient};
+use redis::aio::MultiplexedConnection;
 use time::OffsetDateTime;
+use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -41,6 +43,9 @@ const REPOSITORY_NAME: &str = "sample.rpm";
 const ARTIFACT_PATH: &str = "/v1/repo/Factory/standard/x86_64/sample:flavor/sample-1-1.x86_64.rpm";
 const REPOSITORY_PATH: &str = "/v1/repo/Factory/standard/x86_64/_repository/sample.rpm";
 const ARCHIVE_PATH: &str = "/v1/repo/Factory/standard/x86_64/sample:flavor/_log";
+
+// INFO counters are server-wide when live log tests share an external Valkey.
+static LIVE_LOG_TEST_LOCK: Mutex<()> = Mutex::const_new(());
 
 #[tokio::test]
 async fn lists_pg_results_and_streams_package_ranges_and_full_repository_files() {
@@ -288,6 +293,7 @@ async fn body(download: Download) -> Vec<u8> {
 
 #[tokio::test]
 async fn live_log_preserves_attempt_and_offsets_until_the_job_settles() {
+    let _guard = LIVE_LOG_TEST_LOCK.lock().await;
     let shard = MockServer::start().await;
     let mut fixture = Fixture::start(&shard).await;
     let valkey = TestRedis::start().await;
@@ -404,6 +410,86 @@ async fn live_log_preserves_attempt_and_offsets_until_the_job_settles() {
     );
     valkey.close().await;
     fixture.db.close().await;
+}
+
+#[tokio::test]
+async fn live_log_reads_near_the_tail_with_bounded_valkey_commands() {
+    const CHUNKS: usize = 2_000;
+    const CHUNK_BYTES: usize = 16;
+    const LOG_BYTES: usize = CHUNKS * CHUNK_BYTES;
+
+    let _guard = LIVE_LOG_TEST_LOCK.lock().await;
+    let shard = MockServer::start().await;
+    let mut fixture = Fixture::start(&shard).await;
+    let valkey = TestRedis::start().await;
+    let redis = valkey.redis();
+    fixture.enqueue_jobs(&[&fixture.package]).await;
+    let lease = fixture.claim_job("worker").await;
+    let job = lease.job.id.to_string();
+
+    let mut expected = Vec::with_capacity(LOG_BYTES);
+    for index in 0..CHUNKS {
+        let bytes = (index as u128).to_le_bytes();
+        redis
+            .append_log(&job, lease.job.attempt.get(), expected.len() as u64, &bytes)
+            .await
+            .expect("write live log chunk");
+        expected.extend_from_slice(&bytes);
+    }
+    fixture.backend = fixture.backend.with_redis(redis.clone());
+
+    let mut connection = redis::Client::open(valkey.url())
+        .expect("configure Valkey commandstats client")
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect to Valkey for commandstats");
+    for (start, limit, max_calls) in [(LOG_BYTES - 40, 4096, 2), (0, LOG_BYTES, 20)] {
+        let before = stream_range_calls(&mut connection).await;
+        let log = fixture
+            .backend
+            .live_log(&fixture.prpa, &fixture.package, start as u64, limit)
+            .await
+            .expect("query active attempt")
+            .expect("read available bytes from active attempt");
+        let calls = stream_range_calls(&mut connection).await - before;
+
+        assert_eq!(log.job, lease.job);
+        assert_eq!(log.offset, start as u64, "read starting at {start}");
+        assert_eq!(log.data, expected[start..], "read starting at {start}");
+        assert!(
+            calls <= max_calls,
+            "read from {start} with limit {limit} used {calls} range commands; expected at most {max_calls}"
+        );
+    }
+
+    valkey.close().await;
+    fixture.db.close().await;
+}
+
+async fn stream_range_calls(connection: &mut MultiplexedConnection) -> u64 {
+    let stats: String = redis::cmd("INFO")
+        .arg("commandstats")
+        .query_async(connection)
+        .await
+        .expect("read Valkey commandstats");
+    stats
+        .lines()
+        .filter_map(|line| {
+            let (command, fields) = line.split_once(':')?;
+            if !matches!(command, "cmdstat_xrange" | "cmdstat_xrevrange") {
+                return None;
+            }
+            let count = fields
+                .split(',')
+                .find_map(|field| field.strip_prefix("calls="))
+                .expect("Valkey commandstats includes the call count");
+            Some(
+                count
+                    .parse::<u64>()
+                    .expect("parse Valkey command call count"),
+            )
+        })
+        .sum()
 }
 
 #[tokio::test]

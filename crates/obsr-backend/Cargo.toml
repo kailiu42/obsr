@@ -31,6 +31,7 @@ tracing.workspace = true
 anyhow.workspace = true
 obsr-db = { workspace = true, features = ["testing"] }
 obsr-source = { workspace = true, features = ["testing"] }
+redis.workspace = true
 tempfile.workspace = true
 time.workspace = true
 wiremock.workspace = true

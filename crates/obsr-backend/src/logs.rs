@@ -1,11 +1,12 @@
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::ops::Bound::{Excluded, Unbounded};
+use std::ops::ControlFlow;
 use std::time::SystemTime;
 
 use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, JobAttempt, PgBuildJobs};
 use obsr_db::build::{self, BuildError};
-use obsr_db::redis::{Redis, RedisOp, best_effort};
+use obsr_db::redis::{LogChunk, Redis, RedisOp, best_effort};
 use obsr_model::types::{MultibuildName, Prpa};
 use obsr_storage_client::v1::{ByteRange as StorageRange, LogSelect as StorageLogSelect};
 use obsr_storage_client::{ClientError, ShardId};
@@ -13,11 +14,6 @@ use reqwest::{Response, StatusCode};
 
 use crate::download::{content_length, last_modified};
 use crate::{Backend, BackendError, ByteRange, Download};
-
-// StreamLog caps each chunk at 1 MiB. Look behind the requested byte so we can
-// serve an offset inside a retained chunk without rereading the whole stream.
-const MAX_LIVE_CHUNK_BYTES: u64 = 1024 * 1024;
-const LIVE_READ_BATCH: NonZeroUsize = NonZeroUsize::new(16).expect("nonzero live log batch size");
 
 /// Selects which build's logfile to read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,47 +241,152 @@ impl Backend {
 
 async fn read_live_bytes(redis: &Redis, job: JobAttempt, start: u64, max_bytes: usize) -> LiveLog {
     let id = job.id.to_string();
-    let mut lower = Included(start.saturating_sub(MAX_LIVE_CHUNK_BYTES - 1));
-    let mut offset = start;
-    let mut data = Vec::new();
-    'pages: loop {
+    let mut read = LiveRead::new(start, max_bytes);
+    let mut lower = Unbounded;
+    match best_effort(
+        RedisOp::SeekLog,
+        redis.seek_log(&id, job.attempt.get(), start).await,
+    ) {
+        None => return read.finish(job),
+        Some(Some(chunk)) => {
+            // Resume after the actual chunk, not start: a concurrent append
+            // may still straddle start if the stream was shorter at seek time.
+            lower = Excluded(chunk.offset);
+            if read.push(chunk).is_break() {
+                return read.finish(job);
+            }
+        }
+        Some(None) => {}
+    }
+    loop {
+        let batch = read.next_batch();
         let Some(chunks) = best_effort(
             RedisOp::ReadLog,
             redis
-                .read_log(&id, job.attempt.get(), (lower, Unbounded), LIVE_READ_BATCH)
+                .read_log(&id, job.attempt.get(), (lower, Unbounded), batch)
                 .await,
         ) else {
             break;
         };
         let Some(last) = chunks.last() else { break };
         lower = Excluded(last.offset);
-        let final_page = chunks.len() < LIVE_READ_BATCH.get();
-        for mut chunk in chunks {
-            let next = offset + data.len() as u64;
-            let skip = next.saturating_sub(chunk.offset);
-            if skip >= chunk.data.len() as u64 {
-                continue;
-            }
-            let skip = skip as usize;
-            let count = (max_bytes - data.len()).min(chunk.data.len() - skip);
-            if data.is_empty() {
-                offset = start.max(chunk.offset);
-                chunk.data.truncate(skip + count);
-                chunk.data.drain(..skip);
-                data = chunk.data;
-            } else {
-                if chunk.offset > next {
-                    break 'pages;
-                }
-                data.extend_from_slice(&chunk.data[skip..skip + count]);
-            }
-            if data.len() == max_bytes {
-                break 'pages;
-            }
-        }
-        if final_page {
+        let final_page = chunks.len() < batch.get();
+        let progress = chunks.into_iter().try_for_each(|chunk| read.push(chunk));
+        if progress.is_break() || final_page {
             break;
         }
     }
-    LiveLog { job, offset, data }
+    read.finish(job)
+}
+
+struct LiveRead {
+    offset: u64,
+    data: Vec<u8>,
+    max_bytes: usize,
+    bytes_seen: usize,
+    chunks_seen: usize,
+}
+
+impl LiveRead {
+    fn new(start: u64, max_bytes: usize) -> Self {
+        Self {
+            offset: start,
+            data: Vec::new(),
+            max_bytes,
+            bytes_seen: 0,
+            chunks_seen: 0,
+        }
+    }
+
+    fn next_batch(&self) -> NonZeroUsize {
+        // Bound overfetch if small chunks are followed by much larger ones.
+        let count = match self.bytes_seen.checked_div(self.chunks_seen) {
+            None | Some(0) => 16,
+            Some(mean) => (self.max_bytes - self.data.len())
+                .div_ceil(mean)
+                .clamp(1, 128),
+        };
+        NonZeroUsize::new(count).expect("live log batch is at least one chunk")
+    }
+
+    fn push(&mut self, mut chunk: LogChunk) -> ControlFlow<()> {
+        self.bytes_seen += chunk.data.len();
+        self.chunks_seen += 1;
+        let next = self.offset + self.data.len() as u64;
+        let skip = next.saturating_sub(chunk.offset);
+        if skip >= chunk.data.len() as u64 {
+            return ControlFlow::Continue(());
+        }
+        let skip = skip as usize;
+        let count = (self.max_bytes - self.data.len()).min(chunk.data.len() - skip);
+        if self.data.is_empty() {
+            self.offset = next.max(chunk.offset);
+            chunk.data.truncate(skip + count);
+            chunk.data.drain(..skip);
+            self.data = chunk.data;
+        } else if chunk.offset > next {
+            return ControlFlow::Break(());
+        } else {
+            self.data.extend_from_slice(&chunk.data[skip..skip + count]);
+        }
+        if self.data.len() == self.max_bytes {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    fn finish(self, job: JobAttempt) -> LiveLog {
+        LiveLog {
+            job,
+            offset: self.offset,
+            data: self.data,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(offset: u64, data: &[u8]) -> LogChunk {
+        LogChunk {
+            offset,
+            data: data.to_vec(),
+        }
+    }
+
+    #[test]
+    fn reads_from_inside_a_chunk_up_to_the_byte_limit() {
+        let mut read = LiveRead::new(3, 4);
+        assert!(read.push(chunk(1, b"abcd")).is_continue());
+        assert!(read.push(chunk(5, b"efgh")).is_break());
+        assert_eq!(read.offset, 3);
+        assert_eq!(read.data, b"cdef");
+    }
+
+    #[test]
+    fn skips_old_chunks_and_only_crosses_a_leading_gap() {
+        let mut read = LiveRead::new(8, 100);
+        assert!(read.push(chunk(1, b"abc")).is_continue());
+        assert!(read.push(chunk(5, b"def")).is_continue());
+        assert_eq!(read.offset, 8);
+        assert!(read.data.is_empty());
+        assert!(read.push(chunk(10, b"ghi")).is_continue());
+        assert!(read.push(chunk(14, b"jkl")).is_break());
+        assert_eq!(read.offset, 10);
+        assert_eq!(read.data, b"ghi");
+    }
+
+    #[test]
+    fn estimates_page_size_from_whole_chunks_and_remaining_bytes() {
+        let mut read = LiveRead::new(3, 140);
+        assert_eq!(read.next_batch().get(), 16);
+        assert!(read.push(chunk(2, b"x")).is_continue());
+        assert_eq!(read.next_batch().get(), 128);
+        assert!(read.push(chunk(3, b"abc")).is_continue());
+        assert_eq!(read.next_batch().get(), 69);
+        assert!(read.push(chunk(6, &[0; 136])).is_continue());
+        assert_eq!(read.next_batch().get(), 1);
+    }
 }
