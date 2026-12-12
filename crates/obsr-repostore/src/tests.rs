@@ -22,7 +22,7 @@ use obsr_db::build::jobs::{
 use obsr_db::build::meta::{BuildMetaContents, BuildMetaRepository as _, PgBuildMeta, meta_md5};
 use obsr_db::build::{SchedulerEpoch, Target, resolve_target};
 use obsr_db::dispatch::DispatchQueue as _;
-use obsr_db::events::EventConsumer;
+use obsr_db::events::{EventBatch, EventConsumer};
 use obsr_db::leader::LeaderElector;
 use obsr_db::pool::Db;
 use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
@@ -34,6 +34,7 @@ use obsr_db::storage::{
 };
 use obsr_db::testing::{TestDb, expire_build_job_lease};
 use obsr_filestore::{Volume, VolumeIdentity, VolumeOptions, layout::RepoLayout};
+use obsr_model::events::{BuildFinishedV1, EventPayload as _};
 use obsr_model::types::{BuildOutcome, JobId, MultibuildName, Prpa};
 use obsr_proto::capability::{CapabilityKeyring, CapabilitySigner, CapabilityToken};
 use obsr_proto::dataplane::{REPR_DIGEST, UPLOAD_CONTENT_TYPE, UPLOAD_OFFSET};
@@ -48,7 +49,7 @@ use obsr_storage_client::v1::{
 use obsr_storage_client::{ShardEndpoint, ShardId, ShardKind};
 use sha2::Sha256;
 use tempfile::TempDir;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tower::ServiceExt as _;
 
 use super::{Repostore, VolumeSettings, importer};
@@ -70,6 +71,7 @@ const FULL_NAME: &str = "obsr-repostore-fixture.rpm";
 const FIRST_LOG: &[u8] = b"first build ok\n";
 const SECOND_LOG: &[u8] = b"later build ok\n";
 const VIEW_TIMEOUT: Duration = Duration::from_secs(30);
+const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct InternalService;
 
@@ -670,13 +672,42 @@ async fn resume_commit_and_fence_an_expired_attempt() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Autovacuum ANALYZE or transactions in other databases can hold back the
+/// cluster-wide snapshot xmin, delaying delivery even after import commits.
+async fn visible_events(
+    consumer: &EventConsumer,
+    expected: usize,
+) -> anyhow::Result<EventBatch<'_>> {
+    // Leave room for duplicates so the exact count assertion can catch them.
+    let limit = NonZeroU32::new(u32::try_from(expected + 2)?).expect("positive limit");
+    let mut visible = 0;
+    timeout(EVENT_TIMEOUT, async {
+        loop {
+            let batch = consumer.begin(limit).await?;
+            visible = batch.events().len();
+            if visible >= expected {
+                return Ok(batch);
+            }
+            // Keep the visible prefix eligible for the next read.
+            batch.rollback().await?;
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .with_context(|| {
+        format!("only {visible} of {expected} build.finished events became visible within {EVENT_TIMEOUT:?}")
+    })?
+}
+
 #[tokio::test]
 async fn rpm_import_updates_full_and_serves_consistent_ranged_representations() -> anyhow::Result<()>
 {
     let fixture = Fixture::start().await?;
     let mut last_tag = None;
+    let mut leases = Vec::with_capacity(2);
     for (rpm, expected_version) in [(RPM_1, "1"), (RPM_2, "2")] {
         let lease = fixture.schedule().await?;
+        leases.push(lease);
         let manifest = fixture.stage_rpm(lease, rpm).await;
         assert_eq!(
             settlement(
@@ -868,14 +899,20 @@ async fn rpm_import_updates_full_and_serves_consistent_ranged_representations() 
     let events = EventConsumer::register(
         fixture.db().pool(),
         "repostore-tests",
-        Some(&["build.finished".into()]),
+        Some(&[BuildFinishedV1::TYPE.into()]),
     )
     .await?;
-    let batch = events
-        .begin(NonZeroU32::new(4).expect("positive limit"))
-        .await?;
+    let batch = visible_events(&events, 2).await?;
     assert_eq!(batch.events().len(), 2);
-    drop(batch);
+    for (event, lease) in batch.events().iter().zip(leases) {
+        assert_eq!(event.kind, BuildFinishedV1::TYPE);
+        let payload = serde_json::from_value::<BuildFinishedV1>(event.payload.clone())?;
+        assert_eq!(
+            (payload.job_id, payload.attempt, payload.outcome),
+            (lease.job.id, lease.job.attempt, BuildOutcome::Succeeded)
+        );
+    }
+    batch.rollback().await?;
     fixture.close().await;
     Ok(())
 }
