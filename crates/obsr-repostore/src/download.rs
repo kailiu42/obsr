@@ -25,6 +25,7 @@ use obsr_storage_client::server::auth::{AuthError, ServiceCaller, WorkerCaller};
 use obsr_storage_client::server::response::{ApiError, BlobRead, ReadMethod, ReadSelection};
 use obsr_storage_client::v1::{LogSelect, OBSR_FULL_GENERATION};
 use serde::Deserialize;
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
 
 use crate::state::{RepostoreHandle, RepostoreState};
 
@@ -127,40 +128,31 @@ async fn indexed_binary(
 ) -> Result<Response> {
     let target = local_target(state, prpa).await?;
     let (binary, reader) = {
-        let lock = state.target_lock(&target);
-        let _guard = lock.lock().await;
-        repair_target(state, &target).await?;
-        if matches!(view, BinaryView::Full) {
-            ensure_full(state, &target).await?;
-        }
+        let _guard = read_view(state, &target).await?;
         let mut conn = state.db.pool().acquire().await.map_err(internal_error)?;
-        let (binary, dir, name) = match view {
-            BinaryView::Package(package) => {
-                let binary = PgBinaries
-                    .list_package(&mut conn, &target, package)
-                    .await
-                    .map_err(internal_error)?
-                    .into_iter()
-                    .find(|binary| binary.file.filename == name)
-                    .ok_or_else(not_found)?;
-                let dir = RepoLayout::package(target.repository_id, &target.arch, package);
-                (binary, dir, name)
-            }
+        let binary = match view {
+            BinaryView::Package(package) => PgBinaries
+                .list_package(&mut conn, &target, package)
+                .await
+                .map_err(internal_error)?
+                .into_iter()
+                .find(|binary| binary.file.filename == name)
+                .ok_or_else(not_found)?,
             BinaryView::Full => {
-                let entry = PgBinaries
+                PgBinaries
                     .resolve_full(&mut conn, &target, std::slice::from_ref(&name))
                     .await
                     .map_err(internal_error)?
                     .into_iter()
                     .next()
-                    .ok_or_else(not_found)?;
-                let dir = RepoLayout::full(target.repository_id, &target.arch);
-                (entry.binary, dir, name)
+                    .ok_or_else(not_found)?
+                    .binary
             }
         };
         drop(conn);
-        let path = dir
-            .and_then(|dir| dir.join(name.as_str()))
+        // The :full link is only a projection. Open its producer directly.
+        let path = RepoLayout::package(target.repository_id, &target.arch, &binary.package)
+            .and_then(|dir| dir.join(binary.file.filename.as_str()))
             .map_err(store_error)?;
         let reader = match state.volume.open_object(&path).await {
             Err(StoreError::NotFound) => {
@@ -172,20 +164,11 @@ async fn indexed_binary(
         (binary, reader)
     };
 
-    // The lock only protects selecting and opening the view. A published file is immutable;
-    // verifying and streaming this same descriptor cannot race a pathname replacement.
+    // Import verified the digest. The fd pins that immutable inode across replacements.
     if reader.len() != binary.file.size {
         tracing::warn!(
             binary_id = binary.id,
             "indexed repository file size differs"
-        );
-        return Err(view_unavailable().into());
-    }
-    let (reader, digest) = read_digest(reader).await?;
-    if digest != binary.file.sha256 {
-        tracing::warn!(
-            binary_id = binary.id,
-            "indexed repository file digest differs"
         );
         return Err(view_unavailable().into());
     }
@@ -297,14 +280,31 @@ async fn full_solv(
     let prpa = Prpa::new(project, repository, arch);
     let target = local_target(&state, &prpa).await?;
     let (generation, reader) = {
-        let lock = state.target_lock(&target);
-        let _guard = lock.lock().await;
-        repair_target(&state, &target).await?;
-        let generation = ensure_full(&state, &target).await?;
-        let path =
-            RepoLayout::full_solv(target.repository_id, &target.arch).map_err(store_error)?;
-        let reader = state.volume.open_object(&path).await.map_err(store_error)?;
-        (generation, reader)
+        let current = {
+            let _guard = read_view(&state, &target).await?;
+            crate::full::current(&state, &target)
+                .await
+                .map_err(view_error)?
+        };
+        if let Some(current) = current {
+            current
+        } else {
+            let writer = state.view_lock(&target).write_owned().await;
+            // Publication may have failed while we upgraded the lock.
+            let (_writer, generation) = if state.is_unsettled(&target) {
+                drop(writer);
+                repair_view(&state, &target).await?
+            } else {
+                let generation = crate::full::ensure(&state, &target)
+                    .await
+                    .map_err(view_error)?;
+                (writer, generation)
+            };
+            let path =
+                RepoLayout::full_solv(target.repository_id, &target.arch).map_err(store_error)?;
+            let reader = state.volume.open_object(&path).await.map_err(store_error)?;
+            (generation, reader)
+        }
     };
     let etag = strong_etag(generation);
     let mut response = if if_none_match(&headers, &etag) {
@@ -351,27 +351,44 @@ async fn open_repository_file(
     path: impl FnOnce(&Target) -> std::result::Result<VolumePath, StoreError>,
 ) -> Result<ObjectReader> {
     let target = local_target(state, prpa).await?;
-    let lock = state.target_lock(&target);
-    let _guard = lock.lock().await;
-    repair_target(state, &target).await?;
+    let _guard = read_view(state, &target).await?;
     let path = path(&target).map_err(store_error)?;
     Ok(state.volume.open_object(&path).await.map_err(store_error)?)
 }
 
-async fn repair_target(state: &RepostoreState, target: &Target) -> Result<()> {
-    crate::importer::repair_target(state, target)
-        .await
-        .map_err(|error| {
-            tracing::warn!(%error, ?target, "repository view could not be repaired");
-            view_unavailable().into()
-        })
+async fn read_view(state: &RepostoreState, target: &Target) -> Result<OwnedRwLockReadGuard<()>> {
+    let guard = state.view_lock(target).read_owned().await;
+    if !state.is_unsettled(target) {
+        return Ok(guard);
+    }
+    drop(guard);
+    let (writer, _) = repair_view(state, target).await?;
+    Ok(writer.downgrade())
 }
 
-async fn ensure_full(state: &RepostoreState, target: &Target) -> Result<u64> {
-    crate::full::ensure(state, target).await.map_err(|error| {
-        tracing::warn!(%error, ?target, "full repository index could not be reconciled");
-        view_unavailable().into()
-    })
+/// Enter only after observing an interrupted publication and releasing the view.
+/// Another reader may already have repaired it while we waited for the importer.
+async fn repair_view(
+    state: &RepostoreState,
+    target: &Target,
+) -> Result<(OwnedRwLockWriteGuard<()>, u64)> {
+    let _import = state.import_lock(target).lock_owned().await;
+    let writer = state.view_lock(target).write_owned().await;
+    if state.is_unsettled(target) {
+        crate::importer::replay_target(state, target)
+            .await
+            .map_err(view_error)?;
+    }
+    let generation = crate::full::ensure(state, target)
+        .await
+        .map_err(view_error)?;
+    state.mark_settled(target);
+    Ok((writer, generation))
+}
+
+fn view_error(error: anyhow::Error) -> Response {
+    tracing::warn!(%error, "repository view could not be reconciled");
+    view_unavailable()
 }
 
 async fn serve_unindexed(
@@ -380,29 +397,21 @@ async fn serve_unindexed(
     headers: &HeaderMap,
 ) -> Result<Response> {
     let modified = reader.mtime();
-    let (reader, sha256) = read_digest(reader).await?;
-    let mut response =
-        serve_file(reader, method, headers, strong_etag(&sha256), Some(&sha256)).await?;
+    let nanos = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(internal_error)?
+        .as_nanos();
+    let etag = strong_etag(format_args!(
+        "{:x}-{:x}-{nanos:x}",
+        reader.ino(),
+        reader.len()
+    ));
+    let mut response = serve_file(reader, method, headers, etag, None).await?;
     response.headers_mut().insert(
         header::LAST_MODIFIED,
         HeaderValue::try_from(httpdate::fmt_http_date(modified)).expect("HTTP dates are ASCII"),
     );
     Ok(response)
-}
-
-async fn read_digest(reader: ObjectReader) -> Result<(ObjectReader, Sha256)> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-
-    let (reader, digest) = reader.sha256().await.map_err(store_error)?;
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        hex.push(char::from(HEX[usize::from(byte >> 4)]));
-        hex.push(char::from(HEX[usize::from(byte & 0xf)]));
-    }
-    Ok((
-        reader,
-        hex.try_into().expect("32 bytes form a valid SHA-256"),
-    ))
 }
 
 async fn serve_file(

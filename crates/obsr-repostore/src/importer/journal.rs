@@ -360,11 +360,15 @@ impl Journal {
         Ok(())
     }
 
-    pub(super) async fn finish(&self, state: &RepostoreState) -> Result<()> {
-        let volume = &state.volume;
-        // Delete the intent first; once it is gone, no recovery pass needs
-        // any contents of this directory. A crash in recursive deletion is safe.
+    /// Retires the intent once no recovery pass needs this journal's contents.
+    pub(super) async fn retire(&self, volume: &Volume) -> Result<()> {
         volume.remove_file(&self.path.join(PREPARED)?).await?;
+        Ok(())
+    }
+
+    /// Removes the sealed input and staging tree after the intent is retired.
+    pub(super) async fn cleanup(&self, state: &RepostoreState) -> Result<()> {
+        let volume = &state.volume;
         let lock = state.attempt_lock(self.job.id, self.job.attempt);
         let _guard = lock.write().await;
         volume

@@ -27,7 +27,7 @@ pub(super) async fn recover(state: &RepostoreState) -> Result<()> {
                 repository_id,
                 arch: arch.name.try_into()?,
             };
-            let lock = state.target_lock(&target);
+            let lock = state.import_lock(&target);
             let _guard = lock.lock().await;
             repair_target(state, &target).await?;
         }
@@ -36,12 +36,41 @@ pub(super) async fn recover(state: &RepostoreState) -> Result<()> {
     sweep_incoming(state, SystemTime::now()).await
 }
 
-pub(super) async fn repair_target(state: &RepostoreState, target: &Target) -> Result<()> {
-    let pending = journals(state, target).await?;
-    replay(state, target, pending).await
+async fn repair_target(state: &RepostoreState, target: &Target) -> Result<()> {
+    if let Some(pending) = pending_repair(state, target).await? {
+        repair(state, target, pending).await?;
+    }
+    Ok(())
 }
 
-pub(super) async fn journals(state: &RepostoreState, target: &Target) -> Result<Vec<Journal>> {
+/// Checks for repair work under the import lock, without blocking view readers.
+pub(super) async fn pending_repair(
+    state: &RepostoreState,
+    target: &Target,
+) -> Result<Option<Vec<Journal>>> {
+    let pending = journals(state, target).await?;
+    Ok((!pending.is_empty() || state.is_unsettled(target)).then_some(pending))
+}
+
+/// Repairs pending journals and clears the marker. The caller holds the import lock.
+pub(super) async fn repair(
+    state: &RepostoreState,
+    target: &Target,
+    pending: Vec<Journal>,
+) -> Result<()> {
+    let lock = state.view_lock(target);
+    let _guard = lock.write().await;
+    replay(state, target, pending).await?;
+    state.mark_settled(target);
+    Ok(())
+}
+
+/// Replays journals with both the import lock and view writer held, without clearing the marker.
+pub(crate) async fn replay_target(state: &RepostoreState, target: &Target) -> Result<()> {
+    replay(state, target, journals(state, target).await?).await
+}
+
+async fn journals(state: &RepostoreState, target: &Target) -> Result<Vec<Journal>> {
     let tmp = RepoLayout::tmp(target.repository_id, &target.arch)?;
     directories(&state.volume, &tmp)
         .await?
@@ -59,11 +88,7 @@ pub(super) async fn journals(state: &RepostoreState, target: &Target) -> Result<
         .collect()
 }
 
-pub(super) async fn replay(
-    state: &RepostoreState,
-    target: &Target,
-    pending: Vec<Journal>,
-) -> Result<()> {
+async fn replay(state: &RepostoreState, target: &Target, pending: Vec<Journal>) -> Result<()> {
     for journal in pending {
         let Some(publish) = journal.read(&state.volume).await? else {
             state.volume.remove_tree(&journal.path).await?;
@@ -86,7 +111,8 @@ pub(super) async fn replay(
             if publish.is_success() {
                 full::ensure(state, target).await?;
             }
-            journal.finish(state).await?;
+            journal.retire(&state.volume).await?;
+            journal.cleanup(state).await?;
         } else {
             // PG rolled back or the job no longer exists. Never touch the
             // sealed input here: the same attempt may be reclaimed.

@@ -9,13 +9,15 @@ use obsr_db::build::jobs::{BuildImport, BuildJobRepository as _, FailureStage, P
 use obsr_db::build::meta::{BuildMetaRepository as _, PgBuildMeta};
 use obsr_db::build::{BuildError, Target};
 use sqlx::{Acquire as _, PgTransaction};
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{OwnedMutexGuard, OwnedRwLockWriteGuard};
 
 use crate::full;
 use crate::state::RepostoreState;
 
 use self::extract::InvalidResult;
-use self::journal::{Journal, Prepared};
+use self::journal::{Journal, Prepared, Publish};
+
+pub(crate) use self::recovery::replay_target;
 
 const MAX_SETTLEMENT_TRIES: usize = 3;
 
@@ -27,11 +29,6 @@ pub(crate) async fn recover(state: &RepostoreState) -> Result<()> {
 /// Sweeps staging and retries incomplete filesystem changes during operation.
 pub(crate) async fn gc(state: &RepostoreState) -> Result<()> {
     recovery::recover(state).await
-}
-
-/// Publishes any committed changes for a target. The caller holds its target lock.
-pub(crate) async fn repair_target(state: &RepostoreState, target: &Target) -> Result<()> {
-    recovery::repair_target(state, target).await
 }
 
 /// Claims and settles one finished job; returns false when no work is available.
@@ -57,7 +54,7 @@ pub(crate) async fn import_one(state: &RepostoreState) -> Result<bool> {
 struct Claim<'s> {
     import: BuildImport,
     tx: PgTransaction<'s>,
-    _target: OwnedMutexGuard<()>,
+    _import_guard: OwnedMutexGuard<()>,
 }
 
 async fn claim(state: &RepostoreState) -> Result<Option<Claim<'_>>> {
@@ -72,46 +69,55 @@ async fn claim(state: &RepostoreState) -> Result<Option<Claim<'_>>> {
             return Ok(None);
         };
 
-        let target = state.target_lock(&import.target);
-        let Ok(guard) = target.clone().try_lock_owned() else {
+        let lock = state.import_lock(&import.target);
+        let Ok(guard) = lock.clone().try_lock_owned() else {
             // Never wait for a publisher while holding a row lock and pool
             // connection: publication may itself need a connection.
             tx.rollback().await?;
             drop(gate);
-            drop(target.lock().await);
+            drop(lock.lock().await);
             continue;
         };
         drop(gate);
 
-        let pending = recovery::journals(state, &import.target).await?;
-        if !pending.is_empty() {
+        if let Some(pending) = recovery::pending_repair(state, &import.target).await? {
             tx.rollback().await?;
-            recovery::replay(state, &import.target, pending).await?;
+            recovery::repair(state, &import.target, pending).await?;
             continue;
         }
         return Ok(Some(Claim {
             import,
             tx,
-            _target: guard,
+            _import_guard: guard,
         }));
     }
 }
 
 async fn import_inner(state: &RepostoreState) -> Result<bool> {
-    let Some(Claim {
-        import,
-        mut tx,
-        _target,
-    }) = claim(state).await?
-    else {
+    let Some(claim) = claim(state).await? else {
         return Ok(false);
     };
+    if let Some(pending) = prepare(state, claim).await? {
+        pending.publish().await?;
+    }
+    Ok(true)
+}
+
+async fn prepare<'s>(
+    state: &'s RepostoreState,
+    claim: Claim<'s>,
+) -> Result<Option<PendingImport<'s>>> {
+    let Claim {
+        import,
+        mut tx,
+        _import_guard,
+    } = claim;
     let journal = Journal::new(&import)?;
     let prepared = match journal.prepare(state, &mut tx, &import).await {
         Ok(prepared) => prepared,
         Err(error) if error.is::<InvalidResult>() => {
             settle_invalid(state, tx, &import, &journal, error).await?;
-            return Ok(true);
+            return Ok(None);
         }
         Err(error) => return Err(error).context("preparing build result"),
     };
@@ -129,20 +135,67 @@ async fn import_inner(state: &RepostoreState) -> Result<bool> {
         {
             settlement.rollback().await?;
             settle_invalid(state, tx, &import, &journal, error).await?;
-            return Ok(true);
+            return Ok(None);
         }
         Err(error) => return Err(error),
     };
-    tx.commit().await.context("committing build import")?;
+    Ok(Some(PendingImport {
+        state,
+        target: import.target,
+        tx,
+        _import_guard,
+        journal,
+        publish: prepared.publish,
+        delta,
+    }))
+}
 
-    journal
-        .apply(state, &import.target, &prepared.publish)
-        .await?;
-    if let Some(delta) = delta {
-        full::apply(state, &import.target, delta).await?;
+/// A staged import with its settlement still uncommitted and its import lock held.
+pub(crate) struct PendingImport<'s> {
+    state: &'s RepostoreState,
+    target: Target,
+    tx: PgTransaction<'s>,
+    _import_guard: OwnedMutexGuard<()>,
+    journal: Journal,
+    publish: Publish,
+    delta: Option<full::Delta>,
+}
+
+impl PendingImport<'_> {
+    /// Commits settlement and installs the corresponding view before unlocking readers.
+    pub(crate) async fn publish(self) -> Result<()> {
+        let Self {
+            state,
+            target,
+            tx,
+            _import_guard,
+            journal,
+            publish,
+            delta,
+        } = self;
+        {
+            let _view = commit_for_publication(state, &target, tx).await?;
+            journal.apply(state, &target, &publish).await?;
+            if let Some(delta) = delta {
+                full::apply(state, &target, delta).await?;
+            }
+            journal.retire(&state.volume).await?;
+            state.mark_settled(&target);
+        }
+        journal.cleanup(state).await
     }
-    journal.finish(state).await?;
-    Ok(true)
+}
+
+async fn commit_for_publication(
+    state: &RepostoreState,
+    target: &Target,
+    tx: PgTransaction<'_>,
+) -> Result<OwnedRwLockWriteGuard<()>> {
+    let view = state.view_lock(target).write_owned().await;
+    // Keep the target marked if committing or publishing does not finish.
+    state.mark_unsettled(target);
+    tx.commit().await.context("committing build import")?;
+    Ok(view)
 }
 
 async fn write_settlement(
@@ -184,7 +237,16 @@ async fn settle_invalid(
         )
         .await?;
     tx.commit().await?;
-    journal.finish(state).await
+    journal.retire(&state.volume).await?;
+    journal.cleanup(state).await
+}
+
+#[cfg(test)]
+pub(crate) async fn begin_import(state: &RepostoreState) -> Result<PendingImport<'_>> {
+    let claim = claim(state).await?.context("claiming test build result")?;
+    prepare(state, claim)
+        .await?
+        .context("test build result was invalid")
 }
 
 #[cfg(test)]
@@ -197,23 +259,21 @@ pub(crate) enum CrashPoint {
 
 #[cfg(test)]
 pub(crate) async fn interrupt_import(state: &RepostoreState, point: CrashPoint) -> Result<()> {
-    let Claim {
-        import,
-        mut tx,
-        _target,
-    } = claim(state).await?.context("claiming test build result")?;
-    let journal = Journal::new(&import)?;
-    let prepared = journal.prepare(state, &mut tx, &import).await?;
+    let PendingImport {
+        target,
+        tx,
+        _import_guard,
+        journal,
+        publish,
+        ..
+    } = begin_import(state).await?;
     if matches!(point, CrashPoint::Prepared) {
         tx.rollback().await?;
         return Ok(());
     }
-    write_settlement(&mut tx, &import, &prepared).await?;
-    tx.commit().await?;
+    let _view = commit_for_publication(state, &target, tx).await?;
     if matches!(point, CrashPoint::PackageExchanged) {
-        journal
-            .exchange_package(state, &import.target, &prepared.publish)
-            .await?;
+        journal.exchange_package(state, &target, &publish).await?;
     }
     Ok(())
 }
