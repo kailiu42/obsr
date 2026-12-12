@@ -66,6 +66,12 @@ jobs:
           target: api
           arch: amd64
           version: e2e
+      - name: Build publisher image
+        uses: ./.github/actions/build-image
+        with:
+          target: publisher
+          arch: amd64
+          version: e2e
       - name: Build worker image
         uses: ./.github/actions/build-image
         with:
@@ -87,6 +93,7 @@ jobs:
           target/debug/obsr-compat-qa \
             --root "$GITHUB_WORKSPACE/$COMPAT_ROOT" --report-dir "$GITHUB_WORKSPACE/target/compat/e2e/report" \
             e2e run --api https://api.obsr.localhost:8443 \
+            --download-url https://download.obsr.localhost:8443/repositories \
             --token-url https://id.obsr.localhost:8443/realms/obsr/protocol/openid-connect/token \
             --secret-file "$GITHUB_WORKSPACE/target/compat/e2e/private/client-secret" \
             --ca "$GITHUB_WORKSPACE/deploy/kind/.state/ca.crt" \

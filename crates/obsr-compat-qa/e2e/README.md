@@ -2,8 +2,11 @@
 
 Use a disposable Linux x86_64 runner. **The run deletes `obsr-e2e:hello` and
 `obsr-e2e:base` before recreating them.** The test-only Helm overlay maps the
-`obsr-ci` client to `obsr-e2e` and grants Admin to `obsr-bots`. Never install it
-on a shared cluster. The worker uses nested Podman in a privileged pod; the
+`obsr-ci` client to `obsr-e2e`. The `obsr-bots` group mapping does **not** grant
+Admin to machine identities: they retain their local roles. A fresh instance
+without a provisioned Admin role for the test account will reject the
+`/configuration` update and repository upload. Never install this overlay on
+a shared cluster. The worker uses nested Podman in a privileged pod; the
 storage shards use the kind local-path provisioner.
 
 ## Run from the repository root
@@ -28,6 +31,7 @@ bash "$qa/env.sh" up
 bash "$qa/env.sh" deploy
 target/debug/obsr-compat-qa --report-dir "$work/report" e2e run \
   --api https://api.obsr.localhost:8443 \
+  --download-url https://download.obsr.localhost:8443/repositories \
   --token-url https://id.obsr.localhost:8443/realms/obsr/protocol/openid-connect/token \
   --secret-file "$work/private/client-secret" --ca deploy/kind/.state/ca.crt \
   --cache "$work/cache" --osc target/debug/osc --python-osc "$work/venv/bin/osc"
@@ -42,21 +46,27 @@ and retains that directory for 14 days.
 
 ## Interpret a run
 
-The runner uploads the locked Leap build root, commits the hello sources twice,
+The runner sets the disposable instance's `download_url` through `/configuration`,
+uploads the locked Leap build root, commits the hello sources twice,
 waits for a build of the current `srcmd5`, checks the RPM and repository
 signatures, then installs and runs version 2.0 in Leap and Fedora containers.
 Python osc reads back source and build data using a private Bearer configuration;
 Rust osc checks the Python working copy. The smoke replay compares `/about`
 against the committed upstream baseline.
 
-`pending.toml` lists missing upstream capabilities. A marked failure is `xfail`;
+The kind profile bootstraps the signer and its global key. The e2e overlay enables
+the publisher alongside repostore. All steps in the default run are required.
+For local investigation, `--pending` accepts a TOML map of step IDs to tracking
+issues. A marked failure is `xfail`;
 only dependent checks are `skipped`. A marked success is `xpass` and emits a
 warning. Remove its entry when the corresponding API or service is available.
-The signer and publisher remain disabled until their chart templates land.
-To require all checks, pass `--pending` with an empty TOML file. Exit codes are
+Exit codes are
 0 for no unexpected failures, 1 for a failed check and 2 for configuration or
 harness errors. An `xfail` is not evidence of a working build or installation.
 
+Only RPMs verified against the lock and signing keys are cached. Invalid entries
+are discarded and fetched again. To use a local mirror, set
+`OBSR_E2E_BASE_REPOSITORY` to its Leap OSS root URL ending in `/`.
 On a missing locked RPM, run `bash crates/obsr-compat-qa/e2e/scripts/refresh-base-lock.sh`
 and review the resulting package and checksum changes before committing. Use
 `cargo test --locked -p obsr-compat-qa --test e2e_mock` for the offline CLI
