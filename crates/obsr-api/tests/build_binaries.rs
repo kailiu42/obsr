@@ -145,7 +145,7 @@ async fn lists_flavor_artifacts_and_repository_aliases_and_downloads_ranges() {
 
     for (path, expected_name) in [(PACKAGE, "app-1-1.x86_64.rpm"), (REPOSITORY, "app.deb")] {
         let response = api.call(Method::GET, path, Some(BOB), "").await;
-        response.assert_wire_xml(StatusCode::OK);
+        response.assert_api_wire_xml(StatusCode::OK);
         let binarylist: BinaryList = xml::from_str(response.text()).expect("binarylist XML");
         assert_eq!(binarylist.package, None);
         let [entry] = binarylist.binaries.as_slice() else {
@@ -203,7 +203,7 @@ async fn binary_lists_do_not_require_download_permission_and_reject_unsupported_
     const RESTRICTED: &str = "/build/Restricted/standard/x86_64";
     for path in [PACKAGE, REPOSITORY, RPM, FULL, BUILDINFO] {
         let reply = api.call(Method::GET, path, None, "").await;
-        reply.assert_xml(StatusCode::UNAUTHORIZED, "status.rng");
+        reply.assert_api_xml(StatusCode::UNAUTHORIZED, "status.rng");
         assert!(
             reply.headers[header::WWW_AUTHENTICATE]
                 .to_str()
@@ -219,7 +219,7 @@ async fn binary_lists_do_not_require_download_permission_and_reject_unsupported_
             "",
         )
         .await
-        .assert_wire_xml(StatusCode::OK);
+        .assert_api_wire_xml(StatusCode::OK);
         api.call(
             Method::GET,
             &format!("{RESTRICTED}/{package}/x.rpm"),

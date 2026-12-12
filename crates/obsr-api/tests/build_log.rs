@@ -89,7 +89,7 @@ fn assert_summary(response: &TestResponse, expected: &str) {
 }
 
 fn assert_entry(response: &TestResponse, size: u64) {
-    response.assert_xml(StatusCode::OK, "directory.xsd");
+    response.assert_api_xml(StatusCode::OK, "directory.xsd");
     let directory: Directory = xml::from_str(response.text()).expect("log entry directory");
     let [DirectoryItem::Entry(entry)] = directory.items.as_slice() else {
         panic!("expected a single log entry: {:?}", directory.items);
@@ -113,7 +113,7 @@ async fn log_access_checks_package_before_download_policy() {
     let fixture = Fixture::start().await;
     let source = &fixture.source;
     let anonymous = source.call(Method::GET, LOG, None, "").await;
-    anonymous.assert_xml(StatusCode::UNAUTHORIZED, "status.rng");
+    anonymous.assert_api_xml(StatusCode::UNAUTHORIZED, "status.rng");
     assert!(
         anonymous.headers[header::WWW_AUTHENTICATE]
             .to_str()
@@ -197,14 +197,14 @@ async fn archive_selection_entry_and_exclusive_offsets() {
         ("?start=nope", "Invalid parameter: start"),
     ] {
         let response = fixture.get(query).await;
-        response.assert_xml(StatusCode::BAD_REQUEST, "status.rng");
+        response.assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
         assert_summary(&response, summary);
     }
     for query in ["?start=0&start=1", "?nostream=true", "?last=0&last"] {
         fixture
             .get(query)
             .await
-            .assert_xml(StatusCode::BAD_REQUEST, "status.rng");
+            .assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
     }
     fixture
         .get("?view=fileinfo")
@@ -235,7 +235,7 @@ async fn archive_selection_entry_and_exclusive_offsets() {
         assert_eq!(response.body.as_ref(), expected, "{query}");
     }
     let out_of_range = fixture.get("?start=9").await;
-    out_of_range.assert_xml(StatusCode::BAD_REQUEST, "status.rng");
+    out_of_range.assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
     assert_summary(&out_of_range, "start out of range: 9");
     fixture.reads.set_live(1, 0, b"live");
     for (query, expected) in [
@@ -275,7 +275,7 @@ async fn live_entry_and_worker_offset_rules() {
         ("?start=9", "Logfile is not that big"),
     ] {
         let response = fixture.get(query).await;
-        response.assert_xml(StatusCode::BAD_REQUEST, "status.rng");
+        response.assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
         assert_summary(&response, summary);
     }
     fixture.reads.set_live_unknown_end(1, 0, b"");

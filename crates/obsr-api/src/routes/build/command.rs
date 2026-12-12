@@ -23,7 +23,7 @@ use crate::{
     build::{BuildCommands, BuildReadError, access::source_package},
     error::ApiError,
     routes::build::query::{Query, check_combinations, unsupported},
-    source::{invalid, ok},
+    source::{backend_ok, invalid},
     ui::events,
 };
 
@@ -154,7 +154,8 @@ pub(crate) async fn post(
         }
     }
     events::results_changed(&state, project.as_str()).await;
-    Ok(ok())
+    // build_controller.rb:15-20 forwards build commands.
+    Ok(backend_ok())
 }
 
 fn commands(state: &AppState) -> Result<&dyn BuildCommands, ApiError> {

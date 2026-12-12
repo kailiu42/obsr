@@ -48,7 +48,7 @@ async fn get(api: &SourceApi, uri: &str) -> TestResponse {
 }
 
 fn builds(response: &TestResponse) -> BuildHistory {
-    response.assert_wire_xml(StatusCode::OK);
+    response.assert_api_wire_xml(StatusCode::OK);
     let history: BuildHistory = xml::from_str(response.text()).expect("build history");
     let mut schema_history = history.clone();
     // The backend emits duration; the upstream XSD predates the attribute.
@@ -61,7 +61,7 @@ fn builds(response: &TestResponse) -> BuildHistory {
 }
 
 fn jobs(response: &TestResponse) -> JobHistList {
-    response.assert_wire_xml(StatusCode::OK);
+    response.assert_api_wire_xml(StatusCode::OK);
     let list: JobHistList = xml::from_str(response.text()).expect("job history");
     let serialized = xml::to_string(&list).expect("serialize job history");
     assert_eq!(
@@ -277,7 +277,7 @@ async fn history_visibility_and_query_failures_are_obs_statuses() {
     let api = fixture().await;
     for uri in [PACKAGE, JOBS, PROJECT] {
         let response = api.call(Method::GET, uri, None, "").await;
-        response.assert_xml(StatusCode::UNAUTHORIZED, "status.rng");
+        response.assert_api_xml(StatusCode::UNAUTHORIZED, "status.rng");
         assert!(
             response.headers[header::WWW_AUTHENTICATE]
                 .to_str()
@@ -290,7 +290,7 @@ async fn history_visibility_and_query_failures_are_obs_statuses() {
                 .assert_error(StatusCode::NOT_FOUND, "unknown_project");
         }
         let unknown = get(&api, &format!("{uri}?unexpected=1")).await;
-        unknown.assert_xml(StatusCode::BAD_REQUEST, "status.rng");
+        unknown.assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
         let status: ApiStatus = xml::from_str(unknown.text()).expect("OBS error");
         assert!(
             status.items.iter().any(|item| matches!(
@@ -303,7 +303,7 @@ async fn history_visibility_and_query_failures_are_obs_statuses() {
         for query in ["limit=1&limit=2", "limit=-1", "limit=4294967296"] {
             get(&api, &format!("{uri}?{query}"))
                 .await
-                .assert_xml(StatusCode::BAD_REQUEST, "status.rng");
+                .assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
         }
     }
     for uri in [
@@ -328,7 +328,7 @@ async fn history_visibility_and_query_failures_are_obs_statuses() {
         ] {
             get(&api, &format!("{uri}?{query}"))
                 .await
-                .assert_xml(StatusCode::BAD_REQUEST, "status.rng");
+                .assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
         }
     }
     let combinations = (0..17)

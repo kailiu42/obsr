@@ -30,6 +30,15 @@ pub const BOB: &str = "source-bob";
 pub const ADMIN: &str = "source-admin";
 pub const XML_BODY_LIMIT: usize = 4096;
 
+const API_XML: &str = "application/xml; charset=utf-8";
+const BACKEND_XML: &str = "text/xml";
+const API_OK: &[u8] = include_bytes!(
+    "../../../obsr-compat-qa/recordings/upstream/p1/package-meta/001-create-package.body.xml"
+);
+const BACKEND_OK: &[u8] = include_bytes!(
+    "../../../obsr-compat-qa/recordings/upstream/p1/prjconf/002-write-config.body.xml"
+);
+
 pub struct SourceApi {
     router: Router,
     idp: MockServer,
@@ -198,28 +207,40 @@ impl TestResponse {
         );
     }
 
-    pub fn assert_xml(&self, status: StatusCode, schema: &str) {
-        self.assert_xml_response(status);
+    pub fn assert_api_xml(&self, status: StatusCode, schema: &str) {
+        self.assert_response_type(status, API_XML);
         xml::validate(&self.body, schema);
     }
 
-    pub fn assert_wire_xml(&self, status: StatusCode) {
-        self.assert_xml_response(status);
+    pub fn assert_backend_xml(&self, status: StatusCode, schema: &str) {
+        self.assert_response_type(status, BACKEND_XML);
+        xml::validate(&self.body, schema);
+    }
+
+    pub fn assert_api_wire_xml(&self, status: StatusCode) {
+        self.assert_response_type(status, API_XML);
         xml::well_formed(&self.body);
     }
 
-    fn assert_xml_response(&self, status: StatusCode) {
+    pub fn assert_backend_wire_xml(&self, status: StatusCode) {
+        self.assert_response_type(status, BACKEND_XML);
+        xml::well_formed(&self.body);
+    }
+
+    fn assert_response_type(&self, status: StatusCode, content_type: &str) {
         self.assert_status(status);
         assert_eq!(
             self.headers[header::CONTENT_TYPE],
-            "application/xml; charset=utf-8",
+            content_type,
             "{}",
             self.context
         );
     }
 
     pub fn assert_error(&self, status: StatusCode, code: &str) {
-        self.assert_api_status(status, code);
+        self.assert_api_xml(status, "status.rng");
+        let response: ApiStatus = model_xml::from_str(self.text()).expect("OBS status");
+        assert_eq!(response.code, code, "{}", self.context);
         assert_eq!(
             self.headers["x-opensuse-errorcode"], code,
             "{}",
@@ -228,13 +249,22 @@ impl TestResponse {
     }
 
     pub fn assert_ok(&self) {
-        self.assert_api_status(StatusCode::OK, "ok");
+        self.assert_ok_receipt(API_XML, API_OK);
     }
 
-    fn assert_api_status(&self, status: StatusCode, code: &str) {
-        self.assert_xml(status, "status.rng");
-        let response: ApiStatus = model_xml::from_str(self.text()).expect("OBS status");
-        assert_eq!(response.code, code, "{}", self.context);
+    pub fn assert_backend_ok(&self) {
+        self.assert_ok_receipt(BACKEND_XML, BACKEND_OK);
+    }
+
+    fn assert_ok_receipt(&self, content_type: &str, expected: &[u8]) {
+        self.assert_response_type(StatusCode::OK, content_type);
+        assert_eq!(
+            self.body.as_ref(),
+            expected,
+            "{}: {:?}",
+            self.context,
+            String::from_utf8_lossy(&self.body)
+        );
     }
 }
 

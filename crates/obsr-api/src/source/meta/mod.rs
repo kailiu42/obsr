@@ -40,7 +40,7 @@ use crate::{
     },
     error::{ApiError, XML_CONTENT_TYPE},
     routes::files::{byte_range, download_response, read_options},
-    source::{invalid, ok, unsupported},
+    source::{api_ok, invalid, unsupported},
     ui::events::results_changed,
 };
 
@@ -152,7 +152,7 @@ async fn get_package(
         let mut response = download_response(download)?;
         response.headers_mut().insert(
             header::CONTENT_TYPE,
-            HeaderValue::from_static(XML_CONTENT_TYPE),
+            HeaderValue::from_static(crate::xml::BACKEND_XML_CONTENT_TYPE),
         );
         return Ok(response);
     }
@@ -196,7 +196,8 @@ async fn put_project(
         },
     )
     .await?;
-    Ok(ok())
+    // source_project_meta_controller.rb:86 renders the write receipt locally.
+    Ok(api_ok())
 }
 
 pub(crate) async fn write_project_meta(
@@ -315,7 +316,8 @@ async fn put_package(
         },
     )
     .await?;
-    Ok(ok())
+    // source_package_meta_controller.rb:62 renders the write receipt locally.
+    Ok(api_ok())
 }
 
 pub(crate) async fn write_package_meta(
@@ -453,7 +455,8 @@ pub(crate) async fn set_lock(
             .await?;
     }
     finish_write(state, project, tx).await?;
-    Ok(ok())
+    // source_project_command_controller.rb:48,58 and source_package_command_controller.rb:70.
+    Ok(api_ok())
 }
 
 fn change_lock(flags: &mut Vec<FlagSpec>, action: LockAction) -> Result<(), ApiError> {

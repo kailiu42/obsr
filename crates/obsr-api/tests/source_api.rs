@@ -19,7 +19,7 @@ const EMPTY_PROJECT: &str = "<project><title/><description/></project>";
 const EMPTY_PACKAGE: &str = "<package/>";
 
 fn directory(response: &TestResponse) -> Directory {
-    response.assert_xml(StatusCode::OK, "directory.xsd");
+    response.assert_api_xml(StatusCode::OK, "directory.xsd");
     xml::from_str(response.text()).expect("OBS directory")
 }
 
@@ -39,7 +39,7 @@ async fn create_core(api: &SourceApi) {
     // not the special home rule, must authorize her writes.
     api.call(Method::GET, "/source", Some(ALICE), Body::empty())
         .await
-        .assert_xml(StatusCode::OK, "directory.xsd");
+        .assert_api_xml(StatusCode::OK, "directory.xsd");
     api.call(
         Method::PUT,
         PROJECT_META,
@@ -224,7 +224,7 @@ async fn listing_deletion_and_restoration_obey_scope_and_deleted_presence() {
         .assert_ok();
     api.call(Method::GET, PACKAGE_META, Some(BOB), "")
         .await
-        .assert_xml(StatusCode::OK, "package.rng");
+        .assert_api_xml(StatusCode::OK, "package.rng");
 
     // Restoring an archived incarnation over a replacement must not overwrite it.
     api.call(Method::DELETE, PACKAGE, Some(ALICE), "")
@@ -242,7 +242,7 @@ async fn listing_deletion_and_restoration_obey_scope_and_deleted_presence() {
         .await
         .assert_error(StatusCode::BAD_REQUEST, "package_exists");
     let replacement = api.call(Method::GET, PACKAGE_META, Some(BOB), "").await;
-    replacement.assert_xml(StatusCode::OK, "package.rng");
+    replacement.assert_api_xml(StatusCode::OK, "package.rng");
     assert!(replacement.text().contains("<title>Replacement</title>"));
 
     let project = "/source/home:alice";
@@ -273,7 +273,7 @@ async fn listing_deletion_and_restoration_obey_scope_and_deleted_presence() {
         .await
         .assert_ok();
     let restored = api.call(Method::GET, meta, Some(ALICE), "").await;
-    restored.assert_xml(StatusCode::OK, "project.rng");
+    restored.assert_api_xml(StatusCode::OK, "project.rng");
     let restored: ProjectMeta = xml::from_str(restored.text()).expect("restored project metadata");
     assert!(restored.children.iter().any(|child| matches!(
         child,
@@ -399,7 +399,7 @@ async fn config_and_meta_revisions_preserve_the_original_values_and_actor() {
             text,
         )
         .await
-        .assert_ok();
+        .assert_backend_ok();
     }
     let latest = api.call(Method::GET, CONFIG, Some(BOB), "").await;
     latest.assert_status(StatusCode::OK);
@@ -412,11 +412,12 @@ async fn config_and_meta_revisions_preserve_the_original_values_and_actor() {
         old.assert_status(StatusCode::OK);
         assert_eq!(old.text(), "Macros:\n%demo one\n:Macros\n");
     }
-    let fake = directory(
-        &api.call(Method::GET, "/source/Core/_project", Some(BOB), "")
-            .await,
-    );
-    assert_eq!(names(&fake), ["_config"]);
+    let fake = api
+        .call(Method::GET, "/source/Core/_project", Some(BOB), "")
+        .await;
+    fake.assert_backend_xml(StatusCode::OK, "directory.xsd");
+    let directory: Directory = xml::from_str(fake.text()).expect("config directory");
+    assert_eq!(names(&directory), ["_config"]);
     let history = api
         .call(
             Method::GET,
@@ -425,8 +426,15 @@ async fn config_and_meta_revisions_preserve_the_original_values_and_actor() {
             "",
         )
         .await;
-    // prjconf is not a package revision and carries no vrev/version (see provenance).
-    history.assert_wire_xml(StatusCode::OK);
+    // OBS emits an empty vrev for prjconf, which the source-history RNG rejects.
+    history.assert_backend_wire_xml(StatusCode::OK);
+    assert!(history.text().contains(r#"vrev="""#), "{}", history.text());
+    assert!(
+        history.text().contains("<version></version>"),
+        "{}",
+        history.text()
+    );
+    assert!(!history.text().contains("<requestid"), "{}", history.text());
     let config = xml::from_str::<RevisionList>(history.text())
         .expect("config history")
         .revisions;
@@ -457,7 +465,7 @@ async fn config_and_meta_revisions_preserve_the_original_values_and_actor() {
         .assert_ok();
     }
     let current = api.call(Method::GET, PACKAGE_META, Some(BOB), "").await;
-    current.assert_xml(StatusCode::OK, "package.rng");
+    current.assert_api_xml(StatusCode::OK, "package.rng");
     let saved = api
         .call(
             Method::GET,
@@ -466,7 +474,7 @@ async fn config_and_meta_revisions_preserve_the_original_values_and_actor() {
             "",
         )
         .await;
-    saved.assert_xml(StatusCode::OK, "package.rng");
+    saved.assert_backend_xml(StatusCode::OK, "package.rng");
     assert_eq!(
         current.body, saved.body,
         "rendered XML must be stored, not raw request text"
@@ -479,7 +487,7 @@ async fn config_and_meta_revisions_preserve_the_original_values_and_actor() {
             "",
         )
         .await;
-    initial.assert_xml(StatusCode::OK, "package.rng");
+    initial.assert_backend_xml(StatusCode::OK, "package.rng");
     assert!(
         initial.text().contains("<title>Original</title>"),
         "{}",
@@ -493,7 +501,14 @@ async fn config_and_meta_revisions_preserve_the_original_values_and_actor() {
             "",
         )
         .await;
-    history.assert_wire_xml(StatusCode::OK);
+    history.assert_backend_wire_xml(StatusCode::OK);
+    assert!(history.text().contains(r#"vrev="""#), "{}", history.text());
+    assert!(
+        history.text().contains("<version></version>"),
+        "{}",
+        history.text()
+    );
+    assert!(!history.text().contains("<requestid"), "{}", history.text());
     let meta = xml::from_str::<RevisionList>(history.text())
         .expect("meta history")
         .revisions;
@@ -504,13 +519,14 @@ async fn config_and_meta_revisions_preserve_the_original_values_and_actor() {
     assert_eq!(head.user.as_str(), "alice");
     assert_eq!(head.comment.as_deref(), Some("changed"));
 
-    let fake = directory(
-        &api.call(Method::GET, "/source/Core/_project?meta=1", Some(BOB), "")
-            .await,
-    );
-    assert_eq!(names(&fake), ["_meta"]);
+    let fake = api
+        .call(Method::GET, "/source/Core/_project?meta=1", Some(BOB), "")
+        .await;
+    fake.assert_backend_xml(StatusCode::OK, "directory.xsd");
+    let directory: Directory = xml::from_str(fake.text()).expect("project metadata directory");
+    assert_eq!(names(&directory), ["_meta"]);
     let direct = api.call(Method::GET, PROJECT_META, Some(BOB), "").await;
-    direct.assert_xml(StatusCode::OK, "project.rng");
+    direct.assert_api_xml(StatusCode::OK, "project.rng");
     let stored = api
         .call(
             Method::GET,
@@ -519,7 +535,7 @@ async fn config_and_meta_revisions_preserve_the_original_values_and_actor() {
             "",
         )
         .await;
-    stored.assert_xml(StatusCode::OK, "project.rng");
+    stored.assert_backend_xml(StatusCode::OK, "project.rng");
     assert_eq!(direct.body, stored.body);
 
     let oversized = format!(
@@ -655,7 +671,7 @@ async fn commands_distinguish_unsupported_unknown_and_conflicting_operations() {
             "",
         )
         .await;
-    services.assert_wire_xml(StatusCode::OK);
+    services.assert_backend_wire_xml(StatusCode::OK);
     assert_eq!(services.text().trim_end(), "<services/>");
     api.call(
         Method::POST,
@@ -710,9 +726,9 @@ async fn commands_distinguish_unsupported_unknown_and_conflicting_operations() {
 async fn metadata_is_validated_before_writes_and_rendered_in_obs_order() {
     let api = SourceApi::start().await;
     create_core(&api).await;
-    api.call(Method::GET, PROJECT, Some(BOB), "")
-        .await
-        .assert_xml(StatusCode::OK, "directory.xsd");
+    let empty = api.call(Method::GET, PROJECT, Some(BOB), "").await;
+    empty.assert_api_xml(StatusCode::OK, "directory.xsd");
+    assert_eq!(empty.text().trim_end(), r#"<directory count="0"/>"#);
     api.call(
         Method::PUT,
         "/source/Base/_meta",
@@ -905,14 +921,14 @@ async fn metadata_is_validated_before_writes_and_rendered_in_obs_order() {
             .assert_ok();
     }
     let project = api.call(Method::GET, PROJECT_META, Some(BOB), "").await;
-    project.assert_xml(StatusCode::OK, "project.rng");
+    project.assert_api_xml(StatusCode::OK, "project.rng");
     assert_eq!(
         xml::from_str_strict::<ProjectMeta>(project.text()).expect("rendered project meta"),
         xml::from_str_strict::<ProjectMeta>(include_str!("data/project-golden.xml"))
             .expect("golden project meta")
     );
     let package = api.call(Method::GET, PACKAGE_META, Some(BOB), "").await;
-    package.assert_xml(StatusCode::OK, "package.rng");
+    package.assert_api_xml(StatusCode::OK, "package.rng");
     assert_eq!(
         xml::from_str_strict::<PackageMeta>(package.text()).expect("rendered package meta"),
         xml::from_str_strict::<PackageMeta>(include_str!("data/package-golden.xml"))

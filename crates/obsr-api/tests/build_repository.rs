@@ -28,7 +28,7 @@ const PACKAGE: &str = "/build/Core/standard/x86_64/app:debug/a.rpm";
 async fn project(api: &SourceApi) {
     api.call(Method::GET, "/source", Some(ALICE), "")
         .await
-        .assert_xml(StatusCode::OK, "directory.xsd");
+        .assert_api_xml(StatusCode::OK, "directory.xsd");
     api.call(Method::PUT, "/source/Core/_meta", Some(ADMIN),
         r#"<project><person userid="alice" role="maintainer"/><repository name="standard"><arch>x86_64</arch></repository></project>"#)
         .await.assert_ok();
@@ -46,13 +46,13 @@ async fn admin_imports_binaries_and_maintainer_deletes_uploads() {
     let (api, fake) = fixture().await;
     api.call(Method::PUT, RPM, Some(ADMIN), "rpm")
         .await
-        .assert_ok();
+        .assert_backend_ok();
     api.call(Method::PUT, ARCHIVE, Some(ADMIN), "cpio")
         .await
-        .assert_ok();
+        .assert_backend_ok();
     api.call(Method::DELETE, RPM, Some(ALICE), "")
         .await
-        .assert_ok();
+        .assert_backend_ok();
     let mut options = RepositoryUploadOptions::new();
     options.wipe = true;
     options.ignore_older = true;
@@ -96,7 +96,7 @@ async fn streams_before_eof_and_beyond_xml_limit() {
         drop(tx);
     };
     let (response, ()) = tokio::join!(request, send);
-    response.assert_ok();
+    response.assert_backend_ok();
     {
         let writes = fake.writes.lock().expect("writes");
         let [Write::Put(_, _, _, bytes)] = writes.as_slice() else {
@@ -133,7 +133,7 @@ async fn visibility_and_permissions_precede_operation_and_parameter_checks() {
     }
     for method in [Method::PUT, Method::DELETE] {
         let reply = api.call(method, RPM, None, "").await;
-        reply.assert_xml(StatusCode::UNAUTHORIZED, "status.rng");
+        reply.assert_api_xml(StatusCode::UNAUTHORIZED, "status.rng");
         assert!(
             reply.headers[header::WWW_AUTHENTICATE]
                 .to_str()
@@ -314,7 +314,7 @@ async fn facade_forwards_bytes_and_flags_and_preserves_shard_errors() {
         .await;
     api.call(Method::PUT, ARCHIVE, Some(ADMIN), bytes)
         .await
-        .assert_ok();
+        .assert_backend_ok();
     for (verb, status, code, message) in [
         (Method::PUT, StatusCode::BAD_REQUEST, "400", "invalid rpm"),
         (

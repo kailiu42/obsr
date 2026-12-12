@@ -32,7 +32,8 @@ use crate::{
     auth::Principal,
     authz::{Authorized, Denial, LockMode, ModifyPackage, Subject},
     error::ApiError,
-    source::{invalid, ok, unsupported, xml},
+    source::{api_ok, backend_ok, invalid, unsupported},
+    xml,
 };
 
 use params::SourceQuery;
@@ -140,7 +141,7 @@ async fn history(
         let drop_count = history.revisions.len().saturating_sub(limit);
         history.revisions.drain(..drop_count);
     }
-    xml(&history)
+    revision::history_response(&history)
 }
 
 async fn download(
@@ -330,7 +331,8 @@ async fn delete(
             query.commit(&actor)?,
         )
         .await?;
-    Ok(ok())
+    // source_package_controller.rb:143 renders the delete receipt locally.
+    Ok(api_ok())
 }
 
 #[derive(Clone, Copy)]
@@ -414,7 +416,8 @@ pub(crate) async fn package_command(
                 .sources
                 .delete_upload(project, package, options)
                 .await?;
-            Ok(ok())
+            // source_package_command_controller.rb:373 forwards deleteuploadrev.
+            Ok(backend_ok())
         }
     }
 }
@@ -440,7 +443,7 @@ fn directory_response(mut directory: Directory) -> Result<Response, ApiError> {
     if matches!(directory.items.first(), Some(DirectoryItem::LinkInfo(_))) {
         directory.items.rotate_left(1);
     }
-    xml(&directory)
+    xml::backend_list_response(&directory, directory.items.is_empty())
 }
 
 fn sanitize_link_errors(directory: &mut Directory) {
