@@ -117,9 +117,14 @@ impl LinkVRev {
             self.previous = current;
         }
         if override_vrev.is_some() {
-            self.previous.clone_from(&self.current);
-            self.frozen = true;
+            self.freeze();
         }
+    }
+
+    pub(crate) fn freeze(&mut self) {
+        // A later cicount="copy" must also see the frozen value.
+        self.previous.clone_from(&self.current);
+        self.frozen = true;
     }
 
     pub(crate) fn finish(self) -> Option<VRev> {
@@ -242,6 +247,15 @@ mod tests {
             counter.finish(),
             Some(VRev::from("2.100000000000000000011"))
         );
+    }
+
+    #[test]
+    fn frozen_counter_ignores_deeper_targets_and_copy() {
+        let mut counter = LinkVRev::new(Some(&VRev::from("3")));
+        counter.push(Some(&VRev::from("4")), None, None);
+        counter.freeze();
+        counter.push(Some(&VRev::from("9")), None, Some("copy"));
+        assert_eq!(counter.finish(), Some(VRev::from("7")));
     }
 
     #[test]

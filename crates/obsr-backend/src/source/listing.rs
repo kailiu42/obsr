@@ -489,8 +489,8 @@ async fn resolve(
     } else {
         LinkInfo::default()
     };
-    // Read /LINK from the persisted result: for a multi-hop link it is the
-    // target's *expanded* digest, not its unexpanded revision's digest.
+    // Both directory views report /LOCAL and /LINK. For a multi-hop link
+    // /LINK is the target's expanded digest, not its revision's digest.
     let expanded = {
         let mut conn = db.pool().acquire().await?;
         files(&mut conn, tree.package_id, &expansion.xsrcmd5).await?
@@ -508,10 +508,10 @@ async fn resolve(
         if matches!(purpose, Purpose::Download) {
             return Ok((tree, None));
         }
-        info.lsrcmd5 = Some(local);
     } else {
         info.xsrcmd5 = Some(expansion.xsrcmd5);
     }
+    info.lsrcmd5 = Some(local);
     Ok((tree, Some(info)))
 }
 
