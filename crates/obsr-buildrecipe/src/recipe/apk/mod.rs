@@ -21,7 +21,7 @@ use regex::bytes::{Captures, Regex, RegexBuilder};
 
 use self::cond::do_test;
 use super::{
-    RecipeError, RecipeInfo, RemoteAsset,
+    RecipeError, RecipeInfo, RecipeUsage, RemoteAsset,
     ifs::IfStack,
     text::{Budget, check_size, regex, split, truthy},
 };
@@ -255,7 +255,24 @@ fn group<'h>(captures: &Captures<'h>, index: usize) -> &'h [u8] {
 /// `if`, or a glob Perl cannot compile) and [`RecipeError::ResourceLimit`]
 /// when evaluation exceeds its budget.
 pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeError> {
-    check_size(input)?;
+    parse_measured(config, input).0
+}
+
+/// Parses an `APKBUILD` and returns resource usage even if parsing fails.
+pub fn parse_measured(
+    config: &BuildConfig,
+    input: &[u8],
+) -> (Result<RecipeInfo, RecipeError>, RecipeUsage) {
+    let input_bytes = input.len();
+    if let Err(error) = check_size(input) {
+        return (
+            Err(error),
+            RecipeUsage {
+                input_bytes,
+                ..RecipeUsage::default()
+            },
+        );
+    }
     let (arch, _) = get_target_arch_os(config);
     let carch = arch.map(|arch| match arch {
         b"i386" | b"i486" | b"i586" | b"i686" => &b"x86"[..],
@@ -267,6 +284,20 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
         pushback: VecDeque::new(),
         lines_left: MAX_LINES,
     };
+    let result = parse_preamble(&mut shell, &mut reader);
+    (
+        result,
+        RecipeUsage {
+            input_bytes,
+            expansion_bytes: shell.budget.bytes_used(),
+            max_depth: shell.budget.max_depth(),
+            line_visits: MAX_LINES - reader.lines_left,
+            glob_compilations: MAX_GLOB_COMPILATIONS - shell.glob_compilations_left,
+        },
+    )
+}
+
+fn parse_preamble(shell: &mut Shell, reader: &mut Reader<'_>) -> Result<RecipeInfo, RecipeError> {
     let mut ifs = IfStack::default();
     let mut preamble = true;
     let mut case: Option<Case> = None;
@@ -458,7 +489,7 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
             value.extend_from_slice(next);
         }
     }
-    Ok(result(&shell))
+    Ok(result(shell))
 }
 
 fn result(shell: &Shell) -> RecipeInfo {

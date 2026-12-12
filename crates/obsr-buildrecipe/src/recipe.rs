@@ -395,6 +395,35 @@ fn serialize_tags<S: Serializer>(
     map.end()
 }
 
+/// Resource use charged by one Debian, PKGBUILD, or APKBUILD parse.
+///
+/// Metrics not tracked by the selected parser are zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct RecipeUsage {
+    /// Bytes in the original recipe, even if rejected before parsing.
+    pub input_bytes: usize,
+    /// Bytes charged against the shell evaluation budget.
+    pub expansion_bytes: usize,
+    /// Highest nesting depth entered during shell expansion.
+    pub max_depth: usize,
+    /// APKBUILD line visits charged, including loop replays and continuations.
+    pub line_visits: usize,
+    /// APKBUILD glob compilation charges, including recompilation after eviction.
+    pub glob_compilations: usize,
+}
+
+impl RecipeUsage {
+    /// Retains the high-water mark for each metric across independent parses.
+    pub fn accumulate_max(&mut self, sample: Self) {
+        self.input_bytes = self.input_bytes.max(sample.input_bytes);
+        self.expansion_bytes = self.expansion_bytes.max(sample.expansion_bytes);
+        self.max_depth = self.max_depth.max(sample.max_depth);
+        self.line_visits = self.line_visits.max(sample.line_visits);
+        self.glob_compilations = self.glob_compilations.max(sample.glob_compilations);
+    }
+}
+
 /// A recipe type was disabled or its parser could not safely finish.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]

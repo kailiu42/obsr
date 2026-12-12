@@ -313,6 +313,8 @@ sub parse_recipe {
   };
   alarm(0) unless $batch;
   if ($@) {
+    # Match timeout(1) for directory cases. Batch callers own their alarm.
+    exit 124 if !$batch && $@ eq $timeout;
     die $@ if $@ eq $timeout;
     $value->{died} = JSON::PP::true;
   } else {

@@ -112,11 +112,13 @@ def extract_control(files, source_format, fetch_file, max_unpacked):
         patch = find_control_patch(LimitedReader(stream, max_unpacked, diff.name))
     if patch is not None and patch.startswith(b"@@ -0,0 "):
         return apply_control_patch(b"", patch)
-    original = control_from_tar(archive, fetch_file, max_unpacked, native=True)
+    original = control_from_tar(
+        archive, fetch_file, max_unpacked, native=True, required=patch is not None,
+    )
     return apply_control_patch(original, patch) if patch is not None else original
 
 
-def control_from_tar(file, fetch_file, max_unpacked, native):
+def control_from_tar(file, fetch_file, max_unpacked, native, *, required=False):
     with fetch_file(file) as compressed, tar_members(compressed, file.name, max_unpacked) as archive:
         for member in archive:
             path = PurePosixPath(member.name)
@@ -131,7 +133,9 @@ def control_from_tar(file, fetch_file, max_unpacked, native):
                 if member.size > RECIPE_LIMIT:
                     raise Excluded(f"debian/control exceeds {RECIPE_LIMIT} bytes")
                 return archive.extractfile(member).read()
-    raise ValueError(f"debian/control absent from {file.name}")
+    if required:
+        raise ValueError(f"debian/control diff has no original in {file.name}")
+    raise Excluded(f"debian/control absent from {file.name}")
 
 
 HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@")

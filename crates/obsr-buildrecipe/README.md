@@ -44,6 +44,10 @@ Alpine recipe corpus (`debian-dsc`, `debian-control`, `arch`, `alpine`) or the
 version pairs collected from them (`versions`). Sources are pinned in
 `corpus/recipes.toml` and cached by content under `target/recipe-corpus-cache`;
 `--limit COUNT` samples a family for a quick local check.
+These runs require the container oracle. `report.md` records snapshot pins,
+the input fingerprint and separate timeout and runner failure counts. Recipe
+reports also show per-parse budget peaks and their case IDs. A stale recipe
+difference or a resource limit on a corpus recipe fails the run.
 
 See [the canonical format](oracle/CANONICAL.md) for inputs and comparison rules.
 
