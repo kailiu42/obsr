@@ -3,11 +3,14 @@ use std::{
     fs::{self, OpenOptions, TryLockError},
     io::Read as _,
     os::unix::fs::{MetadataExt as _, symlink},
+    sync::mpsc::{self, RecvTimeoutError},
+    thread,
+    time::Duration,
 };
 
 use obsr_filestore::{
-    ObjectReader, PublishArea, PublishedEntry, SnapshotEntry, SnapshotName, StoreError, Volume,
-    VolumeIdentity, VolumeOptions, VolumePath,
+    ObjectReader, PrpLock, PublishArea, PublishedEntry, SnapshotEntry, SnapshotName, StoreError,
+    Volume, VolumeIdentity, VolumeOptions, VolumePath,
 };
 use obsr_model::types::{Arch, Attempt, JobId, MultibuildName};
 use proptest::{arbitrary::any, prop_assert, prop_assert_eq, proptest};
@@ -217,6 +220,43 @@ async fn build_reader_links_the_attempt_it_checked_even_after_a_view_exchange() 
     downloaded.into_file().read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"old");
     assert_eq!(fs::read(dir.join(name))?, b"new");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stage_and_seal_wait_for_a_held_publisher_lock() -> TestResult {
+    fn assert_waits_for_lock<T: Send + 'static>(
+        guard: PrpLock,
+        operation: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+    ) -> TestResult<T> {
+        let (status_tx, status_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            status_tx.send(()).expect("signal worker start");
+            let result = operation();
+            status_tx.send(()).expect("signal operation completion");
+            result
+        });
+        let worker_timeout = Duration::from_secs(10);
+        status_rx.recv_timeout(worker_timeout)?;
+        assert_eq!(
+            status_rx.recv_timeout(Duration::from_millis(200)),
+            Err(RecvTimeoutError::Timeout),
+            "operation should wait for the publisher lock"
+        );
+        drop(guard);
+        status_rx.recv_timeout(worker_timeout)?;
+        Ok(worker
+            .join()
+            .expect("publisher operation worker panicked")?)
+    }
+
+    let (_root, _volume, area) = initialize().await?;
+    let repo = area.repository(REPO)?;
+    let name = FIRST.parse()?;
+    let stage_repo = repo.clone();
+    let stage = assert_waits_for_lock(repo.lock().await?, move || stage_repo.stage(&name))?;
+    stage.write_manifest(b"manifest")?;
+    assert_waits_for_lock(repo.lock().await?, move || stage.seal())?;
     Ok(())
 }
 

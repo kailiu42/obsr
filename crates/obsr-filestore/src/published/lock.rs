@@ -57,6 +57,10 @@ impl SnapshotEntry {
 }
 
 /// Holds one repository's exclusive filesystem lock until dropped.
+///
+/// The lock is not reentrant. Drop the guard before calling [`PrpDir::stage`]
+/// or [`super::StagedSnapshot::seal`] for the same repository: both acquire it
+/// internally, so calling either while holding the guard can deadlock.
 #[derive(Debug)]
 pub struct PrpLock {
     repo: PrpDir,
@@ -65,6 +69,10 @@ pub struct PrpLock {
 
 impl PrpDir {
     /// Acquires the lock shared by the repository's publisher processes.
+    ///
+    /// The lock is not reentrant. Do not acquire it again, call [`Self::stage`],
+    /// or call [`super::StagedSnapshot::seal`] for the same repository while
+    /// holding the returned guard.
     ///
     /// # Errors
     ///
@@ -235,12 +243,21 @@ impl PrpLock {
     /// Retires a deleted repository's directory if it contains only publisher housekeeping.
     ///
     /// This must be called only after verifying that the authoritative repository
-    /// row is absent. Unknown entries prevent retirement.
+    /// row is absent. Unknown entries prevent retirement. Once retirement is
+    /// durable, a failed cleanup is left for the next `repositories()` scan.
     ///
     /// # Errors
     ///
-    /// Fails if housekeeping entries cannot be safely removed or retirement fails.
+    /// Fails if housekeeping entries cannot be safely removed or the directory
+    /// cannot be durably retired.
     pub fn remove_if_empty(&self) -> Result<bool, StoreError> {
+        self.remove_if_empty_with(|| {})
+    }
+
+    pub(super) fn remove_if_empty_with(
+        &self,
+        before_rmdir: impl FnOnce(),
+    ) -> Result<bool, StoreError> {
         let dir = &self.repo.0.dir;
         let device = self.repo.device();
         for entry in Dir::read_from(dir)? {
@@ -280,7 +297,9 @@ impl PrpLock {
             RenameFlags::NOREPLACE,
         )?;
         fs::fsync(published)?;
-        reap_retired(published, &retired, device)?;
+        if let Err(error) = reap_retired_with(published, &retired, device, before_rmdir) {
+            tracing::warn!(%error, retired = %retired, "could not reap retired repository directory");
+        }
         Ok(true)
     }
 }
@@ -291,8 +310,18 @@ pub(super) fn retired_name(name: &str) -> bool {
 }
 
 pub(super) fn reap_retired(published: &OwnedFd, name: &str, device: Dev) -> Result<(), StoreError> {
+    reap_retired_with(published, name, device, || {})
+}
+
+fn reap_retired_with(
+    published: &OwnedFd,
+    name: &str,
+    device: Dev,
+    before_rmdir: impl FnOnce(),
+) -> Result<(), StoreError> {
     if let Some(retired) = optional(open_child(published, name, device))? {
         unlink_checked(&retired, LOCK, FileType::RegularFile, device)?;
+        before_rmdir();
         optional(fs::unlinkat(published, name, AtFlags::REMOVEDIR).map_err(StoreError::from))?;
         fs::fsync(published)?;
     }
