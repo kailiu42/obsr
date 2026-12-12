@@ -12,7 +12,7 @@ use axum::{
 use futures_util::stream;
 use obsr_backend::{BackendErrorKind, ByteRange, LogSelect, ResultQuery};
 use obsr_db::build::jobs::JobAttempt;
-use obsr_model::types::{Arch, MultibuildName, ProjectName, Prpa, RepoName};
+use obsr_model::types::{Arch, MultibuildName, PackageName, ProjectName, Prpa, RepoName};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep_until};
 use utoipa::{IntoParams, ToSchema};
@@ -63,6 +63,7 @@ struct LogPath {
 struct Target {
     prpa: Prpa,
     package: MultibuildName,
+    source: PackageName,
 }
 
 impl Target {
@@ -73,6 +74,7 @@ impl Target {
     ) -> Result<Self, ApiError> {
         let target = Self {
             prpa: Prpa::new(path.project, path.repository, path.arch),
+            source: build::access::source_package(&path.package)?,
             package: path.package,
         };
         target.check(state, principal).await?;
@@ -80,7 +82,9 @@ impl Target {
     }
 
     async fn check(&self, state: &AppState, principal: &Principal) -> Result<(), ApiError> {
-        build::access::log(state, principal, &self.prpa, &self.package).await
+        let subject = state.authz.subject(principal).await?;
+        build::access::log(state, &subject, &self.prpa, &self.source).await?;
+        Ok(())
     }
 
     fn status(&self, snapshot: &Snapshot) -> Option<LogStatus> {

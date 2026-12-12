@@ -44,7 +44,20 @@ pub(crate) async fn get(
     let Path(path) = path.map_err(|_| invalid("path"))?;
     let target = Prpa::new(path.project, path.repository, path.arch);
     let package = path.package;
-    authorize(&state, &subject, &target, &package).await?;
+    let source = access::source_package(&package)?;
+    access::log(&state, &subject, &target, &source)
+        .await
+        .map_err(|denial| match denial {
+            Denial::BinaryDownload => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "download_binary_no_permission",
+                format!(
+                    "No permission to download binaries from package {package}, project {}",
+                    target.project()
+                ),
+            ),
+            other => other.into(),
+        })?;
 
     let query = Query::parse(
         raw.as_deref(),
@@ -99,34 +112,6 @@ pub(crate) async fn get(
         return log_entry(info);
     }
     archived(reads.as_ref(), &target, &package, which, offsets).await
-}
-
-async fn authorize(
-    state: &AppState,
-    subject: &Subject,
-    target: &Prpa,
-    package: &MultibuildName,
-) -> Result<(), ApiError> {
-    let source = access::source_package(package)?;
-    let scope = state
-        .authz
-        .package(subject, target.project(), &source)
-        .await?;
-    scope.source_access()?;
-    scope
-        .project()
-        .download_binaries(Some(target.repository()), Some(target.arch()))
-        .map_err(|denial| match denial {
-            Denial::BinaryDownload => ApiError::new(
-                StatusCode::FORBIDDEN,
-                "download_binary_no_permission",
-                format!(
-                    "No permission to download binaries from package {package}, project {}",
-                    target.project()
-                ),
-            ),
-            other => other.into(),
-        })
 }
 
 fn offset(query: &Query, name: &str) -> Result<Option<i64>, ApiError> {

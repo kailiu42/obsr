@@ -412,6 +412,10 @@ impl Update {
         // Do not acknowledge a partial batch if EventSource disconnects mid-diff.
         if let Some(last) = events.pop() {
             events.push(last.id(&matrix.cursor));
+        } else if package.is_some() && !self.changes.is_empty() {
+            // Advance EventSource's reconnect cursor without dispatching a
+            // message when only other packages changed.
+            events.push(Event::default().id(&matrix.cursor));
         }
         events.into_iter()
     }

@@ -99,6 +99,16 @@ fn not_modified(headers: &HeaderMap, etag: &str) -> bool {
         .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
 }
 
+async fn authorize(
+    state: &AppState,
+    principal: &Principal,
+    project: &ProjectName,
+) -> Result<(), ApiError> {
+    let subject = state.authz.subject(principal).await?;
+    build::access::results(state, &subject, project).await?;
+    Ok(())
+}
+
 /// Read project build results.
 #[utoipa::path(get, path = "/ui-api/v1/projects/{project}/results", operation_id = "getProjectResults",
     params(("project" = String, Path), Filters, ("If-None-Match" = Option<String>, Header)),
@@ -116,7 +126,7 @@ async fn results(
     headers: HeaderMap,
 ) -> Result<Response, UiError> {
     let project = ProjectName::try_from(project).map_err(|_| ApiError::missing())?;
-    build::access::results(&state, &principal, &project).await?;
+    authorize(&state, &principal, &project).await?;
     let summary = matches!(filters.view, Some(ResultView::Summary));
     let query = filters.query(project)?;
     let list = build::reads(&state)?.status(&query).await?;
@@ -178,7 +188,7 @@ impl Feed {
     async fn next(mut self) -> Option<(Event, Self)> {
         loop {
             if let Some(event) = self.pending.next() {
-                build::access::results(&self.state, &self.principal, &self.project)
+                authorize(&self.state, &self.principal, &self.project)
                     .await
                     .ok()?;
                 return Some((event, self));
@@ -214,7 +224,7 @@ async fn events(
     headers: HeaderMap,
 ) -> Result<Response, UiError> {
     let project = ProjectName::try_from(project).map_err(|_| ApiError::missing())?;
-    build::access::results(&state, &principal, &project).await?;
+    authorize(&state, &principal, &project).await?;
     let package = filters.package.map(String::from);
     let since = headers
         .get("last-event-id")
