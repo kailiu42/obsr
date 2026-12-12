@@ -3,6 +3,7 @@
 from argparse import ArgumentParser
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
+from errno import EEXIST, ENOTEMPTY
 from fnmatch import fnmatchcase
 from functools import partial
 from hashlib import file_digest, md5, sha256
@@ -25,7 +26,7 @@ XML_BYTES = 32 * 1024 * 1024
 CONFIG_BYTES = 1024 * 1024
 ARCHIVE_BYTES = 128 * 1024 * 1024
 DOWNLOAD_JOBS = 4
-INCLUDE_USE = re.compile(rb"%include\b|\bload\b")
+INCLUDE_USE = re.compile(rb"%include\b|%\{?load\b")
 tag, commit = (here.parent / "oracle/OBS_BUILD_REF").read_text().split()
 with (here / "manifest.toml").open("rb") as source:
     manifest = tomllib.load(source)
@@ -49,19 +50,28 @@ def checkout(out):
             if git(scratch, "rev-parse", f"refs/tags/{tag}^{{commit}}") != commit:
                 raise ValueError(f"upstream tag {tag} does not point at {commit}")
             git(scratch, "checkout", "-q", "--detach", commit)
-            scratch.rename(dest)
+            try:
+                scratch.rename(dest)
+            except OSError as error:
+                # Another shard may have installed the checkout first.
+                if error.errno not in (EEXIST, ENOTEMPTY):
+                    raise
     if git(dest, "rev-parse", "HEAD") != commit or git(dest, "status", "--porcelain"):
         raise ValueError(f"invalid cached upstream checkout: {dest}")
     return dest
 
 
-def download(url, dest, limit):
+def download(url, dest, limit, *, large=False):
+    time_limits = (
+        ["--max-time", "1800", "--speed-limit", "10240", "--speed-time", "60"]
+        if large else ["--max-time", "180"]
+    )
     run(
         [
             "curl", "--disable", "--fail", "--silent", "--show-error", "--location",
             "--proto", "=https", "--proto-redir", "=https",
-            "--user-agent", USER_AGENT, "--retry", "3", "--retry-all-errors",
-            "--connect-timeout", "10", "--max-time", "180",
+            "--user-agent", USER_AGENT, "--retry", "6", "--retry-all-errors",
+            "--connect-timeout", "10", *time_limits,
             "--max-filesize", str(max(1, limit)), "--output", dest, url,
         ],
         check=True,
@@ -75,10 +85,10 @@ def digest(path):
         return file_digest(source, "sha256").hexdigest()
 
 
-def atomic_copy(url, dest, limit, verify=None):
+def atomic_copy(url, dest, limit, verify=None, *, large=False):
     with TemporaryDirectory(dir=dest.parent) as temp:
         scratch = Path(temp) / "download"
-        download(url, scratch, limit)
+        download(url, scratch, limit, large=large)
         if verify is not None:
             verify(scratch)
         scratch.replace(dest)
@@ -297,7 +307,7 @@ def rawhide_snapshot(lookaside, cache, scratch):
     name = max(names).decode("ascii")
     archive = cache / name
     if not archive.exists():
-        atomic_copy(lookaside + name, archive, ARCHIVE_BYTES)
+        atomic_copy(lookaside + name, archive, ARCHIVE_BYTES, large=True)
     return archive, {"url": lookaside + name, "sha256": digest(archive)}
 
 
@@ -322,6 +332,7 @@ def rawhide_cases(archive, shard):
 
 def spec_cases(out, shard, jobs, lock_path, config_sets):
     spec = manifest["spec"]
+    upstream = checkout(out)
     factory_project = f"{API}/{quote(spec['factory_project'], safe=':')}"
     obs_sources = {entry["id"]: entry for entry in manifest["source"]}
     factory_cache = out / "factory"
@@ -332,7 +343,7 @@ def spec_cases(out, shard, jobs, lock_path, config_sets):
         scratch = Path(temp)
         listing = scratch / "factory-sourceinfo.xml"
         listing_url = f"{factory_project}?view=info"
-        download(listing_url, listing, XML_BYTES)
+        download(listing_url, listing, XML_BYTES, large=True)
         packages, empty = factory_sources(listing)
         lock["factory"] = {
             "url": listing_url,
@@ -361,20 +372,26 @@ def spec_cases(out, shard, jobs, lock_path, config_sets):
                 origin, name = layer.split(":", 1)
                 if origin == "obs":
                     entry = obs_sources[name]
-                    config = snapshot(out, entry)
+                    data = snapshot(out, entry).read_bytes()
                     lock["configs"][layer] = {
                         "project": entry["project"], "revision": entry["revision"],
                         "sha256": entry["sha256"],
                     }
                 elif origin == "build":
-                    url = f"https://raw.githubusercontent.com/openSUSE/obs-build/{commit}/{name}"
-                    config = scratch / f"upstream-{Path(name).name}"
-                    download(url, config, CONFIG_BYTES)
-                    lock["configs"][layer] = {"url": url, "sha256": digest(config)}
+                    data = (upstream / name).read_bytes()
+                    if re.fullmatch(rb"\S*", data.strip()):
+                        raise ValueError(f"{layer} contains a filename or is empty, not a config")
+                    lock["configs"][layer] = {"path": name, "sha256": sha256(data).hexdigest()}
                 else:
                     raise ValueError(f"unknown spec config layer {layer!r}")
-                layers[layer] = encode(config.read_bytes())
-            matrix[row["source"]].append(row)
+                layers[layer] = encode(data)
+            arches = row["arches"]
+            matrix[row["source"]].append({
+                "config_set": row["id"],
+                "arches": arches,
+                "profiles": ["backend"],
+                "timeout_seconds": min(600, 60 + 30 * len(arches)),
+            })
             lock["matrix"][row["id"]] = row
 
         def emit_config_sets(stream):
@@ -404,12 +421,11 @@ def spec_cases(out, shard, jobs, lock_path, config_sets):
                     record["buildflavor"] = flavor
                 if sizes:
                     record.update(includes=includes, include_sizes=sizes)
-                for row in matrix[source]:
-                    case = ":".join(quote(part, safe="") for part in (row["id"], package, name, flavor))
-                    emit({
-                        **record, "id": case, "arches": row["arches"], "profiles": ["backend"],
-                        "config_set": row["id"],
-                    })
+                for request in matrix[source]:
+                    case = ":".join(
+                        quote(part, safe="") for part in (request["config_set"], package, name, flavor)
+                    )
+                    emit({**record, "id": case, **request})
                     counts[source] += 1
     if shard[1] == 1 and not all(counts.values()):
         raise ValueError(f"missing spec cases from a source: {counts}")

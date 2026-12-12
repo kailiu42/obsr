@@ -21,7 +21,7 @@ struct Args {
     /// Directory containing case.toml and its inputs.
     #[arg(required_unless_present = "spec_batch", conflicts_with = "spec_batch")]
     case: Option<PathBuf>,
-    /// Read spec requests as newline-delimited JSON on stdin.
+    /// Read newline-delimited spec requests and report the work charged per case.
     #[arg(long)]
     spec_batch: bool,
 }

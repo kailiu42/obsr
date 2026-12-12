@@ -205,6 +205,7 @@ elif [[ $kind == spec ]]; then
     if [[ -n $case_dir ]]; then
         spec_request "$case_dir" > "$requests"
     else
+        printf 'Spec shard: `%s`.\n\n' "$shard" >> "$report"
         "$crate/corpus/fetch.sh" --kind spec --shard "$shard" --jobs "$jobs" \
             --lock "$run_dir/spec-lock.json" --config-sets "$run_dir/config-sets" > "$requests" ||
             fetch_failed
@@ -213,7 +214,7 @@ elif [[ $kind == spec ]]; then
                 spec_request "$case_dir" >> "$requests"
             done
         fi
-        printf 'Spec snapshot lock: `%s`\n\n' "$run_dir/spec-lock.json" >> "$report"
+        printf 'Spec snapshot lock: [`spec-lock.json`](%s/spec-lock.json)\n\n' "${run_dir##*/}" >> "$report"
         python3 -c '
 import json, sys
 with open(sys.argv[1]) as source:
@@ -221,7 +222,8 @@ with open(sys.argv[1]) as source:
 for label, snapshot in [("Factory package list", lock["factory"]),
                         ("Rawhide archive", lock["rawhide"]), *lock["configs"].items()]:
     print("- {}: `{}`".format(label, snapshot["sha256"]))
-print("\nShard: {}. Prepared cases: {}.".format(lock["shard"], lock["cases"]))
+print("\nPrepared rolling cases: " + ", ".join(
+    f"{source} {count}" for source, count in lock["cases"].items()) + ".")
 ' "$run_dir/spec-lock.json" >> "$report"
     fi
     if [[ ! -s $requests ]]; then
@@ -232,13 +234,15 @@ print("\nShard: {}. Prepared cases: {}.".format(lock["shard"], lock["cases"]))
         "$requests" "$run_dir/batch/requests/"
     rm -- "$requests"
     workers=()
-    for requests in "$run_dir"/batch/requests/*.ndjson; do
+    batches=("$run_dir"/batch/requests/*.ndjson)
+    for requests in "${batches[@]}"; do
         spec_worker "$requests" &
         workers+=("$!")
     done
-    for worker in "${workers[@]}"; do
-        if ! wait "$worker"; then
+    for index in "${!workers[@]}"; do
+        if ! wait "${workers[index]}"; then
             failures=$((failures + 1))
+            printf -- '- Spec runner failed for batch `%s`.\n' "${batches[index]##*/}" >> "$report"
         fi
     done
 elif [[ -n $case_dir ]]; then
@@ -270,12 +274,12 @@ status=0
     --known-differences "$crate/known-differences.toml" --report "$run_dir/diff.md" \
     --samples "$run_dir/samples" "${diff_args[@]}" ||
     status=$?
+printf '\nElapsed: %ss. Runner failures: %s. Oracle timeouts: %s.\n' \
+    "$SECONDS" "$failures" "$timeouts" >> "$report"
 if [[ -f $run_dir/diff.md ]]; then
     printf '\n' >> "$report"
     cat -- "$run_dir/diff.md" >> "$report"
 fi
-printf '\nElapsed: %ss. Runner failures: %s. Oracle timeouts: %s.\n' \
-    "$SECONDS" "$failures" "$timeouts" >> "$report"
 cat -- "$report"
 if ((failures + timeouts > 0)); then
     exit 1

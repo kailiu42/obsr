@@ -101,6 +101,12 @@ sub register_spec_config {
 
 sub prepare_spec {
   my ($case) = @_;
+  my $timeout = $spec_case_seconds;
+  if (exists $case->{timeout_seconds}) {
+    $timeout = $case->{timeout_seconds};
+    die "invalid spec case request\n" unless defined($timeout) && !ref($timeout) &&
+      (svref_2object(\$timeout)->FLAGS & SVf_IOK) && $timeout >= 1 && $timeout <= 600;
+  }
   die "invalid spec case request\n" unless ref($case->{arches}) eq 'ARRAY' &&
     @{$case->{arches}};
   my %arches;
@@ -171,6 +177,7 @@ sub prepare_spec {
   die $error unless $configs;
   return ({
     arches => $case->{arches}, profiles => $profiles,
+    timeout_seconds => $timeout,
     input => $input, includes => \%includes, include_sizes => $sizes, %metadata,
   }, $configs);
 }
@@ -251,7 +258,9 @@ sub dump_spec {
       local $SIG{__WARN__} = sub {
         my ($warning) = @_;
         if ($warning =~ /\A(warning: .*)\n\z/s) {
-          push @warnings, bytes($1);
+          $warning = $1;
+          $warning =~ s/\A(warning: spec file parser(?: line [0-9]+)?: gsub macro: ).*\z/${1}invalid pattern/s;
+          push @warnings, bytes($warning);
         } else {
           print STDERR $warning;
         }
@@ -273,7 +282,7 @@ sub fork_spec {
     # Default signal handling interrupts a hung regex or an include loop even
     # when Perl would not deliver a deferred exception to an alarm handler.
     local $SIG{ALRM} = 'DEFAULT';
-    alarm($spec_case_seconds);
+    alarm($case->{timeout_seconds});
     my $result = eval { dump_spec($case, $configs) };
     print $json->encode($result ? {result => $result} : {error => spec_error($@)});
     exit;

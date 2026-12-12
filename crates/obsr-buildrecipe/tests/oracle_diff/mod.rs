@@ -348,6 +348,21 @@ pub(crate) fn compare<'doc>(
     compare_with(Comparison::Fixed, path, left, right, emit)
 }
 
+/// Compares spec output, accepting a warning prefix only when its total matches.
+pub(crate) fn compare_spec<'doc>(
+    left: &'doc Value,
+    right: &'doc Value,
+    emit: &mut impl FnMut(&str, Option<&'doc Value>, Option<&'doc Value>) -> Result<()>,
+) -> Result<()> {
+    compare_with(
+        Comparison::Spec,
+        &mut String::new(),
+        Some(left),
+        Some(right),
+        emit,
+    )
+}
+
 /// Compares generated inputs, expanding matching recipe results for triage.
 pub(crate) fn compare_generated<'doc>(
     left: &'doc Value,
@@ -366,6 +381,7 @@ pub(crate) fn compare_generated<'doc>(
 #[derive(Clone, Copy)]
 enum Comparison {
     Fixed,
+    Spec,
     Generated,
 }
 
@@ -402,8 +418,17 @@ fn compare_with<'doc>(
     }
     match (left, right) {
         (Some(Value::Object(a)), Some(Value::Object(b))) if comparison.descend(path, a, b) => {
+            let warnings =
+                if matches!(comparison, Comparison::Spec) && pointer_matches("/*/*", path) {
+                    matching_warning_counts(a, b)
+                } else {
+                    None
+                };
             let fields: BTreeSet<_> = a.keys().chain(b.keys()).collect();
             for field in fields {
+                if warnings.is_some() && field == "warnings_suppressed" {
+                    continue;
+                }
                 let start = path.len();
                 path.push('/');
                 for c in field.chars() {
@@ -413,22 +438,55 @@ fn compare_with<'doc>(
                         _ => path.push(c),
                     }
                 }
-                compare_with(comparison, path, a.get(field), b.get(field), emit)?;
+                if let Some((perl, rust)) = warnings
+                    && field == "warnings"
+                {
+                    compare_arrays(path, perl, rust, comparison, emit)?;
+                } else {
+                    compare_with(comparison, path, a.get(field), b.get(field), emit)?;
+                }
                 path.truncate(start);
             }
         }
         (Some(Value::Array(a)), Some(Value::Array(b))) if !byte_string(a) || !byte_string(b) => {
-            for index in 0..a.len().max(b.len()) {
-                let start = path.len();
-                path.push('/');
-                path.push_str(&index.to_string());
-                compare_with(comparison, path, a.get(index), b.get(index), emit)?;
-                path.truncate(start);
-            }
+            compare_arrays(path, a, b, comparison, emit)?;
         }
         _ => emit(path, left, right)?,
     }
     Ok(())
+}
+
+fn compare_arrays<'doc>(
+    path: &mut String,
+    left: &'doc [Value],
+    right: &'doc [Value],
+    comparison: Comparison,
+    emit: &mut impl FnMut(&str, Option<&'doc Value>, Option<&'doc Value>) -> Result<()>,
+) -> Result<()> {
+    for index in 0..left.len().max(right.len()) {
+        let start = path.len();
+        path.push('/');
+        path.push_str(&index.to_string());
+        compare_with(comparison, path, left.get(index), right.get(index), emit)?;
+        path.truncate(start);
+    }
+    Ok(())
+}
+
+fn matching_warning_counts<'doc>(
+    perl: &'doc serde_json::Map<String, Value>,
+    rust: &'doc serde_json::Map<String, Value>,
+) -> Option<(&'doc [Value], &'doc [Value])> {
+    if perl.contains_key("warnings_suppressed") {
+        return None;
+    }
+    let suppressed = usize::try_from(rust.get("warnings_suppressed")?.as_u64()?).ok()?;
+    let perl = perl.get("warnings")?.as_array()?;
+    let rust = rust.get("warnings")?.as_array()?;
+    if suppressed == 0 || perl.len().checked_sub(rust.len()) != Some(suppressed) {
+        return None;
+    }
+    Some((&perl[..rust.len()], rust))
 }
 
 /// Whether an object is one outcome that is compared as a unit.
@@ -529,8 +587,9 @@ pub(crate) fn canonical_text(value: Option<&Value>, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Result, Selector, Value, compare_generated};
     use serde_json::json;
+
+    use super::{Result, Selector, Value, compare_generated, compare_spec};
 
     #[test]
     fn a_missing_spec_outcome_does_not_match_json_null() {
@@ -546,6 +605,46 @@ perl_spec_json = '[65]'
 
         assert!(selector.matches(Some(&summary), None));
         assert!(!selector.matches(Some(&summary), Some(&Value::Null)));
+    }
+
+    #[test]
+    fn spec_truncation_must_keep_the_warning_prefix_and_total() -> anyhow::Result<()> {
+        let perl = json!({"noarch": {"default": {
+            "result": {"deps": [[65]]}, "warnings": [[66], [67], [68]],
+        }}});
+        let mut rust = json!({"noarch": {"default": {
+            "result": {"deps": [[65]]}, "warnings": [[66]], "warnings_suppressed": 2,
+        }}});
+        let fields = |rust: &Value| -> anyhow::Result<Vec<String>> {
+            let mut fields = Vec::new();
+            compare_spec(&perl, rust, &mut |field, _, _| {
+                fields.push(field.to_owned());
+                Ok(())
+            })?;
+            Ok(fields)
+        };
+
+        assert!(fields(&rust)?.is_empty());
+
+        rust["noarch"]["default"]["warnings"][0] = json!([68]);
+        rust["noarch"]["default"]["result"]["deps"][0] = json!([69]);
+        assert_eq!(
+            fields(&rust)?,
+            [
+                "/noarch/default/result/deps/0",
+                "/noarch/default/warnings/0"
+            ]
+        );
+
+        rust["noarch"]["default"]["warnings"][0] = json!([66]);
+        rust["noarch"]["default"]["result"]["deps"][0] = json!([65]);
+        rust["noarch"]["default"]["warnings_suppressed"] = json!(1);
+        assert!(
+            fields(&rust)?
+                .iter()
+                .any(|field| field == "/noarch/default/warnings_suppressed")
+        );
+        Ok(())
     }
 
     #[test]

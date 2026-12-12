@@ -845,7 +845,11 @@ fn canonical_spec(spec: &RecipeInfo) -> Value {
             .collect();
         result.insert("remoteassets".to_owned(), json!(assets));
     }
-    json!({"result": result, "warnings": bytes_list(&spec.diagnostics)})
+    let mut profile = json!({"result": result, "warnings": bytes_list(&spec.diagnostics)});
+    if spec.suppressed_diagnostics != 0 {
+        profile["warnings_suppressed"] = json!(spec.suppressed_diagnostics);
+    }
+    profile
 }
 
 const SPEC_CONFIG_CACHE_SIZE: usize = 16;
@@ -930,6 +934,12 @@ fn decode_configs(configs: &[String]) -> Result<SpecConfigs> {
 }
 
 fn dump_wire_spec(row: Value, configs: &mut BatchConfigs, usage: &mut SpecUsage) -> Result<Value> {
+    ensure!(
+        row.get("timeout_seconds").is_none_or(|value| value
+            .as_u64()
+            .is_some_and(|seconds| (1..=600).contains(&seconds))),
+        "invalid spec case request"
+    );
     let case: WireSpecCase =
         serde_json::from_value(row).map_err(|_| anyhow::anyhow!("invalid spec case request"))?;
     let input = decode_bytes(&case.input)?;
