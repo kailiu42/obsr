@@ -1,5 +1,7 @@
 //! Job history and successful builds used by release synchronization.
 
+use std::collections::BTreeSet;
+
 use obsr_model::events::{BuildFinishedV1, EventPayload};
 use obsr_model::types::{Attempt, BuildOutcome, JobId, MultibuildName, Prpa};
 use sqlx::{PgConnection, PgPool, PgTransaction};
@@ -115,6 +117,55 @@ pub async fn job_history(
         filter.since,
         filter.before,
         i64::from(limit),
+    )
+    .fetch_all(connection)
+    .await
+}
+
+fn distinct_packages<'a>(
+    packages: impl IntoIterator<Item = &'a MultibuildName>,
+) -> BTreeSet<&'a str> {
+    packages.into_iter().map(MultibuildName::as_str).collect()
+}
+
+/// Reads the latest retained attempt with a build log per package, in package name order.
+///
+/// Packages without a matching attempt (including pruned history) are omitted.
+/// Codes are returned unchanged: mapping `unchanged` to `succeeded` and supplying
+/// `unknown` for missing packages is the caller's responsibility.
+///
+/// # Errors
+///
+/// Returns a database error if reading the history fails.
+pub async fn lastbuild_results<'a>(
+    connection: &mut PgConnection,
+    prpa: &Prpa,
+    packages: impl IntoIterator<Item = &'a MultibuildName>,
+) -> Result<Vec<JobHistoryRow>, sqlx::Error> {
+    let names = distinct_packages(packages);
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names: Vec<_> = names.into_iter().collect();
+    sqlx::query_as!(
+        JobHistoryRow,
+        r#"SELECT h.*
+           FROM unnest($4::text[]) AS requested(package_name)
+           CROSS JOIN LATERAL (
+               SELECT job_id, attempt, package_name, rev, srcmd5, verifymd5, versrel, bcnt,
+                      reason, ready_at, started_at, finished_at, code, worker_id, host_arch
+               FROM build_job_history
+               WHERE project_name = $1 AND repository_name = $2 AND arch = $3
+                 AND package_name = requested.package_name COLLATE "C"
+                 AND code IN ('succeeded', 'unchanged', 'failed')
+               ORDER BY finished_at DESC, job_id DESC, attempt DESC
+               LIMIT 1
+           ) AS h
+           ORDER BY h.package_name"#,
+        prpa.project().as_str(),
+        prpa.repository().as_str(),
+        prpa.arch().as_str(),
+        &names as _,
     )
     .fetch_all(connection)
     .await
@@ -303,4 +354,19 @@ pub(super) async fn record_settlement(
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinct_packages_keeps_flavors_separate_from_the_base() {
+        let packages = ["pkg:debug", "pkg", "pkg:debug", "pkg:release"]
+            .map(|name| name.parse().expect("valid multibuild name"));
+        assert_eq!(
+            distinct_packages(&packages),
+            BTreeSet::from(["pkg", "pkg:debug", "pkg:release"])
+        );
+    }
 }
