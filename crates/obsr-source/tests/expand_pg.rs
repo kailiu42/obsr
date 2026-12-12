@@ -528,6 +528,76 @@ async fn applies_patch_and_spec_edits_and_merges_branch_changes() {
 }
 
 #[tokio::test]
+async fn link_patch_prefers_gnu_best_name() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("Demo").await;
+    let target = fixture.package(&project, "target").await;
+    let patcher = fixture.package(&project, "patcher").await;
+    let backup = b"Name: backup\nVersion: 1\n";
+    fixture
+        .revision(
+            &target,
+            1,
+            "1",
+            &[
+                ("x.spec", b"Name: demo\nVersion: 1\n"),
+                ("x.spec.orig", backup),
+            ],
+        )
+        .await;
+
+    let link = fixture
+        .revision(
+            &patcher,
+            1,
+            "1",
+            &[
+                (
+                    "_link",
+                    br#"<link package="target" rev="1"><patches><apply name="edit.diff"/><apply name="create.diff"/></patches></link>"#,
+                ),
+                (
+                    "edit.diff",
+                    b"--- x.spec.orig\n+++ x.spec\n@@ -2 +2 @@\n-Version: 1\n+Version: 2\n",
+                ),
+                (
+                    "create.diff",
+                    b"--- new.txt.orig\n+++ new.txt\n@@ -0,0 +1 @@\n+created\n",
+                ),
+            ],
+        )
+        .await;
+    let expanded = fixture.expand(&project, &patcher, &link, None).await;
+    assert_eq!(expanded.error, None);
+    let entries = fixture.tree(&patcher, &expanded.xsrcmd5).await;
+    let expected: [(&str, &[u8]); 3] = [
+        ("x.spec", b"Name: demo\nVersion: 2\n"),
+        ("x.spec.orig", backup),
+        ("new.txt", b"created\n"),
+    ];
+    for (name, contents) in expected {
+        let Some(TreeEntry::File { md5, .. }) = entries.iter().find(|entry| entry.name() == name)
+        else {
+            panic!("{name} is not a file in the expanded tree");
+        };
+        let path = fixture
+            .root
+            .path()
+            .join(format!("sources/{}/{md5}-{name}", patcher.name));
+        assert_eq!(
+            std::fs::read(path).expect("read expanded source blob"),
+            contents,
+            "unexpected contents for {name}"
+        );
+    }
+    assert!(
+        !entries.iter().any(|entry| entry.name() == "new.txt.orig"),
+        "the creation patch must not create new.txt.orig"
+    );
+    fixture.pg.close().await;
+}
+
+#[tokio::test]
 async fn caches_deterministic_patch_conflicts_but_rechecks_target_access() {
     let fixture = Fixture::start().await;
     let project = fixture.project("Demo").await;
