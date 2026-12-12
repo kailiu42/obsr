@@ -3,7 +3,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, ensure};
 use axum::Router;
@@ -25,10 +25,21 @@ struct Server {
     fail_upload: bool,
     build_polls: Arc<AtomicUsize>,
     smoke_requests: Arc<AtomicUsize>,
+    downloads: Arc<AtomicUsize>,
+    corrupt_download: Arc<AtomicBool>,
 }
 
 async fn respond(State(server): State<Server>, request: Request) -> Response {
     let path = request.uri().path();
+    if path == format!("/x86_64/{RPM}") {
+        server.downloads.fetch_add(1, Ordering::SeqCst);
+        return if server.corrupt_download.load(Ordering::SeqCst) {
+            "corrupt"
+        } else {
+            "abc"
+        }
+        .into_response();
+    }
     if path == "/about" {
         server.smoke_requests.fetch_add(1, Ordering::SeqCst);
         return (
@@ -39,6 +50,21 @@ async fn respond(State(server): State<Server>, request: Request) -> Response {
     }
     if request.method() == axum::http::Method::DELETE {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if path == "/configuration" && request.method() == axum::http::Method::PUT {
+        let expected = format!(
+            "<configuration><download_url>{}</download_url></configuration>",
+            server.origin
+        );
+        let body = axum::body::to_bytes(request.into_body(), 4096)
+            .await
+            .expect("configuration");
+        return if body == expected {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_REQUEST
+        }
+        .into_response();
     }
     if path.ends_with("/base.cpio") && server.fail_upload {
         return (StatusCode::INTERNAL_SERVER_ERROR, "upload failed").into_response();
@@ -58,7 +84,7 @@ async fn respond(State(server): State<Server>, request: Request) -> Response {
             "<resultlist><result project=\"obsr-e2e:hello\" repository=\"standard\" arch=\"x86_64\" code=\"published\"><status package=\"obsr-e2e-hello\" code=\"{code}\"/></result></resultlist>"
         )
     } else if path.ends_with("/_repository") {
-        format!("<binarylist><binary filename=\"{RPM}\"/></binarylist>")
+        "<binarylist><binary filename=\"mock.rpm\"/></binarylist>".to_owned()
     } else if path == "/build/obsr-e2e:hello/standard/x86_64/obsr-e2e-hello" {
         "<binarylist><binary filename=\"obsr-e2e-hello-2.0-1.noarch.rpm\"/></binarylist>".to_owned()
     } else if path == "/configuration" {
@@ -97,6 +123,8 @@ async fn server(fail_upload: bool) -> Result<Server> {
         fail_upload,
         build_polls: Arc::new(AtomicUsize::new(0)),
         smoke_requests: Arc::new(AtomicUsize::new(0)),
+        downloads: Arc::new(AtomicUsize::new(0)),
+        corrupt_download: Arc::new(AtomicBool::new(false)),
     };
     let app = Router::new()
         .route("/token", post(token))
@@ -182,7 +210,10 @@ esac
             executable(&bin.join(name), script)?;
         }
         executable(&bin.join("docker"), "#!/bin/sh\nexit 0\n")?;
-        executable(&bin.join("rpmkeys"), "#!/bin/sh\necho 'signature OK'\n")?;
+        executable(
+            &bin.join("rpmkeys"),
+            "#!/bin/sh\ncase \" $* \" in *' --checksig '*) [ ! -f \"$MOCK_BAD_SIGNATURE\" ] || exit 1;; esac\necho 'signature OK'\n",
+        )?;
         executable(&bin.join("cpio"), "#!/bin/sh\nprintf cpio\n")?;
         let secret = temp.path().join("secret");
         let pending = temp.path().join("pending.toml");
@@ -215,6 +246,8 @@ esac
                 "run",
                 "--api",
                 &server.origin,
+                "--download-url",
+                &server.origin,
                 "--token-url",
                 &format!("{}/token", server.origin),
                 "--secret-file",
@@ -230,6 +263,8 @@ esac
             .arg(&self.cache)
             .env("PATH", path)
             .env("MOCK_FAIL_WHOIS", if fail_whois { "1" } else { "0" })
+            .env("MOCK_BAD_SIGNATURE", self.root.join("bad-signature"))
+            .env("OBSR_E2E_BASE_REPOSITORY", format!("{}/", server.origin))
             .env_remove("GITHUB_STEP_SUMMARY")
             .output()
             .context("running e2e command")
@@ -348,5 +383,50 @@ async fn unexpected_failure_collects_diagnostics() -> Result<()> {
     assert_eq!(status(&fixture.report()?, "osc.whois"), "fail");
     assert!(fixture.report.join("diagnostics.log").is_file());
     assert_redacted(&fixture.report)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_download_is_not_cached_and_next_run_recovers() -> Result<()> {
+    let server = server(false).await?;
+    let fixture = Fixture::new()?;
+    fs::remove_file(fixture.cache.join(RPM))?;
+    server.corrupt_download.store(true, Ordering::SeqCst);
+    assert_exit(&fixture.run(&server, false)?, 1);
+    assert_eq!(status(&fixture.report()?, "base.upload"), "fail");
+    assert!(!fixture.cache.join(RPM).exists());
+    assert_eq!(fs::read_dir(&fixture.cache)?.count(), 0);
+
+    server.corrupt_download.store(false, Ordering::SeqCst);
+    assert_exit(&fixture.run(&server, false)?, 0);
+    assert_eq!(fs::read(fixture.cache.join(RPM))?, b"abc");
+    assert_eq!(server.downloads.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrupt_cache_is_evicted_and_refetched() -> Result<()> {
+    let server = server(false).await?;
+    let fixture = Fixture::new()?;
+    fs::write(fixture.cache.join(RPM), b"corrupt")?;
+    assert_exit(&fixture.run(&server, false)?, 0);
+    assert_eq!(fs::read(fixture.cache.join(RPM))?, b"abc");
+    assert_eq!(server.downloads.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_signature_is_never_cached_and_next_run_recovers() -> Result<()> {
+    let server = server(false).await?;
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("bad-signature"), "")?;
+    assert_exit(&fixture.run(&server, false)?, 1);
+    assert!(!fixture.cache.join(RPM).exists());
+    assert_eq!(fs::read_dir(&fixture.cache)?.count(), 0);
+
+    fs::remove_file(fixture.root.join("bad-signature"))?;
+    assert_exit(&fixture.run(&server, false)?, 0);
+    assert_eq!(fs::read(fixture.cache.join(RPM))?, b"abc");
+    assert_eq!(server.downloads.load(Ordering::SeqCst), 2);
     Ok(())
 }

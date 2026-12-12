@@ -6,10 +6,16 @@ if [ -f /input/ca.crt ]; then
 fi
 case "$1" in
     rpm)
+        export LC_ALL=C
+        rpm --dbpath /tmp/test-keys --initdb
+        if rpm --dbpath /tmp/test-keys -Kv /input/hello.rpm; then
+            echo "RPM verified without the project key" >&2
+            exit 1
+        fi
         rpm --dbpath /tmp/test-keys --import /input/pubkey.asc
-        rpm --dbpath /tmp/test-keys -K /input/hello.rpm > /tmp/rpm-check
+        rpm --dbpath /tmp/test-keys -Kv /input/hello.rpm > /tmp/rpm-check
         cat /tmp/rpm-check
-        grep -Eiq 'digests signatures ok' /tmp/rpm-check
+        grep -Eiq 'signature.*: OK' /tmp/rpm-check
         ;;
     repomd)
         zypper --non-interactive install gpg2

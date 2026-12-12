@@ -29,6 +29,9 @@ pub(crate) enum Command {
 pub(crate) struct Args {
     #[arg(long)]
     api: String,
+    /// Public repository root to set on the disposable instance.
+    #[arg(long)]
+    download_url: String,
     #[arg(long)]
     token_url: String,
     /// Private file containing the disposable obsr-ci client secret.
@@ -56,6 +59,7 @@ struct Run {
     artifacts: PathBuf,
     cache: PathBuf,
     api: String,
+    download_url: Url,
     token_url: Url,
     ca: Option<PathBuf>,
     engine: String,
@@ -85,6 +89,7 @@ pub(crate) async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result
             .unwrap_or_else(|| root.join("e2e/pending.toml")),
     )?;
     let api = http::credential_url(&args.api)?;
+    let download_url = http::credential_url(&args.download_url)?;
     let token_url = http::credential_url(&args.token_url)?;
     let ca = args.ca.map(fs::canonicalize).transpose()?;
     let mut client = Client::builder()
@@ -112,6 +117,7 @@ pub(crate) async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result
         private: work.path().to_owned(),
         artifacts,
         api: api.as_str().trim_end_matches('/').to_owned(),
+        download_url,
         token_url,
         ca,
         engine: args.engine,
@@ -142,6 +148,7 @@ mod tests {
             artifacts: PathBuf::new(),
             cache: PathBuf::new(),
             api: "https://api.example".into(),
+            download_url: Url::parse("https://download.example/repositories")?,
             token_url: Url::parse("https://id.example/token")?,
             ca: Some(PathBuf::from("/dev/ca.pem")),
             engine: String::new(),
