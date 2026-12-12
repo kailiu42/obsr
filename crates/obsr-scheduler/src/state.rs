@@ -36,13 +36,20 @@ pub(crate) struct ArchState {
     links_by_repository: BTreeMap<i64, LinkTargets>,
 }
 
+pub(crate) async fn load_targets(
+    conn: &mut PgConnection,
+    arch: &Arch,
+) -> Result<BTreeMap<i64, SchedulingTarget>> {
+    Ok(list_scheduling_targets(conn, arch)
+        .await?
+        .into_iter()
+        .map(|target| (target.target.repository_id, target))
+        .collect())
+}
+
 impl ArchState {
     pub(crate) async fn reload(&mut self, conn: &mut PgConnection, arch: &Arch) -> Result<()> {
-        let targets = list_scheduling_targets(conn, arch)
-            .await?
-            .into_iter()
-            .map(|target| (target.target.repository_id, target))
-            .collect::<BTreeMap<_, _>>();
+        let targets = load_targets(conn, arch).await?;
 
         for (&id, target) in &targets {
             if !self.targets.contains_key(&id)

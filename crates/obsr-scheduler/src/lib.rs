@@ -14,12 +14,14 @@ pub mod expand;
 mod jobs;
 mod leader;
 pub mod meta;
+mod ondemand;
 mod runtime;
 mod score;
 pub mod solv;
 pub mod sources;
 mod state;
 
+pub use ondemand::BuildInfoServer;
 pub use runtime::Scheduler;
 
 async fn clock(conn: &mut sqlx::PgConnection) -> anyhow::Result<time::OffsetDateTime> {

@@ -145,7 +145,7 @@ networkPolicy:
     signer: {}
 
 rbac:
-  # Grant TokenReview only to chart-managed srcstore/repostore/signer ServiceAccounts.
+  # Grant TokenReview to chart-managed storage, signer and buildinfo scheduler accounts.
   # Disable only when these accounts already have this grant.
   create: true
 
@@ -197,6 +197,14 @@ scheduler:
   arches: []
   replicas: 2
   solvCacheSizeLimit: 1Gi
+  buildinfo:
+    enabled: true
+    maxConcurrency: 2
+    serviceAuth:
+      # Set a dedicated audience, distinct from those of storage and signer.
+      audience: obsr-buildinfo
+      # The API ServiceAccount from this release is included when enabled.
+      allowedServiceAccounts: []
   image: {}
   config: {}
 dispatcher:

@@ -34,7 +34,7 @@ tests:
               namespace: obsr
 
   - it: keeps storage identities but no grants when RBAC is managed externally
-    values: [../ci/storage-values.yaml]
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
     set:
       rbac.create: false
     asserts:
@@ -42,3 +42,25 @@ tests:
           count: 2
       - isKind:
           of: ServiceAccount
+
+  - it: grants TokenReview to the shared scheduler account when buildinfo is enabled
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    documentSelector:
+      path: kind
+      value: ClusterRoleBinding
+    asserts:
+      - contains:
+          path: subjects
+          content: {kind: ServiceAccount, name: check-scheduler, namespace: obsr}
+
+  - it: does not grant TokenReview to a scheduler without buildinfo
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      scheduler.buildinfo.enabled: false
+    documentSelector:
+      path: kind
+      value: ClusterRoleBinding
+    asserts:
+      - notContains:
+          path: subjects
+          content: {kind: ServiceAccount, name: check-scheduler, namespace: obsr}

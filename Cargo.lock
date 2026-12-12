@@ -3999,6 +3999,7 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
+ "tokio-stream",
  "tonic",
  "tracing",
  "wiremock",
@@ -4348,6 +4349,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "moka",
  "obsr-buildrecipe",
+ "obsr-config",
  "obsr-db",
  "obsr-model",
  "obsr-solv",
@@ -4362,7 +4364,9 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
+ "tokio-stream",
  "tokio-util",
+ "tonic",
  "tracing",
  "wiremock",
 ]
@@ -4486,6 +4490,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tower",
  "url",
  "wiremock",
 ]

@@ -264,7 +264,7 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: allows the scheduler to reach PostgreSQL and chart-managed storage under egress isolation
+  - it: allows the scheduler to reach PostgreSQL, TokenReview and chart-managed storage under egress isolation
     values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
     set:
       networkPolicy.egress.enabled: true
@@ -274,10 +274,15 @@ tests:
     asserts:
       - equal:
           path: spec.policyTypes
-          value: [Egress]
+          value: [Ingress, Egress]
       - equal:
           path: spec.egress[0].ports
           value: [{protocol: TCP, port: 5432}]
+      - contains:
+          path: spec.egress
+          content:
+            to: [{ipBlock: {cidr: 192.0.2.1/32}}]
+            ports: [{protocol: TCP, port: 443}]
       - contains:
           path: spec.egress
           content:
@@ -293,6 +298,67 @@ tests:
                     app.kubernetes.io/instance: check
                     app.kubernetes.io/part-of: obsr
             ports: [{protocol: TCP, port: 8080}]
+
+  - it: separates API buildinfo ingress from the scheduler metrics rule
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      networkPolicy.allow.scheduler.metrics: true
+    documentSelector:
+      path: metadata.name
+      value: check-scheduler
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/component: api
+                      app.kubernetes.io/instance: check
+                      app.kubernetes.io/part-of: obsr
+              ports: [{protocol: TCP, port: 9444}]
+            - from:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: monitoring
+                  podSelector:
+                    matchLabels:
+                      app: scraper
+              ports: [{protocol: TCP, port: 9464}]
+
+  - it: allows API egress only to release scheduler pods on the buildinfo port
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      networkPolicy.egress.enabled: true
+    documentSelector:
+      path: metadata.name
+      value: check-api
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/component: scheduler
+                      app.kubernetes.io/instance: check
+                      app.kubernetes.io/part-of: obsr
+              ports: [{protocol: TCP, port: 9444}]
+
+  - it: leaves scheduler ingress closed when buildinfo is disabled
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      networkPolicy.egress.enabled: true
+      scheduler.buildinfo.enabled: false
+    documentSelector:
+      path: metadata.name
+      value: check-scheduler
+    asserts:
+      - equal:
+          path: spec.policyTypes
+          value: [Egress]
+      - notExists:
+          path: spec.ingress
 
   - it: admits scheduler data traffic to storage even without an operator ingress rule
     values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]

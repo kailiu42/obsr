@@ -8,7 +8,10 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use bstr::BString;
 use obsr_buildrecipe::{
-    expand::{BuildEnv, DepExpander, ExpandError, ExpandRequest, ExpandResult, Expansion},
+    expand::{
+        BuildEnv, DepExpander, ExpandError, ExpandRequest, ExpandResult, Expansion, MemRepo,
+        RepoPackage,
+    },
     prjconf::BuildConfig,
 };
 use obsr_db::build::scheduling::SchedulingTarget;
@@ -17,16 +20,18 @@ use obsr_model::{
     xml::BuildInfo,
 };
 use obsr_solv::{
-    Pool, PreparedHashes, RepoOrder,
+    BinaryInfo, Pool, PreparedHashes, RepoOrder,
     depsort::{SccMode, depsort2},
     expander::{ExpandRequest as SolvRequest, Expander, ExpanderConfig},
 };
 
 use crate::{
-    buildinfo::{BinaryInputs, IndexedBinaries, InstallLists, JobInfo},
+    buildinfo::{
+        BinaryInputs, BuildInfoView, IndexedBinaries, InstallLists, JobInfo, LOCAL_DEPS_REPO, fixup,
+    },
     conflict::{CheckConflict, ConflictCause},
     core::{LinkOrigin, flags},
-    sources::{Prepared, PreparedRecipe},
+    sources::{Prepared, PreparedPackage, PreparedRecipe},
 };
 
 /// Dependency order and per-package build inputs for a single scheduler target.
@@ -118,15 +123,7 @@ impl Expanded {
 #[derive(Debug)]
 struct SolvExpander<'a> {
     pool: &'a mut Pool,
-    engine: Expander,
-}
-
-impl<'a> SolvExpander<'a> {
-    fn new(pool: &'a mut Pool, config: &BuildConfig) -> Result<Self> {
-        let config = config_for_solv(config).map_err(|error| anyhow!("project config: {error}"))?;
-        let engine = Expander::new(pool, &config);
-        Ok(Self { pool, engine })
-    }
+    engine: &'a Expander,
 }
 
 impl DepExpander for SolvExpander<'_> {
@@ -225,6 +222,73 @@ struct Pending {
     build: Result<Vec<BString>, String>,
 }
 
+struct CheckedInstalls {
+    lists: InstallLists,
+    missing: Option<String>,
+}
+
+fn load_repositories(input: &Prepared, pool: &mut Pool) -> Result<PreparedHashes> {
+    for repo in &input.solv {
+        let name = repo.target.prp().to_string();
+        pool.repo_from_solv(&name, &repo.bytes)
+            .with_context(|| format!("repository '{name}' is unavailable"))?;
+    }
+    let name = input.target.prp().to_string();
+    pool.create_whatprovides(RepoOrder::Ordered)
+        .with_context(|| format!("repository '{name}' is unavailable"))?;
+    Ok(pool.prepare_hashes(&name, &Default::default()))
+}
+
+fn expand_package(
+    env: &mut BuildEnv<'_, SolvExpander<'_>>,
+    config: &BuildConfig,
+    hashes: &PreparedHashes,
+    installs: &mut Option<CheckedInstalls>,
+    recipe: &PreparedRecipe,
+    previous_subpacks: &[String],
+    add: &[String],
+) -> Result<Pending, String> {
+    let subpacks: Vec<_> = previous_subpacks
+        .iter()
+        .map(|name| BString::from(name.as_str()))
+        .collect();
+    let mut request = ExpandRequest::from_args(&recipe.info.deps);
+    let tracked = env
+        .get_deps(&subpacks, &request)
+        .map_err(|error| details(&error))?
+        .packages;
+    let installs = installs.get_or_insert_with(|| {
+        let lists = InstallLists {
+            preinstall: env.get_preinstalls().into_owned(),
+            vminstall: env.get_vminstalls().into_owned(),
+            runscripts: env.get_runscripts().to_vec(),
+        };
+        let missing = missing_installs(hashes, &lists);
+        CheckedInstalls { lists, missing }
+    });
+    let build = if let Some(missing) = &installs.missing {
+        Err(missing.clone())
+    } else {
+        request
+            .direct
+            .extend(add.iter().map(|dep| BString::from(dep.as_str())));
+        request.deferred.extend(
+            recipe
+                .info
+                .prereqs
+                .iter()
+                .filter(|dep| {
+                    !dep.starts_with(b"/") || config.fileprovides.contains_key(dep.as_slice())
+                })
+                .cloned(),
+        );
+        env.get_build(&subpacks, &request)
+            .map(|result| result.packages)
+            .map_err(|error| details(&error))
+    };
+    Ok(Pending { tracked, build })
+}
+
 /// Resolve package dependencies and construct scheduler job buildinfo.
 ///
 /// Call this from the scheduler's blocking task: the libsolv pool stays within
@@ -236,14 +300,7 @@ struct Pending {
 /// configuration. Dependency and installation errors remain package-local.
 pub fn expand(input: &Prepared) -> Result<Expanded> {
     let mut pool = Pool::new();
-    for repo in &input.solv {
-        let name = repo.target.prp().to_string();
-        pool.repo_from_solv(&name, &repo.bytes)
-            .with_context(|| format!("repository '{name}' is unavailable"))?;
-    }
-    pool.create_whatprovides(RepoOrder::Ordered)
-        .with_context(|| format!("repository '{}' is unavailable", input.target.prp()))?;
-    let hashes = pool.prepare_hashes(&input.target.prp().to_string(), &Default::default());
+    let hashes = load_repositories(input, &mut pool)?;
     let (excluded, only) = build_filters(&input.config);
     let target = &input.target;
     let project_build = flags::enabled(
@@ -264,7 +321,13 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
     let mut producers = HashMap::new();
     let mut installs = None;
     {
-        let adapter = SolvExpander::new(&mut pool, &input.config)?;
+        let config =
+            config_for_solv(&input.config).map_err(|error| anyhow!("project config: {error}"))?;
+        let engine = Expander::new(&mut pool, &config);
+        let adapter = SolvExpander {
+            pool: &mut pool,
+            engine: &engine,
+        };
         let mut env = BuildEnv::new(&input.config, adapter);
         for (name, package) in &input.packages {
             let Some(recipe) = &package.recipe else {
@@ -279,7 +342,7 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
             if name.as_str() == "_product"
                 || package.recipe_excluded(target.arch(), &input.config)
                 || package.error.is_some()
-                || package.source_error.is_some()
+                || package.source_error().is_some()
                 || excluded.contains(name.as_str())
                 || (!only.is_empty() && !only.contains(name.as_str()))
                 || !link_eligible(package.origin, input.linked_build)
@@ -300,49 +363,18 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
             {
                 continue;
             }
-            let subpacks: Vec<_> = subpackages(name, recipe, &hashes)
-                .iter()
-                .map(|name| BString::from(name.as_str()))
-                .collect();
-            let request = ExpandRequest::from_args(&recipe.info.deps);
-            let result = env
-                .get_deps(&subpacks, &request)
-                .map(|expanded| {
-                    let (_, missing) = installs.get_or_insert_with(|| {
-                        let installs = InstallLists {
-                            preinstall: env.get_preinstalls().into_owned(),
-                            vminstall: env.get_vminstalls().into_owned(),
-                            runscripts: env.get_runscripts().to_vec(),
-                        };
-                        let missing = missing_installs(&hashes, &installs);
-                        (installs, missing)
-                    });
-                    let build = if let Some(missing) = missing {
-                        Err(missing.clone())
-                    } else {
-                        let mut request = request;
-                        request.deferred.extend(
-                            recipe
-                                .info
-                                .prereqs
-                                .iter()
-                                .filter(|dep| {
-                                    !dep.starts_with(b"/")
-                                        || input.config.fileprovides.contains_key(dep.as_slice())
-                                })
-                                .cloned(),
-                        );
-                        env.get_build(&subpacks, &request)
-                            .map(|result| result.packages)
-                            .map_err(|error| details(&error))
-                    };
-                    Pending {
-                        tracked: expanded.packages,
-                        build,
-                    }
-                })
-                .map_err(|error| details(&error));
-            pending.insert(name, result);
+            pending.insert(
+                name,
+                expand_package(
+                    &mut env,
+                    &input.config,
+                    &hashes,
+                    &mut installs,
+                    recipe,
+                    subpackages(name, recipe, &hashes),
+                    &[],
+                ),
+            );
         }
     }
 
@@ -356,18 +388,7 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
         input.solv.iter().map(|repo| &repo.target),
     );
     let empty_installs = InstallLists::default();
-    let project_debug = flags::enabled(
-        &input.project_flags,
-        FlagKind::Debuginfo,
-        input.target.repository(),
-        input.target.arch(),
-        flags::state(
-            input
-                .config
-                .buildflag(b"debuginfo")
-                .is_some_and(|flag| flag.is_truthy()),
-        ),
-    );
+    let project_debug = project_debuginfo(input);
     let mut build_errors = BTreeMap::new();
     let packages = pending
         .into_iter()
@@ -378,9 +399,10 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
                 .as_ref()
                 .expect("expanded packages have recipes");
             let result = result.and_then(|pending| {
-                let (installs, _) = installs
+                let installs = &installs
                     .as_ref()
-                    .expect("dependencies resolved after install checks");
+                    .expect("dependencies resolved after install checks")
+                    .lists;
                 let build_dependencies = match pending
                     .build
                     .and_then(|build| binaries.dependencies(installs, &pending.tracked, &build))
@@ -393,19 +415,12 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
                         tracked
                     }
                 };
-                let debuginfo = flags::enabled(
-                    &package.flags,
-                    FlagKind::Debuginfo,
-                    input.target.repository(),
-                    input.target.arch(),
-                    flags::state(project_debug),
-                );
                 let mut info = job.package(
                     name,
                     package,
                     recipe,
                     subpackages(name, recipe, &hashes),
-                    debuginfo,
+                    package_debuginfo(input, package, project_debug),
                 )?;
                 info.build_dependencies = build_dependencies;
                 info.needed = Some(order.needed.get(name.as_str()).copied().unwrap_or_default());
@@ -428,6 +443,224 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
         packages,
         build_errors,
     })
+}
+
+/// One prepared package or uploaded recipe to resolve without scheduling.
+#[derive(Debug)]
+pub(crate) struct BuildInfoOptions<'a> {
+    pub name: &'a MultibuildName,
+    pub upload: bool,
+    pub repository_upload: bool,
+    pub add: &'a [String],
+    pub debug: bool,
+    pub internal: bool,
+    pub local_deps: Option<&'a MemRepo>,
+}
+
+impl BuildInfoOptions<'_> {
+    fn view(&self) -> BuildInfoView {
+        if self.internal {
+            BuildInfoView::Internal
+        } else {
+            BuildInfoView::Public
+        }
+    }
+}
+
+/// Solve a buildinfo request, ignoring the scheduler's build, lock and link filters.
+///
+/// Call from a blocking task after preparation validates the requested package and source.
+/// Package errors are reported in the XML; failure to load trusted solv inputs is transient.
+pub(crate) fn expand_buildinfo(
+    input: &Prepared,
+    options: BuildInfoOptions<'_>,
+) -> Result<BuildInfo> {
+    let package = &input.packages[options.name];
+    let mut info = JobInfo::source_base(
+        &input.target,
+        (!options.repository_upload).then_some(options.name),
+        package,
+    );
+    let recipe = package.recipe.as_ref();
+    if let Some(error) = &package.error {
+        info.error = Some(error.clone());
+    } else if let Some(recipe) = recipe {
+        let version = if options.upload {
+            Ok(())
+        } else {
+            JobInfo::set_versrel(&mut info, package, recipe)
+        };
+        let debuginfo = package_debuginfo(input, package, project_debuginfo(input));
+        info.debuginfo = debuginfo.then_some(true);
+        if package.recipe_excluded(input.target.arch(), &input.config) {
+            info.error = Some("excluded".into());
+        } else if let Err(error) = version {
+            info.error = Some(error);
+        } else {
+            match solve_buildinfo(input, &options, recipe, &mut info) {
+                Ok(()) => {
+                    if let Err(error) = JobInfo::set_recipe_fields(
+                        &mut info,
+                        &input.config,
+                        package,
+                        recipe,
+                        options.view(),
+                    ) {
+                        info.error = Some(error);
+                    }
+                }
+                Err(BuildInfoIssue::Broken(error)) => info.error = Some(error),
+                Err(BuildInfoIssue::Unresolvable(error)) => {
+                    info.error = Some(format!("unresolvable: {error}"));
+                }
+                Err(BuildInfoIssue::Unavailable(error)) => return Err(error),
+            }
+        }
+    } else {
+        info.error = Some("excluded".into());
+    }
+    if !options.internal {
+        fixup(&mut info, recipe);
+    }
+    Ok(info)
+}
+
+enum BuildInfoIssue {
+    Broken(String),
+    Unresolvable(String),
+    Unavailable(anyhow::Error),
+}
+
+fn solve_buildinfo(
+    input: &Prepared,
+    options: &BuildInfoOptions<'_>,
+    recipe: &PreparedRecipe,
+    info: &mut BuildInfo,
+) -> Result<(), BuildInfoIssue> {
+    let mut pool = Pool::new();
+    if let Some(repo) = options.local_deps {
+        let invalid =
+            |error| BuildInfoIssue::Unresolvable(format!("invalid local dependencies: {error}"));
+        let binaries = repo
+            .packages()
+            .map(local_binary)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(invalid)?;
+        if !binaries.is_empty() {
+            pool.repo_from_data(LOCAL_DEPS_REPO, &binaries)
+                .map_err(|error| invalid(error.to_string()))?;
+        }
+    }
+    let hashes = load_repositories(input, &mut pool).map_err(BuildInfoIssue::Unavailable)?;
+    let previous_subpacks = subpackages(options.name, recipe, &hashes);
+    if options.internal {
+        info.subpackages = previous_subpacks.to_vec();
+    }
+    let mut config = config_for_solv(&input.config)
+        .map_err(|error| BuildInfoIssue::Broken(format!("project config: {error}")))?;
+    if options.debug {
+        config.expand_debug = 4; // Capture without printing user-controlled trace text.
+    }
+    let engine = Expander::new(&mut pool, &config);
+    let mut installs = None;
+    let pending = {
+        let adapter = SolvExpander {
+            pool: &mut pool,
+            engine: &engine,
+        };
+        let mut env = BuildEnv::new(&input.config, adapter);
+        expand_package(
+            &mut env,
+            &input.config,
+            &hashes,
+            &mut installs,
+            recipe,
+            previous_subpacks,
+            options.add,
+        )
+    };
+    if options.debug {
+        let trace = engine.take_debug_trace();
+        info.expanddebug = Some(
+            String::from_utf8(trace)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
+        );
+    }
+    let pending = pending.map_err(BuildInfoIssue::Unresolvable)?;
+    let build = pending.build.map_err(BuildInfoIssue::Unresolvable)?;
+    let installs = &installs
+        .as_ref()
+        .expect("dependencies resolved after install checks")
+        .lists;
+    let producers = if options.internal {
+        let source = source_name(options.name, recipe);
+        HashMap::from([(source, info.package.as_ref())])
+    } else {
+        HashMap::new()
+    };
+    let mut binaries = BinaryInputs::new(
+        &pool,
+        &hashes,
+        &input.target,
+        producers,
+        input.solv.iter().map(|repo| &repo.target),
+    )
+    .with_view(options.view());
+    info.build_dependencies = binaries
+        .dependencies(installs, &pending.tracked, &build)
+        .map_err(BuildInfoIssue::Unresolvable)?;
+    info.paths = JobInfo::paths(input);
+    Ok(())
+}
+
+fn local_binary(package: &RepoPackage) -> Result<BinaryInfo, String> {
+    let optional = |value: &Option<BString>| {
+        value
+            .as_ref()
+            .map(solv_text)
+            .transpose()
+            .map(|value| value.map(str::to_owned))
+    };
+    Ok(BinaryInfo {
+        name: solv_text(&package.name)?.to_owned(),
+        arch: optional(&package.arch)?.unwrap_or_default(),
+        epoch: optional(&package.epoch)?,
+        version: optional(&package.version)?.unwrap_or_default(),
+        release: optional(&package.release)?,
+        multiarch: optional(&package.multiarch)?,
+        provides: solv_list(&package.provides)?,
+        requires: solv_list(&package.requires)?,
+        conflicts: solv_list(&package.conflicts)?,
+        obsoletes: solv_list(&package.obsoletes)?,
+        recommends: solv_list(&package.recommends)?,
+        supplements: solv_list(&package.supplements)?,
+        ..BinaryInfo::default()
+    })
+}
+
+fn project_debuginfo(input: &Prepared) -> bool {
+    flags::enabled(
+        &input.project_flags,
+        FlagKind::Debuginfo,
+        input.target.repository(),
+        input.target.arch(),
+        flags::state(
+            input
+                .config
+                .buildflag(b"debuginfo")
+                .is_some_and(|flag| flag.is_truthy()),
+        ),
+    )
+}
+
+fn package_debuginfo(input: &Prepared, package: &PreparedPackage, project_debug: bool) -> bool {
+    flags::enabled(
+        &package.flags,
+        FlagKind::Debuginfo,
+        input.target.repository(),
+        input.target.arch(),
+        flags::state(project_debug),
+    )
 }
 
 fn link_eligible(origin: LinkOrigin, mode: Option<LinkedBuildMode>) -> bool {
@@ -579,8 +812,9 @@ fn sort<'a>(
 
 #[cfg(test)]
 mod tests {
-    use obsr_buildrecipe::prjconf::read_config;
-    use obsr_solv::BinaryInfo;
+    use std::sync::Arc;
+
+    use obsr_buildrecipe::{prjconf::read_config, recipe::RecipeInfo};
 
     use super::*;
 
@@ -614,10 +848,12 @@ mod tests {
             b"x86_64",
             b"Type: spec\nFileProvides: /tool/entry file-provider",
         );
-        let mut env = BuildEnv::new(
-            &config,
-            SolvExpander::new(&mut pool, &config).expect("expander"),
-        );
+        let engine = Expander::new(&mut pool, &config_for_solv(&config).expect("valid config"));
+        let adapter = SolvExpander {
+            pool: &mut pool,
+            engine: &engine,
+        };
+        let mut env = BuildEnv::new(&config, adapter);
         let deps = env
             .get_deps(&[], &ExpandRequest::from_args(["dep"]))
             .expect("the ordered path selects the first dep and the configured file provider");
@@ -633,10 +869,12 @@ mod tests {
         pool.create_whatprovides(RepoOrder::Ordered)
             .expect("empty provider index");
         let config = read_config(b"x86_64", b"Type: spec");
-        let mut env = BuildEnv::new(
-            &config,
-            SolvExpander::new(&mut pool, &config).expect("expander"),
-        );
+        let engine = Expander::new(&mut pool, &config_for_solv(&config).expect("valid config"));
+        let adapter = SolvExpander {
+            pool: &mut pool,
+            engine: &engine,
+        };
+        let mut env = BuildEnv::new(&config, adapter);
         let error = env
             .get_deps(&[], &ExpandRequest::from_args(["missing-a", "missing-b"]))
             .expect_err("requirements have no providers");
@@ -644,5 +882,61 @@ mod tests {
             details(&error),
             "nothing provides missing-a, nothing provides missing-b"
         );
+    }
+
+    #[test]
+    fn extra_dependency_selects_its_named_binary_without_entering_meta() {
+        let binary = |name: &str, extra: &[&str]| BinaryInfo {
+            name: name.into(),
+            arch: "noarch".into(),
+            version: "1".into(),
+            provides: std::iter::once(name.to_owned())
+                .chain(extra.iter().copied().map(str::to_owned))
+                .collect(),
+            ..BinaryInfo::default()
+        };
+        let mut pool = Pool::new();
+        pool.repo_from_data(
+            "Main/default",
+            &[
+                binary("base", &[]),
+                binary("helper", &[]),
+                binary("addon", &[]),
+                binary("alternate", &["addon"]),
+            ],
+        )
+        .expect("repository");
+        pool.create_whatprovides(RepoOrder::Ordered)
+            .expect("provider index");
+        let hashes = pool.prepare_hashes("Main/default", &Default::default());
+        let config = read_config(b"x86_64", b"Type: spec\nPrefer: alternate");
+        let engine = Expander::new(&mut pool, &config_for_solv(&config).expect("valid config"));
+        let adapter = SolvExpander {
+            pool: &mut pool,
+            engine: &engine,
+        };
+        let mut env = BuildEnv::new(&config, adapter);
+        let mut info = RecipeInfo::default();
+        info.deps.push("base".into());
+        info.prereqs.push("helper".into());
+        let recipe = PreparedRecipe {
+            file: "pkg.spec".parse().expect("recipe filename"),
+            info: Arc::new(info),
+        };
+        let pending = expand_package(
+            &mut env,
+            &config,
+            &hashes,
+            &mut None,
+            &recipe,
+            &[],
+            &["addon".to_owned()],
+        )
+        .expect("meta expansion");
+        assert_eq!(pending.tracked, [BString::from("base")]);
+        let build = pending.build.expect("build expansion");
+        assert!(build.contains(&BString::from("addon")));
+        assert!(build.contains(&BString::from("helper")));
+        assert!(!build.contains(&BString::from("alternate")));
     }
 }

@@ -137,8 +137,9 @@ networkPolicy:
 - Storage server pods get a separate projected API-server token and the
   namespace's `kube-root-ca.crt` to call Kubernetes TokenReview. By
   default the chart grants `create` on `tokenreviews` only to enabled
-  storage and signer ServiceAccounts. Set `rbac.create: false` if that grant
-  is managed separately; the pods still require it.
+  storage and signer ServiceAccounts and the scheduler ServiceAccount when
+  buildinfo is enabled. Set `rbac.create: false` if that grant is managed
+  separately; the pods still require it.
 - Workers need signed job capabilities. Reference existing Secrets with
   the dispatcher Ed25519 **public** PEMs in `<role>.capabilityKeys`.
   There is no capability access when no keys are listed. Do not mount the
@@ -216,6 +217,23 @@ The chart permits the scheduler to reach chart-managed stores on port
 8080. If `networkPolicy.egress.enabled` is set, configure PostgreSQL and
 DNS peers (and any external storage peers) in
 `networkPolicy.allow.scheduler.egress`.
+
+With `scheduler.buildinfo.enabled: true` (the default), each architecture
+gets an internal h2c Service on TCP 9444. Both leader and standby replicas
+can answer on-demand `_buildinfo` requests. The chart authorizes only the
+release's API ServiceAccount by default. If you run the API separately,
+set `scheduler.buildinfo.serviceAuth.allowedServiceAccounts` and allow its
+pods to reach the scheduler on port 9444 in NetworkPolicy. If no API needs
+this service, set `scheduler.buildinfo.enabled: false`.
+
+The calling API must use a separate projected token for
+`scheduler.buildinfo.serviceAuth.audience` (`obsr-buildinfo` by default).
+It must differ from the storage and signer audiences. With restricted
+egress, also allow the scheduler to reach the Kubernetes API for TokenReview;
+the chart adds API-to-scheduler traffic for the API in the same release.
+Size `scheduler.resources` for one scheduling check plus up to
+`scheduler.buildinfo.maxConcurrency` (default 2) simultaneous buildinfo
+computations per replica.
 
 ## Artifact signing
 

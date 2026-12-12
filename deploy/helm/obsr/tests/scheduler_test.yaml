@@ -2,6 +2,7 @@ suite: scheduling per architecture
 templates:
   - templates/scheduler/configmap.yaml
   - templates/scheduler/deployment.yaml
+  - templates/scheduler/service.yaml
 release:
   name: check
   namespace: obsr
@@ -11,7 +12,7 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: renders exactly one deployment and config per architecture
+  - it: renders one deployment, config and buildinfo Service per architecture
     values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
     asserts:
       - hasDocuments:
@@ -75,10 +76,14 @@ tests:
       - equal:
           path: data["scheduler.yaml"]
           parse: yaml
-          innerPath: scheduler
-          value:
-            arch: x86_64
-            solv_cache_dir: /var/cache/obsr/solv
+          innerPath: scheduler.arch
+          value: x86_64
+        template: templates/scheduler/configmap.yaml
+      - equal:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: scheduler.solv_cache_dir
+          value: /var/cache/obsr/solv
         template: templates/scheduler/configmap.yaml
 
   - it: wires aarch64 to its own config and injects the pod name at run time
@@ -114,3 +119,147 @@ tests:
           innerPath: scheduler.arch
           value: aarch64
         template: templates/scheduler/configmap.yaml
+
+  - it: exposes buildinfo only on the Service for the selected architecture
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    documentSelector:
+      path: metadata.labels["obsr.io/scheduler-arch"]
+      value: x86_64
+    asserts:
+      - equal:
+          path: metadata.name
+          value: check-scheduler-x86-64-7520b5a1
+        template: templates/scheduler/service.yaml
+      - equal:
+          path: spec
+          value:
+            type: ClusterIP
+            selector:
+              app.kubernetes.io/component: scheduler
+              app.kubernetes.io/instance: check
+              app.kubernetes.io/part-of: obsr
+              obsr.io/scheduler-arch: x86_64
+            ports:
+              - name: buildinfo
+                port: 9444
+                targetPort: buildinfo
+                appProtocol: kubernetes.io/h2c
+        template: templates/scheduler/service.yaml
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content: {name: buildinfo, containerPort: 9444, protocol: TCP}
+        template: templates/scheduler/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: reviewer
+            projected:
+              defaultMode: 288
+              sources:
+                - serviceAccountToken: {expirationSeconds: 3600, path: token}
+                - configMap:
+                    name: kube-root-ca.crt
+                    items: [{key: ca.crt, path: ca.crt}]
+        template: templates/scheduler/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: reviewer
+            mountPath: /var/run/secrets/obsr/kubernetes
+            readOnly: true
+        template: templates/scheduler/deployment.yaml
+      - equal:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: scheduler.buildinfo
+          value:
+            listen: 0.0.0.0:9444
+            max_concurrency: 2
+            service_auth:
+              audience: obsr-buildinfo
+              allowed_service_accounts: [system:serviceaccount:obsr:check-api]
+              token_review:
+                api_server: https://kubernetes.default.svc/
+                ca_file: /var/run/secrets/obsr/kubernetes/ca.crt
+                token_file: /var/run/secrets/obsr/kubernetes/token
+        template: templates/scheduler/configmap.yaml
+
+  - it: accepts a standalone API's identity and honors buildinfo resource settings
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      api.enabled: false
+      scheduler.buildinfo.maxConcurrency: 5
+      scheduler.buildinfo.serviceAuth.audience: ci-buildinfo
+      scheduler.buildinfo.serviceAuth.allowedServiceAccounts: [system:serviceaccount:frontend:obsr-api]
+    asserts:
+      - equal:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: scheduler.buildinfo.max_concurrency
+          value: 5
+        template: templates/scheduler/configmap.yaml
+      - equal:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: scheduler.buildinfo.service_auth.audience
+          value: ci-buildinfo
+        template: templates/scheduler/configmap.yaml
+      - equal:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: scheduler.buildinfo.service_auth.allowed_service_accounts
+          value: [system:serviceaccount:frontend:obsr-api]
+        template: templates/scheduler/configmap.yaml
+
+  - it: disables the listener, credential and Service together
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      scheduler.buildinfo.enabled: false
+      scheduler.config.scheduler.buildinfo.listen: 0.0.0.0:9444
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/scheduler/service.yaml
+      - notExists:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: scheduler.buildinfo
+        template: templates/scheduler/configmap.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          any: true
+          content: {name: reviewer}
+        template: templates/scheduler/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].ports
+          any: true
+          content: {name: buildinfo}
+        template: templates/scheduler/deployment.yaml
+
+  - it: rejects buildinfo without an authorized caller
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      api.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: scheduler.buildinfo requires api.enabled or scheduler.buildinfo.serviceAuth.allowedServiceAccounts
+        template: templates/scheduler/deployment.yaml
+
+  - it: rejects a buildinfo audience matching the configured storage audience
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      scheduler.buildinfo.serviceAuth.audience: ci-storage
+    asserts:
+      - failedTemplate:
+          errorPattern: must differ from the storage and signer audiences
+        template: templates/scheduler/deployment.yaml
+
+  - it: rejects a buildinfo audience matching the configured signer audience
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      signer.serviceAuth.audience: ci-signer
+      scheduler.buildinfo.serviceAuth.audience: ci-signer
+    asserts:
+      - failedTemplate:
+          errorPattern: must differ from the storage and signer audiences
+        template: templates/scheduler/deployment.yaml

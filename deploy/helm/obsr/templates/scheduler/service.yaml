@@ -1,0 +1,21 @@
+{{- if and .Values.scheduler.enabled .Values.scheduler.buildinfo.enabled -}}
+{{- range $arch := .Values.scheduler.arches -}}
+{{- $context := dict "root" $ "component" "scheduler" "arch" $arch }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "obsr.scheduler.name" $context }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "obsr.selectorLabels" $context | nindent 4 }}
+  ports:
+    - name: buildinfo
+      port: {{ include "obsr.scheduler.buildinfoPort" $context }}
+      targetPort: buildinfo
+      appProtocol: kubernetes.io/h2c
+{{- end -}}
+{{- end -}}

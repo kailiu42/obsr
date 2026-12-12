@@ -15,10 +15,11 @@ md-5.workspace = true
 metrics.workspace = true
 moka.workspace = true
 obsr-buildrecipe.workspace = true
+obsr-config.workspace = true
 obsr-db.workspace = true
 obsr-model.workspace = true
 obsr-solv.workspace = true
-obsr-storage-client.workspace = true
+obsr-storage-client = { workspace = true, features = ["buildinfo", "grpc-server"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -27,7 +28,9 @@ tempfile.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["fs", "sync"] }
+tokio-stream = { workspace = true, features = ["net"] }
 tokio-util.workspace = true
+tonic = { workspace = true, features = ["router", "server"] }
 tracing.workspace = true
 
 [dev-dependencies]
@@ -35,6 +38,7 @@ metrics-exporter-prometheus.workspace = true
 obsr-db = { workspace = true, features = ["testing"] }
 proptest.workspace = true
 serde-saphyr.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 wiremock.workspace = true
 
 [lints]

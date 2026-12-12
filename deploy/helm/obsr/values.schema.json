@@ -336,7 +336,7 @@
     "scheduler": {
       "allOf": [{ "$ref": "#/$defs/componentBase" }],
       "unevaluatedProperties": false,
-      "required": ["arches", "replicas", "solvCacheSizeLimit"],
+      "required": ["arches", "replicas", "solvCacheSizeLimit", "buildinfo"],
       "properties": {
         "arches": {
           "type": "array",
@@ -348,7 +348,25 @@
           }
         },
         "replicas": { "minimum": 2 },
-        "solvCacheSizeLimit": { "$ref": "#/$defs/storageSize" }
+        "solvCacheSizeLimit": { "$ref": "#/$defs/storageSize" },
+        "buildinfo": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "maxConcurrency", "serviceAuth"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "maxConcurrency": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+            "serviceAuth": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["audience", "allowedServiceAccounts"],
+              "properties": {
+                "audience": { "type": "string", "minLength": 1, "pattern": "^\\S+$" },
+                "allowedServiceAccounts": { "$ref": "#/$defs/serviceAccounts" }
+              }
+            }
+          }
+        }
       },
       "if": { "properties": { "enabled": { "const": true } } },
       "then": { "properties": { "arches": { "minItems": 1 } } }

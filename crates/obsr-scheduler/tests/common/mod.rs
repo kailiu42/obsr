@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
@@ -78,6 +78,7 @@ struct Project {
     rebuild: Option<String>,
     linkedbuild: Option<String>,
     link: Option<String>,
+    hostsystem: Option<String>,
     #[serde(default)]
     paths: Vec<String>,
     #[serde(default)]
@@ -92,6 +93,10 @@ struct Project {
 #[serde(default, deny_unknown_fields)]
 struct Package {
     spec: Option<String>,
+    files: Option<BTreeMap<String, String>>,
+    no_revision: bool,
+    link_error: Option<String>,
+    unavailable_tree: bool,
     flags: BTreeMap<String, String>,
 }
 
@@ -174,16 +179,33 @@ impl From<BuildDependency> for Dependency {
     }
 }
 
-struct SpecBlob {
-    filename: FileName,
-    md5: Md5,
-    bytes: Vec<u8>,
-}
-
 #[derive(Default)]
 struct SourceFiles {
-    manifests: BTreeMap<i64, SpecBlob>,
-    blobs: BTreeMap<Md5, i64>,
+    manifests: BTreeMap<i64, Vec<TreeEntry>>,
+    blobs: BTreeMap<Md5, Vec<u8>>,
+    link_errors: BTreeMap<ProjectName, BTreeMap<PackageName, String>>,
+    unavailable_trees: BTreeSet<i64>,
+}
+
+impl SourceFiles {
+    fn insert(&mut self, package: i64, name: &str, bytes: Vec<u8>) -> Result<()> {
+        let md5: Md5 = format!(
+            "{:032x}",
+            u128::from_be_bytes(DigestMd5::digest(&bytes).into())
+        )
+        .parse()?;
+        self.manifests
+            .entry(package)
+            .or_default()
+            .push(TreeEntry::File {
+                name: name.parse()?,
+                md5: md5.clone(),
+                sha256: "0".repeat(64).parse()?,
+                size: bytes.len().try_into()?,
+            });
+        self.blobs.insert(md5, bytes);
+        Ok(())
+    }
 }
 
 impl SourceProvider for SourceFiles {
@@ -194,14 +216,10 @@ impl SourceProvider for SourceFiles {
         _: &'a SrcMd5,
     ) -> BoxFuture<'a, Result<Vec<TreeEntry>>> {
         Box::pin(async move {
-            Ok(self.manifests.get(&id).map_or_else(Vec::new, |spec| {
-                vec![TreeEntry::File {
-                    name: spec.filename.clone(),
-                    md5: spec.md5.clone(),
-                    sha256: "0".repeat(64).parse().expect("valid fixture checksum"),
-                    size: spec.bytes.len() as u64,
-                }]
-            }))
+            if self.unavailable_trees.contains(&id) {
+                anyhow::bail!("source tree unavailable");
+            }
+            Ok(self.manifests.get(&id).cloned().unwrap_or_default())
         })
     }
 
@@ -209,9 +227,22 @@ impl SourceProvider for SourceFiles {
         &'a self,
         project: &'a ProjectName,
         package: &'a PackageName,
-        _: &'a SrcMd5,
+        srcmd5: &'a SrcMd5,
     ) -> BoxFuture<'a, Result<ExpandResponse>> {
-        Box::pin(async move { anyhow::bail!("no _link fixture for {project}/{package}") })
+        Box::pin(async move {
+            let error = self
+                .link_errors
+                .get(project)
+                .and_then(|packages| packages.get(package))
+                .with_context(|| format!("no _link fixture for {project}/{package}"))?;
+            Ok(ExpandResponse {
+                xsrcmd5: srcmd5.clone(),
+                vrev: None,
+                verifymd5: None,
+                hops: Vec::new(),
+                error: Some(error.clone()),
+            })
+        })
     }
 
     fn blob<'a>(
@@ -222,10 +253,10 @@ impl SourceProvider for SourceFiles {
         filename: &'a FileName,
     ) -> BoxFuture<'a, Result<Vec<u8>>> {
         Box::pin(async move {
-            let id = self.blobs.get(md5).with_context(|| {
-                format!("no source blob {project}/{package}/{filename} ({md5})")
-            })?;
-            Ok(self.manifests[id].bytes.clone())
+            self.blobs
+                .get(md5)
+                .cloned()
+                .with_context(|| format!("no source blob {project}/{package}/{filename} ({md5})"))
         })
     }
 }
@@ -341,6 +372,19 @@ impl Fixture {
                 .with_context(|| format!("read scenario {name}"))?;
         let expected = serde_saphyr::from_str(&fs::read_to_string(root.join("expected.yaml"))?)
             .with_context(|| format!("read expectations for {name}"))?;
+        Self::start_seeded(Some(&root), scenario, expected).await
+    }
+
+    pub async fn start_inline(scenario: &str) -> Result<Self> {
+        let scenario = serde_saphyr::from_str(scenario).context("read inline scenario")?;
+        Self::start_seeded(None, scenario, BTreeMap::new()).await
+    }
+
+    async fn start_seeded(
+        root: Option<&Path>,
+        scenario: Scenario,
+        expected: BTreeMap<String, ExpectedTarget>,
+    ) -> Result<Self> {
         let server = MockServer::start().await;
         let token = tempfile::tempdir()?;
         let token_path = token.path().join("token");
@@ -374,7 +418,7 @@ impl Fixture {
             ServiceToken::new(token_path),
         )?;
         let solv = SolvFixtures::default();
-        let files = seed(&mut tx, &root, &scenario, src_shard, repo_shard, &solv).await?;
+        let files = seed(&mut tx, root, &scenario, src_shard, repo_shard, &solv).await?;
         tx.commit().await?;
         let mut conn = pool.acquire().await?;
         let targets = list_scheduling_targets(&mut conn, &arch)
@@ -670,6 +714,15 @@ impl Fixture {
         Ok(())
     }
 
+    pub fn override_solv(&self, project: &str, bytes: Option<&[u8]>) {
+        let mut repos = self.solv.0.write().expect("solv fixture lock");
+        if let Some(bytes) = bytes {
+            repos.get_mut(project).expect("fixture project").bytes = bytes.into();
+        } else {
+            repos.remove(project);
+        }
+    }
+
     pub async fn close(self) {
         let Self { db, leader, .. } = self;
         drop(leader);
@@ -919,7 +972,7 @@ async fn read_solv(
 
 async fn seed(
     tx: &mut Transaction<'_, Postgres>,
-    root: &Path,
+    root: Option<&Path>,
     scenario: &Scenario,
     src_shard: i64,
     repo_shard: i64,
@@ -927,12 +980,12 @@ async fn seed(
 ) -> Result<SourceFiles> {
     let mut ids: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
     let mut files = SourceFiles::default();
-    for (name, project) in &scenario.projects {
+    for (project_name, project) in &scenario.projects {
         let id = sqlx::query_scalar(
             "INSERT INTO projects (name, kind, src_shard_id, repo_shard_id)
              VALUES ($1, 'standard', $2, $3) RETURNING id",
         )
-        .bind(name)
+        .bind(project_name)
         .bind(src_shard)
         .bind(repo_shard)
         .fetch_one(&mut **tx)
@@ -975,28 +1028,42 @@ async fn seed(
             .bind(name)
             .fetch_one(&mut **tx)
             .await?;
-            insert_revision(tx, package_id, 1, OLD_SOURCE).await?;
             insert_flags(tx, id, Some(package_id), &package.flags).await?;
-            let default = format!("{name}.spec");
-            let path = package.spec.as_deref().unwrap_or(&default);
-            let bytes = fs::read(root.join("specs").join(path))
-                .with_context(|| format!("read fixture spec {path}"))?;
-            let md5: Md5 = format!(
-                "{:032x}",
-                u128::from_be_bytes(DigestMd5::digest(&bytes).into())
-            )
-            .parse()?;
-            files.blobs.insert(md5.clone(), package_id);
-            files.manifests.insert(
-                package_id,
-                SpecBlob {
-                    filename: default.parse()?,
-                    md5,
-                    bytes,
-                },
-            );
+            if package.no_revision {
+                continue;
+            }
+            insert_revision(tx, package_id, 1, OLD_SOURCE).await?;
+            if package.unavailable_tree {
+                files.unavailable_trees.insert(package_id);
+            }
+            if let Some(error) = &package.link_error {
+                sqlx::query(
+                    "INSERT INTO source_tree_entries (package_id, srcmd5, name, md5)
+                     VALUES ($1, $2, '/LINK', $2)",
+                )
+                .bind(package_id)
+                .bind(OLD_SOURCE)
+                .execute(&mut **tx)
+                .await?;
+                files
+                    .link_errors
+                    .entry(project_name.parse()?)
+                    .or_default()
+                    .insert(name.parse()?, error.clone());
+            }
+            if let Some(manifest) = &package.files {
+                for (name, content) in manifest {
+                    files.insert(package_id, name, content.as_bytes().to_vec())?;
+                }
+            } else if let Some(root) = root {
+                let default = format!("{name}.spec");
+                let path = package.spec.as_deref().unwrap_or(&default);
+                let bytes = fs::read(root.join("specs").join(path))
+                    .with_context(|| format!("read fixture spec {path}"))?;
+                files.insert(package_id, &default, bytes)?;
+            }
         }
-        ids.insert(name.as_str(), (id, repo));
+        ids.insert(project_name.as_str(), (id, repo));
         let target = Target {
             repository_id: repo,
             arch: ARCH.parse()?,
@@ -1014,7 +1081,7 @@ async fn seed(
             });
             set_binaries(tx, &target, binaries).await?;
         }
-        solv.store(name, read_solv(tx, name, &target).await?);
+        solv.store(project_name, read_solv(tx, project_name, &target).await?);
     }
     for (name, project) in &scenario.projects {
         let (id, repo) = ids[name.as_str()];
@@ -1028,16 +1095,23 @@ async fn seed(
             .execute(&mut **tx)
             .await?;
         }
-        for (position, path) in project.paths.iter().enumerate() {
-            sqlx::query(
-                "INSERT INTO repository_paths (repository_id, kind, position, target_repository_id)
-                 VALUES ($1, 'path', $2, $3)",
-            )
-            .bind(repo)
-            .bind(i32::try_from(position)?)
-            .bind(ids[path.as_str()].1)
-            .execute(&mut **tx)
-            .await?;
+        for (kind, paths) in [
+            ("path", project.paths.as_slice()),
+            ("hostsystem", project.hostsystem.as_slice()),
+        ] {
+            for (position, path) in paths.iter().enumerate() {
+                sqlx::query(
+                    "INSERT INTO repository_paths
+                         (repository_id, kind, position, target_repository_id)
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind(repo)
+                .bind(kind)
+                .bind(i32::try_from(position)?)
+                .bind(ids[path.as_str()].1)
+                .execute(&mut **tx)
+                .await?;
+            }
         }
     }
     Ok(files)

@@ -17,7 +17,7 @@ num-bigint-dig.workspace = true
 obsr-config.workspace = true
 obsr-db.workspace = true
 obsr-model.workspace = true
-obsr-storage-client = { workspace = true, features = ["server", "sign"] }
+obsr-storage-client = { workspace = true, features = ["grpc-server", "sign"] }
 pgp.workspace = true
 rsa.workspace = true
 sqlx.workspace = true

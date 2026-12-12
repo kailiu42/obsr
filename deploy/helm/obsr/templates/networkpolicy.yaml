@@ -32,7 +32,11 @@ spec:
   egress: []
 {{- end }}
 {{- /* The Web UI renders its policy in templates/webui/networkpolicy.yaml. */}}
-{{- range $name, $_ := .Values.networkPolicy.allow }}
+{{- $components := keys .Values.networkPolicy.allow }}
+{{- if and .Values.scheduler.enabled .Values.scheduler.buildinfo.enabled .Values.api.enabled }}
+  {{- $components = concat $components (list "api" "scheduler") }}
+{{- end }}
+{{- range $name := $components | uniq | sortAlpha }}
   {{- $component := get $.Values $name }}
   {{- if and (not (has $name (list "webui" "signer"))) $component.enabled }}
     {{- with include "obsr.networkPolicy" (dict "root" $ "component" $name) | trim }}

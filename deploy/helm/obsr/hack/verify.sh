@@ -63,6 +63,8 @@ expect_schema_error /redis/url 'redis.url=redis://cache.example.test' redis.tls.
 expect_schema_error /redis/existingSecret redis.username=ci-scheduler
 expect_schema_error_args /scheduler/arches --set scheduler.enabled=true
 expect_schema_error_args /scheduler/arches --set-json 'scheduler.arches=["x86_64","x86_64"]'
+expect_schema_error /scheduler/buildinfo/maxConcurrency scheduler.buildinfo.maxConcurrency=0
+expect_schema_error /scheduler/buildinfo/maxConcurrency scheduler.buildinfo.maxConcurrency=4294967296
 
 fixtures="$chart_dir/ci"
 storage_values=(--values "$fixtures/storage-values.yaml")

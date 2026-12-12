@@ -1,7 +1,7 @@
-//! Loopback storage fixtures for crates that exercise this facade in tests.
+//! Loopback service fixtures for crates that exercise this facade in tests.
 //!
 //! Enabled by the `testing` feature. Callers do not need to depend on the
-//! storage service crates.
+//! storage or scheduler service crates.
 
 use std::path::PathBuf;
 
@@ -11,8 +11,10 @@ use obsr_db::storage::{
 };
 use obsr_source::testing::TestSrcstore;
 
+mod buildinfo;
 mod repo_shard;
 
+pub use buildinfo::{BuildInfoCall, TestBuildInfoServer};
 pub use repo_shard::TestRepoShard;
 
 const TEST_REPO_SHARD_NAME: &str = "test-repo";

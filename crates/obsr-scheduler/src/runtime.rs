@@ -25,6 +25,7 @@ use crate::checker::Checker;
 use crate::conflict::{ConflictCause, ConflictStreaks, conflict_cause};
 use crate::core::lookat::{Lookat, Priority};
 use crate::leader::{Election, Exit, build_error};
+use crate::sources::Sources;
 use crate::state::ArchState;
 use crate::{events, score};
 
@@ -41,7 +42,7 @@ pub struct Scheduler {
     db: Db,
     storage: StorageClient,
     arch: Arch,
-    cache: PathBuf,
+    sources: Sources,
     pod: String,
 }
 
@@ -51,11 +52,26 @@ impl Scheduler {
     pub fn new(db: Db, storage: StorageClient, arch: Arch, cache: PathBuf, pod: String) -> Self {
         Self {
             db,
+            sources: Sources::new(storage.clone(), cache),
             storage,
             arch,
-            cache,
             pod,
         }
+    }
+
+    /// Shares immutable source and repository caches with a read-only RPC
+    /// server. Serving requests does not depend on acquiring leadership.
+    #[must_use]
+    pub fn buildinfo_server(
+        &self,
+        max_concurrency: std::num::NonZeroU32,
+    ) -> crate::BuildInfoServer {
+        crate::BuildInfoServer::new(
+            self.db.pool().clone(),
+            self.sources.clone(),
+            self.arch.clone(),
+            max_concurrency,
+        )
     }
 
     /// Competes for leadership and checks repositories until cancellation.
@@ -85,7 +101,9 @@ impl Scheduler {
         let mut subscription = bus.subscribe(&[Topic::Events, Topic::Dispatch]).await?;
         let pool = self.db.pool();
         let consumer = events::consumer(pool, &self.arch).await?;
-        let checker = Checker::new(pool.clone(), self.storage.clone(), self.cache.clone());
+        let checker =
+            Checker::with_sources(pool.clone(), self.storage.clone(), self.sources.clone());
+        checker.invalidate_links();
         let mut state = ArchState::default();
         {
             let mut conn = pool.acquire().await?;

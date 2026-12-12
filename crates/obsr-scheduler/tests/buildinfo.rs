@@ -1,0 +1,754 @@
+#[expect(
+    dead_code,
+    reason = "the scheduling scenarios use additional fixture helpers"
+)]
+mod common;
+
+use std::{collections::BTreeSet, io::Write as _};
+
+use anyhow::{Context, Result};
+use common::{ARCH, Fixture, OLD_SOURCE, REPO};
+use obsr_model::{
+    types::{MultibuildName, PackageCode, SrcMd5},
+    xml::{self, BuildInfo, buildinfo::BuildDependency},
+};
+use obsr_storage_client::buildinfo::{
+    MAX_UPLOAD_BYTES,
+    proto::{GetBuildInfoRequest, get_build_info_request::Subject},
+};
+use tonic::{Code, Status};
+
+const ROOT: &str = "BuildRoot";
+const APP: &str = "app";
+const INPUTS: &str = "Inputs";
+const DEP_HDR: &str = "fedcba9876543210fedcba9876543210";
+
+const RPM_TARGET: &str = r#"
+projects:
+  Inputs:
+    config: "Type: spec"
+    binaries:
+      bootstrap: {}
+      vm: {}
+      dep: { source: dep-source, hdrmd5: "fedcba9876543210fedcba9876543210" }
+      extra: {}
+      app-debug: {}
+      z-last: { source: app }
+      a-first: { source: app }
+  BuildRoot:
+    config: |
+      Type: spec
+      Preinstall: bootstrap
+      VMinstall: bootstrap vm
+      Runscripts: bootstrap
+      Constraint: memory 2G
+      Release: fixture.<CI_CNT>.<B_CNT>
+    paths: [Inputs]
+    packages:
+      app:
+        files:
+          app.spec: |
+            Name: app
+            Version: 3
+            Release: 1
+            BuildRequires: dep
+            %package -n z-current
+            %package -n a-current
+          _constraints: "<constraints/>"
+"#;
+
+const FAILURE_TARGETS: &str = r##"
+projects:
+  Failures:
+    config: "Type: spec"
+    packages:
+      _pattern: {}
+      unuploaded: { no_revision: true }
+      service: { files: { _service_error: "service ran and failed" } }
+      link:
+        link_error: "source update failed"
+        files: { _link: '<link package="does-not-exist"/>' }
+      no-spec: { files: { README: "this is not a spec" } }
+      foreign:
+        files:
+          foreign.spec: |
+            Name: foreign
+            Version: 1
+            ExclusiveArch: aarch64
+      excluded:
+        files:
+          excluded.spec: |
+            Name: excluded
+            Version: 1
+            ExcludeArch: x86_64
+      aggregate: { files: { _aggregate: "<aggregatelist/>" } }
+      unresolved:
+        files:
+          unresolved.spec: |
+            Name: unresolved
+            Version: 1
+            BuildRequires: missing-one missing-two
+  Dsc:
+    config: "Type: dsc"
+    packages:
+      app: {}
+  NoConfig:
+    packages:
+      app: {}
+  NoType:
+    config: "# no recipe type"
+    packages:
+      app: {}
+  Cross:
+    hostsystem: Failures
+  BrokenPath:
+    config: "Type: spec"
+    paths: [Failures]
+  Selective:
+    config: "Type: spec"
+    packages:
+      app:
+        files:
+          app.spec: |
+            Name: app
+            Version: 1
+      unavailable: { unavailable_tree: true }
+  MissingInstalls:
+    config: |
+      Type: spec
+      Preinstall: missing-bootstrap
+      VMinstall: missing-vm
+    packages:
+      app:
+        files:
+          app.spec: |
+            Name: app
+            Version: 1
+  BadRecipe:
+    config: "Type: spec"
+    packages:
+      app:
+        files:
+          app.spec: |
+            Name: app
+            Version: 1
+"##;
+
+fn get(project: &str, package: &str) -> GetBuildInfoRequest {
+    GetBuildInfoRequest {
+        project: project.to_owned(),
+        repository: REPO.to_owned(),
+        arch: ARCH.to_owned(),
+        subject: Some(Subject::Package(package.to_owned())),
+        ..Default::default()
+    }
+}
+
+fn post(subject: Subject, bytes: Vec<u8>) -> GetBuildInfoRequest {
+    GetBuildInfoRequest {
+        subject: Some(subject),
+        upload: Some(bytes),
+        ..get(ROOT, APP)
+    }
+}
+
+fn assert_status(result: Result<BuildInfo, Status>, code: Code, message: &str) {
+    let status = result.expect_err("expected a request failure, not a buildinfo response");
+    assert_eq!(status.code(), code, "{status}");
+    assert_eq!(status.message(), message);
+}
+
+fn dep<'a>(info: &'a BuildInfo, name: &str) -> &'a BuildDependency {
+    info.build_dependencies
+        .iter()
+        .find(|dep| dep.name.as_deref() == Some(name))
+        .unwrap_or_else(|| panic!("missing {name} in {:?}", info.build_dependencies))
+}
+
+type DependencyInput<'a> = (&'a str, Option<&'a str>, [Option<bool>; 3]);
+
+fn dependency_inputs(info: &BuildInfo) -> BTreeSet<DependencyInput<'_>> {
+    info.build_dependencies
+        .iter()
+        .map(|dep| {
+            (
+                dep.name.as_deref().expect("bdep name"),
+                dep.hdrmd5.as_ref().map(|md5| md5.as_str()),
+                [dep.preinstall, dep.vminstall, dep.runscripts],
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn get_matches_scheduled_inputs_without_scheduling() -> Result<()> {
+    let mut f = Fixture::start_inline(RPM_TARGET).await?;
+    let repository_id = f.target(ROOT).target.repository_id;
+    sqlx::query(
+        "INSERT INTO build_history
+             (repository_id, arch, package_name, job_id, attempt, versrel, bcnt, srcmd5, finished_at)
+         VALUES ($1, $2, 'app', 1, 1, '3-1', 6, $3, now()),
+                ($1, $2, 'app', 2, 1, '2-1', 40, $3, now())",
+    )
+    .bind(repository_id)
+    .bind(ARCH)
+    .bind(OLD_SOURCE)
+    .execute(f.pool())
+    .await?;
+
+    let info = f.checker.buildinfo(get(ROOT, APP)).await?;
+    assert_eq!(info.error, None);
+    assert_eq!(info.versrel.as_deref(), Some("3-1"));
+    assert_eq!(info.bcnt, Some(7), "ignore counters from other versions");
+    assert_eq!(info.release.as_deref(), Some("fixture.1.7"));
+    assert_eq!(info.specfile.as_deref(), Some("app.spec"));
+    assert_eq!(info.specfile, info.file);
+    assert_eq!(info.subpackages, ["a-current", "app", "z-current"]);
+    assert_eq!(info.debuginfo, Some(false));
+
+    let writes: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM build_jobs), (SELECT count(*) FROM prpa_state),
+                (SELECT count(*) FROM build_history)",
+    )
+    .fetch_one(f.pool())
+    .await?;
+    assert_eq!(writes, (0, 0, 2), "GET is not a scheduler check");
+
+    assert_eq!(f.check(ROOT).await?.created, 1);
+    let job_xml: String =
+        sqlx::query_scalar("SELECT buildinfo FROM build_jobs WHERE repository_id = $1")
+            .bind(repository_id)
+            .fetch_one(f.pool())
+            .await?;
+    let job: BuildInfo = xml::from_str(&job_xml)?;
+    assert_eq!(dependency_inputs(&info), dependency_inputs(&job));
+    assert_eq!(info.paths, job.paths);
+    assert_eq!(info.versrel, job.versrel);
+    assert_eq!(info.bcnt, job.bcnt);
+    assert_eq!(info.release, job.release);
+    let bootstrap = dep(&info, "bootstrap");
+    assert_eq!(
+        [
+            bootstrap.preinstall,
+            bootstrap.vminstall,
+            bootstrap.runscripts
+        ],
+        [Some(true); 3]
+    );
+    assert_eq!(dep(&info, "vm").vminstall, Some(true));
+    assert_eq!(info.srcmd5, job.srcmd5);
+    assert_eq!(info.verifymd5, job.verifymd5);
+    assert_eq!(info.rev, job.rev);
+
+    let internal = f
+        .checker
+        .buildinfo(GetBuildInfoRequest {
+            internal: true,
+            ..get(ROOT, APP)
+        })
+        .await?;
+    assert_eq!(internal.error, None);
+    assert_eq!(internal.specfile, None);
+    assert_eq!(internal.revtime, job.revtime);
+    assert!(internal.revtime.is_some());
+    assert_eq!(internal.constraintsmd5, job.constraintsmd5);
+    assert!(internal.constraintsmd5.is_some());
+    assert_eq!(internal.project_constraints, job.project_constraints);
+    assert!(!internal.project_constraints.is_empty());
+    assert_eq!(internal.subpackages, job.subpackages);
+    assert_eq!(internal.subpackages, ["a-first", "z-last"]);
+    let pinned = dep(&internal, "dep");
+    assert_eq!(
+        pinned.package.as_ref().map(MultibuildName::as_str),
+        Some("dep-source")
+    );
+    assert_eq!(
+        pinned.repoarch.as_ref().map(|arch| arch.as_str()),
+        Some(ARCH)
+    );
+    let public = dep(&info, "dep");
+    assert!(public.package.is_none() && public.repoarch.is_none());
+    assert_eq!(
+        public.hdrmd5.as_ref().map(|md5| md5.as_str()),
+        Some(DEP_HDR)
+    );
+    assert_eq!(
+        public.project.as_ref().map(|project| project.as_str()),
+        Some(INPUTS)
+    );
+
+    let public_xml = xml::to_string(&info)?;
+    for field in [
+        "job",
+        "needed",
+        "constraintsmd5",
+        "prjconfconstraint",
+        "nounchanged",
+        "revtime",
+        "reason",
+        "nodbgpkgs",
+        "nosrcpkgs",
+        "config",
+    ] {
+        assert!(!public_xml.contains(&format!("<{field}")), "{public_xml}");
+    }
+
+    let with_add = f
+        .checker
+        .buildinfo(GetBuildInfoRequest {
+            add: vec!["extra".into()],
+            debug: true,
+            ..get(ROOT, APP)
+        })
+        .await?;
+    assert_eq!(with_add.error, None);
+    assert_eq!(dep(&with_add, "extra").notmeta, Some(true));
+    assert_ne!(dep(&with_add, "dep").notmeta, Some(true));
+    assert!(
+        with_add
+            .expanddebug
+            .as_deref()
+            .is_some_and(|trace| !trace.trim().is_empty()),
+        "debug requests must carry an expansion trace"
+    );
+    assert_eq!(f.checker.buildinfo(get(ROOT, APP)).await?, info);
+    assert_eq!(f.job_count(ROOT).await?, 1);
+    let stored_xml: String =
+        sqlx::query_scalar("SELECT buildinfo FROM build_jobs WHERE repository_id = $1")
+            .bind(repository_id)
+            .fetch_one(f.pool())
+            .await?;
+    assert_eq!(stored_xml, job_xml, "requests do not change the queued job");
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_ignores_build_filters_linkedbuild_and_blocking() -> Result<()> {
+    let mut f = Fixture::start("policies").await?;
+    f.check("Flags").await?;
+    f.assert_expected("Flags", "Flags").await?;
+    f.check("LinkOff").await?;
+    f.assert_expected("LinkOff", "LinkOff").await?;
+    f.check("Upstream").await?;
+    f.check("Blocked").await?;
+    f.assert_expected("Blocked", "Blocked").await?;
+
+    for (project, package) in [
+        ("Flags", "disabled"),
+        ("Flags", "locked"),
+        ("Flags", "blacklisted"),
+        ("LinkOff", "linkedconsumer"),
+        ("Blocked", "remote"),
+    ] {
+        let info = f.checker.buildinfo(get(project, package)).await?;
+        assert_eq!(info.error, None, "{project}/{package}");
+        assert_eq!(
+            info.package.as_ref().map(MultibuildName::as_str),
+            Some(package),
+            "{project}/{package}"
+        );
+        assert!(
+            info.file.is_some(),
+            "{project}/{package} must have a recipe"
+        );
+        if let Some((binary, origin)) = match project {
+            "LinkOff" => Some(("feature", "LinkOff")),
+            "Blocked" => Some(("upstream-lib", "Upstream")),
+            _ => None,
+        } {
+            assert_eq!(
+                dep(&info, binary).project.as_ref().map(|p| p.as_str()),
+                Some(origin)
+            );
+        }
+        assert_eq!(f.job_count(project).await?, 0, "{project}/{package}");
+    }
+
+    sqlx::query(
+        "INSERT INTO project_config_revisions (project_id, rev, content, md5, user_login)
+         VALUES ($1, 2, $2, md5($2::text), 'scenario')",
+    )
+    .bind(f.target("Flags").project_id)
+    .bind("Type: spec\nBuildFlags: onlybuild:foreign\n")
+    .execute(f.pool())
+    .await?;
+    let info = f.checker.buildinfo(get("Flags", "blacklisted")).await?;
+    assert_eq!(info.error, None, "onlybuild must not filter GET");
+    assert_eq!(info.file.as_deref(), Some("blacklisted.spec"));
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos() -> Result<()> {
+    // Each expansion fits on its own; together they exceed the parser's document budget.
+    let too_expensive = "            Summary: %{rep x 65536}\n".repeat(65);
+    let mut f = Fixture::start_inline(&format!("{FAILURE_TARGETS}{too_expensive}")).await?;
+
+    for (package, message) in [
+        ("missing", "no such package"),
+        ("_pattern", "excluded"),
+        ("unuploaded", "no source uploaded"),
+        ("service", "source service failed"),
+        // A link can return the same wording as the scheduler's service error;
+        // it must be passed through rather than translated by string comparison.
+        ("link", "source update failed"),
+    ] {
+        assert_status(
+            f.checker.buildinfo(get("Failures", package)).await,
+            Code::InvalidArgument,
+            message,
+        );
+    }
+
+    assert_status(
+        f.checker
+            .buildinfo(GetBuildInfoRequest {
+                subject: None,
+                ..get("Failures", APP)
+            })
+            .await,
+        Code::InvalidArgument,
+        "missing package",
+    );
+    for request in [
+        get("DoesNotExist", APP),
+        GetBuildInfoRequest {
+            repository: "absent".into(),
+            ..get("Failures", APP)
+        },
+    ] {
+        let result = f.checker.buildinfo(request).await;
+        assert_eq!(result.expect_err("unknown target").code(), Code::NotFound);
+    }
+
+    let selected = f.checker.buildinfo(get("Selective", APP)).await?;
+    assert_eq!(
+        selected.error, None,
+        "ignore failures in unrequested packages"
+    );
+    assert_eq!(selected.file.as_deref(), Some("app.spec"));
+    let status = f
+        .checker
+        .buildinfo(get("Selective", "unavailable"))
+        .await
+        .expect_err("the requested source tree is unavailable");
+    assert_eq!(status.code(), Code::Unavailable);
+
+    let scheduled = f.check("Failures").await?;
+    let service: MultibuildName = "service".parse()?;
+    assert_eq!(
+        scheduled.state.packstatus.packages[&service]
+            .details
+            .as_deref(),
+        Some("source update failed"),
+        "on-demand source-service wording must not change packstatus"
+    );
+    assert_eq!(
+        scheduled.state.packstatus.packages[&service].code,
+        PackageCode::Broken
+    );
+
+    for package in ["no-spec", "foreign", "excluded"] {
+        let info = f.checker.buildinfo(get("Failures", package)).await?;
+        assert_eq!(info.error.as_deref(), Some("excluded"), "{package}");
+    }
+    let unresolved = f.checker.buildinfo(get("Failures", "unresolved")).await?;
+    let reasons = unresolved.error.as_deref().context("unresolvable error")?;
+    assert_eq!(
+        reasons
+            .strip_prefix("unresolvable: ")
+            .context("wrong error category")?
+            .split(", ")
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            "nothing provides missing-one",
+            "nothing provides missing-two"
+        ])
+    );
+    assert_eq!(
+        unresolved.project.as_ref().map(|p| p.as_str()),
+        Some("Failures")
+    );
+    assert_eq!(
+        unresolved.repository.as_ref().map(|r| r.as_str()),
+        Some(REPO)
+    );
+    assert_eq!(
+        unresolved.package.as_ref().map(MultibuildName::as_str),
+        Some("unresolved")
+    );
+    assert_eq!(
+        unresolved.arch.as_ref().map(|arch| arch.as_str()),
+        Some(ARCH)
+    );
+    let source: SrcMd5 = OLD_SOURCE.parse()?;
+    assert_eq!(unresolved.srcmd5.as_ref(), Some(&source));
+    assert_eq!(unresolved.verifymd5.as_ref(), Some(&source));
+    assert_eq!(
+        unresolved.rev.as_ref().map(ToString::to_string).as_deref(),
+        Some("1")
+    );
+    assert_eq!(unresolved.file.as_deref(), Some("unresolved.spec"));
+
+    let aggregate: MultibuildName = "aggregate".parse()?;
+    assert_eq!(
+        f.checker
+            .buildinfo(get("Failures", "aggregate"))
+            .await?
+            .error
+            .as_deref(),
+        Some("package type aggregate is not supported yet")
+    );
+    assert_eq!(
+        scheduled.state.packstatus.packages[&aggregate]
+            .details
+            .as_deref(),
+        Some("package type aggregate is not supported yet")
+    );
+
+    for (project, error) in [
+        ("Dsc", "build type dsc is not supported yet"),
+        ("BadRecipe", "spec parsing resource limit exceeded"),
+        (
+            "MissingInstalls",
+            "missing pre/vminstalls: missing-bootstrap, missing-vm",
+        ),
+    ] {
+        let info = f.checker.buildinfo(get(project, APP)).await?;
+        let checked = f.check(project).await?;
+        let app: MultibuildName = APP.parse()?;
+        let details = checked.state.packstatus.packages[&app].details.as_deref();
+        assert_eq!(details, Some(error), "{project} scheduler error");
+        let expected = if project == "MissingInstalls" {
+            format!("unresolvable: {error}")
+        } else {
+            error.to_owned()
+        };
+        assert_eq!(info.error.as_deref(), Some(expected.as_str()), "{project}");
+    }
+
+    for (project, error) in [
+        ("NoConfig", "no config (NoConfig)"),
+        ("NoType", "no build type (NoType)"),
+        ("Cross", "cross builds are not supported yet"),
+    ] {
+        let info = f.checker.buildinfo(get(project, APP)).await?;
+        assert_eq!(info.error.as_deref(), Some(error), "{project}");
+        assert_eq!(
+            info.error,
+            f.check(project).await?.state.details,
+            "{project}"
+        );
+    }
+
+    assert_status(
+        f.checker
+            .buildinfo(GetBuildInfoRequest {
+                project: "Dsc".into(),
+                ..post(
+                    Subject::RepositoryFlavor(String::new()),
+                    b"Name: app\nVersion: 1\n".to_vec(),
+                )
+            })
+            .await,
+        Code::InvalidArgument,
+        "unsupported build recipe type (only spec is supported)",
+    );
+
+    for bytes in [Some(b"not a solv snapshot".as_slice()), None] {
+        f.override_solv("Failures", bytes);
+        let status = f
+            .checker
+            .buildinfo(get("Failures", "unresolved"))
+            .await
+            .expect_err("repository cannot be read");
+        assert_eq!(status.code(), Code::Unavailable, "{status}");
+    }
+
+    sqlx::query("DELETE FROM repository_architectures WHERE repository_id = $1 AND arch = $2")
+        .bind(f.target("Failures").target.repository_id)
+        .bind(ARCH)
+        .execute(f.pool())
+        .await?;
+    assert_status(
+        f.checker.buildinfo(get("BrokenPath", APP)).await,
+        Code::InvalidArgument,
+        "repository Failures/standard does not exist",
+    );
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_uses_uploaded_recipe_and_prefers_unpinned_local_deps() -> Result<()> {
+    let f = Fixture::start_inline(RPM_TARGET).await?;
+    let flavored = b"Name: uploaded\nVersion: 99\nRelease: 1\n\
+                     BuildRequires: @OBS_PACKAGE@-@BUILD_FLAVOR@\n";
+    let info = f
+        .checker
+        .buildinfo(post(
+            Subject::Package("app:debug".into()),
+            flavored.to_vec(),
+        ))
+        .await?;
+    assert_eq!(info.error, None);
+    assert_eq!(
+        info.package.as_ref().map(MultibuildName::as_str),
+        Some("app:debug")
+    );
+    assert_eq!(
+        dep(&info, "app-debug").project.as_ref().map(|p| p.as_str()),
+        Some(INPUTS)
+    );
+    assert_post_version_fields_absent(&info);
+
+    let flavored = b"Name: repository-upload\nVersion: 99\nBuildRequires: @BUILD_FLAVOR@\n\
+                     %description\nrepository recipe\n%package -n @OBS_PACKAGE@\n";
+    let info = f
+        .checker
+        .buildinfo(post(
+            Subject::RepositoryFlavor("dep".into()),
+            flavored.to_vec(),
+        ))
+        .await?;
+    assert_eq!(info.error, None);
+    assert_eq!(info.package, None, "repository POST has no OBS package");
+    assert_eq!(info.subpackages, ["@OBS_PACKAGE@", "repository-upload"]);
+    let public_xml = xml::to_string(&info)?;
+    assert!(!public_xml.contains(" package="), "{public_xml}");
+    assert_eq!(
+        dep(&info, "dep").hdrmd5.as_ref().map(|v| v.as_str()),
+        Some(DEP_HDR)
+    );
+    assert_post_version_fields_absent(&info);
+
+    let spec = b"Name: uploaded\nVersion: 99\nRelease: 1\nBuildRequires: dep\n";
+    let intrepo = b"P:dep.x86_64-0/1/2: dep = 12-4\n";
+    let mut request = post(
+        Subject::RepositoryFlavor(String::new()),
+        newc(&[
+            ("deps", intrepo),
+            ("_service", b"<services/>"),
+            ("uploaded.spec", spec),
+            ("ignored.dsc", b""),
+        ]),
+    );
+    request.add = vec!["extra".into()];
+    let info = f.checker.buildinfo(request).await?;
+    assert_eq!(info.error, None);
+    assert_eq!(info.file.as_deref(), Some("uploaded.spec"));
+    assert_eq!(info.package, None);
+    let local = dep(&info, "dep");
+    assert_eq!(
+        local.version.as_deref(),
+        Some("12"),
+        "local deps outrank repostore"
+    );
+    assert_eq!(local.release.as_deref(), Some("4"));
+    assert!(local.project.is_none() && local.repository.is_none() && local.hdrmd5.is_none());
+    assert_ne!(local.notmeta, Some(true));
+    let remote = dep(&info, "extra");
+    assert_eq!(remote.project.as_ref().map(|p| p.as_str()), Some(INPUTS));
+    assert!(remote.hdrmd5.is_some());
+    assert_eq!(remote.notmeta, Some(true));
+    assert_post_version_fields_absent(&info);
+
+    let mut request = post(Subject::RepositoryFlavor(String::new()), spec.to_vec());
+    request.add = vec!["absent-extra".into()];
+    let info = f.checker.buildinfo(request).await?;
+    assert_eq!(
+        info.error.as_deref(),
+        Some("unresolvable: nothing provides absent-extra"),
+        "the build-only expansion failure belongs in XML"
+    );
+    assert_post_version_fields_absent(&info);
+    assert_eq!(f.job_count(ROOT).await?, 0);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn post_rejects_archives_without_a_supported_recipe_or_with_unsupported_members() -> Result<()>
+{
+    let f = Fixture::start_inline(RPM_TARGET).await?;
+    let spec = b"Name: uploaded\nVersion: 99\nRelease: 1\n";
+    assert_status(
+        f.checker
+            .buildinfo(post(
+                Subject::RepositoryFlavor(String::new()),
+                vec![0; MAX_UPLOAD_BYTES + 1],
+            ))
+            .await,
+        Code::ResourceExhausted,
+        "build recipe too large",
+    );
+    for (upload, message) in [
+        (newc(&[("deps", b"")]), "no build recipe file found"),
+        (
+            newc(&[("debian.dsc", b"Format: 3.0 (native)\n")]),
+            "unsupported build recipe type (only spec is supported)",
+        ),
+        (
+            newc(&[("app.spec", spec), ("buildenv", b"<buildenv/>")]),
+            "buildenv is not supported yet",
+        ),
+        (
+            newc(&[
+                ("app.spec", spec),
+                (
+                    "_service",
+                    b"<services><service name='test' mode='buildtime'/></services>",
+                ),
+            ]),
+            "buildtime source services are not supported yet",
+        ),
+    ] {
+        assert_status(
+            f.checker
+                .buildinfo(post(Subject::RepositoryFlavor(String::new()), upload))
+                .await,
+            Code::InvalidArgument,
+            message,
+        );
+    }
+    f.close().await;
+    Ok(())
+}
+
+fn assert_post_version_fields_absent(info: &BuildInfo) {
+    assert_eq!(info.versrel, None);
+    assert_eq!(info.bcnt, None);
+    assert_eq!(info.release, None);
+}
+
+fn newc(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut archive = Vec::new();
+    for (ino, &(name, contents)) in files.iter().chain(&[("TRAILER!!!", &[][..])]).enumerate() {
+        archive.extend_from_slice(b"070701");
+        for field in [
+            ino + 1,
+            0o100644,
+            0,
+            0,
+            1,
+            0,
+            contents.len(),
+            0,
+            0,
+            0,
+            0,
+            name.len() + 1,
+            0,
+        ] {
+            write!(archive, "{field:08x}").expect("write cpio header in memory");
+        }
+        archive.extend_from_slice(name.as_bytes());
+        archive.push(0);
+        archive.resize(archive.len().next_multiple_of(4), 0);
+        archive.extend_from_slice(contents);
+        archive.resize(archive.len().next_multiple_of(4), 0);
+    }
+    archive
+}

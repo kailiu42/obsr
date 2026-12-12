@@ -39,6 +39,7 @@ base64.workspace = true
 md-5.workspace = true
 metrics-exporter-prometheus.workspace = true
 obsr-db = { workspace = true, features = ["testing"] }
+obsr-storage-client = { workspace = true, features = ["buildinfo"] }
 rcgen.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
