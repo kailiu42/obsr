@@ -27,6 +27,7 @@ jobs:
       kani_nightly: ${{ steps.verify-plan.outputs.kani_nightly }}
       fuzz_matrix: ${{ steps.verify-plan.outputs.fuzz_matrix }}
       loom: ${{ steps.verify-plan.outputs.loom }}
+      quint_models: ${{ steps.quint-plan.outputs.models }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,6 +43,12 @@ jobs:
                 "fuzz_matrix=\(.fuzz | map({package, dir, target}) | tojson)",
                 "loom=\(.loom | tojson)"
               ' >> "$GITHUB_OUTPUT"
+      - name: Discover Quint models
+        id: quint-plan
+        run: |
+          set -euo pipefail
+          models=$(spec/scripts/quint-ci.sh models --json)
+          printf 'models=%s\n' "$models" >> "$GITHUB_OUTPUT"
 
   kani-deep:
     needs: plan
@@ -202,3 +209,53 @@ jobs:
           while IFS= read -r package; do
             RUSTFLAGS="--cfg loom" cargo test --release --locked -p "$package" loom_
           done <<< "$packages"
+
+  quint-tlc:
+    name: quint-tlc (${{ matrix.model }}/${{ matrix.property }})
+    needs: plan
+    if: needs.plan.outputs.quint_models != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ${{ fromJSON(needs.plan.outputs.quint_models) }}
+        property: [safety, liveness]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-quint
+        with:
+          java: 'true'
+      - name: Verify Quint model with TLC
+        env:
+          QUINT_MODEL: ${{ matrix.model }}
+          QUINT_PROPERTY: ${{ matrix.property }}
+        run: spec/scripts/quint-ci.sh tlc "$QUINT_MODEL" "$QUINT_PROPERTY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: failure()
+        with:
+          name: quint-tlc-${{ matrix.model }}-${{ matrix.property }}-${{ github.run_attempt }}
+          path: spec/out/${{ matrix.model }}/tlc-${{ matrix.property }}.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  quint-sim:
+    needs: plan
+    if: needs.plan.outputs.quint_models != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-quint
+      - run: spec/scripts/quint-ci.sh sim-deep
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: failure()
+        with:
+          name: quint-sim-counterexamples-${{ github.run_attempt }}
+          path: spec/out/*/sim-deep.itf.json
+          if-no-files-found: ignore
+          retention-days: 7

@@ -8,9 +8,11 @@ on:
       - 'architecture.toml'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'spec/**'
       - '.github/workflows/verify.yml'
       - '.github/verify-tools.env'
       - '.github/scripts/verify-plan.jq'
+      - '.github/actions/setup-quint/**'
   push:
     branches: [main]
     paths:
@@ -19,9 +21,11 @@ on:
       - 'architecture.toml'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'spec/**'
       - '.github/workflows/verify.yml'
       - '.github/verify-tools.env'
       - '.github/scripts/verify-plan.jq'
+      - '.github/actions/setup-quint/**'
   workflow_dispatch:
 
 permissions:
@@ -32,7 +36,62 @@ env:
   SQLX_OFFLINE: 'true'
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.paths.outputs.rust }}
+      spec: ${{ steps.paths.outputs.spec }}
+    steps:
+      - if: github.event_name != 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: paths
+        name: Classify changed paths
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          rust=false
+          spec=false
+          case "$EVENT_NAME" in
+            workflow_dispatch) rust=true; spec=true ;;
+            pull_request) diff_range="$PR_BASE...$PR_HEAD" ;;
+            push)
+              if [[ "$PUSH_BEFORE" =~ ^0+$ ]] || ! git cat-file -e "$PUSH_BEFORE^{commit}"; then
+                # New or force-pushed branch with no available old tree.
+                rust=true
+                spec=true
+              else
+                diff_range="$PUSH_BEFORE..$PUSH_AFTER"
+              fi
+              ;;
+            *) exit 1 ;;
+          esac
+          if [[ -n "${diff_range:-}" ]]; then
+            paths=$(mktemp)
+            trap 'rm -f -- "$paths"' EXIT
+            git diff --name-only --no-renames -z "$diff_range" -- > "$paths"
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                .github/workflows/verify.yml|.github/verify-tools.env) rust=true; spec=true ;;
+                crates/*|xtask/*|architecture.toml|Cargo.toml|Cargo.lock|.github/scripts/verify-plan.jq) rust=true ;;
+                spec/*|.github/actions/setup-quint/*) spec=true ;;
+              esac
+            done < "$paths"
+          fi
+          printf 'rust=%s\nspec=%s\n' "$rust" "$spec" >> "$GITHUB_OUTPUT"
+
   loom:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -55,3 +114,26 @@ jobs:
           while IFS= read -r package; do
             RUSTFLAGS="--cfg loom" cargo test --release --locked -p "$package" loom_
           done <<< "$packages"
+
+  quint:
+    needs: changes
+    if: needs.changes.outputs.spec == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-quint
+      - run: spec/scripts/quint-ci.sh typecheck
+      - run: spec/scripts/quint-ci.sh test
+      - run: spec/scripts/quint-ci.sh sim
+      - run: spec/scripts/quint-ci.sh mutants
+      - run: spec/scripts/quint-ci.sh transitions --check
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: failure()
+        with:
+          name: quint-counterexamples-${{ github.run_attempt }}
+          path: spec/out/*/sim.itf.json
+          if-no-files-found: ignore
+          retention-days: 7
