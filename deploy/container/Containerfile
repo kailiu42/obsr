@@ -19,8 +19,10 @@ FROM builder AS binaries
 ARG TARGETARCH
 COPY . .
 # Cargo's package lock is outside this mount, so every stage must lock the mount.
+# BCI ships libclang without Clang's builtin headers. Fall back to GCC's stddef.h.
 RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
+    BINDGEN_EXTRA_CLANG_ARGS="-idirafter $(gcc -print-file-name=include)" \
     cargo build --release --locked -p obsr-admin -p obsr-backend-server -p obsr-api \
     && install -Dm755 -t /out target/release/obsr-admin target/release/obsr-backend target/release/obsr-api
 
