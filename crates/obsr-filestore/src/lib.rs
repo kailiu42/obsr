@@ -2,6 +2,8 @@
 //!
 //! Owns local-volume storage primitives: durable atomic writes, same-volume
 //! hard-link snapshots, streaming checksums, quotas, and garbage-collection marks.
+//! Content-addressed objects retain their content mtime. GC measures the
+//! grace period from the later of mtime and inode change time (ctime).
 //!
 //! RFC-0001 §§4–6; OBSR-10.
 

@@ -1,11 +1,11 @@
 use std::{
     convert::Infallible,
     error::Error,
-    fs::{self, File},
+    fs::{self, File, Metadata},
     os::unix::fs::{MetadataExt, symlink},
     path::Path,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
@@ -68,10 +68,46 @@ fn assert_staging_empty(root: &TempDir) -> std::io::Result<()> {
     Ok(())
 }
 
-fn age(root: &Path, path: &VolumePath) -> std::io::Result<SystemTime> {
+fn age(root: &Path, path: &VolumePath) -> std::io::Result<()> {
     let old = UNIX_EPOCH + Duration::from_secs(1_000);
-    File::open(root.join(path.as_str()))?.set_modified(old)?;
-    Ok(old)
+    File::open(root.join(path.as_str()))?.set_modified(old)
+}
+
+fn ctime(metadata: &Metadata) -> SystemTime {
+    UNIX_EPOCH
+        + Duration::new(
+            metadata
+                .ctime()
+                .try_into()
+                .expect("test files are post-epoch"),
+            metadata
+                .ctime_nsec()
+                .try_into()
+                .expect("valid ctime fraction"),
+        )
+}
+
+// commit_replace sets a precise mtime that can lead the filesystem's coarse ctime.
+fn collectible_at(file: &Path) -> std::io::Result<SystemTime> {
+    let metadata = fs::metadata(file)?;
+    Ok(ctime(&metadata).max(metadata.modified()?) + MIN_GC_GRACE)
+}
+
+fn wait_for_fs_tick(root: &Path, previous: SystemTime) -> std::io::Result<()> {
+    // Observe the filesystem clock without changing the inode under test.
+    let probe = root.join("clock-probe");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        fs::write(&probe, b"tick")?;
+        if ctime(&fs::metadata(&probe)?) > previous {
+            return Ok(());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "filesystem clock did not advance past {previous:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[tokio::test]
@@ -148,6 +184,54 @@ async fn content_addressed_link_shares_an_inode_without_overwriting_a_collision(
     ));
     assert_eq!(fs::read(root.path().join(occupied.as_str()))?, b"different");
     assert_staging_empty(&root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn link_content_addressed_keeps_source_mtime() -> TestResult {
+    let root = TempDir::new()?;
+    let volume = open(&root).await?;
+    let source = path("sources/base");
+    let destination = path("sources/link");
+    let bytes = b"shared content";
+    let info = ObjectInfo {
+        md5: Md5::digest(bytes).into(),
+        sha256: Sha256::digest(bytes).into(),
+        size: bytes.len() as u64,
+    };
+    publish(&volume, &source, "file", bytes).await?;
+    let source_file = root
+        .path()
+        .join(source.content_addressed(info.md5, "file")?.as_str());
+    let destination_file = root
+        .path()
+        .join(destination.content_addressed(info.md5, "file")?.as_str());
+    let original = fs::metadata(&source_file)?;
+    let mtime = original.modified()?;
+    let mut previous_ctime = ctime(&original);
+
+    for outcome in [WriteOutcome::Created, WriteOutcome::Deduplicated] {
+        wait_for_fs_tick(root.path(), previous_ctime)?;
+        assert_eq!(
+            volume
+                .link_content_addressed(&source, &destination, "file", info)
+                .await?,
+            outcome,
+        );
+        let source_meta = fs::metadata(&source_file)?;
+        let destination_meta = fs::metadata(&destination_file)?;
+        assert_eq!(source_meta.ino(), original.ino(), "{outcome:?}");
+        assert_eq!(destination_meta.ino(), original.ino(), "{outcome:?}");
+        assert_eq!(source_meta.modified()?, mtime, "{outcome:?}");
+        assert_eq!(destination_meta.modified()?, mtime, "{outcome:?}");
+        let renewed_ctime = ctime(&source_meta);
+        assert!(
+            renewed_ctime > previous_ctime,
+            "{outcome:?} did not renew ctime"
+        );
+        assert_eq!(ctime(&destination_meta), renewed_ctime, "{outcome:?}");
+        previous_ctime = renewed_ctime;
+    }
     Ok(())
 }
 
@@ -608,6 +692,52 @@ async fn the_first_visible_snapshot_already_has_every_file() -> TestResult {
 }
 
 #[tokio::test]
+async fn deduplicated_publish_keeps_mtime_and_renews_gc_age() -> TestResult {
+    let root = TempDir::new()?;
+    let volume = open(&root).await?;
+    let dir = path("objects");
+    let bytes = b"immutable content";
+    let object = dir.content_addressed(Md5::digest(bytes).into(), "blob")?;
+    let file = root.path().join(object.as_str());
+    assert_eq!(
+        publish(&volume, &dir, "blob", bytes).await?,
+        WriteOutcome::Created,
+    );
+    let before = fs::metadata(&file)?;
+    let c0 = ctime(&before);
+    wait_for_fs_tick(root.path(), c0)?;
+
+    assert_eq!(
+        publish(&volume, &dir, "blob", bytes).await?,
+        WriteOutcome::Deduplicated,
+    );
+    let after = fs::metadata(&file)?;
+    assert_eq!(after.modified()?, before.modified()?);
+    let c1 = ctime(&after);
+    assert!(c1 > c0, "deduplication did not renew ctime");
+
+    let midpoint = c0 + c1.duration_since(c0)? / 2;
+    let stats = volume
+        .sweep(&dir, MIN_GC_GRACE, midpoint + MIN_GC_GRACE, |_| async {
+            Ok::<_, Infallible>(false)
+        })
+        .await?;
+    assert_eq!(stats.candidates, 0);
+
+    let stats = volume
+        .sweep(&dir, MIN_GC_GRACE, c1 + MIN_GC_GRACE, |_| async {
+            Ok::<_, Infallible>(false)
+        })
+        .await?;
+    assert_eq!((stats.candidates, stats.removed), (1, 1));
+    assert!(matches!(
+        volume.open_object(&object).await,
+        Err(StoreError::NotFound)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn sweep_removes_only_old_unreferenced_objects_and_keeps_renewals() -> TestResult {
     let root = TempDir::new()?;
     let outside = TempDir::new()?;
@@ -615,22 +745,25 @@ async fn sweep_removes_only_old_unreferenced_objects_and_keeps_renewals() -> Tes
     let dir = path("objects");
     let kept = path("objects/nested/referenced");
     let removed = path("objects/orphan");
+    let backdated = path("objects/backdated");
     let renewed = dir.content_addressed(Md5::digest(b"bytes").into(), "blob")?;
     replace(&volume, &kept, b"still referenced").await?;
-    replace(&volume, &removed, b"orphaned").await?;
+    replace(&volume, &backdated, b"recent ctime").await?;
     publish(&volume, &dir, "blob", b"bytes").await?;
-    for candidate in [&kept, &removed, &renewed] {
-        age(root.path(), candidate)?;
-    }
     fs::write(outside.path().join("external"), b"not an object")?;
     age(outside.path(), &path("external"))?;
     symlink(outside.path(), root.path().join("objects/external"))?;
+    replace(&volume, &removed, b"orphaned").await?;
+    let now = collectible_at(&root.path().join(removed.as_str()))?
+        .max(collectible_at(&root.path().join(kept.as_str()))?);
+    wait_for_fs_tick(root.path(), now - MIN_GC_GRACE)?;
+    // Backdating mtime does not make recently changed metadata collectible.
+    age(root.path(), &backdated)?;
     assert_eq!(
         publish(&volume, &dir, "blob", b"bytes").await?,
         WriteOutcome::Deduplicated
     );
 
-    let now = SystemTime::now();
     assert!(matches!(
         volume
             .sweep(
@@ -653,6 +786,7 @@ async fn sweep_removes_only_old_unreferenced_objects_and_keeps_renewals() -> Tes
     );
     assert!(volume.open_object(&kept).await.is_ok());
     assert!(volume.open_object(&renewed).await.is_ok());
+    assert!(volume.open_object(&backdated).await.is_ok());
     assert!(matches!(
         volume.open_object(&removed).await,
         Err(StoreError::NotFound)
@@ -667,20 +801,15 @@ async fn sweep_retains_an_object_when_its_reference_lookup_fails() -> TestResult
     let volume = open(&root).await?;
     let object = path("objects/orphan");
     replace(&volume, &object, b"keep until known").await?;
-    age(root.path(), &object)?;
+    let file = root.path().join(object.as_str());
+    let now = collectible_at(&file)?;
     let result = volume
-        .sweep(
-            &path("objects"),
-            MIN_GC_GRACE,
-            SystemTime::now(),
-            |_| async { Err(std::io::Error::other("reference database unavailable")) },
-        )
+        .sweep(&path("objects"), MIN_GC_GRACE, now, |_| async {
+            Err(std::io::Error::other("reference database unavailable"))
+        })
         .await;
     assert!(matches!(result, Err(StoreError::Reference(_))));
-    assert_eq!(
-        fs::read(root.path().join(object.as_str()))?,
-        b"keep until known"
-    );
+    assert_eq!(fs::read(file)?, b"keep until known");
     Ok(())
 }
 
@@ -696,7 +825,11 @@ fn sweep_and_reupload_serialize_the_reference_check_and_publication() -> TestRes
             let bytes = b"orphan";
             let object = dir.content_addressed(Md5::digest(bytes).into(), "file")?;
             publish(&volume, &dir, "file", bytes).await?;
-            let old = age(root.path(), &object)?;
+            let file = root.path().join(object.as_str());
+            let before = fs::metadata(&file)?;
+            let old_ctime = ctime(&before);
+            let now = old_ctime + MIN_GC_GRACE;
+            wait_for_fs_tick(root.path(), old_ctime)?;
             let mut writer = volume.writer().await?;
             writer.write_chunk(bytes).await?;
 
@@ -707,7 +840,7 @@ fn sweep_and_reupload_serialize_the_reference_check_and_publication() -> TestRes
             let sweep = tokio::spawn(async move {
                 let mut channels = Some((entered_tx, resume_rx));
                 check_volume
-                    .sweep(&check_dir, MIN_GC_GRACE, SystemTime::now(), move |_| {
+                    .sweep(&check_dir, MIN_GC_GRACE, now, move |_| {
                         let (entered, resume) = channels.take().expect("only one aged object");
                         async move {
                             entered.send(()).expect("test waits for reference check");
@@ -720,11 +853,19 @@ fn sweep_and_reupload_serialize_the_reference_check_and_publication() -> TestRes
             entered_rx.await?;
             let mut commit = Box::pin(writer.commit_content_addressed(&dir, "file"));
             assert!(poll!(&mut commit).is_pending());
-            assert_eq!(volume.open_object(&object).await?.mtime(), old);
+            assert_eq!(
+                volume.open_object(&object).await?.mtime(),
+                before.modified()?
+            );
+            assert_eq!(ctime(&fs::metadata(&file)?), old_ctime);
             resume_tx.send(()).expect("reference check remains active");
             assert_eq!(sweep.await??.removed, 1);
+            assert!(matches!(
+                volume.open_object(&object).await,
+                Err(StoreError::NotFound)
+            ));
             assert_eq!(commit.await?, WriteOutcome::Created);
-            assert_eq!(fs::read(root.path().join(object.as_str()))?, bytes);
+            assert_eq!(fs::read(file)?, bytes);
             Ok(())
         })
 }

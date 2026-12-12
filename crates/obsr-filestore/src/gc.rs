@@ -12,6 +12,7 @@ use crate::{
 };
 
 /// The minimum time from publication or renewal until an orphan can be collected.
+/// Both mtime and ctime must be at least this old.
 pub const MIN_GC_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
@@ -28,6 +29,9 @@ pub struct SweepStats {
 
 impl Volume {
     /// Deletes old, unreferenced regular files below `dir`, never following symlinks.
+    ///
+    /// The grace period starts at the later of mtime and ctime. Backdating
+    /// mtime alone cannot make an object eligible because it updates ctime.
     ///
     /// The authoritative reference lookup runs after rechecking age under
     /// the same per-path lock as publication. It must not reenter volume
@@ -160,12 +164,37 @@ impl Scan {
 
 fn is_old_object(stat: &Stat, cutoff: i128) -> bool {
     FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
-        && i128::from(stat.st_mtime) * NANOS_PER_SECOND + i128::from(stat.st_mtime_nsec) <= cutoff
+        && gc_age_nanos(
+            stat.st_mtime.into(),
+            stat.st_mtime_nsec.into(),
+            stat.st_ctime.into(),
+            stat.st_ctime_nsec.into(),
+        ) <= cutoff
+}
+
+fn gc_age_nanos(mtime_s: i128, mtime_ns: i128, ctime_s: i128, ctime_ns: i128) -> i128 {
+    let modified = mtime_s * NANOS_PER_SECOND + mtime_ns;
+    let changed = ctime_s * NANOS_PER_SECOND + ctime_ns;
+    modified.max(changed)
 }
 
 fn unix_nanos(time: SystemTime) -> i128 {
     match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_nanos() as i128,
         Err(before_epoch) => -(before_epoch.duration().as_nanos() as i128),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grace_must_expire_for_both_timestamps() {
+        let cutoff = 10 * NANOS_PER_SECOND + 5;
+        assert!(gc_age_nanos(9, 0, 10, 4) < cutoff);
+        assert!(gc_age_nanos(9, 0, 10, 6) > cutoff);
+        assert!(gc_age_nanos(11, 0, 9, 0) > cutoff);
+        assert_eq!(gc_age_nanos(10, 5, 10, 4), cutoff);
     }
 }

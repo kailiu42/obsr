@@ -1,6 +1,8 @@
 mod support;
 
 use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::time::{Duration, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -368,6 +370,17 @@ async fn expands_and_materializes_two_hops_and_recovers_a_pinned_result() {
     let top = fixture
         .revision(&outer, 1, "2", &[("_link", br#"<link package="inner"/>"#)])
         .await;
+    let target_keep = fixture.blob(&target, "keep", b"shared");
+    // Distinguish the target's mtime from any timestamp written during expansion.
+    File::open(&target_keep)
+        .expect("open target keep blob to set its mtime")
+        .set_modified(UNIX_EPOCH + Duration::from_millis(1_000_250))
+        .expect("backdate target keep blob mtime");
+    let keep_mtime = fs::metadata(&target_keep)
+        .expect("stat target keep blob before expansion")
+        .modified()
+        .expect("read target keep mtime before expansion");
+
     let result = fixture.expand(&project, &outer, &top, None).await;
     assert_eq!(result.error, None);
     let inner_xsrcmd5 = folded(&base, &link);
@@ -390,9 +403,26 @@ async fn expands_and_materializes_two_hops_and_recovers_a_pinned_result() {
             .collect::<Vec<_>>(),
         ["/LINK", "/LOCAL", "keep", "only-inner",]
     );
+    let outer_keep = fixture.blob(&outer, "keep", b"shared");
     assert_eq!(
-        std::fs::read(fixture.blob(&outer, "keep", b"shared")).expect("expanded shared blob"),
+        fs::read(&outer_keep).expect("expanded shared blob"),
         b"shared"
+    );
+    assert_eq!(
+        fs::metadata(&outer_keep)
+            .expect("stat outer keep blob")
+            .modified()
+            .expect("read outer keep mtime"),
+        keep_mtime,
+        "materialized keep blob must retain the target's original mtime"
+    );
+    assert_eq!(
+        fs::metadata(&target_keep)
+            .expect("stat target keep blob after expansion")
+            .modified()
+            .expect("read target keep mtime after expansion"),
+        keep_mtime,
+        "materialization must not change the target keep blob's mtime"
     );
 
     fixture
