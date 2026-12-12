@@ -191,13 +191,17 @@ async fn project_id(conn: &mut PgConnection, project: &ProjectName) -> Result<i6
 async fn package_in_project(
     conn: &mut PgConnection,
     project_id: i64,
+    project: &ProjectName,
     package: &PackageName,
 ) -> Result<i64, ApiError> {
     let package = PgPackages
         .get_by_name(conn, project_id, package)
         .await
         .map_err(SourceServiceError::from)?
-        .ok_or_else(|| Denial::UnknownPackage(package.clone()))?;
+        .ok_or_else(|| Denial::UnknownPackage {
+            project: project.clone(),
+            package: package.clone(),
+        })?;
     Ok(package.id)
 }
 
@@ -211,7 +215,7 @@ pub(super) async fn meta_history(
     let owner = if package.as_str() == PROJECT_PACKAGE {
         MetaOwner::Project(project_id)
     } else {
-        MetaOwner::Package(package_in_project(&mut conn, project_id, package).await?)
+        MetaOwner::Package(package_in_project(&mut conn, project_id, project, package).await?)
     };
     let rows = PgMetaRevisions
         .history(&mut conn, owner)

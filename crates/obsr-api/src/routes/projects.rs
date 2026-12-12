@@ -95,11 +95,16 @@ async fn list_packages(
     let deleted = flag(query.deleted.as_deref(), "deleted")?;
     let expand = flag(query.expand.as_deref(), "expand")? == Some(true);
     if let Some(view) = query.view.as_deref() {
+        state.authz.project(&subject, &project).await?;
         return Err(match view {
             "verboseproductlist" | "productlist" | "issues" | "info" | "versions" => {
                 unsupported(view)
             }
-            _ => invalid("Unknown project view"),
+            _ => ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_parameter",
+                format!("'{view}' is not a valid 'view' parameter value."),
+            ),
         });
     }
     let archived = deleted == Some(true);
@@ -366,7 +371,7 @@ async fn remove_package(
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "delete_package_no_permission",
-            "The _project package cannot be deleted",
+            "_project package can not be deleted.",
         ));
     }
     let scope = state.authz.package(subject, project, package).await?;
@@ -375,7 +380,7 @@ async fn remove_package(
         Err(denial) => {
             return Ok(denial.operation_response(
                 "delete_package_no_permission",
-                "No permission to delete this package",
+                format!("no permission to delete package {package} in project {project}"),
             ));
         }
     };
@@ -433,7 +438,7 @@ async fn project_command(
         _ => Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "illegal_request",
-            "Unknown project command",
+            "invalid_command",
         )),
     }
 }
@@ -616,7 +621,7 @@ async fn restore_package(
                 "The package already exists",
             ));
         }
-        Err(Denial::UnknownPackage(_)) => {}
+        Err(Denial::UnknownPackage { .. }) => {}
         Err(denial) => return Err(denial.into()),
     }
     state
