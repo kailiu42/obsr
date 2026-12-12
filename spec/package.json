@@ -1,0 +1,10 @@
+{
+  "name": "obsr-spec",
+  "private": true,
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "@informalsystems/quint": "0.35.0"
+  }
+}
