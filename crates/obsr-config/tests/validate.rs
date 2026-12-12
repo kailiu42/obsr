@@ -57,6 +57,15 @@ dispatcher:
         public_key_file: /etc/obsr/capability/current.pub.pem
 ";
 
+const PUBLISHER: &str = "\
+publisher:
+  data_dir: /var/lib/obsr/repo
+  createrepo_c: /usr/bin/createrepo_c
+  modifyrepo_c: /usr/bin/modifyrepo_c
+  max_concurrency: 4
+  signer_endpoint: https://signer.example.test
+";
+
 const SINGLE: &str = "\
 public:
   domain_mode: single
@@ -972,6 +981,27 @@ fn both_storage_roles_enforce_the_gc_grace_threshold() {
 }
 
 #[test]
+fn publisher_max_concurrency_must_be_positive() {
+    let yaml = format!("{DATABASE}{PUBLISHER}");
+    let one = yaml.replace("max_concurrency: 4", "max_concurrency: 1");
+    check_yaml(Component::Publisher, &one).expect("one publication at a time is valid");
+
+    let zero = yaml.replace("max_concurrency: 4", "max_concurrency: 0");
+    let (_file, mut options) = write_config(&yaml);
+    options.env = EnvSource::Vars(vec![(
+        "OBSR__PUBLISHER__MAX_CONCURRENCY".into(),
+        "0".into(),
+    )]);
+    for result in [
+        check_yaml(Component::Publisher, &zero),
+        check(Component::Publisher, &options),
+    ] {
+        let error = result.expect_err("zero concurrency must be rejected");
+        assert_eq!(error.issues()[0].path(), "publisher.max_concurrency");
+    }
+}
+
+#[test]
 fn signer_endpoints_cannot_carry_authentication_credentials() {
     let endpoint = "signer_endpoint: https://signer.example.test?token=must-not-echo\n";
     let cases = [
@@ -982,10 +1012,8 @@ fn signer_endpoints_cannot_carry_authentication_credentials() {
         ),
         (
             Component::Publisher,
-            format!(
-                "{DATABASE}publisher:\n  data_dir: /var/lib/obsr/repo\n  createrepo_c: /usr/bin/createrepo_c\n  \
-                 modifyrepo_c: /usr/bin/modifyrepo_c\n  max_concurrency: 4\n  {endpoint}"
-            ),
+            format!("{DATABASE}{PUBLISHER}")
+                .replace("signer_endpoint: https://signer.example.test\n", endpoint),
             "publisher.signer_endpoint",
         ),
     ];

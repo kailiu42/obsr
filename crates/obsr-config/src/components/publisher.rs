@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{num::NonZeroU32, path::PathBuf};
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -53,7 +53,7 @@ pub struct PublisherSettings {
     /// Path to the `modifyrepo_c` executable.
     pub modifyrepo_c: PathBuf,
     /// Maximum number of concurrent repository publication operations.
-    pub max_concurrency: u32,
+    pub max_concurrency: NonZeroU32,
     /// Signer service address for repository metadata signing.
     pub signer_endpoint: Url,
 }

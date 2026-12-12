@@ -25,6 +25,19 @@ fn dispatcher_schema_allows_empty_but_not_invalid_secure_sandboxes() {
 }
 
 #[test]
+fn publisher_schema_requires_positive_concurrency() {
+    let publisher = schema(Component::Publisher);
+    let concurrency = &publisher["$defs"]["PublisherSettings"]["properties"]["max_concurrency"];
+    assert_eq!(concurrency["minimum"], 1);
+    let validator = jsonschema::validator_for(&publisher).expect("compile publisher schema");
+    let mut sample: Value = serde_saphyr::from_str(include_str!("../samples/publisher.yaml"))
+        .expect("parse publisher sample");
+    assert!(validator.is_valid(&sample));
+    sample["publisher"]["max_concurrency"] = json!(0);
+    assert!(!validator.is_valid(&sample));
+}
+
+#[test]
 fn signer_audience_excludes_storage_tokens() {
     let signer = schema(Component::Signer);
     let audience = &signer["$defs"]["SignerAuthConfig"]["properties"]["audience"];
