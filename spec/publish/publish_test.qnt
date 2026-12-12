@@ -1,0 +1,119 @@
+module publish_test {
+  import publish_core.* from "./publish"
+  import publish_bounds.* from "./publish"
+  import schedules.* from "./publish"
+  import publish_schema.* from "./schema"
+
+  pure def good(t: Trace): bool = t.legal and safe(t.last)
+  pure val publishedOne = signedImport(1).concat(flipAt(1)).append(at("Ack", 1))
+  pure val expiry = seqFor(1, ["Tick", "Tick", "Reap"])
+  pure val retry = digest(1, 1).concat(expiry).append(event("Claim", 2, 1))
+  pure val exhausted = retry.concat(expiry).append(at("Import", 1))
+  pure val failed = signedImport(1).concat(beginAt(1)).append(at("Fail", 1))
+
+  run pS1WitnessTest = {
+    val t = replay(TLC, publishedOne.concat(signedImport(2)).concat(sealAt(2)).append(at("Switch", 2)))
+    assert(good(t) and t.last.pub.current == 1 and t.last.pub.pg == 3 and ps1(t.last.pub))
+  }
+  run pS2WitnessTest = {
+    val t = replay(SIM, digest(1, 1).concat(seqFor(1, ["WriteBack", "Prepare", "SignParams",
+      "SignDigest", "WriteBack", "Complete", "Import"])).concat(flipAt(1)))
+    assert(good(t) and t.last.sign.jobs.get(1).signed == ids and visible(t.last.pub) == 1)
+  }
+  run backendFailureTest = {
+    val t = replay(TLC, seqFor(1, ["Claim", "Prepare", "SignParams", "BackendError"]))
+    assert(good(t) and t.last.sign.jobs.get(1).signed == Set() and not(signerOk(t.last.sign))
+      and not(enabledEvent(t.last, at("WriteBack", 1), TLC)) and requested(t.last.pub) == 0)
+  }
+  run pS3WitnessTest = {
+    val t = replay(TLC, retry.concat(seqFor(1, ["WriteBack", "Complete"]))
+      .concat(seqFor(2, ["Prepare", "Complete"])).append(at("Import", 1)))
+    val row = t.last.sign.jobs.get(1)
+    assert(good(t) and t.last.sign.lateWrite and row.finishes == 1 and row.attempt == 2
+      and row.archive == "success" and ps3(t.last.sign))
+  }
+  run signRecoveryTest = {
+    val t = replay(TLC, digest(1, 1).concat(seqFor(1, ["WriteBack", "SignCrash", "SignRestart",
+      "SignRecover"])).concat(expiry).concat(seqFor(1, ["Claim", "Prepare", "Complete", "Import"])))
+    assert(good(t) and t.last.sign.jobs.get(1).attempt == 2 and imported(t.last.sign) == 1)
+  }
+  run pS4WitnessTest = {
+    val t = replay(TLC, noCas)
+    assert(good(t) and t.last.pub.pg == 0 and t.last.pub.generation == 2 and ps4(t.last.pub))
+  }
+  run pS5WitnessTest = {
+    val before = replay(TLC, sealedOne.append(at("Tick", 1)))
+    val after = replay(TLC, unlocked)
+    assert(good(before) and not(enabledEvent(before.last, event("GC", 2, 1), TLC))
+      and good(after) and after.last.pub.current == 3 and ps5(after.last.pub))
+  }
+  run pS6WitnessTest = {
+    val t = replay(TLC, unlocked)
+    assert(good(t) and visible(t.last.pub) == 2 and converged(t.last.pub) and ps6(t.last.pub))
+  }
+  run pS7WitnessTest = {
+    val down = replay(TLC, noRecover)
+    val up = replay(TLC, noRecover.concat(seqFor(1, ["Acquire", "RecoverPub"])))
+    val pending = replay(TLC, earlyAck)
+    assert(good(down) and not(converged(down.last.pub)) and good(up) and visible(up.last.pub) == 1
+      and good(pending) and requested(pending.last.pub) == 2 and visible(pending.last.pub) == 1)
+  }
+  run redeliveryTest = {
+    val t = replay(TLC, publishedOne.append(at("Redeliver", 1)))
+    assert(good(t) and visible(t.last.pub) == 1 and t.last.pub.generation == 2)
+  }
+  run crashAfterLockLossTest = {
+    val t = replay(TLC, switchedOne.concat(seqFor(1, ["LockLoss", "CrashPub"]))
+      .concat(seqFor(2, ["Acquire", "RecoverPub"])))
+    assert(good(t) and converged(t.last.pub) and visible(t.last.pub) == 1)
+  }
+  run pS8WitnessTest = {
+    val signs = [signedImport(1), exhausted, [at("CancelJob", 1)],
+      seqFor(1, ["Claim", "CancelJob"]).concat(expiry)].foldl([], (ts, x) => ts.append(replay(TLC, x)))
+    val pubs = [publishedOne.concat(signedImport(2)).concat(beginAt(2)),
+      failed.concat(beginAt(1)), failed.append(at("Unpublish", 2)),
+      signedImport(1).concat(beginAt(1)).append(at("Unpublish", 2)),
+      publishedOne.concat(seqFor(2, ["Unpublish", "Flip"])).concat(signedImport(2)).concat(beginAt(1))]
+      .foldl([], (ts, x) => ts.append(replay(TLC, x)))
+    assert(signs.foldl(true, (ok, t) => ok and good(t)) and pubs.foldl(true, (ok, t) => ok and good(t))
+      and signs.foldl(Set(), (es, t) => es.union(signEdges(t.last.sign))) == SIGN_TRANSITIONS
+      and pubs.foldl(Set(), (es, t) => es.union(pubEdges(t.last.pub))) == PUB_TRANSITIONS)
+  }
+  run exhaustedTest = {
+    val t = replay(TLC, exhausted)
+    assert(good(t) and t.last.sign.jobs.get(1).archive == "failure" and requested(t.last.pub) == 0)
+  }
+
+  run switchNoCasCounterexampleTest = {
+    val t = replay(broken("switch_no_cas"), noCas)
+    assert(t.legal and not(ps4(t.last.pub)))
+  }
+  run pgFirstNoRecoverCounterexampleTest = {
+    val t = replay(broken("pg_first_no_recover"), noRecover)
+    assert(t.legal and not(ps7(t.last.pub)))
+  }
+  run flipBeforeSwitchCounterexampleTest = {
+    val t = replay(broken("flip_before_switch"), earlyFlip)
+    assert(t.legal and not(ps6(t.last.pub)))
+  }
+  run flipUnlockedCounterexampleTest = {
+    val t = replay(broken("flip_unlocked"), unlocked)
+    assert(t.legal and not(ps1(t.last.pub)))
+  }
+  run gcIgnoresInflightCounterexampleTest = {
+    val t = replay(broken("gc_ignores_inflight"), earlyGc)
+    assert(t.legal and not(ps1(t.last.pub)))
+  }
+  run completeBeforeWritebackCounterexampleTest = {
+    val t = replay(broken("complete_before_writeback"), earlyComplete)
+    assert(t.legal and not(ps2Sign(t.last.sign)))
+  }
+  run failOpenCounterexampleTest = {
+    val t = replay(broken("fail_open"), failOpen)
+    assert(t.legal and not(ps2Sign(t.last.sign)))
+  }
+  run ackWithoutCheckCounterexampleTest = {
+    val t = replay(broken("ack_without_check"), earlyAck)
+    assert(t.legal and not(ps7(t.last.pub)))
+  }
+}
