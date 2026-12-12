@@ -61,6 +61,24 @@ async fn due(fixture: &Fixture, task: i64) -> Result<()> {
     Ok(())
 }
 
+async fn reclaim(
+    fixture: &Fixture,
+    queue: &PgSignTaskQueue,
+    old_claim: &Claim<SignTask>,
+) -> Result<Claim<SignTask>> {
+    assert!(expire_sign_task_lease(fixture.db().pool(), old_claim.id).await?);
+    assert!(matches!(
+        steps::renew(queue, old_claim).await,
+        Err(SignTaskError::LeaseLost(_))
+    ));
+    assert_eq!(steps::reap(queue).await?, 1);
+    due(fixture, old_claim.id).await?;
+    let new_claim = claim_one(fixture, queue).await?;
+    assert_eq!(new_claim.id, old_claim.id);
+    assert_eq!(new_claim.attempt.number(), old_claim.attempt.number() + 1);
+    Ok(new_claim)
+}
+
 async fn task_state(fixture: &Fixture, task: i64) -> Result<String> {
     Ok(
         sqlx::query_scalar("SELECT state FROM sign_tasks WHERE id = $1")
@@ -136,6 +154,8 @@ async fn competing_claims_preserve_late_valid_writeback_and_skip_it_on_retry() -
     let fixture = Fixture::start().await?;
     let signer = TestSigner::new().await?;
     let client = signer.client();
+    let rotated = TestSigner::with_seed(1_600_000_001).await?;
+    let rotated_client = rotated.client();
     let lease = commit(&fixture, &[(RPM_NAME, RPM_1)]).await?;
     let path = rpm_path(&fixture, lease)?;
     let queue = PgSignTaskQueue::new(fixture.db());
@@ -167,16 +187,7 @@ async fn competing_claims_preserve_late_valid_writeback_and_skip_it_on_retry() -
         .digest(file.header())?
         .sign(&client)
         .await?;
-    assert!(expire_sign_task_lease(fixture.db().pool(), old_claim.id).await?);
-    assert!(matches!(
-        steps::renew(&queue, &old_claim).await,
-        Err(SignTaskError::LeaseLost(_))
-    ));
-    assert_eq!(steps::reap(&queue).await?, 1);
-    due(&fixture, old_claim.id).await?;
-    let new_claim = claim_one(&fixture, &queue).await?;
-    assert_eq!(new_claim.id, old_claim.id);
-    assert_eq!(new_claim.attempt.number(), old_claim.attempt.number() + 1);
+    let new_claim = reclaim(&fixture, &queue, &old_claim).await?;
 
     steps::write_back(&task, file, signature).await?;
     let written = tokio::fs::read(&path).await?;
@@ -185,17 +196,95 @@ async fn competing_claims_preserve_late_valid_writeback_and_skip_it_on_retry() -
         steps::complete(&queue, &old_claim, task.fingerprint()).await,
         Err(SignTaskError::LeaseLost(_)),
     ));
-    let retry = steps::load(&fixture.store, &new_claim, &client)
+    let replaced_key = steps::load(&fixture.store, &new_claim, &rotated_client)
+        .await?
+        .context("rotated retry input")?;
+    assert_ne!(replaced_key.fingerprint(), task.fingerprint());
+    let steps::Preparation::Prepared(file) = steps::prepare(&replaced_key, RPM_NAME).await? else {
+        anyhow::bail!("RPM signed by another key should be ready to sign");
+    };
+    let signature = file
+        .params(&replaced_key, &rotated_client)
+        .await?
+        .digest(file.header())?
+        .sign(&rotated_client)
+        .await?;
+    let retry_claim = reclaim(&fixture, &queue, &new_claim).await?;
+    let retry = steps::load(&fixture.store, &retry_claim, &client)
         .await?
         .context("retry input")?;
     assert!(matches!(
         steps::prepare(&retry, RPM_NAME).await?,
         steps::Preparation::AlreadySigned
     ));
+    assert!(matches!(
+        steps::write_back(&replaced_key, file, signature).await,
+        Err(steps::StepError::Retry(_))
+    ));
 
     signer.set_fault(Fault::BackendError);
-    run_claim(&fixture.store, &queue, &client, new_claim).await;
+    run_claim(&fixture.store, &queue, &client, retry_claim).await;
     assert_eq!(fixture.state(lease).await?, BuildJobState::Finished);
+    assert_eq!(tokio::fs::read(path).await?, written);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rotated_claim_writes_first_and_fences_late_writeback() -> Result<()> {
+    let fixture = Fixture::start().await?;
+    let signer = TestSigner::new().await?;
+    let client = signer.client();
+    let rotated = TestSigner::with_seed(1_600_000_001).await?;
+    let rotated_client = rotated.client();
+    let lease = commit(&fixture, &[(RPM_NAME, RPM_1)]).await?;
+    let path = rpm_path(&fixture, lease)?;
+    let queue = PgSignTaskQueue::new(fixture.db());
+
+    let old_claim = claim_one(&fixture, &queue).await?;
+    let old = steps::load(&fixture.store, &old_claim, &client)
+        .await?
+        .context("original task input")?;
+    let steps::Preparation::Prepared(pinned) = steps::prepare(&old, RPM_NAME).await? else {
+        anyhow::bail!("unsigned RPM should be ready to sign");
+    };
+    let old_signature = pinned
+        .params(&old, &client)
+        .await?
+        .digest(pinned.header())?
+        .sign(&client)
+        .await?;
+
+    let new_claim = reclaim(&fixture, &queue, &old_claim).await?;
+    let new = steps::load(&fixture.store, &new_claim, &rotated_client)
+        .await?
+        .context("rotated task input")?;
+    assert_ne!(new.fingerprint(), old.fingerprint());
+    let steps::Preparation::Prepared(file) = steps::prepare(&new, RPM_NAME).await? else {
+        anyhow::bail!("unsigned RPM should be ready for the rotated key");
+    };
+    let new_signature = file
+        .params(&new, &rotated_client)
+        .await?
+        .digest(file.header())?
+        .sign(&rotated_client)
+        .await?;
+    steps::write_back(&new, file, new_signature).await?;
+    let written = tokio::fs::read(&path).await?;
+    verified_rpm(&written, &rotated_client).await?;
+
+    assert!(matches!(
+        steps::write_back(&old, pinned, old_signature).await,
+        Err(steps::StepError::Retry(_))
+    ));
+    assert!(matches!(
+        steps::complete(&queue, &old_claim, old.fingerprint()).await,
+        Err(SignTaskError::LeaseLost(_))
+    ));
+    assert_eq!(
+        steps::complete(&queue, &new_claim, new.fingerprint()).await?,
+        SignCompletion::Succeeded
+    );
     assert_eq!(tokio::fs::read(path).await?, written);
     fixture.close().await;
     Ok(())

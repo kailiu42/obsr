@@ -32,7 +32,8 @@ pub(crate) struct RepostoreState {
     pub(crate) auth: CallerAuthenticator,
     pub(crate) root: PathBuf,
     pub(crate) max_object_bytes: u64,
-    pub(super) attempts: Locks<(JobId, Attempt), RwLock<()>>,
+    // The protected value is the newest signing claim to validate or replace an RPM.
+    pub(super) attempts: Locks<(JobId, Attempt), RwLock<i32>>,
     pub(super) imports: Locks<Target, AsyncMutex<()>>,
     pub(super) views: Locks<Target, RwLock<()>>,
     // Survives cancellation and eviction of both weak lock entries. Startup
@@ -42,7 +43,7 @@ pub(crate) struct RepostoreState {
 }
 
 impl RepostoreState {
-    pub(crate) fn attempt_lock(&self, job: JobId, attempt: Attempt) -> Arc<RwLock<()>> {
+    pub(crate) fn attempt_lock(&self, job: JobId, attempt: Attempt) -> Arc<RwLock<i32>> {
         self.attempts.get(&(job, attempt))
     }
 

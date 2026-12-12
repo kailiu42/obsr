@@ -18,7 +18,9 @@ use sha2::Sha256;
 use crate::{
     StoreError, Volume, VolumePath,
     read::hash_file,
-    volume::{StageEntry, StageKind, blocking, check_destination, new_file, open_regular},
+    volume::{
+        StageEntry, StageKind, blocking, check_destination, entry_stat, new_file, open_regular,
+    },
 };
 
 /// Sizes and checksums of the object bytes accepted by a writer.
@@ -227,9 +229,46 @@ impl ObjectWriter {
             let parent = volume.ensure_parent(&path)?;
             let name = path.split_parent().1;
             check_destination(&parent, name, volume.0.device, FileType::RegularFile)?;
-            staged.file.set_modified(SystemTime::now())?;
-            staged.file.sync_all()?;
-            staged.entry.publish(&parent, name, RenameFlags::empty())
+            staged.publish_replace(&parent, name)
+        })
+        .await
+    }
+
+    /// Durably replaces a file only if it still names the pinned regular file.
+    ///
+    /// Returns `false` without publishing if another writer replaced the inode.
+    /// The descriptor stays open through comparison and rename to prevent inode reuse.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the path is missing, either file is not regular, or publication fails.
+    /// Once publication starts, cancelling the future does not stop the atomic operation.
+    pub async fn commit_replace_if_current(
+        self,
+        path: &VolumePath,
+        pinned: File,
+    ) -> Result<bool, StoreError> {
+        let mut staged = self.staged.ok_or(StoreError::IncompleteWrite)?;
+        let locks = staged.entry.volume.lock_path(path).await;
+        let path = path.clone();
+        blocking(move || {
+            let _locks = locks;
+            let volume = &staged.entry.volume;
+            let (parent, name) = path.split_parent();
+            let parent = volume.open_directory(parent)?;
+            let current = entry_stat(&parent, name, volume.0.device)?;
+            let expected = fs::fstat(&pinned)?;
+            if [current.st_mode, expected.st_mode]
+                .into_iter()
+                .any(|mode| FileType::from_raw_mode(mode) != FileType::RegularFile)
+            {
+                return Err(StoreError::UnexpectedEntry);
+            }
+            if current.st_dev != expected.st_dev || current.st_ino != expected.st_ino {
+                return Ok(false);
+            }
+            staged.publish_replace(&parent, name)?;
+            Ok(true)
         })
         .await
     }
@@ -267,6 +306,14 @@ impl ObjectWriter {
             publish_content_address(&staged, &parent, name, info)
         })
         .await
+    }
+}
+
+impl StagedFile {
+    fn publish_replace(&mut self, parent: &OwnedFd, name: &str) -> Result<(), StoreError> {
+        self.file.set_modified(SystemTime::now())?;
+        self.file.sync_all()?;
+        self.entry.publish(parent, name, RenameFlags::empty())
     }
 }
 
