@@ -506,15 +506,26 @@ impl<'input> Preprocessor<'input> {
                     pending.source.number += 1;
                 }
                 pending.offset += consumed;
-                return Some(InputLine {
+                let line = InputLine {
                     bytes: Cow::Owned(bytes.to_vec()),
                     source,
                     generated: pending.generated,
-                });
+                };
+                // Build/Rpm.pm:825-827 resets on shifting the last queued
+                // line, before interpreting it, including macro output.
+                if self.spec.is_some() && pending.offset == pending.bytes.len() {
+                    self.pending.pop_front();
+                    if self.pending.is_empty() {
+                        self.includes = 0;
+                    }
+                }
+                return Some(line);
             }
             self.pending.pop_front();
         }
-        self.includes = 0;
+        if self.spec.is_none() {
+            self.includes = 0;
+        }
         self.included_bytes = 0;
         let (bytes, _) = pull_line(&mut self.input)?;
         self.source.number = self.source.number.saturating_add(1);
@@ -740,19 +751,13 @@ impl<'input> Preprocessor<'input> {
         let Some(resolver) = self.resolver else {
             return;
         };
-        let depth = if self.spec.is_some() {
-            source.include_depth
-        } else {
-            self.includes
-        };
-        if depth >= MAX_INCLUDES {
+        if self.includes >= MAX_INCLUDES || source.include_depth >= MAX_INCLUDES {
             self.warn(source, PreprocessError::IncludeLimit);
             return;
         }
-        if self.spec.is_none() {
-            self.includes += 1;
-        }
-        let Some(raw) = resolver.resolve(name) else {
+        // Build/Rpm.pm:977-983 counts unsuccessful attempts as well.
+        self.includes += 1;
+        let Some(mut raw) = resolver.resolve(name) else {
             return;
         };
         let charged = self.budget.charge_bytes(raw.len());
@@ -778,8 +783,15 @@ impl<'input> Preprocessor<'input> {
             return;
         }
         let source = if self.spec.is_some() {
+            // Perl split("\n", $data) drops trailing empty fields.
+            while raw.last() == Some(&b'\n') {
+                raw.pop();
+            }
+            if raw.is_empty() {
+                return;
+            }
             Source {
-                include_depth: depth + 1,
+                include_depth: source.include_depth + 1,
                 ..source.clone()
             }
         } else {
