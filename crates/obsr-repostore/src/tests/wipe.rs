@@ -4,10 +4,12 @@ use obsr_db::build::history::{PackageHistoryRow, package_history};
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMetaRepository as _};
 use obsr_filestore::VolumePath;
 use obsr_model::types::Producer;
-use obsr_storage_client::v1::{MAX_WIPE_JSON_BYTES, MAX_WIPE_PACKAGES, WipeResponse};
+use obsr_storage_client::v1::{MAX_WIPE_JSON_BYTES, MAX_WIPE_PACKAGES, WipeRequest, WipeResponse};
 
 use super::*;
+use crate::importer::recovery;
 use crate::wipe as wipe_service;
+use crate::writer::WriterInFlight;
 
 const BUILT_REQUIREMENTS: &[u8] = b"BuildRequires: demo\n";
 const WORKER_META: &[u8] = b"0123456789abcdef0123456789abcdef  pkg\n";
@@ -91,6 +93,89 @@ async fn wipe_recovers_on_either_side_of_the_postgres_commit() -> anyhow::Result
         "committed intent was not retired",
     );
     assert_wiped(&fixture, u64::try_from(generation)?, &previous_history).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wipe_recovery_waits_for_an_in_flight_commit() -> anyhow::Result<()> {
+    let fixture = built_fixture().await?;
+    let state = &fixture.store.state;
+    let target = &fixture.target;
+    let before = fixture.generation().await?;
+    let previous_history = history(&fixture).await?;
+    let request = WipeRequest {
+        packages: vec![fixture.package.clone()],
+    };
+    let id = target.repository_id;
+    let arch = &target.arch;
+    let on_disk = |path: &VolumePath| fixture.dir.path().join(path.as_str());
+    let intent_dir = on_disk(&RepoLayout::tmp(id, arch)?.join(wipe_service::DIRECTORY)?);
+    let package = RepoLayout::package(id, arch, &fixture.package)?.join("payload.rpm")?;
+    let full = RepoLayout::full(id, arch)?.join(FULL_NAME)?;
+    let solv = RepoLayout::full_solv(id, arch)?;
+    let solv_url = format!("{REPO_URL}/_full.solv");
+    assert_full_solv(fixture.download(&solv_url).await, before, "1").await?;
+    let old_solv = fs::read(on_disk(&solv))?;
+
+    // Roll back first so the same published result can then be wiped by a commit.
+    for commit in [false, true] {
+        let tx = wipe_service::pending_wipe(state, target, &request).await?;
+        {
+            let _import = state.import_lock(target).lock_owned().await;
+            let error = recovery::repair_target(state, target)
+                .await
+                .expect_err("wipe writer is still in flight");
+            assert!(
+                error.downcast_ref::<WriterInFlight>().is_some(),
+                "unexpected recovery error: {error:#}",
+            );
+        }
+        importer::recover(state).await?;
+        assert!(
+            state.is_unsettled(target),
+            "pending wipe was marked settled"
+        );
+        assert!(
+            intent_dir.join("intent.json").try_exists()?,
+            "pending wipe intent was retired",
+        );
+        assert_eq!(fixture.generation().await?, before);
+        assert_catalog(&fixture, true).await?;
+        assert_result_paths(&fixture, true)?;
+        assert_eq!(fs::read(on_disk(&package))?, RPM_1);
+        assert_eq!(fs::read(on_disk(&full))?, RPM_1);
+        assert_eq!(fs::read(on_disk(&solv))?, old_solv);
+        let response = fixture
+            .download(&format!("{REPO_URL}/{PACKAGE}/payload.rpm"))
+            .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        if commit {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        importer::recover(state).await?;
+        assert!(
+            !state.is_unsettled(target),
+            "finished wipe is still unsettled"
+        );
+        assert!(
+            !intent_dir.try_exists()?,
+            "finished wipe intent was not retired"
+        );
+        let generation = fixture.generation().await?;
+        if commit {
+            assert!(generation > before);
+            assert_wiped(&fixture, u64::try_from(generation)?, &previous_history).await?;
+        } else {
+            assert_eq!(generation, before);
+            assert_catalog(&fixture, true).await?;
+            assert_result_paths(&fixture, true)?;
+            assert_full_solv(fixture.download(&solv_url).await, before, "1").await?;
+        }
+    }
     fixture.close().await;
     Ok(())
 }

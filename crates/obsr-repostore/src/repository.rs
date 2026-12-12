@@ -306,7 +306,7 @@ async fn write_change(
     let mut attempt = 1;
     loop {
         let mut tx = state.db.pool().begin().await?;
-        journal::lock_writer(&mut tx, target).await?;
+        crate::writer::lock_writer(&mut tx, target).await?;
         let delta = match full::replace_many(&mut tx, target, &[(&Producer::Volatile, Some(files))])
             .await
         {

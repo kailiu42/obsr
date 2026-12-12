@@ -8,7 +8,7 @@ use obsr_filestore::tree::TreeDirectory;
 use obsr_filestore::{StoreError, Volume, VolumePath};
 use obsr_model::types::{Attempt, JobId};
 
-use crate::{full, state::RepostoreState, upload};
+use crate::{full, state::RepostoreState, upload, writer};
 
 use super::journal::Journal;
 
@@ -29,7 +29,12 @@ pub(super) async fn recover(state: &RepostoreState) -> Result<()> {
             };
             let lock = state.import_lock(&target);
             let _guard = lock.lock().await;
-            repair_target(state, &target).await?;
+            if let Err(error) = repair_target(state, &target).await {
+                if !error.is::<writer::WriterInFlight>() {
+                    return Err(error);
+                }
+                tracing::warn!(?target, %error, "deferring repository recovery");
+            }
         }
     }
     sweep_jobs(state).await?;
@@ -60,17 +65,19 @@ pub(super) struct Pending {
     repository: Option<VolumePath>,
 }
 
+impl Pending {
+    fn has_journals(&self) -> bool {
+        !self.imports.is_empty() || self.wipe.is_some() || self.repository.is_some()
+    }
+}
+
 /// Checks for repair work under the import lock, without blocking view readers.
 pub(super) async fn pending_repair(
     state: &RepostoreState,
     target: &Target,
 ) -> Result<Option<Pending>> {
     let pending = journals(state, target).await?;
-    Ok((!pending.imports.is_empty()
-        || pending.wipe.is_some()
-        || pending.repository.is_some()
-        || state.is_unsettled(target))
-    .then_some(pending))
+    Ok((pending.has_journals() || state.is_unsettled(target)).then_some(pending))
 }
 
 /// Repairs pending journals and clears the marker. The caller holds the import lock.
@@ -123,6 +130,10 @@ async fn journals(state: &RepostoreState, target: &Target) -> Result<Pending> {
 }
 
 async fn replay(state: &RepostoreState, target: &Target, pending: Pending) -> Result<()> {
+    if pending.has_journals() {
+        state.mark_unsettled(target);
+        writer::await_writers(state, target).await?;
+    }
     for journal in pending.imports {
         let Some(publish) = journal.read(&state.volume).await? else {
             state.volume.remove_tree(&journal.path).await?;
@@ -148,8 +159,8 @@ async fn replay(state: &RepostoreState, target: &Target, pending: Pending) -> Re
             journal.retire(&state.volume).await?;
             journal.cleanup(state).await?;
         } else {
-            // PG rolled back or the job no longer exists. Never touch the
-            // sealed input here: the same attempt may be reclaimed.
+            // The post-fence snapshot is authoritative. Keep the sealed input
+            // because the same attempt may be reclaimed after rollback.
             state.volume.remove_tree(&journal.path).await?;
         }
     }

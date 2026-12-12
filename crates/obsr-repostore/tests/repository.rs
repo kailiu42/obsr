@@ -361,10 +361,11 @@ async fn replay_keeps_the_only_upload_view_until_the_writer_finishes() -> anyhow
             Body::from(attempted),
         )
         .await?;
-        let error = importer::recover(state)
+        let error = importer::recovery::repair_target(state, target)
             .await
             .expect_err("writer is still active");
-        assert!(error.to_string().contains("transaction still in progress"));
+        assert!(error.is::<crate::writer::WriterInFlight>());
+        importer::recover(state).await?;
         assert!(state.is_unsettled(target));
         assert!(dir.join("prepared.json").is_file());
         assert_eq!(fs::read(dir.join("view").join(PAYLOAD))?, attempted);

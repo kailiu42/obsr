@@ -1098,6 +1098,136 @@ async fn import_recovers_after_each_durable_boundary() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn import_recovery_waits_for_an_in_flight_commit() -> anyhow::Result<()> {
+    use std::{fs, io};
+
+    use crate::writer::WriterInFlight;
+
+    let fixture = Fixture::start().await?;
+    let state = &fixture.store.state;
+    let target = &fixture.target;
+    let (repo, arch) = (target.repository_id, &target.arch);
+    let package = RepoLayout::package(repo, arch, &fixture.package)?;
+    let [package_rpm, package_job, full_rpm, full_solv, full_gen] = [
+        package.join("payload.rpm")?,
+        RepoLayout::package_job(repo, arch, &fixture.package)?,
+        RepoLayout::full(repo, arch)?.join(FULL_NAME)?,
+        RepoLayout::full_solv(repo, arch)?,
+        RepoLayout::full_generation(repo, arch)?,
+    ]
+    .map(|path| fixture.dir.path().join(path.as_str()));
+    let package_dir = fixture.dir.path().join(package.as_str());
+    let snapshot = || -> io::Result<_> {
+        let files = [&package_rpm, &package_job, &full_rpm, &full_solv, &full_gen]
+            .into_iter()
+            .map(|path| match fs::read(path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok((package_dir.try_exists()?, files))
+    };
+    let package_url = format!("{REPO_URL}/{PACKAGE}/payload.rpm");
+    let repository_url = format!("{REPO_URL}/_repository/{FULL_NAME}");
+    let solv_url = format!("{REPO_URL}/_full.solv");
+
+    // Exercise both a first import (no generation row) and a replacement.
+    for (commit, rpm, log, version) in [
+        (true, RPM_1, FIRST_LOG, "1"),
+        (false, RPM_2, SECOND_LOG, "2"),
+    ] {
+        let before_generation = fixture.generation().await?;
+        let before_volume = snapshot()?;
+        let lease = fixture.commit_rpm(rpm, log).await?;
+        let journal = fixture.journal_dir(lease)?;
+        let writer = importer::pending_import(state).await?;
+
+        timeout(VIEW_TIMEOUT, async {
+            {
+                let _import = state.import_lock(target).lock_owned().await;
+                let error = importer::recovery::repair_target(state, target)
+                    .await
+                    .expect_err("target repair accepted an unresolved writer");
+                assert!(error.is::<WriterInFlight>(), "{error:#}");
+            }
+            importer::recover(state).await?;
+            assert_eq!(
+                fixture.download(&package_url).await.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+            let _view = state.view_lock(target).read_owned().await;
+            assert!(
+                state.is_unsettled(target),
+                "target settled before commit outcome"
+            );
+            assert!(
+                journal.join("prepared.json").is_file(),
+                "intent was removed"
+            );
+            assert_eq!(fixture.generation().await?, before_generation);
+            assert_eq!(fixture.state(lease).await?, BuildJobState::Finished);
+            assert!(
+                snapshot()? == before_volume,
+                "in-flight repair changed the volume"
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("recovery blocked on an unresolved import writer")??;
+
+        if commit {
+            writer.commit().await?;
+        } else {
+            writer.rollback().await?;
+        }
+        importer::recover(state).await?;
+        assert!(!journal.try_exists()?, "recovery did not retire the intent");
+        {
+            let _view = state.view_lock(target).read_owned().await;
+            assert!(!state.is_unsettled(target), "recovery left the view fenced");
+        }
+        if !commit {
+            assert_eq!(fixture.generation().await?, before_generation);
+            assert_eq!(fixture.state(lease).await?, BuildJobState::Finished);
+            assert!(
+                snapshot()? == before_volume,
+                "rollback repair changed the volume"
+            );
+            assert!(
+                importer::import_one(state).await?,
+                "sealed input could not be reimported"
+            );
+        }
+
+        assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
+        let generation = fixture.generation().await?;
+        assert!(
+            generation > before_generation,
+            "new RPM did not advance :full"
+        );
+        assert_eq!(fs::read(&full_rpm)?, rpm);
+        // Check before the GET, which can itself repair a stale solver cache.
+        assert_eq!(
+            fs::read_to_string(&full_gen)?.trim(),
+            generation.to_string()
+        );
+        let validators = fixture.rpm_validators().await?;
+        assert_rpm(fixture.download(&package_url).await, &validators, rpm).await;
+        assert_rpm(fixture.download(&repository_url).await, &validators, rpm).await;
+        assert_full_solv(fixture.download(&solv_url).await, generation, version).await?;
+        let mut conn = fixture.db().pool().acquire().await?;
+        let full = PgBinaries.list_full(&mut conn, target).await?;
+        let [entry] = full.as_slice() else {
+            panic!("expected one :full entry, got {full:?}");
+        };
+        assert_eq!(entry.binary.file.origin.job_id(), Some(lease.job.id));
+    }
+    fixture.close().await;
+    Ok(())
+}
+
 async fn assert_rpm(response: Response, validators: &(String, String), rpm: &[u8]) {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::ETAG], validators.0);

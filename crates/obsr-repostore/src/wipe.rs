@@ -16,8 +16,10 @@ use obsr_storage_client::routes::WIPE_PATH;
 use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::v1::{MAX_WIPE_JSON_BYTES, MAX_WIPE_PACKAGES, WipeRequest, WipeResponse};
+use sqlx::PgTransaction;
 
 use crate::importer::{MAX_SETTLEMENT_TRIES, journal, recovery};
+use crate::writer::lock_writer;
 use crate::{RepostoreHandle, RepostoreState, download, full};
 
 pub(crate) const DIRECTORY: &str = "wipe";
@@ -76,13 +78,7 @@ async fn run(state: RepostoreHandle, target: Target, request: WipeRequest) -> Re
     if request.packages.is_empty() {
         return generation(&state, &target).await;
     }
-    let path = RepoLayout::tmp(target.repository_id, &target.arch)?.join(DIRECTORY)?;
-    journal::write(
-        &state.volume,
-        &path.join(INTENT)?,
-        &serde_json::to_vec(&request)?,
-    )
-    .await?;
+    let path = write_intent(&state, &target, &request).await?;
 
     // Unlike the bounded importer pool, concurrent HTTP writers could exhaust
     // all connections waiting for readers. Take the view before starting SQL.
@@ -100,6 +96,21 @@ async fn run(state: RepostoreHandle, target: Target, request: WipeRequest) -> Re
     Ok(current)
 }
 
+async fn write_intent(
+    state: &RepostoreState,
+    target: &Target,
+    request: &WipeRequest,
+) -> Result<VolumePath> {
+    let path = RepoLayout::tmp(target.repository_id, &target.arch)?.join(DIRECTORY)?;
+    journal::write(
+        &state.volume,
+        &path.join(INTENT)?,
+        &serde_json::to_vec(request)?,
+    )
+    .await?;
+    Ok(path)
+}
+
 async fn generation(state: &RepostoreState, target: &Target) -> Result<u64> {
     let mut conn = state.db.pool().acquire().await?;
     Ok(PgBinaries
@@ -114,11 +125,22 @@ pub(crate) async fn commit(
     target: &Target,
     packages: &[MultibuildName],
 ) -> Result<Option<full::Delta>> {
+    let (tx, delta) = begin_wipe(state, target, packages).await?;
+    tx.commit().await?;
+    Ok(delta)
+}
+
+async fn begin_wipe(
+    state: &RepostoreState,
+    target: &Target,
+    packages: &[MultibuildName],
+) -> Result<(PgTransaction<'static>, Option<full::Delta>)> {
     let producers: Vec<_> = packages.iter().cloned().map(Producer::from).collect();
     let replacements: Vec<_> = producers.iter().map(|producer| (producer, None)).collect();
     let mut attempt = 1;
     loop {
         let mut tx = state.db.pool().begin().await?;
+        lock_writer(&mut tx, target).await?;
         let delta = match full::replace_many(&mut tx, target, &replacements).await {
             Err(error)
                 if attempt < MAX_SETTLEMENT_TRIES
@@ -136,9 +158,22 @@ pub(crate) async fn commit(
         PgBuildMeta.delete_many(&mut tx, target, packages).await?;
         PgSuccessMeta.delete_many(&mut tx, target, packages).await?;
         state.mark_unsettled(target);
-        tx.commit().await?;
-        return Ok(delta);
+        return Ok((tx, delta));
     }
+}
+
+/// Simulates losing the commit reply: local guards are released while PostgreSQL still holds its lock.
+#[cfg(test)]
+pub(crate) async fn pending_wipe(
+    state: &RepostoreState,
+    target: &Target,
+    request: &WipeRequest,
+) -> Result<PgTransaction<'static>> {
+    let _import = state.import_lock(target).lock_owned().await;
+    write_intent(state, target, request).await?;
+    let _view = state.view_lock(target).write_owned().await;
+    let (tx, _) = begin_wipe(state, target, &request.packages).await?;
+    Ok(tx)
 }
 
 async fn remove(state: &RepostoreState, target: &Target, package: &MultibuildName) -> Result<()> {
