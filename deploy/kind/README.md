@@ -60,27 +60,30 @@ the chart reads it from the copied `obsr-valkey` Secret's `password` key.
 
 ## Deploy and try the browser UI
 
-`up` creates Secrets for the browser session encryption key and the
-dispatcher's Ed25519 key pair, reusing the keys from local state on later
-runs. Rerun `up` on an older development cluster to provision the
-dispatcher Secrets. After `up`, load images
-([build instructions](../container/README.md)) and run the chart with
-migrations enabled. For example, with local images tagged `dev-1`:
+`up` creates Secrets for the browser session key, the dispatcher's Ed25519
+key pair, and the signer's key encryption key (KEK), reusing the keys
+from local state on later runs. Rerun `up` on an older development cluster
+before deploying. Do not remove `.state/signer.kek` while keeping the
+database: existing signing keys need the same KEK. After `up`, load images
+([build instructions](../container/README.md)). The chart runs migrations
+and creates the global development signing key if it does not exist.
+For example, with local images tagged `dev-1`:
 
 ```sh
 deploy/kind/obsr-kind.sh load-image obsr-admin:dev-1 obsr-api:dev-1 obsr-webui:dev-1 obsr-backend:dev-1
 deploy/kind/obsr-kind.sh deploy \
   --set-string global.image.registry= \
-  --set migrations.enabled=true \
   --set-string migrations.image.tag=dev-1 \
   --set-string api.image.tag=dev-1 \
   --set-string webui.image.tag=dev-1 \
-  --set-string dispatcher.image.tag=dev-1
+  --set-string dispatcher.image.tag=dev-1 \
+  --set-string signer.image.tag=dev-1
 
 export KUBECONFIG="$PWD/deploy/kind/.state/kubeconfig"
 kubectl -n obsr rollout status deployment/obsr-api --timeout=180s
 kubectl -n obsr rollout status deployment/obsr-webui --timeout=180s
 kubectl -n obsr rollout status deployment/obsr-dispatcher --timeout=180s
+kubectl -n obsr rollout status deployment/obsr-signer --timeout=180s
 ```
 
 Open `https://build.obsr.localhost:8443/` in a browser that trusts the
@@ -108,11 +111,12 @@ its own resources without installing or modifying a Helm release.
 
 ## Smoke-test storage shards
 
-Enable the storage overlay after `up`. It runs migrations and starts one
-srcstore and one repostore shard on separate `standard` PVCs. Load
-`obsr-admin:dev-1` and `obsr-backend:dev-1` first, or use the registry and
-tags for images built with storage support. Replace `obsr.localhost` in the
-origin if the cluster was created with a different development domain.
+Enable the storage overlay after `up`. It starts one srcstore and one
+repostore shard on separate `standard` PVCs. Repostore uses the signer
+deployed by the development profile. Load `obsr-admin:dev-1` and
+`obsr-backend:dev-1` first, or use the registry and tags for images built
+with signing and storage support. Replace `obsr.localhost` in the origin
+if the cluster was created with a different development domain.
 
 ```sh
 deploy/kind/obsr-kind.sh load-image obsr-admin:dev-1 obsr-backend:dev-1
@@ -121,6 +125,7 @@ deploy/kind/obsr-kind.sh deploy -f deploy/kind/values-storage.yaml \
   --set api.enabled=false --set webui.enabled=false \
   --set-string migrations.image.tag=dev-1 \
   --set-string dispatcher.image.tag=dev-1 \
+  --set-string signer.image.tag=dev-1 \
   --set-string srcstore.image.tag=dev-1 \
   --set-string repostore.image.tag=dev-1 \
   --set-string 'srcstore.shards[0].externalOrigin=https://storage.obsr.localhost:8443' \

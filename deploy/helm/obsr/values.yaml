@@ -131,9 +131,12 @@ networkPolicy:
     scheduler: {}
     srcstore: {}
     repostore: {}
+    # Signer ingress is fixed. Supply egress rules for PostgreSQL, the API
+    # server and DNS when enabling signer.
+    signer: {}
 
 rbac:
-  # Grant TokenReview only to chart-managed srcstore/repostore ServiceAccounts.
+  # Grant TokenReview only to chart-managed srcstore/repostore/signer ServiceAccounts.
   # Disable only when these accounts already have this grant.
   create: true
 
@@ -208,6 +211,24 @@ dispatcher:
     clientCaKey: ""
 signer:
   enabled: false
+  replicas: 2
+  image: {}
+  config: {}
+  kek:
+    # Existing Secret in this namespace with the base64 text of a 32-byte KEK.
+    existingSecret: ""
+    key: kek
+  serviceAuth:
+    # Repostore uses this audience for its separately projected signer token.
+    audience: obsr-signer
+    # This release's repostore ServiceAccount is added when enabled.
+    allowedServiceAccounts: []
+  # This release's API ServiceAccount is added when enabled.
+  keyAdminServiceAccounts: []
+  globalKey:
+    # Explicit bootstrap only; never replaces an existing global key.
+    enabled: false
+    userId: ""
 publisher:
   enabled: false
 worker:

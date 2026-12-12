@@ -1,0 +1,18 @@
+{{- if .Values.signer.enabled -}}
+{{- $context := dict "root" . "component" "signer" -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "obsr.componentFullname" $context }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "obsr.selectorLabels" $context | nindent 4 }}
+  ports:
+    - name: grpc
+      port: {{ include "obsr.signer.port" $context }}
+      targetPort: grpc
+      appProtocol: kubernetes.io/h2c
+{{- end -}}

@@ -67,6 +67,13 @@ expect_schema_error_args /scheduler/arches --set-json 'scheduler.arches=["x86_64
 fixtures="$chart_dir/ci"
 storage_values=(--values "$fixtures/storage-values.yaml")
 scheduler_values=("${storage_values[@]}" --values "$fixtures/scheduler-values.yaml" --set networkPolicy.egress.enabled=true)
+signer_values=(--values "$fixtures/signer-values.yaml")
+expect_schema_error_args /signer/kek/existingSecret --set signer.enabled=true
+expect_schema_error_args /signer/globalKey/userId "${signer_values[@]}" --set signer.globalKey.enabled=true
+expect_schema_error_args /routing/routes/sign/component "${signer_values[@]}" \
+  --set-json 'routing.routes.sign={"component":"signer","kind":"grpc","host":"worker","backend":{"port":9443}}'
+expect_schema_error_args /networkPolicy/allow/signer/egress/0 "${signer_values[@]}" \
+  --set-json 'networkPolicy.allow.signer.egress=[{}]'
 expect_schema_error_args /srcstore/shards/0/name "${storage_values[@]}" --set-string 'srcstore.shards[0].name=BAD'
 expect_schema_error_args /srcstore/shards "${storage_values[@]}" \
   --set 'srcstore.shards[0].default=false'
@@ -172,6 +179,7 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" storage-ingress "${storage_values[@]}" \
     --values "$fixtures/ingress-traefik-values.yaml" --set rbac.create=false
   render_case "$version" "$render_dir" scheduler "${scheduler_values[@]}"
+  render_case "$version" "$render_dir" signer "${signer_values[@]}"
   render_case "$version" "$render_dir" dev --values "$chart_dir/../../kind/values-dev.yaml"
   render_case "$version" "$render_dir" dev-storage --values "$chart_dir/../../kind/values-dev.yaml" \
     --values "$chart_dir/../../kind/values-storage.yaml"
@@ -192,6 +200,9 @@ for version in 1.34.0 1.37.0; do
     validate_config "$render_dir/storage-gateway.yaml" srcstore check-srcstore-archive-config
     validate_config "$render_dir/storage-gateway.yaml" repostore check-repostore-main-config
     validate_config "$render_dir/scheduler.yaml" scheduler check-scheduler-aarch64-config
+    printf '\n==> Validate signer configuration (Kubernetes %s)\n' "$version"
+    validate_config "$render_dir/signer.yaml" signer check-signer-config
+    validate_config "$render_dir/dev-storage.yaml" repostore check-repostore-main-config
   fi
 
   printf '\n==> kubeconform (Kubernetes %s)\n' "$version"

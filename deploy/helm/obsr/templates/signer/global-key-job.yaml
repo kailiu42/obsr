@@ -1,0 +1,44 @@
+{{- if and .Values.signer.enabled .Values.signer.globalKey.enabled -}}
+{{- $context := dict "root" . "component" "signer" "imageName" "backend" "dependencies" (list "database") -}}
+{{- $job := dict "root" . "component" "signer-key" -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "obsr.componentFullname" $job }}
+  labels:
+    {{- include "obsr.labels" $job | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 86400
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        {{- include "obsr.labels" $job | nindent 8 }}
+    spec:
+      {{- include "obsr.podSecurity" $context | nindent 6 }}
+      {{- with include "obsr.signer.scheduling" .Values.signer | trim }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      restartPolicy: Never
+      containers:
+        - name: generate
+          {{- include "obsr.signer.container" $context | nindent 10 }}
+          args:
+            - signer
+            - key
+            - generate
+            - --config
+            - /etc/obsr/signer.yaml
+            - --global
+            - --user-id
+            - {{ .Values.signer.globalKey.userId | quote }}
+            - --if-missing
+          {{- include "obsr.volumeMounts" $context | nindent 10 }}
+          {{- include "obsr.signer.kekMount" $context | nindent 12 }}
+      {{- include "obsr.volumes" $context | nindent 6 }}
+      {{- include "obsr.signer.kekVolume" $context | nindent 8 }}
+{{- end -}}

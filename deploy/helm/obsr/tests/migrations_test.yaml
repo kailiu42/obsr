@@ -140,8 +140,10 @@ tests:
             ssl_root_cert_file: /etc/obsr/secrets/database-ca/ca.crt
         template: templates/migrate/configmap.yaml
 
-  - it: disables both hooks in the development environment
+  - it: disables both hooks for a smoke install which does not need a database
     values: [../../../kind/values-dev.yaml]
+    set:
+      migrations.enabled: false
     asserts:
       - hasDocuments:
           count: 0

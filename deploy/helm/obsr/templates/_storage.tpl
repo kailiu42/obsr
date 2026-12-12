@@ -62,8 +62,6 @@
 {{- end -}}
 {{- end -}}
 
-{{- define "obsr.storageReviewerDirectory" -}}/var/run/secrets/obsr/kubernetes{{- end -}}
-
 {{- define "obsr.capabilityKeyDirectory" -}}/etc/obsr/keys{{- end -}}
 
 {{- define "obsr.capabilityKeyConfig" -}}
@@ -109,13 +107,15 @@
   {{- fail (printf "%s requires database.url or a database URL in its runtime config" .component) -}}
 {{- end -}}
 {{- if and (eq .component "repostore") (not $config.signer_endpoint) -}}
-  {{- fail "repostore requires repostore.config.signer_endpoint" -}}
+  {{- if not .root.Values.signer.enabled -}}
+    {{- fail "repostore requires signer.enabled or repostore.config.signer_endpoint" -}}
+  {{- end -}}
+  {{- $_ := set $config "signer_endpoint" (include "obsr.signer.endpoint" .) -}}
 {{- end -}}
 {{- $keys := include "obsr.capabilityKeyConfig" (dict "refs" $role.capabilityKeys "valuesPath" (printf "%s.capabilityKeys" .component)) | fromYamlArray -}}
 {{- $probes := $config.probes | default dict -}}
 {{- $_ := set $probes "listen" (printf "0.0.0.0:%s" (include "obsr.adminPort" .)) -}}
 {{- $_ := set $config "probes" $probes -}}
-{{- $reviewer := include "obsr.storageReviewerDirectory" . -}}
 {{- $storage := $config.storage | default dict -}}
 {{- $auth := $storage.service_auth | default dict -}}
 {{- $_ := set $auth "audience" .root.Values.storageAuth.audience -}}
@@ -132,7 +132,7 @@
   {{- fail (printf "%s.serviceAuth.allowedServiceAccounts must list at least one caller" .component) -}}
 {{- end -}}
 {{- $_ := set $auth "allowed_service_accounts" $accounts -}}
-{{- $_ := set $auth "token_review" (dict "api_server" "https://kubernetes.default.svc/" "ca_file" (printf "%s/ca.crt" $reviewer) "token_file" (printf "%s/token" $reviewer)) -}}
+{{- $_ := set $auth "token_review" (include "obsr.tokenReviewConfig" . | fromYaml) -}}
 {{- $_ := set $storage "service_auth" $auth -}}
 {{- $_ := set $storage "capability_keys" $keys -}}
 {{- $_ := set $storage "listen" (printf "0.0.0.0:%s" (include "obsr.storagePort" .)) -}}
@@ -147,19 +147,10 @@
 
 {{- define "obsr.storageVolumes" -}}
 {{- include "obsr.volumes" . }}
-  - name: reviewer
-    projected:
-      defaultMode: 288 # 0440
-      sources:
-        # Omit audience: the reviewer credential must be for the Kubernetes API.
-        - serviceAccountToken:
-            path: token
-            expirationSeconds: 3600
-        - configMap:
-            name: kube-root-ca.crt
-            items:
-              - key: ca.crt
-                path: ca.crt
+{{- include "obsr.tokenReviewVolume" . | nindent 2 }}
+{{- if eq .component "repostore" }}
+{{- include "obsr.signer.tokenVolume" . | nindent 2 }}
+{{- end }}
   {{- with (get .root.Values .component).capabilityKeys }}
   {{- include "obsr.capabilityKeyVolume" . | nindent 2 }}
   {{- end }}
@@ -169,9 +160,10 @@
 {{- include "obsr.volumeMounts" . }}
   - name: data
     mountPath: {{ include "obsr.storageDataDir" . }}
-  - name: reviewer
-    mountPath: {{ include "obsr.storageReviewerDirectory" . }}
-    readOnly: true
+  {{- include "obsr.tokenReviewMount" . | nindent 2 }}
+  {{- if eq .component "repostore" }}
+  {{- include "obsr.signer.tokenMount" . | nindent 2 }}
+  {{- end }}
   {{- if (get .root.Values .component).capabilityKeys }}
   {{- include "obsr.capabilityKeyMount" . | nindent 2 }}
   {{- end }}

@@ -58,5 +58,52 @@ oidc:
   existingSecret: obsr-oidc
   clientSecretKey: client-secret
 
-migrations:
-  enabled: false
+signer:
+  enabled: true
+  replicas: 1
+  kek:
+    existingSecret: obsr-signer-kek
+  serviceAuth:
+    # The base development profile also runs without the storage overlay.
+    allowedServiceAccounts: [system:serviceaccount:obsr:obsr-repostore]
+  globalKey:
+    enabled: true
+    userId: 'OBSR kind development <signer@obsr.localhost>'
+
+networkPolicy:
+  allow:
+    signer:
+      egress:
+        - to:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: obsr-deps
+              podSelector:
+                matchLabels:
+                  cnpg.io/cluster: obsr-pg
+          ports:
+            - {protocol: TCP, port: 5432}
+        - to:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: kube-system
+              podSelector:
+                matchLabels:
+                  k8s-app: kube-dns
+          ports:
+            - {protocol: UDP, port: 53}
+            - {protocol: TCP, port: 53}
+        - to:
+            - ipBlock:
+                cidr: 10.96.0.1/32 # kubernetes.default.svc in the kind IPv4 service subnet.
+          ports:
+            - {protocol: TCP, port: 443}
+        - to:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: kube-system
+              podSelector:
+                matchLabels:
+                  component: kube-apiserver
+          ports:
+            - {protocol: TCP, port: 6443}

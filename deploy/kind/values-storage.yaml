@@ -1,6 +1,3 @@
-migrations:
-  enabled: true
-
 srcstore:
   enabled: true
   capabilityKeys:
@@ -24,8 +21,6 @@ repostore:
     - kid: kind
       existingSecret: obsr-dispatcher-public-key
       publicKeyKey: public.pem
-  config:
-    signer_endpoint: http://obsr-signer.obsr.svc.cluster.local:8080/
   serviceAuth:
     allowedServiceAccounts:
       - system:serviceaccount:obsr:obsr-storage-smoke

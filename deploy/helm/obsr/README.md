@@ -106,8 +106,9 @@ networkPolicy:
       gateway: true
 ```
 
-- Give repository storage its own `repostore.shards`, and set
-  `repostore.config.signer_endpoint` to the signer HTTP(S) URL without
+- Give repository storage its own `repostore.shards`. Repostore uses the
+  signer in the same release by default. For a separately managed signer,
+  set `repostore.config.signer_endpoint` to its HTTP(S) URL without
   credentials. The dispatcher in the same release is allowed by default;
   add other callers to `repostore.serviceAuth.allowedServiceAccounts`.
   Both stores use the shared PostgreSQL values above.
@@ -134,7 +135,7 @@ networkPolicy:
 - Storage server pods get a separate projected API-server token and the
   namespace's `kube-root-ca.crt` to call Kubernetes TokenReview. By
   default the chart grants `create` on `tokenreviews` only to enabled
-  storage role ServiceAccounts. Set `rbac.create: false` if that grant
+  storage and signer ServiceAccounts. Set `rbac.create: false` if that grant
   is managed separately; the pods still require it.
 - Workers need signed job capabilities. Reference existing Secrets with
   the dispatcher Ed25519 **public** PEMs in `<role>.capabilityKeys`.
@@ -164,6 +165,84 @@ The chart permits the scheduler to reach chart-managed stores on port
 8080. If `networkPolicy.egress.enabled` is set, configure PostgreSQL and
 DNS peers (and any external storage peers) in
 `networkPolicy.allow.scheduler.egress`.
+
+## Artifact signing
+
+Enable `signer.enabled` and prepare a KEK Secret in the release namespace
+before installing the chart. Its `kek` entry must contain the base64 text
+of 32 random bytes. For example, to provision a **new** KEK:
+
+```sh
+openssl rand -base64 32 |
+  kubectl -n obsr create secret generic obsr-signer-kek --from-file=kek=/dev/stdin
+```
+
+Set `signer.kek.existingSecret: obsr-signer-kek`; set `signer.kek.key`
+only if the entry is named differently. Helm never receives the KEK value.
+Only signer pods and the optional bootstrap Job mount it. The requested
+mode is `0400`; Kubernetes may add group read (`0440`) for the pod's
+`fsGroup` of 10001. Keep the KEK in a protected backup separate from the
+database backup. All replicas must use the same KEK, including after a
+restore. Replacing the Secret with a different value does not rotate existing
+keys; it makes them unreadable. A KEK mismatch with the global key makes
+signer readiness fail.
+
+The signer Service is internal h2c on TCP 9443 and has no external route.
+When both roles are enabled in the same release, repostore discovers that
+Service and the signer accepts its ServiceAccount for signing. Repostore
+uses a separate token projected to `/var/run/secrets/obsr/signer/token`.
+For a separately managed signer, match `signer.serviceAuth.audience`
+(`obsr-signer` by default) on both sides. This must differ from the storage
+audience. Add any other signing identities explicitly to
+`signer.serviceAuth.allowedServiceAccounts`; only grant access to callers
+trusted to sign digests with any key. The same release's API ServiceAccount
+is allowed to manage project keys, but not sign. Additional key administrators
+go in `signer.keyAdminServiceAccounts`, never in the signing allowlist.
+
+When `networkPolicy.enabled` is true, signer ingress is limited to the
+release's repostore and API pods. Specify `networkPolicy.allow.signer.egress`
+rules for the PostgreSQL endpoint, the Kubernetes API, and DNS. These
+rules apply to both signer and bootstrap pods even when chart-wide
+`networkPolicy.egress.enabled` is false. Select the actual peers and ports
+used by your cluster; the API Service address or its backend address may
+be needed depending on your CNI. Do not allow arbitrary egress or create
+a Gateway route. If enabling default-deny egress for other roles, the
+chart adds repostore-to-signer traffic for a signer in the same release.
+
+### Global signing key
+
+Projects without a key of their own or an ancestor's key fall back to the
+global key. Signing fails if no eligible key exists. The signer does not
+generate a global key at startup. Start with a migrated database and use
+one of these provisioning methods:
+
+- Enable `signer.globalKey.enabled` and set `signer.globalKey.userId` to the
+  desired OpenPGP identity. A post-install/post-upgrade Job generates the key
+  only if it is missing; subsequent Helm upgrades do not replace it. The Job
+  is disabled by default and enabled in kind. If it fails, inspect
+  `kubectl -n obsr logs job/obsr-signer-key` (adjust names for your release).
+- Generate the same key manually in a signer pod:
+
+  ```sh
+  kubectl -n obsr exec deploy/obsr-signer -- obsr-backend signer key generate \
+    --config /etc/obsr/signer.yaml --global --if-missing \
+    --user-id 'Distribution Signing <signing@example.org>'
+  ```
+
+- To keep an existing distribution key, leave the bootstrap Job disabled.
+  Use a one-off signer pod with the same config, database credentials, and
+  KEK mounts. Mount the private OpenPGP key and optional passphrase as
+  temporary restricted files readable by the signer UID. Run:
+
+  ```sh
+  obsr-backend signer key import --config /etc/obsr/signer.yaml --global \
+    --secret-key-file /run/signing-import/private.asc \
+    --passphrase-file /run/signing-import/passphrase
+  ```
+
+  Omit `--passphrase-file` for an unencrypted input. Remove the temporary pod
+  and input Secret after import; never add the plaintext key to the signer
+  Deployment or values.
 
 ## Routing
 
@@ -461,7 +540,7 @@ point. A separate hook ConfigMap supplies its configuration. Helm replaces
 that ConfigMap on the next attempt but does not remove it on uninstall.
 Successful Jobs are cleaned up by Helm. Failed Jobs remain until the next
 migration attempt or their configured TTL. Set `migrations.enabled: false`
-only when migration is unavailable (the P0 kind skeleton) or managed separately.
+only when migration is managed separately or no application services are being run.
 
 Migrations must keep running replicas compatible with the schema during
 an upgrade (expand/contract). Keep the database migration advisory lock
