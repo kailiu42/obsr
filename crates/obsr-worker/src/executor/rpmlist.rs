@@ -1,0 +1,116 @@
+//! Render the ordered obs-build package installation manifest.
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, ensure};
+use obsr_model::xml::BuildInfo;
+use obsr_model::xml::buildinfo::BuildDependency;
+
+/// Writes dependency paths in buildinfo order, followed by install flag lists.
+pub(super) fn render(info: &BuildInfo, packages: &BTreeMap<String, PathBuf>) -> Result<String> {
+    let mut list = String::new();
+    let deps = &info.build_dependencies;
+    for dep in deps {
+        if dep.package.is_some() || is_extra_source(dep) {
+            continue;
+        }
+        let name = dependency_name(dep)?;
+        let path = packages
+            .get(name)
+            .with_context(|| format!("missing package: {name}"))?;
+        ensure!(path.is_absolute(), "package {name} has a relative path");
+        let path = path
+            .to_str()
+            .with_context(|| format!("package {name} has a non-UTF-8 path"))?;
+        ensure!(
+            !path.contains(['\0', '\r', '\n', '\\']),
+            "package {name} has an invalid rpmlist path"
+        );
+        writeln!(list, "{name} {path}").expect("writing to String cannot fail");
+    }
+    type InstallFlag = fn(&BuildDependency) -> Option<bool>;
+    let directives: [(&str, InstallFlag); 5] = [
+        ("preinstall", |dep| dep.preinstall),
+        ("vminstall", |dep| dep.vminstall),
+        ("runscripts", |dep| dep.runscripts),
+        ("noinstall", |dep| dep.noinstall),
+        ("installonly", |dep| dep.installonly),
+    ];
+    for (key, flag) in directives {
+        write!(list, "{key}: ").expect("writing to String cannot fail");
+        let mut names = deps.iter().filter(|dep| flag(dep) == Some(true));
+        if let Some(dep) = names.next() {
+            list.push_str(dependency_name(dep)?);
+            for dep in names {
+                list.push(' ');
+                list.push_str(dependency_name(dep)?);
+            }
+        }
+        list.push('\n');
+    }
+    Ok(list)
+}
+
+pub(super) fn is_extra_source(dep: &BuildDependency) -> bool {
+    dep.repoarch
+        .as_ref()
+        .is_some_and(|arch| arch.as_str() == "src")
+}
+
+pub(super) fn dependency_name(dep: &BuildDependency) -> Result<&str> {
+    let name = dep
+        .name
+        .as_deref()
+        .context("build dependency has no name")?;
+    ensure!(
+        !name.is_empty()
+            && !name.starts_with("__sysroot__")
+            && !name.contains(['/', ':', '\\'])
+            && !name.chars().any(|ch| ch.is_whitespace() || ch.is_control()),
+        "invalid build dependency name {name:?}"
+    );
+    Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn golden_rpmlist_uses_resolved_paths_and_buildinfo_order() {
+        let mut info = BuildInfo::default();
+        let mut zlib = BuildDependency::default();
+        zlib.name = Some("zlib".into());
+        zlib.preinstall = Some(true);
+        zlib.runscripts = Some(true);
+        let mut bash = BuildDependency::default();
+        bash.name = Some("bash".into());
+        bash.preinstall = Some(true);
+        bash.vminstall = Some(true);
+        bash.installonly = Some(true);
+        let mut python = BuildDependency::default();
+        python.name = Some("python".into());
+        python.noinstall = Some(true);
+        let mut source = BuildDependency::default();
+        source.name = Some("extra".into());
+        source.repoarch = Some("src".parse().unwrap());
+        let mut product = BuildDependency::default();
+        product.name = Some("product".into());
+        product.package = Some("product".parse().unwrap());
+        info.build_dependencies = vec![zlib, bash, python, source, product];
+        let packages = [
+            ("bash".into(), "/jobs/0/.pkgs/bash-1.x86_64.rpm".into()),
+            ("python".into(), "/jobs/0/.pkgs/python_3_amd64.deb".into()),
+            ("zlib".into(), "/jobs/0/.pkgs/zlib-2.x86_64.rpm".into()),
+        ]
+        .into();
+        assert_eq!(
+            render(&info, &packages).unwrap(),
+            include_str!("../../tests/golden/rpmlist.txt")
+        );
+        let missing = render(&info, &BTreeMap::new()).unwrap_err();
+        assert_eq!(missing.to_string(), "missing package: zlib");
+    }
+}

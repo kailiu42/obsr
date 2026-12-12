@@ -1,0 +1,8 @@
+zlib /jobs/0/.pkgs/zlib-2.x86_64.rpm
+bash /jobs/0/.pkgs/bash-1.x86_64.rpm
+python /jobs/0/.pkgs/python_3_amd64.deb
+preinstall: zlib bash
+vminstall: bash
+runscripts: zlib
+noinstall: python
+installonly: bash
