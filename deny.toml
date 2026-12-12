@@ -3,6 +3,9 @@ all-features = true
 
 [advisories]
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "rPGP uses rsa for verification and offline key import. RSA generation and signing, including self-signatures, use aws-lc-rs." },
+]
 
 [licenses]
 allow = [

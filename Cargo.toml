@@ -40,7 +40,7 @@ obsr-worker = { path = "crates/obsr-worker" }
 
 anyhow = "1"
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
-aws-lc-rs = "1.19"
+aws-lc-rs = "1.20"
 axum = "0.8.9"
 base64 = "0.23.1"
 bindgen = "0.73.2"
@@ -54,6 +54,7 @@ cookie = { version = "0.18.1", default-features = false }
 ed25519-dalek = { version = "3.0.0", features = ["pem"] }
 futures-util = "0.3"
 governor = "0.10.4"
+hex = "0.4.3"
 http-body-util = "0.1"
 ipnet = { version = "2.12", features = ["serde", "schemars1"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
@@ -65,6 +66,7 @@ metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
 moka = { version = "0.12", features = ["future"] }
 percent-encoding = "2"
+pgp = { version = "0.22.1", default-features = false }
 pretty_assertions = "1"
 proptest = "1.12"
 proptest-state-machine = "0.9"
@@ -73,11 +75,17 @@ protox = "0.10.0"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 quick-xml = { version = "0.42", features = ["serialize", "overlapped-lists"] }
 quint-connect = "0.1.2"
+# Match rPGP's RNG traits for the in-process signing fixture.
+rand = "0.8.8"
 rcgen = "0.14"
 redis = { version = "~1.8.4", default-features = false, features = ["tokio-rustls-comp", "connection-manager", "streams"] }
 regex = "1.13"
 reqwest = { version = "0.13", features = ["form", "json"] }
 roxmltree = "0.21"
+# signature-meta alone lacks the parse_signature_info backend in rpm 0.30.2.
+rpm = { version = "0.30.2", default-features = false, features = ["signature-pgp"] }
+# Public parameters in rPGP 0.22 use the rsa 0.9 types.
+rsa = { version = "0.9.10", default-features = false }
 rustix = { version = "1", features = ["process", "fs", "system", "mount"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 schemars = { version = "1.2", features = ["url2"] }
@@ -111,6 +119,7 @@ uuid = { version = "1.29", features = ["v4"] }
 windows-native-keyring-store = "1"
 wiremock = "0.6"
 zbus-secret-service-keyring-store = { version = "1", features = ["rt-tokio-crypto-rust"] }
+zeroize = "1.9.2"
 
 [workspace.lints.rust]
 rust_2018_idioms = { level = "warn", priority = -1 }
