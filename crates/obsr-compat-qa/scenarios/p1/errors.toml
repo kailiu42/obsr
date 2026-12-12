@@ -29,6 +29,7 @@ body = { kind = "ignore" }
 [[steps]]
 kind = "http"
 name = "anonymous"
+pending = { refs = ["OBSR-149"], reason = "Source error status XML differs from OBS", only = "diff", http = 401 }
 identity = "anonymous"
 request = { method = "GET", path = "/source/home:alice:compat-errors", headers = { Accept = "application/xml" } }
 expect = { status = 401, schema = "status.rng" }
@@ -45,6 +46,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "unknown-package"
+pending = { refs = ["OBSR-149"], reason = "Source error status XML differs from OBS", only = "diff", http = 404 }
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:compat-errors/missing", headers = { Accept = "application/xml" } }
 expect = { status = 404, schema = "status.rng" }
@@ -53,6 +55,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "unknown-file"
+pending = { refs = ["OBSR-149"], reason = "Source error status XML differs from OBS", only = "diff", http = 404 }
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:compat-errors/demo/missing.txt", headers = { Accept = "application/xml" } }
 expect = { status = 404, schema = "status.rng" }
@@ -61,6 +64,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "invalid-xml"
+pending = { refs = ["OBSR-149"], reason = "Source error status XML differs from OBS", only = "diff", http = 400 }
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-errors/demo/_meta", body_file = "data/errors/invalid.xml", headers = { Accept = "application/xml", "Content-Type" = "application/xml" } }
 expect = { status = 400, schema = "status.rng" }
@@ -69,6 +73,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "project-name-mismatch"
+pending = { refs = ["OBSR-149"], reason = "Source error status XML differs from OBS", only = "diff", http = 400 }
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-errors/_meta", body_file = "data/errors/wrong-project.xml", headers = { Accept = "application/xml", "Content-Type" = "application/xml" } }
 expect = { status = 400, schema = "status.rng" }
@@ -77,6 +82,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "package-name-mismatch"
+pending = { refs = ["OBSR-149"], reason = "Source error status XML differs from OBS", only = "diff", http = 400 }
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-errors/demo/_meta", body_file = "data/errors/wrong-package.xml", headers = { Accept = "application/xml", "Content-Type" = "application/xml" } }
 expect = { status = 400, schema = "status.rng" }
@@ -85,6 +91,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "invalid-parameter"
+pending = { refs = ["OBSR-149"], reason = "Source error status XML differs from OBS", only = "diff", http = 400 }
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:compat-errors?view=not-a-view", headers = { Accept = "application/xml" } }
 expect = { status = 400, schema = "status.rng" }
@@ -93,6 +100,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "unknown-command"
+pending = { refs = ["OBSR-149"], reason = "Source error status XML differs from OBS", only = "diff", http = 404 }
 identity = "alice"
 request = { method = "POST", path = "/source/home:alice:compat-errors?cmd=not-a-command", headers = { Accept = "application/xml" } }
 expect = { status = 404, schema = "status.rng" }
@@ -101,6 +109,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "forbidden-meta"
+pending = { refs = ["OBSR-149"], reason = "Source error status XML differs from OBS", only = "diff", http = 403 }
 identity = "bob"
 request = { method = "PUT", path = "/source/home:alice:compat-errors/demo/_meta", body_file = "data/errors/package.xml", headers = { Accept = "application/xml", "Content-Type" = "application/xml" } }
 expect = { status = 403, schema = "status.rng" }
@@ -109,6 +118,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "forbidden-upload"
+pending = { refs = ["OBSR-149"], reason = "Source error status XML differs from OBS", only = "diff", http = 403 }
 identity = "bob"
 request = { method = "PUT", path = "/source/home:alice:compat-errors/demo/forbidden.txt", body = "not allowed", headers = { Accept = "application/xml", "Content-Type" = "application/octet-stream" } }
 expect = { status = 403, schema = "status.rng" }
@@ -117,6 +127,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "forbidden-delete"
+pending = { refs = ["OBSR-149"], reason = "Source error status XML differs from OBS", only = "diff", http = 403 }
 identity = "bob"
 request = { method = "DELETE", path = "/source/home:alice:compat-errors/demo", headers = { Accept = "application/xml" } }
 expect = { status = 403, schema = "status.rng" }

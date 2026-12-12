@@ -45,6 +45,7 @@ body = { kind = "ignore" }
 [[steps]]
 kind = "http"
 name = "commit-target-base"
+pending = { refs = ["OBSR-148"], reason = "Source XML response shape differs", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-link/target/target-only.txt?comment=target%20base", body_file = "data/link/target-base.txt", headers = { "Content-Type" = "application/octet-stream" } }
 expect = { status = 200 }
@@ -54,6 +55,7 @@ capture = { base_srcmd5 = "/revision/srcmd5" }
 [[steps]]
 kind = "http"
 name = "commit-link"
+pending = { refs = ["OBSR-148"], reason = "Source XML response shape differs", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-link/linked/_link?comment=link%20target", body = '<link package="target" baserev="{{base_srcmd5}}"/>', headers = { "Content-Type" = "application/xml" } }
 expect = { status = 200 }
@@ -62,6 +64,7 @@ body = { kind = "xml", mask = ["/revision/time"] }
 [[steps]]
 kind = "http"
 name = "list-unexpanded"
+pending = { refs = ["OBSR-147", "OBSR-148"], reason = "Missing linkinfo lsrcmd5", only = "checksum-mismatch", http = 200 }
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-link/linked" }
 expect = { status = 200, oracle_schema = "compat/oracle-link-directory.rng" }
@@ -72,6 +75,7 @@ body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/direct
 [[steps]]
 kind = "http"
 name = "advance-target"
+pending = { refs = ["OBSR-148"], reason = "Source XML response shape differs", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-link/target/target-only.txt?comment=advance%20target", body_file = "data/link/target-head.txt", headers = { "Content-Type" = "application/octet-stream" } }
 expect = { status = 200 }
@@ -80,6 +84,7 @@ body = { kind = "xml", mask = ["/revision/time"] }
 [[steps]]
 kind = "http"
 name = "list-expanded"
+pending = { refs = ["OBSR-148"], reason = "Source XML media type differs", only = "diff", http = 200 }
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-link/linked?expand=1" }
 expect = { status = 200, oracle_schema = "compat/oracle-link-directory.rng" }
@@ -88,6 +93,7 @@ body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/direct
 [[steps]]
 kind = "http"
 name = "list-base"
+pending = { refs = ["OBSR-147", "OBSR-148"], reason = "Base revision vrev differs", only = "diff", http = 200 }
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-link/linked?expand=1&linkrev=base" }
 expect = { status = 200, oracle_schema = "compat/oracle-link-directory.rng" }
@@ -96,6 +102,7 @@ body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/direct
 [[steps]]
 kind = "http"
 name = "commit-overlay"
+pending = { refs = ["OBSR-148"], reason = "Source XML response shape differs", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-link/linked/shared.txt?comment=override%20shared%20file", body_file = "data/link/shared-local.txt", headers = { "Content-Type" = "application/octet-stream" } }
 expect = { status = 200 }
@@ -104,6 +111,7 @@ body = { kind = "xml", mask = ["/revision/time"] }
 [[steps]]
 kind = "http"
 name = "list-overlay"
+pending = { refs = ["OBSR-148"], reason = "Source XML media type differs", only = "diff", http = 200 }
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-link/linked?expand=1" }
 expect = { status = 200, oracle_schema = "compat/oracle-link-directory.rng" }
@@ -120,6 +128,7 @@ body = { kind = "bytes" }
 [[steps]]
 kind = "http"
 name = "link-history"
+pending = { refs = ["OBSR-148"], reason = "Source XML media type differs", only = "diff", http = 200 }
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-link/linked/_history" }
 expect = { status = 200 }
@@ -128,6 +137,7 @@ body = { kind = "xml", mask = ["/revisionlist/revision/time"] }
 [[steps]]
 kind = "http"
 name = "delete-target"
+pending = { refs = ["OBSR-148"], reason = "Source XML response shape differs", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:compat-link/target?force=1" }
 expect = { status = 200 }
@@ -136,6 +146,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "list-broken-link"
+pending = { refs = ["OBSR-147"], reason = "Missing broken-link directory and checksums", only = "checksum-mismatch", http = 404 }
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-link/linked" }
 expect = { status = 200, oracle_schema = "compat/oracle-link-directory.rng" }

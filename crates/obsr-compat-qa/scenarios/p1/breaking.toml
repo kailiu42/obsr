@@ -20,6 +20,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "create"
+pending = { refs = ["OBSR-150"], reason = "Profile writes return not_found instead of an IdP rejection", only = "diff", http = 404 }
 identity = "admin"
 request = { method = "PUT", path = "/person/compat-disposable", headers = { Accept = "application/xml", Content-Type = "application/xml" }, body = "<person><login>compat-disposable</login><email>compat-disposable@example.test</email><realname>Fixture</realname><state>confirmed</state></person>" }
 expect = { status = 200 }
@@ -28,6 +29,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "profile"
+pending = { refs = ["OBSR-150"], reason = "Profile writes return not_found instead of an IdP rejection", only = "diff", http = 404 }
 identity = "admin"
 request = { method = "PUT", path = "/person/compat-disposable", headers = { Accept = "application/xml", Content-Type = "application/xml" }, body = "<person><login>compat-disposable</login><email>compat-disposable@example.test</email><realname>Updated Fixture</realname><state>confirmed</state></person>" }
 expect = { status = 200 }
@@ -84,15 +86,16 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "workers"
+pending = { refs = ["OBSR-142"], reason = "Worker inventory and partition daemon reporting differ", only = "diff", http = 200 }
 identity = "admin"
 request = { method = "GET", path = "/status/workerstatus", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
 expect = { status = 200 }
 body = { kind = "xml", mask = ["//idle/@workerid", "//daemon/@starttime", "//queue/@high", "//queue/@med", "//queue/@low", "//queue/@next"] }
-pending = { refs = ["OBSR-27"], reason = "Worker status API" }
 
 [[steps]]
 kind = "http"
 name = "configuration"
+pending = { refs = ["OBSR-150"], reason = "Project key policy and configuration element order differ", only = "diff", http = 200 }
 identity = "admin"
 request = { method = "GET", path = "/configuration", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
 expect = { status = 200 }

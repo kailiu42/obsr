@@ -29,6 +29,7 @@ body = { kind = "ignore" }
 [[steps]]
 kind = "http"
 name = "commit-spec"
+pending = { refs = ["OBSR-88", "OBSR-148"], reason = "Source version and XML response differ", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-commit-direct/demo/demo.spec?comment=add%20spec", body_file = "data/commit-direct/demo.spec", headers = { "Content-Type" = "application/octet-stream" } }
 expect = { status = 200 }
@@ -37,6 +38,7 @@ body = { kind = "xml", mask = ["/revision/time"] }
 [[steps]]
 kind = "http"
 name = "commit-file"
+pending = { refs = ["OBSR-88", "OBSR-148"], reason = "Source version and XML response differ", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-commit-direct/demo/notes.txt?comment=add%20notes", body_file = "data/commit-direct/notes.txt", headers = { "Content-Type" = "application/octet-stream" } }
 expect = { status = 200 }
@@ -46,6 +48,7 @@ capture = { notes_srcmd5 = "/revision/srcmd5" }
 [[steps]]
 kind = "http"
 name = "list-files"
+pending = { refs = ["OBSR-148"], reason = "Source XML media type differs", only = "diff", http = 200 }
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-commit-direct/demo" }
 expect = { status = 200 }
@@ -62,6 +65,7 @@ body = { kind = "bytes" }
 [[steps]]
 kind = "http"
 name = "delete-file"
+pending = { refs = ["OBSR-148"], reason = "Source XML response shape differs", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:compat-commit-direct/demo/notes.txt?comment=remove%20notes" }
 expect = { status = 200 }
@@ -70,6 +74,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "list-after-delete"
+pending = { refs = ["OBSR-148"], reason = "Source XML media type differs", only = "diff", http = 200 }
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-commit-direct/demo" }
 expect = { status = 200 }
@@ -78,6 +83,7 @@ body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
 [[steps]]
 kind = "http"
 name = "source-history"
+pending = { refs = ["OBSR-88", "OBSR-148"], reason = "Source version and XML response differ", only = "diff", http = 200 }
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-commit-direct/demo/_history" }
 expect = { status = 200 }

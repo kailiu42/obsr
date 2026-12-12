@@ -21,6 +21,7 @@ body = { kind = "ignore" }
 [[steps]]
 kind = "http"
 name = "create-package"
+pending = { refs = ["OBSR-148"], reason = "Source XML response shape differs", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-package-meta/demo/_meta?comment=create%20package", body_file = "data/package-meta/initial.xml", headers = { "Content-Type" = "application/xml" } }
 expect = { status = 200 }
@@ -37,6 +38,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "update-package"
+pending = { refs = ["OBSR-148"], reason = "Source XML response shape differs", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-package-meta/demo/_meta?comment=update%20package", body_file = "data/package-meta/updated.xml", headers = { "Content-Type" = "application/xml" } }
 expect = { status = 200 }
@@ -53,6 +55,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "meta-history"
+pending = { refs = ["OBSR-148"], reason = "Missing empty vrev and version in metadata history", only = "diff", http = 200 }
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-package-meta/demo/_history?meta=1" }
 expect = { status = 200, schema = "compat/source-metadata-history.rng" }
@@ -61,6 +64,7 @@ body = { kind = "xml", mask = ["/revisionlist/revision/time"] }
 [[steps]]
 kind = "http"
 name = "read-old-meta"
+pending = { refs = ["OBSR-148"], reason = "Source XML media type differs", only = "diff", http = 200 }
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-package-meta/demo/_meta?rev=1" }
 expect = { status = 200 }

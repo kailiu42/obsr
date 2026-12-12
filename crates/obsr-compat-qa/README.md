@@ -91,8 +91,11 @@ For bodyless HEAD requests use `until = [{ selector = "/response/@status", equal
 
 `pending = { refs = ["OBSR-27"], reason = "Build API" }` marks a scenario
 or individual comparison awaiting a tracked implementation. Candidate failures
-are reported as pending, not waived on the oracle. Remove the marker when the
-report warns that the comparison passes. Offline checks require a recording
+are reported as pending, not waived on the oracle. For a reproduced defect,
+set `only` and `http` to its observed verdict and response status, e.g.
+`only = "diff", http = 200`. A new checksum mismatch, invalid schema,
+execution error or different HTTP status then still fails the run. Remove
+the marker when the report warns that the comparison passes. Offline checks require a recording
 unless a scenario explicitly declares `unrecorded = "reason"`.
 
 - Status and `Content-Type` media type are always compared. Other response
@@ -182,8 +185,29 @@ recordings, reports, and oracle logs. To refresh the baseline, review the raw
 responses and the report from a successful oracle run before replacing
 the corresponding directory under `recordings/upstream/`.
 
-The OBSR job replays the same committed baseline. To enable it, configure the Actions variable
-`OBSR_COMPAT_OBSR_URL` with a test API URL reachable from the runner, and
+The OBSR job replays the same baseline against an isolated kind deployment by
+default. It builds `admin`, `backend` and `api`, starts the x86_64 scheduler
+and storage shards, and obtains short-lived tokens from the development realm.
+No long-lived repository credentials are required. To reproduce on an unused
+development host with [kind prerequisites](../../deploy/kind/README.md) and
+[images](../../deploy/container/README.md) tagged `smoke`:
+
+```sh
+cargo build --locked -p obsr-compat-qa
+(
+  set -e
+  crates/obsr-compat-qa/scripts/kind-replay.sh up
+  trap 'crates/obsr-compat-qa/scripts/kind-replay.sh down' EXIT
+  crates/obsr-compat-qa/scripts/kind-replay.sh deploy smoke
+  crates/obsr-compat-qa/scripts/kind-replay.sh replay
+)
+```
+
+Use only a fresh `obsr-dev` cluster. The QA copy of the realm supplies the
+missing `sub` and `preferred_username` mappers (OBSR-145). Authentication uses
+the regular authorization-code flow with PKCE. Teardown purges the cluster state.
+The report is in `target/compat/obsr-report/`. To use an external disposable
+test API instead, configure the Actions variable `OBSR_COMPAT_OBSR_URL` and
 the three Actions secrets `OBSR_COMPAT_OBSR_TOKEN`, `OBSR_COMPAT_OBSR_ALICE_TOKEN`
-and `OBSR_COMPAT_OBSR_BOB_TOKEN`. Without all four values, the job reports
-the skip and does not contact OBSR.
+and `OBSR_COMPAT_OBSR_BOB_TOKEN`. A configured URL with missing tokens fails
+the job rather than silently skipping the comparison.

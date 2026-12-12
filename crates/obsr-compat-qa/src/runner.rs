@@ -72,7 +72,7 @@ impl<'root> Harness<'root> {
                     })
                     .flatten();
                     if provenance.upstream.is_none() {
-                        report.apply_pending(&mut result, scenario, step);
+                        report.apply_pending(&mut result, scenario, step, response.status);
                     }
                     report.steps.push(result);
                     canonical
@@ -369,7 +369,7 @@ impl<'root> Harness<'root> {
                 Ok(())
             });
             if !right.oracle && valid_left {
-                report.apply_pending(&mut result, scenario, step);
+                report.apply_pending(&mut result, scenario, step, rhs.status);
             }
             report.steps.push(result);
         }
@@ -550,7 +550,7 @@ async fn live(
                 .and_then(|s| s.pending.as_ref())
                 .or(scenario.pending.as_ref())
         {
-            step.defer(pending);
+            step.defer(pending, None);
         }
         report.steps.push(step);
     }

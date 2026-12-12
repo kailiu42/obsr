@@ -1,7 +1,6 @@
 id = "p1/buildinfo"
 description = "Compare build dependency expansion from a fixed local RPM pool"
 tags = ["build", "stateful"]
-pending = { refs = ["OBSR-27", "OBSR-124"], reason = "OBSR has not implemented the build API and binary repository import" }
 
 [[setup]]
 kind = "http"
@@ -120,16 +119,18 @@ body = { kind = "ignore" }
 [[steps]]
 kind = "http"
 name = "repository-binaries"
+pending = { refs = ["OBSR-151", "OBSR-153"], reason = "Repository lists shortened RPM filenames", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-base/standard/x86_64/_repository" }
 expect = { status = 200 }
-# Wait for the last import to appear in the scheduler's scanned pool.
-until = [{ selector = "/binarylist/binary[@filename='compat-alt-b-1-1.noarch.rpm']/@filename", equals = "compat-alt-b-1-1.noarch.rpm" }]
+# Wait for the full pool. Filenames are part of the comparison, not readiness.
+until = [{ selector = "/binarylist/binary[7]", equals = "" }]
 body = { kind = "xml", mask = ["/binarylist/binary/@mtime"] }
 
 [[steps]]
 kind = "http"
 name = "resolved-buildinfo"
+pending = { refs = ["OBSR-141"], reason = "On-demand buildinfo endpoint returns unsupported", only = "checksum-mismatch", http = 400 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-buildinfo/standard/x86_64/resolved/_buildinfo" }
 expect = { status = 200 }
@@ -138,6 +139,7 @@ body = { kind = "xml", unordered = ["/buildinfo"] }
 [[steps]]
 kind = "http"
 name = "submitted-buildinfo"
+pending = { refs = ["OBSR-141"], reason = "On-demand buildinfo endpoint returns unsupported", only = "checksum-mismatch", http = 400 }
 identity = "alice"
 # The submitted recipe endpoint reports subpack names; GET reports source
 # checksums and release data from the stored revision instead.
@@ -148,6 +150,7 @@ body = { kind = "xml", unordered = ["/buildinfo"] }
 [[steps]]
 kind = "http"
 name = "unresolvable-buildinfo"
+pending = { refs = ["OBSR-141"], reason = "On-demand buildinfo endpoint returns unsupported", only = "checksum-mismatch", http = 400 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-buildinfo/standard/x86_64/unresolvable/_buildinfo" }
 expect = { status = 200 }

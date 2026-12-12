@@ -4,9 +4,9 @@ use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Status {
     Pass,
@@ -50,7 +50,12 @@ pub(crate) struct MaskHits {
 }
 
 impl StepReport {
-    pub(crate) fn defer(&mut self, pending: &crate::scenario::Pending) {
+    pub(crate) fn defer(&mut self, pending: &crate::scenario::Pending, http: Option<u16>) {
+        if pending.only.is_some_and(|expected| self.status != expected)
+            || pending.http.is_some_and(|expected| http != Some(expected))
+        {
+            return;
+        }
         self.details.push(format!(
             "{}: {} ({})",
             self.status.label(),
@@ -86,10 +91,11 @@ impl Report {
         result: &mut StepReport,
         scenario: &crate::scenario::Scenario,
         step: &crate::scenario::Step,
+        http: u16,
     ) {
         if let Some(pending) = step.pending.as_ref().or(scenario.pending.as_ref()) {
             if !matches!(result.status, Status::Pass | Status::ExpectedDiff) {
-                result.defer(pending);
+                result.defer(pending, Some(http));
             } else if step.pending.is_some() {
                 self.warnings.push(format!(
                     "{}/{} passed: remove pending",
