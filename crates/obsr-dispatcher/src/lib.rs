@@ -23,7 +23,7 @@ pub mod testing;
 pub mod upload;
 mod wakeup;
 
-use std::sync::Arc;
+use std::{fmt::Display, sync::Arc};
 
 use obsr_config::components::{DispatcherConfig, DispatcherSettings};
 use obsr_db::{pool::Db, redis::Redis, wakeup::PgWakeupBus};
@@ -124,7 +124,47 @@ impl Gateway {
     }
 }
 
-// Database and transport errors may contain credentials or internal addresses.
-fn unavailable<E>(_: E) -> Status {
+// Pass only credential-safe errors here; dependency diagnostics stay server-side.
+fn unavailable<E: Display>(error: E) -> Status {
+    tracing::warn!(%error, "dispatcher dependency unavailable");
     Status::unavailable("dispatcher dependency unavailable")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io, str, sync::Mutex};
+
+    use tonic::Code;
+    use tracing::subscriber::with_default;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    use super::*;
+
+    struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl<'writer> MakeWriter<'writer> for BufferWriter {
+        type Writer = <Mutex<Vec<u8>> as MakeWriter<'writer>>::Writer;
+
+        fn make_writer(&'writer self) -> Self::Writer {
+            self.0.make_writer()
+        }
+    }
+
+    #[test]
+    fn dependency_error_is_logged_but_not_sent_to_the_worker() {
+        const DETAIL: &str = "dependency-specific failure";
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(BufferWriter(Arc::clone(&output)))
+            .finish();
+
+        let status = with_default(subscriber, || unavailable(io::Error::other(DETAIL)));
+
+        assert_eq!(status.code(), Code::Unavailable);
+        assert_eq!(status.message(), "dispatcher dependency unavailable");
+        let output = output.lock().expect("log buffer lock not poisoned");
+        let output = str::from_utf8(&output).expect("logs are UTF-8");
+        assert!(output.contains(DETAIL), "missing error detail: {output:?}");
+    }
 }

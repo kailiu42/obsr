@@ -105,13 +105,23 @@ means it had already been accepted (not replaced), and `MISMATCH` identifies
 files that did not match staging in `mismatched`. `MISMATCH` does not commit a
 result. Digest strings use lowercase hex.
 
-| gRPC status | Meaning |
-| --- | --- |
-| `UNAUTHENTICATED` | Missing or invalid OIDC access token. |
-| `PERMISSION_DENIED` | Missing, invalid, or mismatched job capability. |
-| `FAILED_PRECONDITION` | Attempt or lease was superseded; discard the old assignment. |
-| `INVALID_ARGUMENT` | Malformed or invalid request. |
-| `UNAVAILABLE` | Transient failure; retry using the operation's offset or idempotency semantics. |
+| Job RPC status | Meaning | Worker handling |
+| --- | --- | --- |
+| `UNAUTHENTICATED` | The OIDC bearer or job capability is missing, invalid, or expired, including a capability that expires during `StreamLog`. | Retry with current credentials. |
+| `PERMISSION_DENIED` | The caller lacks the worker role, the capability does not cover the requested job and attempt, or the worker named by the capability is not registered to the authenticated subject. | Treat the assignment as fenced. |
+| `FAILED_PRECONDITION` | The job attempt is no longer current, a live RPC has no matching active lease, or `CommitResult` has a mismatched lease or a fenced or conflicting result. | Treat the assignment as fenced. |
+| `INVALID_ARGUMENT` | The log stream is empty, changes job or attempt, or overflows its end offset; or the result manifest or outcome is invalid. | Classify as a `FAILED` outcome. |
+| `NOT_FOUND` | `ResolveInputs` could not find the scheduled source revision or an indexed dependency. The scheduled buildinfo cannot be built. | Upload the log and submit `FAILED`, not `BADHOST`. |
+| `RESOURCE_EXHAUSTED` | A `StreamLog` chunk exceeds 1 MiB. | Classify as a `FAILED` outcome. |
+| `INTERNAL` | The dispatcher encountered invalid buildinfo or an out-of-range capability timestamp. | Classify as a `FAILED` outcome. |
+| `UNAVAILABLE` | A dispatcher dependency is unavailable, including the identity provider. | Retry using the RPC's offset or idempotency semantics. |
+
+If the local lease generation changed while an RPC was in flight, retry a
+failed call with the current lease and credentials instead of treating the
+old error as final. The worker also retries `DEADLINE_EXCEEDED`, `UNKNOWN`,
+and `CANCELLED`. The `FAILED` classification does not itself commit a
+result: a non-fencing live-log error does not determine the build outcome,
+and a failed staging or commit RPC can leave the result uncommitted.
 
 ## Authentication and fencing
 
@@ -125,18 +135,30 @@ capability in `obsr-capability` metadata
 (`obsr_proto::capability::CAPABILITY_METADATA_KEY`).
 
 Validate the capability against the authenticated worker and request job and
-attempt. The capability's lease is the caller's claimed generation;
-`CommitResult.lease_id` must also match it. A valid signed capability proves
-scope and the claimed tuple, **not** that the tuple is still current. Use
-authoritative lease state for fencing on every dispatcher replica. Applying
-an ownership-sensitive effect, especially accepting a result, must be
-conditional on the current `(job_id, attempt, lease_id)`; a stale lease cannot
-win a race between validation and acceptance.
+attempt. A valid signed capability proves scope and the claimed tuple,
+**not** that the tuple is still current. Use authoritative lease state for
+fencing on every dispatcher replica:
+
+- `ResolveInputs`, `BeginUpload`, and the opening of `StreamLog` require the
+  current attempt to be dispatched or building, with a lease generation
+  matching the capability. A cancellation request does not by itself end
+  this lease; `KILL` and `BADHOST` still allow `BeginUpload` to stage the log.
+- `StreamLog` checks lease state at stream start, not on every chunk. Before
+  accepting each chunk, it checks capability expiry with the same clock-skew
+  tolerance as initial verification. If the capability has expired, the
+  dispatcher returns `UNAUTHENTICATED` without appending that chunk. Retry
+  with a fresh capability from the last acknowledged offset.
+- `CommitResult` requires the current attempt and a request lease matching
+  the capability, but does not require an active lease at the dispatcher.
+  Repostore atomically fences acceptance against the current attempt and
+  lease, and can recognize an identical retry after the lease has ended.
 
 HTTP uploads are scoped to `incoming/<job>/<attempt>/`, not a separate
 directory per lease generation. Staging a file never makes it a result.
-A token may remain valid for its scoped reads and staging after cancellation
-or lease replacement, until its time window closes. Repostore must keep
+Storage HTTP checks the capability's scope and time window, not the live
+lease. A token may still authorize scoped reads and staging after
+cancellation, lease replacement, or requeue, until its time window closes.
+Repostore must keep
 staging isolated from accepted results and ensure verified bytes cannot be
 changed by a concurrent or late PATCH before promotion. Only the fenced
 commit can make them authoritative. Storage services enforce staging quotas

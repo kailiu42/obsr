@@ -25,7 +25,8 @@ pub trait Authenticator: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns a gRPC authentication or authorization failure for rejected callers.
+    /// Returns a gRPC authentication or authorization failure for rejected callers,
+    /// or `UNAVAILABLE` if the identity provider cannot verify the credential.
     async fn authenticate(&self, metadata: &MetadataMap) -> Result<Identity, Status>;
 }
 
@@ -84,7 +85,14 @@ impl Authenticator for Oidc {
         let raw = metadata_value(metadata, "authorization")
             .and_then(bearer)
             .ok_or_else(rejected)?;
-        let token = self.verifier.verify(raw).await.map_err(|_| rejected())?;
+        let token = self.verifier.verify(raw).await.map_err(|error| {
+            if error.is_unavailable() {
+                tracing::warn!(error = %error, "worker bearer verification failed");
+                Status::unavailable("identity provider unavailable")
+            } else {
+                rejected()
+            }
+        })?;
         let expires_at = token
             .expires_at
             .and_then(|expiration| expiration.duration_since(UNIX_EPOCH).ok())
@@ -145,9 +153,7 @@ mod tests {
         matchers::{body_string_contains, method, path},
     };
 
-    #[tokio::test]
-    async fn oidc_requires_a_verified_bearer_with_a_worker_role_and_expiry() {
-        let server = MockServer::start().await;
+    async fn mock_oidc(server: &MockServer) -> Oidc {
         let issuer = format!("{}/realm/", server.uri());
         Mock::given(method("GET"))
             .and(path("/realm/.well-known/openid-configuration"))
@@ -157,7 +163,7 @@ mod tests {
                 "introspection_endpoint": format!("{}/introspect", server.uri()),
             })))
             .expect(1)
-            .mount(&server)
+            .mount(server)
             .await;
 
         let config: DispatcherConfig = serde_json::from_value(json!({
@@ -186,7 +192,13 @@ mod tests {
             },
         }))
         .expect("deserialize dispatcher fixture");
-        let oidc = Oidc::new(&config).await.expect("configure fake IdP");
+        Oidc::new(&config).await.expect("configure fake IdP")
+    }
+
+    #[tokio::test]
+    async fn oidc_requires_a_verified_bearer_with_a_worker_role_and_expiry() {
+        let server = MockServer::start().await;
+        let oidc = mock_oidc(&server).await;
         let mut metadata = MetadataMap::new();
         let error = oidc
             .authenticate(&metadata)
@@ -273,5 +285,30 @@ mod tests {
             .await
             .expect_err("ambiguous bearer");
         assert_eq!(error.code(), Code::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn oidc_reports_an_introspection_outage_as_unavailable() {
+        let server = MockServer::start().await;
+        let oidc = mock_oidc(&server).await;
+        Mock::given(method("POST"))
+            .and(path("/introspect"))
+            .and(body_string_contains("token=outage-fixture"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut metadata = MetadataMap::new();
+        metadata.insert(
+            "authorization",
+            MetadataValue::from_static("Bearer outage-fixture"),
+        );
+        let error = oidc
+            .authenticate(&metadata)
+            .await
+            .expect_err("fail closed during an introspection outage");
+        assert_eq!(error.code(), Code::Unavailable);
+        assert_eq!(error.message(), "identity provider unavailable");
     }
 }

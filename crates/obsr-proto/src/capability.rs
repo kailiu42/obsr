@@ -283,10 +283,11 @@ impl CapabilityKeyring {
         if claims.issued_at.saturating_sub(now) > CLOCK_SKEW_SECONDS {
             return Err(VerifyError::NotYetValid);
         }
-        if now.saturating_sub(claims.not_after) > CLOCK_SKEW_SECONDS {
+        let capability = VerifiedCapability { claims };
+        if capability.is_expired(now) {
             return Err(VerifyError::Expired);
         }
-        Ok(VerifiedCapability { claims })
+        Ok(capability)
     }
 }
 
@@ -315,6 +316,12 @@ pub struct VerifiedCapability {
 }
 
 impl VerifiedCapability {
+    /// Checks expiry at Unix time `now` in seconds, including verifier clock skew.
+    #[must_use]
+    pub fn is_expired(&self, now: u64) -> bool {
+        now.saturating_sub(self.not_after()) > CLOCK_SKEW_SECONDS
+    }
+
     /// Signed expiry in Unix seconds, without verifier clock-skew tolerance.
     #[must_use]
     pub fn not_after(&self) -> u64 {

@@ -236,6 +236,7 @@ fn authenticates_before_decoding_and_requires_canonical_claims() {
 fn skew_window_is_inclusive_without_wrapping_at_time_limits() {
     let signer = signer();
     let keyring = keyring();
+    let verified = keyring.verify(TOKEN, NOW).expect("valid at issuance");
     for (time, expected) in [
         (NOW - 31, Some(VerifyError::NotYetValid)),
         (NOW - 30, None),
@@ -245,6 +246,11 @@ fn skew_window_is_inclusive_without_wrapping_at_time_limits() {
         (NOW + 91, Some(VerifyError::Expired)),
     ] {
         assert_eq!(keyring.verify(TOKEN, time).err(), expected, "time {time}");
+        assert_eq!(
+            verified.is_expired(time),
+            expected == Some(VerifyError::Expired),
+            "time {time}"
+        );
     }
 
     let mut edge = claims();

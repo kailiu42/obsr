@@ -1,3 +1,4 @@
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -15,6 +16,7 @@ use obsr_db::build::workers::{PgWorkers, WorkerAvailability, WorkerHello, Worker
 use obsr_db::build::{SchedulerEpoch, Target, resolve_target};
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::leader::LeaderElector;
+use obsr_db::redis::{Redis, RedisOptions};
 use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
 use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
 use obsr_db::storage::{
@@ -25,6 +27,7 @@ use obsr_model::types::{Attempt, BuildOutcome, FileName, JobId, MultibuildName, 
 use obsr_source::placement::PgShardCatalog;
 use obsr_storage_client::{ServiceToken, ShardRouter, StorageClient};
 use time::OffsetDateTime;
+use tokio::time::{sleep, timeout};
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -281,29 +284,33 @@ async fn body(download: Download) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn live_log_reads_byte_offsets_and_leaves_gaps_and_finished_jobs_to_the_caller() {
+async fn live_log_preserves_attempt_and_offsets_until_the_job_settles() {
     let shard = MockServer::start().await;
     let mut fixture = Fixture::start(&shard).await;
     let valkey = TestRedis::start().await;
+    let redis = valkey.redis();
     fixture.enqueue_jobs(&[&fixture.package]).await;
     let lease = fixture.claim_job("worker").await;
     let job = lease.job.id.to_string();
     for (offset, bytes) in [(0, b"abcd".as_slice()), (4, b"efgh"), (10, b"klm")] {
-        valkey
-            .redis()
+        redis
             .append_log(&job, lease.job.attempt.get(), offset, bytes)
             .await
             .expect("write live log chunk");
     }
-    assert!(
-        fixture
-            .backend
-            .live_log(&fixture.prpa, &fixture.package, 0, 4)
+
+    let assert_empty = async |backend: &Backend, start, limit| {
+        let log = backend
+            .live_log(&fixture.prpa, &fixture.package, start, limit)
             .await
-            .is_none(),
-        "an unconfigured live backend must let the caller try the archive"
-    );
-    fixture.backend = fixture.backend.with_redis(valkey.redis().clone());
+            .expect("query active attempt")
+            .expect("an active attempt must not fall back to the archive");
+        assert_eq!(log.job, lease.job);
+        assert_eq!(log.offset, start);
+        assert!(log.data.is_empty(), "read from {start} with limit {limit}");
+    };
+    assert_empty(&fixture.backend, 2, 4).await;
+    fixture.backend = fixture.backend.with_redis(redis.clone());
 
     for (start, limit, offset, bytes) in [
         (2, 4, 2, b"cdef".as_slice()),
@@ -315,28 +322,82 @@ async fn live_log_reads_byte_offsets_and_leaves_gaps_and_finished_jobs_to_the_ca
             .backend
             .live_log(&fixture.prpa, &fixture.package, start, limit)
             .await
+            .expect("query active attempt")
             .expect("read available bytes from active attempt");
         assert_eq!(log.job, lease.job);
         assert_eq!(log.offset, offset, "read starting at {start}");
         assert_eq!(log.data, bytes, "read starting at {start}");
     }
-    assert!(
-        fixture
-            .backend
-            .live_log(&fixture.prpa, &fixture.package, 13, 4)
-            .await
-            .is_none(),
-        "the exact end offset does not select any bytes"
-    );
+    assert_empty(&fixture.backend, 13, 4).await;
+    assert_empty(&fixture.backend, 2, 0).await;
 
+    // Keep the port reserved without answering any Valkey commands.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve unresponsive address");
+    let address = listener.local_addr().expect("bound listener address");
+    let unavailable = Redis::new(
+        format!("redis://{address}/").as_str(),
+        RedisOptions {
+            command_timeout: Duration::from_millis(50),
+            ..RedisOptions::default()
+        },
+    )
+    .expect("configure unresponsive live log client");
+    let offline_backend = fixture.backend.clone().with_redis(unavailable);
+    assert_empty(&offline_backend, 2, 4).await;
+    drop(listener);
+
+    let expiring = Redis::new(
+        valkey.url(),
+        RedisOptions {
+            key_prefix: valkey.key_prefix().to_owned(),
+            log_ttl: Duration::from_millis(1),
+            ..RedisOptions::default()
+        },
+    )
+    .expect("configure short live log retention");
+    assert!(
+        expiring
+            .finish_log(&job, lease.job.attempt.get())
+            .await
+            .expect("set live log expiration")
+    );
+    timeout(Duration::from_secs(2), async {
+        while redis
+            .log_end(&job, lease.job.attempt.get())
+            .await
+            .expect("check whether the live stream expired")
+            .is_some()
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("live stream expires");
+    assert_empty(&fixture.backend, 2, 4).await;
+
+    redis
+        .append_log(&job, lease.job.attempt.get(), 0, b"retained")
+        .await
+        .expect("restore bytes before settlement");
     fixture.settle_job(lease).await;
     assert!(
         fixture
             .backend
             .live_log(&fixture.prpa, &fixture.package, 0, 4)
             .await
+            .expect("query settled attempt")
             .is_none(),
         "a retained stream for a committed attempt is not a live log"
+    );
+
+    fixture.db.db().pool().close().await;
+    assert!(
+        fixture
+            .backend
+            .live_log(&fixture.prpa, &fixture.package, 0, 0)
+            .await
+            .is_err(),
+        "a closed PostgreSQL pool must not allow an archive fallback"
     );
     valkey.close().await;
     fixture.db.close().await;

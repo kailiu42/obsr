@@ -12,9 +12,10 @@ impl Gateway {
         metadata: &MetadataMap,
         job: u64,
         attempt: u32,
+        usage: capability::Use,
     ) -> Result<capability::Authorized, Status> {
         let identity = self.0.auth.authenticate(metadata).await?;
-        capability::authorize(self, &identity, metadata, job, attempt).await
+        capability::authorize(self, &identity, metadata, job, attempt, usage).await
     }
 }
 
@@ -51,7 +52,12 @@ impl WorkerGateway for Gateway {
     ) -> Result<Response<v1::ResolveInputsResponse>, Status> {
         let req = request.get_ref();
         let grant = self
-            .authorize(request.metadata(), req.job_id, req.attempt)
+            .authorize(
+                request.metadata(),
+                req.job_id,
+                req.attempt,
+                capability::Use::Live,
+            )
             .await?;
         inputs::resolve(self, &grant).await.map(Response::new)
     }
@@ -62,7 +68,12 @@ impl WorkerGateway for Gateway {
     ) -> Result<Response<v1::BeginUploadResponse>, Status> {
         let req = request.get_ref();
         let grant = self
-            .authorize(request.metadata(), req.job_id, req.attempt)
+            .authorize(
+                request.metadata(),
+                req.job_id,
+                req.attempt,
+                capability::Use::Live,
+            )
             .await?;
         upload::begin(self, &grant, request.into_inner())
             .await
@@ -75,7 +86,12 @@ impl WorkerGateway for Gateway {
     ) -> Result<Response<v1::CommitResultResponse>, Status> {
         let req = request.get_ref();
         let grant = self
-            .authorize(request.metadata(), req.job_id, req.attempt)
+            .authorize(
+                request.metadata(),
+                req.job_id,
+                req.attempt,
+                capability::Use::Commit,
+            )
             .await?;
         upload::commit(self, &grant, request.into_inner())
             .await
