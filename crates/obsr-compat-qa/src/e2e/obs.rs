@@ -44,6 +44,23 @@ impl Run {
     }
 
     pub(super) async fn reset_projects(&self) -> Result<()> {
+        // The chart exposes the gateway but the instance setting lives in OBS.
+        // PUT only this setting; replay must still discover it through GET.
+        let root = self
+            .download_url
+            .as_str()
+            .trim_end_matches('/')
+            .replace('&', "&amp;");
+        let status = self
+            .request(Method::PUT, "/configuration")
+            .header("Content-Type", "application/xml")
+            .body(format!(
+                "<configuration><download_url>{root}</download_url></configuration>"
+            ))
+            .send()
+            .await?
+            .status();
+        ensure!(status.is_success(), "setting download_url: {status}");
         for project in ["obsr-e2e:hello", "obsr-e2e:base"] {
             let status = self
                 .request(Method::DELETE, &format!("/source/{project}?force=1"))

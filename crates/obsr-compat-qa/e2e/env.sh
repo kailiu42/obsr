@@ -16,11 +16,11 @@ fetch() {
     printf '%s  %s\n' "$hash" "$out" | sha256sum --check --status
 }
 
-tools() {
+tools() (
     local bin=$work/bin tmp
     mkdir -p "$bin"
     tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' RETURN
+    trap 'rm -rf "$tmp"' EXIT
     fetch https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 \
         aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d "$bin/kind"
     fetch https://dl.k8s.io/release/v1.36.0/bin/linux/amd64/kubectl \
@@ -36,11 +36,11 @@ tools() {
     local site
     site=$("$work/venv/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
     printf '%s\n' /usr/lib/python3/dist-packages >"$site/obsr-system-rpm.pth"
-}
+)
 
 images() {
     local target
-    for target in admin backend api worker; do
+    for target in admin backend api publisher worker; do
         "$engine" build -f "$repo/deploy/container/Containerfile" \
             --target "$target" -t "obsr-$target:smoke" "$repo"
     done
@@ -81,20 +81,20 @@ owned_cluster() {
 
 deploy() {
     owned_cluster || { printf '%s\n' 'Not an e2e-owned cluster.' >&2; return 1; }
-    "$kind_script" load-image obsr-admin:smoke obsr-backend:smoke obsr-api:smoke obsr-worker:smoke
+    "$kind_script" load-image obsr-admin:smoke obsr-backend:smoke obsr-api:smoke obsr-publisher:smoke obsr-worker:smoke
     "$kind_script" deploy -f "$repo/deploy/kind/values-storage.yaml" -f "$here/values-e2e.yaml" \
         --set-string global.image.registry= \
         --set-string migrations.image.tag=smoke --set-string api.image.tag=smoke \
         --set-string dispatcher.image.tag=smoke --set-string scheduler.image.tag=smoke \
+        --set-string signer.image.tag=smoke --set-string publisher.image.tag=smoke \
         --set-string srcstore.image.tag=smoke --set-string repostore.image.tag=smoke \
         --set-string "srcstore.shards[0].externalOrigin=https://storage.$domain:8443" \
         --set-string "repostore.shards[0].externalOrigin=https://storage.$domain:8443"
     "$kind_script" deploy-worker --set-string global.image.registry= --set-string worker.image.tag=smoke
-    local resource
     export KUBECONFIG=$state/kubeconfig
-    for resource in deployment/obsr-api deployment/obsr-dispatcher statefulset/obsr-srcstore-main statefulset/obsr-repostore-main; do
-        kubectl -n obsr rollout status "$resource" --timeout=300s
-    done
+    kubectl -n obsr rollout status statefulset --timeout=300s
+    kubectl -n obsr rollout status deployment --timeout=300s
+    kubectl -n obsr-workers rollout status daemonset/obsr-worker --timeout=300s
 }
 
 collect() {
