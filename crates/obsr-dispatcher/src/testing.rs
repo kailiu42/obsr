@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,7 +31,7 @@ use obsr_proto::worker::v1::{
 use obsr_storage_client::ShardId;
 use obsr_storage_client::v1::{CommitRequest, CommitResponse};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -232,6 +233,149 @@ pub async fn gateway(
 /// Drops cancel notifications on a fixture without changing the database or heartbeat path.
 pub fn suppress_cancel_hints(gateway: &Gateway) {
     gateway.0.claims.suppress_cancel_hints();
+}
+
+/// Returns the gates and counters for this replica's claim coordinators.
+pub fn lane_hooks(gateway: &Gateway) -> &LaneHooks {
+    &gateway.0.claims.test_hooks
+}
+
+/// Coordinates a single test driver with the replica's claim lanes.
+#[derive(Debug, Default)]
+pub struct LaneHooks {
+    before_batch: Gate,
+    after_claim: Gate,
+    requests: AtomicUsize,
+    batches: AtomicUsize,
+    scans: AtomicUsize,
+    claimability_checks: AtomicUsize,
+    changed: Notify,
+}
+
+impl LaneHooks {
+    /// Stops the next batch before collecting the other pending requests.
+    ///
+    /// # Panics
+    /// Panics if a gate is already armed at this point.
+    pub fn hold_next_batch(&self) -> LaneHold {
+        self.before_batch.arm()
+    }
+
+    /// Stops the next successful claim after commit but before replying to the session.
+    ///
+    /// # Panics
+    /// Panics if a gate is already armed at this point.
+    pub fn hold_next_claim(&self) -> LaneHold {
+        self.after_claim.arm()
+    }
+
+    /// Waits until the sessions have enqueued at least this many lane requests.
+    pub async fn wait_for_requests(&self, count: usize) {
+        self.wait_for(&self.requests, count).await;
+    }
+
+    /// Waits until the lanes have answered at least this many batches.
+    pub async fn wait_for_batches(&self, count: usize) {
+        self.wait_for(&self.batches, count).await;
+    }
+
+    /// Returns the counts of claim scans and claimability checks, respectively.
+    pub fn scan_counts(&self) -> (usize, usize) {
+        (
+            self.scans.load(Ordering::Relaxed),
+            self.claimability_checks.load(Ordering::Relaxed),
+        )
+    }
+
+    async fn wait_for(&self, counter: &AtomicUsize, count: usize) {
+        while counter.load(Ordering::Acquire) < count {
+            self.changed.notified().await;
+        }
+    }
+
+    pub(crate) async fn before_batch(&self) {
+        self.before_batch.hit().await;
+    }
+
+    pub(crate) async fn after_claim(&self) {
+        self.after_claim.hit().await;
+    }
+
+    pub(crate) fn record_request(&self) {
+        self.requests.fetch_add(1, Ordering::Release);
+        self.changed.notify_one();
+    }
+
+    pub(crate) fn record_batch(&self) {
+        self.batches.fetch_add(1, Ordering::Release);
+        self.changed.notify_one();
+    }
+
+    pub(crate) fn record_scan(&self) {
+        self.scans.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_has_claimable(&self) {
+        self.claimability_checks.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, Default)]
+struct Gate(Mutex<Option<GateWait>>);
+
+#[derive(Debug)]
+struct GateWait {
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+impl Gate {
+    fn arm(&self) -> LaneHold {
+        let (entered, wait) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        let mut gate = self.0.lock().expect("claim lane gate poisoned");
+        assert!(gate.is_none(), "claim lane gate already armed");
+        *gate = Some(GateWait {
+            entered,
+            release: resume,
+        });
+        LaneHold {
+            entered: wait,
+            release,
+        }
+    }
+
+    async fn hit(&self) {
+        let gate = self.0.lock().expect("claim lane gate poisoned").take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
+        }
+    }
+}
+
+/// Holds a lane at one test barrier. Dropping it also unblocks the lane on failure.
+#[derive(Debug)]
+pub struct LaneHold {
+    entered: oneshot::Receiver<()>,
+    release: oneshot::Sender<()>,
+}
+
+impl LaneHold {
+    /// Waits until the lane has reached the barrier.
+    ///
+    /// # Panics
+    /// Panics if the gateway drops the barrier before reaching it.
+    pub async fn entered(&mut self) {
+        (&mut self.entered)
+            .await
+            .expect("claim lane discarded its test gate");
+    }
+
+    /// Unblocks the lane.
+    pub fn release(self) {
+        let _ = self.release.send(());
+    }
 }
 
 /// Uses default dispatcher settings and the built-in test capability keys.
@@ -460,10 +604,23 @@ impl JobFixture {
 
     /// Enqueues a job with valid minimal buildinfo and no worker constraints.
     pub async fn enqueue(&self, package: &str, sign: bool) -> anyhow::Result<JobId> {
-        let package: MultibuildName = package.parse()?;
         let buildinfo = format!(
             r#"<buildinfo project="{PROJECT}" repository="{REPOSITORY}" package="{package}"><arch>{ARCH}</arch><srcmd5>{SRCMD5}</srcmd5></buildinfo>"#
         );
+        self.enqueue_with_buildinfo(package, sign, &buildinfo).await
+    }
+
+    /// Enqueues scheduler-supplied buildinfo without checking its worker grants.
+    ///
+    /// # Errors
+    /// Returns an error if the package name is invalid or scheduling fails.
+    pub async fn enqueue_with_buildinfo(
+        &self,
+        package: &str,
+        sign: bool,
+        buildinfo: &str,
+    ) -> anyhow::Result<JobId> {
+        let package: MultibuildName = package.parse()?;
         let mut tx = self.db.pool().begin().await?;
         let id = PgBuildJobs
             .create(
@@ -481,7 +638,7 @@ impl JobFixture {
                     versrel: "1-1",
                     bcnt: 1,
                     reason: None,
-                    buildinfo: &buildinfo,
+                    buildinfo,
                     constraints: None,
                     sign,
                     dispatch_score: 0.0,

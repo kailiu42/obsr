@@ -45,9 +45,14 @@ and dependency lists can make an assignment several MiB.
    processors, jobs, memory/swap/disk in bytes, native-only), sandbox, host
    labels, Linux version/flavor, worker version, revision, and slot count. When
    reconnecting, it lists outstanding `(job_id, attempt, lease_id)` tuples in
-   `resume`. A successful handshake returns `Welcome` with the session ID,
-   selected revision, and heartbeat interval in seconds. `UpgradeRequired`
-   gives a minimum worker version and reason if an upgrade is required.
+   `resume`. If `resume` has more entries than `slots`, the dispatcher rejects
+   `Hello` with `INVALID_ARGUMENT`. For each job, only the entry with the highest
+   attempt and, within that attempt, the highest lease ID is considered for
+   resume. The dispatcher discards older attempts and ignores duplicate entries
+   for the same attempt. A successful handshake returns `Welcome` with the
+   session ID, selected revision, and heartbeat interval in seconds.
+   `UpgradeRequired` gives a minimum worker version and reason if an upgrade
+   is required.
 2. **Advertise capacity.** An active worker sends `Ready` with its free slots;
    the dispatcher assigns work in response to available capacity. `Heartbeat`
    reports each slot as idle or busy and identifies its job and attempt if

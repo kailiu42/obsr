@@ -7,6 +7,7 @@ mod cancel;
 mod credit;
 mod reap;
 mod renewal;
+pub(crate) mod resume;
 mod token;
 
 pub use assignment::{Event, PHASE_TRANSITIONS, Phase, db_edges};

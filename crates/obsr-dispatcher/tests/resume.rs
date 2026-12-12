@@ -2,10 +2,13 @@
 
 mod common;
 
-use common::{DEADLINE, Fixture, assign, commit, failed_result, reply, resume};
-use obsr_dispatcher::testing::{OTHER_WORKER_BEARER, WORKER_BEARER, hello, rpc_request};
+use common::{DEADLINE, Fixture, assign, commit, failed_result, heartbeat, reply, resume};
+use obsr_db::build::jobs::{BuildJobRepository, PgBuildJobs};
+use obsr_dispatcher::testing::{
+    FakeWorker, OTHER_WORKER_BEARER, WORKER_BEARER, hello, rpc_request,
+};
 use obsr_proto::worker::v1::session_response::Message;
-use obsr_proto::worker::v1::{CancelMode, CommitResultRequest, CommitResultStatus};
+use obsr_proto::worker::v1::{CancelMode, CommitResultRequest, CommitResultStatus, ResumeJob};
 use tokio::time::timeout;
 use tonic::Code;
 
@@ -85,5 +88,99 @@ async fn only_the_owner_can_resume_and_old_session_and_lease_are_fenced() {
     );
 
     drop((successor, first, a, b));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn duplicate_entries_resume_only_the_newest_lease_for_an_attempt() {
+    let fixture = Fixture::start().await;
+    let replica = fixture.replica(None).await;
+    fixture.enqueue("recoverable").await;
+    let mut first = replica.worker("original", 1).await;
+    let original = assign(&mut first).await;
+
+    let mut reconnect = hello("original", 1);
+    reconnect.resume.push(resume(&original));
+    let (mut second, _) = replica.connect(WORKER_BEARER, reconnect).await;
+    let Message::LeaseRenewed(current) = reply(&mut second).await else {
+        panic!("the first reconnection must rotate the lease");
+    };
+
+    let mut reconnect = hello("original", 3);
+    reconnect.resume.push(resume(&original));
+    reconnect.resume.resize(
+        3,
+        ResumeJob {
+            lease_id: current.lease_id,
+            ..resume(&original)
+        },
+    );
+    let (mut third, _) = replica.connect(WORKER_BEARER, reconnect).await;
+    let Message::LeaseRenewed(renewed) = reply(&mut third).await else {
+        panic!("the old generation must not produce a cancellation for the live attempt");
+    };
+    assert_eq!(
+        (renewed.job_id, renewed.attempt),
+        (original.job_id, original.attempt)
+    );
+    assert_ne!(renewed.lease_id, current.lease_id);
+
+    // A new assignment follows all resume replies, without relying on a silence timeout.
+    fixture.enqueue("after-resume").await;
+    let next = assign(&mut third).await;
+    assert_ne!(next.job_id, original.job_id);
+
+    drop((first, second, third, replica));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn resume_entries_over_slots_are_rejected_without_rotating_the_lease() {
+    let fixture = Fixture::start().await;
+    let replica = fixture.replica(None).await;
+    let job = fixture.enqueue("recoverable").await;
+    let mut first = replica.worker("original", 1).await;
+    let original = assign(&mut first).await;
+
+    let mut reconnect = hello("original", 1);
+    reconnect.resume = vec![resume(&original), resume(&original)];
+    let rejected = timeout(DEADLINE, async {
+        let mut worker = FakeWorker::connect(&mut replica.rpc(), WORKER_BEARER, reconnect).await?;
+        worker.recv().await
+    })
+    .await
+    .expect("gateway rejects oversized resume promptly")
+    .expect_err("an oversized resume must fail before Welcome");
+    assert_eq!(rejected.code(), Code::InvalidArgument);
+
+    let inputs = {
+        let mut conn = fixture
+            .db()
+            .pool()
+            .acquire()
+            .await
+            .expect("acquire DB connection");
+        PgBuildJobs
+            .dispatch_inputs(&mut conn, job)
+            .await
+            .expect("read durable assignment")
+            .expect("original job still exists")
+    };
+    assert_eq!(
+        inputs.lease_id.map(|lease| lease.get()),
+        Some(original.lease_id)
+    );
+
+    fixture.advance_to_renewal(&original);
+    first
+        .send(heartbeat(&original))
+        .await
+        .expect("send heartbeat");
+    let Message::LeaseRenewed(renewed) = reply(&mut first).await else {
+        panic!("rejecting a Hello must not supersede the original session");
+    };
+    assert_eq!(renewed.lease_id, original.lease_id);
+
+    drop((first, replica));
     fixture.close().await;
 }

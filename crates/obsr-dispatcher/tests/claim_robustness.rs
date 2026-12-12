@@ -1,0 +1,448 @@
+#![cfg(feature = "testing")]
+
+mod common;
+
+use std::num::NonZeroU32;
+use std::time::Duration;
+
+use common::{DEADLINE, Fixture, assign, assigned, failed_result, heartbeat, reply, resume};
+use obsr_config::components::DispatcherSettings;
+use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, DispatchInputs, PgBuildJobs};
+use obsr_db::build::workers::{PgWorkers, WorkerAvailability, WorkerRepository};
+use obsr_db::pool::{Db, DbOptions};
+use obsr_dispatcher::Clock;
+use obsr_dispatcher::testing::{
+    FakeWorker, LaneHold, WORKER_BEARER, hello, lane_hooks, rpc_request, settings,
+};
+use obsr_model::types::JobId;
+use obsr_proto::worker::v1::session_request::Message as Request;
+use obsr_proto::worker::v1::session_response::Message as Reply;
+use obsr_proto::worker::v1::{
+    CommitResultRequest, CommitResultStatus, Heartbeat, JobFinished, JobOutcome, Ready,
+};
+use time::OffsetDateTime;
+use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tonic::Code;
+
+async fn ready(worker: &FakeWorker, free_slots: u32) {
+    worker
+        .send(Request::Ready(Ready { free_slots }))
+        .await
+        .expect("send worker credit");
+}
+
+async fn entered(gate: &mut LaneHold) {
+    timeout(DEADLINE, gate.entered())
+        .await
+        .expect("claim lane reached its gate");
+}
+
+async fn dispatch_inputs(fixture: &Fixture, id: JobId) -> DispatchInputs {
+    let mut conn = fixture
+        .db()
+        .pool()
+        .acquire()
+        .await
+        .expect("take an observer connection");
+    PgBuildJobs
+        .dispatch_inputs(&mut conn, id)
+        .await
+        .expect("read the durable claim")
+        .expect("the fixture job exists")
+}
+
+async fn limited_pool(fixture: &Fixture) -> Db {
+    let options = DbOptions::new(fixture.test.url())
+        .max_connections(NonZeroU32::new(2).expect("pool has two connections"))
+        .acquire_timeout(Duration::from_millis(200));
+    Db::connect(&options)
+        .await
+        .expect("connect the dispatcher pool")
+}
+
+fn short_lease_settings() -> DispatcherSettings {
+    let mut config = settings();
+    config.heartbeat_ttl = serde_json::from_str(r#""6s""#).expect("valid heartbeat TTL");
+    config.lease_duration = serde_json::from_str(r#""12s""#).expect("valid lease duration");
+    config
+}
+
+#[tokio::test]
+async fn committed_claim_survives_pause() {
+    let fixture = Fixture::start().await;
+    let replica = fixture.replica(None).await;
+    let mut worker = replica.worker("paused", 2).await;
+    fixture.enqueue("already-assigned").await;
+    let already_assigned = assign(&mut worker).await;
+
+    let id = fixture.enqueue("about-to-be-paused").await;
+    let mut gate = lane_hooks(&replica.gateway).hold_next_claim();
+    // Report both slots free; the earlier pending assignment reserves one credit.
+    ready(&worker, 2).await;
+    entered(&mut gate).await;
+    let committed = dispatch_inputs(&fixture, id).await;
+    assert_eq!(committed.state, BuildJobState::Dispatched);
+    let lease = committed.lease_id.expect("the claim has committed a lease");
+
+    ready(&worker, 0).await;
+    // A renewal of the earlier assignment acknowledges the heartbeat sent
+    // after Ready(0) on the ordered stream, without opening the claim gate.
+    fixture.advance_to_renewal(&already_assigned);
+    worker
+        .send(heartbeat(&already_assigned))
+        .await
+        .expect("send a barrier heartbeat");
+    let Reply::LeaseRenewed(renewal) = reply(&mut worker).await else {
+        panic!("the earlier assignment should renew while new credit is zero");
+    };
+    assert_eq!(renewal.job_id, already_assigned.job_id);
+
+    gate.release();
+    let assignment = assigned(&mut worker).await;
+    assert_eq!(assignment.job_id, id.get().cast_unsigned());
+    assert_eq!(assignment.attempt, 1);
+    assert_eq!(assignment.lease_id, lease.get());
+
+    drop((worker, replica));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn committed_claim_at_cutoff_is_assigned_and_resumable() {
+    let fixture = Fixture::start().await;
+    let id = fixture.enqueue("cutoff").await;
+    let mut config = short_lease_settings();
+    config.max_connection_age = serde_json::from_str(r#""3s""#).expect("valid connection age");
+    let replica = fixture.replica_with(fixture.db().clone(), config).await;
+    let mut gate = lane_hooks(&replica.gateway).hold_next_claim();
+    let mut worker = replica.worker("at-cutoff", 1).await;
+    let after_cutoff = Instant::now() + Duration::from_millis(1600);
+    ready(&worker, 1).await;
+    entered(&mut gate).await;
+    let committed = dispatch_inputs(&fixture, id).await;
+    let lease = committed.lease_id.expect("claim committed before cutoff");
+    // Even the latest jittered cutoff is 1.3s; the session lasts at least 2.7s.
+    sleep_until(after_cutoff).await;
+    gate.release();
+    let assignment = assigned(&mut worker).await;
+    assert_eq!(assignment.job_id, id.get().cast_unsigned());
+    assert_eq!(assignment.attempt, 1);
+    assert_eq!(assignment.lease_id, lease.get());
+
+    let expired = timeout(DEADLINE, worker.recv())
+        .await
+        .expect("short-lived worker session expired")
+        .expect_err("the gateway reports session expiry");
+    assert_eq!(expired.code(), Code::Unavailable);
+    let mut returning = hello("at-cutoff", 1);
+    returning.resume.push(resume(&assignment));
+    let (mut successor, _) = replica.connect(WORKER_BEARER, returning).await;
+    let Reply::LeaseRenewed(renewed) = reply(&mut successor).await else {
+        panic!("the next session should inherit the committed claim");
+    };
+    assert_eq!(renewed.job_id, assignment.job_id);
+    assert_eq!(renewed.attempt, 1);
+    assert!(renewed.lease_id > lease.get());
+
+    drop((successor, worker, replica));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn committed_claim_after_drain_is_released() {
+    let fixture = Fixture::start().await;
+    let id = fixture.enqueue("drained").await;
+    let replica = fixture.replica(None).await;
+    let mut worker = replica.worker("disabled", 1).await;
+    let mut gate = lane_hooks(&replica.gateway).hold_next_claim();
+    ready(&worker, 1).await;
+    entered(&mut gate).await;
+    assert_eq!(fixture.location(id).await.state, BuildJobState::Dispatched);
+
+    let mut tx = fixture.db().pool().begin().await.expect("start disable");
+    assert!(
+        PgWorkers
+            .set_disabled(
+                &mut tx,
+                "disabled",
+                WorkerAvailability::Disabled {
+                    reason: Some("test drain"),
+                },
+            )
+            .await
+            .expect("disable worker"),
+        "the worker must change from enabled to disabled"
+    );
+    tx.commit().await.expect("commit disable");
+    fixture.clock.advance(Duration::from_secs(61));
+    worker
+        .send(Request::Heartbeat(Heartbeat::default()))
+        .await
+        .expect("trigger registration refresh");
+    assert!(matches!(reply(&mut worker).await, Reply::Drain(_)));
+
+    gate.release();
+    timeout(DEADLINE, async {
+        loop {
+            let inputs = dispatch_inputs(&fixture, id).await;
+            if inputs.state == BuildJobState::Scheduled {
+                assert_eq!(inputs.job.attempt.get(), 1);
+                assert_eq!(inputs.lease_id, None);
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the dispatcher requeued the committed claim without waiting for expiry");
+    assert!(
+        timeout(Duration::from_millis(100), worker.recv())
+            .await
+            .is_err(),
+        "the drained worker must remain connected without an assignment"
+    );
+
+    drop((worker, replica));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn badhost_for_one_worker_does_not_exhaust_the_arch() {
+    let fixture = Fixture::start().await;
+    let id = fixture.enqueue("badhost").await;
+    let replica = fixture.replica(None).await;
+    let mut first = replica.worker("badhost-first", 1).await;
+    let mut second = replica.worker("badhost-second", 1).await;
+    let original = assign(&mut first).await;
+    let hooks = lane_hooks(&replica.gateway);
+    let request = rpc_request(
+        CommitResultRequest {
+            outcome: JobOutcome::Badhost.into(),
+            ..failed_result(&original)
+        },
+        WORKER_BEARER,
+        Some(&original.capability_token),
+    )
+    .expect("build BADHOST result");
+    let result = replica
+        .rpc()
+        .commit_result(request)
+        .await
+        .expect("publish BADHOST result");
+    assert_eq!(
+        result.into_inner().status,
+        i32::from(CommitResultStatus::Accepted)
+    );
+    assert_eq!(fixture.location(id).await.state, BuildJobState::Scheduled);
+    first
+        .send(Request::JobFinished(JobFinished {
+            job_id: original.job_id,
+            attempt: original.attempt,
+            outcome: JobOutcome::Badhost.into(),
+            committed: true,
+        }))
+        .await
+        .expect("report finished BADHOST attempt");
+
+    let mut gate = hooks.hold_next_batch();
+    ready(&first, 1).await;
+    entered(&mut gate).await;
+    ready(&second, 1).await;
+    timeout(DEADLINE, hooks.wait_for_requests(3))
+        .await
+        .expect("both workers enqueued their requests in order");
+    gate.release();
+    let reassigned = timeout(Duration::from_secs(2), assigned(&mut second))
+        .await
+        .expect("the eligible worker is not deferred to the idle poll");
+    assert_eq!(reassigned.job_id, original.job_id);
+    assert_eq!(reassigned.attempt, 2);
+
+    drop((first, second, replica));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn empty_arch_still_short_circuits() {
+    let fixture = Fixture::start().await;
+    let replica = fixture.replica(None).await;
+    let first = replica.worker("empty-first", 1).await;
+    let second = replica.worker("empty-second", 1).await;
+    let third = replica.worker("empty-third", 1).await;
+    let hooks = lane_hooks(&replica.gateway);
+    let mut gate = hooks.hold_next_batch();
+    ready(&first, 1).await;
+    entered(&mut gate).await;
+    ready(&second, 1).await;
+    ready(&third, 1).await;
+    timeout(DEADLINE, hooks.wait_for_requests(3))
+        .await
+        .expect("all three requests entered the same batch");
+    gate.release();
+    timeout(DEADLINE, hooks.wait_for_batches(1))
+        .await
+        .expect("lane answered the empty batch");
+    assert_eq!(
+        hooks.scan_counts(),
+        (1, 1),
+        "an empty architecture only needs a scan and one claimability check per batch"
+    );
+
+    drop((first, second, third, replica));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn claim_survives_pool_exhaustion() {
+    let fixture = Fixture::start().await;
+    let id = fixture.enqueue("blocked-claim").await;
+    let other = fixture.enqueue("deferred-claim").await;
+    let db = limited_pool(&fixture).await;
+    let replica = fixture.replica_with(db.clone(), settings()).await;
+    let mut worker = replica.worker("blocked-claim", 1).await;
+    let mut deferred = replica.worker("deferred-claim", 1).await;
+    let held = tokio::try_join!(db.pool().acquire(), db.pool().acquire())
+        .expect("hold every dispatcher pool connection");
+
+    let hooks = lane_hooks(&replica.gateway);
+    let mut gate = hooks.hold_next_batch();
+    ready(&worker, 1).await;
+    entered(&mut gate).await;
+    ready(&deferred, 1).await;
+    timeout(DEADLINE, hooks.wait_for_requests(2))
+        .await
+        .expect("both sessions requested work");
+    gate.release();
+    timeout(DEADLINE, hooks.wait_for_batches(1))
+        .await
+        .expect("claim lane answered while no connection was available");
+    assert_eq!(
+        hooks.scan_counts(),
+        (1, 0),
+        "only one pool timeout per batch"
+    );
+    assert!(
+        timeout(Duration::from_secs(1), worker.recv())
+            .await
+            .is_err(),
+        "the session must stay open while claims cannot reach PostgreSQL"
+    );
+    assert_eq!(fixture.location(id).await.state, BuildJobState::Scheduled);
+
+    drop(held);
+    let first = assigned(&mut worker).await;
+    let second = assigned(&mut deferred).await;
+    let mut jobs = [first.job_id, second.job_id];
+    jobs.sort_unstable();
+    assert_eq!(
+        jobs,
+        [id.get().cast_unsigned(), other.get().cast_unsigned()]
+    );
+    assert_eq!((first.attempt, second.attempt), (1, 1));
+
+    drop((worker, deferred, replica, db));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn heartbeat_survives_pool_exhaustion() {
+    let fixture = Fixture::start().await;
+    fixture.enqueue("blocked-heartbeat").await;
+    let db = limited_pool(&fixture).await;
+    let replica = fixture
+        .replica_with(db.clone(), short_lease_settings())
+        .await;
+    let mut worker = replica.worker("blocked-heartbeat", 1).await;
+    let assignment = assign(&mut worker).await;
+    let deadline = OffsetDateTime::from_unix_timestamp(
+        i64::try_from(assignment.lease_expires_at).expect("valid deadline"),
+    )
+    .expect("representable deadline");
+    // Make the lease due for renewal without making registration refresh due.
+    let advance = (deadline - time::Duration::seconds(6) - fixture.clock.now())
+        .try_into()
+        .expect("the fixture clock starts before the renewal window");
+    fixture.clock.advance(advance);
+
+    let held = tokio::try_join!(db.pool().acquire(), db.pool().acquire())
+        .expect("hold every dispatcher pool connection");
+    worker
+        .send(heartbeat(&assignment))
+        .await
+        .expect("report a busy slot whose lease is due for renewal");
+    assert!(
+        timeout(Duration::from_secs(1), worker.recv())
+            .await
+            .is_err(),
+        "a timed-out renewal must not end the worker session"
+    );
+
+    drop(held);
+    let response = timeout(DEADLINE, async {
+        loop {
+            worker
+                .send(heartbeat(&assignment))
+                .await
+                .expect("report the busy slot again");
+            if let Ok(response) = timeout(Duration::from_millis(100), worker.recv()).await {
+                break response;
+            }
+        }
+    })
+    .await
+    .expect("renewal resumed after database backoff")
+    .expect("the worker session remains open")
+    .expect("the gateway sent a control message");
+    let Reply::LeaseRenewed(renewal) = response else {
+        panic!("the same worker session should renew its assignment");
+    };
+    assert_eq!(renewal.job_id, assignment.job_id);
+    assert_eq!(renewal.attempt, assignment.attempt);
+    assert_eq!(renewal.lease_id, assignment.lease_id);
+    assert!(renewal.lease_expires_at > assignment.lease_expires_at);
+
+    drop((worker, replica, db));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn invalid_buildinfo_is_released_without_ending_session() {
+    let fixture = Fixture::start().await;
+    let invalid = fixture
+        .jobs
+        .enqueue_with_buildinfo(
+            "missing-srcmd5",
+            false,
+            r#"<buildinfo project="Test" repository="standard" package="missing-srcmd5"><arch>x86_64</arch></buildinfo>"#,
+        )
+        .await
+        .expect("schedule buildinfo without a source checksum");
+    let valid = fixture.enqueue("valid-after-invalid").await;
+    let replica = fixture.replica(None).await;
+    let mut worker = replica.worker("survives-invalid", 1).await;
+    let assignment = assign(&mut worker).await;
+    assert_eq!(assignment.job_id, valid.get().cast_unsigned());
+    assert_eq!(assignment.attempt, 1);
+
+    let inputs = dispatch_inputs(&fixture, invalid).await;
+    assert_eq!(inputs.state, BuildJobState::Scheduled);
+    assert_eq!(inputs.lease_id, None);
+    let mut conn = fixture
+        .db()
+        .pool()
+        .acquire()
+        .await
+        .expect("read exhausted jobs");
+    let exhausted = PgBuildJobs
+        .exhausted(&mut conn, &fixture.jobs.target.arch, 2)
+        .await
+        .expect("list jobs ready for scheduler failure");
+    assert_eq!(
+        exhausted,
+        [inputs.job],
+        "the invalid job should have reached its attempt cap"
+    );
+
+    drop((conn, worker, replica));
+    fixture.close().await;
+}
