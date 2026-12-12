@@ -54,7 +54,7 @@ jobs:
             record --target upstream --suite smoke --out "$FRESH_RECORDINGS" \
             --oracle-images "$ORACLE_DIR/images.json"
       - name: Upload new upstream recording
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: upstream-recordings-${{ github.run_attempt }}
           path: ${{ env.FRESH_RECORDINGS }}
@@ -69,7 +69,7 @@ jobs:
         run: "$COMPAT_ROOT/oracle/down.sh"
       - name: Upload reports and oracle logs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: oracle-reports-and-logs-${{ github.run_attempt }}
           path: |
@@ -121,7 +121,7 @@ jobs:
             replay --target obsr-kind --suite smoke --recordings "$COMMITTED_RECORDINGS"
       - name: Upload OBSR report
         if: always() && steps.target.outputs.configured == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: obsr-replay-report-${{ github.run_attempt }}
           path: target/compat/obsr-report/
