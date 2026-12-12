@@ -1,0 +1,17 @@
+.resource-tabs {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  margin-block: 1rem 1.5rem;
+  .nav-link {
+    white-space: nowrap;
+    min-block-size: var(--target-size);
+    color: $secondary;
+    &:focus-visible {
+      outline-offset: -3px;
+    }
+    &[aria-current="page"] {
+      border-block-start: 3px solid $primary;
+      font-weight: 600;
+    }
+  }
+}

@@ -1,6 +1,6 @@
 import type { components } from "./schema.gen";
 
-export type Problem = components["schemas"]["Problem"];
+export type Problem = components["schemas"]["Problem"] & { detail?: string };
 
 function isProblem(value: unknown): value is Problem {
   return (
@@ -21,6 +21,7 @@ export class ProblemError extends Error {
   readonly type: string;
   readonly status: number;
   readonly code: string;
+  readonly detail?: string;
 
   constructor(problem: Problem, status = problem.status) {
     super(problem.title);
@@ -28,6 +29,7 @@ export class ProblemError extends Error {
     this.type = problem.type;
     this.status = status;
     this.code = problem.code;
+    if (typeof problem.detail === "string") this.detail = problem.detail;
   }
 
   static async fromResponse(response: Response): Promise<ProblemError> {

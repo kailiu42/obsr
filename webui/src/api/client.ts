@@ -1,5 +1,8 @@
 import { QueryClient, queryOptions } from "@tanstack/react-query";
-import createClient from "openapi-fetch";
+import createClient, {
+  type Middleware,
+  type ClientOptions,
+} from "openapi-fetch";
 import { ProblemError } from "./problem";
 import type { components, paths } from "./schema.gen";
 
@@ -13,13 +16,14 @@ const safeMethods = new Set(["GET", "HEAD", "OPTIONS"]);
 
 export const queryClient = new QueryClient();
 
-export const api = createClient<paths>({
+export const clientOptions: ClientOptions = {
   baseUrl: window.location.origin,
   credentials: "same-origin",
   mode: "same-origin",
   redirect: "error",
   fetch: (request) => globalThis.fetch(request),
-});
+};
+export const api = createClient<paths>(clientOptions);
 
 export const sessionOptions = queryOptions({
   queryKey: ["session"],
@@ -52,7 +56,7 @@ export async function recordLogout(): Promise<void> {
   queryClient.setQueryData(sessionExpiredOptions.queryKey, false);
 }
 
-function recordSessionExpired(refetch: boolean): void {
+export function recordSessionExpired(refetch: boolean): void {
   queryClient.setQueryData(sessionExpiredOptions.queryKey, true);
   if (queryClient.getQueryData(sessionOptions.queryKey)?.user) {
     queryClient.setQueryData(sessionOptions.queryKey, signedOut);
@@ -65,7 +69,7 @@ function recordSessionExpired(refetch: boolean): void {
 
 const writes = new WeakMap<Request, { replay: Request; login?: string }>();
 
-api.use({
+export const sessionMiddleware: Middleware = {
   async onRequest({ request }) {
     if (safeMethods.has(request.method)) return;
 
@@ -117,4 +121,5 @@ api.use({
     }
     throw problem;
   },
-});
+};
+api.use(sessionMiddleware);

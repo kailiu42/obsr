@@ -8,7 +8,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "gen:api": "openapi-typescript openapi/ui-api-v1.json -o src/api/schema.gen.ts",
+    "gen:api": "openapi-typescript openapi/ui-api-v1.json -o src/api/schema.gen.ts && openapi-typescript openapi/ui-api-v1.p1-draft.json -o src/api/draft.gen.ts",
     "dev": "pnpm gen:api && vite",
     "lint": "pnpm gen:api && eslint . --max-warnings 0 && prettier --check .",
     "typecheck": "pnpm gen:api && tsc -b",
@@ -19,13 +19,22 @@
     "licenses:notice": "node scripts/check-licenses.mjs --notice"
   },
   "dependencies": {
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/lang-xml": "^6.1.0",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/search": "^6.7.3",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.3",
     "@fortawesome/fontawesome-svg-core": "^7",
     "@fortawesome/free-solid-svg-icons": "^7",
     "@fortawesome/react-fontawesome": "^3",
     "@popperjs/core": "^2",
     "@tanstack/react-query": "^5.100.0",
     "@tanstack/react-router": "^1.170.0",
+    "@tanstack/react-table": "^9.3.1",
+    "@tanstack/react-virtual": "^3.14.34",
     "bootstrap": "~5.3.9",
+    "eventsource-parser": "^4.1.3",
     "openapi-fetch": "~0.17.0",
     "react": "^19.3.0",
     "react-bootstrap": "~2.10.0",

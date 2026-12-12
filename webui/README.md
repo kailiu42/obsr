@@ -22,6 +22,17 @@ endpoint reports login as unavailable.
 `openapi/ui-api-v1.json`. Update the bootstrap BFF spec, not the ignored
 generated types. Development, lint, typecheck and build regenerate them.
 
+Project, package, editor and build pages currently use a separate consumer
+contract (`openapi/ui-api-v1.p1-draft.json` → `src/api/draft.gen.ts`).
+Until OBSR-28 publishes the server contract, use the mocked Playwright
+flows below. Once the endpoints are available, replace the draft with
+the server types, enable the operation check and run the anonymous smoke
+against an instance with public projects and archived logs:
+
+```sh
+OBSR_LIVE_URL=https://build.obsr.localhost:8443 pnpm exec playwright test e2e/live
+```
+
 ```sh
 pnpm lint && pnpm typecheck && pnpm test
 pnpm build && pnpm licenses:check && pnpm audit --prod --audit-level high

@@ -1,0 +1,183 @@
+import {
+  Link,
+  useNavigate,
+  useParams,
+  useSearch,
+} from "@tanstack/react-router";
+import { useId, useMemo } from "react";
+import type { Schema } from "../../api/draft";
+import { BuildLogBadge, BuildStatusBadge } from "../../build/BuildStatusBadge";
+import { buildCodes, buildStatuses } from "../../build/status";
+import { useResultsStream } from "../../build/useResultsStream";
+import { VirtualTable } from "../../components/VirtualTable";
+
+const from = "/project/monitor/$project";
+type Row = Schema["Results"]["rows"][number];
+
+function Filter({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string;
+  value?: string;
+  options: string[];
+  onChange: (value: string) => void;
+}) {
+  const id = useId();
+  return (
+    <div>
+      <label htmlFor={id}>{label}</label>
+      <select
+        id={id}
+        value={value ?? ""}
+        onChange={(event) => onChange(event.currentTarget.value)}
+      >
+        <option value="">All</option>
+        {value && !options.includes(value) && <option>{value}</option>}
+        {options.map((option) => (
+          <option key={option}>{option}</option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
+export function ProjectMonitorPage() {
+  const { project } = useParams({ from });
+  const { status, repository, arch, package: pkg } = useSearch({ from });
+  const navigate = useNavigate({ from });
+  const { targets, rows } = useResultsStream(project, undefined, "matrix");
+  const id = useId();
+
+  function filter(
+    key: "status" | "repository" | "arch" | "package",
+    value: string,
+  ) {
+    void navigate({
+      search: (previous) => ({ ...previous, [key]: value || undefined }),
+      replace: true,
+      resetScroll: false,
+    });
+  }
+
+  const visible = useMemo(() => {
+    // Keep snapshot indices: filtering columns must not renumber codes or details.
+    return targets.flatMap((target, column) =>
+      (!repository || repository === target.repository) &&
+      (!arch || arch === target.arch)
+        ? [{ target, column }]
+        : [],
+    );
+  }, [targets, repository, arch]);
+  const columns = useMemo(
+    () => [
+      {
+        header: "Package",
+        cell: (row: Row) => (
+          <Link
+            to="/package/show/$project/$package"
+            params={{ project, package: row.package }}
+          >
+            {row.package}
+          </Link>
+        ),
+      },
+      ...visible.map(({ target, column }) => ({
+        header: `${target.repository} / ${target.arch} (${target.state})`,
+        cell: (row: Row) => (
+          <BuildLogBadge
+            project={project}
+            row={row}
+            target={target}
+            column={column}
+          />
+        ),
+      })),
+    ],
+    [project, visible],
+  );
+  const filtered = useMemo(() => {
+    if (!visible.length) return [];
+    const name = pkg?.trim().toLowerCase();
+    if (!name && !status) return rows;
+    return rows.filter(
+      (row) =>
+        (!name || row.package.toLowerCase().includes(name)) &&
+        (!status || visible.some(({ column }) => row.codes[column] === status)),
+    );
+  }, [rows, visible, pkg, status]);
+
+  return (
+    <section>
+      <h2>Project Monitor</h2>
+      <details className="build-status-key">
+        <summary>Build status key</summary>
+        <dl>
+          {buildCodes.map((code) => (
+            <div key={code}>
+              <dt>
+                <BuildStatusBadge code={code} />
+              </dt>
+              <dd>{buildStatuses[code].description}</dd>
+            </div>
+          ))}
+        </dl>
+      </details>
+      <search className="monitor-filters" aria-label="Build results">
+        <div>
+          <label htmlFor={id}>Package name</label>
+          <input
+            type="search"
+            id={id}
+            value={pkg ?? ""}
+            autoCorrect="off"
+            autoCapitalize="none"
+            spellCheck={false}
+            onChange={(event) => filter("package", event.currentTarget.value)}
+          />
+        </div>
+        <Filter
+          label="Status"
+          value={status}
+          options={buildCodes}
+          onChange={(v) => filter("status", v)}
+        />
+        <Filter
+          label="Repository"
+          value={repository}
+          options={[...new Set(targets.map((target) => target.repository))]}
+          onChange={(v) => filter("repository", v)}
+        />
+        <Filter
+          label="Architecture"
+          value={arch}
+          options={[...new Set(targets.map((target) => target.arch))]}
+          onChange={(v) => filter("arch", v)}
+        />
+        <button
+          type="button"
+          className="btn btn-outline-secondary"
+          onClick={() =>
+            void navigate({ search: {}, replace: true, resetScroll: false })
+          }
+        >
+          Clear filters
+        </button>
+      </search>
+      <p role="status">
+        {filtered.length
+          ? `${filtered.length} of ${rows.length} packages`
+          : !targets.length
+            ? "No build targets configured."
+            : !rows.length
+              ? "No packages to display."
+              : "No packages match these filters."}
+      </p>
+      {filtered.length > 0 && (
+        <VirtualTable label="Build results" data={filtered} columns={columns} />
+      )}
+    </section>
+  );
+}

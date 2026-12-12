@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { anonymous, authenticated, logout } from "../src/test/fixtures";
+import { mockProjects } from "./support/mockApi";
 
 const loginPath = "/ui-api/v1/auth/login";
 const logoutPath = "/ui-api/v1/auth/logout";
@@ -8,6 +9,7 @@ test("takes an anonymous visitor to sign in with the current URL as the return p
   page,
 }) => {
   const returnTo = "/project/show/example?view=packages#details";
+  await mockProjects(page);
   await page.route("/ui-api/v1/session", (route) =>
     route.fulfill({ json: anonymous }),
   );

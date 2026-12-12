@@ -1,0 +1,68 @@
+.virtual-table {
+  container-type: inline-size;
+  max-inline-size: 100%;
+  overflow: auto;
+  scroll-padding-inline-start: min(20rem, 42%);
+
+  &:focus-visible {
+    outline: 2px solid var(--focus-color);
+    outline-offset: 2px;
+  }
+
+  table {
+    inline-size: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-variant-numeric: tabular-nums;
+  }
+
+  tr:not([aria-hidden]) > :is(th, td) {
+    padding: 0.25rem 0.625rem;
+    border-block-end: 1px solid var(--bs-border-color);
+    vertical-align: middle;
+    text-align: start;
+  }
+
+  thead {
+    position: sticky;
+    inset-block-start: max(
+      0px,
+      calc(var(--top-navigation-size) + var(--table-offset, 0px))
+    );
+    z-index: 2;
+
+    th {
+      block-size: 2.5rem;
+      background: $gray-200;
+      font-weight: 600;
+    }
+  }
+
+  th:first-child {
+    position: sticky;
+    inset-inline-start: 0;
+    z-index: 1;
+    inline-size: min(20rem, 42cqi);
+    border-inline-end: 1px solid var(--bs-border-color);
+  }
+
+  thead th:not(:first-child) {
+    min-inline-size: 9rem;
+  }
+
+  tbody th {
+    background: var(--bs-body-bg);
+    font-weight: normal;
+  }
+
+  tbody tr:is(:hover, :focus-within) > :is(th, td) {
+    background: $gray-100;
+  }
+
+  a {
+    display: inline-block;
+    min-block-size: var(--target-size);
+    align-content: center;
+    scroll-margin-block-start: 3rem;
+  }
+}

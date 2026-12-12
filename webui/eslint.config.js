@@ -9,6 +9,7 @@ export default [
       "playwright-report/**",
       "test-results/**",
       "src/api/schema.gen.ts",
+      "src/api/draft.gen.ts",
     ],
   },
   js.configs.recommended,

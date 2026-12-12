@@ -1,0 +1,108 @@
+import type { Schema } from "../src/api/draft";
+import { checkA11y, expect, test } from "./support/mockApi";
+
+test("searches public projects, browses packages and reopens a historical revision", async ({
+  page,
+}) => {
+  await page.goto("/project");
+  await expect(
+    page.getByRole("heading", { name: "Public Projects" }),
+  ).toBeVisible();
+  const search = page.getByRole("searchbox", { name: "Search projects" });
+  await search.fill("missing");
+  await search.press("Enter");
+  await expect(page.getByText("No matching projects.")).toBeVisible();
+  await search.fill("fact");
+  const factory = page.getByRole("link", { name: "Factory", exact: true });
+  await expect(factory).toBeVisible();
+  await checkA11y(page);
+
+  await factory.click();
+  await expect(
+    page.getByRole("heading", { name: "Factory distribution" }),
+  ).toBeVisible();
+  await expect(page.getByText("Development packages")).toBeVisible();
+  await checkA11y(page);
+  await page.getByRole("link", { name: "Repositories" }).click();
+  const repositories = page.getByRole("table", {
+    name: "Repositories for Factory",
+  });
+  await expect(
+    repositories.getByRole("link", { name: "Base/standard" }),
+  ).toHaveAttribute("href", "/repositories/Base");
+  await expect(repositories.getByText("x86_64, aarch64")).toBeVisible();
+  await checkA11y(page);
+  await page.getByRole("link", { name: "Overview" }).click();
+  const filter = page.getByRole("searchbox", { name: "Filter packages" });
+  await filter.fill("missing");
+  await expect(page.getByText("No matching packages.")).toBeVisible();
+  await filter.fill("hello");
+  await page.getByRole("link", { name: "hello", exact: true }).click();
+  const trail = page.getByRole("navigation", { name: "Breadcrumb" });
+  await expect(trail.getByRole("link")).toHaveText([
+    "Home",
+    "Projects",
+    "Factory",
+    "hello",
+  ]);
+  await expect(trail.getByRole("link", { name: "Factory" })).toHaveAttribute(
+    "href",
+    "/project/show/Factory",
+  );
+  await expect(trail.getByRole("link", { name: "hello" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await expect(
+    page.getByRole("heading", { name: "Hello world" }),
+  ).toBeVisible();
+  await expect(page.getByText("hello.spec")).toBeVisible();
+  await checkA11y(page);
+
+  await page.getByRole("link", { name: "Revisions" }).click();
+  await expect(page.getByText("Initial package")).toBeVisible();
+  await checkA11y(page);
+  await page.getByRole("link", { name: "Revision 1", exact: true }).click();
+  await expect(
+    page.getByRole("table", { name: "Source files at revision 1" }),
+  ).toBeVisible();
+  expect(await page.evaluate(() => window.cspViolations)).toEqual([]);
+  await page.reload();
+  await expect(page.getByText(/Showing revision 1/)).toBeVisible();
+  await page.getByRole("link", { name: "View latest files" }).click();
+  await expect(page).toHaveURL("/package/show/Factory/hello");
+  await expect(
+    page.getByRole("table", { name: "Source files at revision 2" }),
+  ).toBeVisible();
+});
+
+test("loads another page of projects and resets the list when visibility changes", async ({
+  page,
+}) => {
+  await page.route(
+    (url) => url.pathname === "/ui-api/v1/projects",
+    (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      const all = params.get("all") === "true";
+      const next = params.get("cursor") === "page2";
+      return route.fulfill({
+        json: {
+          items: [{ name: next ? "home:alice" : "Factory", title: "" }],
+          next_cursor: all && !next ? "page2" : null,
+        } satisfies Schema["ProjectList"],
+      });
+    },
+  );
+  await page.goto("/project");
+  const toggle = page.getByRole("checkbox", { name: "Show all projects" });
+  await toggle.check();
+  await page.getByRole("button", { name: "Load more" }).click();
+  const home = page.getByRole("link", { name: "home:alice", exact: true });
+  await expect(home).toHaveAttribute("href", "/project/show/home:alice");
+  await expect(
+    page.getByRole("link", { name: "Factory", exact: true }),
+  ).toBeVisible();
+  await toggle.uncheck();
+  await expect(home).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Load more" })).toHaveCount(0);
+});

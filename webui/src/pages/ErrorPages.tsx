@@ -1,4 +1,5 @@
-import { Link } from "@tanstack/react-router";
+import { Link, useRouter } from "@tanstack/react-router";
+import { ProblemError } from "../api/problem";
 import type { ErrorComponentProps } from "@tanstack/react-router";
 import { PageHeading } from "./PageHeading";
 
@@ -14,13 +15,31 @@ export function NotFoundPage() {
   );
 }
 
-export function RouteErrorPage({ reset }: ErrorComponentProps) {
+export function RouteErrorPage({ error, reset }: ErrorComponentProps) {
+  const router = useRouter();
+  if (error instanceof ProblemError) {
+    if (error.status === 404) return <NotFoundPage />;
+    if (error.status === 403)
+      return (
+        <>
+          <PageHeading title="Access denied" />
+          <p>You do not have access to this resource.</p>
+        </>
+      );
+  }
   return (
     <>
       <PageHeading title="Could Not Load This Page" />
       <p>Try again, or return to the home page.</p>
       <div className="page-actions">
-        <button className="btn btn-secondary" type="button" onClick={reset}>
+        <button
+          className="btn btn-secondary"
+          type="button"
+          onClick={() => {
+            reset();
+            void router.invalidate();
+          }}
+        >
           Try Again
         </button>
         <Link to="/">Return Home</Link>
