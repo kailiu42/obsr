@@ -20,7 +20,10 @@ use obsr_model::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::files::{self, PackageWriteCommand};
+use super::{
+    files::{self, PackageWriteCommand},
+    keys::KeyCommand,
+};
 use crate::{
     app::AppState,
     auth::Principal,
@@ -392,6 +395,7 @@ async fn remove_package(
 #[derive(Deserialize)]
 struct CommandQuery {
     cmd: Option<String>,
+    days: Option<String>,
     package: Option<String>,
     comment: Option<String>,
     time: Option<String>,
@@ -417,12 +421,16 @@ async fn project_command(
         }
         "lock" => command_lock(&state, &actor, &project, None, &query, LockAction::Lock).await,
         "unlock" => command_lock(&state, &actor, &project, None, &query, LockAction::Unlock).await,
+        "createkey" => KeyCommand::Create.execute(&state, &subject, &project).await,
+        "extendkey" => {
+            KeyCommand::Extend(query.days.as_deref())
+                .execute(&state, &subject, &project)
+                .await
+        }
         "showlinked"
         | "remove_flag"
         | "set_flag"
         | "createpatchinfo"
-        | "createkey"
-        | "extendkey"
         | "copy"
         | "createmaintenanceincident"
         | "release"
@@ -644,7 +652,9 @@ async fn command_lock(
     meta::set_lock(state, actor, project, package, action, comment).await
 }
 
-fn project_name(path: Result<Path<ProjectName>, PathRejection>) -> Result<ProjectName, ApiError> {
+pub(super) fn project_name(
+    path: Result<Path<ProjectName>, PathRejection>,
+) -> Result<ProjectName, ApiError> {
     path.map(|Path(project)| project)
         .map_err(|_| invalid("Invalid project name"))
 }
@@ -656,7 +666,7 @@ fn package_names(
         .map_err(|_| invalid("Invalid project or package name"))
 }
 
-fn query_params<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, ApiError> {
+pub(super) fn query_params<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, ApiError> {
     query
         .map(|Query(query)| query)
         .map_err(|_| invalid("Invalid query parameters"))

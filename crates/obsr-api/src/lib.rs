@@ -14,6 +14,7 @@ mod cmd;
 mod error;
 mod middleware;
 mod routes;
+mod signing;
 mod source;
 mod ui;
 mod xml;
@@ -23,4 +24,5 @@ pub use build::{
     BuildCommands, BuildReads, PublishedReads, RepositoryUploadError, RepositoryUploads,
     WorkerStatusReads,
 };
+pub use signing::ProjectKeys;
 pub use ui::{openapi::ui_openapi, sse::SseOptions};

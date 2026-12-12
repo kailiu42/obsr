@@ -2,6 +2,7 @@ pub(crate) mod build;
 pub(crate) mod files;
 mod group;
 mod instance;
+mod keys;
 mod person;
 pub(crate) mod projects;
 mod published;
@@ -19,6 +20,7 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .merge(instance::router())
         .merge(projects::router())
+        .merge(keys::router())
         .merge(files::router())
         .merge(build::router())
         .merge(published::router())

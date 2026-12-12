@@ -5,6 +5,10 @@ probes:
   listen: "0.0.0.0:{{ include "obsr.adminPort" . }}"
 public:
   domain_mode: {{ .root.Values.routing.layout }}
+{{- if .root.Values.signer.enabled }}
+signer:
+  endpoint: {{ include "obsr.signer.endpoint" . | quote }}
+{{- end }}
 oidc:
   audiences: [obsr-api]
   clock_skew: 30s
