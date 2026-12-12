@@ -113,6 +113,40 @@ impl EventPayload for RepoAbortV1 {
     const VERSION: u16 = 1;
 }
 
+/// Requests a high-priority rescan of one repository and architecture.
+///
+/// The repository store sends this event to the scheduler, which rescans the
+/// target and queues repositories that include it in their build path
+/// (upstream `event_scanrepo`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct RepoScanV1 {
+    /// Project owning the repository.
+    pub project: ProjectName,
+    /// Repository to rescan.
+    pub repository: RepoName,
+    /// Architecture to rescan.
+    pub arch: Arch,
+}
+
+impl RepoScanV1 {
+    /// Creates a rescan request for one build target.
+    #[must_use]
+    pub fn new(target: Prpa) -> Self {
+        let (project, repository, arch) = target.into_parts();
+        Self {
+            project,
+            repository,
+            arch,
+        }
+    }
+}
+
+impl EventPayload for RepoScanV1 {
+    const TYPE: &'static str = "repo.scan";
+    const VERSION: u16 = 1;
+}
+
 /// Identifies a repository and architecture that the scheduler finished.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[non_exhaustive]

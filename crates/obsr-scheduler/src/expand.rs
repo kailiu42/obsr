@@ -12,7 +12,7 @@ use obsr_buildrecipe::{
     prjconf::BuildConfig,
 };
 use obsr_model::{
-    types::{FileName, FlagKind, FlagState, LinkedBuildMode, MultibuildName},
+    types::{FileName, FlagKind, FlagState, LinkedBuildMode, MultibuildName, Producer},
     xml::BuildInfo,
 };
 use obsr_solv::{
@@ -71,20 +71,34 @@ impl Expanded {
             return Err(CheckConflict::new(ConflictCause::Producers).into());
         }
         let mut producers = HashMap::new();
+        let mut volatile = BTreeSet::new();
         for entry in full {
             let (id, binary) = &self.local_binaries[&entry.name];
             if entry.binary.id != *id {
-                if !in_flight(&entry.binary.package) {
+                // OBSR-123: An upload has no in-flight build to explain a changed row.
+                if !entry.binary.package.as_package().is_some_and(&in_flight) {
                     return Err(CheckConflict::new(ConflictCause::Producers).into());
                 }
                 replaced.insert(entry.name);
             }
-            producers.insert(binary.as_str(), entry.binary.package);
+            match entry.binary.package {
+                Producer::Package(package) => {
+                    producers.insert(binary.as_str(), package);
+                }
+                Producer::Volatile => {
+                    volatile.insert(binary.as_str());
+                }
+            }
         }
         for info in self.packages.values_mut().filter_map(|r| r.as_mut().ok()) {
             for dep in &mut info.build_dependencies {
-                if let Some(producer) = dep.name.as_deref().and_then(|n| producers.get(n)) {
-                    dep.package = Some(producer.clone());
+                if let Some(name) = dep.name.as_deref() {
+                    if let Some(producer) = producers.get(name) {
+                        dep.package = Some(producer.clone());
+                    } else if volatile.contains(name) {
+                        // OBSR-123: Do not keep an inferred package for uploads.
+                        dep.package = None;
+                    }
                 }
             }
         }

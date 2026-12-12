@@ -5,8 +5,8 @@ use std::str::FromStr;
 use obsr_model::types::{
     Arch, Attempt, BlockMode, BuildOutcome, FileName, FlagKind, FlagState, GlobalRole, GroupTitle,
     JobId, KNOWN_ARCHS, LinkRev, LinkedBuildMode, LocalRole, Login, Md5, MultibuildName, NameKind,
-    NameReason, PackageCode, PackageName, ProjectKind, ProjectName, Prp, Prpa, RebuildMode,
-    RepoName, RepoStateCode, Rev, RevSpec, SrcMd5, VRev,
+    NameReason, PackageCode, PackageName, Producer, ProjectKind, ProjectName, Prp, Prpa,
+    RebuildMode, RepoName, RepoStateCode, Rev, RevSpec, SrcMd5, VRev,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -133,6 +133,7 @@ fn source_packages_accept_generated_names_but_not_ordinary_flavors() {
             "_pattern:foo",
             "_project:foo",
             "_foo",
+            "_volatile",
             ".test",
             "_product:.test",
             "foo\nfoo",
@@ -179,11 +180,64 @@ fn multibuild_containers_apply_the_second_segment_rules() {
             "_project:bar",
             "_product:-debug",
             "_repository",
+            "_volatile",
             &format!("x:{}", "y".repeat(199)),
             "foo:non ASCII",
             "foo:ñ",
         ],
     );
+}
+
+#[test]
+fn binary_producers_preserve_their_string_wire_form() {
+    for (wire, expected) in [
+        ("_volatile", Producer::Volatile),
+        (
+            "hello",
+            Producer::from("hello".parse::<MultibuildName>().expect("package")),
+        ),
+        (
+            "hello:debug",
+            Producer::from(
+                "hello:debug"
+                    .parse::<MultibuildName>()
+                    .expect("build flavor"),
+            ),
+        ),
+    ] {
+        let parsed = wire.parse::<Producer>().expect("producer name");
+        assert_eq!(parsed, expected, "parse {wire:?}");
+        assert_eq!(Producer::try_from(wire).expect("borrowed name"), expected);
+        assert_eq!(
+            Producer::try_from(wire.to_owned()).expect("owned name"),
+            expected
+        );
+        assert_eq!(
+            parsed.as_package().map(MultibuildName::as_str),
+            (wire != "_volatile").then_some(wire)
+        );
+        assert_eq!(parsed.as_str(), wire);
+        assert_eq!(parsed.to_string(), wire);
+        string_wire(&parsed, wire);
+    }
+}
+
+#[test]
+fn binary_producers_keep_multibuild_validation_except_for_volatile() {
+    for wire in ["_foo", "_volatile:debug"] {
+        let expected = wire
+            .parse::<MultibuildName>()
+            .expect_err("invalid container");
+        assert_eq!(
+            wire.parse::<Producer>().expect_err("invalid producer"),
+            expected
+        );
+        assert_eq!(
+            Producer::try_from(wire.to_owned()).expect_err("invalid owned producer"),
+            expected
+        );
+        assert!(serde_json::from_value::<Producer>(json!(wire)).is_err());
+    }
 }
 
 #[test]

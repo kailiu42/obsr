@@ -129,7 +129,7 @@ fn prefers(
 
 #[cfg(test)]
 mod tests {
-    use obsr_db::build::binaries::BinaryDeps;
+    use obsr_db::build::binaries::{BinaryDeps, BinaryOrigin};
     use obsr_model::types::{Attempt, JobId};
     use time::OffsetDateTime;
 
@@ -157,8 +157,10 @@ mod tests {
                 .expect("valid binary checksum"),
             size: 42,
             mtime: OffsetDateTime::UNIX_EPOCH,
-            job_id: JobId::new(1),
-            job_attempt: Attempt::new(1),
+            origin: BinaryOrigin::Job {
+                id: JobId::new(1),
+                attempt: Attempt::new(1),
+            },
         }
     }
 

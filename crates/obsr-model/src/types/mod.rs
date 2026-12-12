@@ -3,6 +3,7 @@
 mod enums;
 mod hash;
 mod name;
+mod producer;
 mod prpa;
 mod rev;
 
@@ -15,5 +16,6 @@ pub use name::{
     Arch, FileName, GroupTitle, KNOWN_ARCHS, Login, MultibuildName, NameError, NameKind,
     NameReason, PackageName, ProjectName, RepoName,
 };
+pub use producer::Producer;
 pub use prpa::{Prp, Prpa};
 pub use rev::{Attempt, JobId, LeaseId, LinkRev, Rev, RevSpec, VRev};

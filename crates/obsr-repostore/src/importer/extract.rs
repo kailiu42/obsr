@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use obsr_db::build::binaries::{BinaryDeps, BinaryFile, BinaryKind, BinaryPackage};
+use obsr_db::build::binaries::{BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage};
 use obsr_db::build::jobs::{BuildImport, JobAttempt};
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{StoreError, Volume, VolumePath};
@@ -80,8 +80,10 @@ pub(super) async fn binaries(
             sha256: lower_hex(&info.sha256).try_into()?,
             size: info.size,
             mtime: mtime.into(),
-            job_id: job.id,
-            job_attempt: job.attempt,
+            origin: BinaryOrigin::Job {
+                id: job.id,
+                attempt: job.attempt,
+            },
         });
     }
     if files.is_empty() {

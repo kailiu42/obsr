@@ -18,8 +18,8 @@ use obsr_db::{
     build::{
         SchedulerEpoch, Target,
         binaries::{
-            BinaryDeps, BinaryFile, BinaryKind, BinaryPackage, BinaryRepository, FullChange,
-            FullEntry, PgBinaries,
+            BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository,
+            FullChange, FullEntry, PgBinaries,
         },
         jobs::{
             BuildJobRepository, BuildJobSelector, JobAttempt, JobLease, MatchCursor,
@@ -36,7 +36,7 @@ use obsr_db::{
 };
 use obsr_model::{
     types::{
-        Arch, Attempt, BuildOutcome, FileName, JobId, Md5, MultibuildName, PackageName,
+        Arch, Attempt, BuildOutcome, FileName, JobId, Md5, MultibuildName, PackageName, Producer,
         ProjectName, Prpa, SrcMd5,
     },
     xml::{self, BuildInfo, buildinfo::BuildDependency},
@@ -724,8 +724,9 @@ async fn import_job(
         let target = &import.target;
         let generation = PgBinaries.full_generation(tx, target).await?;
         let file = binary_file(binary, import.job)?;
+        let producer = Producer::Package(import.package_name);
         let (generation, entries) =
-            replace_results(tx, target, &import.package_name, &[file], generation).await?;
+            replace_results(tx, target, &producer, &[file], generation).await?;
         let changes: Vec<_> = entries.into_iter().map(FullChange::Select).collect();
         PgBinaries
             .update_full_entries(tx, target, &changes, generation)
@@ -777,15 +778,17 @@ fn binary_file(binary: BinaryInfo, job: JobAttempt) -> Result<BinaryFile> {
         sha256: "0".repeat(64).parse()?,
         size: 1,
         mtime: OffsetDateTime::UNIX_EPOCH,
-        job_id: job.id,
-        job_attempt: job.attempt,
+        origin: BinaryOrigin::Job {
+            id: job.id,
+            attempt: job.attempt,
+        },
     })
 }
 
 async fn replace_results(
     tx: &mut Transaction<'_, Postgres>,
     target: &Target,
-    producer: &MultibuildName,
+    producer: &Producer,
     files: &[BinaryFile],
     generation: i64,
 ) -> Result<(i64, Vec<FullEntry>)> {
@@ -832,6 +835,7 @@ async fn set_binaries(
     let mut generation = PgBinaries.full_generation(tx, target).await?;
     let mut entries = Vec::new();
     for (producer, files) in packages {
+        let producer = Producer::Package(producer);
         let (next, selected) = replace_results(tx, target, &producer, &files, generation).await?;
         generation = next;
         entries.extend(selected);

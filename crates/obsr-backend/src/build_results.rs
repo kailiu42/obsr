@@ -2,7 +2,7 @@ use std::future::Future;
 
 use obsr_db::build::binaries::{Binary, BinaryRepository, FullBinary, PgBinaries};
 use obsr_db::build::{self, BuildError};
-use obsr_model::types::{FileName, MultibuildName, Prpa};
+use obsr_model::types::{FileName, MultibuildName, Producer, Prpa};
 use obsr_model::xml::ResultList;
 
 use crate::{Backend, BackendError, ByteRange, Download};
@@ -85,7 +85,10 @@ impl BuildResults for Backend {
         let target = build::resolve_target(&mut conn, prpa)
             .await?
             .ok_or_else(BackendError::not_found)?;
-        Ok(PgBinaries.list_package(&mut conn, &target, package).await?)
+        let producer = Producer::Package(package.clone());
+        Ok(PgBinaries
+            .list_package(&mut conn, &target, &producer)
+            .await?)
     }
 
     async fn list_repository(&self, prpa: &Prpa) -> Result<Vec<FullBinary>, BackendError> {

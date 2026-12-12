@@ -30,7 +30,7 @@ use serde_json::Value;
 
 pub use self::build::{BuildCancelledV1, BuildFinishedV1};
 pub use self::project::{ProjectChange, ProjectChangedV1};
-pub use self::repo::{RepoAbortV1, RepoFinishedV1, RepoRebuildV1, RepoWipeV1};
+pub use self::repo::{RepoAbortV1, RepoFinishedV1, RepoRebuildV1, RepoScanV1, RepoWipeV1};
 pub use self::source::{SourceChange, SourceChangedV1};
 
 /// A typed payload stored with its permanent event name and encoding version.
@@ -55,6 +55,8 @@ pub enum Event {
     RepoWipeV1(RepoWipeV1),
     /// Abort request sent by the API to the scheduler.
     RepoAbortV1(RepoAbortV1),
+    /// Rescan request sent by the repository store to the scheduler.
+    RepoScanV1(RepoScanV1),
     /// Build completion sent by the repository store to the scheduler.
     BuildFinishedV1(BuildFinishedV1),
     /// Build cancellation notification sent to the scheduler.
@@ -97,6 +99,9 @@ impl Event {
             }
             (RepoAbortV1::TYPE, RepoAbortV1::VERSION) => {
                 decode_payload(payload).map(Self::RepoAbortV1)
+            }
+            (RepoScanV1::TYPE, RepoScanV1::VERSION) => {
+                decode_payload(payload).map(Self::RepoScanV1)
             }
             (BuildFinishedV1::TYPE, BuildFinishedV1::VERSION) => {
                 decode_payload(payload).map(Self::BuildFinishedV1)

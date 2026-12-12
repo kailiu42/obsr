@@ -3,6 +3,7 @@ use std::{fs, slice};
 use obsr_db::build::history::{PackageHistoryRow, package_history};
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMetaRepository as _};
 use obsr_filestore::VolumePath;
+use obsr_model::types::Producer;
 use obsr_storage_client::v1::{MAX_WIPE_JSON_BYTES, MAX_WIPE_PACKAGES, WipeResponse};
 
 use super::*;
@@ -191,7 +192,9 @@ async fn assert_catalog(fixture: &Fixture, present: bool) -> anyhow::Result<()> 
     let mut conn = fixture.db().pool().acquire().await?;
     let target = &fixture.target;
     let package = &fixture.package;
-    let binaries = PgBinaries.list_package(&mut conn, target, package).await?;
+    let binaries = PgBinaries
+        .list_package(&mut conn, target, &Producer::from(package.clone()))
+        .await?;
     assert_eq!(!binaries.is_empty(), present, "package binaries");
     let entries = PgBinaries.list_full(&mut conn, target).await?;
     assert_eq!(!entries.is_empty(), present, "selected binaries");

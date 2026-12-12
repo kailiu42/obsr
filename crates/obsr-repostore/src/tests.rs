@@ -742,7 +742,7 @@ async fn rpm_import_updates_full_and_serves_consistent_ranged_representations() 
         };
         assert_eq!(pkg.name.as_str(), RPM_NAME);
         assert_eq!(entry.binary.file.sha256, file("payload.rpm", rpm).sha256);
-        assert_eq!(entry.binary.file.job_id, lease.job.id);
+        assert_eq!(entry.binary.file.origin.job_id(), Some(lease.job.id));
         drop(conn);
 
         let repo = fixture.target.repository_id;
@@ -972,7 +972,7 @@ async fn failed_retry_and_generated_requirements_preserve_the_successful_binary(
             .expect("metadata");
         let full = PgBinaries.list_full(&mut conn, &fixture.target).await?;
         assert_eq!(full.len(), 1);
-        assert_eq!(full[0].binary.file.job_id, initial.job.id);
+        assert_eq!(full[0].binary.file.origin.job_id(), Some(initial.job.id));
         let last = send(
             &fixture.app,
             Method::GET,
@@ -1045,7 +1045,7 @@ async fn import_recovers_after_each_durable_boundary() -> anyhow::Result<()> {
         let mut conn = fixture.db().pool().acquire().await?;
         let full = PgBinaries.list_full(&mut conn, &fixture.target).await?;
         assert_eq!(full.len(), 1);
-        assert_eq!(full[0].binary.file.job_id, lease.job.id);
+        assert_eq!(full[0].binary.file.origin.job_id(), Some(lease.job.id));
         drop(conn);
         let marker = RepoLayout::package_job(
             fixture.target.repository_id,

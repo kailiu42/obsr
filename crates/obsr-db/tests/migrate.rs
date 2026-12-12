@@ -197,6 +197,97 @@ async fn dispatch_fencing_migrates_jobs_above_the_default_attempt_limit() {
 }
 
 #[tokio::test]
+async fn binary_origins_migrate_existing_jobs_and_allow_uploads() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    const BEFORE_UPLOAD_ORIGIN: i64 = 20261212160000;
+    const EXPAND_UPLOAD_ORIGIN: i64 = 20261212170000;
+    const VALIDATE_UPLOAD_ORIGIN: i64 = 20261212170100;
+    const ORIGIN_CHECK: &str = "SELECT convalidated FROM pg_constraint
+                               WHERE conrelid = 'binaries'::regclass
+                                 AND conname = 'binaries_origin_check'";
+
+    let fixture = TestDb::empty().await;
+    let db = fixture.db();
+    MIGRATOR
+        .run_to(BEFORE_UPLOAD_ORIGIN, db.pool())
+        .await
+        .expect("apply migrations before upload origins");
+    let legacy_id: i64 = sqlx::query_scalar(
+        "WITH shards AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src', 'source', 'https://src.test', 'https://src.test'),
+                    ('repo', 'results', 'https://repo.test', 'https://repo.test')
+             RETURNING id, kind
+         ), project AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT 'Test', s.id, r.id FROM shards s, shards r WHERE s.kind = 'src' AND r.kind = 'repo'
+             RETURNING id
+         ), repo AS (
+             INSERT INTO repositories (project_id, name)
+             SELECT id, 'standard' FROM project RETURNING id
+         )
+         INSERT INTO binaries (
+             repository_id, arch, package_name, filename, kind, sha256, size, mtime, job_id, job_attempt
+         )
+         SELECT id, 'x86_64', 'legacy', 'result.log', 'other', repeat('a', 64), 1, now(), 11, 2
+         FROM repo
+         RETURNING id",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("seed a binary from a historical job");
+
+    MIGRATOR
+        .run_to(EXPAND_UPLOAD_ORIGIN, db.pool())
+        .await
+        .expect("expand binary origins without validating existing rows");
+    let validated: bool = sqlx::query_scalar(ORIGIN_CHECK)
+        .fetch_one(db.pool())
+        .await
+        .expect("read binary origin constraint after expansion");
+    assert!(
+        !validated,
+        "the expand migration must not validate the constraint"
+    );
+
+    let report = migrate::run(db)
+        .await
+        .expect("apply binary origin validation");
+    assert!(report.newly_applied.contains(&VALIDATE_UPLOAD_ORIGIN));
+    let validated: bool = sqlx::query_scalar(ORIGIN_CHECK)
+        .fetch_one(db.pool())
+        .await
+        .expect("read binary origin constraint after validation");
+    assert!(
+        validated,
+        "the validation migration must validate the constraint"
+    );
+
+    let legacy: (String, Option<i64>, Option<i32>) =
+        sqlx::query_as("SELECT package_name, job_id, job_attempt FROM binaries WHERE id = $1")
+            .bind(legacy_id)
+            .fetch_one(db.pool())
+            .await
+            .expect("read the preserved job origin");
+    assert_eq!(legacy, (String::from("legacy"), Some(11), Some(2)));
+
+    let uploaded: (Option<i64>, Option<i32>) = sqlx::query_as(
+        "INSERT INTO binaries (
+             repository_id, arch, package_name, filename, kind, sha256, size, mtime, job_id, job_attempt
+         )
+         SELECT repository_id, arch, '_volatile', 'upload.log', kind, sha256, size, mtime, NULL, NULL
+         FROM binaries WHERE id = $1
+         RETURNING job_id, job_attempt",
+    )
+    .bind(legacy_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("insert an upload without any job origin after validation");
+    assert_eq!(uploaded, (None, None));
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn schema_checks_do_not_migrate_and_allow_newer_versions() {
     let fixture = TestDb::empty().await;
     let db = fixture.db();
