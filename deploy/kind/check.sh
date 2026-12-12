@@ -51,6 +51,79 @@ check_environment() (
             --connect-to "build.$domain:8443:127.0.0.1:8443" "$@"
     }
 
+    check_probe_curl() {
+        k -n obsr-deps exec -i "$probe" -c curl -- sh -ec '
+            cat > /tmp/obsr-dev-ca.crt
+            exec curl --disable --noproxy "*" --silent --show-error --fail \
+                --connect-timeout 5 --max-time 15 --cacert /tmp/obsr-dev-ca.crt "$@"
+        ' sh --connect-to "$1:8443:$gateway_host:8443" "${@:2}" < "$state/ca.crt"
+    }
+
+    check_client_ip() {
+        local selector=app.kubernetes.io/instance=obsr,app.kubernetes.io/component=api
+        local host_id probe_id probe_ip api_ip proxies status attempt ips host_ip observed
+        host_id=$(openssl rand -hex 16)
+        probe_id=$(openssl rand -hex 16)
+        probe_ip=$(k -n obsr-deps get "$probe" -o jsonpath='{.status.podIP}')
+        proxies=$(k -n kube-system get pods -l app.kubernetes.io/name=rke2-traefik \
+            -o jsonpath='{.items[*].status.podIP}')
+        [[ -n $probe_ip && -n $proxies ]] || check_fail 'missing probe or Traefik Pod IP'
+
+        status=$(check_host_curl --no-fail -o /dev/null -w '%{http_code}' \
+            -H "X-Request-Id: $host_id" -H 'X-Forwarded-For: 203.0.113.7' "$source_url")
+        [[ $status == 401 ]] || check_fail "expected host /source 401, got $status"
+        status=$(check_probe_curl "api.$domain" --no-fail -o /dev/null -w '%{http_code}' \
+            -H "X-Request-Id: $probe_id" -H 'X-Forwarded-For: 203.0.113.8' "$source_url")
+        [[ $status == 401 ]] || check_fail "expected in-cluster /source 401, got $status"
+
+        # Requests can land on different replicas. Keep only the two audit records.
+        for attempt in {1..5}; do
+            ips=$(k -n obsr logs -l "$selector" --tail=-1 --since=5m |
+                jq -Rn -r --arg host "$host_id" --arg probe "$probe_id" '
+                    [inputs | fromjson? | select(.target == "obsr_api::audit") | .fields
+                     | select(.request_id == $host or .request_id == $probe)
+                     | {key: .request_id, value: (.client_ip | strings
+                        | capture("^Some\\((?<ip>[0-9a-fA-F:.]+)\\)$").ip)}]
+                    | from_entries | select(.[$host] and .[$probe])
+                    | [.[$host], .[$probe]] | @tsv') || check_fail 'cannot read API audit logs'
+            [[ -z $ips && $attempt -lt 5 ]] || break
+            sleep 1
+        done
+        [[ -n $ips ]] || check_fail 'missing client IPs in API audit logs'
+        read -r host_ip observed <<<"$ips"
+        [[ $observed == "$probe_ip" ]] || check_fail "expected probe IP $probe_ip, got $observed"
+        [[ $host_ip != 203.0.113.7 && $host_ip != "$probe_ip" && " $proxies " != *" $host_ip "* ]] ||
+            check_fail "unexpected host client IP $host_ip"
+
+        api_ip=$(k -n obsr get pods -l "$selector" -o json |
+            jq -er 'first(.items[] | select(.metadata.deletionTimestamp == null)
+                | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))
+                | .status.podIP)') || check_fail 'no ready API Pod'
+        check_blocked "$api_ip" 1
+        printf '  ok API client IP: host -> %s, in-cluster -> %s; forged X-Forwarded-For ignored; direct API access blocked\n' \
+            "$host_ip" "$observed"
+    }
+
+    check_blocked() {
+        local result
+        result=$(k -n obsr-deps exec -i "$probe" -c curl -- sh -s -- "http://$1:8080/" "$2" <<'SH'
+attempt=0
+while :; do
+    status=0
+    time=$(curl --disable --noproxy "*" --silent --output /dev/null --write-out "%{time_connect}" \
+        --connect-timeout 2 --max-time 3 "$1") || status=$?
+    attempt=$((attempt + 1))
+    # Pod Ready does not mean the CNI has programmed its policy yet.
+    [ "$status" = 0 ] && [ "$attempt" -lt "$2" ] || break
+    sleep 1
+done
+printf "%s:%s\n" "$status" "$time"
+SH
+        ) || check_fail "could not probe $1:8080"
+        [[ $result == 28:0.000000 ]] ||
+            check_fail "$1:8080 must time out before connecting from obsr-deps (curl exit:connect time = $result)"
+    }
+
     # Keep redirect URLs (including authorization codes) out of argv.
     login_curl() {
         local url=$1
@@ -421,11 +494,7 @@ nslookup "$1" | awk -v ip="$2" '$NF == ip { found = 1 } END { exit !found }'
 SH
     # curl special-cases .localhost as loopback. Connect to Traefik without
     # changing the URL, TLS server name, or name checked against the certificate.
-    k -n obsr-deps exec -i "$probe" -c curl -- sh -ec '
-        cat > /tmp/obsr-dev-ca.crt
-        exec curl --disable --noproxy "*" --silent --show-error --fail \
-            --connect-timeout 5 --max-time 15 --cacert /tmp/obsr-dev-ca.crt "$@"
-    ' sh --connect-to "$issuer_host:8443:$gateway_host:8443" "$discovery" < "$state/ca.crt" |
+    check_probe_curl "$issuer_host" "$discovery" |
         jq -e --arg issuer "$issuer" '.issuer == $issuer' >/dev/null ||
         check_fail 'in-cluster TLS discovery does not advertise the expected issuer'
     printf '  ok matching host and in-cluster OIDC discovery over verified TLS\n'
@@ -460,6 +529,7 @@ SH
         grep -Eiq '^www-authenticate:[[:space:]]+Bearer .*resource_metadata=' "$tmp/headers" ||
             check_fail 'expected /source 401 with Bearer resource metadata'
         printf '  ok anonymous /source 401 with Bearer challenge\n'
+        check_client_ip
     else
         printf '  skip authenticated API smoke: obsr/obsr-api is not deployed (run deploy first)\n'
     fi
@@ -524,22 +594,7 @@ YAML
         --show-error --fail --connect-timeout 2 --max-time 3 "http://$control_ip:8080/") ||
         check_fail 'unselected NetworkPolicy control target is unreachable'
     [[ $result == ready ]] || check_fail 'unselected NetworkPolicy control did not serve the expected response'
-    result=$(k -n obsr-deps exec -i "$probe" -c curl -- sh -s -- "http://$selected_ip:8080/" <<'SH'
-attempt=0
-while :; do
-    status=0
-    time=$(curl --disable --noproxy "*" --silent --output /dev/null --write-out "%{time_connect}" \
-        --connect-timeout 2 --max-time 3 "$1") || status=$?
-    attempt=$((attempt + 1))
-    # Pod Ready does not mean the CNI has programmed its policy yet.
-    [ "$status" = 0 ] && [ "$attempt" -lt 8 ] || break
-    sleep 1
-done
-printf "%s:%s\n" "$status" "$time"
-SH
-    ) || check_fail 'could not probe the chart-selected NetworkPolicy target'
-    [[ $result == 28:0.000000 ]] ||
-        check_fail "chart-selected Pod must time out before connecting from obsr-deps (curl exit:connect time = $result)"
+    check_blocked "$selected_ip" 8
     printf '  ok chart default-deny blocks the selected Pod; unselected control is reachable\n'
 
     k -n "$namespace" wait \
