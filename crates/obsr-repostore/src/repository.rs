@@ -28,6 +28,7 @@ use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::v1::RepositoryChange;
 use serde::Deserialize;
+use sqlx::PgTransaction;
 
 use crate::importer::{MAX_SETTLEMENT_TRIES, recovery};
 use crate::{RepostoreHandle, RepostoreState, download, full};
@@ -283,7 +284,8 @@ async fn change(
     let files: Vec<_> = files.into_values().collect();
     let intent = journal::prepare(state, target, &files, source, after).await?;
     let _view = state.view_lock(target).write_owned().await;
-    let delta = commit(state, target, prpa, &files).await?;
+    let (tx, delta) = write_change(state, target, prpa, &files).await?;
+    tx.commit().await?;
     intent.install(state, target).await?;
     let generation = full::apply(state, target, delta).await?;
     intent.retire(state).await?;
@@ -294,16 +296,17 @@ async fn change(
     }))
 }
 
-async fn commit(
+async fn write_change(
     state: &RepostoreState,
     target: &Target,
     prpa: &Prpa,
     files: &[BinaryFile],
-) -> Result<full::Delta> {
+) -> Result<(PgTransaction<'static>, full::Delta)> {
     let payload = serde_json::to_value(RepoScanV1::new(prpa.clone()))?;
     let mut attempt = 1;
     loop {
         let mut tx = state.db.pool().begin().await?;
+        journal::lock_writer(&mut tx, target).await?;
         let delta = match full::replace_many(&mut tx, target, &[(&Producer::Volatile, Some(files))])
             .await
         {
@@ -330,27 +333,22 @@ async fn commit(
         )
         .await?;
         state.mark_unsettled(target);
-        tx.commit().await?;
-        return Ok(delta);
+        return Ok((tx, delta));
     }
 }
 
 #[cfg(test)]
-pub(crate) async fn interrupt_upload(
+async fn stage_interruption(
     state: &RepostoreState,
     target: &Target,
-    prpa: &Prpa,
     file: FileName,
     body: Body,
-    point: crate::importer::CrashPoint,
-) -> Result<()> {
-    use crate::importer::CrashPoint;
+) -> Result<(journal::Intent, Vec<BinaryFile>)> {
     let stage = RepoLayout::repository_staging()?.join("0")?;
     state.volume.ensure_tree(&stage).await?;
     let incoming = receive::receive(state, &stage, file, body)
         .await
         .map_err(|_| anyhow::anyhow!("fixture upload failed"))?;
-    let _import = state.import_lock(target).lock_owned().await;
     let mut files = current(state, target).await?;
     let staged = merge(&mut files, incoming, Options::default())?;
     let files: Vec<_> = files.into_values().collect();
@@ -363,9 +361,40 @@ pub(crate) async fn interrupt_upload(
     )
     .await?;
     cleanup(state, &stage).await;
+    Ok((intent, files))
+}
+
+#[cfg(test)]
+pub(crate) async fn pending_upload(
+    state: &RepostoreState,
+    target: &Target,
+    prpa: &Prpa,
+    file: FileName,
+    body: Body,
+) -> Result<PgTransaction<'static>> {
+    let _import = state.import_lock(target).lock_owned().await;
+    let (_, files) = stage_interruption(state, target, file, body).await?;
+    let _view = state.view_lock(target).write_owned().await;
+    let (tx, _) = write_change(state, target, prpa, &files).await?;
+    Ok(tx)
+}
+
+#[cfg(test)]
+pub(crate) async fn interrupt_upload(
+    state: &RepostoreState,
+    target: &Target,
+    prpa: &Prpa,
+    file: FileName,
+    body: Body,
+    point: crate::importer::CrashPoint,
+) -> Result<()> {
+    use crate::importer::CrashPoint;
+    let _import = state.import_lock(target).lock_owned().await;
+    let (intent, files) = stage_interruption(state, target, file, body).await?;
     if !matches!(point, CrashPoint::Prepared) {
         let _view = state.view_lock(target).write_owned().await;
-        commit(state, target, prpa, &files).await?;
+        let (tx, _) = write_change(state, target, prpa, &files).await?;
+        tx.commit().await?;
         if matches!(point, CrashPoint::PackageExchanged) {
             intent.install(state, target).await?;
         }

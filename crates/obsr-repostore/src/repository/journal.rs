@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Result, ensure};
+use obsr_db::advisory;
 use obsr_db::build::Target;
 use obsr_db::build::binaries::BinaryFile;
 use obsr_filestore::{VolumePath, layout::RepoLayout};
@@ -17,6 +18,17 @@ pub(crate) const DIRECTORY: &str = "_repository";
 const PREPARED: &str = "prepared.json";
 const VIEW: &str = "view";
 const MARKER: &str = ".snapshot";
+const WRITER: &str = "repository-upload";
+
+fn lock_name(target: &Target) -> String {
+    format!("{}/{}", target.repository_id, target.arch)
+}
+
+/// Unlike a generation row, this lock also exists during the first INSERT.
+pub(super) async fn lock_writer(tx: &mut sqlx::PgTransaction<'_>, target: &Target) -> Result<()> {
+    advisory::xact_lock(tx, WRITER, &lock_name(target)).await?;
+    Ok(())
+}
 
 /// A bounded marker for the ordered (filename, sha256) set. FileName cannot
 /// contain NUL and the hexadecimal digest is fixed width.
@@ -95,8 +107,9 @@ impl Intent {
     }
 }
 
-/// Both target locks are held. PostgreSQL decides an ambiguous commit; an
-/// unchanged upload never creates an intent, so a match implies commit.
+/// The local locks exclude new writers, but a lost COMMIT response can leave
+/// the previous backend running. Only take a fresh snapshot after its transaction
+/// lock is released. On contention keep both the intent and the reader fence.
 pub(crate) async fn replay(
     state: &RepostoreState,
     target: &Target,
@@ -109,6 +122,13 @@ pub(crate) async fn replay(
         path: path.clone(),
         digest: serde_json::from_slice(&bytes)?,
     };
+    state.mark_unsettled(target);
+    let fence = advisory::try_session_lock(&state.db, WRITER, &lock_name(target)).await?;
+    ensure!(
+        fence.is_some(),
+        "repository upload transaction still in progress"
+    );
+    drop(fence);
     if fingerprint(super::current(state, target).await?.values()) == intent.digest {
         intent.install(state, target).await?;
         full::ensure(state, target).await?;
