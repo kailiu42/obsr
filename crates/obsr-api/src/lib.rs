@@ -19,5 +19,5 @@ mod ui;
 mod xml;
 
 pub use app::Api;
-pub use build::BuildReads;
+pub use build::{BuildReads, RepositoryUploadError, RepositoryUploads};
 pub use ui::{openapi::ui_openapi, sse::SseOptions};
