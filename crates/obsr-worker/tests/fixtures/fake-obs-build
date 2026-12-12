@@ -1,0 +1,64 @@
+#!/bin/sh
+set -eu
+
+PATH=/usr/bin:/bin
+export PATH
+control="${0%/*}/control"
+root=
+log=
+kill_build=no
+recipe=
+sysrq=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --root) root=$2; shift ;;
+        --logfile) log=$2; shift ;;
+        --kill) kill_build=yes ;;
+        --sysrq) sysrq=$2; shift ;;
+        */demo.spec) recipe=$1 ;;
+    esac
+    shift
+done
+
+[ -n "$root" ]
+if [ -n "$sysrq" ]; then
+    printf 'fixture sysrq: %s\n' "$sysrq" >>"${root%/*}/.build.log"
+    exit 0
+fi
+pidfile="$root/.fake-pid"
+if [ "$kill_build" = yes ]; then
+    if [ -f "$pidfile" ]; then
+        read -r pid <"$pidfile"
+        : >"$control/killing.$pid"
+        while [ -d "$control" ] && [ -e "$control/hold-kills" ] && [ ! -e "$control/kill.$pid" ]; do
+            sleep 0.02
+        done
+        kill -TERM "$pid" 2>/dev/null || :
+    fi
+    exit 0
+fi
+
+[ -n "$log" ]
+if [ "${OBSR_TEST_OUTSIDE_ENV+x}" ]; then
+    printf '%s\n' 'worker environment leaked into build' >>"$log"
+    exit 1
+fi
+if [ -z "$recipe" ] || [ "$(cat "$recipe")" != 'Name: demo' ]; then
+    printf '%s\n' 'downloaded recipe missing or corrupt' >>"$log"
+    exit 1
+fi
+
+mkdir -p "$root/.build.packages/RPMS/x86_64"
+trap 'exit 1' TERM
+trap 'rm -f "$pidfile"' EXIT
+printf '%s\n' "$$" >"$pidfile"
+printf '%s\n' 'fixture build has started and is awaiting release' >>"$log"
+slot="${root%/*}"
+slot="${slot##*/}"
+: >"$control/running.$slot.$$"
+while [ -d "$control" ] && [ ! -e "$control/build.$$" ]; do
+    sleep 0.02
+done
+[ -d "$control" ]
+printf '%s\n' 'fixture build is complete' >>"$log"
+printf '%s\n' 'fake rpm contents' >"$root/.build.packages/RPMS/x86_64/demo.rpm"

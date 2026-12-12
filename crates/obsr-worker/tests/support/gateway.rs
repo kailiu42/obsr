@@ -1,0 +1,493 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use obsr_proto::capability::CAPABILITY_METADATA_KEY;
+use obsr_proto::worker::v1::session_request::Message as FromWorker;
+use obsr_proto::worker::v1::session_response::Message as ToWorker;
+use obsr_proto::worker::v1::worker_gateway_server::{WorkerGateway, WorkerGatewayServer};
+use obsr_proto::worker::v1::{
+    AssignJob, BeginUploadRequest, BeginUploadResponse, CommitResultRequest, CommitResultResponse,
+    CommitResultStatus, Heartbeat, Hello, JobFinished, JobStarted, Ready, ResolveInputsRequest,
+    ResolveInputsResponse, SessionRequest, SessionResponse, StreamLogRequest, StreamLogResponse,
+    Welcome,
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tonic::transport::Server;
+use tonic::{Request, Response, Status, Streaming};
+
+use super::idp::Credentials;
+use super::storage::{Storage, StoreServer};
+use super::tls::{self, Pki};
+use super::{capability, within};
+
+pub(crate) struct Session {
+    pub(crate) hello: Hello,
+    pub(crate) access_generation: u64,
+    tx: mpsc::Sender<Result<SessionResponse, Status>>,
+    rx: mpsc::UnboundedReceiver<FromWorker>,
+    barrier: u64,
+}
+
+impl Session {
+    pub(crate) async fn send(&self, message: ToWorker) {
+        self.tx
+            .send(Ok(SessionResponse {
+                message: Some(message),
+            }))
+            .await
+            .expect("deliver scripted session message");
+    }
+
+    pub(crate) async fn welcome(&self) {
+        self.send(ToWorker::Welcome(Welcome {
+            session_id: "fixture-session".into(),
+            protocol_revision: self.hello.protocol_revision,
+            heartbeat_interval: 1,
+        }))
+        .await;
+    }
+
+    pub(crate) async fn cut(self) {
+        self.tx
+            .send(Err(Status::unavailable("fixture disconnected")))
+            .await
+            .expect("abort active session stream");
+    }
+
+    pub(crate) async fn next(&mut self) -> FromWorker {
+        within("worker session frame", self.rx.recv())
+            .await
+            .expect("worker closed session unexpectedly")
+    }
+
+    pub(crate) async fn ready(&mut self) -> Ready {
+        within("Ready", async {
+            loop {
+                if let FromWorker::Ready(ready) = self.next().await {
+                    return ready;
+                }
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn heartbeat(&mut self) -> Heartbeat {
+        within("Heartbeat", async {
+            loop {
+                if let FromWorker::Heartbeat(heartbeat) = self.next().await {
+                    return heartbeat;
+                }
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn started(&mut self, id: u64) -> JobStarted {
+        within(&format!("JobStarted for {id}"), async {
+            loop {
+                match self.next().await {
+                    FromWorker::JobStarted(started) if started.job_id == id => return started,
+                    FromWorker::JobFinished(finished) if finished.job_id == id => {
+                        panic!("job finished before it was started: {finished:?}");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn finished(&mut self, id: u64) -> JobFinished {
+        within(&format!("JobFinished for {id}"), async {
+            loop {
+                match self.next().await {
+                    FromWorker::JobStarted(started) if started.job_id == id => {
+                        panic!("unexpected or duplicate JobStarted: {started:?}");
+                    }
+                    FromWorker::JobFinished(finished) if finished.job_id == id => return finished,
+                    _ => {}
+                }
+            }
+        })
+        .await
+    }
+
+    /// Round-trip a rejected frame to know earlier messages were handled, not
+    /// merely buffered in the server transport. It never starts a build.
+    pub(crate) async fn barrier(&mut self) {
+        self.barrier += 1;
+        let id = 10_000 + self.barrier;
+        self.send(ToWorker::AssignJob(AssignJob {
+            job_id: id,
+            attempt: 1,
+            lease_id: 1,
+            lease_expires_at: super::unix_after(90),
+            capability_token: "malformed".into(),
+            ..Default::default()
+        }))
+        .await;
+        assert!(
+            !self.finished(id).await.committed,
+            "barrier attempt committed"
+        );
+    }
+}
+
+pub(crate) enum CommitReply {
+    Rejected,
+    Mismatch,
+    AlreadyCommitted,
+    Held {
+        entered: oneshot::Sender<()>,
+        reply: oneshot::Receiver<Result<CommitResultStatus, Status>>,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct Published {
+    pub(crate) request: CommitResultRequest,
+    pub(crate) access_generation: u64,
+    pub(crate) capability_generation: u64,
+}
+
+#[derive(Debug)]
+enum Observation {
+    Commit(Published),
+    Finished(u64),
+}
+
+#[derive(Default)]
+struct Journal {
+    commits: VecDeque<CommitReply>,
+    sequence: Vec<Observation>,
+    logs: BTreeMap<u64, Vec<u8>>,
+    starts: BTreeMap<u64, usize>,
+    untrusted_input: Option<String>,
+    expire_upload: bool,
+    begins: usize,
+}
+
+#[derive(Clone)]
+struct Gateway {
+    auth: Credentials,
+    sessions: mpsc::UnboundedSender<Session>,
+    inputs: ResolveInputsResponse,
+    store: Storage,
+    upload_origin: String,
+    journal: Arc<Mutex<Journal>>,
+}
+
+pub(crate) struct GatewayServer {
+    pub(super) url: String,
+    sessions: mpsc::UnboundedReceiver<Session>,
+    journal: Arc<Mutex<Journal>>,
+    task: JoinHandle<()>,
+}
+
+impl GatewayServer {
+    pub(super) async fn start(pki: &Pki, idp: Credentials, store: &StoreServer) -> Self {
+        let (listener, address) = tls::bind().await;
+        let (sessions, rx) = mpsc::unbounded_channel();
+        let journal = Arc::new(Mutex::new(Journal::default()));
+        let gateway = Gateway {
+            auth: idp,
+            sessions,
+            inputs: store.inputs(),
+            store: store.storage(),
+            upload_origin: store.origin.clone(),
+            journal: Arc::clone(&journal),
+        };
+        let tls = pki.grpc();
+        let task = tokio::spawn(async move {
+            Server::builder()
+                .tls_config(tls)
+                .expect("configure gRPC mTLS")
+                .add_service(WorkerGatewayServer::new(gateway))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .expect("serve test gateway");
+        });
+        Self {
+            url: format!("https://{address}"),
+            sessions: rx,
+            journal,
+            task,
+        }
+    }
+
+    pub(crate) async fn accept(&mut self) -> Session {
+        within("Hello on a TLS session", self.sessions.recv())
+            .await
+            .expect("expected the worker to connect to the test gateway")
+    }
+
+    pub(crate) fn script(&self, replies: impl IntoIterator<Item = CommitReply>) {
+        self.journal
+            .lock()
+            .expect("gateway journal")
+            .commits
+            .extend(replies);
+    }
+
+    pub(super) fn use_input_url(&self, url: String) {
+        self.journal
+            .lock()
+            .expect("gateway journal")
+            .untrusted_input = Some(url);
+    }
+
+    pub(crate) fn expire_next_upload(&self) {
+        self.journal.lock().expect("gateway journal").expire_upload = true;
+    }
+
+    pub(crate) fn begin_count(&self) -> usize {
+        self.journal.lock().expect("gateway journal").begins
+    }
+
+    pub(crate) fn check_publication(
+        &self,
+        job: u64,
+        count: usize,
+        check: impl FnOnce(&[&Published]),
+    ) {
+        let journal = self.journal.lock().expect("gateway journal");
+        let mut calls = Vec::new();
+        let mut reported = false;
+        for entry in &journal.sequence {
+            match entry {
+                Observation::Commit(commit) if commit.request.job_id == job => {
+                    assert!(!reported, "job {job} committed after JobFinished");
+                    calls.push(commit);
+                }
+                Observation::Finished(id) if *id == job => {
+                    assert!(!reported, "job {job} reported JobFinished again");
+                    reported = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            reported,
+            "completion of job {job} never reached the gateway"
+        );
+        assert_eq!(calls.len(), count, "commit calls for job {job}: {calls:?}");
+        check(&calls);
+    }
+
+    pub(crate) fn live_log(&self, job: u64) -> Vec<u8> {
+        self.journal
+            .lock()
+            .expect("gateway journal")
+            .logs
+            .get(&job)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn starts(&self, job: u64) -> usize {
+        self.journal
+            .lock()
+            .expect("gateway journal")
+            .starts
+            .get(&job)
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for GatewayServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Gateway {
+    fn access_generation<T>(&self, request: &Request<T>) -> Option<u64> {
+        self.auth
+            .generation(request.metadata().get("authorization")?.to_str().ok()?)
+    }
+
+    fn authorize_job<T>(&self, request: &Request<T>, job: u64) -> Option<(u64, u64)> {
+        let access = self.access_generation(request)?;
+        let cap = request
+            .metadata()
+            .get(CAPABILITY_METADATA_KEY)?
+            .to_str()
+            .ok()?;
+        let (id, generation) = cap.strip_prefix("obsrcap.fixture-")?.split_once('-')?;
+        let generation = generation.parse().ok()?;
+        (id.parse::<u64>().ok()? == job && cap == capability(job, generation))
+            .then_some((access, generation))
+    }
+}
+
+#[tonic::async_trait]
+impl WorkerGateway for Gateway {
+    type SessionStream = ReceiverStream<Result<SessionResponse, Status>>;
+
+    async fn session(
+        &self,
+        request: Request<Streaming<SessionRequest>>,
+    ) -> Result<Response<Self::SessionStream>, Status> {
+        let access_generation = self
+            .access_generation(&request)
+            .ok_or_else(|| Status::unauthenticated("unissued worker access token"))?;
+        let mut inbound = request.into_inner();
+        let Some(FromWorker::Hello(hello)) = inbound.message().await?.and_then(|msg| msg.message)
+        else {
+            return Err(Status::invalid_argument("expected Hello first"));
+        };
+        let (responses, receiver) = mpsc::channel(16);
+        let (frames, rx) = mpsc::unbounded_channel();
+        self.sessions
+            .send(Session {
+                hello,
+                access_generation,
+                tx: responses,
+                rx,
+                barrier: 0,
+            })
+            .map_err(|_| Status::unavailable("test no longer accepts sessions"))?;
+        let journal = Arc::clone(&self.journal);
+        tokio::spawn(async move {
+            while let Ok(Some(request)) = inbound.message().await {
+                if let Some(message) = request.message {
+                    match &message {
+                        FromWorker::JobFinished(finished) => journal
+                            .lock()
+                            .expect("gateway journal")
+                            .sequence
+                            .push(Observation::Finished(finished.job_id)),
+                        FromWorker::JobStarted(started) => {
+                            let mut journal = journal.lock().expect("gateway journal");
+                            *journal.starts.entry(started.job_id).or_default() += 1;
+                        }
+                        _ => {}
+                    }
+                    if frames.send(message).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(receiver)))
+    }
+
+    async fn stream_log(
+        &self,
+        request: Request<Streaming<StreamLogRequest>>,
+    ) -> Result<Response<StreamLogResponse>, Status> {
+        let auth = self.access_generation(&request);
+        let capability = request.metadata().get(CAPABILITY_METADATA_KEY).cloned();
+        let mut inbound = request.into_inner();
+        let mut received_offset = 0;
+        while let Some(chunk) = inbound.message().await? {
+            let prefix = format!("obsrcap.fixture-{}-", chunk.job_id);
+            if auth.is_none()
+                || capability
+                    .as_ref()
+                    .and_then(|cap| cap.to_str().ok())
+                    .is_none_or(|cap| !cap.starts_with(&prefix))
+            {
+                return Err(Status::unauthenticated("invalid log credentials"));
+            }
+            // A retry can overlap bytes already received on an earlier stream.
+            let mut journal = self.journal.lock().expect("gateway journal");
+            let log = journal.logs.entry(chunk.job_id).or_default();
+            let offset = chunk.offset as usize;
+            if offset > log.len() {
+                return Err(Status::invalid_argument("noncontiguous log stream"));
+            }
+            let skip = (log.len() - offset).min(chunk.data.len());
+            log.extend_from_slice(&chunk.data[skip..]);
+            received_offset = log.len() as u64;
+        }
+        Ok(Response::new(StreamLogResponse { received_offset }))
+    }
+
+    async fn resolve_inputs(
+        &self,
+        request: Request<ResolveInputsRequest>,
+    ) -> Result<Response<ResolveInputsResponse>, Status> {
+        self.authorize_job(&request, request.get_ref().job_id)
+            .ok_or_else(|| Status::unauthenticated("invalid input credentials"))?;
+        let mut inputs = self.inputs.clone();
+        if let Some(url) = &self
+            .journal
+            .lock()
+            .expect("gateway journal")
+            .untrusted_input
+        {
+            inputs.sources[0].url.clone_from(url);
+        }
+        Ok(Response::new(inputs))
+    }
+
+    async fn begin_upload(
+        &self,
+        request: Request<BeginUploadRequest>,
+    ) -> Result<Response<BeginUploadResponse>, Status> {
+        let job = request.get_ref().job_id;
+        self.authorize_job(&request, job)
+            .ok_or_else(|| Status::unauthenticated("invalid upload credentials"))?;
+        let expires_at = {
+            let mut journal = self.journal.lock().expect("gateway journal");
+            journal.begins += 1;
+            if std::mem::take(&mut journal.expire_upload) {
+                1
+            } else {
+                super::unix_after(90)
+            }
+        };
+        Ok(Response::new(BeginUploadResponse {
+            upload_url: format!("{}/upload/{job}/1", self.upload_origin),
+            max_chunk_bytes: super::storage::CHUNK as u32,
+            expires_at,
+        }))
+    }
+
+    async fn commit_result(
+        &self,
+        request: Request<CommitResultRequest>,
+    ) -> Result<Response<CommitResultResponse>, Status> {
+        let (access_generation, capability_generation) = self
+            .authorize_job(&request, request.get_ref().job_id)
+            .ok_or_else(|| Status::unauthenticated("invalid commit credentials"))?;
+        if capability_generation != request.get_ref().lease_id {
+            return Err(Status::failed_precondition(
+                "commit capability/lease mismatch",
+            ));
+        }
+        let request = request.into_inner();
+        let mismatched = self.store.mismatched(&request);
+        let reply = {
+            let mut journal = self.journal.lock().expect("gateway journal");
+            journal.sequence.push(Observation::Commit(Published {
+                request,
+                access_generation,
+                capability_generation,
+            }));
+            journal.commits.pop_front()
+        };
+        let status = match reply {
+            None if mismatched.is_empty() => CommitResultStatus::Accepted,
+            None | Some(CommitReply::Mismatch) => CommitResultStatus::Mismatch,
+            Some(CommitReply::Rejected) => {
+                return Err(Status::failed_precondition("fixture fenced job"));
+            }
+            Some(CommitReply::AlreadyCommitted) => CommitResultStatus::AlreadyCommitted,
+            Some(CommitReply::Held { entered, reply }) => {
+                let _ = entered.send(());
+                reply
+                    .await
+                    .map_err(|_| Status::cancelled("fixture dropped commit gate"))??
+            }
+        };
+        Ok(Response::new(CommitResultResponse {
+            status: status.into(),
+            mismatched,
+        }))
+    }
+}
