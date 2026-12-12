@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package obsr.buildinfo.v1;
+
+// Internal h2c service. Requires a projected service-account bearer token.
+service BuildInfoService {
+  // Computes build information without creating or modifying a build job.
+  rpc GetBuildInfo(GetBuildInfoRequest) returns (GetBuildInfoResponse);
+}
+
+message GetBuildInfoRequest {
+  string project = 1;
+  string repository = 2;
+  string arch = 3;
+  oneof subject {
+    string package = 4;            // Package name, optionally with a :flavor suffix.
+    string repository_flavor = 5;  // Empty for _repository without a flavor.
+  }
+  repeated string add = 6;  // Additional direct build dependencies.
+  bool internal = 7;        // Return job-form build information.
+  bool debug = 8;           // Include the dependency expansion trace.
+  optional bytes upload = 9;  // Present for POST, even when the body is empty.
+}
+
+message GetBuildInfoResponse {
+  string buildinfo_xml = 1;
+}

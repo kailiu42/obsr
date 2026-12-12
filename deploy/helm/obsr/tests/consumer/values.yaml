@@ -7,6 +7,8 @@ obsr:
   scheduler:
     enabled: true
     arches: [x86_64]
+    buildinfo:
+      enabled: false
     config:
       scheduler:
         arch: x86_64

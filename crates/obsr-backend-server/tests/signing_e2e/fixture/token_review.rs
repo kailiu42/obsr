@@ -1,10 +1,11 @@
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::post;
 use axum::serve::Listener;
@@ -17,20 +18,19 @@ use rustls::ServerConfig;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 use tokio::{fs, time};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
+use tokio_util::sync::CancellationToken;
 
-use super::Server;
-
-pub(super) const AUDIENCE: &str = "obsr-signer";
 pub(super) const ADMIN_ACCOUNT: &str = "system:serviceaccount:obsr:obsr-api";
 pub(super) const SIGNING_ACCOUNT: &str = "system:serviceaccount:obsr:obsr-repostore";
 const ADMIN_TOKEN: &str = "test-admin-token";
 const SIGNING_TOKEN: &str = "test-signing-token";
 const REVIEW_TOKEN: &str = "test-reviewer-token";
+const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 
-// Kubernetes is the only substituted system in the signing path. Carry real
-// HTTPS TokenReviews so the signer exercises both identity policies.
+// Use real HTTPS TokenReviews with two different service-account identities.
 pub(super) struct TokenReview {
     pub(super) endpoint: String,
     pub(super) ca_file: PathBuf,
@@ -41,7 +41,7 @@ pub(super) struct TokenReview {
 }
 
 impl TokenReview {
-    pub(super) async fn start(root: &Path) -> Result<Self> {
+    pub(super) async fn start(root: &Path, audience: &'static str) -> Result<Self> {
         let mut ca = CertificateParams::default();
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
@@ -82,8 +82,10 @@ impl TokenReview {
         fs::write(&review_token, REVIEW_TOKEN).await?;
         fs::write(&signing_token, SIGNING_TOKEN).await?;
         fs::write(&admin_token, ADMIN_TOKEN).await?;
-        let router =
-            Router::new().route("/apis/authentication.k8s.io/v1/tokenreviews", post(review));
+        let router = Router::new().route(
+            "/apis/authentication.k8s.io/v1/tokenreviews",
+            post(move |headers, request| review(audience, headers, request)),
+        );
         let server = Server::spawn(|shutdown| async move {
             axum::serve(listener, router)
                 .with_graceful_shutdown(shutdown.cancelled_owned())
@@ -101,7 +103,11 @@ impl TokenReview {
     }
 }
 
-async fn review(headers: HeaderMap, Json(request): Json<Value>) -> Result<Json<Value>, StatusCode> {
+async fn review(
+    audience: &str,
+    headers: HeaderMap,
+    Json(request): Json<Value>,
+) -> Result<Json<Value>, StatusCode> {
     if headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -112,7 +118,7 @@ async fn review(headers: HeaderMap, Json(request): Json<Value>) -> Result<Json<V
     }
     if request["apiVersion"] != "authentication.k8s.io/v1"
         || request["kind"] != "TokenReview"
-        || request["spec"]["audiences"] != json!([AUDIENCE])
+        || request["spec"]["audiences"] != json!([audience])
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -125,9 +131,38 @@ async fn review(headers: HeaderMap, Json(request): Json<Value>) -> Result<Json<V
         "status": {
             "authenticated": true,
             "user": {"username": username},
-            "audiences": [AUDIENCE]
+            "audiences": [audience]
         }
     })))
+}
+
+pub(super) struct Server {
+    shutdown: CancellationToken,
+    task: JoinHandle<Result<()>>,
+}
+
+impl Server {
+    pub(super) fn spawn<Fut>(serve: impl FnOnce(CancellationToken) -> Fut) -> Self
+    where
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(serve(shutdown.clone()));
+        Self { shutdown, task }
+    }
+
+    pub(super) async fn stop(mut self) -> Result<()> {
+        self.shutdown.cancel();
+        time::timeout(STOP_TIMEOUT, &mut self.task)
+            .await
+            .context("stop fixture server")??
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 struct TlsListener {

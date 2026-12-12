@@ -66,7 +66,15 @@ pub struct Checker {
     metadata: Metadata,
 }
 
-fn search_path(id: i64, targets: &Targets) -> Result<Vec<SchedulingTarget>> {
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PathError {
+    #[error("cross builds are not supported yet")]
+    CrossBuild,
+    #[error("repository {0} does not exist")]
+    Missing(obsr_model::types::Prp),
+}
+
+pub(crate) fn search_path(id: i64, targets: &Targets) -> Result<Vec<SchedulingTarget>, PathError> {
     let mut stack = vec![id];
     let mut seen = BTreeSet::new();
     let mut path = Vec::new();
@@ -77,10 +85,10 @@ fn search_path(id: i64, targets: &Targets) -> Result<Vec<SchedulingTarget>> {
         let target = &targets[&id];
         for dep in target.paths.iter().rev() {
             if dep.kind == RepositoryPathKind::HostSystem {
-                bail!("cross builds are not supported yet");
+                return Err(PathError::CrossBuild);
             }
             if !targets.contains_key(&dep.repository_id) {
-                bail!("repository {} does not exist", dep.target);
+                return Err(PathError::Missing(dep.target.clone()));
             }
             stack.push(dep.repository_id);
         }
@@ -231,7 +239,7 @@ impl Evaluation<'_> {
                         release_name: info.and_then(|v| v.releasename.as_deref()),
                         origin: package.origin,
                         flags: &package.flags,
-                        source_error: package.source_error.as_deref(),
+                        source_error: package.source_error(),
                         recipe,
                         current_job: self.jobs.get(name).is_some_and(|job| {
                             Some(&job.srcmd5) == package.srcmd5.as_ref()
@@ -328,6 +336,17 @@ impl Evaluation<'_> {
 }
 
 impl Checker {
+    /// Resolves current build inputs without creating a job or requiring leadership.
+    ///
+    /// # Errors
+    /// Returns a protocol status for invalid input, missing targets and service failures.
+    pub async fn buildinfo(
+        &self,
+        request: obsr_storage_client::buildinfo::proto::GetBuildInfoRequest,
+    ) -> Result<BuildInfo, tonic::Status> {
+        crate::ondemand::compute(&self.pool, &self.sources, request).await
+    }
+
     pub fn invalidate_links(&self) {
         self.sources.invalidate_links();
     }

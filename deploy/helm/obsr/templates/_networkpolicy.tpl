@@ -4,6 +4,8 @@
 {{- $components := $allow.components | default list -}}
 {{- $ports := $allow.ports -}}
 {{- $signer := eq .component "signer" -}}
+{{- $buildinfo := and .root.Values.scheduler.enabled .root.Values.scheduler.buildinfo.enabled -}}
+{{- $buildinfoIngress := and $buildinfo .root.Values.api.enabled (eq .component "scheduler") -}}
 {{- if $signer -}}
   {{- $components = list "repostore" "api" -}}
   {{- $ports = list (include "obsr.signer.port" .) -}}
@@ -30,13 +32,14 @@
   {{- $gateway = true -}}
 {{- end -}}
 {{- $appIngress := or $components $gateway -}}
-{{- $ingress := or $appIngress $allow.metrics -}}
+{{- $ingress := or $appIngress $allow.metrics $buildinfoIngress -}}
 {{- $egress := list -}}
 {{- if or $signer $policy.egress.enabled -}}
   {{- $egress = $allow.egress | default list -}}
   {{- if eq .component "scheduler" -}}
     {{- if not $egress -}}
-      {{- fail "networkPolicy.allow.scheduler.egress must allow PostgreSQL and DNS when scheduler egress is restricted" -}}
+      {{- $tokenReview := ternary ", the Kubernetes API," "" $buildinfo -}}
+      {{- fail (printf "networkPolicy.allow.scheduler.egress must allow PostgreSQL%s and DNS when scheduler egress is restricted" $tokenReview) -}}
     {{- end -}}
     {{- $stores := list -}}
     {{- range $store := list "srcstore" "repostore" -}}
@@ -55,6 +58,11 @@
   {{- $peer := include "obsr.selectorLabels" (dict "root" .root "component" "signer") | fromYaml -}}
   {{- $rule := dict "to" (list (dict "podSelector" (dict "matchLabels" $peer))) "ports" (list (dict "protocol" "TCP" "port" (int (include "obsr.signer.port" .)))) -}}
   {{- $egress = append ($egress | default list) $rule -}}
+{{- end -}}
+{{- if and $policy.egress.enabled (eq .component "api") $buildinfo -}}
+  {{- $peer := include "obsr.selectorLabels" (dict "root" .root "component" "scheduler") | fromYaml -}}
+  {{- $port := include "obsr.scheduler.buildinfoPort" . | int -}}
+  {{- $egress = append $egress (dict "to" (list (dict "podSelector" (dict "matchLabels" $peer))) "ports" (list (dict "protocol" "TCP" "port" $port))) -}}
 {{- end -}}
 {{- if or $ingress $egress }}
 {{- if and $appIngress (not $ports) -}}
@@ -108,6 +116,15 @@ spec:
         - protocol: TCP
           port: {{ . }}
         {{- end }}
+    {{- end }}
+    {{- if $buildinfoIngress }}
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "obsr.selectorLabels" (dict "root" .root "component" "api") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ include "obsr.scheduler.buildinfoPort" . }}
     {{- end }}
     {{- if $allow.metrics }}
     - from:

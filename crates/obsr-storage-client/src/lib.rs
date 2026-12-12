@@ -3,6 +3,8 @@
 //! Use [`StorageClient`] for service identity and [`worker`] for job capabilities.
 //! RFC-0001 §§4, 6, 10.
 
+#[cfg(feature = "buildinfo")]
+pub mod buildinfo;
 mod client;
 mod credentials;
 pub mod routes;

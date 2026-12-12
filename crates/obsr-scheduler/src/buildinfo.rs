@@ -3,8 +3,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str;
 
+use anyhow::Result;
 use bstr::BString;
 use obsr_buildrecipe::prjconf::BuildConfig;
+use obsr_db::build::{Target, history::next_bcnt};
 use obsr_model::{
     types::{FileName, MultibuildName, Prpa, VRev},
     xml::{
@@ -13,8 +15,12 @@ use obsr_model::{
     },
 };
 use obsr_solv::{Pool, PreparedHashes};
+use sqlx::PgConnection;
 
 use crate::sources::{Prepared, PreparedPackage, PreparedRecipe};
+
+// Repository snapshots use `project/repository`; the uploaded intrepo has no OBS location.
+pub(super) const LOCAL_DEPS_REPO: &str = "";
 
 /// Render the RPM release using the selected project's template and build counter.
 ///
@@ -49,7 +55,14 @@ pub(super) struct JobInfo<'a> {
 
 impl<'a> JobInfo<'a> {
     pub fn new(prepared: &'a Prepared) -> Self {
-        let paths = prepared
+        Self {
+            prepared,
+            paths: Self::paths(prepared),
+        }
+    }
+
+    pub fn paths(prepared: &Prepared) -> Vec<BuildPath> {
+        prepared
             .solv
             .iter()
             .map(|repo| {
@@ -58,8 +71,57 @@ impl<'a> JobInfo<'a> {
                 path.repository = Some(repo.target.repository().to_string());
                 path
             })
-            .collect();
-        Self { prepared, paths }
+            .collect()
+    }
+
+    fn target_base(target: &Prpa, name: Option<&MultibuildName>) -> BuildInfo {
+        let mut info = BuildInfo::default();
+        info.project = Some(target.project().clone());
+        info.repository = Some(target.repository().clone());
+        info.package = name.cloned();
+        info.arch = Some(target.arch().clone());
+        info
+    }
+
+    pub(crate) fn target_error(
+        target: &Prpa,
+        name: Option<&MultibuildName>,
+        error: String,
+    ) -> BuildInfo {
+        let mut info = Self::target_base(target, name);
+        info.error = Some(error);
+        info
+    }
+
+    pub fn source_base(
+        target: &Prpa,
+        name: Option<&MultibuildName>,
+        package: &PreparedPackage,
+    ) -> BuildInfo {
+        let mut info = Self::target_base(target, name);
+        info.srcmd5.clone_from(&package.srcmd5);
+        info.verifymd5 = package
+            .verifymd5
+            .as_ref()
+            .or(package.srcmd5.as_ref())
+            .cloned();
+        if let Some(revision) = &package.revision {
+            info.rev = Some(
+                revision
+                    .rev
+                    .to_string()
+                    .try_into()
+                    .expect("a stored numeric revision is a valid revision selector"),
+            );
+            info.revtime = revision.time.unix_timestamp().try_into().ok();
+        }
+        info.file = package
+            .recipe
+            .as_ref()
+            .map(|recipe| &recipe.file)
+            .or(package.selected_file.as_ref())
+            .map(ToString::to_string);
+        info
     }
 
     pub fn package(
@@ -70,28 +132,28 @@ impl<'a> JobInfo<'a> {
         previous_subpacks: &[String],
         debuginfo: bool,
     ) -> Result<BuildInfo, String> {
-        let target = &self.prepared.target;
-        let config = &self.prepared.config;
-        let source = package
-            .srcmd5
-            .as_ref()
-            .ok_or_else(|| "missing source checksum".to_owned())?;
-        let mut info = BuildInfo::default();
-        info.project = Some(target.project().clone());
-        info.repository = Some(target.repository().clone());
-        info.package = Some(name.clone());
-        info.arch = Some(target.arch().clone());
-        info.srcmd5 = Some(source.clone());
-        info.verifymd5 = Some(package.verifymd5.as_ref().unwrap_or(source).clone());
-        if let Some(revision) = &package.revision {
-            info.rev = Some(
-                revision
-                    .rev
-                    .to_string()
-                    .parse()
-                    .map_err(|error| format!("invalid source revision: {error}"))?,
-            );
-            info.revtime = revision.time.unix_timestamp().try_into().ok();
+        let mut info = Self::source_base(&self.prepared.target, Some(name), package);
+        Self::set_versrel(&mut info, package, recipe)?;
+        Self::set_recipe_fields(
+            &mut info,
+            &self.prepared.config,
+            package,
+            recipe,
+            BuildInfoView::Scheduled,
+        )?;
+        info.debuginfo = debuginfo.then_some(true);
+        info.subpackages = previous_subpacks.to_vec();
+        info.paths.clone_from(&self.paths);
+        Ok(info)
+    }
+
+    pub fn set_versrel(
+        info: &mut BuildInfo,
+        package: &PreparedPackage,
+        recipe: &PreparedRecipe,
+    ) -> Result<(), String> {
+        if info.srcmd5.is_none() {
+            return Err("missing source checksum".to_owned());
         }
         let version = recipe
             .info
@@ -107,29 +169,104 @@ impl<'a> JobInfo<'a> {
                     .and_then(|rev| rev.version.as_deref())
             })
             .ok_or_else(|| "missing recipe version".to_owned())?;
-        let vrev = package.vrev.as_ref().map_or("0", VRev::as_str);
-        info.versrel = Some(format!("{version}-{vrev}"));
-        info.file = Some(recipe.file.to_string());
-        info.debuginfo = debuginfo.then_some(true);
+        info.versrel = Some(format!("{version}-{}", version_revision(package)));
+        Ok(())
+    }
+
+    pub fn set_recipe_fields(
+        info: &mut BuildInfo,
+        config: &BuildConfig,
+        package: &PreparedPackage,
+        recipe: &PreparedRecipe,
+        view: BuildInfoView,
+    ) -> Result<(), String> {
         info.nouseforbuild = recipe.info.no_use_for_build.then_some(true);
-        info.constraintsmd5 = package.constraintsmd5.clone();
-        info.project_constraints = text_list(&config.constraint)?;
+        if view.has_job_fields() {
+            info.constraintsmd5.clone_from(&package.constraintsmd5);
+            info.project_constraints = text_list(&config.constraint)?;
+        } else {
+            // Report invalid project constraints consistently without copying hidden fields.
+            config
+                .constraint
+                .iter()
+                .try_for_each(|value| constraint_text(value).map(|_| ()))?;
+        }
         info.recipe_constraints = text_list(&recipe.info.build_constraints)?;
-        info.subpackages = previous_subpacks.to_vec();
-        info.paths.clone_from(&self.paths);
-        Ok(info)
+        Ok(())
+    }
+}
+
+fn version_revision(package: &PreparedPackage) -> &str {
+    package.vrev.as_ref().map_or("0", VRev::as_str)
+}
+
+/// Add the next read-only build counter for a GET whose recipe supplied a version.
+pub(crate) async fn add_build_counter(
+    conn: &mut PgConnection,
+    target: &Target,
+    prepared: &Prepared,
+    name: &MultibuildName,
+    info: &mut BuildInfo,
+) -> Result<()> {
+    let Some(versrel) = &info.versrel else {
+        return Ok(());
+    };
+    let count = u64::try_from(next_bcnt(conn, target, name, versrel).await?)?;
+    info.bcnt = Some(count);
+    match release(
+        &prepared.config,
+        version_revision(&prepared.packages[name]),
+        count,
+    ) {
+        Ok(value) => info.release = Some(value),
+        Err(error) => {
+            info.error.get_or_insert(error);
+        }
+    }
+    Ok(())
+}
+
+/// Strip scheduler-only state and project the recipe's public compatibility fields.
+pub(crate) fn fixup(info: &mut BuildInfo, recipe: Option<&PreparedRecipe>) {
+    info.job = None;
+    info.needed = None;
+    info.constraintsmd5 = None;
+    info.project_constraints.clear();
+    info.nounchanged = None;
+    info.revtime = None;
+    info.reason = None;
+    info.nodbgpkgs = None;
+    info.nosrcpkgs = None;
+    info.config = None;
+    info.specfile.clone_from(&info.file);
+    if let Some(recipe) = recipe {
+        // Public subpackages describe this recipe, not the previous build's binaries.
+        info.subpackages = recipe
+            .info
+            .subpacks
+            .iter()
+            .map(|name| String::from_utf8_lossy(name.as_slice()).into_owned())
+            .collect();
+    }
+    info.subpackages.sort_unstable();
+    info.debuginfo.get_or_insert(false);
+    for dep in &mut info.build_dependencies {
+        dep.package = None;
+        dep.repoarch = None;
+        dep.binary = None;
+        dep.annotation = None;
     }
 }
 
 fn text_list(values: &[BString]) -> Result<Vec<String>, String> {
     values
         .iter()
-        .map(|value| {
-            str::from_utf8(value.as_slice())
-                .map(str::to_owned)
-                .map_err(|error| format!("invalid build constraint: {error}"))
-        })
+        .map(|value| constraint_text(value).map(str::to_owned))
         .collect()
+}
+
+fn constraint_text(value: &BString) -> Result<&str, String> {
+    str::from_utf8(value.as_slice()).map_err(|error| format!("invalid build constraint: {error}"))
 }
 
 #[derive(Default)]
@@ -142,6 +279,19 @@ pub(super) struct InstallLists {
 /// Catalog row IDs and RPM names keyed by the selected filenames in one repository.
 pub(super) type IndexedBinaries = BTreeMap<FileName, (i64, String)>;
 
+#[derive(Clone, Copy)]
+pub(super) enum BuildInfoView {
+    Scheduled,
+    Internal,
+    Public,
+}
+
+impl BuildInfoView {
+    fn has_job_fields(self) -> bool {
+        !matches!(self, Self::Public)
+    }
+}
+
 /// Reuse the selected binary's job fields across builds of different source packages.
 pub(super) struct BinaryInputs<'a> {
     pool: &'a Pool,
@@ -150,6 +300,7 @@ pub(super) struct BinaryInputs<'a> {
     producers: HashMap<&'a str, Option<&'a MultibuildName>>,
     repositories: HashMap<String, &'a Prpa>,
     resolved: HashMap<&'a str, BuildDependency>,
+    view: BuildInfoView,
     pub(super) indexed_binaries: BTreeMap<&'a Prpa, IndexedBinaries>,
 }
 
@@ -171,8 +322,14 @@ impl<'a> BinaryInputs<'a> {
                 .map(|target| (target.prp().to_string(), target))
                 .collect(),
             resolved: HashMap::new(),
+            view: BuildInfoView::Scheduled,
             indexed_binaries: BTreeMap::new(),
         }
+    }
+
+    pub fn with_view(mut self, view: BuildInfoView) -> Self {
+        self.view = view;
+        self
     }
 
     pub fn dependencies(
@@ -219,65 +376,72 @@ impl<'a> BinaryInputs<'a> {
                     .pool
                     .pkg(*id)
                     .ok_or_else(|| format!("unknown binary {name}"))?;
-                let &target = self
-                    .repositories
-                    .get(package.repo_name())
-                    .ok_or_else(|| format!("unknown repository for {name}"))?;
-                let source = &self.hashes.dep2src[name];
                 let binary = package.data();
-                let index = binary
-                    .id
-                    .as_deref()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .zip(binary.path);
-                let indexed = index.is_some();
-                if let Some((id, path)) = index {
-                    self.indexed_binaries.entry(target).or_default().insert(
-                        path.try_into()
-                            .map_err(|e| format!("invalid :full path: {e}"))?,
-                        (id, binary.name.clone()),
-                    );
-                }
-
-                let checksum = binary
-                    .hdrmd5
-                    .ok_or_else(|| format!("missing hdrmd5 for {name}"))?;
                 let mut dep = BuildDependency::default();
                 dep.name = Some(binary.name);
-                dep.package = if target != self.local {
-                    // A remote RPM source need not be a valid OBS package.
-                    // Its pinned header, not a local success meta, is used.
-                    source.parse().ok()
-                } else if indexed {
-                    // A catalogued local binary's source name is not its ownership.
-                    // An upload has no package to resolve, even if its source name is valid.
-                    None
-                } else if let Some(Some(producer)) = self.producers.get(source.as_str()) {
-                    Some((*producer).clone())
-                } else {
-                    Some(
-                        source
-                            .parse()
-                            .map_err(|error| format!("source for {name}: {error}"))?,
-                    )
-                };
-                dep.project = Some(target.project().clone());
-                dep.repository = Some(target.repository().clone());
-                dep.repoarch = Some(target.arch().clone());
                 dep.arch = Some(
                     binary
                         .arch
                         .try_into()
                         .map_err(|error| format!("architecture for {name}: {error}"))?,
                 );
+                dep.epoch = binary.epoch;
+                dep.version = Some(binary.version);
+                dep.release = binary.release;
+                if package.repo_name() == LOCAL_DEPS_REPO {
+                    return Ok(slot.insert(dep));
+                }
+                let &target = self
+                    .repositories
+                    .get(package.repo_name())
+                    .ok_or_else(|| format!("unknown repository for {name}"))?;
+                if self.view.has_job_fields() {
+                    let source = &self.hashes.dep2src[name];
+                    let index = binary
+                        .id
+                        .as_deref()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .zip(binary.path);
+                    let indexed = index.is_some();
+                    if matches!(self.view, BuildInfoView::Scheduled)
+                        && let Some((id, path)) = index
+                    {
+                        self.indexed_binaries.entry(target).or_default().insert(
+                            path.try_into()
+                                .map_err(|e| format!("invalid :full path: {e}"))?,
+                            (id, name.clone()),
+                        );
+                    }
+                    dep.package = if target != self.local {
+                        // A remote RPM source need not be a valid OBS package.
+                        // Its pinned header, not a local success meta, is used.
+                        source.parse().ok()
+                    } else if indexed {
+                        // A catalogued local binary's source name is not its ownership.
+                        // An upload has no package to resolve, even if its source name is valid.
+                        None
+                    } else if let Some(Some(producer)) = self.producers.get(source.as_str()) {
+                        Some((*producer).clone())
+                    } else {
+                        Some(
+                            source
+                                .parse()
+                                .map_err(|error| format!("source for {name}: {error}"))?,
+                        )
+                    };
+                    dep.repoarch = Some(target.arch().clone());
+                }
+
+                let checksum = binary
+                    .hdrmd5
+                    .ok_or_else(|| format!("missing hdrmd5 for {name}"))?;
+                dep.project = Some(target.project().clone());
+                dep.repository = Some(target.repository().clone());
                 dep.hdrmd5 = Some(
                     checksum
                         .try_into()
                         .map_err(|error| format!("hdrmd5 for {name}: {error}"))?,
                 );
-                dep.epoch = binary.epoch;
-                dep.version = Some(binary.version);
-                dep.release = binary.release;
                 slot.insert(dep)
             }
         };
@@ -291,7 +455,9 @@ fn names(values: &[BString]) -> HashSet<&[u8]> {
 
 #[cfg(test)]
 mod tests {
-    use obsr_buildrecipe::prjconf::read_config;
+    use std::sync::Arc;
+
+    use obsr_buildrecipe::{prjconf::read_config, recipe::RecipeInfo};
     use obsr_solv::{BinaryInfo, RepoOrder};
 
     use super::*;
@@ -303,6 +469,93 @@ mod tests {
             b"Type: spec\nRelease: fallback dsc:deb spec:<CI_CNT>.obs.<B_CNT>",
         );
         assert_eq!(release(&config, "7.3", 12).as_deref(), Ok("7.3.obs.12"));
+    }
+
+    #[test]
+    fn public_buildinfo_describes_the_current_recipe_without_worker_fields() {
+        let mut parsed = RecipeInfo::default();
+        parsed.subpacks = vec!["current-z".into(), "current-a".into()];
+        let recipe = PreparedRecipe {
+            file: "pkg.spec".parse().expect("recipe filename"),
+            info: Arc::new(parsed),
+        };
+        let mut info = BuildInfo::default();
+        info.file = Some(recipe.file.to_string());
+        info.job = Some("old-job".into());
+        info.needed = Some(1);
+        info.revtime = Some(2);
+        info.reason = Some("new source".into());
+        info.config = Some("Type: spec".into());
+        info.project_constraints.push("hardware:cpu".into());
+        info.recipe_constraints.push("hardware:disk".into());
+        info.versrel = Some("1-2".into());
+        info.bcnt = Some(3);
+        info.release = Some("2.3".into());
+        info.subpackages.push("stale-binary".into());
+        let mut dep = BuildDependency::default();
+        dep.name = Some("gcc".into());
+        dep.package = Some("toolchain".parse().expect("OBS package"));
+        dep.repoarch = Some("x86_64".parse().expect("repository architecture"));
+        dep.hdrmd5 = Some(
+            "11111111111111111111111111111111"
+                .parse()
+                .expect("checksum"),
+        );
+        dep.notmeta = Some(true);
+        info.build_dependencies.push(dep);
+
+        fixup(&mut info, Some(&recipe));
+
+        assert_eq!(info.subpackages, ["current-a", "current-z"]);
+        assert_eq!(info.specfile.as_deref(), Some("pkg.spec"));
+        assert_eq!(info.debuginfo, Some(false));
+        assert_eq!(info.versrel.as_deref(), Some("1-2"));
+        assert_eq!(info.bcnt, Some(3));
+        assert_eq!(info.release.as_deref(), Some("2.3"));
+        assert_eq!(info.recipe_constraints, ["hardware:disk"]);
+        assert!(info.project_constraints.is_empty());
+        assert!(info.job.is_none() && info.needed.is_none() && info.revtime.is_none());
+        assert!(info.reason.is_none() && info.config.is_none());
+        let dep = &info.build_dependencies[0];
+        assert_eq!(dep.notmeta, Some(true));
+        assert!(dep.package.is_none() && dep.repoarch.is_none());
+        assert_eq!(
+            dep.hdrmd5.as_ref().map(obsr_model::types::Md5::as_str),
+            Some("11111111111111111111111111111111")
+        );
+    }
+
+    #[test]
+    fn local_upload_overrides_remote_binary_without_pinning_coordinates() {
+        let mut pool = Pool::new();
+        let target: Prpa = "Build/standard/x86_64".parse().expect("target");
+        let uploaded = BinaryInfo {
+            name: "bootstrap".into(),
+            arch: "noarch".into(),
+            version: "1".into(),
+            ..BinaryInfo::default()
+        };
+        let remote = BinaryInfo {
+            version: "11".into(),
+            hdrmd5: Some("11111111111111111111111111111111".into()),
+            ..uploaded.clone()
+        };
+        pool.repo_from_data(LOCAL_DEPS_REPO, &[uploaded])
+            .expect("local repository");
+        pool.repo_from_data("Build/standard", &[remote])
+            .expect("remote repository");
+        pool.create_whatprovides(RepoOrder::Ordered)
+            .expect("provider index");
+        let hashes = pool.prepare_hashes("Build/standard", &Default::default());
+        let mut binaries = BinaryInputs::new(&pool, &hashes, &target, HashMap::new(), [&target]);
+        let dep = binaries.resolve("bootstrap").expect("local dependency");
+        assert_eq!(dep.version.as_deref(), Some("1"));
+        assert_eq!(
+            dep.arch.as_ref().map(obsr_model::types::Arch::as_str),
+            Some("noarch")
+        );
+        assert!(dep.project.is_none() && dep.repository.is_none());
+        assert!(dep.package.is_none() && dep.repoarch.is_none() && dep.hdrmd5.is_none());
     }
 
     #[test]

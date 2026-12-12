@@ -1,27 +1,24 @@
 use std::collections::HashSet;
 use std::fmt;
-use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use obsr_config::components::SignerSettings;
 use obsr_storage_client::ServiceToken;
 use obsr_storage_client::server::{
-    auth::{AuthError, ServiceTokenVerifier},
+    auth::ServiceTokenVerifier,
+    grpc_auth::{AuthPolicy, ServiceAuth, ServiceAuthLayer},
     token_review::{TokenReviewOptions, TokenReviewVerifier},
 };
-use tonic::codegen::http::{HeaderMap, Request, Response, header::AUTHORIZATION};
-use tonic::{Status, body::Body, codegen::BoxFuture};
-use tower::{Layer, Service};
+use tonic::Status;
+use tower::Layer;
 
 use crate::SignerSetupError;
 
 /// Authorizes each signing or key management RPC through Kubernetes TokenReview.
 #[derive(Debug, Clone)]
-pub struct SignerAuthLayer {
-    policies: Arc<Policies>,
-}
+pub struct SignerAuthLayer(ServiceAuthLayer<Policies>);
 
-struct Policies {
+/// Method-specific verifier selection for the signer.
+pub struct Policies {
     signing: Box<dyn ServiceTokenVerifier>,
     administration: Option<Box<dyn ServiceTokenVerifier>>,
 }
@@ -62,103 +59,32 @@ impl SignerAuthLayer {
                 TokenReviewVerifier::new(options(&settings.key_admin_service_accounts)).await?;
             Some(Box::new(verifier) as Box<dyn ServiceTokenVerifier>)
         };
-        Ok(Self {
-            policies: Arc::new(Policies {
-                signing: Box::new(signing),
-                administration,
-            }),
-        })
+        Ok(Self(ServiceAuthLayer::new(Policies {
+            signing: Box::new(signing),
+            administration,
+        })))
     }
 }
 
-impl Policies {
-    async fn authorize(&self, path: &str, headers: &HeaderMap) -> Result<(), Status> {
-        let token = bearer(headers)?;
-        let verifier = match path {
+impl AuthPolicy for Policies {
+    fn verifier(&self, path: &str) -> Result<&dyn ServiceTokenVerifier, Status> {
+        match path {
             "/obsr.sign.v1.SignService/PrepareSignature"
-            | "/obsr.sign.v1.SignService/SignDigest" => self.signing.as_ref(),
+            | "/obsr.sign.v1.SignService/SignDigest" => Ok(self.signing.as_ref()),
             "/obsr.sign.v1.SignService/CreateKey" | "/obsr.sign.v1.SignService/ExtendKey" => self
                 .administration
                 .as_deref()
-                .ok_or_else(|| Status::permission_denied("key administration is not allowed"))?,
-            _ => return Err(Status::unimplemented("unknown signer method")),
-        };
-        verifier.verify(token).await.map_err(|error| match error {
-            AuthError::InvalidToken => Status::unauthenticated("invalid bearer token"),
-            AuthError::Forbidden => Status::permission_denied("caller is not allowed"),
-            _ => Status::unavailable("credential verification is unavailable"),
-        })
-    }
-}
-
-fn bearer(headers: &HeaderMap) -> Result<&str, Status> {
-    let invalid = || Status::unauthenticated("invalid or missing bearer token");
-    let mut values = headers.get_all(AUTHORIZATION).iter();
-    let (scheme, token) = values
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '))
-        .ok_or_else(invalid)?;
-    let token = token.trim_start_matches(' ');
-    let unpadded = token.trim_end_matches('=');
-    if values.next().is_some()
-        || !scheme.eq_ignore_ascii_case("Bearer")
-        || unpadded.is_empty()
-        || token.starts_with("obsrcap.")
-        || !unpadded.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
-        })
-    {
-        return Err(invalid());
-    }
-    Ok(token)
-}
-
-impl<S> Layer<S> for SignerAuthLayer {
-    type Service = SignerAuth<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        SignerAuth {
-            inner,
-            policies: self.policies.clone(),
+                .ok_or_else(|| Status::permission_denied("key administration is not allowed")),
+            _ => Err(Status::unimplemented("unknown signer method")),
         }
     }
 }
 
-/// Tower service enforcing the signer RPC authorization layer.
-#[derive(Debug, Clone)]
-pub struct SignerAuth<S> {
-    inner: S,
-    policies: Arc<Policies>,
-}
+impl<S> Layer<S> for SignerAuthLayer {
+    type Service = ServiceAuth<S, Policies>;
 
-impl<S> Service<Request<Body>> for SignerAuth<S>
-where
-    S: Service<Request<Body>, Response = Response<Body>> + Clone + Send + 'static,
-    S::Future: Send + 'static,
-{
-    type Response = S::Response;
-    type Error = S::Error;
-    type Future = BoxFuture<Self::Response, Self::Error>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, request: Request<Body>) -> Self::Future {
-        // The call must consume the service whose readiness was polled, not its clone.
-        let replacement = self.inner.clone();
-        let mut inner = std::mem::replace(&mut self.inner, replacement);
-        let policies = self.policies.clone();
-        Box::pin(async move {
-            if let Err(status) = policies
-                .authorize(request.uri().path(), request.headers())
-                .await
-            {
-                return Ok(status.into_http());
-            }
-            inner.call(request).await
-        })
+    fn layer(&self, inner: S) -> Self::Service {
+        self.0.layer(inner)
     }
 }
 
@@ -166,9 +92,9 @@ where
 mod tests {
     use std::convert::Infallible;
 
-    use obsr_storage_client::server::auth::Verification;
-    use tonic::Code;
-    use tonic::codegen::http::HeaderValue;
+    use obsr_storage_client::server::auth::{AuthError, Verification};
+    use tonic::codegen::http::{HeaderValue, Request, Response, header::AUTHORIZATION};
+    use tonic::{Code, body::Body};
     use tower::{ServiceExt as _, service_fn};
 
     use super::*;
@@ -212,12 +138,10 @@ mod tests {
 
     #[tokio::test]
     async fn signing_and_administration_do_not_grant_each_other() {
-        let policy = SignerAuthLayer {
-            policies: Arc::new(Policies {
-                signing: Box::new(Allow("signer")),
-                administration: Some(Box::new(Allow("admin"))),
-            }),
-        };
+        let policy = SignerAuthLayer(ServiceAuthLayer::new(Policies {
+            signing: Box::new(Allow("signer")),
+            administration: Some(Box::new(Allow("admin"))),
+        }));
         for method in ["PrepareSignature", "SignDigest"] {
             assert_eq!(rpc(&policy, method, &["Bearer signer"]).await, Code::Ok);
             assert_eq!(
@@ -236,12 +160,10 @@ mod tests {
 
     #[tokio::test]
     async fn missing_invalid_or_ambiguous_tokens_and_unavailable_reviews_fail_closed() {
-        let policy = SignerAuthLayer {
-            policies: Arc::new(Policies {
-                signing: Box::new(Allow("signer")),
-                administration: None,
-            }),
-        };
+        let policy = SignerAuthLayer(ServiceAuthLayer::new(Policies {
+            signing: Box::new(Allow("signer")),
+            administration: None,
+        }));
         for headers in [
             &[][..],
             &["Basic signer"],

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use obsr_config::components::SchedulerConfig;
+use obsr_config::components::{SchedulerConfig, SchedulerSettings};
 use obsr_config::sections::{DatabaseConfig, LogFormat as ConfigLogFormat};
 use obsr_config::{FileSource, LoadOptions, load};
 use obsr_db::pool::{Db, DbOptions};
@@ -18,6 +18,7 @@ use obsr_telemetry::{
     serve_admin,
 };
 use sqlx::Connection;
+use tokio::net::TcpListener;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
@@ -90,7 +91,7 @@ pub async fn run(args: Args) -> Result<()> {
             let result = serve(
                 config.database,
                 arch,
-                config.scheduler.solv_cache_dir,
+                config.scheduler,
                 pod,
                 token,
                 &ready,
@@ -123,12 +124,13 @@ pub async fn run(args: Args) -> Result<()> {
 async fn serve(
     database: DatabaseConfig,
     arch: Arch,
-    cache: PathBuf,
+    settings: SchedulerSettings,
     pod: String,
     token: ServiceToken,
     ready: &Readiness,
     shutdown: &CancellationToken,
 ) -> Result<()> {
+    let cache = settings.solv_cache_dir;
     let initialize = async {
         token
             .authorization()
@@ -155,18 +157,50 @@ async fn serve(
         .map_err(|error| error.without_url())
         .context("initialize scheduler storage client")?;
     let scheduler = Scheduler::new(db.clone(), storage, arch, cache, pod);
+    let buildinfo = if let Some(config) = settings.buildinfo {
+        let prepare = async {
+            let listener = TcpListener::bind(config.listen).await.with_context(|| {
+                format!("bind scheduler buildinfo listener on {}", config.listen)
+            })?;
+            scheduler
+                .buildinfo_server(config.max_concurrency)
+                .prepare(
+                    listener,
+                    config.service_auth,
+                    shutdown.clone().cancelled_owned(),
+                )
+                .await
+                .context("initialize scheduler buildinfo authentication")
+        };
+        Some(tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Ok(()),
+            result = prepare => result?,
+        })
+    } else {
+        None
+    };
 
     // Standby replicas are ready when they can take over, not only while elected.
     ready.set(true);
-    let (result, ()) = tokio::join!(
+    let (result, rpc, ()) = tokio::join!(
         async {
             let result = scheduler.run(shutdown.clone()).await;
             shutdown.cancel();
             result
         },
+        async {
+            let Some(buildinfo) = buildinfo else {
+                return Ok(());
+            };
+            let result = buildinfo.await;
+            ready.set(false);
+            shutdown.cancel();
+            result.context("serve scheduler buildinfo requests")
+        },
         monitor_database(&db, ready, shutdown),
     );
-    result
+    rpc.and(result)
 }
 
 async fn monitor_database(db: &Db, ready: &Readiness, shutdown: &CancellationToken) {

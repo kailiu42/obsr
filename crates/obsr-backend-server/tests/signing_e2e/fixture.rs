@@ -1,6 +1,5 @@
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
-use std::future::Future;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
@@ -41,16 +40,16 @@ use obsr_storage_client::{ShardEndpoint, ShardId, ShardKind};
 use sha2::Sha256;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
 use tokio::{fs, time};
 use tokio_util::sync::CancellationToken;
 
 #[path = "fixture/token_review.rs"]
 mod token_review;
 
-use token_review::{ADMIN_ACCOUNT, AUDIENCE, SIGNING_ACCOUNT, TokenReview};
+use token_review::{ADMIN_ACCOUNT, SIGNING_ACCOUNT, Server, TokenReview};
 
 pub(super) const PROJECT: &str = "Test:Signing";
+const AUDIENCE: &str = "obsr-signer";
 const PACKAGE: &str = "package";
 const REPO: &str = "standard";
 const ARCH: &str = "x86_64";
@@ -163,7 +162,7 @@ impl Fixture {
             },
         )
         .await?;
-        let review = TokenReview::start(dir.path()).await?;
+        let review = TokenReview::start(dir.path(), AUDIENCE).await?;
         Ok(Self {
             db,
             dir,
@@ -435,35 +434,6 @@ fn hex(bytes: &[u8]) -> String {
         write!(value, "{byte:02x}").expect("append to a string");
     }
     value
-}
-
-struct Server {
-    shutdown: CancellationToken,
-    task: JoinHandle<Result<()>>,
-}
-
-impl Server {
-    fn spawn<Fut>(serve: impl FnOnce(CancellationToken) -> Fut) -> Self
-    where
-        Fut: Future<Output = Result<()>> + Send + 'static,
-    {
-        let shutdown = CancellationToken::new();
-        let task = tokio::spawn(serve(shutdown.clone()));
-        Self { shutdown, task }
-    }
-
-    async fn stop(mut self) -> Result<()> {
-        self.shutdown.cancel();
-        time::timeout(DEADLINE, &mut self.task)
-            .await
-            .context("stop fixture server")??
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
 }
 
 // The test starts at the committed build boundary; the HTTP upload surface is

@@ -1,5 +1,7 @@
-//! Authentication extractors and HTTP response helpers for v1 storage services.
+//! Shared authentication and HTTP response helpers for internal services.
 
 pub mod auth;
+#[cfg(feature = "grpc-server")]
+pub mod grpc_auth;
 pub mod response;
 pub mod token_review;

@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,6 +12,7 @@ use bstr::BString;
 use futures_util::future::BoxFuture;
 use md5::{Digest as _, Md5 as HashMd5};
 use moka::future::Cache;
+use obsr_buildrecipe::expand::{IntrepoOptions, MemRepo};
 use obsr_buildrecipe::prjconf::{BuildConfig, combine_configs, read_config};
 use obsr_buildrecipe::recipe::{
     PackageIncludes, RecipeContext, RecipeError, RecipeInfo, RecipeParser, RecipeType,
@@ -34,9 +35,11 @@ use obsr_storage_client::{
     StorageClient,
     v1::{ExpandRequest, ExpandResponse},
 };
-use sqlx::PgPool;
+use sqlx::{PgPool, PgTransaction};
+use tonic::Status;
 
 use crate::core::LinkOrigin;
+use crate::ondemand::upload::Upload;
 use crate::solv::{CachedSolv, RepositorySolv, SolvProvider};
 
 const RECIPES: u64 = 4096;
@@ -68,11 +71,9 @@ pub struct Prepared {
     pub solv: Vec<RepositorySolv>,
 }
 
-/// Effective source inputs from a local or inherited package.
+/// Effective source inputs from a stored package or an uploaded recipe.
 #[derive(Debug)]
 pub struct PreparedPackage {
-    /// Durable identity of the original source package.
-    pub package_id: i64,
     /// Project that owns the source tree.
     pub origin_project: ProjectName,
     /// Whether the source project is the destination or a linked project.
@@ -89,15 +90,35 @@ pub struct PreparedPackage {
     pub vrev: Option<VRev>,
     /// Checksum of the expanded tree's `_constraints` file.
     pub constraintsmd5: Option<Md5>,
+    /// Selected filename, even when parsing fails.
+    pub selected_file: Option<FileName>,
     /// Selected recipe, after parsing against this target's project config.
     pub recipe: Option<PreparedRecipe>,
-    /// Source or link failure, evaluated before the build flag.
-    pub source_error: Option<String>,
+    source_error: Option<SourceError>,
     /// Recipe failure, evaluated after the build flag.
     pub error: Option<String>,
 }
 
 impl PreparedPackage {
+    /// Returns the scheduler diagnostic for a source or link failure.
+    #[must_use]
+    pub fn source_error(&self) -> Option<&str> {
+        match self.source_error.as_ref()? {
+            SourceError::Link(error) => Some(error),
+            SourceError::Service => Some("source update failed"),
+        }
+    }
+
+    fn buildinfo_source_error(&self) -> Option<Status> {
+        let message = match &self.source_error {
+            Some(SourceError::Link(error)) => error.as_str(),
+            Some(SourceError::Service) => "source service failed",
+            None if self.revision.is_none() => "no source uploaded",
+            None => return None,
+        };
+        Some(Status::invalid_argument(message))
+    }
+
     /// Reports exclusion by the parsed spec's `ExclusiveArch` or `ExcludeArch`.
     #[must_use]
     pub fn recipe_excluded(&self, arch: &Arch, config: &BuildConfig) -> bool {
@@ -105,6 +126,12 @@ impl PreparedPackage {
             .as_ref()
             .is_some_and(|recipe| excludes_arch(&recipe.info, arch, config))
     }
+}
+
+#[derive(Debug)]
+enum SourceError {
+    Link(String),
+    Service,
 }
 
 fn excludes_arch(recipe: &RecipeInfo, arch: &Arch, config: &BuildConfig) -> bool {
@@ -282,10 +309,16 @@ impl RecipeSource for ProductionRecipe {
     }
 }
 
-/// Collects source and solver inputs with leader-local caches.
+/// Collects source and solver inputs with replica-local caches.
 #[derive(Clone)]
 pub struct Sources {
     inner: Arc<Providers>,
+}
+
+impl fmt::Debug for Sources {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sources").finish_non_exhaustive()
+    }
 }
 
 struct Providers {
@@ -326,6 +359,13 @@ struct ProjectSource<'a> {
     project: &'a ProjectName,
     origin: LinkOrigin,
     modes: &'a [LinkRevisionMode],
+}
+
+#[derive(Clone, Copy)]
+enum PackageSelection<'a> {
+    All,
+    One(&'a str),
+    ProjectOnly,
 }
 
 impl Sources {
@@ -382,16 +422,162 @@ impl Sources {
         target: &SchedulingTarget,
         path: &[SchedulingTarget],
     ) -> Result<Prepared> {
-        if target
-            .paths
-            .iter()
-            .any(|entry| entry.kind == RepositoryPathKind::HostSystem)
+        check_target(target)?;
+        let tx = pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let snapshot = ProjectSnapshot::load(tx, target, path, PackageSelection::All).await?;
+        self.prepare_stored(pool, target, path, snapshot, None)
+            .await
+    }
+
+    /// Prepares only the requested package, using scheduling's project-link precedence.
+    ///
+    /// `tx` is the read-only snapshot in which the caller discovered the search path.
+    pub(crate) async fn prepare_one(
+        &self,
+        pool: &PgPool,
+        tx: PgTransaction<'_>,
+        target: &SchedulingTarget,
+        path: &[SchedulingTarget],
+        package: &MultibuildName,
+    ) -> Result<Prepared> {
+        check_package_name(package)?;
+        check_target(target)?;
+        let snapshot =
+            ProjectSnapshot::load(tx, target, path, PackageSelection::One(package.as_str()))
+                .await?;
+        if !snapshot
+            .projects
+            .values()
+            .any(|project| !project.packages.is_empty())
         {
-            return Err(SetupError::CrossBuild.into());
+            return Err(Status::invalid_argument("no such package").into());
         }
-        let mut snapshot = ProjectSnapshot::load(pool, target, path).await?;
+        self.prepare_stored(pool, target, path, snapshot, Some(package))
+            .await
+    }
+
+    /// Prepares an uploaded recipe and its optional local dependency repository without caching them.
+    pub(crate) async fn prepare_upload(
+        &self,
+        tx: PgTransaction<'_>,
+        target: &SchedulingTarget,
+        path: &[SchedulingTarget],
+        package: MultibuildName,
+        upload: Vec<u8>,
+        repository_upload: bool,
+    ) -> Result<(Prepared, Option<MemRepo>)> {
+        check_package_name(&package)?;
+        check_target(target)?;
+        let selection = if repository_upload {
+            PackageSelection::ProjectOnly
+        } else {
+            let context = RecipeContext::for_package(package.as_str().as_bytes());
+            let base = context
+                .obs_package
+                .context("expected a base package name")?;
+            PackageSelection::One(str::from_utf8(base)?)
+        };
+        let mut snapshot = ProjectSnapshot::load(tx, target, path, selection).await?;
         let prpa = to_prpa(target);
-        let (config, config_text) = snapshot.config(&prpa, path)?;
+        let (mut config, config_text) = snapshot.config(&prpa, path)?;
+        let project_flags = snapshot.take_project_flags(target.project_id)?;
+        let flags = snapshot
+            .projects
+            .into_values()
+            .find_map(|project| project.packages.into_iter().next().map(|pkg| pkg.flags))
+            .unwrap_or_default();
+
+        let sources = self.clone();
+        let origin_project = target.project.clone();
+        let (config, packages, deps) = tokio::task::spawn_blocking(move || {
+            let upload = Upload::parse(&upload, config.recipe_type.as_slice())?;
+            config.recipe_type = "spec".into();
+            let includes = PackageIncludes::new(
+                upload
+                    .files
+                    .iter()
+                    .map(|(file, data)| (file.as_str().as_bytes(), data.len() as u64)),
+                |name| {
+                    upload
+                        .files
+                        .get(str::from_utf8(name).ok()?)
+                        .map(|data| BString::from(*data))
+                },
+            );
+            let mut context = RecipeContext::for_package(package.as_str().as_bytes());
+            if repository_upload {
+                context.obs_package = None;
+            }
+            context.recipe_name = Some(upload.filename.as_str().as_bytes());
+            context.includes = Some(&includes);
+            let parsed = sources.inner.recipe.parse(&config, upload.recipe, &context);
+            let selected_file = Some(upload.filename.clone());
+            let (recipe, error) = match parsed {
+                Ok(info) => (
+                    Some(PreparedRecipe {
+                        file: upload.filename,
+                        info: Arc::new(info),
+                    }),
+                    None,
+                ),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            };
+            let deps = if recipe.is_some() {
+                upload.files.get("deps").map(|data| {
+                    MemRepo::parse(
+                        data,
+                        IntrepoOptions {
+                            testcase_format: true,
+                            no_file_deps: config.fileprovides.is_empty(),
+                        },
+                    )
+                })
+            } else {
+                None
+            };
+            Ok::<_, Status>((
+                config,
+                BTreeMap::from([(
+                    package,
+                    PreparedPackage {
+                        origin_project,
+                        origin: LinkOrigin::Own,
+                        flags,
+                        revision: None,
+                        srcmd5: None,
+                        verifymd5: None,
+                        vrev: None,
+                        constraintsmd5: None,
+                        selected_file,
+                        recipe,
+                        source_error: None,
+                        error,
+                    },
+                )]),
+                deps,
+            ))
+        })
+        .await??;
+        let solv = self.load_solv(path).await?;
+        Ok((
+            Prepared {
+                target: prpa,
+                config,
+                config_text,
+                project_flags,
+                linked_build: target.linked_build,
+                links: Vec::new(),
+                link_projects: Vec::new(),
+                packages,
+                solv,
+            },
+            deps,
+        ))
+    }
+
+    async fn load_solv(&self, path: &[SchedulingTarget]) -> Result<Vec<RepositorySolv>> {
         let mut solv = Vec::with_capacity(path.len());
         for repo in path {
             let key = to_prpa(repo);
@@ -401,6 +587,26 @@ impl Sources {
             })?;
             solv.push(data);
         }
+        Ok(solv)
+    }
+
+    async fn prepare_stored(
+        &self,
+        pool: &PgPool,
+        target: &SchedulingTarget,
+        path: &[SchedulingTarget],
+        mut snapshot: ProjectSnapshot,
+        requested: Option<&MultibuildName>,
+    ) -> Result<Prepared> {
+        let prpa = to_prpa(target);
+        let (config, config_text) = snapshot.config(&prpa, path)?;
+        // Preserve the scheduler's fail-fast behavior on missing solver data.
+        // On demand, validate source errors before doing repository I/O.
+        let solv = if requested.is_none() {
+            Some(self.load_solv(path).await?)
+        } else {
+            None
+        };
 
         let context = TargetContext {
             pool,
@@ -408,11 +614,7 @@ impl Sources {
             config: Arc::new(config),
             config_md5: HashMd5::digest(config_text.as_bytes()).into(),
         };
-        let project = snapshot
-            .projects
-            .get_mut(&target.project_id)
-            .context("target project missing from source snapshot")?;
-        let project_flags = std::mem::take(&mut project.flags);
+        let project_flags = snapshot.take_project_flags(target.project_id)?;
         let mut packages = BTreeMap::new();
         let mut links = BTreeSet::new();
         for (project_id, modes) in snapshot.order {
@@ -433,17 +635,34 @@ impl Sources {
                 modes: &modes,
             };
             for package in project.packages {
-                let name = package.package.as_str().parse::<MultibuildName>()?;
+                let name = match requested {
+                    Some(name) => name.clone(),
+                    None => package.package.as_str().parse::<MultibuildName>()?,
+                };
                 let std::collections::btree_map::Entry::Vacant(entry) = packages.entry(name) else {
                     continue;
                 };
                 let prepared = self
-                    .prepare_package(&context, &origin, package, &mut links)
+                    .prepare_package(
+                        &context,
+                        &origin,
+                        package,
+                        requested.is_none().then_some(&mut links),
+                    )
                     .await?;
+                if requested.is_some()
+                    && let Some(error) = prepared.buildinfo_source_error()
+                {
+                    return Err(error.into());
+                }
                 entry.insert(prepared);
             }
         }
 
+        let solv = match solv {
+            Some(solv) => solv,
+            None => self.load_solv(path).await?,
+        };
         let config = Arc::unwrap_or_clone(context.config);
         Ok(Prepared {
             target: prpa,
@@ -463,10 +682,10 @@ impl Sources {
         context: &TargetContext<'_>,
         origin: &ProjectSource<'_>,
         package: PackageBuildInput,
-        links: &mut BTreeSet<(ProjectName, PackageName)>,
+        mut links: Option<&mut BTreeSet<(ProjectName, PackageName)>>,
     ) -> Result<PreparedPackage> {
+        let package_id = package.package_id;
         let mut output = PreparedPackage {
-            package_id: package.package_id,
             origin_project: origin.project.clone(),
             origin: origin.origin,
             flags: package.flags,
@@ -475,12 +694,15 @@ impl Sources {
             verifymd5: None,
             vrev: None,
             constraintsmd5: None,
+            selected_file: None,
             recipe: None,
             source_error: None,
             error: None,
         };
         let name = package.package;
-        if origin.origin != LinkOrigin::Own {
+        if origin.origin != LinkOrigin::Own
+            && let Some(links) = &mut links
+        {
             links.insert((origin.project.clone(), name.clone()));
         }
         let Some(revision) = &output.revision else {
@@ -493,24 +715,42 @@ impl Sources {
             let expanded = match self.expand_link(origin.project, &name, &srcmd5).await {
                 Ok(expanded) => expanded,
                 Err(error) => {
-                    self.index_broken_link(context, origin.project, &name, &output, links)
+                    if let Some(links) = links {
+                        self.index_broken_link(
+                            context.pool,
+                            origin.project,
+                            &name,
+                            package_id,
+                            &srcmd5,
+                            links,
+                        )
                         .await;
-                    output.source_error = Some(error.to_string());
+                    }
+                    output.source_error = Some(SourceError::Link(error.to_string()));
                     return Ok(output);
                 }
             };
-            links.extend(
-                expanded
-                    .hops
-                    .iter()
-                    .map(|hop| (hop.project.clone(), hop.package.clone())),
-            );
-            if let Some(error) = &expanded.error {
-                if expanded.hops.is_empty() {
-                    self.index_broken_link(context, origin.project, &name, &output, links)
-                        .await;
+            if let Some(links) = links {
+                links.extend(
+                    expanded
+                        .hops
+                        .iter()
+                        .map(|hop| (hop.project.clone(), hop.package.clone())),
+                );
+                if expanded.error.is_some() && expanded.hops.is_empty() {
+                    self.index_broken_link(
+                        context.pool,
+                        origin.project,
+                        &name,
+                        package_id,
+                        &srcmd5,
+                        links,
+                    )
+                    .await;
                 }
-                output.source_error = Some(error.clone());
+            }
+            if let Some(error) = &expanded.error {
+                output.source_error = Some(SourceError::Link(error.clone()));
                 return Ok(output);
             }
             srcmd5 = expanded.xsrcmd5.clone();
@@ -520,14 +760,14 @@ impl Sources {
         output.vrev = match apply_revision_modes(vrev, origin.modes) {
             Ok(vrev) => vrev,
             Err(error) => {
-                output.source_error = Some(error.to_string());
+                output.source_error = Some(SourceError::Link(error.to_string()));
                 return Ok(output);
             }
         };
         let tree = self
             .inner
             .source
-            .tree(context.pool, output.package_id, &srcmd5)
+            .tree(context.pool, package_id, &srcmd5)
             .await?;
         output.constraintsmd5 = tree.iter().find_map(|entry| match entry {
             TreeEntry::File { name, md5, .. } if name.as_str() == "_constraints" => {
@@ -536,7 +776,7 @@ impl Sources {
             _ => None,
         });
         if tree.iter().any(|file| file.name() == "_service_error") {
-            output.source_error = Some("source update failed".into());
+            output.source_error = Some(SourceError::Service);
         } else if let Some(kind) = package_type(&tree) {
             output.error = Some(format!("package type {kind} is not supported yet"));
         } else if context.config.recipe_type.as_slice() != b"spec" {
@@ -544,6 +784,7 @@ impl Sources {
             output.error = Some(format!("build type {kind} is not supported yet"));
         } else if let Some(file) = select_spec(&name, context.target.repository(), &tree) {
             let file = file.clone();
+            output.selected_file = Some(file.clone());
             let key = RecipeKey {
                 project: origin.project.clone(),
                 srcmd5: srcmd5.clone(),
@@ -563,23 +804,17 @@ impl Sources {
 
     async fn index_broken_link(
         &self,
-        context: &TargetContext<'_>,
+        pool: &PgPool,
         project: &ProjectName,
         package: &PackageName,
-        source: &PreparedPackage,
+        package_id: i64,
+        srcmd5: &SrcMd5,
         links: &mut BTreeSet<(ProjectName, PackageName)>,
     ) {
-        let Some(revision) = &source.revision else {
-            return;
-        };
         // Repostore does not supply a resolved hop for a missing first target.
         // Record its declaration so creating that package wakes this build immediately.
         let target = async {
-            let tree = self
-                .inner
-                .source
-                .tree(context.pool, source.package_id, &revision.srcmd5)
-                .await?;
+            let tree = self.inner.source.tree(pool, package_id, srcmd5).await?;
             let TreeEntry::File {
                 name, md5, sha256, ..
             } = tree
@@ -691,7 +926,6 @@ impl Sources {
         })
         .await??;
         let parsed = Arc::new(parsed);
-        // The scheduler serializes target checks; there is no in-flight fill to coalesce.
         self.inner.recipes.insert(key, Arc::clone(&parsed)).await;
         Ok(parsed)
     }
@@ -726,53 +960,64 @@ struct ProjectSnapshot {
 
 impl ProjectSnapshot {
     async fn load(
-        pool: &PgPool,
+        mut tx: PgTransaction<'_>,
         target: &SchedulingTarget,
         path: &[SchedulingTarget],
+        selection: PackageSelection<'_>,
     ) -> Result<Self> {
-        let mut tx = pool
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .await?;
         let mut snapshot = Self::default();
-        let root = load_project_build_inputs(&mut tx, target.project_id)
-            .await?
-            .ok_or_else(|| {
-                SetupError::MissingRepository(Prp::new(
-                    target.project.clone(),
-                    target.repository.clone(),
-                ))
-            })?;
-        snapshot
-            .direct
-            .extend(root.links.iter().map(|link| link.project_id));
-        snapshot.projects.insert(target.project_id, root);
         let mut pending = vec![(target.project_id, Vec::new())];
         let mut seen = BTreeSet::new();
         while let Some((id, modes)) = pending.pop() {
             if !seen.insert(id) {
                 continue;
             }
-            let project = match snapshot.projects.entry(id) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let Some(project) = load_project_build_inputs(&mut tx, id).await? else {
-                        continue;
-                    };
-                    entry.insert(project)
+            let Some(mut project) = load_project_build_inputs(&mut tx, id).await? else {
+                if id == target.project_id {
+                    return Err(SetupError::MissingRepository(Prp::new(
+                        target.project.clone(),
+                        target.repository.clone(),
+                    ))
+                    .into());
+                }
+                continue;
+            };
+            if id == target.project_id {
+                snapshot
+                    .direct
+                    .extend(project.links.iter().map(|link| link.project_id));
+            }
+            let complete = match selection {
+                PackageSelection::All => false,
+                PackageSelection::One(name) => {
+                    project
+                        .packages
+                        .retain(|package| package.package.as_str() == name);
+                    !project.packages.is_empty()
+                }
+                PackageSelection::ProjectOnly => {
+                    project.packages.clear();
+                    true
                 }
             };
             // Depth first in declaration order: the first package of a given name wins.
-            for link in project.links.iter().rev() {
-                if link.project_id != target.project_id {
-                    snapshot.link_projects.insert(link.project.clone());
+            if !complete {
+                for link in project.links.iter().rev() {
+                    if link.project_id != target.project_id {
+                        snapshot.link_projects.insert(link.project.clone());
+                    }
+                    let mut modes = modes.clone();
+                    if link.vrevmode != LinkRevisionMode::Standard {
+                        modes.push(link.vrevmode);
+                    }
+                    pending.push((link.project_id, modes));
                 }
-                let mut modes = modes.clone();
-                if link.vrevmode != LinkRevisionMode::Standard {
-                    modes.push(link.vrevmode);
-                }
-                pending.push((link.project_id, modes));
             }
             snapshot.order.push((id, modes));
+            snapshot.projects.insert(id, project);
+            if complete {
+                break;
+            }
         }
         for repo in path {
             if let std::collections::btree_map::Entry::Vacant(entry) =
@@ -792,6 +1037,14 @@ impl ProjectSnapshot {
         }
         tx.commit().await?;
         Ok(snapshot)
+    }
+
+    fn take_project_flags(&mut self, project_id: i64) -> Result<Vec<FlagSpec>> {
+        let project = self
+            .projects
+            .get_mut(&project_id)
+            .context("target project missing from source snapshot")?;
+        Ok(std::mem::take(&mut project.flags))
     }
 
     fn config(&self, target: &Prpa, path: &[SchedulingTarget]) -> Result<(BuildConfig, String)> {
@@ -821,6 +1074,24 @@ impl ProjectSnapshot {
         }
         Ok((config, text))
     }
+}
+
+fn check_target(target: &SchedulingTarget) -> Result<()> {
+    if target
+        .paths
+        .iter()
+        .any(|entry| entry.kind == RepositoryPathKind::HostSystem)
+    {
+        return Err(SetupError::CrossBuild.into());
+    }
+    Ok(())
+}
+
+fn check_package_name(package: &MultibuildName) -> Result<()> {
+    if package.as_str() == "_pattern" {
+        return Err(Status::invalid_argument("excluded").into());
+    }
+    Ok(())
 }
 
 fn to_prpa(target: &SchedulingTarget) -> Prpa {

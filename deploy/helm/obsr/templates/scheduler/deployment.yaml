@@ -8,7 +8,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "obsr.suffixedName" (dict "root" $ "suffix" $suffix) }}
+  name: {{ include "obsr.scheduler.name" $context }}
   labels:
     {{- include "obsr.labels" $context | nindent 4 }}
 spec:
@@ -54,9 +54,17 @@ spec:
           {{- include "obsr.containerSecurity" $context | nindent 10 }}
           ports:
             {{- include "obsr.adminContainerPort" $context | nindent 12 }}
+            {{- if $scheduler.buildinfo.enabled }}
+            - name: buildinfo
+              containerPort: {{ include "obsr.scheduler.buildinfoPort" $context }}
+              protocol: TCP
+            {{- end }}
           {{- include "obsr.adminProbes" $context | nindent 10 }}
           {{- include "obsr.volumeMounts" $context | nindent 10 }}
           {{- include "obsr.storageClientTokenMount" $context | nindent 12 }}
+          {{- if $scheduler.buildinfo.enabled }}
+          {{- include "obsr.tokenReviewMount" $context | nindent 12 }}
+          {{- end }}
             - name: solv-cache
               mountPath: {{ include "obsr.scheduler.cacheDirectory" $context }}
           {{- with $scheduler.resources }}
@@ -65,6 +73,9 @@ spec:
           {{- end }}
       {{- include "obsr.volumes" $context | nindent 6 }}
       {{- include "obsr.storageClientTokenVolume" $context | nindent 8 }}
+      {{- if $scheduler.buildinfo.enabled }}
+      {{- include "obsr.tokenReviewVolume" $context | nindent 8 }}
+      {{- end }}
         - name: solv-cache
           emptyDir:
             sizeLimit: {{ $scheduler.solvCacheSizeLimit | quote }}

@@ -15,9 +15,11 @@ metadata:
 automountServiceAccountToken: false
 {{- end -}}
 {{- end -}}
-{{- if .Values.signer.enabled -}}
-{{- $name := include "obsr.componentFullname" (dict "root" . "component" "signer") -}}
-{{- $subjects = append $subjects (dict "kind" "ServiceAccount" "name" $name "namespace" .Release.Namespace) -}}
+{{- range $component := list "signer" "scheduler" -}}
+{{- if and (get $root.Values $component).enabled (or (eq $component "signer") $root.Values.scheduler.buildinfo.enabled) -}}
+{{- $name := include "obsr.componentFullname" (dict "root" $root "component" $component) -}}
+{{- $subjects = append $subjects (dict "kind" "ServiceAccount" "name" $name "namespace" $root.Release.Namespace) -}}
+{{- end -}}
 {{- end -}}
 {{- if and $subjects .Values.rbac.create -}}
 {{- /* An RBAC name must be unique even for two releases with the same name across namespaces. */ -}}

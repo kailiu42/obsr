@@ -7,12 +7,14 @@ use obsr_db::publish::PublishError;
 use obsr_db::redis::Redis;
 use obsr_db::source::projects::ProjectError;
 use obsr_db::tasks::TaskError;
+use obsr_model::xml::XmlError;
 use obsr_source::placement::PgShardCatalog;
 use obsr_storage_client::v1::ContentRange;
 use obsr_storage_client::{ClientError, RoutingError, ServiceToken, ShardRouter, StorageClient};
 use reqwest::StatusCode;
 use reqwest::header::HeaderName;
 use thiserror::Error;
+use tonic::{Code, Status, transport};
 
 /// Controls and reads builds through PostgreSQL and repository shards.
 #[derive(Debug, Clone)]
@@ -71,20 +73,20 @@ pub struct BackendError(Failure);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BackendErrorKind {
-    /// The repository binary request was invalid.
+    /// The request was invalid.
     InvalidInput,
     /// The requested build target or file does not exist.
     NotFound,
-    /// The upload exceeded the repository's request size limit.
+    /// The upload exceeded the request size limit.
     PayloadTooLarge,
     /// The requested byte range did not select any bytes.
     RangeNotSatisfiable {
         /// The representation length, if provided by the shard.
         complete_length: Option<u64>,
     },
-    /// The shard is temporarily unavailable or its materialized view is not ready.
+    /// A service is temporarily unavailable or its materialized view is not ready.
     Unavailable,
-    /// The index, service configuration, or storage response failed unexpectedly.
+    /// A backend operation or service configuration failed unexpectedly.
     Internal,
 }
 
@@ -119,19 +121,33 @@ impl BackendError {
             | Failure::Storage(ClientError::Misdirected | ClientError::Transport(_)) => {
                 BackendErrorKind::Unavailable
             }
+            Failure::BuildInfo(status) => match status.code() {
+                Code::InvalidArgument => BackendErrorKind::InvalidInput,
+                Code::NotFound => BackendErrorKind::NotFound,
+                Code::Unavailable | Code::DeadlineExceeded | Code::ResourceExhausted => {
+                    BackendErrorKind::Unavailable
+                }
+                _ => BackendErrorKind::Internal,
+            },
+            Failure::BuildInfoUploadTooLarge => BackendErrorKind::PayloadTooLarge,
             _ => BackendErrorKind::Internal,
         }
     }
 
-    /// Returns a public request error description when the shard supplied one.
+    /// Returns a public request error description when the service supplied one.
     #[must_use]
     pub fn detail(&self) -> Option<&str> {
-        let Failure::Storage(ClientError::Http(error)) = &self.0 else {
-            return None;
-        };
-        match error.status() {
-            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::PAYLOAD_TOO_LARGE => {
+        match &self.0 {
+            Failure::Storage(ClientError::Http(error))
+                if matches!(
+                    error.status(),
+                    StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::PAYLOAD_TOO_LARGE
+                ) =>
+            {
                 error.body().map(|body| body.message.as_str())
+            }
+            Failure::BuildInfo(status) if status.code() == Code::InvalidArgument => {
+                Some(status.message())
             }
             _ => None,
         }
@@ -147,6 +163,22 @@ impl BackendError {
 
     pub(crate) fn invalid_header(name: HeaderName) -> Self {
         Self(Failure::InvalidHeader(name))
+    }
+
+    pub(crate) fn buildinfo(status: Status) -> Self {
+        Self(Failure::BuildInfo(status))
+    }
+
+    pub(crate) fn buildinfo_endpoint(error: transport::Error) -> Self {
+        Self(Failure::BuildInfoEndpoint(error))
+    }
+
+    pub(crate) fn buildinfo_xml(error: XmlError) -> Self {
+        Self(Failure::BuildInfoXml(error))
+    }
+
+    pub(crate) fn buildinfo_upload_too_large() -> Self {
+        Self(Failure::BuildInfoUploadTooLarge)
     }
 }
 
@@ -198,4 +230,12 @@ enum Failure {
     Storage(#[source] ClientError),
     #[error("invalid storage {0} header")]
     InvalidHeader(HeaderName),
+    #[error("scheduler buildinfo request failed")]
+    BuildInfo(#[source] Status),
+    #[error("scheduler buildinfo endpoint initialization failed")]
+    BuildInfoEndpoint(#[source] transport::Error),
+    #[error("invalid scheduler buildinfo XML")]
+    BuildInfoXml(#[source] XmlError),
+    #[error("buildinfo upload exceeds the request size limit")]
+    BuildInfoUploadTooLarge,
 }
