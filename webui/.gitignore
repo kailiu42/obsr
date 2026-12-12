@@ -1,0 +1,8 @@
+node_modules/
+dist/
+playwright-report/
+test-results/
+coverage/
+*.tsbuildinfo
+src/api/schema.gen.ts
+THIRD-PARTY-NOTICES.txt

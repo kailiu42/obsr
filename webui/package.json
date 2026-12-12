@@ -1,0 +1,58 @@
+{
+  "name": "obsr-webui",
+  "private": true,
+  "type": "module",
+  "license": "GPL-2.0-or-later",
+  "packageManager": "pnpm@12.29.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "gen:api": "openapi-typescript openapi/ui-api-v1.json -o src/api/schema.gen.ts",
+    "dev": "pnpm gen:api && vite",
+    "lint": "pnpm gen:api && eslint . --max-warnings 0 && prettier --check .",
+    "typecheck": "pnpm gen:api && tsc -b",
+    "test": "vitest run",
+    "test:e2e": "playwright test",
+    "build": "pnpm gen:api && vite build",
+    "licenses:check": "node scripts/check-licenses.mjs",
+    "licenses:notice": "node scripts/check-licenses.mjs --notice"
+  },
+  "dependencies": {
+    "@fortawesome/fontawesome-svg-core": "^7",
+    "@fortawesome/free-solid-svg-icons": "^7",
+    "@fortawesome/react-fontawesome": "^3",
+    "@popperjs/core": "^2",
+    "@tanstack/react-query": "^5.100.0",
+    "@tanstack/react-router": "^1.170.0",
+    "bootstrap": "~5.3.9",
+    "openapi-fetch": "~0.17.0",
+    "react": "^19.3.0",
+    "react-bootstrap": "~2.10.0",
+    "react-dom": "^19.3.0"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "^4",
+    "@eslint/js": "^10",
+    "@playwright/test": "~1.66.0",
+    "@testing-library/dom": "^10",
+    "@testing-library/jest-dom": "^6",
+    "@testing-library/react": "^16",
+    "@testing-library/user-event": "^14",
+    "@types/node": "^24",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^6",
+    "eslint": "^10",
+    "globals": "^17",
+    "jsdom": "^31",
+    "msw": "^2",
+    "openapi-typescript": "~7.13.0",
+    "prettier": "^3",
+    "sass": "^1",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8",
+    "vite": "~8.4.0",
+    "vitest": "~5.1.0"
+  }
+}
