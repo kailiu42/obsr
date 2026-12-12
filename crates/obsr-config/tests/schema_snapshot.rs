@@ -5,6 +5,36 @@ use obsr_config::{Component, schema};
 use serde_json::{Value, json};
 
 #[test]
+fn api_schema_signer_section_is_optional() {
+    let schema = schema(Component::Api);
+    assert!(
+        !schema["required"]
+            .as_array()
+            .expect("required fields")
+            .contains(&json!("signer"))
+    );
+    assert_eq!(
+        schema["$defs"]["SignerClientConfig"]["required"],
+        json!(["endpoint"])
+    );
+    let validator = jsonschema::validator_for(&schema).expect("compile API schema");
+    let mut sample: Value =
+        serde_saphyr::from_str(include_str!("../samples/api.yaml")).expect("parse API sample");
+    assert!(validator.is_valid(&sample));
+    let mut signer = sample
+        .as_object_mut()
+        .expect("API settings")
+        .remove("signer")
+        .expect("sample signer");
+    assert!(validator.is_valid(&sample));
+    sample["signer"] = json!({});
+    assert!(!validator.is_valid(&sample));
+    signer["token_file"] = json!("/token");
+    sample["signer"] = signer;
+    assert!(!validator.is_valid(&sample));
+}
+
+#[test]
 fn dispatcher_schema_allows_empty_but_not_invalid_secure_sandboxes() {
     let schema = schema(Component::Dispatcher);
     let list = &schema["$defs"]["DispatcherSettings"]["properties"]["secure_sandboxes"];
