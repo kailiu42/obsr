@@ -71,9 +71,14 @@ impl Pending {
         ensure!(
             !matches!(
                 self.only,
-                Some(Status::Pass | Status::ExpectedDiff | Status::Pending)
+                Some(
+                    Status::Pass
+                        | Status::ExpectedDiff
+                        | Status::Pending
+                        | Status::ChecksumMismatch
+                )
             ),
-            "pending.only must name a failure verdict"
+            "pending.only must be diff, schema-invalid or error"
         );
         ensure!(
             !self.refs.is_empty(),

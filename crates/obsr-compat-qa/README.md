@@ -93,8 +93,9 @@ For bodyless HEAD requests use `until = [{ selector = "/response/@status", equal
 or individual comparison awaiting a tracked implementation. Candidate failures
 are reported as pending, not waived on the oracle. For a reproduced defect,
 set `only` and `http` to its observed verdict and response status, e.g.
-`only = "diff", http = 200`. A new checksum mismatch, invalid schema,
-execution error or different HTTP status then still fails the run. Remove
+`only = "diff", http = 200`. Invalid schemas, execution errors or different
+HTTP statuses then still fail the run. Checksum mismatches always fail,
+even with an unrestricted `pending` marker. Remove
 the marker when the report warns that the comparison passes. Offline checks require a recording
 unless a scenario explicitly declares `unrecorded = "reason"`.
 
@@ -215,8 +216,8 @@ cargo build --locked -p obsr-compat-qa
 )
 ```
 
-Use only a fresh `obsr-dev` cluster. The QA copy of the realm supplies the
-missing `sub` and `preferred_username` mappers (OBSR-145). Authentication uses
+Use only a fresh `obsr-dev` cluster. QA uses the unmodified development
+realm and its identity contract. Authentication uses
 the regular authorization-code flow with PKCE. Teardown purges the cluster state.
 The report is in `target/compat/obsr-report/`. To use an external disposable
 test API instead, configure the Actions variable `OBSR_COMPAT_OBSR_URL` and

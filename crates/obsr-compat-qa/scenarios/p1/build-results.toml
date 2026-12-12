@@ -90,15 +90,15 @@ body = { kind = "ignore" }
 [[steps]]
 kind = "http"
 name = "results"
-pending = { refs = ["OBSR-88", "OBSR-153", "OBSR-154"], reason = "Spec parsing, flavor status and XML media type differ", only = "diff", http = 200 }
+pending = { refs = ["OBSR-167"], reason = "Nameless spec is scheduled rather than broken", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/_result" }
 expect = { status = 200 }
-# Wait for the scheduler to process the last package. Compare the actual
-# statuses, details and flavors against the recording, not in the wait loop.
+# Wait for the flavor and last package, not for the expected repository
+# state: a clean but incorrect state must reach the XML comparison.
 until = [
     { selector = "//result/@dirty", absent = true },
-    { selector = "//result/@code", equals = "unpublished" },
+    { selector = "//status[@package='unresolvable:extra']/@package", equals = "unresolvable:extra" },
     { selector = "//status[@package='disabled']/@code", equals = "disabled" },
 ]
 body = { kind = "xml" }
@@ -106,7 +106,8 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "filter-package"
-pending = { refs = ["OBSR-88", "OBSR-153"], reason = "Spec parser disabled and XML media type differs", only = "diff", http = 200 }
+until = [{ selector = "//result/@dirty", absent = true }]
+pending = { refs = ["OBSR-167"], reason = "Scheduled broken.spec keeps the repository building", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/_result?package=unresolvable" }
 expect = { status = 200 }
@@ -115,7 +116,8 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "filter-repository"
-pending = { refs = ["OBSR-88", "OBSR-153", "OBSR-154"], reason = "Spec parsing, flavor status and XML media type differ", only = "diff", http = 200 }
+until = [{ selector = "//result/@dirty", absent = true }]
+pending = { refs = ["OBSR-167"], reason = "Nameless spec is scheduled rather than broken", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/_result?repository=standard" }
 expect = { status = 200 }
@@ -124,7 +126,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "filter-arch"
-pending = { refs = ["OBSR-153"], reason = "Build XML media type differs", only = "diff", http = 200 }
+until = [{ selector = "//result/@dirty", absent = true }]
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/_result?arch=aarch64" }
 expect = { status = 200 }
@@ -133,7 +135,8 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "filter-lastbuild"
-pending = { refs = ["OBSR-153", "OBSR-154"], reason = "Missing flavor and different XML media type", only = "diff", http = 200 }
+until = [{ selector = "//result/@dirty", absent = true }]
+pending = { refs = ["OBSR-167"], reason = "Scheduled broken.spec keeps the repository building", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/_result?repository=standard&arch=x86_64&lastbuild=1" }
 expect = { status = 200 }
@@ -142,7 +145,8 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "filter-multibuild"
-pending = { refs = ["OBSR-88", "OBSR-153", "OBSR-154"], reason = "Spec parsing, flavor status and XML media type differ", only = "diff", http = 200 }
+until = [{ selector = "//result/@dirty", absent = true }]
+pending = { refs = ["OBSR-167"], reason = "Scheduled broken.spec keeps the repository building", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/_result?package=unresolvable&multibuild=1" }
 expect = { status = 200 }
@@ -151,7 +155,6 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "build-history"
-pending = { refs = ["OBSR-153"], reason = "Build XML media type differs", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/standard/x86_64/unresolvable/_history" }
 expect = { status = 200 }
@@ -160,7 +163,6 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "binary-list"
-pending = { refs = ["OBSR-153"], reason = "Build XML media type differs", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/standard/x86_64/unresolvable" }
 expect = { status = 200 }

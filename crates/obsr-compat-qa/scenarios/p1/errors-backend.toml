@@ -64,7 +64,6 @@ headers = ["x-opensuse-errorcode"]
 [[steps]]
 kind = "http"
 name = "history-unknown-package"
-pending = { refs = ["OBSR-149"], reason = "Unknown package summary differs from OBS", only = "diff", http = 404 }
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:compat-errors-backend/missing/_history", headers = { Accept = "application/xml" } }
 expect = { status = 404, schema = "status.rng" }

@@ -51,7 +51,8 @@ pub(crate) struct MaskHits {
 
 impl StepReport {
     pub(crate) fn defer(&mut self, pending: &crate::scenario::Pending, http: Option<u16>) {
-        if pending.only.is_some_and(|expected| self.status != expected)
+        if self.status == Status::ChecksumMismatch
+            || pending.only.is_some_and(|expected| self.status != expected)
             || pending.http.is_some_and(|expected| http != Some(expected))
         {
             return;

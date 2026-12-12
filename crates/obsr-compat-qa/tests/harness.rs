@@ -160,6 +160,12 @@ async fn serve(
         "auth" => xml("<status/>"),
         "dep" if endpoint.bearer => xml(r#"<bdep hdrmd5="b"/>"#),
         "dep" => xml(r#"<bdep hdrmd5="a"/>"#),
+        "linked" if endpoint.bearer => {
+            xml(r#"<directory srcmd5="changed"><linkinfo/><entry md5="changed"/></directory>"#)
+        }
+        "linked" => xml(
+            r#"<directory srcmd5="source"><linkinfo lsrcmd5="local"/><entry md5="file"/></directory>"#,
+        ),
         "setup" => {
             endpoint.setups.fetch_add(1, Ordering::Relaxed);
             StatusCode::NO_CONTENT.into_response()
@@ -397,6 +403,30 @@ async fn exact_exceptions_pending_and_oracle_drift() -> Result<()> {
     fs::write(&scenario, auth.replace("http = 200", "http = 401"))?;
     diff("bearer", 0)?;
     assert_eq!(status()?, "pending");
+    let linked = format!(
+        "{}\npending = {{ refs = ['OBSR-147'], reason = 'missing lsrcmd5', http = 200 }}",
+        PROBE.replace("/auth", "/linked")
+    );
+    fs::write(&scenario, &linked)?;
+    diff("bearer", 1)?;
+    assert_eq!(status()?, "checksum-mismatch");
+    let report: Value = serde_json::from_slice(&fs::read(root.join("report/report.json"))?)?;
+    let differences = report["steps"][0]["xml_differences"]
+        .as_array()
+        .context("link differences")?;
+    for field in ["@lsrcmd5", "@srcmd5", "@md5"] {
+        assert!(
+            differences.iter().any(|d| d["checksum"] == true
+                && d["path"].as_str().is_some_and(|path| path.ends_with(field))),
+            "{field}"
+        );
+    }
+    fs::write(
+        &scenario,
+        linked.replace("http = 200", "http = 200, only = 'checksum-mismatch'"),
+    )?;
+    let invalid = diff("bearer", 2)?;
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("pending.only"));
     Ok(())
 }
 

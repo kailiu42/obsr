@@ -14,20 +14,9 @@ if [[ ${1:-} == up ]]; then
         echo 'Refusing to reuse an existing kind directory or obsr-dev cluster' >&2
         exit 1
     fi
-    mkdir -p "$kind_dir/keycloak"
+    mkdir -p "$kind_dir"
     ln -s "$root/deploy/helm" "$workspace/helm"
-    cp -r deploy/kind/*.{sh,yaml,env} deploy/kind/manifests "$kind_dir/"
-    cp deploy/kind/keycloak/realm-contract.jq "$kind_dir/keycloak/"
-    # OBSR-145: the development realm currently imports no profile or basic
-    # scope. Bind the two required identity claims to the real user, not a
-    # hardcoded login. Leave authentication, groups and audience unchanged.
-    jq '(.clients[] | select(.clientId == "obsr-webui").protocolMappers) += [
-        {name:"subject", protocol:"openid-connect", protocolMapper:"oidc-sub-mapper",
-         config:{"access.token.claim":"true","id.token.claim":"true"}},
-        {name:"username", protocol:"openid-connect", protocolMapper:"oidc-usermodel-property-mapper",
-         config:{"user.attribute":"username","claim.name":"preferred_username","jsonType.label":"String",
-                 "access.token.claim":"true","id.token.claim":"true"}}
-    ]' deploy/kind/keycloak/obsr-realm.json >"$kind_dir/keycloak/obsr-realm.json"
+    cp -r deploy/kind/*.{sh,yaml,env} deploy/kind/{manifests,keycloak} "$kind_dir/"
     "$kind_dir/obsr-kind.sh" up
     docker inspect --format '{{.Id}}' obsr-dev-control-plane >"$workspace/node"
     exit 0
@@ -96,7 +85,7 @@ login() {
     verifier=$(openssl rand -hex 32)
     challenge=$(printf '%s' "$verifier" | openssl dgst -sha256 -binary | openssl base64 -A | tr '/+' '_-' | tr -d '=')
     "${http[@]}" -c "$work/cookies" --get "$oidc/auth" --data client_id=obsr-webui \
-        --data response_type=code --data scope=openid \
+        --data response_type=code --data-urlencode 'scope=openid profile email' \
         --data-urlencode "redirect_uri=$callback" --data code_challenge_method=S256 \
         --data-urlencode "code_challenge=$challenge" -o "$work/page"
     action=$(sed -n '/id="kc-form-login"/s/.*action="\([^"]*\)".*/\1/p' "$work/page" | sed 's/\&amp;/\&/g')
