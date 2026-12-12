@@ -1,0 +1,63 @@
+import { Outlet, useLocation } from "@tanstack/react-router";
+import { useEffect, useRef } from "react";
+import { loginHref, useLogout, useSession, useSessionExpired } from "../auth";
+import { BottomNavigation } from "./BottomNavigation";
+import { Breadcrumbs } from "./Breadcrumbs";
+import { Flash } from "./Flash";
+import { Footer } from "./Footer";
+import { LeftNavigation } from "./LeftNavigation";
+import { TopNavigation } from "./TopNavigation";
+
+export function AppShell() {
+  const session = useSession();
+  const expired = useSessionExpired();
+  const logout = useLogout();
+  const location = useLocation();
+  const main = useRef<HTMLElement>(null);
+  const previousPath = useRef(location.pathname);
+  const user = expired ? null : session.data?.user;
+  const login = session.data?.login_url ? loginHref(location.href) : undefined;
+
+  useEffect(() => {
+    if (previousPath.current !== location.pathname) {
+      previousPath.current = location.pathname;
+      // The router handles scrolling, including history restoration.
+      main.current?.focus({ preventScroll: true });
+    }
+  }, [location.pathname]);
+
+  return (
+    <div id="grid">
+      <a className="visually-hidden-focusable skip-link" href="#content">
+        Skip to main content
+      </a>
+      <TopNavigation
+        user={user}
+        login={expired ? undefined : login}
+        loginUnavailable={session.data?.login_url === null && !expired}
+        onLogout={() => logout.mutate()}
+        logoutPending={logout.isPending || logout.isSuccess}
+      />
+      <LeftNavigation login={user?.login} />
+      <div id="content-area">
+        <main id="content" ref={main} tabIndex={-1}>
+          <div className="container-xxl">
+            <Flash
+              expired={expired}
+              login={login}
+              logoutFailure={
+                logout.isError ? (user ? "retry" : "incomplete") : undefined
+              }
+              sessionFailed={session.isError && !session.data}
+              retrySession={() => void session.refetch()}
+            />
+            <Breadcrumbs />
+            <Outlet />
+          </div>
+        </main>
+        <Footer login={user?.login} />
+      </div>
+      <BottomNavigation login={user?.login} />
+    </div>
+  );
+}

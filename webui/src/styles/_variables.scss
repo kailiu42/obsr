@@ -1,0 +1,34 @@
+// Colors, breakpoints, and shell dimensions from the upstream OBS Web UI.
+$primary: #008000;
+$secondary: #006699;
+$success: $primary;
+$info: #007a7c;
+$warning: #f0ad4e;
+$link-color: $secondary;
+$font-family-sans-serif:
+  "Segoe UI", "Helvetica Neue", Arial, "Liberation Sans", sans-serif;
+$enable-dark-mode: false;
+$rfs-base-font-size: 1rem;
+$rfs-factor: 2.5;
+
+$grid-breakpoints: (
+  xs: 0,
+  sm: 576px,
+  md: 768px,
+  lg: 992px,
+  xl: 1200px,
+  xxl: 1600px,
+);
+
+$container-max-widths: (
+  sm: 540px,
+  md: 720px,
+  lg: 960px,
+  xl: 1140px,
+  xxl: 1540px,
+);
+
+$top-navigation-height: 3.5625rem;
+$bottom-navigation-height: 3.5rem;
+$left-navigation-width: 16rem;
+$left-navigation-collapsed-width: 4rem;
