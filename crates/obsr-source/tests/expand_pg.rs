@@ -440,10 +440,113 @@ async fn expands_and_materializes_two_hops_and_recovers_a_pinned_result() {
     let pinned_first_hop = fixture
         .expand(&project, &outer, &top, Some(inner_xsrcmd5.as_str()))
         .await;
-    assert_eq!(
-        pinned_first_hop, result,
-        "linkrev must pin only the first hop"
-    );
+    assert_eq!(pinned_first_hop.xsrcmd5, result.xsrcmd5);
+    assert_eq!(pinned_first_hop.hops, result.hops);
+    assert_eq!(pinned_first_hop.vrev.as_ref().map(VRev::as_str), Some("2"));
+    fixture.pg.close().await;
+}
+
+#[tokio::test]
+async fn checksum_selected_targets_follow_upstream_vrev() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("Demo").await;
+    let target = fixture.package(&project, "target").await;
+    let linked = fixture.package(&project, "linked").await;
+    let outer = fixture.package(&project, "outer").await;
+    let base = fixture
+        .revision(&target, 1, "4", &[("file", b"base")])
+        .await;
+    let head = fixture
+        .revision(&target, 2, "11", &[("file", b"head")])
+        .await;
+    let xml = format!(r#"<link package="target" baserev="{base}"/>"#);
+    let local = fixture
+        .revision(&linked, 1, "1", &[("_link", xml.as_bytes())])
+        .await;
+
+    let latest = fixture.expand(&project, &linked, &local, None).await;
+    assert_eq!(latest.error, None);
+    assert_eq!(latest.vrev.as_ref().map(VRev::as_str), Some("12"));
+    for (linkrev, target_digest, target_rev) in [("base", &base, 1), (head.as_str(), &head, 2)] {
+        let expanded = fixture
+            .expand(&project, &linked, &local, Some(linkrev))
+            .await;
+        assert_eq!(expanded.error, None, "linkrev={linkrev}");
+        assert_eq!(
+            expanded.xsrcmd5,
+            folded(target_digest, &local),
+            "linkrev={linkrev}"
+        );
+        assert_eq!(
+            expanded.hops[0].rev,
+            Some(Rev::new(target_rev)),
+            "linkrev={linkrev}"
+        );
+        assert_eq!(
+            expanded.vrev.as_ref().map(VRev::as_str),
+            Some("1"),
+            "linkrev={linkrev}"
+        );
+    }
+
+    let top = fixture
+        .revision(&outer, 1, "3", &[("_link", br#"<link package="linked"/>"#)])
+        .await;
+    let unpinned = fixture.expand(&project, &outer, &top, None).await;
+    assert_eq!(unpinned.error, None);
+    assert_eq!(unpinned.vrev.as_ref().map(VRev::as_str), Some("15"));
+    let selected = fixture
+        .expand(&project, &outer, &top, Some(latest.xsrcmd5.as_str()))
+        .await;
+    assert_eq!(selected.error, None);
+    assert_eq!(selected.xsrcmd5, unpinned.xsrcmd5);
+    assert_eq!(selected.hops, unpinned.hops);
+    assert_eq!(selected.vrev.as_ref().map(VRev::as_str), Some("3"));
+
+    for (rev, target_rev, attributes, expected_vrev) in [
+        (2, head.as_str(), "", "2"),
+        (3, head.as_str(), r#" vrev="7""#, "10"),
+        (4, "2", "", "15"),
+    ] {
+        let xml = format!(r#"<link package="target" rev="{target_rev}"{attributes}/>"#);
+        let local = fixture
+            .revision(&linked, rev, &rev.to_string(), &[("_link", xml.as_bytes())])
+            .await;
+        let expanded = fixture.expand(&project, &linked, &local, None).await;
+        assert_eq!(expanded.error, None, "{xml}");
+        assert_eq!(expanded.xsrcmd5, folded(&head, &local), "{xml}");
+        assert_eq!(
+            expanded.vrev.as_ref().map(VRev::as_str),
+            Some(expected_vrev),
+            "{xml}"
+        );
+    }
+    fixture.pg.close().await;
+}
+
+#[tokio::test]
+async fn reports_missing_link_target_package_and_project() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("Demo").await;
+    let linked = fixture.package(&project, "linked").await;
+    for (rev, xml, expected_error) in [
+        (
+            1,
+            r#"<link package="target"/>"#,
+            "Demo/target: package 'target' does not exist",
+        ),
+        (
+            2,
+            r#"<link project="Gone" package="target"/>"#,
+            "Gone/target: project 'Gone' does not exist",
+        ),
+    ] {
+        let local = fixture
+            .revision(&linked, rev, "1", &[("_link", xml.as_bytes())])
+            .await;
+        let expanded = fixture.expand(&project, &linked, &local, None).await;
+        assert_eq!(expanded.error.as_deref(), Some(expected_error), "{xml}");
+    }
     fixture.pg.close().await;
 }
 

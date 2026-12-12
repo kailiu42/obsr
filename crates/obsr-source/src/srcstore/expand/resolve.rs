@@ -214,6 +214,9 @@ pub(super) async fn chain(
                 target.project, target.package
             )));
         }
+        // OBS getrev_local returns no vrev for a checksum (including a
+        // baserev selected by linkrev=base). Replaying /LINK is not a selector.
+        let by_checksum = pinned.is_none() && matches!(target.revision, TargetRef::Tree(_));
         pinned = target_node.unpin(state).await?;
         let baserev = link
             .baserev
@@ -235,11 +238,17 @@ pub(super) async fn chain(
         } else {
             None
         };
-        vrev.push(
-            target_node.vrev.as_ref(),
-            link.vrev.as_ref(),
-            spec::cicount(&link),
-        );
+        let target_vrev = if by_checksum {
+            None
+        } else {
+            target_node.vrev.as_ref()
+        };
+        vrev.push(target_vrev, link.vrev.as_ref(), spec::cicount(&link));
+        if by_checksum && pinned.is_some() {
+            // OBS stops at an expanded tree. Keep walking for access checks
+            // and hop metadata without counting its inner revisions.
+            vrev.freeze();
+        }
         hops.push(LinkHop {
             project: target_node.project.clone(),
             package: target_node.package.clone(),
@@ -353,7 +362,7 @@ impl Target {
             .await
             .map_err(database_error)?;
         let Some(project) = project else {
-            return Ok(self.missing(None));
+            return Ok(self.missing(|| format!("project '{}' does not exist", self.project)));
         };
         let package = PgPackages
             .get_by_name(&mut conn, project.id, &self.package)
@@ -392,7 +401,7 @@ impl Target {
             ));
         }
         let Some(package) = package else {
-            return Ok(self.missing(None));
+            return Ok(self.missing(|| format!("package '{}' does not exist", self.package)));
         };
         let id = package.id;
         let selector = match &self.revision {
@@ -438,14 +447,11 @@ impl Target {
         Node::empty(self.project.clone(), self.package.clone(), id)
     }
 
-    fn missing(&self, id: Option<i64>) -> Result<Node, String> {
+    fn missing(&self, error: impl FnOnce() -> String) -> Result<Node, String> {
         if self.missingok {
-            Ok(self.empty(id))
+            Ok(self.empty(None))
         } else {
-            Err(format!(
-                "package '{}' does not exist in project '{}'",
-                self.package, self.project
-            ))
+            Err(error())
         }
     }
 }

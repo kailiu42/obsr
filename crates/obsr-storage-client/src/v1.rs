@@ -319,6 +319,7 @@ pub struct ExpandRequest {
     /// Digest of the unexpanded source tree.
     pub srcmd5: SrcMd5,
     /// Optional revision override for the first link in the chain.
+    /// A checksum, including one selected via `base`, contributes no target vrev.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub linkrev: Option<String>,
 }
@@ -329,6 +330,8 @@ pub struct ExpandResponse {
     /// Digest of the expanded tree, or of the error tree if expansion failed.
     pub xsrcmd5: SrcMd5,
     /// Version revision after accounting for the link chain.
+    /// Checksum-selected targets contribute zero unless the link overrides vrev.
+    /// Selecting an expanded checksum also excludes revisions below that tree.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vrev: Option<VRev>,
     /// Digest of the expanded tree's real files, excluding link bookkeeping entries.

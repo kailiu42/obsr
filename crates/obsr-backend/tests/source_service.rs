@@ -20,7 +20,7 @@ use obsr_db::storage::{
 };
 use obsr_db::testing::TestDb;
 use obsr_model::types::{
-    FileName, FlagKind, FlagState, Login, PackageName, ProjectName, Rev, SrcMd5,
+    FileName, FlagKind, FlagState, Login, PackageName, ProjectName, Rev, SrcMd5, VRev,
 };
 use obsr_model::xml::Directory;
 use obsr_model::xml::directory::{DirectoryEntry, DirectoryItem, DirectorySource, LinkInfo};
@@ -593,6 +593,260 @@ async fn osc_negotiation_streams_and_pins_old_link_expansions() {
     drop(service);
     drop(shard);
     fixture.close().await;
+}
+
+#[tokio::test]
+async fn link_listing_matches_upstream_p1_link_checksums() {
+    // Tree and file digests from the upstream p1/link directory recordings.
+    const TARGET_BASE: &str = "ea252f346b28ab423bc6c16403528291";
+    const TARGET_HEAD: &str = "fda463bd4247e98061778452e5b7d8c6";
+    const LOCAL: &str = "126dc33482dfd74890a58ecee86aefb3";
+    const LOCAL_OVERLAY: &str = "a1d54797986f233cecaaa63ec24f5fd4";
+    const EXPANDED_BASE: &str = "5a0a02a828745a1bbe6fbdb965eb24d4";
+    const EXPANDED_HEAD: &str = "e063215a6dbc03c8326a12ecf5299089";
+    const EXPANDED_OVERLAY: &str = "ce07e99bbb3677f4580099bd3e897f2e";
+    const LINK_MD5: &str = "1db46125f26777fc47bb8266769106a1";
+    const SHARED_TARGET_MD5: &str = "9d62325d35d82a1a9fdd358c91210e57";
+    const SHARED_LOCAL_MD5: &str = "2ab3e75d6c7e01ef73fa9b59bfe5db5a";
+    const TARGET_ONLY_HEAD_MD5: &str = "a8bd7d8120888a0750243874c60bb3c7";
+
+    let fixture = TestDb::start().await;
+    let db = fixture.db();
+    let shard = TestSrcstore::start(db).await;
+    register_other_shards(db).await;
+    let service = source_service(db, &shard);
+    let project = "home:alice:compat-link".parse().expect("project name");
+    let target = "target".parse().expect("target package name");
+    let linked = "linked".parse().expect("link package name");
+    let shared = "shared.txt".parse().expect("shared file name");
+    let target_only = "target-only.txt".parse().expect("target-only file name");
+    let link_file = "_link".parse().expect("link file name");
+    let user = "alice".parse().expect("commit author");
+    let audit = commit(&user);
+
+    service
+        .create_project(
+            &project,
+            meta_update(
+                &ProjectMetaSpec::default(),
+                include_bytes!("../../obsr-compat-qa/scenarios/p1/data/link/project.xml"),
+                &user,
+            ),
+        )
+        .await
+        .expect("create compatibility project");
+    for (package, xml) in [
+        (
+            &target,
+            include_bytes!("../../obsr-compat-qa/scenarios/p1/data/link/target.xml").as_slice(),
+        ),
+        (
+            &linked,
+            include_bytes!("../../obsr-compat-qa/scenarios/p1/data/link/linked.xml").as_slice(),
+        ),
+    ] {
+        service
+            .create_package(
+                &project,
+                package,
+                meta_update(&PackageMetaSpec::default(), xml, &user),
+            )
+            .await
+            .expect("create compatibility package");
+    }
+    let target_inputs = [
+        (
+            &shared,
+            include_bytes!("../../obsr-compat-qa/scenarios/p1/data/link/shared-target.txt")
+                .as_slice(),
+        ),
+        (
+            &target_only,
+            include_bytes!("../../obsr-compat-qa/scenarios/p1/data/link/target-base.txt")
+                .as_slice(),
+        ),
+    ];
+    for (name, bytes) in target_inputs {
+        service
+            .upload_file(
+                &project,
+                &target,
+                upload(name, UploadTarget::Commit, audit),
+                body([bytes]),
+            )
+            .await
+            .expect("commit target base sources");
+    }
+    let link_xml = format!(r#"<link package="target" baserev="{TARGET_BASE}"/>"#);
+    service
+        .upload_file(
+            &project,
+            &linked,
+            upload(&link_file, UploadTarget::Commit, audit),
+            Box::pin(stream::iter([Ok(Bytes::from(link_xml))])),
+        )
+        .await
+        .expect("commit link to target");
+
+    let expected_link = LinkInfo {
+        project: Some(project.clone()),
+        package: Some(target.as_str().parse().expect("link target name")),
+        baserev: Some(TARGET_BASE.parse().expect("recorded base revision")),
+        ..LinkInfo::default()
+    };
+    let recorded_digest = |md5: &str| md5.parse::<SrcMd5>().expect("recorded tree digest");
+    let local_options = ReadOptions::default();
+    let local = service
+        .list_files(&project, &linked, &local_options)
+        .await
+        .expect("list unexpanded link");
+    assert_recorded_link_listing(
+        &local,
+        ("1", "1", LOCAL),
+        &LinkInfo {
+            srcmd5: Some(DirectorySource::Digest(recorded_digest(TARGET_BASE))),
+            lsrcmd5: Some(recorded_digest(LOCAL)),
+            xsrcmd5: Some(recorded_digest(EXPANDED_BASE)),
+            ..expected_link.clone()
+        },
+        &[("_link", LINK_MD5)],
+    );
+
+    service
+        .upload_file(
+            &project,
+            &target,
+            upload(&target_only, UploadTarget::Commit, audit),
+            body([include_bytes!(
+                "../../obsr-compat-qa/scenarios/p1/data/link/target-head.txt"
+            )]),
+        )
+        .await
+        .expect("advance target to revision 3");
+    let expand = ReadOptions {
+        expand: true,
+        ..ReadOptions::default()
+    };
+    let head = service
+        .list_files(&project, &linked, &expand)
+        .await
+        .expect("expand against target head");
+    assert_recorded_link_listing(
+        &head,
+        (EXPANDED_HEAD, "4", EXPANDED_HEAD),
+        &LinkInfo {
+            srcmd5: Some(DirectorySource::Digest(recorded_digest(TARGET_HEAD))),
+            lsrcmd5: Some(recorded_digest(LOCAL)),
+            ..expected_link.clone()
+        },
+        &[
+            ("shared.txt", SHARED_TARGET_MD5),
+            ("target-only.txt", TARGET_ONLY_HEAD_MD5),
+        ],
+    );
+    let base = service
+        .list_files(
+            &project,
+            &linked,
+            &ReadOptions {
+                linkrev: Some("base".parse().expect("base link revision selector")),
+                ..expand.clone()
+            },
+        )
+        .await
+        .expect("expand against target base");
+    assert_recorded_link_listing(
+        &base,
+        (EXPANDED_BASE, "1", EXPANDED_BASE),
+        &LinkInfo {
+            srcmd5: Some(DirectorySource::Digest(recorded_digest(TARGET_BASE))),
+            lsrcmd5: Some(recorded_digest(LOCAL)),
+            ..expected_link.clone()
+        },
+        &[
+            ("shared.txt", SHARED_TARGET_MD5),
+            ("target-only.txt", "f4464299b2af33c458defb9f2c1f75a3"),
+        ],
+    );
+
+    service
+        .upload_file(
+            &project,
+            &linked,
+            upload(&shared, UploadTarget::Commit, audit),
+            body([include_bytes!(
+                "../../obsr-compat-qa/scenarios/p1/data/link/shared-local.txt"
+            )]),
+        )
+        .await
+        .expect("commit shared file overlay");
+    let overlay = service
+        .list_files(&project, &linked, &expand)
+        .await
+        .expect("expand overlay against target head");
+    assert_recorded_link_listing(
+        &overlay,
+        (EXPANDED_OVERLAY, "5", EXPANDED_OVERLAY),
+        &LinkInfo {
+            srcmd5: Some(DirectorySource::Digest(recorded_digest(TARGET_HEAD))),
+            lsrcmd5: Some(recorded_digest(LOCAL_OVERLAY)),
+            ..expected_link.clone()
+        },
+        &[
+            ("shared.txt", SHARED_LOCAL_MD5),
+            ("target-only.txt", TARGET_ONLY_HEAD_MD5),
+        ],
+    );
+
+    service
+        .delete_package(&project, &target)
+        .await
+        .expect("delete target package");
+    let broken = service
+        .list_files(&project, &linked, &local_options)
+        .await
+        .expect("list local sources after target deletion");
+    let error = format!("{project}/target: package 'target' does not exist");
+    assert_recorded_link_listing(
+        &broken,
+        ("2", "2", LOCAL_OVERLAY),
+        &LinkInfo {
+            error: Some(error.clone()),
+            ..expected_link
+        },
+        &[("_link", LINK_MD5), ("shared.txt", SHARED_LOCAL_MD5)],
+    );
+    let rejected = service
+        .list_files(&project, &linked, &expand)
+        .await
+        .expect_err("cannot expand after target deletion");
+    assert_eq!(rejected.kind, SourceErrorKind::BadRequest);
+    assert_eq!(rejected.code, "broken_link");
+    assert_eq!(rejected.summary, error);
+
+    drop(service);
+    drop(shard);
+    fixture.close().await;
+}
+
+fn assert_recorded_link_listing(
+    directory: &Directory,
+    (rev, vrev, srcmd5): (&str, &str, &str),
+    expected_link: &LinkInfo,
+    entries: &[(&str, &str)],
+) {
+    assert_eq!(directory.rev, Some(revision(rev)));
+    assert_eq!(directory.vrev.as_ref().map(VRev::as_str), Some(vrev));
+    assert_eq!(digest(directory).as_str(), srcmd5);
+    assert_eq!(linkinfo(directory), expected_link);
+    assert_eq!(directory.items.len(), entries.len() + 1);
+    for &(name, md5) in entries {
+        assert_eq!(
+            entry(directory, name).md5.as_ref().map(|md5| md5.as_str()),
+            Some(md5),
+            "entry {name} in tree {srcmd5}"
+        );
+    }
 }
 
 #[tokio::test]
