@@ -14,10 +14,7 @@ use thiserror::Error;
 use crate::{
     macros::MacroTable,
     perl::{is_space, split_ws, unify},
-    preprocess::{
-        Diagnostic, LineKind, MAX_SPEC_DIAGNOSTICS, Mode, Preprocessor, needed_for_build,
-        spec_warning_prefix,
-    },
+    preprocess::{LineKind, Mode, Preprocessor, SpecWarningBudget, needed_for_build},
     prjconf::BuildConfig,
     recipe::{RecipeContext, RecipeInfo},
 };
@@ -91,7 +88,7 @@ pub struct SpecParser<'config> {
     file_provides: &'config BTreeMap<BString, Vec<BString>>,
 }
 
-/// Resource use charged by the spec preprocessor, excluding the project config.
+/// Resource use of spec parsing, excluding the project config.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct SpecUsage {
@@ -107,6 +104,9 @@ pub struct SpecUsage {
     pub expansion_bytes: usize,
     /// Work charged while evaluating supported Lua string operations.
     pub lua_work: usize,
+    /// Total diagnostics, including messages dropped after the retention limit.
+    #[serde(default)]
+    pub diagnostics: usize,
 }
 
 impl SpecUsage {
@@ -118,6 +118,7 @@ impl SpecUsage {
         self.expansion_tokens = self.expansion_tokens.max(sample.expansion_tokens);
         self.expansion_bytes = self.expansion_bytes.max(sample.expansion_bytes);
         self.lua_work = self.lua_work.max(sample.lua_work);
+        self.diagnostics = self.diagnostics.max(sample.diagnostics);
     }
 }
 
@@ -164,7 +165,7 @@ impl<'config> SpecParser<'config> {
             options,
             MAX_SUBPACKAGE_BYTES,
         );
-        let (line_steps, include_bytes, expansion_tokens, expansion_bytes, lua_work) =
+        let (line_steps, include_bytes, expansion_tokens, expansion_bytes, lua_work, diagnostics) =
             lines.spec_usage();
         (
             result,
@@ -175,6 +176,7 @@ impl<'config> SpecParser<'config> {
                 expansion_tokens,
                 expansion_bytes,
                 lua_work,
+                diagnostics,
             },
         )
     }
@@ -213,22 +215,13 @@ impl<'config> SpecParser<'config> {
             needed: None,
             subpackage_bytes,
         };
-        let mut seen_diagnostics = 0;
         loop {
             let line = lines.next();
             if lines.resource_limit_reached() {
                 return Err(SpecError::ResourceLimit);
             }
             // Expansion diagnostics precede parser diagnostics on that logical line.
-            let diagnostics = lines.diagnostics();
-            let new = &diagnostics[seen_diagnostics..];
-            if spec.info.diagnostics.len() + new.len() >= MAX_SPEC_DIAGNOSTICS {
-                return Err(SpecError::ResourceLimit);
-            }
-            spec.info
-                .diagnostics
-                .extend(new.iter().map(Diagnostic::spec_bytes));
-            seen_diagnostics = diagnostics.len();
+            spec.info.diagnostics.extend(lines.drain_spec_diagnostics());
             let Some(line) = line else { break };
             if let Some(needed) = needed_for_build(&line.raw) {
                 spec.needed.get_or_insert_with(|| BString::from(needed));
@@ -243,18 +236,12 @@ impl<'config> SpecParser<'config> {
                     }
                 }
                 LineKind::Active(expanded) => {
-                    spec.line(
-                        &expanded,
-                        line.number,
-                        lines.macros_mut(),
-                        self.file_provides,
-                    )?;
-                    if spec.info.diagnostics.len() >= MAX_SPEC_DIAGNOSTICS {
-                        return Err(SpecError::ResourceLimit);
-                    }
+                    let (macros, warnings) = lines.spec_context();
+                    spec.line(&expanded, line.number, macros, self.file_provides, warnings)?;
                 }
             }
         }
+        spec.info.suppressed_diagnostics = lines.suppressed_diagnostics();
         Ok(spec.finish(recipe_name))
     }
 }
@@ -277,6 +264,7 @@ impl State {
         number: usize,
         macros: &mut MacroTable,
         file_provides: &BTreeMap<BString, Vec<BString>>,
+        warnings: &mut SpecWarningBudget,
     ) -> Result<(), SpecError> {
         let trimmed = trim_start(line);
         if self.options.with_description && self.info.subpacks.is_empty() {
@@ -325,16 +313,15 @@ impl State {
                 // An empty ExclusiveArch in older specs still creates the output field.
                 self.info.exclarch.get_or_insert_with(Vec::new);
             }
-            if self.assets.source(line, number, &mut self.info, macros) {
+            if self
+                .assets
+                .source(line, number, &mut self.info, macros, warnings)
+            {
                 return Ok(());
             }
         } else if let Some(tag) = restricted_tag(line) {
-            warn(
-                &mut self.info,
-                number,
-                b"ignoring ",
-                tag,
-                b" used beyond the preamble",
+            self.info.diagnostics.extend(
+                warnings.render_parts(number, &[b"ignoring ", tag, b" used beyond the preamble"]),
             );
         }
 
@@ -672,17 +659,6 @@ fn first_word(arg: &[u8]) -> &[u8] {
 fn split_first(bytes: &[u8], delimiter: u8) -> Option<(&[u8], &[u8])> {
     let index = bytes.iter().position(|&b| b == delimiter)?;
     Some((&bytes[..index], &bytes[index + 1..]))
-}
-
-fn warn(info: &mut RecipeInfo, line: usize, before: &[u8], tag: &[u8], after: &[u8]) {
-    let mut prefix = String::new();
-    spec_warning_prefix(&mut prefix, line)
-        .expect("writing a spec warning prefix to String succeeds");
-    let mut diagnostic = BString::from(prefix);
-    diagnostic.extend_from_slice(before);
-    diagnostic.extend_from_slice(tag);
-    diagnostic.extend_from_slice(after);
-    info.diagnostics.push(diagnostic);
 }
 
 #[cfg(test)]

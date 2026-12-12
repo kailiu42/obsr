@@ -28,7 +28,10 @@ repository query caches in caller-owned objects rather than process globals.
 recipe with fresh local state. `RecipeContext` supplies multibuild substitutions
 and a package-scoped `IncludeResolver`. The parser never reads a path or
 executes a shell command. Exhausting the document resource budget returns an
-error rather than partial dependencies.
+error rather than partial dependencies. Spec warnings are different: the
+parser keeps an ordered prefix of at most 4,096 warnings and 1 MiB of text,
+counts the rest in `RecipeInfo::suppressed_diagnostics`, and continues
+collecting dependencies.
 
 The two spec profiles mirror upstream callers: the backend keeps file
 prerequisites and emits `!dep` for conflicts; obs-build defaults apply

@@ -369,13 +369,20 @@ pub struct RecipeInfo {
     /// Sorted asset directories.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dir_assets: Vec<BString>,
-    /// Nonfatal diagnostics in parser order.
+    /// Retained nonfatal diagnostics in parser order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<BString>,
+    /// Additional diagnostics omitted after the parser reached its retention limit.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub suppressed_diagnostics: usize,
     /// PKGBUILD source arrays by variable name (`source`, `source_i686`,
     /// `source_x86_64`); an empty array is kept when the variable is set.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub source_lists: BTreeMap<BString, Vec<BString>>,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 fn serialize_tags<S: Serializer>(

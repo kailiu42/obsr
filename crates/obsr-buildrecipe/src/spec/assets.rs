@@ -10,10 +10,11 @@ use regex::bytes::Regex;
 use crate::{
     macros::MacroTable,
     perl::{PerlNum, split_ws},
+    preprocess::SpecWarningBudget,
     recipe::{RecipeInfo, RemoteAsset},
 };
 
-use super::{regex, split_first, truthy, warn};
+use super::{regex, split_first, truthy};
 
 static SOURCE: LazyLock<Regex> = LazyLock::new(|| {
     regex(concat!(
@@ -71,6 +72,7 @@ impl Assets {
         number: usize,
         info: &mut RecipeInfo,
         macros: &mut MacroTable,
+        warnings: &mut SpecWarningBudget,
     ) -> bool {
         let Some(captures) = SOURCE.captures(line) else {
             return false;
@@ -107,8 +109,8 @@ impl Assets {
             }
             Entry::Occupied(mut entry) => {
                 entry.insert(value.into());
-                let key = entry.key().clone();
-                warn(info, number, b"", &key, b" already exists");
+                info.diagnostics
+                    .extend(warnings.render_parts(number, &[entry.key(), b" already exists"]));
             }
         }
         self.attach(value, info);
