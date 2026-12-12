@@ -274,15 +274,24 @@ impl Events {
                         .lines()
                         .find_map(|line| line.strip_prefix(name).map(str::trim_start))
                 };
-                if let Some(data) = field("data:") {
-                    assert_eq!(field("event:"), Some(expected), "{frame}");
+                if field("data:").is_some() || field("id:").is_some() {
+                    assert_eq!(field("event:").unwrap_or_default(), expected, "{frame}");
                     if self.first {
                         assert_eq!(field("retry:"), Some("3000"), "{frame}");
                         self.first = false;
                     }
                     let event = Event {
                         id: field("id:").unwrap_or_default().to_owned(),
-                        data: serde_json::from_str(data).expect("event JSON"),
+                        data: match field("data:") {
+                            Some(data) => {
+                                assert!(!expected.is_empty(), "unexpected message: {frame}");
+                                serde_json::from_str(data).expect("event JSON")
+                            }
+                            None => {
+                                assert!(expected.is_empty(), "missing payload: {frame}");
+                                Value::Null
+                            }
+                        },
                     };
                     self.buffer.drain(..end + 2);
                     return Some(event);

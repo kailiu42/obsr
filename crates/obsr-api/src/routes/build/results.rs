@@ -31,7 +31,7 @@ use super::{
 use crate::{
     app::AppState,
     authz::{Denial, Subject},
-    build::{BuildReads, access::source_package, reads},
+    build::{BuildReads, access, reads},
     error::{ApiError, XML_CONTENT_TYPE},
     source::invalid,
 };
@@ -46,7 +46,7 @@ pub(crate) async fn get(
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
     let Path(project) = path.map_err(|_| invalid("project"))?;
-    let scope = state.authz.project(&subject, &project).await?;
+    let project_id = access::results(&state, &subject, &project).await?;
     let q = Query::parse(
         raw.as_deref(),
         &["oldstate"],
@@ -59,7 +59,7 @@ pub(crate) async fn get(
         .transpose()?;
     let filter = Filter::new(project, &q)?;
     let reads = reads(&state)?;
-    let current = filter.render(&state, scope.id(), reads).await?;
+    let current = filter.render(&state, project_id, reads).await?;
     let Some(oldstate) = oldstate.filter(|old| old.as_str() == current.state) else {
         return Ok(current.into_response());
     };
@@ -87,8 +87,8 @@ async fn wait_for_change(
     loop {
         // Subscribe before reading again so a refresh during the initial read
         // or subscription setup cannot leave a matching oldstate asleep.
-        let scope = state.authz.project(subject, project).await?;
-        let updated = filter.render(state, scope.id(), reads).await?;
+        let project_id = access::results(state, subject, project).await?;
+        let updated = filter.render(state, project_id, reads).await?;
         if updated.state != oldstate.as_str() {
             return Ok(Some(updated));
         }
@@ -196,7 +196,7 @@ impl Filter {
         };
         let mut checked = BTreeSet::new();
         for requested in &self.backend.packages {
-            let source = source_package(requested)?;
+            let source = access::source_package(requested)?;
             if checked.contains(&source) {
                 continue;
             }

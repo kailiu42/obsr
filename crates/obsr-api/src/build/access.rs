@@ -2,16 +2,19 @@
 
 use obsr_model::types::{MultibuildName, PackageName, ProjectName, Prpa};
 
-use crate::{app::AppState, auth::Principal, error::ApiError, source::invalid};
+use crate::{
+    app::AppState,
+    authz::{Denial, Subject},
+    error::ApiError,
+    source::invalid,
+};
 
 pub(crate) async fn results(
     state: &AppState,
-    principal: &Principal,
+    subject: &Subject,
     project: &ProjectName,
-) -> Result<(), ApiError> {
-    let subject = state.authz.subject(principal).await?;
-    state.authz.project(&subject, project).await?;
-    Ok(())
+) -> Result<i64, Denial> {
+    Ok(state.authz.project(subject, project).await?.id())
 }
 
 pub(crate) fn source_package(package: &MultibuildName) -> Result<PackageName, ApiError> {
@@ -27,21 +30,15 @@ pub(crate) fn source_package(package: &MultibuildName) -> Result<PackageName, Ap
 
 pub(crate) async fn log(
     state: &AppState,
-    principal: &Principal,
+    subject: &Subject,
     prpa: &Prpa,
-    package: &MultibuildName,
-) -> Result<(), ApiError> {
-    let source = source_package(package)?;
-    let subject = state.authz.subject(principal).await?;
-    let scope = state
-        .authz
-        .package(&subject, prpa.project(), &source)
-        .await?;
+    source: &PackageName,
+) -> Result<(), Denial> {
+    let scope = state.authz.package(subject, prpa.project(), source).await?;
     scope.source_access()?;
     scope
         .project()
-        .download_binaries(Some(prpa.repository()), Some(prpa.arch()))?;
-    Ok(())
+        .download_binaries(Some(prpa.repository()), Some(prpa.arch()))
 }
 
 #[cfg(test)]

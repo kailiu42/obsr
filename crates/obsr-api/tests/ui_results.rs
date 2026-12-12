@@ -187,6 +187,12 @@ async fn package_subscriptions_resume_from_a_filtered_matrix_without_leaking_oth
         .await;
     let mut all = api.events(EVENTS).await;
     all.next("reset").await;
+    builds.results[0].entries[1] = status("other", PackageCode::Building);
+    fixture.reads.set_results(builds.clone());
+    let other = all.next("result").await;
+    assert_eq!(other.data["package"], "other");
+    assert!(!other.id.is_empty());
+    assert_eq!(single.next("").await.id, other.id);
     builds.results[0].entries[0] = status("pkg", PackageCode::Succeeded);
     builds.results[0].entries[1] = status("other", PackageCode::Failed);
     fixture.reads.set_results(builds);
