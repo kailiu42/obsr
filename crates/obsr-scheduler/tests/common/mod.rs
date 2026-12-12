@@ -239,6 +239,7 @@ impl RecipeSource for TestSpecParser {
 struct SolvSnapshot {
     generation: u64,
     bytes: Arc<[u8]>,
+    advance_after_read: Option<(PgPool, obsr_db::build::Target)>,
 }
 
 #[derive(Clone, Default)]
@@ -249,10 +250,14 @@ impl SolvFixtures {
         let mut pool = Pool::new();
         let repo = pool.repo_from_data(project, binaries)?;
         let bytes = pool.solv_bytes(repo)?.into();
-        self.0
-            .write()
-            .expect("solv fixture lock")
-            .insert(project.to_owned(), SolvSnapshot { generation, bytes });
+        self.0.write().expect("solv fixture lock").insert(
+            project.to_owned(),
+            SolvSnapshot {
+                generation,
+                bytes,
+                advance_after_read: None,
+            },
+        );
         Ok(())
     }
 }
@@ -264,15 +269,34 @@ impl SolvProvider for SolvFixtures {
         _repository_id: i64,
     ) -> BoxFuture<'a, Result<RepositorySolv>> {
         Box::pin(async move {
-            let repos = self.0.read().expect("solv fixture lock");
-            let snapshot = repos
-                .get(target.project().as_str())
-                .with_context(|| format!("no solv fixture for {target}"))?;
-            Ok(RepositorySolv {
-                target: target.clone(),
-                generation: snapshot.generation,
-                bytes: Arc::clone(&snapshot.bytes),
-            })
+            let (snapshot, advance) = {
+                let mut repos = self.0.write().expect("solv fixture lock");
+                let repo = repos
+                    .get_mut(target.project().as_str())
+                    .with_context(|| format!("no solv fixture for {target}"))?;
+                (
+                    RepositorySolv {
+                        target: target.clone(),
+                        generation: repo.generation,
+                        bytes: Arc::clone(&repo.bytes),
+                    },
+                    repo.advance_after_read.take(),
+                )
+            };
+            if let Some((pool, repo)) = advance {
+                let mut tx = pool.begin().await?;
+                let next = PgBinaries
+                    .update_full_entries(&mut tx, &repo, &[], snapshot.generation.try_into()?)
+                    .await?;
+                tx.commit().await?;
+                self.0
+                    .write()
+                    .expect("solv fixture lock")
+                    .get_mut(target.project().as_str())
+                    .expect("snapshot")
+                    .generation = next.try_into()?;
+            }
+            Ok(snapshot)
         })
     }
 }
@@ -618,6 +642,17 @@ impl Fixture {
         .bind(ARCH)
         .fetch_one(self.pool())
         .await?)
+    }
+
+    /// Commit another generation just after capturing the next HTTP response.
+    pub fn race_solv(&self, project: &str) {
+        self.solv
+            .0
+            .write()
+            .expect("solv fixture lock")
+            .get_mut(project)
+            .expect("fixture project")
+            .advance_after_read = Some((self.pool().clone(), self.target(project).target.clone()));
     }
 
     pub async fn update_solv(&self, project: &str, binaries: &[BinaryInfo]) -> Result<()> {

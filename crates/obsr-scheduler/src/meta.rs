@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::str::Utf8Error;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -23,6 +24,11 @@ use crate::core::rebuild::{ChangeKind, MetaComparison, PackageChange, retry_due}
 
 // Large, immutable metadata objects may be shared across all packages of an architecture.
 const EXTERNAL_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+
+// Limit how many fetched last-metadata objects are retained before comparing them.
+const DIFF_BATCH_SIZE: usize = 32;
+const MD5_LEN: usize = 32;
+const META_PATH_OFFSET: usize = MD5_LEN + 2;
 
 /// Dependency fingerprints from the previous check, keyed by source package.
 pub type QuickChecks = BTreeMap<MultibuildName, Md5>;
@@ -104,6 +110,27 @@ pub struct Compared {
     pub quick: Option<Md5>,
 }
 
+/// A package could not be compared because a dependency's successful metadata is malformed.
+#[derive(Debug, thiserror::Error)]
+#[error("invalid successful metadata for dependency package {package}: {reason}")]
+pub struct InvalidSuccessMeta {
+    package: MultibuildName,
+    #[source]
+    reason: InvalidSuccessText,
+}
+
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+enum InvalidSuccessText {
+    #[error("metadata is not UTF-8: {0}")]
+    Encoding(#[from] Utf8Error),
+    #[error("metadata has no source line")]
+    Empty,
+    #[error("invalid metadata line {0}")]
+    Line(usize),
+}
+
+type Comparisons = BTreeMap<MultibuildName, Result<Compared, InvalidSuccessMeta>>;
+
 /// Metadata persisted with the job and reused by the result importer.
 #[derive(Debug)]
 pub struct JobMeta {
@@ -117,7 +144,7 @@ pub struct JobMeta {
 #[derive(Debug)]
 pub struct Metadata {
     storage: StorageClient,
-    external: Cache<Md5, Arc<String>>,
+    external: Cache<Md5, Arc<Vec<u8>>>,
 }
 
 impl Metadata {
@@ -126,7 +153,7 @@ impl Metadata {
     pub fn new(storage: StorageClient) -> Self {
         let external = Cache::builder()
             .max_capacity(EXTERNAL_CACHE_BYTES)
-            .weigher(|_, text: &Arc<String>| u32::try_from(text.len()).unwrap_or(u32::MAX))
+            .weigher(|_, text: &Arc<Vec<u8>>| u32::try_from(text.len()).unwrap_or(u32::MAX))
             .build();
         Self { storage, external }
     }
@@ -151,16 +178,18 @@ impl Metadata {
 
     /// Checks a batch, fetching dependency metadata only for packages that need a deep check.
     ///
+    /// Results for packages that use malformed successful metadata contain a package-level error.
+    ///
     /// # Errors
     ///
-    /// Returns an error if dependency metadata cannot be read, changed while being read,
-    /// or is not valid OBS metadata.
+    /// The batch fails if metadata cannot be read or changed during the check, or if other
+    /// inputs cannot be used to generate or compare job metadata.
     pub async fn compare(
         &self,
         pool: &PgPool,
         target: &SchedulingTarget,
         batch: MetaBatch<'_>,
-    ) -> Result<BTreeMap<MultibuildName, Compared>> {
+    ) -> Result<Comparisons> {
         let mode = target.rebuild.unwrap_or(RebuildMode::Transitive);
         let mut output = BTreeMap::new();
         let mut work = Vec::new();
@@ -206,10 +235,27 @@ impl Metadata {
                             .iter()
                             .filter_map(|dep| dep.local.map(|local| local.package)),
                     );
-                    work.push((package, request, dependencies, check));
+                    work.push(Generation {
+                        package: package.clone(),
+                        source: request.source.clone(),
+                        subpackages: request.subpackages.to_vec(),
+                        dependencies: dependencies
+                            .into_iter()
+                            .map(|dep| BuildInput {
+                                name: dep.name.to_owned(),
+                                header: dep.header.clone(),
+                                local: dep.local.map(|local| local.package.clone()),
+                            })
+                            .collect(),
+                        check: check.zip(summary).map(|(key, summary)| PendingCheck {
+                            key,
+                            previous: summary.meta_md5.clone(),
+                            force_generate: request.force_generate,
+                        }),
+                    });
                 }
             }
-            output.insert(package.clone(), result);
+            output.insert(package.clone(), Ok(result));
         }
         if work.is_empty() {
             return Ok(output);
@@ -221,72 +267,51 @@ impl Metadata {
             target.target.arch.clone(),
         );
         let local = self.read_success(pool, target, &prpa, local).await?;
-        let mut changed = Vec::new();
-        for (package, request, dependencies, check) in work {
-            let job_meta = generate_meta(package, request, &dependencies, &local)
-                .with_context(|| format!("generate build metadata for {package}"))?;
-            let result = output
-                .get_mut(package)
-                .expect("work items have a comparison");
-            if let Some(check) = check {
-                if job_meta.md5 == batch.summaries[package].meta_md5 {
-                    result.quick = Some(check);
-                    if !request.force_generate {
-                        continue;
-                    }
-                } else {
-                    changed.push((package, check, request.force_generate));
-                }
-            }
-            result.job_meta = Some(job_meta);
-        }
+        let (mut output, changed) = tokio::task::spawn_blocking(move || {
+            let changed = generate_batch(&mut output, work, local)?;
+            Ok::<_, anyhow::Error>((output, changed))
+        })
+        .await??;
         if changed.is_empty() {
             return Ok(output);
         }
 
-        let packages: Vec<_> = changed
-            .iter()
-            .map(|&(package, _, _)| package.clone())
-            .collect();
+        let packages: Vec<_> = changed.iter().map(|(package, _)| package.clone()).collect();
         let mut latest = {
             let mut conn = pool.acquire().await?;
             PgBuildMeta
                 .get_many(&mut conn, &target.target, &packages)
                 .await?
         };
-        for (package, check, force_generate) in changed {
-            let summary = &batch.summaries[package];
-            let previous = latest.remove(package).with_context(|| {
-                format!("build metadata for {package} was removed during check")
-            })?;
-            ensure!(
-                previous.updated_at == summary.updated_at
-                    && previous.metadata.meta_md5 == summary.meta_md5,
-                "build metadata for {package} changed during check"
-            );
-            let previous = self
-                .read_text(
-                    &prpa,
-                    package,
-                    BuildMetaKind::Last,
-                    previous.metadata.contents,
-                    &summary.meta_md5,
-                )
-                .await?;
-            let result = output
-                .get_mut(package)
-                .expect("changed packages have a comparison");
-            let next = result
-                .job_meta
-                .as_ref()
-                .expect("changed packages have generated metadata");
-            result.comparison = compare_text(previous.as_str(), &next.text, mode)?;
-            if result.comparison == Comparison::Unchanged {
-                result.quick = Some(check);
-                if !force_generate {
-                    result.job_meta = None;
-                }
+        let mut changed = changed.into_iter();
+        while !changed.as_slice().is_empty() {
+            let mut diffs = Vec::with_capacity(changed.len().min(DIFF_BATCH_SIZE));
+            for (package, check) in changed.by_ref().take(DIFF_BATCH_SIZE) {
+                let summary = &batch.summaries[&package];
+                let previous = latest.remove(&package).with_context(|| {
+                    format!("build metadata for {package} was removed during check")
+                })?;
+                ensure!(
+                    previous.updated_at == summary.updated_at
+                        && previous.metadata.meta_md5 == summary.meta_md5,
+                    "build metadata for {package} changed during check"
+                );
+                let previous = self
+                    .read_text(
+                        &prpa,
+                        &package,
+                        BuildMetaKind::Last,
+                        previous.metadata.contents,
+                        &summary.meta_md5,
+                    )
+                    .await?;
+                diffs.push((package, check, previous));
             }
+            output = tokio::task::spawn_blocking(move || {
+                compare_batch(&mut output, diffs, mode)?;
+                Ok::<_, anyhow::Error>(output)
+            })
+            .await??;
         }
         Ok(output)
     }
@@ -360,13 +385,9 @@ impl Metadata {
             bytes.len() == size,
             "metadata for {prpa}/{package} had a different size"
         );
-        let text = String::from_utf8(bytes).context("build metadata is not UTF-8")?;
-        ensure!(!text.contains('\0'), "build metadata contains a NUL byte");
-        ensure!(
-            &meta_md5(&text) == digest,
-            "metadata for {prpa}/{package} changed during read"
-        );
-        let text = Arc::new(text);
+        verify_external(&bytes, digest)
+            .with_context(|| format!("metadata for {prpa}/{package} changed during read"))?;
+        let text = Arc::new(bytes);
         self.external
             .insert(digest.clone(), Arc::clone(&text))
             .await;
@@ -374,18 +395,49 @@ impl Metadata {
     }
 }
 
+fn verify_external(bytes: &[u8], expected: &Md5) -> Result<()> {
+    // Match meta_md5's single trailing LF removal before checking UTF-8 or line format.
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let digest = u128::from_be_bytes(Md5Hasher::digest(bytes).into());
+    ensure!(
+        format!("{digest:032x}") == expected.as_str(),
+        "metadata checksum mismatch"
+    );
+    Ok(())
+}
+
 enum Text {
     Inline(String),
-    External(Arc<String>),
+    External(Arc<Vec<u8>>),
 }
 
 impl Text {
-    fn as_str(&self) -> &str {
+    fn as_bytes(&self) -> &[u8] {
         match self {
-            Self::Inline(text) => text,
+            Self::Inline(text) => text.as_bytes(),
             Self::External(text) => text,
         }
     }
+}
+
+struct Generation {
+    package: MultibuildName,
+    source: SrcMd5,
+    subpackages: Vec<String>,
+    dependencies: Vec<BuildInput>,
+    check: Option<PendingCheck>,
+}
+
+struct BuildInput {
+    name: String,
+    header: Md5,
+    local: Option<MultibuildName>,
+}
+
+struct PendingCheck {
+    key: Md5,
+    previous: Md5,
+    force_generate: bool,
 }
 
 struct Dependency<'a> {
@@ -491,27 +543,95 @@ fn fingerprint(
         .expect("hex-encoded MD5 is a valid checksum")
 }
 
-fn generate_meta(
-    package: &MultibuildName,
-    request: &MetaRequest<'_>,
-    dependencies: &[Dependency<'_>],
-    local: &BTreeMap<MultibuildName, Text>,
-) -> Result<JobMeta> {
-    let mut lines = Vec::new();
-    for dependency in dependencies {
-        if let Some(text) = dependency
-            .local
-            .and_then(|source| local.get(source.package))
+fn generate_batch(
+    output: &mut Comparisons,
+    work: Vec<Generation>,
+    local: BTreeMap<MultibuildName, Text>,
+) -> Result<Vec<(MultibuildName, PendingCheck)>> {
+    let local = local
+        .into_iter()
+        .map(|(name, text)| (name, validate_success(text.as_bytes()).map(|()| text)))
+        .collect();
+    let mut changed = Vec::new();
+    for work in work {
+        let generated = generate_meta(&work, &local)
+            .with_context(|| format!("generate build metadata for {}", work.package))?;
+        let result = output
+            .get_mut(&work.package)
+            .expect("work items have a comparison");
+        let job_meta = match generated {
+            Ok(job_meta) => job_meta,
+            Err(error) => {
+                *result = Err(error);
+                continue;
+            }
+        };
+        let result = result
+            .as_mut()
+            .expect("work items have not been compared yet");
+        if let Some(check) = work.check {
+            if job_meta.md5 == check.previous {
+                result.quick = Some(check.key);
+                if !check.force_generate {
+                    continue;
+                }
+            } else {
+                changed.push((work.package, check));
+            }
+        }
+        result.job_meta = Some(job_meta);
+    }
+    Ok(changed)
+}
+
+fn validate_success(bytes: &[u8]) -> Result<(), InvalidSuccessText> {
+    let text = std::str::from_utf8(bytes)?;
+    if text.is_empty() {
+        return Err(InvalidSuccessText::Empty);
+    }
+    for (index, row) in text.split_terminator('\n').enumerate() {
+        let row = row.as_bytes();
+        if row.len() <= META_PATH_OFFSET
+            || !row[..MD5_LEN].iter().all(u8::is_ascii_hexdigit)
+            || row[MD5_LEN..META_PATH_OFFSET] != *b"  "
+            || row[META_PATH_OFFSET..].contains(&0)
         {
+            return Err(InvalidSuccessText::Line(index + 1));
+        }
+    }
+    Ok(())
+}
+
+fn generate_meta(
+    work: &Generation,
+    local: &BTreeMap<MultibuildName, Result<Text, InvalidSuccessText>>,
+) -> Result<Result<JobMeta, InvalidSuccessMeta>> {
+    let package = &work.package;
+    let mut lines = Vec::new();
+    for dependency in &work.dependencies {
+        if let Some((provider, text)) = dependency
+            .local
+            .as_ref()
+            .and_then(|source| local.get_key_value(source))
+        {
+            let text = match text {
+                Ok(text) => text,
+                Err(reason) => {
+                    return Ok(Err(InvalidSuccessMeta {
+                        package: provider.clone(),
+                        reason: *reason,
+                    }));
+                }
+            };
             add_meta(
                 &mut lines,
-                MetaInput::Text(text.as_str().as_bytes()),
+                MetaInput::Text(text.as_bytes()),
                 dependency.name.as_bytes(),
                 Some(package.as_str().as_bytes()),
             );
         } else {
             // A local binary whose successful metadata is absent uses the header too.
-            let mut line = Vec::with_capacity(34 + dependency.name.len());
+            let mut line = Vec::with_capacity(META_PATH_OFFSET + dependency.name.len());
             line.extend_from_slice(dependency.header.as_str().as_bytes());
             line.extend_from_slice(b"  ");
             line.extend_from_slice(dependency.name.as_bytes());
@@ -519,19 +639,19 @@ fn generate_meta(
         }
     }
     let lines: Vec<_> = lines.iter().map(Vec::as_slice).collect();
-    let subpackages: Vec<_> = request
+    let subpackages: Vec<_> = work
         .subpackages
         .iter()
         .map(|name| name.as_bytes())
         .collect();
     let lines = gen_meta(&subpackages, &lines, GenMetaAlgo::Legacy)?;
     let mut bytes = Vec::with_capacity(
-        request.source.as_str().len()
+        work.source.as_str().len()
             + package.as_str().len()
             + 3
             + lines.iter().map(|line| line.len() + 1).sum::<usize>(),
     );
-    bytes.extend_from_slice(request.source.as_str().as_bytes());
+    bytes.extend_from_slice(work.source.as_str().as_bytes());
     bytes.extend_from_slice(b"  ");
     bytes.extend_from_slice(package.as_str().as_bytes());
     bytes.push(b'\n');
@@ -540,10 +660,41 @@ fn generate_meta(
         bytes.push(b'\n');
     }
     let text = String::from_utf8(bytes).context("generated build metadata is not UTF-8")?;
-    Ok(JobMeta {
+    Ok(Ok(JobMeta {
         md5: meta_md5(&text),
         text,
-    })
+    }))
+}
+
+fn compare_batch(
+    output: &mut Comparisons,
+    diffs: Vec<(MultibuildName, PendingCheck, Text)>,
+    mode: RebuildMode,
+) -> Result<()> {
+    for (package, check, previous) in diffs {
+        let result = output
+            .get_mut(&package)
+            .and_then(|result| result.as_mut().ok())
+            .expect("changed packages have a comparison");
+        let next = result
+            .job_meta
+            .as_ref()
+            .expect("changed packages have generated metadata");
+        let old = std::str::from_utf8(previous.as_bytes())
+            .with_context(|| format!("build metadata for {package} is not UTF-8"))?;
+        ensure!(
+            !old.contains('\0'),
+            "build metadata for {package} contains a NUL byte"
+        );
+        result.comparison = compare_text(old, &next.text, mode)?;
+        if result.comparison == Comparison::Unchanged {
+            result.quick = Some(check.key);
+            if !check.force_generate {
+                result.job_meta = None;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn compare_text(old: &str, new: &str, mode: RebuildMode) -> Result<Comparison> {
@@ -631,36 +782,32 @@ mod tests {
         let provider: MultibuildName = "provider".parse()?;
         let no_success_record: MultibuildName = "no-success-record".parse()?;
         let consumer: MultibuildName = "consumer".parse()?;
-        let deps = [
-            Dependency {
-                name: "zlib",
-                header: &rpm_header,
-                local: Some(LocalDependency {
-                    package: &no_success_record,
-                    last_import: None,
-                }),
-            },
-            Dependency {
-                name: "lib",
-                header: &rpm_header,
-                local: Some(LocalDependency {
-                    package: &provider,
-                    last_import: None,
-                }),
-            },
-        ];
         let local = BTreeMap::from([(
             provider.clone(),
-            Text::Inline(format!("{B}  provider\n{C}  foo\n{C}  foo/foo\n")),
+            Ok(Text::Inline(format!(
+                "{B}  provider\n{C}  foo\n{C}  foo/foo\n"
+            ))),
         )]);
-        let request = MetaRequest {
-            source: &source,
-            dependencies: &[],
-            subpackages: &[],
-            force_generate: false,
+        let mut work = Generation {
+            package: consumer,
+            source,
+            subpackages: Vec::new(),
+            dependencies: vec![
+                BuildInput {
+                    name: "zlib".into(),
+                    header: rpm_header,
+                    local: Some(no_success_record),
+                },
+                BuildInput {
+                    name: "lib".into(),
+                    header: D.parse()?,
+                    local: Some(provider.clone()),
+                },
+            ],
+            check: None,
         };
 
-        let generated = generate_meta(&consumer, &request, &deps, &local)?;
+        let generated = generate_meta(&work, &local)??;
         assert_eq!(
             generated.text,
             format!("{A}  consumer\n{B}  lib\n{D}  zlib\n{C}  lib/foo\n")
@@ -676,8 +823,78 @@ mod tests {
             Comparison::Unchanged
         );
 
-        let own_build_meta = generate_meta(&provider, &request, &deps, &local)?;
+        work.package = provider;
+        let own_build_meta = generate_meta(&work, &local)??;
         assert_eq!(own_build_meta.text, format!("{A}  provider\n{D}  zlib\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_success_metadata_only_fails_consumers_of_that_record() -> Result<()> {
+        let broken: MultibuildName = "broken-consumer".parse()?;
+        let healthy: MultibuildName = "healthy-consumer".parse()?;
+        let bad_provider: MultibuildName = "bad-provider".parse()?;
+        let good_provider: MultibuildName = "good-provider".parse()?;
+        let mut output = BTreeMap::new();
+        let mut work = Vec::new();
+        for (package, provider) in [(&broken, &bad_provider), (&healthy, &good_provider)] {
+            output.insert(
+                package.clone(),
+                Ok(Compared {
+                    comparison: Comparison::Missing,
+                    job_meta: None,
+                    quick: None,
+                }),
+            );
+            work.push(Generation {
+                package: package.clone(),
+                source: A.parse()?,
+                subpackages: Vec::new(),
+                dependencies: vec![BuildInput {
+                    name: "lib".into(),
+                    header: D.parse()?,
+                    local: Some(provider.clone()),
+                }],
+                check: None,
+            });
+        }
+        let local = BTreeMap::from([
+            (
+                bad_provider.clone(),
+                Text::Inline(format!("{B}  bad-provider\ntruncated\n")),
+            ),
+            (
+                good_provider,
+                Text::Inline(format!("{B}  good-provider\n{C}  zlib")),
+            ),
+        ]);
+        generate_batch(&mut output, work, local)?;
+
+        let error = output.remove(&broken).unwrap().unwrap_err();
+        assert_eq!(error.package, bad_provider);
+        assert!(matches!(error.reason, InvalidSuccessText::Line(2)));
+        let healthy = output.remove(&healthy).unwrap()?;
+        assert_eq!(healthy.comparison, Comparison::Missing);
+        assert_eq!(
+            healthy.job_meta.unwrap().text,
+            format!("{A}  healthy-consumer\n{B}  lib\n{C}  lib/zlib\n")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn external_metadata_checks_snapshot_identity_before_format() -> Result<()> {
+        let valid = format!("{A}  provider\n");
+        let invalid = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  \xffrovider\n";
+        let invalid_digest = "5482b94ff00e84f3497e8ef772804d66".parse()?;
+
+        verify_external(valid.as_bytes(), &meta_md5(&valid))?;
+        verify_external(invalid, &invalid_digest)?;
+        assert!(matches!(
+            validate_success(invalid),
+            Err(InvalidSuccessText::Encoding(_))
+        ));
+        assert!(verify_external(invalid, &meta_md5(&valid)).is_err());
         Ok(())
     }
 

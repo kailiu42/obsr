@@ -238,17 +238,19 @@ impl<'a> BinaryInputs<'a> {
                     .ok_or_else(|| format!("missing hdrmd5 for {name}"))?;
                 let mut dep = BuildDependency::default();
                 dep.name = Some(binary.name);
-                dep.package = Some(
-                    if *target == self.local
-                        && let Some(Some(producer)) = self.producers.get(source.as_str())
-                    {
-                        (*producer).clone()
-                    } else {
+                dep.package = if *target != self.local {
+                    // A remote RPM source need not be a valid OBS package.
+                    // Its pinned header, not a local success meta, is used.
+                    source.parse().ok()
+                } else if let Some(Some(producer)) = self.producers.get(source.as_str()) {
+                    Some((*producer).clone())
+                } else {
+                    Some(
                         source
                             .parse()
-                            .map_err(|error| format!("source for {name}: {error}"))?
-                    },
-                );
+                            .map_err(|error| format!("source for {name}: {error}"))?,
+                    )
+                };
                 dep.project = Some(target.project().clone());
                 dep.repository = Some(target.repository().clone());
                 dep.repoarch = Some(target.arch().clone());
@@ -291,6 +293,33 @@ mod tests {
             b"Type: spec\nRelease: fallback dsc:deb spec:<CI_CNT>.obs.<B_CNT>",
         );
         assert_eq!(release(&config, "7.3", 12).as_deref(), Ok("7.3.obs.12"));
+    }
+
+    #[test]
+    fn remote_rpm_source_outside_obs_namespace_still_pins_binary() {
+        let mut pool = Pool::new();
+        let local: Prpa = "Build/standard/x86_64".parse().expect("local");
+        let remote: Prpa = "Base/standard/x86_64".parse().expect("remote");
+        let binary = BinaryInfo {
+            name: "libtool".into(),
+            arch: "noarch".into(),
+            version: "1".into(),
+            hdrmd5: Some("123456789abcdef0123456789abcdef0".into()),
+            source: Some("s".repeat(201)),
+            ..BinaryInfo::default()
+        };
+        pool.repo_from_data("Base/standard", &[binary])
+            .expect("repository");
+        pool.create_whatprovides(RepoOrder::Ordered).expect("index");
+        let hashes = pool.prepare_hashes("Build/standard", &Default::default());
+        let mut binaries = BinaryInputs::new(&pool, &hashes, &local, HashMap::new(), [&remote]);
+        let dep = binaries.resolve("libtool").expect("remote binary");
+        assert_eq!(dep.package, None);
+        assert_eq!(dep.project.as_ref(), Some(remote.project()));
+        assert_eq!(
+            dep.hdrmd5.as_ref().map(obsr_model::types::Md5::as_str),
+            Some("123456789abcdef0123456789abcdef0")
+        );
     }
 
     #[test]

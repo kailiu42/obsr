@@ -166,13 +166,16 @@ impl Evaluation<'_> {
             None => QuickChecks::new(),
         };
         let mut compared = Comparisons::new();
+        let mut invalid_meta = BTreeMap::new();
         loop {
             let mut packages = BTreeMap::new();
             for (name, package) in &prepared.packages {
                 let info = build_info(expanded, name);
                 let recipe = if package.recipe_excluded(&target.target.arch, &prepared.config) {
                     Recipe::Excluded
-                } else if let Some(error) = package.error.as_deref() {
+                } else if let Some(error) =
+                    package.error.as_ref().or_else(|| invalid_meta.get(name))
+                {
                     Recipe::Broken(error)
                 } else if package.recipe.is_some() {
                     Recipe::Rpm
@@ -280,7 +283,16 @@ impl Evaluation<'_> {
                 requests.keys().eq(batch.keys()),
                 "incomplete metadata comparison"
             );
-            compared.extend(batch);
+            for (name, outcome) in batch {
+                match outcome {
+                    Ok(value) => {
+                        compared.insert(name, value);
+                    }
+                    Err(error) => {
+                        invalid_meta.insert(name, error.to_string());
+                    }
+                }
+            }
         }
     }
 }
@@ -406,7 +418,18 @@ impl Checker {
         let mut tx = self.pool.begin().await?;
         epoch.fence(&mut tx).await?;
         let current = list_target_jobs(&mut tx, &target.target).await?;
-        if current != jobs {
+        // Dispatch, start and completion do not invalidate a scheduling
+        // decision. A settled job may disappear; its outbox event queues a
+        // fresh check. Never apply an old cancellation to a replacement.
+        // Both scans are ordered by package and job ID. A signing job and
+        // its runnable successor can coexist, so compare by ID, not name.
+        let mut prior = jobs.iter();
+        if !current.iter().all(|job| {
+            prior
+                .by_ref()
+                .find(|old| old.job.id == job.job.id)
+                .is_some_and(|old| old.srcmd5 == job.srcmd5 && old.cancel_mode == job.cancel_mode)
+        }) {
             return Err(BuildError::Conflict.into());
         }
         let sign = if result
@@ -429,7 +452,7 @@ impl Checker {
             now: now.unix_timestamp(),
         };
         let mut reserved = BTreeMap::new();
-        for job in &jobs {
+        for job in &current {
             let name = &job.package_name;
             let cancel = match result.decisions.get(name) {
                 None | Some(Decision::Build(_)) => true,
@@ -516,7 +539,16 @@ impl Checker {
             };
             statuses.insert(name, status);
         }
-        let generation = PgBinaries.full_generation(&mut tx, &target.target).await?;
+        // A concurrent import can change :full before the first jobs read.
+        // Validate the snapshots actually solved, including path repositories,
+        // before committing jobs, cancellations, or a completion notification.
+        for (repo, snapshot) in path.iter().zip(&prepared.solv) {
+            let current = PgBinaries.full_generation(&mut tx, &repo.target).await?;
+            if u64::try_from(current)? != snapshot.generation {
+                return Err(BuildError::Conflict.into());
+            }
+        }
+        let generation = i64::try_from(prepared.solv[0].generation)?;
         let mut published = previous["published_generation"].as_i64();
         let publish = should_publish(
             old.map(|s| &s.state),
