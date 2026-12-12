@@ -453,7 +453,7 @@ fn local_name(name: &str) -> &str {
 pub(super) fn is_checksum(name: &str) -> bool {
     matches!(
         local_name(name),
-        "srcmd5" | "md5" | "xsrcmd5" | "lsrcmd5" | "verifymd5"
+        "srcmd5" | "md5" | "xsrcmd5" | "lsrcmd5" | "verifymd5" | "hdrmd5"
     )
 }
 

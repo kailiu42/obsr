@@ -1,0 +1,170 @@
+id = "p1/buildinfo"
+description = "Compare build dependency expansion from a fixed local RPM pool"
+tags = ["build", "stateful"]
+pending = { refs = ["OBSR-27", "OBSR-124"], reason = "OBSR has not implemented the build API and binary repository import" }
+
+[[setup]]
+kind = "http"
+name = "remove-old-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-buildinfo?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "remove-old-base"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-base?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-base"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-base/_meta", body_file = "data/buildinfo/base.xml", headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-buildinfo/_meta", body_file = "data/buildinfo/project.xml", headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "set-config"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-buildinfo/_config", body_file = "data/buildinfo/prjconf", headers = { "content-type" = "text/plain" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-resolved"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-buildinfo/resolved/_meta", body_file = "data/buildinfo/resolved.xml", headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "upload-resolved"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-buildinfo/resolved/resolved.spec", body_file = "data/buildinfo/resolved.spec", headers = { "content-type" = "text/plain" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-unresolvable"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-buildinfo/unresolvable/_meta", body_file = "data/buildinfo/unresolvable.xml", headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "upload-unresolvable"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-buildinfo/unresolvable/unresolvable.spec", body_file = "data/buildinfo/unresolvable.spec", headers = { "content-type" = "text/plain" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "import-filesystem"
+identity = "admin"
+request = { method = "PUT", path = "/build/home:alice:compat-base/standard/x86_64/_repository/compat-filesystem-1-1.noarch.rpm?wipe=1", body_file = "data/buildinfo/fixtures/compat-filesystem-1-1.noarch.rpm", headers = { "content-type" = "application/octet-stream" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "import-libc"
+identity = "admin"
+request = { method = "PUT", path = "/build/home:alice:compat-base/standard/x86_64/_repository/compat-libc-1-1.noarch.rpm", body_file = "data/buildinfo/fixtures/compat-libc-1-1.noarch.rpm", headers = { "content-type" = "application/octet-stream" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "import-shell"
+identity = "admin"
+request = { method = "PUT", path = "/build/home:alice:compat-base/standard/x86_64/_repository/compat-shell-1-1.noarch.rpm", body_file = "data/buildinfo/fixtures/compat-shell-1-1.noarch.rpm", headers = { "content-type" = "application/octet-stream" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "import-rpm-tools"
+identity = "admin"
+request = { method = "PUT", path = "/build/home:alice:compat-base/standard/x86_64/_repository/compat-rpm-tools-1-1.noarch.rpm", body_file = "data/buildinfo/fixtures/compat-rpm-tools-1-1.noarch.rpm", headers = { "content-type" = "application/octet-stream" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "import-devel"
+identity = "admin"
+request = { method = "PUT", path = "/build/home:alice:compat-base/standard/x86_64/_repository/compat-devel-1-1.noarch.rpm", body_file = "data/buildinfo/fixtures/compat-devel-1-1.noarch.rpm", headers = { "content-type" = "application/octet-stream" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "import-alt-a"
+identity = "admin"
+request = { method = "PUT", path = "/build/home:alice:compat-base/standard/x86_64/_repository/compat-alt-a-1-1.noarch.rpm", body_file = "data/buildinfo/fixtures/compat-alt-a-1-1.noarch.rpm", headers = { "content-type" = "application/octet-stream" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "import-alt-b"
+identity = "admin"
+request = { method = "PUT", path = "/build/home:alice:compat-base/standard/x86_64/_repository/compat-alt-b-1-1.noarch.rpm", body_file = "data/buildinfo/fixtures/compat-alt-b-1-1.noarch.rpm", headers = { "content-type" = "application/octet-stream" } }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "repository-binaries"
+identity = "alice"
+request = { method = "GET", path = "/build/home:alice:compat-base/standard/x86_64/_repository" }
+expect = { status = 200 }
+# Wait for the last import to appear in the scheduler's scanned pool.
+until = [{ selector = "/binarylist/binary[@filename='compat-alt-b-1-1.noarch.rpm']/@filename", equals = "compat-alt-b-1-1.noarch.rpm" }]
+body = { kind = "xml", mask = ["/binarylist/binary/@mtime"] }
+
+[[steps]]
+kind = "http"
+name = "resolved-buildinfo"
+identity = "alice"
+request = { method = "GET", path = "/build/home:alice:compat-buildinfo/standard/x86_64/resolved/_buildinfo" }
+expect = { status = 200 }
+body = { kind = "xml", unordered = ["/buildinfo"] }
+
+[[steps]]
+kind = "http"
+name = "submitted-buildinfo"
+identity = "alice"
+# The submitted recipe endpoint reports subpack names; GET reports source
+# checksums and release data from the stored revision instead.
+request = { method = "POST", path = "/build/home:alice:compat-buildinfo/standard/x86_64/_repository/_buildinfo", body_file = "data/buildinfo/resolved.spec", headers = { "content-type" = "text/plain" } }
+expect = { status = 200 }
+body = { kind = "xml", unordered = ["/buildinfo"] }
+
+[[steps]]
+kind = "http"
+name = "unresolvable-buildinfo"
+identity = "alice"
+request = { method = "GET", path = "/build/home:alice:compat-buildinfo/standard/x86_64/unresolvable/_buildinfo" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[teardown]]
+kind = "http"
+name = "remove-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-buildinfo?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "remove-base"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-base?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

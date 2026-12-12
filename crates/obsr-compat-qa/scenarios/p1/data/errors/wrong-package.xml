@@ -1,0 +1,4 @@
+<package name="other" project="home:alice:compat-errors">
+  <title>Wrong package name</title>
+  <description/>
+</package>

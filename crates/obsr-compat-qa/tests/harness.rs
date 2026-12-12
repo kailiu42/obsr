@@ -151,6 +151,15 @@ async fn serve(
             .into_response()
     };
     match resource.as_str() {
+        "dirty" => xml(r#"<result dirty="true"/>"#),
+        "poll" if endpoint.setups.fetch_add(1, Ordering::Relaxed) < 2 => {
+            xml(r#"<result dirty="true"/>"#)
+        }
+        "poll" => xml(r#"<result code="done"/>"#),
+        "auth" if endpoint.bearer => (StatusCode::UNAUTHORIZED, xml("<status/>")).into_response(),
+        "auth" => xml("<status/>"),
+        "dep" if endpoint.bearer => xml(r#"<bdep hdrmd5="b"/>"#),
+        "dep" => xml(r#"<bdep hdrmd5="a"/>"#),
         "setup" => {
             endpoint.setups.fetch_add(1, Ordering::Relaxed);
             StatusCode::NO_CONTENT.into_response()
@@ -277,6 +286,175 @@ fn assert_no_credentials(text: &[u8]) {
             "credentials or private header in output: {secret}"
         );
     }
+}
+
+const PROBE: &str = r#"
+id = "smoke/example"
+[[steps]]
+kind = "http"
+name = "probe"
+identity = "member"
+request = { method = "GET", path = "/auth" }
+expect = { status = 200 }
+body = { kind = "xml" }
+"#;
+
+const BREAKING: &str = r#"
+[[breaking]]
+id = "B1"
+title = "Authentication"
+ref = "RFC-0001 §18"
+covered_by = ["smoke/example/probe"]
+
+[[differences]]
+scenario = "smoke/example"
+step = "probe"
+kind = "status"
+left = 200
+right = 401
+reason = "Bearer only"
+ref = "B1"
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_exceptions_pending_and_oracle_drift() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let basic = spawn(&Endpoint::new(false)).await?;
+    let bearer = spawn(&Endpoint::new(true)).await?;
+    make_config(root, &basic, &bearer)?;
+    fs::copy(
+        root.join("targets/bearer.toml"),
+        root.join("targets/upstream.toml"),
+    )?;
+    let scenario = root.join("scenarios/smoke/example.toml");
+    let known = root.join("known-differences.toml");
+    fs::write(&scenario, PROBE)?;
+    let diff = |right, code| {
+        cli(
+            root,
+            &[
+                "diff", "--left", "basic", "--right", right, "--suite", "smoke",
+            ],
+            code,
+        )
+    };
+    let status = || -> Result<Value> {
+        let report: Value = serde_json::from_slice(&fs::read(root.join("report/report.json"))?)?;
+        Ok(report["steps"][0]["status"].clone())
+    };
+    diff("bearer", 1)?;
+    assert_eq!(status()?, "diff");
+    fs::write(&known, BREAKING.replace("401", "403"))?;
+    diff("bearer", 1)?;
+    fs::write(&known, BREAKING)?;
+    let output = diff("bearer", 0)?;
+    assert_eq!(status()?, "expected-diff");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Authentication"));
+    fs::write(&known, "")?;
+    fs::write(
+        &scenario,
+        format!("pending = {{ refs = ['OBSR-27'], reason = 'build' }}\n{PROBE}"),
+    )?;
+    diff("bearer", 0)?;
+    assert_eq!(status()?, "pending");
+    let clean = diff("basic", 0)?;
+    assert!(String::from_utf8_lossy(&clean.stdout).contains("remove pending"));
+    diff("upstream", 1)?;
+    assert_eq!(status()?, "diff");
+    fs::write(&scenario, PROBE.replace("/auth", "/dep"))?;
+    fs::write(
+        &known,
+        ALLOWANCES
+            .replace("source", "probe")
+            .replace("/file", "/bdep")
+            .replace("srcmd5", "hdrmd5"),
+    )?;
+    diff("bearer", 1)?;
+    assert_eq!(status()?, "checksum-mismatch");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn polling_records_only_the_stable_response() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let endpoint = Endpoint::new(false);
+    let url = spawn(&endpoint).await?;
+    let recording = make_config(root, &url, &url)?;
+    let scenario = root.join("scenarios/smoke/example.toml");
+    let probe = format!(
+        "{}\nuntil = [{{ selector = '//result/@dirty', absent = true }}, {{ selector = '//result/@code', equals = 'done' }}]\ninterval = 1\n",
+        PROBE.replace("/auth", "/poll")
+    );
+    fs::write(&scenario, &probe)?;
+    let record = [
+        "record",
+        "--target",
+        "basic",
+        "--suite",
+        "smoke",
+        "--out",
+        "recordings",
+    ];
+    cli(root, &record, 0)?;
+    assert_eq!(endpoint.setups.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        fs::read_to_string(recording.join("001-probe.body.xml"))?,
+        r#"<result code="done"/>"#
+    );
+    fs::write(
+        &scenario,
+        format!("{}\ntimeout = 1", probe.replace("/poll", "/dirty")),
+    )?;
+    let timeout = cli(root, &record, 2)?;
+    assert!(String::from_utf8_lossy(&timeout.stdout).contains("**error**"));
+    fs::write(&scenario, probe.replace("GET", "PUT"))?;
+    cli(root, &record, 2)?;
+    fs::write(&scenario, PROBE)?;
+    let head = PROBE
+        .replace("smoke/example", "second")
+        .replace("GET", "HEAD")
+        .replace("xml", "ignore");
+    fs::write(
+        root.join("scenarios/second.toml"),
+        format!(
+            "{head}\nuntil = [{{ selector = '/response/@status', equals = '200' }}]\ntimeout = 2"
+        ),
+    )?;
+    cli(root, &[&record[..], &["--suite", "second"]].concat(), 0)?;
+    let report: Value = serde_json::from_slice(&fs::read(root.join("report/report.json"))?)?;
+    assert_eq!(report["steps"][0]["scenario"], "smoke/example");
+    assert_eq!(report["steps"][1]["scenario"], "second");
+    assert_eq!(report["steps"][1]["status"], "pass");
+    Ok(())
+}
+
+#[test]
+fn offline_lint_requires_recordings_and_valid_coverage() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    make_config(root, "", "")?;
+    let scenario = root.join("scenarios/smoke/example.toml");
+    fs::write(&scenario, PROBE)?;
+    let check = ["check-recordings"];
+    cli(root, &check, 2)?;
+    fs::write(
+        &scenario,
+        format!("unrecorded = 'awaiting oracle'\n{PROBE}"),
+    )?;
+    let known = root.join("known-differences.toml");
+    fs::write(&known, BREAKING)?;
+    cli(root, &check, 0)?;
+    for invalid in [
+        BREAKING.replace("covered_by = [\"smoke/example/probe\"]", ""),
+        BREAKING.replace("smoke/example/probe", "smoke/example/absent"),
+        BREAKING.replace("ref = \"B1\"", "ref = \"B11\""),
+    ] {
+        fs::write(&known, invalid)?;
+        cli(root, &check, 2)?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

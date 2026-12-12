@@ -1,0 +1,1 @@
+<project name="home:{{login:alice}}:compat-project-meta"><title>Project metadata fixture</title><description>Initial metadata.</description><person role="maintainer" userid="{{login:alice}}"></person><repository name="standard"><arch>x86_64</arch></repository></project>

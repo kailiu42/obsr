@@ -1,0 +1,99 @@
+id = "p1/breaking"
+description = "RFC-0001 §18: isolated API probes on disposable deployments"
+
+[[steps]]
+kind = "http"
+name = "basic"
+identity = "alice-basic"
+request = { method = "GET", path = "/source", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "register"
+identity = "anonymous"
+request = { method = "POST", path = "/person?cmd=register", headers = { Accept = "application/xml", Content-Type = "application/xml" }, body = "<unregisteredperson><login>alice</login><realname>Alice Developer</realname><email>alice@example.test</email><password/></unregisteredperson>" }
+expect = { status = 400 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "create"
+identity = "admin"
+request = { method = "PUT", path = "/person/compat-disposable", headers = { Accept = "application/xml", Content-Type = "application/xml" }, body = "<person><login>compat-disposable</login><email>compat-disposable@example.test</email><realname>Fixture</realname><state>confirmed</state></person>" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "profile"
+identity = "admin"
+request = { method = "PUT", path = "/person/compat-disposable", headers = { Accept = "application/xml", Content-Type = "application/xml" }, body = "<person><login>compat-disposable</login><email>compat-disposable@example.test</email><realname>Updated Fixture</realname><state>confirmed</state></person>" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "group"
+identity = "admin"
+request = { method = "PUT", path = "/group/compat-members", headers = { Accept = "application/xml", Content-Type = "application/xml" }, body = "<group><title>compat-members</title><person/></group>" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "add_user"
+identity = "admin"
+request = { method = "POST", path = "/group/compat-members?cmd=add_user&userid=bob", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "remove_user"
+identity = "admin"
+request = { method = "POST", path = "/group/compat-members?cmd=remove_user&userid=bob", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "drop-group"
+identity = "admin"
+request = { method = "DELETE", path = "/group/compat-members", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "lock"
+identity = "admin"
+request = { method = "POST", path = "/person/compat-disposable?cmd=lock", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "delete"
+identity = "admin"
+request = { method = "POST", path = "/person/compat-disposable?cmd=delete", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "workers"
+identity = "admin"
+request = { method = "GET", path = "/status/workerstatus", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["//idle/@workerid", "//daemon/@starttime", "//queue/@high", "//queue/@med", "//queue/@low", "//queue/@next"] }
+pending = { refs = ["OBSR-27"], reason = "Worker status API" }
+
+[[steps]]
+kind = "http"
+name = "configuration"
+identity = "admin"
+request = { method = "GET", path = "/configuration", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml" }

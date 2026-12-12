@@ -101,6 +101,40 @@ pub(crate) fn validate_selector(selector: &str) -> Result<()> {
     Selector::parse(selector).map(|_| ())
 }
 
+/// Matches either the absence of a selection or the value of a single match.
+#[derive(Debug)]
+pub(crate) struct Condition<'a> {
+    selector: Selector<'a>,
+    equals: Option<&'a str>,
+}
+
+impl<'a> Condition<'a> {
+    pub(crate) fn new(selector: &'a str, equals: Option<&'a str>) -> Result<Self> {
+        Ok(Self {
+            selector: Selector::parse(selector)?,
+            equals,
+        })
+    }
+
+    fn matches(&self, tree: &Tree) -> bool {
+        let targets = tree.select(&self.selector);
+        match (self.equals, targets.as_slice()) {
+            (None, []) => true,
+            (Some(expected), [Target::Element(id)]) => tree.string_value(*id) == expected,
+            (Some(expected), [Target::Attribute(id, index)]) => {
+                tree.elements[*id].attributes[*index].value == expected
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Evaluates every predicate against a single unnormalized XML document.
+pub(crate) fn conditions_met(input: &[u8], conditions: &[Condition<'_>]) -> Result<bool> {
+    let tree = Tree::parse(input, tree::Whitespace::Preserve)?;
+    Ok(conditions.iter().all(|condition| condition.matches(&tree)))
+}
+
 /// Returns the decoded, unnormalized value of exactly one selected XML target.
 pub(crate) fn capture(input: &[u8], selector: &str) -> Result<String> {
     let selector = Selector::parse(selector)?;

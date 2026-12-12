@@ -1,0 +1,131 @@
+id = "p1/errors"
+description = "Compare source API authentication, lookup, validation, dispatch and permission errors"
+tags = ["p1", "source"]
+
+[[setup]]
+kind = "http"
+name = "reset-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-errors?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-errors/_meta", body_file = "data/errors/project.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-errors/demo/_meta", body_file = "data/errors/package.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "anonymous"
+identity = "anonymous"
+request = { method = "GET", path = "/source/home:alice:compat-errors", headers = { Accept = "application/xml" } }
+expect = { status = 401, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "unknown-project"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:compat-errors:missing", headers = { Accept = "application/xml" } }
+expect = { status = 404, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "unknown-package"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:compat-errors/missing", headers = { Accept = "application/xml" } }
+expect = { status = 404, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "unknown-file"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:compat-errors/demo/missing.txt", headers = { Accept = "application/xml" } }
+expect = { status = 404, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "invalid-xml"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-errors/demo/_meta", body_file = "data/errors/invalid.xml", headers = { Accept = "application/xml", "Content-Type" = "application/xml" } }
+expect = { status = 400, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "project-name-mismatch"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-errors/_meta", body_file = "data/errors/wrong-project.xml", headers = { Accept = "application/xml", "Content-Type" = "application/xml" } }
+expect = { status = 400, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "package-name-mismatch"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-errors/demo/_meta", body_file = "data/errors/wrong-package.xml", headers = { Accept = "application/xml", "Content-Type" = "application/xml" } }
+expect = { status = 400, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "invalid-parameter"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:compat-errors?view=not-a-view", headers = { Accept = "application/xml" } }
+expect = { status = 400, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "unknown-command"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:compat-errors?cmd=not-a-command", headers = { Accept = "application/xml" } }
+expect = { status = 404, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "forbidden-meta"
+identity = "bob"
+request = { method = "PUT", path = "/source/home:alice:compat-errors/demo/_meta", body_file = "data/errors/package.xml", headers = { Accept = "application/xml", "Content-Type" = "application/xml" } }
+expect = { status = 403, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "forbidden-upload"
+identity = "bob"
+request = { method = "PUT", path = "/source/home:alice:compat-errors/demo/forbidden.txt", body = "not allowed", headers = { Accept = "application/xml", "Content-Type" = "application/octet-stream" } }
+expect = { status = 403, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "forbidden-delete"
+identity = "bob"
+request = { method = "DELETE", path = "/source/home:alice:compat-errors/demo", headers = { Accept = "application/xml" } }
+expect = { status = 403, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[teardown]]
+kind = "http"
+name = "delete-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-errors?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

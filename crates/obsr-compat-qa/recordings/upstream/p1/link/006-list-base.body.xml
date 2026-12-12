@@ -1,0 +1,5 @@
+<directory name="linked" rev="5a0a02a828745a1bbe6fbdb965eb24d4" vrev="1" srcmd5="5a0a02a828745a1bbe6fbdb965eb24d4">
+  <linkinfo project="home:alice:compat-link" package="target" srcmd5="ea252f346b28ab423bc6c16403528291" baserev="ea252f346b28ab423bc6c16403528291" lsrcmd5="126dc33482dfd74890a58ecee86aefb3"/>
+  <entry name="shared.txt" md5="9d62325d35d82a1a9fdd358c91210e57" size="57" mtime="1797081719"/>
+  <entry name="target-only.txt" md5="f4464299b2af33c458defb9f2c1f75a3" size="33" mtime="1797081719"/>
+</directory>

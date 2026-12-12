@@ -1,0 +1,7 @@
+<package name="disabled" project="home:alice:compat-build-results">
+  <title>Disabled build</title>
+  <description>Package metadata disables scheduling.</description>
+  <build>
+    <disable/>
+  </build>
+</package>

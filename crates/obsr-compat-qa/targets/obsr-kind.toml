@@ -6,5 +6,20 @@ auth = "anonymous"
 [identities.admin]
 auth = "bearer"
 # Set this to the public login reported by the deployment for this token.
-login = "Admin"
+login = "admin"
 token_env = "OBSR_COMPAT_OBSR_TOKEN"
+
+[identities.alice]
+auth = "bearer"
+login = "alice"
+token_env = "OBSR_COMPAT_OBSR_ALICE_TOKEN"
+
+[identities.bob]
+auth = "bearer"
+login = "bob"
+token_env = "OBSR_COMPAT_OBSR_BOB_TOKEN"
+
+[identities.alice-basic]
+auth = "basic"
+login = "alice"
+password = "opensuse"

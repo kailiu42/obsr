@@ -1,0 +1,4 @@
+<package name="unresolvable" project="home:alice:compat-buildinfo">
+  <title>Unresolvable recipe</title>
+  <description>Return an error for a missing dependency.</description>
+</package>

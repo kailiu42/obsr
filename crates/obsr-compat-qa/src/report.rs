@@ -12,6 +12,7 @@ pub(crate) enum Status {
     Pass,
     Diff,
     ExpectedDiff,
+    Pending,
     ChecksumMismatch,
     SchemaInvalid,
     Error,
@@ -23,6 +24,7 @@ impl Status {
             Self::Pass => "pass",
             Self::Diff => "diff",
             Self::ExpectedDiff => "expected-diff",
+            Self::Pending => "pending",
             Self::ChecksumMismatch => "checksum-mismatch",
             Self::SchemaInvalid => "schema-invalid",
             Self::Error => "error",
@@ -48,6 +50,16 @@ pub(crate) struct MaskHits {
 }
 
 impl StepReport {
+    pub(crate) fn defer(&mut self, pending: &crate::scenario::Pending) {
+        self.details.push(format!(
+            "{}: {} ({})",
+            self.status.label(),
+            pending.reason,
+            pending.refs.join(", ")
+        ));
+        self.status = Status::Pending;
+    }
+
     pub(crate) fn new(scenario: &str, step: &str) -> Self {
         Self {
             scenario: scenario.to_owned(),
@@ -62,17 +74,36 @@ impl StepReport {
 
 #[derive(Default, Serialize)]
 pub(crate) struct Report {
+    pub(crate) breaking: Vec<crate::known::Breaking>,
     pub(crate) steps: Vec<StepReport>,
     pub(crate) warnings: Vec<String>,
     pub(crate) provenance: Vec<crate::recording::Provenance>,
 }
 
 impl Report {
+    pub(crate) fn apply_pending(
+        &mut self,
+        result: &mut StepReport,
+        scenario: &crate::scenario::Scenario,
+        step: &crate::scenario::Step,
+    ) {
+        if let Some(pending) = step.pending.as_ref().or(scenario.pending.as_ref()) {
+            if !matches!(result.status, Status::Pass | Status::ExpectedDiff) {
+                result.defer(pending);
+            } else if step.pending.is_some() {
+                self.warnings.push(format!(
+                    "{}/{} passed: remove pending",
+                    scenario.id, step.name
+                ));
+            }
+        }
+    }
+
     pub(crate) fn exit_code(&self) -> u8 {
         self.steps
             .iter()
             .map(|step| match step.status {
-                Status::Pass | Status::ExpectedDiff => 0,
+                Status::Pass | Status::ExpectedDiff | Status::Pending => 0,
                 Status::Error => 2,
                 _ => 1,
             })
@@ -84,6 +115,24 @@ impl Report {
         const MAX_XML_PREVIEWS: usize = 50;
 
         let mut output = String::from("## OBSR compatibility report\n\n");
+        if !self.breaking.is_empty() {
+            output.push_str("### Breaking changes\n\n| ID | Change | Reference | Coverage or limitation |\n|---|---|---|---|\n");
+            for item in &self.breaking {
+                let coverage = match &item.covered_by {
+                    Some(steps) => steps.join(", "),
+                    None => format!(
+                        "Untestable: {}",
+                        item.untestable.as_deref().unwrap_or_default()
+                    ),
+                };
+                let _ = writeln!(
+                    output,
+                    "| {} | {} | {} | {} |",
+                    item.id, item.title, item.reference, coverage
+                );
+            }
+            output.push_str("\n### Steps\n\n");
+        }
         for step in &self.steps {
             let _ = writeln!(
                 output,

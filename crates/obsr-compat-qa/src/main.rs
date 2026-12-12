@@ -3,6 +3,8 @@
 mod checksum;
 mod compare;
 mod http;
+mod known;
+mod poll;
 mod recording;
 mod report;
 mod rewrite;
@@ -35,8 +37,8 @@ enum Action {
     Record {
         #[arg(long)]
         target: String,
-        #[arg(long)]
-        suite: String,
+        #[arg(long, required = true)]
+        suite: Vec<String>,
         #[arg(long)]
         out: PathBuf,
         #[arg(long)]
@@ -46,8 +48,8 @@ enum Action {
     Replay {
         #[arg(long)]
         target: String,
-        #[arg(long)]
-        suite: String,
+        #[arg(long, required = true)]
+        suite: Vec<String>,
         #[arg(long)]
         recordings: PathBuf,
     },
@@ -57,15 +59,15 @@ enum Action {
         left: String,
         #[arg(long)]
         right: String,
-        #[arg(long)]
-        suite: String,
+        #[arg(long, required = true)]
+        suite: Vec<String>,
     },
     /// Verify saved recordings, schema validation and scenario configuration offline.
     CheckRecordings {
         #[arg(long)]
         recordings: Option<PathBuf>,
         #[arg(long)]
-        suite: Option<String>,
+        suite: Vec<String>,
     },
     /// Validate XML documents using a named, vendored RNG or XSD schema.
     Validate {
@@ -134,7 +136,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Action::CheckRecordings { recordings, suite } => {
             let explicit = recordings.is_some();
             let recordings = recordings.unwrap_or_else(|| cli.root.join("recordings/upstream"));
-            harness.check_recordings(suite.as_deref(), &recordings, explicit)?
+            harness.check_recordings(&suite, &recordings, explicit)?
         }
         Action::Validate { .. } | Action::Normalize { .. } => unreachable!("handled above"),
     };

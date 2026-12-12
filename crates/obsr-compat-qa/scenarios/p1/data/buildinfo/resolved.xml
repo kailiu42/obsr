@@ -1,0 +1,4 @@
+<package name="resolved" project="home:alice:compat-buildinfo">
+  <title>Resolvable recipe</title>
+  <description>Expand dependencies against the imported binary pool.</description>
+</package>

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use reqwest::header::{HeaderName, HeaderValue};
@@ -19,6 +20,8 @@ pub(crate) struct Scenario {
     _description: String,
     #[serde(default, rename = "tags")]
     _tags: Vec<String>,
+    pub pending: Option<Pending>,
+    pub unrecorded: Option<String>,
     pub(crate) steps: Vec<Step>,
     #[serde(default)]
     pub(crate) setup: Vec<Step>,
@@ -43,6 +46,63 @@ pub(crate) struct Step {
     pub(crate) capture: BTreeMap<String, String>,
     #[serde(default)]
     pub(crate) headers: Vec<String>,
+    pub pending: Option<Pending>,
+    until: Option<Vec<Until>>,
+    timeout: Option<u64>,
+    interval: Option<u64>,
+}
+
+/// Known missing behavior on a non-oracle target.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Pending {
+    pub refs: Vec<String>,
+    pub reason: String,
+}
+
+impl Pending {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.refs.is_empty(),
+            "pending must list at least one issue"
+        );
+        for reference in &self.refs {
+            let valid = reference.strip_prefix("OBSR-").is_some_and(|number| {
+                matches!(number.as_bytes().first(), Some(b'1'..=b'9'))
+                    && number.bytes().all(|byte| byte.is_ascii_digit())
+            });
+            ensure!(valid, "invalid pending OBSR issue reference {reference:?}");
+        }
+        ensure!(!self.reason.trim().is_empty(), "pending reason is blank");
+        Ok(())
+    }
+}
+
+/// XML predicate applied to each candidate response.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Until {
+    pub(crate) selector: String,
+    pub(crate) equals: Option<String>,
+    absent: Option<bool>,
+}
+
+/// Polling budget and the conditions a response must satisfy.
+#[derive(Debug)]
+pub(crate) struct Poll<'a> {
+    pub(crate) until: &'a [Until],
+    pub(crate) timeout: Duration,
+    pub(crate) interval: Duration,
+}
+
+impl Step {
+    pub(crate) fn poll(&self) -> Option<Poll<'_>> {
+        Some(Poll {
+            until: self.until.as_deref()?,
+            timeout: Duration::from_secs(self.timeout.unwrap_or(300)),
+            interval: Duration::from_secs(self.interval.unwrap_or(2)),
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,6 +127,9 @@ pub(crate) struct Request {
 pub(crate) struct Expect {
     pub(crate) status: Option<u16>,
     pub(crate) schema: Option<String>,
+    pub(crate) oracle_schema: Option<String>,
+    #[serde(default)]
+    pub(crate) allow_not_found: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,20 +257,27 @@ fn read_scenario(path: &Path) -> Result<Scenario> {
         !scenario.steps.is_empty(),
         "scenario must contain at least one step"
     );
+    if let Some(pending) = &scenario.pending {
+        pending.validate()?;
+    }
+    if let Some(reason) = &scenario.unrecorded {
+        ensure!(!reason.trim().is_empty(), "unrecorded reason is blank");
+    }
     let directory = path.parent().context("scenario path has no directory")?;
     let mut names = BTreeSet::new();
-    for step in scenario
-        .setup
-        .iter_mut()
-        .chain(&mut scenario.steps)
-        .chain(&mut scenario.teardown)
-    {
+    for (step, setup) in scenario.setup.iter_mut().map(|step| (step, true)).chain(
+        scenario
+            .steps
+            .iter_mut()
+            .chain(&mut scenario.teardown)
+            .map(|step| (step, false)),
+    ) {
         ensure!(
             valid_component(&step.name),
             "invalid step name {:?}",
             step.name
         );
-        validate_step(step, directory)
+        validate_step(step, directory, setup)
             .with_context(|| format!("validating step {:?}", step.name))?;
         ensure!(
             names.insert(step.name.as_str()),
@@ -219,13 +289,17 @@ fn read_scenario(path: &Path) -> Result<Scenario> {
     Ok(scenario)
 }
 
-fn validate_step(step: &mut Step, directory: &Path) -> Result<()> {
+fn validate_step(step: &mut Step, directory: &Path, setup: bool) -> Result<()> {
     ensure!(valid_component(&step.identity), "invalid identity name");
     let method: Method = step.request.method.parse().context("invalid HTTP method")?;
     ensure!(
         method != Method::CONNECT && method != Method::TRACE,
         "CONNECT and TRACE requests are not supported"
     );
+    validate_poll(step, &method)?;
+    if let Some(pending) = &step.pending {
+        pending.validate()?;
+    }
     let request = &step.request;
     validate_request_path(&request.path)?;
     lint_template(&request.path)?;
@@ -253,6 +327,16 @@ fn validate_step(step: &mut Step, directory: &Path) -> Result<()> {
     if let Some(status) = step.expect.status {
         StatusCode::from_u16(status).context("invalid expected HTTP status")?;
     }
+    if step.expect.allow_not_found {
+        ensure!(
+            setup && method == Method::DELETE,
+            "allow_not_found is only supported for setup DELETE steps"
+        );
+        ensure!(
+            step.expect.status.is_none(),
+            "allow_not_found cannot be combined with an explicit status"
+        );
+    }
     for (variable, selector) in &step.capture {
         ensure!(
             valid_component(variable),
@@ -272,6 +356,44 @@ fn validate_step(step: &mut Step, directory: &Path) -> Result<()> {
             names.insert(header.as_str().to_owned()),
             "duplicate comparison header {name}"
         );
+    }
+    Ok(())
+}
+
+fn validate_poll(step: &Step, method: &Method) -> Result<()> {
+    let Some(poll) = step.poll() else {
+        ensure!(
+            step.timeout.is_none() && step.interval.is_none(),
+            "poll timeout and interval require until"
+        );
+        return Ok(());
+    };
+    ensure!(
+        method == Method::GET || method == Method::HEAD,
+        "polling is only supported for GET and HEAD"
+    );
+    ensure!(
+        !poll.until.is_empty(),
+        "until must contain at least one condition"
+    );
+    ensure!(!poll.timeout.is_zero(), "poll timeout must be positive");
+    ensure!(!poll.interval.is_zero(), "poll interval must be positive");
+    if method == Method::HEAD {
+        ensure!(
+            matches!(poll.until, [condition] if condition.selector == "/response/@status"
+                && condition.equals.as_deref().is_some_and(|s| s.parse::<StatusCode>().is_ok())),
+            "HEAD polling requires one /response/@status equality"
+        );
+    }
+    for condition in poll.until {
+        ensure!(
+            matches!(
+                (condition.absent, &condition.equals),
+                (Some(true), None) | (None, Some(_))
+            ),
+            "until condition must set exactly one of absent = true or equals"
+        );
+        xml::validate_selector(&condition.selector).context("invalid until selector")?;
     }
     Ok(())
 }
@@ -450,6 +572,128 @@ headers = ["ETag"]
         ] {
             fs::write(&file, &source)?;
             assert!(read_scenario(&file).is_err(), "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validates_poll_method_conditions_and_timing() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("scenario.toml");
+        let until = r#"until = [{ selector = "//result/@dirty", absent = true }]"#;
+        for (method, config, message) in [
+            ("POST", until, "only supported for GET and HEAD"),
+            ("GET", "timeout = 3", "require until"),
+            ("GET", "until = []", "at least one condition"),
+            (
+                "GET",
+                r#"until = [{ selector = "//result/@dirty", absent = false }]"#,
+                "exactly one",
+            ),
+            (
+                "GET",
+                r#"until = [{ selector = "//result/@dirty", absent = true, equals = "1" }]"#,
+                "exactly one",
+            ),
+            (
+                "GET",
+                r#"until = [{ selector = "result", equals = "1" }]"#,
+                "invalid until selector",
+            ),
+            ("GET", &format!("{until}\ntimeout = 0"), "positive"),
+            ("GET", &format!("{until}\ninterval = 0"), "positive"),
+        ] {
+            let source = XML_SCENARIO.replace("GET", method);
+            fs::write(&file, format!("{source}{config}\n"))?;
+            let error = read_scenario(&file).expect_err("invalid polling must fail lint");
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+        }
+        let source = XML_SCENARIO.replace("GET", "HEAD");
+        fs::write(
+            &file,
+            format!("{source}until = [{{ selector = '/response/@status', equals = '200' }}]\n"),
+        )?;
+        let scenario = read_scenario(&file)?;
+        let poll = scenario.steps[0].poll().context("missing polling config")?;
+        assert_eq!(poll.timeout, Duration::from_secs(300));
+        assert_eq!(poll.interval, Duration::from_secs(2));
+        Ok(())
+    }
+
+    #[test]
+    fn requires_issue_refs_and_nonblank_pending_and_unrecorded_reasons() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("scenario.toml");
+        let scenario_note = r#"pending = { refs = ["OBSR-27"], reason = "missing build API" }"#;
+        let step_note = r#"pending = { refs = ["OBSR-124"], reason = "missing import API" }"#;
+        let source = XML_SCENARIO.replace(
+            "[[steps]]",
+            &format!("{scenario_note}\nunrecorded = \"oracle unavailable\"\n[[steps]]"),
+        );
+        let source = format!("{source}{step_note}\n");
+        fs::write(&file, &source)?;
+        let scenario = read_scenario(&file)?;
+        assert_eq!(
+            scenario.pending.context("missing pending")?.refs,
+            ["OBSR-27"]
+        );
+        assert_eq!(
+            scenario.steps[0]
+                .pending
+                .as_ref()
+                .context("missing step pending")?
+                .refs,
+            ["OBSR-124"]
+        );
+        assert_eq!(scenario.unrecorded.as_deref(), Some("oracle unavailable"));
+
+        for (from, to, message) in [
+            (r#"["OBSR-27"]"#, "[]", "at least one issue"),
+            (
+                "OBSR-124",
+                "unknown",
+                "invalid pending OBSR issue reference",
+            ),
+            ("missing import API", " ", "pending reason is blank"),
+            ("oracle unavailable", " ", "unrecorded reason is blank"),
+        ] {
+            fs::write(&file, source.replace(from, to))?;
+            let error = read_scenario(&file).expect_err("invalid annotation must fail lint");
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn allows_missing_resources_only_for_setup_deletes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("scenario.toml");
+        let cleanup = r#"
+[[setup]]
+kind = "http"
+name = "reset"
+identity = "admin"
+request = { method = "DELETE", path = "/source/test" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+"#;
+        fs::write(&file, format!("{XML_SCENARIO}{cleanup}"))?;
+        assert!(read_scenario(&file)?.setup[0].expect.allow_not_found);
+        for cleanup in [
+            cleanup.replace("DELETE", "GET"),
+            cleanup.replace("[[setup]]", "[[steps]]"),
+            cleanup.replace("[[setup]]", "[[teardown]]"),
+            cleanup.replace(
+                "allow_not_found = true",
+                "allow_not_found = true, status = 200",
+            ),
+        ] {
+            fs::write(&file, format!("{XML_SCENARIO}{cleanup}"))?;
+            let error = read_scenario(&file).expect_err("invalid allow_not_found must fail lint");
+            assert!(
+                format!("{error:#}").contains("allow_not_found"),
+                "{error:#}"
+            );
         }
         Ok(())
     }

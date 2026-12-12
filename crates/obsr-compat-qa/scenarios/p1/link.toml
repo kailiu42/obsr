@@ -1,0 +1,150 @@
+id = "p1/link"
+description = "Compare source-link checksums, base selection, local overlays and broken-target diagnostics"
+tags = ["p1", "source"]
+
+[[setup]]
+kind = "http"
+name = "reset-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-link?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-link/_meta", body_file = "data/link/project.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-target-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-link/target/_meta", body_file = "data/link/target.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-link-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-link/linked/_meta", body_file = "data/link/linked.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "seed-target-shared-file"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-link/target/shared.txt", body_file = "data/link/shared-target.txt", headers = { "Content-Type" = "application/octet-stream" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "commit-target-base"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-link/target/target-only.txt?comment=target%20base", body_file = "data/link/target-base.txt", headers = { "Content-Type" = "application/octet-stream" } }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/revision/time"] }
+capture = { base_srcmd5 = "/revision/srcmd5" }
+
+[[steps]]
+kind = "http"
+name = "commit-link"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-link/linked/_link?comment=link%20target", body = '<link package="target" baserev="{{base_srcmd5}}"/>', headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "list-unexpanded"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-link/linked" }
+expect = { status = 200, oracle_schema = "compat/oracle-link-directory.rng" }
+# OBS emits linkinfo first; OBSR uses the published directory.xsd order.
+# Compare the same children and all their checksum attributes either way.
+body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+
+[[steps]]
+kind = "http"
+name = "advance-target"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-link/target/target-only.txt?comment=advance%20target", body_file = "data/link/target-head.txt", headers = { "Content-Type" = "application/octet-stream" } }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "list-expanded"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-link/linked?expand=1" }
+expect = { status = 200, oracle_schema = "compat/oracle-link-directory.rng" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+
+[[steps]]
+kind = "http"
+name = "list-base"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-link/linked?expand=1&linkrev=base" }
+expect = { status = 200, oracle_schema = "compat/oracle-link-directory.rng" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+
+[[steps]]
+kind = "http"
+name = "commit-overlay"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-link/linked/shared.txt?comment=override%20shared%20file", body_file = "data/link/shared-local.txt", headers = { "Content-Type" = "application/octet-stream" } }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "list-overlay"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-link/linked?expand=1" }
+expect = { status = 200, oracle_schema = "compat/oracle-link-directory.rng" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+
+[[steps]]
+kind = "http"
+name = "download-overridden-file"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-link/linked/shared.txt?expand=1" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "link-history"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-link/linked/_history" }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/revisionlist/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "delete-target"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-link/target?force=1" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "list-broken-link"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-link/linked" }
+expect = { status = 200, oracle_schema = "compat/oracle-link-directory.rng" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+
+[[teardown]]
+kind = "http"
+name = "delete-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-link?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

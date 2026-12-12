@@ -1,0 +1,1 @@
+<package name="demo" project="home:{{login:alice}}:compat-package-meta"><title>Updated package</title><description>New description.</description><build><disable></disable></build></package>

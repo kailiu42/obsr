@@ -1,0 +1,59 @@
+id = "p1/prjconf"
+description = "Read an empty project configuration, store text and inspect the project revision"
+tags = ["p1", "source"]
+
+[[setup]]
+kind = "http"
+name = "reset-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-prjconf?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-prjconf/_meta", body_file = "data/prjconf/project.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "read-empty-config"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-prjconf/_config" }
+expect = { status = 200 }
+body = { kind = "text" }
+
+[[steps]]
+kind = "http"
+name = "write-config"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-prjconf/_config?comment=set%20project%20config", body_file = "data/prjconf/prjconf", headers = { "Content-Type" = "text/plain" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-config"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-prjconf/_config" }
+expect = { status = 200 }
+body = { kind = "text" }
+
+[[steps]]
+kind = "http"
+name = "config-history"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-prjconf/_project/_history" }
+expect = { status = 200, schema = "compat/source-metadata-history.rng" }
+body = { kind = "xml", mask = ["/revisionlist/revision/time"] }
+
+[[teardown]]
+kind = "http"
+name = "delete-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-prjconf?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

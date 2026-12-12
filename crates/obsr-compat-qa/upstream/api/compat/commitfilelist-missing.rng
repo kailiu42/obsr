@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Local wire variant of directory.xsd for sourcecommitfilelist in upstream
+     bs_srcserver. The normal directory schema omits the root error attribute. -->
+<element name="directory" xmlns="http://relaxng.org/ns/structure/1.0">
+  <attribute name="name"><text/></attribute>
+  <attribute name="error"><value>missing</value></attribute>
+  <oneOrMore>
+    <element name="entry">
+      <attribute name="name"><text/></attribute>
+      <attribute name="md5"><text/></attribute>
+      <attribute name="hash">
+        <choice><value>new</value><value>missing</value></choice>
+      </attribute>
+    </element>
+  </oneOrMore>
+</element>

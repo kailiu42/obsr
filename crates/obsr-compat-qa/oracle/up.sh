@@ -90,6 +90,14 @@ db_ready() {
     ' > "$oracle_dir/db-readiness.log" 2>&1
 }
 wait_for 'MariaDB' 120 db_ready
+# Project teardown deletes log entries concurrently populated by delayed_job.
+# Let each DELETE see newly committed entries rather than a stale snapshot.
+"${compose[@]}" exec -T db sh -ec '
+    if command -v mariadb >/dev/null; then client=mariadb; else client=mysql; fi
+    export MYSQL_PWD=opensuse
+    exec "$client" --protocol=TCP --host=db --user=root \
+        --execute="SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED"
+'
 "${compose[@]}" run --no-deps --rm -T --pull never frontend \
     bundle exec rake dev:bootstrap RAILS_ENV=development 2>&1 | tee "$oracle_dir/bootstrap.log"
 "${compose[@]}" up -d --pull never
@@ -105,6 +113,27 @@ wait_for 'anonymous GET /about' 180 http_ok /about
 wait_for 'Admin GET /source' 120 http_ok /source --user Admin:opensuse
 # /source itself only queries the Rails database at this pin; deleted projects use the backend.
 wait_for 'Admin GET /source?deleted=1' 120 http_ok '/source?deleted=1' --user Admin:opensuse
+
+# Confirming a user can create a home project through the backend.
+"${compose[@]}" exec -T frontend bundle exec ruby bin/rails runner - <<'RUBY'
+%w[alice bob].each do |login|
+  user = User.find_or_initialize_by(login: login)
+  user.update!(email: "#{login}@example.test", realname: "#{login.capitalize} Developer",
+               state: :confirmed, password: "opensuse", password_confirmation: "opensuse")
+end
+RUBY
+for login in alice bob; do
+    http_ok "/person/$login" --user "$login:opensuse"
+done
+
+# The development worker delays registration until after the API is ready.
+workers_ready() {
+    local status
+    status=$(curl --disable --silent --fail --noproxy '*' --max-time 5 \
+        --user Admin:opensuse http://127.0.0.1:3000/status/workerstatus) || return 1
+    [[ $(grep -c '<idle ' <<< "$status") == 2 ]]
+}
+wait_for 'both development workers' 180 workers_ready
 
 # Inspect the exact images used by the containers, not the mutable tags.
 image_args=()

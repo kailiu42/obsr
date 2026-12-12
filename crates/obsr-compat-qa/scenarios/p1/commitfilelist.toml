@@ -1,0 +1,77 @@
+id = "p1/commitfilelist"
+description = "Negotiate missing files with withvalidate, upload repository blobs, and commit with SHA-256"
+tags = ["p1", "source"]
+
+[[setup]]
+kind = "http"
+name = "reset-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-commitfilelist?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-commitfilelist/_meta", body_file = "data/commitfilelist/project.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-commitfilelist/demo/_meta", body_file = "data/commitfilelist/package.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "negotiate-missing"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:compat-commitfilelist/demo?cmd=commitfilelist&withvalidate=1", body_file = "data/commitfilelist/filelist.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200, schema = "compat/commitfilelist-missing.rng" }
+# A prior run may have left the blob in the content store. Only the
+# schema-constrained new/missing marker varies; the requested MD5 stays strict.
+body = { kind = "xml", mask = ["/directory/entry/@hash"] }
+
+[[steps]]
+kind = "http"
+name = "upload-missing-blob"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-commitfilelist/demo/payload.txt?rev=repository", body_file = "data/commitfilelist/payload.txt", headers = { "Content-Type" = "application/octet-stream" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "negotiate-hash"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:compat-commitfilelist/demo?cmd=commitfilelist&withvalidate=1", body_file = "data/commitfilelist/filelist.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200, schema = "compat/commitfilelist-missing.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "commit-complete-filelist"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:compat-commitfilelist/demo?cmd=commitfilelist&withvalidate=1&comment=validated%20commit", body_file = "data/commitfilelist/verified-filelist.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+
+[[steps]]
+kind = "http"
+name = "download-committed-blob"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-commitfilelist/demo/payload.txt?rev=latest" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[teardown]]
+kind = "http"
+name = "delete-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-commitfilelist?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

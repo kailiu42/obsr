@@ -1,0 +1,92 @@
+{
+  "format": 2,
+  "scenario": "p1/commitfilelist",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:49c4494a3e49c2cc08f0c1903da81a7cae27ed706848af02b06a363f2a3687d2",
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "negotiate-missing",
+      "method": "POST",
+      "path": "/source/home:alice:compat-commitfilelist/demo?cmd=commitfilelist&withvalidate=1",
+      "identity": "alice",
+      "request_md5": "ee63f88de30b32eb5f91c75a03c16c6a",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "97205a353f0fe936e7f0b4c662f89247",
+      "size": 133,
+      "retained": true
+    },
+    {
+      "name": "upload-missing-blob",
+      "method": "PUT",
+      "path": "/source/home:alice:compat-commitfilelist/demo/payload.txt?rev=repository",
+      "identity": "alice",
+      "request_md5": "0b67e4ac6c2eab00fc57b337960c324a",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "bdf90c1cb2fce1ae6549bdd77f2aadb9",
+      "size": 92,
+      "retained": true
+    },
+    {
+      "name": "negotiate-hash",
+      "method": "POST",
+      "path": "/source/home:alice:compat-commitfilelist/demo?cmd=commitfilelist&withvalidate=1",
+      "identity": "alice",
+      "request_md5": "ee63f88de30b32eb5f91c75a03c16c6a",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "38b7501c74d167ef85c6cd43151a1ed7",
+      "size": 137,
+      "retained": true
+    },
+    {
+      "name": "commit-complete-filelist",
+      "method": "POST",
+      "path": "/source/home:alice:compat-commitfilelist/demo?cmd=commitfilelist&withvalidate=1&comment=validated%20commit",
+      "identity": "alice",
+      "request_md5": "8c8321581319c65144900f86f0ed6991",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "72bb2faaa374ce1fd05140511ac41c42",
+      "size": 194,
+      "retained": true
+    },
+    {
+      "name": "download-committed-blob",
+      "method": "GET",
+      "path": "/source/home:alice:compat-commitfilelist/demo/payload.txt?rev=latest",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "079e4177b484bec4e47e4d0f352f03f3",
+      "size": 30,
+      "retained": true
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+<configuration><title>Open Build Service</title><description>  &lt;p class="description"&gt;
+    The &lt;a href="http://openbuildservice.org"&gt;Open Build Service (OBS)&lt;/a&gt;
+    is an open and complete distribution development platform that provides a transparent
+    infrastructure for development of Linux distributions, used by openSUSE, MeeGo and other distributions.
+    Supporting also Fedora, Debian, Ubuntu, RedHat and other Linux distributions.
+  &lt;/p&gt;
+  &lt;p class="description"&gt;
+    The OBS is developed under the umbrella of the &lt;a href="http://www.opensuse.org"&gt;openSUSE project&lt;/a&gt;.
+    Please find further informations on the
+    &lt;a href="http://wiki.opensuse.org/openSUSE:Build_Service"&gt;openSUSE Project wiki pages&lt;/a&gt;.
+  &lt;/p&gt;
+
+  &lt;p class="description"&gt;
+    The Open Build Service developer team is greeting you. In case you use your OBS productive in your facility,
+    please do us a favor and add yourself at
+    &lt;a href="http://wiki.opensuse.org/openSUSE:Build_Service_installations"&gt;this wiki page&lt;/a&gt;.
+    Have fun and fast build times!
+  &lt;/p&gt;
+</description><name>private</name><download_on_demand>on</download_on_demand><enforce_project_keys>on</enforce_project_keys><anonymous>on</anonymous><registration>allow</registration><default_access_disabled>off</default_access_disabled><allow_user_to_create_home_project>on</allow_user_to_create_home_project><disallow_group_creation>off</disallow_group_creation><change_password>on</change_password><obs_url>https://unconfigured.openbuildservice.org</obs_url><hide_private_options>off</hide_private_options><gravatar>on</gravatar><cleanup_empty_projects>on</cleanup_empty_projects><disable_publish_for_branches>on</disable_publish_for_branches><admin_email>unconfigured@openbuildservice.org</admin_email><unlisted_projects_filter>^home:.+</unlisted_projects_filter><unlisted_projects_filter_description>home projects</unlisted_projects_filter_description><default_tracker>bnc</default_tracker><schedulers><arch>armv7l</arch><arch>i586</arch><arch>x86_64</arch></schedulers></configuration>

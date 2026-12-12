@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::compare::{self, Known};
+use crate::compare;
 use crate::http::{Response, Target};
+use crate::known::Known;
 use crate::recording::{self, Provenance};
 use crate::report::{Report, Status, StepReport};
 use crate::rewrite::Rewrites;
@@ -31,17 +32,24 @@ impl<'root> Harness<'root> {
     pub(crate) async fn record(
         &self,
         target_name: &str,
-        suite: &str,
+        suite: &[String],
         out: &Path,
         images: Option<&Path>,
     ) -> Result<Report> {
         let mut target = self.target(target_name)?;
         let provenance = Provenance::new(self.root, target_name, images)?;
-        let scenarios = self.scenarios(Some(suite))?;
+        let scenarios = self.scenarios(suite)?;
         let rewrites = target.rewrites();
-        let mut report = Report::default();
+        let mut report = self.report();
         for scenario in &scenarios {
-            let Some(responses) = live(&mut report, &mut target, scenario).await else {
+            let Some(responses) = live(
+                &mut report,
+                &mut target,
+                scenario,
+                provenance.upstream.is_some(),
+            )
+            .await
+            else {
                 continue;
             };
             let start = report.steps.len();
@@ -63,6 +71,9 @@ impl<'root> Harness<'root> {
                         Ok(normalized.map(|xml| xml.canonical))
                     })
                     .flatten();
+                    if provenance.upstream.is_none() {
+                        report.apply_pending(&mut result, scenario, step);
+                    }
                     report.steps.push(result);
                     canonical
                 })
@@ -79,6 +90,11 @@ impl<'root> Harness<'root> {
                     &provenance,
                     &rewrites,
                 )?;
+                if provenance.upstream.is_none() && scenario.pending.is_some() {
+                    report
+                        .warnings
+                        .push(format!("{} passed: remove pending", scenario.id));
+                }
             }
         }
         report.provenance.push(provenance);
@@ -88,16 +104,23 @@ impl<'root> Harness<'root> {
     pub(crate) async fn replay(
         &mut self,
         target_name: &str,
-        suite: &str,
+        suite: &[String],
         directory: &Path,
     ) -> Result<Report> {
         let mut target = self.target(target_name)?;
-        let scenarios = self.scenarios(Some(suite))?;
+        let scenarios = self.scenarios(suite)?;
         let rewrites = target.rewrites();
-        let mut report = Report::default();
+        let mut report = self.report();
         for scenario in &scenarios {
             let baseline = recording::load(directory, scenario)?;
-            let Some(right) = live(&mut report, &mut target, scenario).await else {
+            let Some(right) = live(
+                &mut report,
+                &mut target,
+                scenario,
+                target_name == "upstream",
+            )
+            .await
+            else {
                 continue;
             };
             let left = Side {
@@ -120,7 +143,9 @@ impl<'root> Harness<'root> {
                 report.provenance.push(baseline.provenance);
             }
         }
-        report.warnings.extend(self.known.stale(&scenarios));
+        if target_name != "upstream" {
+            report.warnings.extend(self.known.stale(&scenarios));
+        }
         Ok(report)
     }
 
@@ -128,19 +153,33 @@ impl<'root> Harness<'root> {
         &mut self,
         left_name: &str,
         right_name: &str,
-        suite: &str,
+        suite: &[String],
     ) -> Result<Report> {
         let mut left_target = self.target(left_name)?;
         let mut right_target = self.target(right_name)?;
-        let scenarios = self.scenarios(Some(suite))?;
+        let scenarios = self.scenarios(suite)?;
         let left_rewrites = left_target.rewrites();
         let right_rewrites = right_target.rewrites();
-        let mut report = Report::default();
+        let mut report = self.report();
         for scenario in &scenarios {
-            let Some(left) = live(&mut report, &mut left_target, scenario).await else {
+            let Some(left) = live(
+                &mut report,
+                &mut left_target,
+                scenario,
+                left_name == "upstream",
+            )
+            .await
+            else {
                 continue;
             };
-            let Some(right) = live(&mut report, &mut right_target, scenario).await else {
+            let Some(right) = live(
+                &mut report,
+                &mut right_target,
+                scenario,
+                right_name == "upstream",
+            )
+            .await
+            else {
                 continue;
             };
             self.compare_scenario(
@@ -158,21 +197,35 @@ impl<'root> Harness<'root> {
                 },
             );
         }
-        report.warnings.extend(self.known.stale(&scenarios));
+        if right_name != "upstream" {
+            report.warnings.extend(self.known.stale(&scenarios));
+        }
         Ok(report)
     }
 
     pub(crate) fn check_recordings(
         &self,
-        suite: Option<&str>,
+        suite: &[String],
         directory: &Path,
         explicit: bool,
     ) -> Result<Report> {
         let scenarios = self.scenarios(suite)?;
-        let mut report = Report::default();
+        if suite.is_empty() {
+            self.known.lint_breaking(&scenarios)?;
+        } else if !self.known.breaking().is_empty() {
+            self.known.lint_breaking(&scenario::load_all(self.root)?)?;
+        }
+        let mut report = self.report();
         let mut checked_count = 0;
         for scenario in &scenarios {
             if !recording::manifest_path(directory, scenario).try_exists()? {
+                let reason = scenario
+                    .unrecorded
+                    .as_deref()
+                    .with_context(|| format!("missing recording for {}", scenario.id))?;
+                report
+                    .warnings
+                    .push(format!("{} unrecorded: {reason}", scenario.id));
                 continue;
             }
             checked_count += 1;
@@ -180,7 +233,12 @@ impl<'root> Harness<'root> {
             for (index, (step, sample)) in scenario.steps.iter().zip(&baseline.steps).enumerate() {
                 let mut result = StepReport::new(&scenario.id, &step.name);
                 checked(&mut result, |result| {
-                    self.inspect(result, step, sample, false)?;
+                    let source = if baseline.provenance.upstream.is_some() {
+                        Source::RecordedOracle
+                    } else {
+                        Source::Candidate
+                    };
+                    self.inspect_response(result, step, sample, source, false)?;
                     if let Some(normalized) =
                         normalize_response(result, step, sample, &baseline.rewrites)?
                     {
@@ -225,19 +283,37 @@ impl<'root> Harness<'root> {
         Target::load(&path).with_context(|| format!("load target {}", path.display()))
     }
 
-    fn scenarios(&self, suite: Option<&str>) -> Result<Vec<Scenario>> {
-        let scenarios = match suite {
-            Some(suite) => scenario::load(self.root, suite)?,
-            None => scenario::load_all(self.root)?,
+    fn report(&self) -> Report {
+        Report {
+            breaking: self.known.breaking().to_vec(),
+            ..Report::default()
+        }
+    }
+
+    fn scenarios(&self, suites: &[String]) -> Result<Vec<Scenario>> {
+        let scenarios = if suites.is_empty() {
+            scenario::load_all(self.root)?
+        } else {
+            let mut selected = Vec::new();
+            for suite in suites {
+                selected.extend(scenario::load(self.root, suite)?);
+            }
+            selected
         };
+        let mut ids = std::collections::BTreeSet::new();
         for scenario in &scenarios {
+            ensure!(
+                ids.insert(&scenario.id),
+                "duplicate scenario ID {}",
+                scenario.id
+            );
             for step in scenario
                 .setup
                 .iter()
                 .chain(&scenario.steps)
                 .chain(&scenario.teardown)
             {
-                if let Some(schema) = &step.expect.schema {
+                for schema in step.expect.schema.iter().chain(&step.expect.oracle_schema) {
                     self.validator
                         .check_name(schema)
                         .with_context(|| format!("{}/{}", scenario.id, step.name))?;
@@ -254,6 +330,7 @@ impl<'root> Harness<'root> {
         left: Side<'_>,
         right: Side<'_>,
     ) {
+        let start = report.steps.len();
         for ((step, lhs), rhs) in scenario
             .steps
             .iter()
@@ -261,26 +338,50 @@ impl<'root> Harness<'root> {
             .zip(right.responses)
         {
             let mut result = StepReport::new(&scenario.id, &step.name);
+            let mut valid_left = false;
             checked(&mut result, |result| {
                 self.inspect(result, step, lhs, left.oracle)
                     .context("validate left response")?;
                 let lhs_xml = normalize_response(result, step, lhs, left.rewrites)
                     .context("normalize left response")?;
-                self.inspect(result, step, rhs, right.oracle)
+                valid_left = result.status == Status::Pass;
+                let allowed = !right.oracle
+                    && self
+                        .known
+                        .allows_status(&scenario.id, &step.name, lhs.status, rhs.status);
+                self.inspect_response(result, step, rhs, Source::live(right.oracle), allowed)
                     .context("validate right response")?;
                 let rhs_xml = normalize_response(result, step, rhs, right.rewrites)
                     .context("normalize right response")?;
+                let mut strict = Known::default();
                 compare::compare(
                     result,
                     step,
                     lhs,
                     rhs,
                     lhs_xml.as_ref().zip(rhs_xml.as_ref()),
-                    &mut self.known,
+                    if right.oracle {
+                        &mut strict
+                    } else {
+                        &mut self.known
+                    },
                 )?;
                 Ok(())
             });
+            if !right.oracle && valid_left {
+                report.apply_pending(&mut result, scenario, step);
+            }
             report.steps.push(result);
+        }
+        if !right.oracle
+            && scenario.pending.is_some()
+            && report.steps[start..]
+                .iter()
+                .all(|s| matches!(s.status, Status::Pass | Status::ExpectedDiff))
+        {
+            report
+                .warnings
+                .push(format!("{} passed: remove pending", scenario.id));
         }
     }
 
@@ -291,7 +392,19 @@ impl<'root> Harness<'root> {
         response: &Response,
         oracle: bool,
     ) -> Result<()> {
-        if let Some(expected) = step.expect.status
+        self.inspect_response(report, step, response, Source::live(oracle), false)
+    }
+
+    fn inspect_response(
+        &self,
+        report: &mut StepReport,
+        step: &Step,
+        response: &Response,
+        source: Source,
+        allowed: bool,
+    ) -> Result<()> {
+        if !allowed
+            && let Some(expected) = step.expect.status
             && expected != response.status
         {
             report
@@ -301,21 +414,27 @@ impl<'root> Harness<'root> {
                 report.status = Status::Diff;
             }
         }
-        if step.expect.schema.is_some() || matches!(step.body, Body::Xml(_)) {
+        let schema = match source {
+            Source::Candidate => step.expect.schema.as_deref(),
+            Source::LiveOracle | Source::RecordedOracle => step
+                .expect
+                .oracle_schema
+                .as_deref()
+                .or(step.expect.schema.as_deref()),
+        };
+        if schema.is_some() || matches!(step.body, Body::Xml(_)) {
             if let Some(body) = &response.body {
-                if let Validation::Invalid(detail) = self
-                    .validator
-                    .validate(step.expect.schema.as_deref(), body)?
-                {
+                if let Validation::Invalid(detail) = self.validator.validate(schema, body)? {
+                    let advisory = matches!(source, Source::LiveOracle);
                     report.details.push(format!(
                         "{} schema validation: {detail}",
-                        if oracle {
+                        if advisory {
                             "oracle (advisory)"
                         } else {
                             "target"
                         }
                     ));
-                    if !oracle && report.status != Status::ChecksumMismatch {
+                    if !advisory && report.status != Status::ChecksumMismatch {
                         report.status = Status::SchemaInvalid;
                     }
                 }
@@ -324,6 +443,22 @@ impl<'root> Harness<'root> {
             }
         }
         Ok(())
+    }
+}
+
+enum Source {
+    Candidate,
+    LiveOracle,
+    RecordedOracle,
+}
+
+impl Source {
+    fn live(oracle: bool) -> Self {
+        if oracle {
+            Self::LiveOracle
+        } else {
+            Self::Candidate
+        }
     }
 }
 
@@ -366,6 +501,7 @@ async fn live(
     report: &mut Report,
     target: &mut Target,
     scenario: &Scenario,
+    oracle: bool,
 ) -> Option<Vec<Response>> {
     let mut variables = BTreeMap::new();
     let result = run_steps(
@@ -401,14 +537,35 @@ async fn live(
         .into_iter()
         .flatten()
     {
-        let mut step = StepReport::new(&scenario.id, "execution");
+        let failed = error.downcast_ref::<FailedStep>();
+        let name = failed.map_or("execution", |failed| failed.0.as_str());
+        let mut step = StepReport::new(&scenario.id, name);
         step.status = Status::Error;
         step.details.push(format!("{error:#}"));
+        if !oracle
+            && let Some(pending) = scenario
+                .steps
+                .iter()
+                .find(|s| s.name == name)
+                .and_then(|s| s.pending.as_ref())
+                .or(scenario.pending.as_ref())
+        {
+            step.defer(pending);
+        }
         report.steps.push(step);
     }
     match (result, cleanup) {
         (Ok(responses), Ok(_)) => Some(responses),
         _ => None,
+    }
+}
+
+#[derive(Debug)]
+struct FailedStep(String);
+
+impl std::fmt::Display for FailedStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "step {}", self.0)
     }
 }
 
@@ -431,7 +588,7 @@ async fn run_steps(
     for step in steps {
         let result = request(target, scenario, step, variables, phase)
             .await
-            .with_context(|| format!("step {}", step.name));
+            .with_context(|| FailedStep(step.name.clone()));
         match result {
             Ok(response) if matches!(phase, Phase::Measure) => responses.push(response),
             Ok(_) => {}
@@ -454,13 +611,15 @@ async fn request(
     variables: &mut BTreeMap<String, String>,
     phase: Phase,
 ) -> Result<Response> {
-    let response = target.execute(step, &scenario.directory, variables).await?;
+    let response = crate::poll::execute(target, step, &scenario.directory, variables).await?;
     if !matches!(phase, Phase::Measure) {
         let status = response.status;
         ensure!(
-            step.expect
-                .status
-                .map_or((200..300).contains(&status), |expected| expected == status),
+            (step.expect.allow_not_found && status == 404)
+                || step
+                    .expect
+                    .status
+                    .map_or((200..300).contains(&status), |expected| expected == status),
             "setup/teardown got HTTP {status}"
         );
     }

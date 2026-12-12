@@ -1,0 +1,144 @@
+{
+  "format": 2,
+  "scenario": "p1/commit-upload",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:49c4494a3e49c2cc08f0c1903da81a7cae27ed706848af02b06a363f2a3687d2",
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "upload-file",
+      "method": "PUT",
+      "path": "/source/home:alice:compat-commit-upload/demo/payload.txt?rev=upload",
+      "identity": "alice",
+      "request_md5": "05cb7d4a5c8b8df5b3a3fa8b43124abb",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "8218ed69607ddb2ac1922631e0c3100c",
+      "size": 88,
+      "retained": true
+    },
+    {
+      "name": "list-uploaded-files",
+      "method": "GET",
+      "path": "/source/home:alice:compat-commit-upload/demo?rev=upload",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "f980bb38d0f56be7acbda4e6ab8858a1",
+      "size": 164,
+      "retained": true
+    },
+    {
+      "name": "list-empty-head",
+      "method": "GET",
+      "path": "/source/home:alice:compat-commit-upload/demo?rev=latest",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "5f926ddd2b4b0d44f55d02b81ba4ec8f",
+      "size": 79,
+      "retained": true
+    },
+    {
+      "name": "commit-upload",
+      "method": "POST",
+      "path": "/source/home:alice:compat-commit-upload/demo?cmd=commit&comment=publish%20upload",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "8ca4c6a9d1d14fe23e9dfac07381a60e",
+      "size": 219,
+      "retained": true
+    },
+    {
+      "name": "list-committed-files",
+      "method": "GET",
+      "path": "/source/home:alice:compat-commit-upload/demo?rev=latest",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "570ed7db381b9f06fa9f164e2cdcd0cc",
+      "size": 194,
+      "retained": true
+    },
+    {
+      "name": "stage-replacement",
+      "method": "PUT",
+      "path": "/source/home:alice:compat-commit-upload/demo/payload.txt?rev=upload",
+      "identity": "alice",
+      "request_md5": "631875c682d15716b056ca78cc9daed1",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "0c2ae9e8e83720f2231e4b39cd717341",
+      "size": 88,
+      "retained": true
+    },
+    {
+      "name": "discard-upload",
+      "method": "POST",
+      "path": "/source/home:alice:compat-commit-upload/demo?cmd=deleteuploadrev",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "d71e6aac46b1b77dc17ab45e467da358",
+      "size": 21,
+      "retained": true
+    },
+    {
+      "name": "list-after-discard",
+      "method": "GET",
+      "path": "/source/home:alice:compat-commit-upload/demo?rev=upload",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "570ed7db381b9f06fa9f164e2cdcd0cc",
+      "size": 194,
+      "retained": true
+    },
+    {
+      "name": "download-after-discard",
+      "method": "GET",
+      "path": "/source/home:alice:compat-commit-upload/demo/payload.txt?rev=latest",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "118f3d535971e27d42ee2a1a6f92a9c1",
+      "size": 29,
+      "retained": true
+    }
+  ]
+}

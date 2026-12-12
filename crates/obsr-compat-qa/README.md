@@ -37,7 +37,7 @@ oracle only checks that run.
 To replay against a running OBSR deployment, set `OBSR_COMPAT_OBSR_URL` to its
 API base URL and supply `OBSR_COMPAT_OBSR_TOKEN` in the environment for any
 steps using the bearer-authenticated `admin` identity. If the token's user
-has a public login other than `Admin`, update `login` for that identity in
+has a public login other than `admin`, update `login` for that identity in
 `targets/obsr-kind.toml`. The `about` scenario itself remains anonymous.
 
 ```sh
@@ -67,9 +67,30 @@ point. Place scenarios under `scenarios/<suite>/`; give each an ID such as
 scenarios run serially. HTTP requests can use inline `request.body` or a
 `request.body_file` relative to the scenario. Use `capture` to extract an
 XML value for later requests, with `{{name}}` referencing a capture named
-`name`. Stateful scenarios should use a fixed `compat:<scenario>` project
+`name`. Stateful scenarios should use a fixed `home:alice:compat-<scenario>` project
 name and remove it with `DELETE /source/<project>?force=1` in both `setup`
 and `teardown`, so names embedded in file contents and checksums are stable.
+Only setup DELETEs may use `expect = { allow_not_found = true }` for 2xx or 404.
+
+**Use disposable test deployments only.** `--suite smoke --suite p1` runs both
+suites serially in one report. P1 deletes and recreates its projects, imports
+fixture RPMs into `home:alice:compat-base`, and exercises account and group
+changes on `compat-disposable` and `compat-members`. Reserve those names for
+the harness. Set `OBSR_COMPAT_OBSR_ALICE_TOKEN` and `OBSR_COMPAT_OBSR_BOB_TOKEN`
+for the matching logins, in addition to the admin token. Never use production
+credentials. The Basic rejection probe uses only the dummy oracle password.
+
+For asynchronous GET steps, set `until = [{ selector = "//result/@dirty",
+absent = true }, { selector = "//result/@arch", equals = "x86_64" }]`.
+All conditions must hold on the same response. `timeout` and `interval` are
+seconds (300 and 2 by default). Only the final response is recorded.
+For bodyless HEAD requests use `until = [{ selector = "/response/@status", equals = "200" }]`.
+
+`pending = { refs = ["OBSR-27"], reason = "Build API" }` marks a scenario
+or individual comparison awaiting a tracked implementation. Candidate failures
+are reported as pending, not waived on the oracle. Remove the marker when the
+report warns that the comparison passes. Offline checks require a recording
+unless a scenario explicitly declares `unrecorded = "reason"`.
 
 - Status and `Content-Type` media type are always compared. Other response
   headers are compared only when listed in the step's `headers`.
@@ -77,12 +98,14 @@ and `teardown`, so names embedded in file contents and checksums are stable.
   for volatile values, use selectors such as `/about/commit`. Use
   `{ selector = "/about/commit", optional = true }` only when that field is
   allowed to be absent. Unordered comparisons are opt-in at the selected XML
-  parent. Checksum fields (`srcmd5`, `md5`, `xsrcmd5`, `lsrcmd5`, `verifymd5`)
+  parent. Checksum fields (`srcmd5`, `md5`, `xsrcmd5`, `lsrcmd5`, `verifymd5`, `hdrmd5`)
   cannot be masked or waived.
 - `expect.schema` selects a vendored RNG or XSD file. Otherwise the harness
   finds the default for the root element in
   [schema-catalog.toml](schema-catalog.toml). A schema violation on OBSR fails
   replay; a violation in a live upstream response is reported as a warning.
+  `expect.oracle_schema` selects a documented upstream wire variant for
+  oracle responses only. Saved baselines still have to validate offline.
 
 Targets live under `targets/<target>.toml`. Scenarios name logical identities;
 the target maps those names to anonymous, Basic, bearer, or OAuth client
@@ -96,7 +119,10 @@ test data and review raw response bodies before sharing recordings.
 Add entries to [known-differences.toml](known-differences.toml) only after a
 difference is approved. A `[[differences]]` entry needs `scenario`, `step`,
 `selector`, `reason`, and `ref` (the authorizing issue or decision). The report
-marks unused entries as stale.
+marks unused entries as stale. Instead of an XML selector, use `kind = "status"`
+or `"media-type"` with exact `left` and `right` values, or `kind = "header"`
+with a `header` name. Each `[[breaking]]` entry names its RFC decision, ID
+and title, plus `covered_by` scenario/step paths or an `untestable` reason.
 
 ### Placeholder rewrites
 
@@ -148,12 +174,13 @@ recordings.
 
 The Compatibility workflow runs nightly, on demand, and on `main` pushes
 that change this crate. It is not a pull-request gate. It compares the pinned
-upstream oracle with the checked-in smoke baseline and uploads fresh
+upstream oracle with the checked-in smoke and P1 baselines and uploads fresh
 recordings, reports, and oracle logs. To refresh the baseline, review the raw
 responses and the report from a successful oracle run before replacing
-`recordings/upstream/smoke/about/`.
+the corresponding directory under `recordings/upstream/`.
 
 The OBSR job replays the same committed baseline. To enable it, configure the Actions variable
 `OBSR_COMPAT_OBSR_URL` with a test API URL reachable from the runner, and
-the Actions secret `OBSR_COMPAT_OBSR_TOKEN` with a test token. Without both
-values, the job reports the skip and does not contact OBSR.
+the three Actions secrets `OBSR_COMPAT_OBSR_TOKEN`, `OBSR_COMPAT_OBSR_ALICE_TOKEN`
+and `OBSR_COMPAT_OBSR_BOB_TOKEN`. Without all four values, the job reports
+the skip and does not contact OBSR.

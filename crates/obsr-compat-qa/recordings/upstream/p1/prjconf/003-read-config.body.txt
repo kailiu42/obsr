@@ -1,0 +1,4 @@
+# Compatibility fixture for plain-text project configuration.
+Macros:
+%compat_enabled 1
+:Macros
