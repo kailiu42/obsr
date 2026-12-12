@@ -156,6 +156,19 @@ impl RepoLayout {
         build_path(repository_id, arch, format_args!(":meta/{package}"))
     }
 
+    /// Returns the on-volume metadata path for the last successful build of a package.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidPath`] if the path is invalid.
+    pub fn success_meta(
+        repository_id: i64,
+        arch: &Arch,
+        package: &MultibuildName,
+    ) -> Result<VolumePath, StoreError> {
+        build_path(repository_id, arch, format_args!(":meta.success/{package}"))
+    }
+
     /// Returns the archived logfile path for the last successful build of a package.
     ///
     /// # Errors

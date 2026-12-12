@@ -7,13 +7,13 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use futures_util::{TryStreamExt as _, stream};
 use obsr_model::types::{
-    Attempt, BuildOutcome, FileName, JobId, LeaseId, Md5, PackageName, ProjectName, Prpa, Rev,
-    Sha256, SrcMd5, VRev,
+    Attempt, BuildOutcome, FileName, JobId, LeaseId, Md5, MultibuildName, PackageName, ProjectName,
+    Prpa, Rev, Sha256, SrcMd5, VRev,
 };
 use obsr_storage_client::v1::{
-    ByteRange, CommitEntry, CommitFile, CommitFiles, CommitRequest, CommitResponse, CommitTarget,
-    ContentRange, ExpandRequest, ExpandResponse, LinkHop, OBSR_FULL_GENERATION,
-    PackageCommitRequest, PackageCommitResponse, SourceTreeMtimes,
+    BuildMetaKind, ByteRange, CommitEntry, CommitFile, CommitFiles, CommitRequest, CommitResponse,
+    CommitTarget, ContentRange, ExpandRequest, ExpandResponse, LinkHop, MAX_WIPE_PACKAGES,
+    OBSR_FULL_GENERATION, PackageCommitRequest, PackageCommitResponse, SourceTreeMtimes,
 };
 use obsr_storage_client::{
     BlobInfo, CatalogFuture, ClientError, ProjectPlacement, ServiceToken, ShardCatalog,
@@ -24,7 +24,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::net::TcpSocket;
 use url::Url;
-use wiremock::matchers::{body_json, header, method, path};
+use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const MD5: &str = "5d41402abc4b2a76b9719d911017c592";
@@ -35,6 +35,8 @@ const COMMIT_PATH: &str = "/v1/package/home:alice/pkg/commit";
 const EXPAND_PATH: &str = "/v1/package/home:alice/pkg/expand";
 const TREE_MTIMES_PATH: &str =
     "/v1/package/home:alice/pkg/trees/5d41402abc4b2a76b9719d911017c592/mtimes";
+const BUILD_META_PATH: &str = "/v1/repo/home:alice/standard/x86_64/_meta/pkg:flavor";
+const WIPE_PATH: &str = "/v1/repo/home:alice/standard/x86_64/_wipe";
 
 #[tokio::test]
 async fn commit_can_return_unlisted_staged_files_beyond_the_normal_metadata_limit() {
@@ -103,6 +105,172 @@ async fn conditional_solver_read_uses_repository_placement_and_returns_not_modif
     assert_eq!(response.headers()[OBSR_FULL_GENERATION], "17");
 }
 
+#[tokio::test]
+async fn conditional_build_meta_read_sends_kind_and_returns_not_modified() {
+    let repository = MockServer::start().await;
+    let fixture = Fixture::new([vec![repository_endpoint(&format!(
+        "{}/storage/",
+        repository.uri()
+    ))]]);
+    let target: Prpa = "home:alice/standard/x86_64".parse().expect("build target");
+    let package: MultibuildName = "pkg:flavor".parse().expect("multibuild package");
+    let etag = format!("\"{MD5}\"");
+    Mock::given(method("GET"))
+        .and(path(format!("/storage{BUILD_META_PATH}")))
+        .and(query_param("kind", "success"))
+        .and(header("authorization", "Bearer first-token"))
+        .and(header("if-none-match", etag.as_str()))
+        .respond_with(ResponseTemplate::new(304).insert_header("etag", etag.as_str()))
+        .expect(1)
+        .mount(&repository)
+        .await;
+
+    let response = fixture
+        .client
+        .get_build_meta(
+            &target,
+            &package,
+            BuildMetaKind::Success,
+            Some(&fixture.md5),
+        )
+        .await
+        .expect("conditional build metadata read");
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(response.headers()["etag"], etag.as_str());
+}
+
+#[tokio::test]
+async fn misdirected_build_meta_read_invalidates_both_caches_without_replaying() {
+    let old_shard = MockServer::start().await;
+    let new_shard = MockServer::start().await;
+    let fixture = Fixture::new([
+        vec![repository_endpoint(&old_shard.uri())],
+        vec![repository_endpoint(&new_shard.uri())],
+    ]);
+    let target: Prpa = "home:alice/standard/x86_64".parse().expect("build target");
+    let package: MultibuildName = "pkg:flavor".parse().expect("multibuild package");
+    Mock::given(method("GET"))
+        .and(path(BUILD_META_PATH))
+        .and(query_param("kind", "last"))
+        .respond_with(ResponseTemplate::new(421))
+        .expect(1)
+        .mount(&old_shard)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(BUILD_META_PATH))
+        .and(query_param("kind", "last"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!("{MD5}  pkg\n")))
+        .expect(1)
+        .mount(&new_shard)
+        .await;
+
+    assert!(matches!(
+        fixture
+            .client
+            .get_build_meta(&target, &package, BuildMetaKind::Last, None)
+            .await,
+        Err(ClientError::Misdirected)
+    ));
+    assert_eq!(fixture.catalog.endpoint_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.catalog.placement_reads.load(Ordering::SeqCst), 1);
+
+    let response = fixture
+        .client
+        .get_build_meta(&target, &package, BuildMetaKind::Last, None)
+        .await
+        .expect("explicit build metadata read after route invalidation");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.text().await.expect("metadata body"),
+        format!("{MD5}  pkg\n")
+    );
+    assert_eq!(fixture.catalog.endpoint_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.catalog.placement_reads.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn wipe_posts_package_batches_and_returns_the_last_generation() {
+    let repository = MockServer::start().await;
+    let fixture = Fixture::new([vec![repository_endpoint(&repository.uri())]]);
+    let target: Prpa = "home:alice/standard/x86_64".parse().expect("build target");
+    let names: Vec<_> = (0..=MAX_WIPE_PACKAGES)
+        .map(|index| format!("pkg:flavor{index}"))
+        .collect();
+    let packages: Vec<MultibuildName> = names
+        .iter()
+        .map(|name| name.parse().expect("multibuild package"))
+        .collect();
+
+    for (batch, generation) in names.chunks(MAX_WIPE_PACKAGES).zip([17, 18]) {
+        Mock::given(method("POST"))
+            .and(path(WIPE_PATH))
+            .and(header("authorization", "Bearer first-token"))
+            .and(header("content-type", "application/json"))
+            .and(body_json(json!({ "packages": batch })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "generation": generation
+            })))
+            .expect(1)
+            .mount(&repository)
+            .await;
+    }
+
+    let response = fixture
+        .client
+        .wipe(&target, &packages)
+        .await
+        .expect("both wipe batches");
+    assert_eq!(response.generation, 18);
+}
+
+#[tokio::test]
+async fn empty_wipe_requests_the_current_generation() {
+    let repository = MockServer::start().await;
+    let fixture = Fixture::new([vec![repository_endpoint(&repository.uri())]]);
+    let target: Prpa = "home:alice/standard/x86_64".parse().expect("build target");
+    Mock::given(method("POST"))
+        .and(path(WIPE_PATH))
+        .and(body_json(json!({ "packages": [] })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "generation": 17 })))
+        .expect(1)
+        .mount(&repository)
+        .await;
+
+    let response = fixture.client.wipe(&target, &[]).await.expect("empty wipe");
+    assert_eq!(response.generation, 17);
+}
+
+#[tokio::test]
+async fn misdirected_wipe_is_not_replayed_and_skips_remaining_batches() {
+    let old_shard = MockServer::start().await;
+    let new_shard = MockServer::start().await;
+    let fixture = Fixture::new([
+        vec![repository_endpoint(&old_shard.uri())],
+        vec![repository_endpoint(&new_shard.uri())],
+    ]);
+    let target: Prpa = "home:alice/standard/x86_64".parse().expect("build target");
+    let package: MultibuildName = "pkg:flavor".parse().expect("multibuild package");
+    let packages = vec![package; MAX_WIPE_PACKAGES + 1];
+    Mock::given(method("POST"))
+        .and(path(WIPE_PATH))
+        .respond_with(ResponseTemplate::new(421))
+        .expect(1)
+        .mount(&old_shard)
+        .await;
+
+    assert!(matches!(
+        fixture.client.wipe(&target, &packages).await,
+        Err(ClientError::Misdirected)
+    ));
+    assert!(
+        new_shard
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .is_empty()
+    );
+}
+
 struct Catalog {
     snapshots: Mutex<VecDeque<Vec<ShardEndpoint>>>,
     source: AtomicI64,
@@ -144,6 +312,13 @@ fn endpoint(id: i64, uri: &str) -> ShardEndpoint {
         name: format!("src-{id}"),
         internal_url: url.clone(),
         external_url: url,
+    }
+}
+
+fn repository_endpoint(uri: &str) -> ShardEndpoint {
+    ShardEndpoint {
+        kind: ShardKind::Repository,
+        ..endpoint(100, uri)
     }
 }
 

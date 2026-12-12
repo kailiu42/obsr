@@ -18,9 +18,10 @@ use url::Url;
 
 use crate::routes::{self, RouteError};
 use crate::v1::{
-    ByteRange, CommitRequest, CommitResponse, ContentRange, ErrorBody, ExpandRequest,
-    ExpandResponse, LogSelect, MAX_PACKAGE_JSON_BYTES, PackageCommitRequest, PackageCommitResponse,
-    SourceTreeMtimes, repr_digest_header,
+    BuildMetaKind, ByteRange, CommitRequest, CommitResponse, ContentRange, ErrorBody,
+    ExpandRequest, ExpandResponse, LogSelect, MAX_PACKAGE_JSON_BYTES, MAX_WIPE_PACKAGES,
+    PackageCommitRequest, PackageCommitResponse, SourceTreeMtimes, WipeResponse,
+    repr_digest_header,
 };
 use crate::{
     BlobInfo, RoutingError, ServiceToken, ServiceTokenError, ShardDescription, ShardEndpoint,
@@ -433,6 +434,78 @@ impl StorageClient {
             )
             .await?;
         expect_status(response, &[StatusCode::OK, StatusCode::NOT_MODIFIED]).await
+    }
+
+    /// Opens build metadata for streaming, accepting `304` for the caller's known checksum.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the target cannot be routed or the metadata cannot be read.
+    pub async fn get_build_meta(
+        &self,
+        target: &Prpa,
+        package: &MultibuildName,
+        kind: BuildMetaKind,
+        known_md5: Option<&Md5>,
+    ) -> Result<Response, ClientError> {
+        let etag = known_md5.map(|md5| format!("\"{md5}\""));
+        let (_, response) = self
+            .send_read(
+                ReadTarget::Project(target.project(), ShardKind::Repository),
+                Method::GET,
+                |base| routes::build_meta_url(base, target, package, kind),
+                None,
+                etag.as_deref(),
+            )
+            .await?;
+        expect_status(response, &[StatusCode::OK, StatusCode::NOT_MODIFIED]).await
+    }
+
+    /// Wipes packages in sequential batches and returns the final target generation.
+    ///
+    /// An empty request still returns the current generation without removing any results.
+    ///
+    /// # Errors
+    ///
+    /// Stops at the first routing, transport, HTTP, or decoding error without replaying
+    /// the request. Earlier batches may already have been applied.
+    pub async fn wipe(
+        &self,
+        target: &Prpa,
+        packages: &[MultibuildName],
+    ) -> Result<WipeResponse, ClientError> {
+        let mut batches = packages.chunks(MAX_WIPE_PACKAGES);
+        let mut response = self
+            .wipe_batch(target, batches.next().unwrap_or_default())
+            .await?;
+        for batch in batches {
+            response = self.wipe_batch(target, batch).await?;
+        }
+        Ok(response)
+    }
+
+    async fn wipe_batch(
+        &self,
+        target: &Prpa,
+        packages: &[MultibuildName],
+    ) -> Result<WipeResponse, ClientError> {
+        #[derive(Serialize)]
+        struct WipeBatch<'a> {
+            packages: &'a [MultibuildName],
+        }
+
+        let project = target.project();
+        let endpoint = self.router.route(project, ShardKind::Repository).await?;
+        let url = routes::wipe_url(&endpoint.internal_url, target)?;
+        let response = self
+            .request(Method::POST, url)
+            .await?
+            .json(&WipeBatch { packages })
+            .send()
+            .await?;
+        let response = self.check_misdirected(Some(project), response).await?;
+        let response = expect_status(response, &[StatusCode::OK]).await?;
+        decode_json(response, MAX_RESPONSE_JSON_BYTES).await
     }
 
     /// Opens the selected archived package logfile for streaming download.

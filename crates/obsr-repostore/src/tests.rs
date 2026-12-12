@@ -1,3 +1,6 @@
+mod meta;
+mod wipe;
+
 use std::num::NonZeroU32;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
@@ -16,7 +19,7 @@ use obsr_db::build::jobs::{
     BuildJobRepository as _, BuildJobSelector, BuildJobState, JobLease, NewBuildJob,
     PgBuildJobQueue, PgBuildJobs,
 };
-use obsr_db::build::meta::{BuildMetaContents, BuildMetaRepository as _, PgBuildMeta};
+use obsr_db::build::meta::{BuildMetaContents, BuildMetaRepository as _, PgBuildMeta, meta_md5};
 use obsr_db::build::{SchedulerEpoch, Target, resolve_target};
 use obsr_db::dispatch::DispatchQueue as _;
 use obsr_db::events::EventConsumer;
@@ -26,12 +29,12 @@ use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
 use obsr_db::source::packages::{PackageRepository as _, PgPackages};
 use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository as _};
 use obsr_db::storage::{
-    NewStorageShard, PgStorageShards, ShardDefault, ShardKind as PgShardKind,
-    StorageShardRepository as _,
+    NewStorageShard, PgStorageShards, ShardDefault, ShardKind as PgShardKind, ShardMatcher,
+    ShardRule, StorageShardRepository as _,
 };
 use obsr_db::testing::{TestDb, expire_build_job_lease};
 use obsr_filestore::{Volume, VolumeIdentity, VolumeOptions, layout::RepoLayout};
-use obsr_model::types::{BuildOutcome, MultibuildName, Prpa};
+use obsr_model::types::{BuildOutcome, JobId, MultibuildName, Prpa};
 use obsr_proto::capability::{CapabilityKeyring, CapabilitySigner, CapabilityToken};
 use obsr_proto::dataplane::{REPR_DIGEST, UPLOAD_CONTENT_TYPE, UPLOAD_OFFSET};
 use obsr_proto::worker::v1::{BinaryGrant, CapabilityClaims};
@@ -55,6 +58,8 @@ const PACKAGE: &str = "pkg";
 const REPO: &str = "standard";
 const ARCH: &str = "x86_64";
 const REPO_URL: &str = "/v1/repo/Test:Core/standard/x86_64";
+const REMOTE_PROJECT: &str = "Test:Remote";
+const REMOTE_REPO_URL: &str = "/v1/repo/Test:Remote/standard/x86_64";
 const SRC: &str = "0123456789abcdef0123456789abcdef";
 const VERIFY: &str = "fedcba9876543210fedcba9876543210";
 const SERVICE: &str = "fixture-service";
@@ -116,27 +121,47 @@ impl Fixture {
                 )
                 .await?;
         }
-        let project = PgProjects.create(&mut tx, &PROJECT.parse()?).await?;
-        PgProjects
-            .replace_meta(
+        let remote = PgStorageShards
+            .register_shard(
                 &mut tx,
-                project.id,
-                &ProjectMetaSpec {
-                    children: ProjectMetaChildren {
-                        repositories: vec![RepositorySpec {
-                            name: REPO.parse()?,
-                            rebuild: None,
-                            block: None,
-                            linked_build: None,
-                            paths: vec![],
-                            architectures: vec![ARCH.parse()?],
-                        }],
-                        ..Default::default()
-                    },
-                    ..Default::default()
+                NewStorageShard {
+                    kind: PgShardKind::Repo,
+                    name: "remote",
+                    internal_url: "http://repo-remote.test",
+                    external_url: "https://gateway.test/repos/remote",
+                    default: ShardDefault::Keep,
                 },
             )
             .await?;
+        PgStorageShards
+            .replace_rules(
+                &mut tx,
+                PgShardKind::Repo,
+                &[ShardRule {
+                    matcher: ShardMatcher::Prefix(REMOTE_PROJECT),
+                    shard_id: remote.id,
+                }],
+            )
+            .await?;
+        let project = PgProjects.create(&mut tx, &PROJECT.parse()?).await?;
+        let remote_project = PgProjects.create(&mut tx, &REMOTE_PROJECT.parse()?).await?;
+        let spec = ProjectMetaSpec {
+            children: ProjectMetaChildren {
+                repositories: vec![RepositorySpec {
+                    name: REPO.parse()?,
+                    rebuild: None,
+                    block: None,
+                    linked_build: None,
+                    paths: vec![],
+                    architectures: vec![ARCH.parse()?],
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for id in [project.id, remote_project.id] {
+            PgProjects.replace_meta(&mut tx, id, &spec).await?;
+        }
         PgPackages
             .create(&mut tx, project.id, &PACKAGE.parse()?)
             .await?;
@@ -193,6 +218,11 @@ impl Fixture {
     }
 
     async fn schedule(&self) -> anyhow::Result<JobLease> {
+        self.schedule_with_meta(&format!("{VERIFY}  {PACKAGE}\n{SRC}  dependency\n"))
+            .await
+    }
+
+    async fn schedule_with_meta(&self, meta: &str) -> anyhow::Result<JobLease> {
         let db = self.db();
         let arch = &self.target.arch;
         let leadership = LeaderElector::new(db)
@@ -212,8 +242,8 @@ impl Fixture {
                     package_name: &self.package,
                     job_name: "repostore-fixture",
                     srcmd5: &SRC.parse()?,
-                    meta: "",
-                    meta_md5: &obsr_db::build::meta::meta_md5(""),
+                    meta,
+                    meta_md5: &meta_md5(meta),
                     verifymd5: Some(&VERIFY.parse()?),
                     rev: None,
                     versrel: "1-1",
@@ -245,6 +275,16 @@ impl Fixture {
             .lease;
         assert_eq!(lease.job.id, id);
         Ok(lease)
+    }
+
+    async fn make_legacy(&self, job: JobId) -> anyhow::Result<()> {
+        let result =
+            sqlx::query("UPDATE build_jobs SET meta = NULL, meta_md5 = NULL WHERE id = $1")
+                .bind(job.get())
+                .execute(self.db().pool())
+                .await?;
+        assert_eq!(result.rows_affected(), 1);
+        Ok(())
     }
 
     async fn state(&self, lease: JobLease) -> anyhow::Result<BuildJobState> {
@@ -421,6 +461,19 @@ fn file(name: &str, body: &[u8]) -> CommitFile {
         md5: hex(&Md5::digest(body)).parse().expect("MD5"),
         sha256: hex(&Sha256::digest(body)).parse().expect("SHA-256"),
     }
+}
+
+fn large_meta(srcmd5: &str, dependency: &str) -> String {
+    use std::fmt::Write as _;
+
+    const DEPENDENCY_BYTES: usize = 70 * 1024;
+    let mut meta = String::with_capacity(DEPENDENCY_BYTES + srcmd5.len() + PACKAGE.len() + 3);
+    writeln!(meta, "{srcmd5}  {PACKAGE}").expect("append metadata header");
+    let line = format!("{SRC}  dependency/{dependency}\n");
+    for _ in 0..DEPENDENCY_BYTES / line.len() {
+        meta.push_str(&line);
+    }
+    meta
 }
 
 async fn send(
@@ -928,8 +981,19 @@ async fn failed_retry_and_generated_requirements_preserve_the_successful_binary(
 async fn import_recovers_after_each_durable_boundary() -> anyhow::Result<()> {
     use importer::CrashPoint::{PackageExchanged, PgCommitted, Prepared};
     let fixture = Fixture::start().await?;
-    for point in [Prepared, PgCommitted, PackageExchanged] {
-        let lease = fixture.schedule().await?;
+    let (id, arch, pkg) = (
+        fixture.target.repository_id,
+        &fixture.target.arch,
+        &fixture.package,
+    );
+    let last = RepoLayout::meta(id, arch, pkg)?;
+    let success = RepoLayout::success_meta(id, arch, pkg)?;
+    for (i, point) in [Prepared, PgCommitted, PackageExchanged]
+        .into_iter()
+        .enumerate()
+    {
+        let meta = large_meta(VERIFY, &format!("version-{i}"));
+        let lease = fixture.schedule_with_meta(&meta).await?;
         let files = fixture.stage_rpm(lease, RPM_1).await;
         assert_eq!(
             settlement(fixture.commit(lease, BuildOutcome::Succeeded, files).await).await,
@@ -945,6 +1009,7 @@ async fn import_recovers_after_each_durable_boundary() -> anyhow::Result<()> {
         let full = PgBinaries.list_full(&mut conn, &fixture.target).await?;
         assert_eq!(full.len(), 1);
         assert_eq!(full[0].binary.file.job_id, lease.job.id);
+        drop(conn);
         let marker = RepoLayout::package_job(
             fixture.target.repository_id,
             &fixture.target.arch,
@@ -968,6 +1033,12 @@ async fn import_recovers_after_each_durable_boundary() -> anyhow::Result<()> {
         .await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(bytes(response).await, RPM_1);
+        for path in [&last, &success] {
+            assert_eq!(
+                std::fs::read_to_string(fixture.dir.path().join(path.as_str()))?,
+                meta
+            );
+        }
     }
     fixture.close().await;
     Ok(())

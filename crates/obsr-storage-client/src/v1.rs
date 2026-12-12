@@ -6,8 +6,8 @@ use std::str::FromStr;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use obsr_model::types::{
-    BuildOutcome, FileName, LeaseId, Login, Md5, PackageName, ProjectName, Rev, Sha256, SrcMd5,
-    VRev,
+    BuildOutcome, FileName, LeaseId, Login, Md5, MultibuildName, PackageName, ProjectName, Rev,
+    Sha256, SrcMd5, VRev,
 };
 use obsr_proto::dataplane::MAX_RESULT_NAME_BYTES;
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,38 @@ pub(crate) const MAX_COMMIT_RESPONSE_BYTES: usize = br#"{"status":"mismatch","mi
 
 /// Current `:full` index generation on a solver cache response.
 pub const OBSR_FULL_GENERATION: &str = "obsr-full-generation";
+
+/// Selects the package build metadata to read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildMetaKind {
+    /// Metadata from the latest imported build that wrote metadata.
+    #[default]
+    Last,
+    /// Metadata from the latest successful build.
+    Success,
+}
+
+/// Maximum number of packages in a single wipe request.
+pub const MAX_WIPE_PACKAGES: usize = 1000;
+
+/// Maximum JSON body size for a wipe request.
+pub const MAX_WIPE_JSON_BYTES: usize = 512 * 1024;
+
+/// Packages whose build results should be removed from the target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WipeRequest {
+    /// Package names, including individual multibuild flavors.
+    pub packages: Vec<MultibuildName>,
+}
+
+/// The target state after a wipe request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WipeResponse {
+    /// Current `:full` index generation, unchanged if no binaries were removed.
+    pub generation: u64,
+}
 
 /// Selects an archived package logfile.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

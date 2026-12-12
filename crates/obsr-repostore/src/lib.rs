@@ -12,6 +12,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 mod upload;
+mod wipe;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -111,6 +112,7 @@ impl Repostore {
             .without_v07_checks()
             .merge(upload::routes())
             .merge(download::routes())
+            .merge(wipe::routes())
             .merge(worker.clone());
         if !self.external_prefix.is_empty() {
             router = router.nest(&self.external_prefix, worker);

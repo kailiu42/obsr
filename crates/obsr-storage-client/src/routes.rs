@@ -7,7 +7,7 @@ use obsr_proto::dataplane::{InvalidResultName, validate_result_name};
 use thiserror::Error;
 use url::Url;
 
-use crate::v1::LogSelect;
+use crate::v1::{BuildMetaKind, LogSelect};
 
 /// Service shard identity.
 pub const SHARD_PATH: &str = "/v1/shard";
@@ -33,6 +33,10 @@ pub const REPO_BINARY_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}/{
 pub const REPOSITORY_BINARY_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_repository/{name}";
 /// Service-facing solver cache for a build target.
 pub const FULL_SOLV_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_full.solv";
+/// Service-facing last or successful build metadata for a package.
+pub const BUILD_META_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_meta/{package}";
+/// Service-facing removal of package build results from a target.
+pub const WIPE_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_wipe";
 /// Service-facing archived package logfile.
 pub const PACKAGE_LOG_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}/_log";
 /// Service-facing logfile staged by a committed job attempt.
@@ -304,6 +308,37 @@ pub fn repository_binary_url(
 /// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
 pub fn full_solv_url(base: &Url, target: &Prpa) -> Result<Url, RouteError> {
     repo_url(base, target, ["_full.solv"])
+}
+
+/// Builds the service URL for the selected package build metadata.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn build_meta_url(
+    base: &Url,
+    target: &Prpa,
+    package: &MultibuildName,
+    kind: BuildMetaKind,
+) -> Result<Url, RouteError> {
+    let mut url = repo_url(base, target, ["_meta", package.as_str()])?;
+    url.query_pairs_mut().append_pair(
+        "kind",
+        match kind {
+            BuildMetaKind::Last => "last",
+            BuildMetaKind::Success => "success",
+        },
+    );
+    Ok(url)
+}
+
+/// Builds the service URL for wiping package build results on a target.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn wipe_url(base: &Url, target: &Prpa) -> Result<Url, RouteError> {
+    repo_url(base, target, ["_wipe"])
 }
 
 /// Builds the service URL for the selected archived package logfile.

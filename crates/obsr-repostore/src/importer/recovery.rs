@@ -36,27 +36,35 @@ pub(super) async fn recover(state: &RepostoreState) -> Result<()> {
     sweep_incoming(state, SystemTime::now()).await
 }
 
-async fn repair_target(state: &RepostoreState, target: &Target) -> Result<()> {
+pub(crate) async fn repair_target(state: &RepostoreState, target: &Target) -> Result<()> {
     if let Some(pending) = pending_repair(state, target).await? {
         repair(state, target, pending).await?;
     }
     Ok(())
 }
 
+pub(super) struct Pending {
+    imports: Vec<Journal>,
+    wipe: Option<VolumePath>,
+}
+
 /// Checks for repair work under the import lock, without blocking view readers.
 pub(super) async fn pending_repair(
     state: &RepostoreState,
     target: &Target,
-) -> Result<Option<Vec<Journal>>> {
+) -> Result<Option<Pending>> {
     let pending = journals(state, target).await?;
-    Ok((!pending.is_empty() || state.is_unsettled(target)).then_some(pending))
+    Ok(
+        (!pending.imports.is_empty() || pending.wipe.is_some() || state.is_unsettled(target))
+            .then_some(pending),
+    )
 }
 
 /// Repairs pending journals and clears the marker. The caller holds the import lock.
 pub(super) async fn repair(
     state: &RepostoreState,
     target: &Target,
-    pending: Vec<Journal>,
+    pending: Pending,
 ) -> Result<()> {
     let lock = state.view_lock(target);
     let _guard = lock.write().await;
@@ -70,26 +78,30 @@ pub(crate) async fn replay_target(state: &RepostoreState, target: &Target) -> Re
     replay(state, target, journals(state, target).await?).await
 }
 
-async fn journals(state: &RepostoreState, target: &Target) -> Result<Vec<Journal>> {
+async fn journals(state: &RepostoreState, target: &Target) -> Result<Pending> {
     let tmp = RepoLayout::tmp(target.repository_id, &target.arch)?;
-    directories(&state.volume, &tmp)
-        .await?
-        .into_iter()
-        .map(|entry| {
-            let (job, attempt) = entry
-                .name
-                .split_once('.')
-                .context("invalid import journal directory")?;
-            Ok(Journal {
-                path: tmp.join(&entry.name)?,
-                job: job_attempt(job, attempt)?,
-            })
-        })
-        .collect()
+    let mut imports = Vec::new();
+    let mut wipe = None;
+    for entry in directories(&state.volume, &tmp).await? {
+        let path = tmp.join(&entry.name)?;
+        if entry.name == crate::wipe::DIRECTORY {
+            wipe = Some(path);
+            continue;
+        }
+        let (job, attempt) = entry
+            .name
+            .split_once('.')
+            .context("invalid import journal directory")?;
+        imports.push(Journal {
+            path,
+            job: job_attempt(job, attempt)?,
+        });
+    }
+    Ok(Pending { imports, wipe })
 }
 
-async fn replay(state: &RepostoreState, target: &Target, pending: Vec<Journal>) -> Result<()> {
-    for journal in pending {
+async fn replay(state: &RepostoreState, target: &Target, pending: Pending) -> Result<()> {
+    for journal in pending.imports {
         let Some(publish) = journal.read(&state.volume).await? else {
             state.volume.remove_tree(&journal.path).await?;
             continue;
@@ -118,6 +130,9 @@ async fn replay(state: &RepostoreState, target: &Target, pending: Vec<Journal>) 
             // sealed input here: the same attempt may be reclaimed.
             state.volume.remove_tree(&journal.path).await?;
         }
+    }
+    if let Some(path) = pending.wipe {
+        crate::wipe::replay(state, target, &path).await?;
     }
     Ok(())
 }

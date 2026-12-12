@@ -6,10 +6,11 @@ use obsr_db::build::binaries::BinaryFile;
 use obsr_db::build::jobs::{BuildImport, JobAttempt};
 use obsr_db::build::meta::{
     BuildMeta, BuildMetaContents, BuildMetaRepository as _, INLINE_META_LIMIT, PgBuildMeta,
+    meta_md5,
 };
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{ObjectReader, StoreError, Volume, VolumePath};
-use obsr_model::types::{BuildOutcome, MultibuildName, SrcMd5};
+use obsr_model::types::{BuildOutcome, Md5, MultibuildName, SrcMd5};
 use serde::{Deserialize, Serialize};
 use sqlx::PgTransaction;
 use time::OffsetDateTime;
@@ -93,13 +94,14 @@ impl Journal {
         &self,
         state: &RepostoreState,
         tx: &mut PgTransaction<'_>,
-        import: &BuildImport,
+        import: &mut BuildImport,
     ) -> Result<Prepared> {
         let volume = &state.volume;
         let target = &import.target;
         let id = target.repository_id;
         let arch = &target.arch;
         let package = &import.package_name;
+        let job_meta = import.meta.take().zip(import.meta_md5.take());
         let names = extract::flattened(import)?;
         let archive = match &import.outcome {
             BuildOutcome::Succeeded => Archive::Success,
@@ -138,7 +140,7 @@ impl Journal {
             0
         };
         let meta = self
-            .metadata(volume, import, names.get(META).copied(), failures)
+            .metadata(volume, import, job_meta, names.get(META).copied(), failures)
             .await?;
         let view = self.path.join(VIEW)?;
         let existing = RepoLayout::package(id, arch, package)?;
@@ -196,10 +198,31 @@ impl Journal {
         &self,
         volume: &Volume,
         import: &BuildImport,
+        job_meta: Option<(String, Md5)>,
         name: Option<&str>,
         consecutive_failures: u32,
     ) -> Result<BuildMeta> {
-        let (srcmd5, meta_md5, contents, is_fake) = if let Some(name) = name {
+        if import.outcome == BuildOutcome::Succeeded && name.is_none() {
+            return Err(InvalidResult("successful build is missing meta").into());
+        }
+        let job_meta =
+            job_meta.filter(|_| name.is_some() || import.outcome != BuildOutcome::Failed);
+        let (srcmd5, digest, contents, is_fake) = if let Some((text, digest)) = job_meta {
+            let srcmd5 = source_checksum(text.as_bytes())
+                .map_err(|_| InvalidResult("job metadata has no valid source checksum"))?;
+            if let Some(name) = name {
+                self.check_worker_meta(volume, name, &srcmd5).await?;
+            }
+            let contents = if text.len() <= INLINE_META_LIMIT {
+                BuildMetaContents::Inline(text)
+            } else {
+                write(volume, &self.path.join(META)?, text.as_bytes()).await?;
+                BuildMetaContents::OnVolume {
+                    size: text.len() as u64,
+                }
+            };
+            (srcmd5, digest, contents, false)
+        } else if let Some(name) = name {
             let path = extract::sealed_file(self.job, name)?;
             let object = volume
                 .open_object(&path)
@@ -214,51 +237,72 @@ impl Journal {
                     return Err(InvalidResult("build metadata contains a NUL byte").into());
                 }
                 let srcmd5 = source_checksum(text.as_bytes())?;
-                let md5 = extract::lower_hex(&Md5Digest::digest(text.as_bytes())).try_into()?;
-                (srcmd5, md5, BuildMetaContents::Inline(text), false)
+                (
+                    srcmd5,
+                    meta_md5(&text),
+                    BuildMetaContents::Inline(text),
+                    false,
+                )
             } else {
-                drop(object);
+                let srcmd5 = source_checksum(&read_prefix(object, META_PREFIX).await?)?;
                 let stage = self.path.join(META)?;
                 volume
                     .link_replace(&path, &stage)
                     .await
                     .map_err(extract::checked_file)?;
                 let object = volume.open_object(&stage).await?;
-                let srcmd5 = source_checksum(&read_prefix(object, META_PREFIX).await?)?;
-                let info = volume.digest_object(&stage).await?;
+                let size = object.len();
                 (
                     srcmd5,
-                    extract::lower_hex(&info.md5).try_into()?,
-                    BuildMetaContents::OnVolume { size: info.size },
+                    meta_md5_object(object).await?,
+                    BuildMetaContents::OnVolume { size },
                     false,
                 )
             }
         } else {
-            if import.outcome == BuildOutcome::Succeeded {
-                return Err(InvalidResult("successful build is missing meta").into());
-            }
             let verification = import.verifymd5.as_ref().unwrap_or(&import.srcmd5);
             let text = format!(
                 "{verification}  {}\nfake to detect source changes...  fake\n",
                 import.package_name,
             );
-            let md5 = extract::lower_hex(&Md5Digest::digest(text.as_bytes())).try_into()?;
             (
                 verification.clone(),
-                md5,
+                meta_md5(&text),
                 BuildMetaContents::Inline(text),
                 true,
             )
         };
         Ok(BuildMeta {
             srcmd5,
-            meta_md5,
+            meta_md5: digest,
             is_fake,
             contents,
             job_id: self.job.id,
             job_attempt: self.job.attempt,
             consecutive_failures,
         })
+    }
+
+    async fn check_worker_meta(&self, volume: &Volume, name: &str, srcmd5: &SrcMd5) -> Result<()> {
+        let path = extract::sealed_file(self.job, name)?;
+        let object = volume
+            .open_object(&path)
+            .await
+            .map_err(extract::checked_file)?;
+        let reason = match source_checksum(&read_prefix(object, META_PREFIX).await?) {
+            Ok(worker_srcmd5) if &worker_srcmd5 == srcmd5 => return Ok(()),
+            Ok(_) => "source_checksum_mismatch",
+            Err(_) => "invalid_source_checksum",
+        };
+        tracing::warn!(
+            job = %self.job.id,
+            attempt = %self.job.attempt,
+            reason,
+            "worker metadata differs from job metadata"
+        );
+        metrics::counter!("obsr_repostore_worker_meta_mismatch_total", "reason" => reason)
+            .increment(1);
+        Ok(())
     }
 
     async fn record(&self, volume: &Volume, publish: &Publish) -> Result<()> {
@@ -316,12 +360,17 @@ impl Journal {
                     }
                 }
                 let meta = RepoLayout::meta(id, arch, package)?;
-                if external_meta {
-                    // The referenced bytes were durable in the journal before
-                    // PG commit; replace the public path only after settlement.
-                    volume.link_replace(&self.path.join(META)?, &meta).await?;
-                } else {
-                    volume.remove_file(&meta).await?;
+                let success_meta = matches!(archive, Archive::Success)
+                    .then(|| RepoLayout::success_meta(id, arch, package))
+                    .transpose()?;
+                let staged = external_meta.then(|| self.path.join(META)).transpose()?;
+                for path in std::iter::once(meta).chain(success_meta) {
+                    if let Some(staged) = &staged {
+                        // The referenced bytes were durable before settlement.
+                        volume.link_replace(staged, &path).await?;
+                    } else {
+                        volume.remove_file(&path).await?;
+                    }
                 }
             }
         }
@@ -408,7 +457,8 @@ fn source_checksum(prefix: &[u8]) -> Result<SrcMd5> {
         .ok_or_else(|| InvalidResult("build metadata has no valid source checksum").into())
 }
 
-async fn write(volume: &Volume, path: &VolumePath, data: &[u8]) -> Result<()> {
+/// Durably replaces a journal file before database settlement.
+pub(crate) async fn write(volume: &Volume, path: &VolumePath, data: &[u8]) -> Result<()> {
     let mut writer = volume.writer().await?;
     writer.write_chunk(data).await?;
     writer.commit_replace(path).await?;
@@ -429,7 +479,8 @@ async fn read_small(volume: &Volume, path: &VolumePath) -> Result<Option<Vec<u8>
     Ok(Some(read_prefix(reader, len).await?))
 }
 
-async fn read_prefix(reader: ObjectReader, len: u64) -> Result<Vec<u8>> {
+/// Reads at most `len` bytes from the start of an immutable object.
+pub(crate) async fn read_prefix(reader: ObjectReader, len: u64) -> Result<Vec<u8>> {
     let len = len.min(reader.len());
     let mut out = Vec::with_capacity(usize::try_from(len)?);
     let mut chunks = reader.range(0, len).await?;
@@ -441,6 +492,23 @@ async fn read_prefix(reader: ObjectReader, len: u64) -> Result<Vec<u8>> {
         "short read of immutable build result"
     );
     Ok(out)
+}
+
+async fn meta_md5_object(reader: ObjectReader) -> Result<Md5> {
+    let mut remaining = reader.len();
+    let mut chunks = reader.range(0, remaining).await?;
+    let mut digest = Md5Digest::new();
+    while let Some(chunk) = chunks.try_next().await? {
+        remaining -= chunk.len() as u64;
+        let bytes = if remaining == 0 {
+            chunk.strip_suffix(b"\n").unwrap_or(&chunk)
+        } else {
+            &chunk
+        };
+        digest.update(bytes);
+    }
+    ensure!(remaining == 0, "short read of immutable build result");
+    Ok(extract::lower_hex(&digest.finalize()).try_into()?)
 }
 
 async fn retry_log(
