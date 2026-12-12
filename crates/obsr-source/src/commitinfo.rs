@@ -170,7 +170,7 @@ pub(crate) async fn config(text: Option<String>) -> Result<BuildConfig, ApiError
     .map_err(storage_error)
 }
 
-/// Computes commit metadata before taking the package's database row lock.
+/// Computes commit metadata from local blobs without acquiring a database connection.
 pub(crate) async fn probe(
     state: &SrcstoreState,
     package: &PackageName,

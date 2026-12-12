@@ -115,7 +115,7 @@ async fn commit_history_matches_upstream_golden() {
             );
         }
     }
-    fixture.pg.close().await;
+    fixture.close().await;
 }
 
 #[tokio::test]
@@ -174,17 +174,18 @@ async fn autocommit_seeds_each_revision_from_its_own_recipe() {
         ],
         "the final commit must increment the matching version in the autocommitted revision",
     );
-    fixture.pg.close().await;
+    fixture.close().await;
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     pg: TestDb,
     app: Router,
+    pub(crate) state: SrcstoreState,
     _root: tempfile::TempDir,
 }
 
 impl Fixture {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         let pg = TestDb::start().await;
         let db = pg.db();
         let shard = |kind| NewStorageShard {
@@ -223,12 +224,17 @@ impl Fixture {
         .with_ungated_spec_recipes();
         Self {
             pg,
-            app: router(state),
+            app: router(state.clone()),
+            state,
             _root: root,
         }
     }
 
-    async fn project(&self, name: &str, prjconf: Option<&str>) -> Project {
+    pub(crate) async fn close(self) {
+        self.pg.close().await;
+    }
+
+    pub(crate) async fn project(&self, name: &str, prjconf: Option<&str>) -> Project {
         let mut tx = self
             .pg
             .db()
@@ -259,7 +265,7 @@ impl Fixture {
         project
     }
 
-    async fn package(&self, project: &Project, name: &PackageName) -> Package {
+    pub(crate) async fn package(&self, project: &Project, name: &PackageName) -> Package {
         let mut tx = self
             .pg
             .db()
@@ -323,7 +329,7 @@ impl Fixture {
         }
     }
 
-    async fn upload(
+    pub(crate) async fn upload(
         &self,
         project: &Project,
         package: &Package,
@@ -346,7 +352,7 @@ impl Fixture {
         }
     }
 
-    async fn commit(
+    pub(crate) async fn commit(
         &self,
         project: &Project,
         package: &Package,
