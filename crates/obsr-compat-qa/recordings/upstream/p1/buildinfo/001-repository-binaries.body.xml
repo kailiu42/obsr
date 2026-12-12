@@ -1,0 +1,9 @@
+<binarylist>
+  <binary filename="compat-alt-a-1-1.noarch.rpm" size="6294" mtime="1797081692"/>
+  <binary filename="compat-alt-b-1-1.noarch.rpm" size="6295" mtime="1797081693"/>
+  <binary filename="compat-devel-1-1.noarch.rpm" size="6307" mtime="1797081692"/>
+  <binary filename="compat-filesystem-1-1.noarch.rpm" size="6285" mtime="1797081690"/>
+  <binary filename="compat-libc-1-1.noarch.rpm" size="6247" mtime="1797081691"/>
+  <binary filename="compat-rpm-tools-1-1.noarch.rpm" size="6283" mtime="1797081691"/>
+  <binary filename="compat-shell-1-1.noarch.rpm" size="6259" mtime="1797081691"/>
+</binarylist>

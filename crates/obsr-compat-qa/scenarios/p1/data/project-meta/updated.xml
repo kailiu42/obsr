@@ -1,0 +1,19 @@
+<project name="home:alice:compat-project-meta">
+  <title>Project metadata fixture</title>
+  <description>Updated metadata.</description>
+  <person userid="alice" role="maintainer"/>
+  <person userid="bob" role="bugowner"/>
+  <build>
+    <disable/>
+  </build>
+  <publish>
+    <disable repository="derived"/>
+  </publish>
+  <repository name="standard">
+    <arch>x86_64</arch>
+  </repository>
+  <repository name="derived">
+    <path project="home:alice:compat-project-meta" repository="standard"/>
+    <arch>x86_64</arch>
+  </repository>
+</project>

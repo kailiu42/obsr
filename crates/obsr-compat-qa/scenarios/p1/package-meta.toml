@@ -1,0 +1,75 @@
+id = "p1/package-meta"
+description = "Create, update and read current and historical package metadata"
+tags = ["p1", "source"]
+
+[[setup]]
+kind = "http"
+name = "reset-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-package-meta?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-package-meta/_meta", body_file = "data/package-meta/project.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "create-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-package-meta/demo/_meta?comment=create%20package", body_file = "data/package-meta/initial.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-initial-meta"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-package-meta/demo/_meta" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "update-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-package-meta/demo/_meta?comment=update%20package", body_file = "data/package-meta/updated.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-updated-meta"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-package-meta/demo/_meta" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "meta-history"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-package-meta/demo/_history?meta=1" }
+expect = { status = 200, schema = "compat/source-metadata-history.rng" }
+body = { kind = "xml", mask = ["/revisionlist/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "read-old-meta"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-package-meta/demo/_meta?rev=1" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[teardown]]
+kind = "http"
+name = "delete-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-package-meta?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

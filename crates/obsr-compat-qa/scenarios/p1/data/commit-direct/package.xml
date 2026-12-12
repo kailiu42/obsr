@@ -1,0 +1,4 @@
+<package name="demo" project="home:alice:compat-commit-direct">
+  <title>Direct source commits</title>
+  <description/>
+</package>

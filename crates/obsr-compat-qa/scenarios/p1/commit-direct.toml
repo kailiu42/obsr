@@ -1,0 +1,108 @@
+id = "p1/commit-direct"
+description = "Commit files directly, delete a file, and read it by revision number and source checksum"
+tags = ["p1", "source"]
+
+[[setup]]
+kind = "http"
+name = "reset-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-commit-direct?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-commit-direct/_meta", body_file = "data/commit-direct/project.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-commit-direct/demo/_meta", body_file = "data/commit-direct/package.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "commit-spec"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-commit-direct/demo/demo.spec?comment=add%20spec", body_file = "data/commit-direct/demo.spec", headers = { "Content-Type" = "application/octet-stream" } }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "commit-file"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-commit-direct/demo/notes.txt?comment=add%20notes", body_file = "data/commit-direct/notes.txt", headers = { "Content-Type" = "application/octet-stream" } }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/revision/time"] }
+capture = { notes_srcmd5 = "/revision/srcmd5" }
+
+[[steps]]
+kind = "http"
+name = "list-files"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-commit-direct/demo" }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+
+[[steps]]
+kind = "http"
+name = "download-file"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-commit-direct/demo/notes.txt" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "delete-file"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-commit-direct/demo/notes.txt?comment=remove%20notes" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "list-after-delete"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-commit-direct/demo" }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+
+[[steps]]
+kind = "http"
+name = "source-history"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-commit-direct/demo/_history" }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/revisionlist/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "download-by-revision"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-commit-direct/demo/notes.txt?rev=2" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "download-by-srcmd5"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-commit-direct/demo/notes.txt?rev={{notes_srcmd5}}" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[teardown]]
+kind = "http"
+name = "delete-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-commit-direct?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

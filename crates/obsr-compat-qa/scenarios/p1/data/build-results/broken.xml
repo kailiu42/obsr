@@ -1,0 +1,4 @@
+<package name="broken" project="home:alice:compat-build-results">
+  <title>Broken recipe</title>
+  <description>The recipe has no Name tag.</description>
+</package>

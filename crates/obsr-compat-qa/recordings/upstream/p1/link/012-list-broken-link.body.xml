@@ -1,0 +1,5 @@
+<directory name="linked" rev="2" vrev="2" srcmd5="a1d54797986f233cecaaa63ec24f5fd4">
+  <linkinfo project="home:alice:compat-link" package="target" baserev="ea252f346b28ab423bc6c16403528291" error="home:alice:compat-link/target: package 'target' does not exist"/>
+  <entry name="_link" md5="1db46125f26777fc47bb8266769106a1" size="67" mtime="1797081720"/>
+  <entry name="shared.txt" md5="2ab3e75d6c7e01ef73fa9b59bfe5db5a" size="56" mtime="1797081722"/>
+</directory>

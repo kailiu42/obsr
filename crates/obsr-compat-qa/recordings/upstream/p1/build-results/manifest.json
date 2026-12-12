@@ -1,0 +1,131 @@
+{
+  "format": 2,
+  "scenario": "p1/build-results",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:49c4494a3e49c2cc08f0c1903da81a7cae27ed706848af02b06a363f2a3687d2",
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "results",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-results/_result",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "289323f77d150e8c6c379005480a1a07",
+      "size": 683,
+      "retained": true
+    },
+    {
+      "name": "filter-package",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-results/_result?package=unresolvable",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "c72b9f5578848dbd02f4dffee9a099c4",
+      "size": 334,
+      "retained": true
+    },
+    {
+      "name": "filter-repository",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-results/_result?repository=standard",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "289323f77d150e8c6c379005480a1a07",
+      "size": 683,
+      "retained": true
+    },
+    {
+      "name": "filter-arch",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-results/_result?arch=aarch64",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "13f0f7f76ee90d1ee1be96eaa99c5f6e",
+      "size": 55,
+      "retained": true
+    },
+    {
+      "name": "filter-lastbuild",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-results/_result?repository=standard&arch=x86_64&lastbuild=1",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "8b1f407e4214ce27bc7d00b7335f0ffd",
+      "size": 460,
+      "retained": true
+    },
+    {
+      "name": "filter-multibuild",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-results/_result?package=unresolvable&multibuild=1",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "3e66d2f55a8cfd295735b1efc3cf07a6",
+      "size": 466,
+      "retained": true
+    },
+    {
+      "name": "build-history",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-results/standard/x86_64/unresolvable/_history",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "93d087eec2be2b78a3d901d6223b2e29",
+      "size": 16,
+      "retained": true
+    },
+    {
+      "name": "binary-list",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-results/standard/x86_64/unresolvable",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "8eb718509c80e9852f72aaf6f9d92342",
+      "size": 14,
+      "retained": true
+    }
+  ]
+}

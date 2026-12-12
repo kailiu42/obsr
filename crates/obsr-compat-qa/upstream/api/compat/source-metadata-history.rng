@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Local wire variant of revisionlist.rng for _meta and _config histories.
+     Neither has a package version or vrev. Pinned OBS serializes those
+     placeholders as empty values; OBSR omits them. -->
+<element name="revisionlist" xmlns="http://relaxng.org/ns/structure/1.0"
+         datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+  <zeroOrMore>
+    <element name="revision">
+      <attribute name="rev"><data type="nonNegativeInteger"/></attribute>
+      <optional><attribute name="vrev"><value/></attribute></optional>
+      <element name="srcmd5"><text/></element>
+      <optional><element name="version"><empty/></element></optional>
+      <element name="time"><data type="nonNegativeInteger"/></element>
+      <element name="user"><text/></element>
+      <optional><element name="comment"><text/></element></optional>
+      <optional><element name="requestid"><data type="nonNegativeInteger"/></element></optional>
+    </element>
+  </zeroOrMore>
+</element>

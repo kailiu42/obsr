@@ -1,0 +1,13 @@
+Type: spec
+Preinstall: compat-filesystem
+VMinstall: compat-libc
+Runscripts: compat-filesystem
+Required: compat-shell
+Support: compat-rpm-tools
+Prefer: compat-alt-b
+Ignore: compat-devel:compat-ignored
+Substitute: compat-sdk compat-devel
+Release: <CI_CNT>.<B_CNT>
+Macros:
+%compat_enable_sdk 1
+:Macros

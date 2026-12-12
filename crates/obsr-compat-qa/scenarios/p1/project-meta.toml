@@ -1,0 +1,67 @@
+id = "p1/project-meta"
+description = "Create project metadata as its owner, then change repositories, flags and roles"
+tags = ["p1", "source"]
+
+[[setup]]
+kind = "http"
+name = "reset-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-project-meta?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-project-meta/_meta?comment=create%20project", body_file = "data/project-meta/initial.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-auto-maintainer"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:compat-project-meta/_meta" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "update-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-project-meta/_meta?comment=update%20project", body_file = "data/project-meta/updated.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-updated-meta"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-project-meta/_meta" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "list-empty-project"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-project-meta" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "meta-history"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-project-meta/_project/_history?meta=1" }
+expect = { status = 200, schema = "compat/source-metadata-history.rng" }
+body = { kind = "xml", mask = ["/revisionlist/revision/time"] }
+
+[[teardown]]
+kind = "http"
+name = "delete-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-project-meta?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

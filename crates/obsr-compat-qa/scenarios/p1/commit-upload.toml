@@ -1,0 +1,107 @@
+id = "p1/commit-upload"
+description = "Stage files with rev=upload, commit the stage, and discard a subsequent stage"
+tags = ["p1", "source"]
+
+[[setup]]
+kind = "http"
+name = "reset-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-commit-upload?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-commit-upload/_meta", body_file = "data/commit-upload/project.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-commit-upload/demo/_meta", body_file = "data/commit-upload/package.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "upload-file"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-commit-upload/demo/payload.txt?rev=upload", body_file = "data/commit-upload/published.txt", headers = { "Content-Type" = "application/octet-stream" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "list-uploaded-files"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:compat-commit-upload/demo?rev=upload" }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+
+[[steps]]
+kind = "http"
+name = "list-empty-head"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-commit-upload/demo?rev=latest" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "commit-upload"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:compat-commit-upload/demo?cmd=commit&comment=publish%20upload" }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "list-committed-files"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-commit-upload/demo?rev=latest" }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+
+[[steps]]
+kind = "http"
+name = "stage-replacement"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-commit-upload/demo/payload.txt?rev=upload", body_file = "data/commit-upload/discarded.txt", headers = { "Content-Type" = "application/octet-stream" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "discard-upload"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:compat-commit-upload/demo?cmd=deleteuploadrev" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "list-after-discard"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:compat-commit-upload/demo?rev=upload" }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+
+[[steps]]
+kind = "http"
+name = "download-after-discard"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-commit-upload/demo/payload.txt?rev=latest" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[teardown]]
+kind = "http"
+name = "delete-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-commit-upload?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

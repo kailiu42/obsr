@@ -1,0 +1,183 @@
+{
+  "format": 2,
+  "scenario": "p1/breaking",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:49c4494a3e49c2cc08f0c1903da81a7cae27ed706848af02b06a363f2a3687d2",
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "basic",
+      "method": "GET",
+      "path": "/source",
+      "identity": "alice-basic",
+      "request_md5": "f27d1cd1a145ad87071e173ca4ecfebe",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "9d6b5fd1bcb73c1537eecd4a052e5e77",
+      "size": 81,
+      "retained": true
+    },
+    {
+      "name": "register",
+      "method": "POST",
+      "path": "/person?cmd=register",
+      "identity": "anonymous",
+      "request_md5": "7afeb11c3d5273ebb12a1ba7f791bed9",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "cc993155b6596907cb6b4e9b75658cdf",
+      "size": 181,
+      "retained": true
+    },
+    {
+      "name": "create",
+      "method": "PUT",
+      "path": "/person/compat-disposable",
+      "identity": "admin",
+      "request_md5": "41928d7e78ae20c897d673a560a012b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "profile",
+      "method": "PUT",
+      "path": "/person/compat-disposable",
+      "identity": "admin",
+      "request_md5": "b9b34fcb6117c8031baba1a715a5b9b2",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "group",
+      "method": "PUT",
+      "path": "/group/compat-members",
+      "identity": "admin",
+      "request_md5": "ea7f99098b26bebe8f4d6dd895892b9b",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "add_user",
+      "method": "POST",
+      "path": "/group/compat-members?cmd=add_user&userid=bob",
+      "identity": "admin",
+      "request_md5": "f27d1cd1a145ad87071e173ca4ecfebe",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "remove_user",
+      "method": "POST",
+      "path": "/group/compat-members?cmd=remove_user&userid=bob",
+      "identity": "admin",
+      "request_md5": "f27d1cd1a145ad87071e173ca4ecfebe",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "drop-group",
+      "method": "DELETE",
+      "path": "/group/compat-members",
+      "identity": "admin",
+      "request_md5": "f27d1cd1a145ad87071e173ca4ecfebe",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "lock",
+      "method": "POST",
+      "path": "/person/compat-disposable?cmd=lock",
+      "identity": "admin",
+      "request_md5": "f27d1cd1a145ad87071e173ca4ecfebe",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "delete",
+      "method": "POST",
+      "path": "/person/compat-disposable?cmd=delete",
+      "identity": "admin",
+      "request_md5": "f27d1cd1a145ad87071e173ca4ecfebe",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "workers",
+      "method": "GET",
+      "path": "/status/workerstatus",
+      "identity": "admin",
+      "request_md5": "f27d1cd1a145ad87071e173ca4ecfebe",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "401650f30511f12373f47da42ec9c27b",
+      "size": 1187,
+      "retained": true
+    },
+    {
+      "name": "configuration",
+      "method": "GET",
+      "path": "/configuration",
+      "identity": "admin",
+      "request_md5": "f27d1cd1a145ad87071e173ca4ecfebe",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "e2be6948f0504cbd50d7ab0d605aca5e",
+      "size": 2209,
+      "retained": true
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+<project name="home:alice:compat-base">
+  <title>Compatibility binary pool</title>
+  <description>Locally imported synthetic RPMs.</description>
+  <publish>
+    <disable/>
+  </publish>
+  <repository name="standard">
+    <arch>x86_64</arch>
+  </repository>
+</project>

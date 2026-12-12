@@ -20,7 +20,11 @@ local network](https://docs.docker.com/engine/network/port-publishing/).
 
 Only `127.0.0.1:3000` is published. MariaDB, memcached, and the frontend's
 mail preview port are not published. `Admin` / `opensuse` is the upstream
-development seed, not a credential to use on other targets.
+development seed, not a credential to use on other targets. After backend
+readiness, the oracle seeds `alice` and `bob` with the same disposable password
+and the public names and emails from the kind realm. The disposable MariaDB uses
+`READ COMMITTED` so that project cleanup sees log entries committed by the
+background job while the project is being deleted.
 
 From the repository root:
 

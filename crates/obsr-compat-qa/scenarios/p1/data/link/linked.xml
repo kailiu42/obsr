@@ -1,0 +1,4 @@
+<package name="linked" project="home:alice:compat-link">
+  <title>Link with local files</title>
+  <description/>
+</package>

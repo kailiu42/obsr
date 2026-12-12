@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Pinned OBS emits linkinfo before entry (BSXML.pm $dir); OBSR's
+     directory.xsd check separately requires entry before linkinfo. -->
+<grammar xmlns="http://relaxng.org/ns/structure/1.0"
+         datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+  <start>
+    <element name="directory">
+      <attribute name="name"><text/></attribute>
+      <attribute name="rev"><text/></attribute>
+      <attribute name="vrev"><text/></attribute>
+      <attribute name="srcmd5"><ref name="md5"/></attribute>
+      <element name="linkinfo">
+        <attribute name="project"><text/></attribute>
+        <attribute name="package"><text/></attribute>
+        <attribute name="baserev"><ref name="md5"/></attribute>
+        <choice>
+          <attribute name="error"><text/></attribute>
+          <group>
+            <attribute name="srcmd5"><ref name="md5"/></attribute>
+            <attribute name="lsrcmd5"><ref name="md5"/></attribute>
+            <optional><attribute name="xsrcmd5"><ref name="md5"/></attribute></optional>
+          </group>
+        </choice>
+      </element>
+      <oneOrMore>
+        <element name="entry">
+          <attribute name="name"><text/></attribute>
+          <attribute name="md5"><ref name="md5"/></attribute>
+          <attribute name="size"><data type="nonNegativeInteger"/></attribute>
+          <attribute name="mtime"><data type="nonNegativeInteger"/></attribute>
+        </element>
+      </oneOrMore>
+    </element>
+  </start>
+  <define name="md5">
+    <data type="string"><param name="pattern">[0-9a-f]{32}</param></data>
+  </define>
+</grammar>

@@ -1,2 +1,317 @@
-# No approved differences. Each [[differences]] entry requires a scenario ID,
-# step name, exact selector, reason, and ref to the decision authorizing it.
+[[differences]]
+scenario = "p1/breaking"
+step = "basic"
+kind = "status"
+left = 200
+right = 401
+reason = "Bearer replaces Basic authentication"
+ref = "B1"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "register"
+kind = "status"
+left = 400
+right = 403
+reason = "Registration belongs to the IdP"
+ref = "B2"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "create"
+kind = "status"
+left = 200
+right = 403
+reason = "Registration belongs to the IdP"
+ref = "B2"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "profile"
+kind = "status"
+left = 200
+right = 403
+reason = "Profile fields belong to the IdP"
+ref = "B3"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "group"
+kind = "status"
+left = 200
+right = 403
+reason = "Group membership belongs to the IdP"
+ref = "B4"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "add_user"
+kind = "status"
+left = 200
+right = 403
+reason = "Group membership belongs to the IdP"
+ref = "B4"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "remove_user"
+kind = "status"
+left = 200
+right = 403
+reason = "Group membership belongs to the IdP"
+ref = "B4"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "drop-group"
+kind = "status"
+left = 200
+right = 403
+reason = "Group membership belongs to the IdP"
+ref = "B4"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "lock"
+kind = "status"
+left = 200
+right = 403
+reason = "Account state belongs to the IdP"
+ref = "B5"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "delete"
+kind = "status"
+left = 200
+right = 403
+reason = "Account state belongs to the IdP"
+ref = "B5"
+
+[[breaking]]
+id = "B1"
+title = "Bearer replaces Basic authentication"
+ref = "RFC-0001 §18"
+covered_by = ["p1/breaking/basic"]
+
+[[breaking]]
+id = "B2"
+title = "Registration belongs to the IdP"
+ref = "RFC-0001 §18"
+covered_by = ["p1/breaking/register", "p1/breaking/create"]
+
+[[breaking]]
+id = "B3"
+title = "Profile fields belong to the IdP"
+ref = "RFC-0001 §18"
+covered_by = ["p1/breaking/profile"]
+
+[[breaking]]
+id = "B4"
+title = "Group membership belongs to the IdP"
+ref = "RFC-0001 §18"
+covered_by = ["p1/breaking/group", "p1/breaking/add_user", "p1/breaking/remove_user", "p1/breaking/drop-group"]
+
+[[breaking]]
+id = "B5"
+title = "Account state belongs to the IdP"
+ref = "RFC-0001 §18"
+covered_by = ["p1/breaking/lock", "p1/breaking/delete"]
+
+[[breaking]]
+id = "B6"
+title = "Internal backend protocols"
+ref = "RFC-0001 §18"
+untestable = "Internal daemon protocols have no shared HTTP contract."
+
+[[breaking]]
+id = "B7"
+title = "Worker endpoint addresses"
+ref = "RFC-0001 §18"
+covered_by = ["p1/breaking/workers"]
+
+[[breaking]]
+id = "B8"
+title = "Read-only authentication configuration"
+ref = "RFC-0001 §18"
+covered_by = ["p1/breaking/configuration"]
+
+[[breaking]]
+id = "B9"
+title = "Interconnect authentication"
+ref = "RFC-0001 §18"
+untestable = "The isolated P1 oracle has no remote interconnect peer (P3)."
+
+[[breaking]]
+id = "B10"
+title = "Web UI URLs and AJAX"
+ref = "RFC-0001 §18"
+untestable = "Browser routes and legacy AJAX are not XML API endpoints."
+
+[[differences]]
+scenario = "p1/breaking"
+step = "configuration"
+selector = "/configuration/registration"
+reason = "Managed by the IdP"
+ref = "B8"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "configuration"
+selector = "/configuration/change_password"
+reason = "Managed by the IdP"
+ref = "B8"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "register"
+selector = "/status/@code"
+reason = "Registration belongs to the IdP"
+ref = "B2"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "register"
+selector = "/status/summary"
+reason = "Registration belongs to the IdP"
+ref = "B2"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "create"
+selector = "/status/@code"
+reason = "Registration belongs to the IdP"
+ref = "B2"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "create"
+selector = "/status/summary"
+reason = "Registration belongs to the IdP"
+ref = "B2"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "profile"
+selector = "/status/@code"
+reason = "Profile fields belong to the IdP"
+ref = "B3"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "profile"
+selector = "/status/summary"
+reason = "Profile fields belong to the IdP"
+ref = "B3"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "group"
+selector = "/status/@code"
+reason = "Group membership belongs to the IdP"
+ref = "B4"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "group"
+selector = "/status/summary"
+reason = "Group membership belongs to the IdP"
+ref = "B4"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "add_user"
+selector = "/status/@code"
+reason = "Group membership belongs to the IdP"
+ref = "B4"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "add_user"
+selector = "/status/summary"
+reason = "Group membership belongs to the IdP"
+ref = "B4"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "remove_user"
+selector = "/status/@code"
+reason = "Group membership belongs to the IdP"
+ref = "B4"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "remove_user"
+selector = "/status/summary"
+reason = "Group membership belongs to the IdP"
+ref = "B4"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "drop-group"
+selector = "/status/@code"
+reason = "Group membership belongs to the IdP"
+ref = "B4"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "drop-group"
+selector = "/status/summary"
+reason = "Group membership belongs to the IdP"
+ref = "B4"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "lock"
+selector = "/status/@code"
+reason = "Account state belongs to the IdP"
+ref = "B5"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "lock"
+selector = "/status/summary"
+reason = "Account state belongs to the IdP"
+ref = "B5"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "delete"
+selector = "/status/@code"
+reason = "Account state belongs to the IdP"
+ref = "B5"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "delete"
+selector = "/status/summary"
+reason = "Account state belongs to the IdP"
+ref = "B5"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "workers"
+selector = "//idle/@uri"
+reason = "Worker connections are outbound only"
+ref = "B7"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "workers"
+selector = "//idle/@port"
+reason = "Worker connections are outbound only"
+ref = "B7"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "workers"
+selector = "//building/@uri"
+reason = "Worker connections are outbound only"
+ref = "B7"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "workers"
+selector = "//building/@port"
+reason = "Worker connections are outbound only"
+ref = "B7"

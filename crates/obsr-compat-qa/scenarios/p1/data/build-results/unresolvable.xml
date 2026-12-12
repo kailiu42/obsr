@@ -1,0 +1,4 @@
+<package name="unresolvable" project="home:alice:compat-build-results">
+  <title>Missing build dependency</title>
+  <description>Both the base package and its flavor require an absent dependency.</description>
+</package>

@@ -1,0 +1,9 @@
+<resultlist state="2bc9c9740c7a2ea6c6bae95f5981650b">
+  <result project="home:alice:compat-build-results" repository="standard" arch="x86_64" code="unpublished" state="unpublished">
+    <status package="broken" code="unknown"/>
+    <status package="disabled" code="unknown"/>
+    <status package="excluded" code="unknown"/>
+    <status package="unresolvable" code="unknown"/>
+    <status package="unresolvable:extra" code="unknown"/>
+  </result>
+</resultlist>

@@ -1,0 +1,23 @@
+<revisionlist>
+  <revision rev="1" vrev="1">
+    <srcmd5>f528d6ed66d455e0f126a59b1071eb79</srcmd5>
+    <version>1.2</version>
+    <time>1797081697</time>
+    <user>alice</user>
+    <comment>add spec</comment>
+  </revision>
+  <revision rev="2" vrev="2">
+    <srcmd5>9948817b50b155026ef2e42379fe14c3</srcmd5>
+    <version>1.2</version>
+    <time>1797081698</time>
+    <user>alice</user>
+    <comment>add notes</comment>
+  </revision>
+  <revision rev="3" vrev="3">
+    <srcmd5>f528d6ed66d455e0f126a59b1071eb79</srcmd5>
+    <version>1.2</version>
+    <time>1797081699</time>
+    <user>alice</user>
+    <comment>remove notes</comment>
+  </revision>
+</revisionlist>

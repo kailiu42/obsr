@@ -7,3 +7,18 @@ auth = "anonymous"
 auth = "basic"
 login = "Admin"
 password = "opensuse" # Disposable localhost oracle's upstream development seed.
+
+[identities.alice]
+auth = "basic"
+login = "alice"
+password = "opensuse"
+
+[identities.alice-basic]
+auth = "basic"
+login = "alice"
+password = "opensuse"
+
+[identities.bob]
+auth = "basic"
+login = "bob"
+password = "opensuse"

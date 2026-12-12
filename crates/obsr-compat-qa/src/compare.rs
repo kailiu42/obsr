@@ -1,76 +1,15 @@
 use std::fmt::{self, Write as _};
-use std::fs;
-use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use anyhow::Result;
 use similar::TextDiff;
 
 use crate::http::Response;
+use crate::known::{Known, Observed};
 use crate::report::{MaskHits, Status, StepReport};
 use crate::rewrite::Rewrites;
 use crate::scenario::{Body, Step};
 use crate::xml::{self, Normalized};
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Known {
-    #[serde(default)]
-    differences: Vec<Allowance>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Allowance {
-    scenario: String,
-    step: String,
-    selector: String,
-    reason: String,
-    #[serde(rename = "ref")]
-    reference: String,
-    #[serde(skip)]
-    used: bool,
-}
-
-impl Known {
-    pub(crate) fn load(root: &Path) -> Result<Self> {
-        let path = root.join("known-differences.toml");
-        let known: Self = toml::from_str(&fs::read_to_string(&path)?)
-            .with_context(|| format!("parse {}", path.display()))?;
-        for allowance in &known.differences {
-            xml::validate_selector(&allowance.selector)?;
-            ensure!(
-                !allowance.scenario.trim().is_empty()
-                    && !allowance.step.trim().is_empty()
-                    && !allowance.reason.trim().is_empty()
-                    && !allowance.reference.trim().is_empty(),
-                "known differences require scenario, step, reason and ref"
-            );
-        }
-        Ok(known)
-    }
-
-    pub(crate) fn stale<'a>(
-        &'a self,
-        scenarios: &'a [crate::scenario::Scenario],
-    ) -> impl Iterator<Item = String> + 'a {
-        self.differences
-            .iter()
-            .filter(move |allowance| {
-                !allowance.used
-                    && scenarios
-                        .iter()
-                        .any(|scenario| scenario.id == allowance.scenario)
-            })
-            .map(|allowance| {
-                format!(
-                    "stale known difference: {}/{} {} ({})",
-                    allowance.scenario, allowance.step, allowance.selector, allowance.reference
-                )
-            })
-    }
-}
 
 pub(crate) fn normalize(
     step: &Step,
@@ -96,22 +35,37 @@ pub(crate) fn compare(
         report
             .details
             .push(format!("HTTP status: {} != {}", left.status, right.status));
-        status = Status::Diff;
+        note_difference(
+            &mut status,
+            report,
+            known,
+            Observed::Status {
+                left: left.status,
+                right: right.status,
+            },
+        )?;
     }
     if left.media_type != right.media_type {
         report.details.push(format!(
             "media type: {:?} != {:?}",
             left.media_type, right.media_type
         ));
-        status = Status::Diff;
+        note_difference(
+            &mut status,
+            report,
+            known,
+            Observed::MediaType {
+                left: left.media_type.as_deref(),
+                right: right.media_type.as_deref(),
+            },
+        )?;
     }
     for header in &step.headers {
-        let header = header.to_ascii_lowercase();
-        if left.headers.get(&header) != right.headers.get(&header) {
+        if left.headers.get(header) != right.headers.get(header) {
             report
                 .details
                 .push(format!("different response header: {header}"));
-            status = Status::Diff;
+            note_difference(&mut status, report, known, Observed::Header(header))?;
         }
     }
     if let Some((left, right)) = xml {
@@ -123,34 +77,18 @@ pub(crate) fn compare(
             let diffs = left.diff(right);
             if diffs.iter().any(|diff| diff.checksum) {
                 status = Status::ChecksumMismatch;
-            } else if !diffs.is_empty() {
-                let mut unexpected = false;
-                for diff in &diffs {
-                    let mut matched = false;
-                    for allowance in &mut known.differences {
-                        if allowance.scenario == report.scenario
-                            && allowance.step == report.step
-                            && (left.matches(&allowance.selector, diff)?
-                                || right.matches(&allowance.selector, diff)?)
-                        {
-                            if !allowance.used {
-                                report.details.push(format!(
-                                    "expected difference {}: {} ({})",
-                                    allowance.selector, allowance.reason, allowance.reference
-                                ));
-                            }
-                            matched = true;
-                            allowance.used = true;
-                        }
-                    }
-                    unexpected |= !matched;
-                }
-                if status == Status::Pass || unexpected {
-                    status = if unexpected {
-                        Status::Diff
-                    } else {
-                        Status::ExpectedDiff
-                    };
+            } else {
+                for difference in &diffs {
+                    note_difference(
+                        &mut status,
+                        report,
+                        known,
+                        Observed::Xml {
+                            left,
+                            right,
+                            difference,
+                        },
+                    )?;
                 }
             }
             report.xml_differences = diffs;
@@ -177,6 +115,20 @@ pub(crate) fn compare(
         (_, Status::ChecksumMismatch) | (Status::Pass, _) => status,
         (existing, _) => existing,
     };
+    Ok(())
+}
+
+fn note_difference(
+    status: &mut Status,
+    report: &mut StepReport,
+    known: &mut Known,
+    difference: Observed<'_>,
+) -> Result<()> {
+    if !known.note_expected(report, difference)? {
+        *status = Status::Diff;
+    } else if *status == Status::Pass {
+        *status = Status::ExpectedDiff;
+    }
     Ok(())
 }
 
@@ -241,4 +193,170 @@ pub(crate) fn masks(
         }
     }
     missing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STATUS_ALLOWANCE: &str = "
+        [[differences]]
+        scenario = 'p1/breaking'
+        step = 'read'
+        kind = 'status'
+        left = 200
+        right = 401
+        reason = 'Basic authentication is not supported'
+        ref = 'RFC-0001'
+    ";
+
+    fn step() -> Step {
+        toml::from_str(
+            "
+            name = 'read'
+            kind = 'http'
+            identity = 'anonymous'
+            request = { method = 'GET', path = '/source' }
+            body = { kind = 'ignore' }
+            ",
+        )
+        .unwrap()
+    }
+
+    fn response(status: u16, media_type: &str) -> Response {
+        Response {
+            status,
+            media_type: Some(media_type.to_owned()),
+            headers: Default::default(),
+            md5: String::new(),
+            size: 0,
+            body: None,
+        }
+    }
+
+    fn compare_status(step: &Step, left: &Response, right: &Response, catalog: &str) -> Status {
+        let mut report = StepReport::new("p1/breaking", &step.name);
+        let mut known = Known::parse(catalog).unwrap();
+        let rewrites = Rewrites::default();
+        let lhs = normalize(step, left, &rewrites).unwrap();
+        let rhs = normalize(step, right, &rewrites).unwrap();
+        compare(
+            &mut report,
+            step,
+            left,
+            right,
+            lhs.as_ref().zip(rhs.as_ref()),
+            &mut known,
+        )
+        .unwrap();
+        report.status
+    }
+
+    #[test]
+    fn status_allowance_is_exact_and_directional() {
+        let step = step();
+        for (left, right, catalog, expected) in [
+            (200, 401, "", Status::Diff),
+            (200, 401, STATUS_ALLOWANCE, Status::ExpectedDiff),
+            (200, 403, STATUS_ALLOWANCE, Status::Diff),
+            (201, 401, STATUS_ALLOWANCE, Status::Diff),
+            (401, 200, STATUS_ALLOWANCE, Status::Diff),
+        ] {
+            let lhs = response(left, "text/plain");
+            let rhs = response(right, "text/plain");
+            assert_eq!(
+                compare_status(&step, &lhs, &rhs, catalog),
+                expected,
+                "{left} -> {right}; catalog: {catalog}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_xml_allowances_only_cover_their_own_differences() {
+        let mut step = step();
+        step.headers = vec!["x-origin".into(), "x-policy".into()];
+        let lhs = response(200, "text/plain");
+        let mut rhs = response(401, "application/xml");
+        rhs.headers.insert("x-origin".into(), vec!["target".into()]);
+        let catalog = format!(
+            "
+            {STATUS_ALLOWANCE}
+            [[differences]]
+            scenario = 'p1/breaking'
+            step = 'read'
+            kind = 'media-type'
+            left = 'text/plain'
+            right = 'application/xml'
+            reason = 'Different error representation'
+            ref = 'RFC-0001'
+
+            [[differences]]
+            scenario = 'p1/breaking'
+            step = 'read'
+            kind = 'header'
+            header = 'X-Origin'
+            reason = 'Identifies the implementation'
+            ref = 'RFC-0001'
+            "
+        );
+        assert_eq!(
+            compare_status(&step, &lhs, &rhs, STATUS_ALLOWANCE),
+            Status::Diff
+        );
+        assert_eq!(
+            compare_status(&step, &lhs, &rhs, &catalog),
+            Status::ExpectedDiff
+        );
+        rhs.media_type = Some("text/html".to_owned());
+        assert_eq!(compare_status(&step, &lhs, &rhs, &catalog), Status::Diff);
+        rhs.media_type = Some("application/xml".to_owned());
+        rhs.headers
+            .insert("x-policy".into(), vec!["changed".into()]);
+        assert_eq!(compare_status(&step, &lhs, &rhs, &catalog), Status::Diff);
+    }
+
+    #[test]
+    fn legacy_xml_allowance_works_but_cannot_excuse_hdrmd5() {
+        let mut step = step();
+        step.body = Body::Xml(xml::Options::default());
+        let mut lhs = response(200, "application/xml");
+        lhs.body = Some(b"<bdep hdrmd5='a' release='1'/>".to_vec());
+        let mut rhs = response(401, "application/xml");
+        rhs.body = Some(b"<bdep hdrmd5='a' release='2'/>".to_vec());
+        let catalog = format!(
+            "
+            {STATUS_ALLOWANCE}
+            [[differences]]
+            scenario = 'p1/breaking'
+            step = 'read'
+            selector = '/bdep/@release'
+            reason = 'Different package release'
+            ref = 'RFC-0001'
+
+            [[differences]]
+            scenario = 'p1/breaking'
+            step = 'read'
+            selector = '/bdep/@hdrmd5'
+            reason = 'Cannot excuse this checksum'
+            ref = 'RFC-0001'
+            "
+        );
+        assert_eq!(
+            compare_status(&step, &lhs, &rhs, &catalog),
+            Status::ExpectedDiff
+        );
+        rhs.body = Some(b"<bdep hdrmd5='b' release='2'/>".to_vec());
+        assert_eq!(
+            compare_status(&step, &lhs, &rhs, &catalog),
+            Status::ChecksumMismatch
+        );
+    }
+
+    #[test]
+    fn hdrmd5_mask_is_rejected() {
+        let options: xml::Options = toml::from_str("mask = ['/buildinfo/bdep/@hdrmd5']").unwrap();
+        let error = options.validate().unwrap_err();
+        assert!(error.to_string().contains("strict checksum"), "{error}");
+    }
 }

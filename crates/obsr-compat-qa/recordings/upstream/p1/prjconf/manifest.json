@@ -1,0 +1,79 @@
+{
+  "format": 2,
+  "scenario": "p1/prjconf",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:49c4494a3e49c2cc08f0c1903da81a7cae27ed706848af02b06a363f2a3687d2",
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "read-empty-config",
+      "method": "GET",
+      "path": "/source/home:alice:compat-prjconf/_config",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/plain",
+      "headers": {},
+      "md5": "d41d8cd98f00b204e9800998ecf8427e",
+      "size": 0,
+      "retained": true
+    },
+    {
+      "name": "write-config",
+      "method": "PUT",
+      "path": "/source/home:alice:compat-prjconf/_config?comment=set%20project%20config",
+      "identity": "alice",
+      "request_md5": "9ec4ff6d505959bdce78dee14e910915",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "d71e6aac46b1b77dc17ab45e467da358",
+      "size": 21,
+      "retained": true
+    },
+    {
+      "name": "read-config",
+      "method": "GET",
+      "path": "/source/home:alice:compat-prjconf/_config",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/plain",
+      "headers": {},
+      "md5": "dd9475875355333d68e2f7100a83dcc5",
+      "size": 96,
+      "retained": true
+    },
+    {
+      "name": "config-history",
+      "method": "GET",
+      "path": "/source/home:alice:compat-prjconf/_project/_history",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "52be61000b0d2c1924e986aeb3ed0a3a",
+      "size": 245,
+      "retained": true
+    }
+  ]
+}

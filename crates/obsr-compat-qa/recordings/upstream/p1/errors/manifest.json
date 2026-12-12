@@ -1,0 +1,183 @@
+{
+  "format": 2,
+  "scenario": "p1/errors",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:49c4494a3e49c2cc08f0c1903da81a7cae27ed706848af02b06a363f2a3687d2",
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "anonymous",
+      "method": "GET",
+      "path": "/source/home:alice:compat-errors",
+      "identity": "anonymous",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 401,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "057317a26df5f7abc0a09fb84d8ff2bc",
+      "size": 95,
+      "retained": true
+    },
+    {
+      "name": "unknown-project",
+      "method": "GET",
+      "path": "/source/home:alice:compat-errors:missing",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "48c600040807663080c59ab4fc3190a1",
+      "size": 115,
+      "retained": true
+    },
+    {
+      "name": "unknown-package",
+      "method": "GET",
+      "path": "/source/home:alice:compat-errors/missing",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "73db600de2c754f8ceb603d18d6024b6",
+      "size": 115,
+      "retained": true
+    },
+    {
+      "name": "unknown-file",
+      "method": "GET",
+      "path": "/source/home:alice:compat-errors/demo/missing.txt",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 404,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "90aec3b3411fbdbc4f4312851cd522ba",
+      "size": 128,
+      "retained": true
+    },
+    {
+      "name": "invalid-xml",
+      "method": "PUT",
+      "path": "/source/home:alice:compat-errors/demo/_meta",
+      "identity": "alice",
+      "request_md5": "1194de1bb7b2a1e81c7581151d3bb2bd",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "e4513a93640788060e2471aa897396e7",
+      "size": 148,
+      "retained": true
+    },
+    {
+      "name": "project-name-mismatch",
+      "method": "PUT",
+      "path": "/source/home:alice:compat-errors/_meta",
+      "identity": "alice",
+      "request_md5": "ef688815dfe574ce5c752208dd616a45",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "6af96bdb1ecebd17363adca21bd63742",
+      "size": 133,
+      "retained": true
+    },
+    {
+      "name": "package-name-mismatch",
+      "method": "PUT",
+      "path": "/source/home:alice:compat-errors/demo/_meta",
+      "identity": "alice",
+      "request_md5": "0f88cd6607e6f7f84d9454925749a8f9",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8df39b8c856ccf9c72ab253af659da22",
+      "size": 133,
+      "retained": true
+    },
+    {
+      "name": "invalid-parameter",
+      "method": "GET",
+      "path": "/source/home:alice:compat-errors?view=not-a-view",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "b7e3bdc6cb557e2942ca38e7b5501b0f",
+      "size": 117,
+      "retained": true
+    },
+    {
+      "name": "unknown-command",
+      "method": "POST",
+      "path": "/source/home:alice:compat-errors?cmd=not-a-command",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "401969ee0c50dfd9f866716dea3b41e9",
+      "size": 79,
+      "retained": true
+    },
+    {
+      "name": "forbidden-meta",
+      "method": "PUT",
+      "path": "/source/home:alice:compat-errors/demo/_meta",
+      "identity": "bob",
+      "request_md5": "27f87ada5108b1e75b5e9fa471d80b4f",
+      "status": 403,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "67c6577dea50a1bef0c3c3c25041f84b",
+      "size": 123,
+      "retained": true
+    },
+    {
+      "name": "forbidden-upload",
+      "method": "PUT",
+      "path": "/source/home:alice:compat-errors/demo/forbidden.txt",
+      "identity": "bob",
+      "request_md5": "46dbc223263d218e4921add8b54f0d84",
+      "status": 403,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "3a927c40c0d1d9907da8b9cd4a770fb6",
+      "size": 159,
+      "retained": true
+    },
+    {
+      "name": "forbidden-delete",
+      "method": "DELETE",
+      "path": "/source/home:alice:compat-errors/demo",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 403,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "77a1a3615e4e41fcf799221f5c18d541",
+      "size": 149,
+      "retained": true
+    }
+  ]
+}

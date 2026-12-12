@@ -1,0 +1,7 @@
+<project name="home:alice:compat-project-meta">
+  <title>Project metadata fixture</title>
+  <description>Initial metadata.</description>
+  <repository name="standard">
+    <arch>x86_64</arch>
+  </repository>
+</project>

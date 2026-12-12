@@ -1,0 +1,183 @@
+{
+  "format": 2,
+  "scenario": "p1/link",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:49c4494a3e49c2cc08f0c1903da81a7cae27ed706848af02b06a363f2a3687d2",
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "commit-target-base",
+      "method": "PUT",
+      "path": "/source/home:alice:compat-link/target/target-only.txt?comment=target%20base",
+      "identity": "alice",
+      "request_md5": "8c5e94d704ad92e741b04bdccd7205f4",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "dc6e4b0a72d894a14bb4a8941a01f7eb",
+      "size": 216,
+      "retained": true
+    },
+    {
+      "name": "commit-link",
+      "method": "PUT",
+      "path": "/source/home:alice:compat-link/linked/_link?comment=link%20target",
+      "identity": "alice",
+      "request_md5": "885f4326f19b20d126e0ddc10a1fd271",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "3e915bd592e237cc49281ee5fb0c3ebe",
+      "size": 216,
+      "retained": true
+    },
+    {
+      "name": "list-unexpanded",
+      "method": "GET",
+      "path": "/source/home:alice:compat-link/linked",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "91504c7fac7b407a2fa21b7aae0d7f29",
+      "size": 425,
+      "retained": true
+    },
+    {
+      "name": "advance-target",
+      "method": "PUT",
+      "path": "/source/home:alice:compat-link/target/target-only.txt?comment=advance%20target",
+      "identity": "alice",
+      "request_md5": "28cd1a6d134286ce06a59bfe6b7839d4",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "a5ff6885537fec0b8b1cb38aed5ad728",
+      "size": 219,
+      "retained": true
+    },
+    {
+      "name": "list-expanded",
+      "method": "GET",
+      "path": "/source/home:alice:compat-link/linked?expand=1",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "98446f8f6a23c5e646f66fbc14e1ccca",
+      "size": 520,
+      "retained": true
+    },
+    {
+      "name": "list-base",
+      "method": "GET",
+      "path": "/source/home:alice:compat-link/linked?expand=1&linkrev=base",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "ac2683a15b8db38cc89d71b311a02620",
+      "size": 520,
+      "retained": true
+    },
+    {
+      "name": "commit-overlay",
+      "method": "PUT",
+      "path": "/source/home:alice:compat-link/linked/shared.txt?comment=override%20shared%20file",
+      "identity": "alice",
+      "request_md5": "44b3f9d869becea8be2ced61ba92170e",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "1c0d745dada38386bf11f158267dfd65",
+      "size": 225,
+      "retained": true
+    },
+    {
+      "name": "list-overlay",
+      "method": "GET",
+      "path": "/source/home:alice:compat-link/linked?expand=1",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "3d1a4835f1a352dfcb670ae3af9d3630",
+      "size": 520,
+      "retained": true
+    },
+    {
+      "name": "download-overridden-file",
+      "method": "GET",
+      "path": "/source/home:alice:compat-link/linked/shared.txt?expand=1",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "2ab3e75d6c7e01ef73fa9b59bfe5db5a",
+      "size": 56,
+      "retained": true
+    },
+    {
+      "name": "link-history",
+      "method": "GET",
+      "path": "/source/home:alice:compat-link/linked/_history",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "c5e030eccdbcb998fcb4a919b079fae3",
+      "size": 470,
+      "retained": true
+    },
+    {
+      "name": "delete-target",
+      "method": "DELETE",
+      "path": "/source/home:alice:compat-link/target?force=1",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "list-broken-link",
+      "method": "GET",
+      "path": "/source/home:alice:compat-link/linked",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "c2f45f90bddd9b41f8ab4a800df02022",
+      "size": 465,
+      "retained": true
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+<package name="excluded" project="home:alice:compat-build-results">
+  <title>Excluded build architecture</title>
+  <description>The recipe does not support x86_64.</description>
+</package>

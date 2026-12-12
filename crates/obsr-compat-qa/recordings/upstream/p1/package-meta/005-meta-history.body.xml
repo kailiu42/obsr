@@ -1,0 +1,16 @@
+<revisionlist>
+  <revision rev="1" vrev="">
+    <srcmd5>6f160d00acf4d06c786374c99bc9695c</srcmd5>
+    <version></version>
+    <time>1797081726</time>
+    <user>alice</user>
+    <comment>create package</comment>
+  </revision>
+  <revision rev="2" vrev="">
+    <srcmd5>f8efd36fc9a9d1ccfe129583c0dca215</srcmd5>
+    <version></version>
+    <time>1797081727</time>
+    <user>alice</user>
+    <comment>update package</comment>
+  </revision>
+</revisionlist>

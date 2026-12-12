@@ -1,0 +1,14 @@
+<buildinfo project="home:alice:compat-buildinfo" repository="standard">
+  <arch>x86_64</arch>
+  <debuginfo>0</debuginfo>
+  <subpack>resolved</subpack>
+  <subpack>resolved-tools</subpack>
+  <bdep name="compat-filesystem" preinstall="1" runscripts="1" notmeta="1" version="1" release="1" arch="noarch" hdrmd5="8a5ae04416e29428b25366bfacc5434d" project="home:alice:compat-base" repository="standard"/>
+  <bdep name="compat-libc" vminstall="1" notmeta="1" version="1" release="1" arch="noarch" hdrmd5="12df78e8a97849a6514b72f1ff51d242" project="home:alice:compat-base" repository="standard"/>
+  <bdep name="compat-devel" version="1" release="1" arch="noarch" hdrmd5="410029656186b88e8e0f67f6d2d2f6c3" project="home:alice:compat-base" repository="standard"/>
+  <bdep name="compat-shell" version="1" release="1" arch="noarch" hdrmd5="deb884e4b3e54bf95e2f91fbec3a0adb" project="home:alice:compat-base" repository="standard"/>
+  <bdep name="compat-alt-b" version="1" release="1" arch="noarch" hdrmd5="4e1fc057a7b658cf5ba7cd2bcb640a2f" project="home:alice:compat-base" repository="standard"/>
+  <bdep name="compat-rpm-tools" notmeta="1" version="1" release="1" arch="noarch" hdrmd5="222706e0b2819e4d70d59875c66d0499" project="home:alice:compat-base" repository="standard"/>
+  <path project="home:alice:compat-buildinfo" repository="standard"/>
+  <path project="home:alice:compat-base" repository="standard"/>
+</buildinfo>

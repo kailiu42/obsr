@@ -1,0 +1,10 @@
+<resultlist state="37afbde6ce384d367cf1f71423acbaba">
+  <result project="home:alice:compat-build-results" repository="standard" arch="x86_64" code="unpublished" state="unpublished">
+    <status package="unresolvable" code="unresolvable">
+      <details>nothing provides compat-absent</details>
+    </status>
+    <status package="unresolvable:extra" code="unresolvable">
+      <details>nothing provides compat-absent</details>
+    </status>
+  </result>
+</resultlist>

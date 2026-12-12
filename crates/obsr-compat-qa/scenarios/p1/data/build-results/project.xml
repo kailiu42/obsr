@@ -1,0 +1,10 @@
+<project name="home:alice:compat-build-results">
+  <title>Compatibility build results</title>
+  <description>Build status fixtures with no dependency repository.</description>
+  <publish>
+    <disable/>
+  </publish>
+  <repository name="standard">
+    <arch>x86_64</arch>
+  </repository>
+</project>
