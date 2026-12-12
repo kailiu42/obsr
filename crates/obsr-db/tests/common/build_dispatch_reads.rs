@@ -522,6 +522,8 @@ async fn create_job(fixture: &Fixture, tx: &mut PgTransaction<'_>, package: &str
                 package_name: &package.parse().expect("valid package"),
                 job_name: &format!("{package}-job"),
                 srcmd5: &SRCMD5.parse().expect("valid source hash"),
+                meta: "",
+                meta_md5: &obsr_db::build::meta::meta_md5(""),
                 verifymd5: None,
                 rev: None,
                 versrel: "1-1",
