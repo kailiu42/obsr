@@ -1,4 +1,6 @@
 mod meta;
+#[path = "../tests/signing.rs"]
+mod signing;
 mod wipe;
 
 use std::num::NonZeroU32;
@@ -225,6 +227,15 @@ impl Fixture {
     }
 
     async fn schedule_with_meta(&self, meta: &str) -> anyhow::Result<JobLease> {
+        self.schedule_job(meta, false, "<buildinfo/>").await
+    }
+
+    async fn schedule_job(
+        &self,
+        meta: &str,
+        sign: bool,
+        buildinfo: &str,
+    ) -> anyhow::Result<JobLease> {
         let db = self.db();
         let arch = &self.target.arch;
         let leadership = LeaderElector::new(db)
@@ -251,9 +262,9 @@ impl Fixture {
                     versrel: "1-1",
                     bcnt: 1,
                     reason: None,
-                    buildinfo: "<buildinfo/>",
+                    buildinfo,
                     constraints: None,
-                    sign: false,
+                    sign,
                     dispatch_score: 0.0,
                 },
             )

@@ -8,6 +8,10 @@
 mod download;
 mod full;
 mod importer;
+#[cfg(not(feature = "testing"))]
+mod signing;
+#[cfg(feature = "testing")]
+pub mod signing;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -25,6 +29,7 @@ use obsr_db::pool::Db;
 use obsr_db::wakeup::{PgWakeupBus, Subscription as _, Topic, Wakeup, WakeupBus as _};
 use obsr_filestore::Volume;
 use obsr_storage_client::server::auth::CallerAuthenticator;
+use obsr_storage_client::sign::SignClient;
 use obsr_storage_client::{ShardDescription, ShardEndpoint, ShardKind};
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
@@ -118,6 +123,19 @@ impl Repostore {
             router = router.nest(&self.external_prefix, worker);
         }
         router.with_state(self.state.clone())
+    }
+
+    /// Signs sealed results for this shard until shutdown, draining active claims before exit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the process cannot identify itself as the lease owner.
+    pub async fn run_signing(
+        &self,
+        client: &SignClient,
+        shutdown: &CancellationToken,
+    ) -> Result<()> {
+        signing::run(self, client, shutdown).await
     }
 
     /// Processes queued imports until shutdown, finishing in-flight work before returning.
