@@ -1,0 +1,48 @@
+#grid {
+  display: grid;
+  min-block-size: 100vh;
+  min-block-size: 100dvh;
+  grid-template:
+    "top-navigation" var(--top-navigation-size)
+    "content" 1fr
+    "bottom-navigation" var(--bottom-navigation-size)
+    / minmax(0, 1fr);
+}
+
+#top-navigation-area {
+  grid-area: top-navigation;
+}
+
+#content-area {
+  grid-area: content;
+  display: flex;
+  flex-direction: column;
+}
+
+#bottom-navigation-area {
+  grid-area: bottom-navigation;
+}
+
+#left-navigation-area {
+  display: none;
+}
+
+@include media-breakpoint-up(xl) {
+  #grid {
+    grid-template:
+      "top-navigation top-navigation" var(--top-navigation-size)
+      "left-navigation content" 1fr
+      / auto minmax(0, 1fr);
+    // Continue the rail background past its sticky controls on long pages.
+    background: var(--navbar-themed-bg);
+  }
+
+  #left-navigation-area {
+    grid-area: left-navigation;
+    display: flex;
+  }
+
+  #bottom-navigation-area {
+    display: none;
+  }
+}
