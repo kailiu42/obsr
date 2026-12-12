@@ -1,3 +1,4 @@
+use std::os::unix::fs::PermissionsExt as _;
 use std::{fs, path::Path, time::Duration};
 
 use obsr_config::{
@@ -41,6 +42,7 @@ fn load_signer(yaml: &str, vars: &[(&str, &str)]) -> Result<SignerSettings, Conf
     let dir = tempdir().expect("temporary signer config directory");
     let key = dir.path().join("kek");
     fs::write(&key, "test-kek").expect("write test KEK");
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).expect("set test KEK permissions");
     let backend = format!("{{type: envelope, kek_file: '{}'}}", key.display());
     load::<SignerConfig>(&options(dir.path(), yaml, &backend, vars)).map(|config| config.signer)
 }

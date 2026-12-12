@@ -24,7 +24,7 @@ use serde::de::DeserializeOwned;
 pub use error::{ConfigError, ConfigIssue, ConfigSource};
 pub use loader::{EnvSource, FileSource, LoadOptions, SecretFiles, load};
 pub use schema::schema;
-pub use secret::Secret;
+pub use secret::{PrivateFileSecret, Secret};
 pub use validate::{Validate, ValidationIssues, check};
 
 /// Deployment role, also used as the basename of its configuration file.

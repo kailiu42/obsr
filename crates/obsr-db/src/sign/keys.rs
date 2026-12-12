@@ -36,6 +36,33 @@ pub struct PublicSigningKey {
     pub retired_at: Option<OffsetDateTime>,
 }
 
+/// Outcome of initializing the global signing key without rotating it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GlobalKeyInstall {
+    /// The supplied key and envelope were inserted in this transaction.
+    Installed(PublicSigningKey),
+    /// An active key already existed; the supplied material was not stored.
+    Existing(PublicSigningKey),
+}
+
+impl GlobalKeyInstall {
+    /// Borrows the active key in either case.
+    #[must_use]
+    pub fn key(&self) -> &PublicSigningKey {
+        match self {
+            Self::Installed(key) | Self::Existing(key) => key,
+        }
+    }
+
+    /// Takes ownership of the active key in either case.
+    #[must_use]
+    pub fn into_key(self) -> PublicSigningKey {
+        match self {
+            Self::Installed(key) | Self::Existing(key) => key,
+        }
+    }
+}
+
 /// Public key material supplied when registering a signing key.
 #[derive(Debug, Clone, Copy)]
 pub struct NewSigningKey<'data> {
@@ -127,6 +154,28 @@ impl From<sqlx::Error> for SigningKeyError {
 ///
 /// Roll back a write transaction if a repository operation fails.
 pub trait SigningKeyRepository: Sync {
+    /// Finds the unretired global key, even if expired, ignoring all project keys.
+    /// For readiness, use [`Self::load_secret`] with its ID to check the KEK ID.
+    fn active_global_key(
+        &self,
+        conn: &mut PgConnection,
+    ) -> impl Future<Output = Result<Option<PublicSigningKey>, SigningKeyError>> + Send;
+
+    /// Installs a global key only if none exists, serialized with global rotations.
+    ///
+    /// For `key generate --global --if-missing`, first call [`Self::active_global_key`].
+    /// On a miss, generate and wrap the RSA 4096 key **before** opening the transaction.
+    /// Discard the candidate if another initializer won.
+    ///
+    /// Use READ COMMITTED so the read after locking sees the winner. A stronger
+    /// isolation level can instead yield an active-key conflict or serialization error.
+    fn install_global_key_if_missing(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        key: &NewSigningKey<'_>,
+        secret: &WrappedSecret,
+    ) -> impl Future<Output = Result<GlobalKeyInstall, SigningKeyError>> + Send;
+
     /// Finds the nearest active key on the live project or its ancestors, or the global key.
     fn resolve(
         &self,
@@ -172,6 +221,35 @@ pub trait SigningKeyRepository: Sync {
 pub struct PgSigningKeys;
 
 impl SigningKeyRepository for PgSigningKeys {
+    async fn active_global_key(
+        &self,
+        conn: &mut PgConnection,
+    ) -> Result<Option<PublicSigningKey>, SigningKeyError> {
+        Ok(sqlx::query_as!(
+            PublicSigningKey,
+            "SELECT id, project_id, fingerprint, algorithm, key_size, user_id, public_key,
+                    ssl_certificate, created_at, expires_at, retired_at
+             FROM signing_keys WHERE project_id IS NULL AND retired_at IS NULL",
+        )
+        .fetch_optional(conn)
+        .await?)
+    }
+
+    async fn install_global_key_if_missing(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        key: &NewSigningKey<'_>,
+        secret: &WrappedSecret,
+    ) -> Result<GlobalKeyInstall, SigningKeyError> {
+        lock_global_key(tx).await?;
+        if let Some(existing) = self.active_global_key(tx).await? {
+            return Ok(GlobalKeyInstall::Existing(existing));
+        }
+        insert_key(tx, None, key, secret)
+            .await
+            .map(GlobalKeyInstall::Installed)
+    }
+
     async fn resolve(
         &self,
         conn: &mut PgConnection,
@@ -232,7 +310,7 @@ impl SigningKeyRepository for PgSigningKeys {
             .await?
             .ok_or(SigningKeyError::ProjectNotFound)?;
         } else {
-            advisory::xact_lock(tx, "signing-key", "global").await?;
+            lock_global_key(tx).await?;
         }
 
         sqlx::query!(
@@ -246,33 +324,7 @@ impl SigningKeyRepository for PgSigningKeys {
         )
         .execute(&mut **tx)
         .await?;
-        let public = sqlx::query_as!(
-            PublicSigningKey,
-            "INSERT INTO signing_keys
-                 (project_id, fingerprint, algorithm, key_size, user_id, public_key, ssl_certificate, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             RETURNING id, project_id, fingerprint, algorithm, key_size, user_id, public_key,
-                       ssl_certificate, created_at, expires_at, retired_at",
-            project_id,
-            key.fingerprint,
-            key.algorithm,
-            key.key_size,
-            key.user_id,
-            key.public_key,
-            key.ssl_certificate,
-            key.expires_at,
-        )
-        .fetch_one(&mut **tx)
-        .await?;
-        sqlx::query!(
-            "INSERT INTO signing_key_secrets (key_id, kek_id, envelope) VALUES ($1, $2, $3)",
-            public.id,
-            secret.kek_id(),
-            secret.envelope(),
-        )
-        .execute(&mut **tx)
-        .await?;
-        Ok(public)
+        insert_key(tx, project_id, key, secret).await
     }
 
     async fn extend(
@@ -309,5 +361,60 @@ impl SigningKeyRepository for PgSigningKeys {
         )
         .fetch_optional(conn)
         .await?)
+    }
+}
+
+async fn lock_global_key(tx: &mut PgTransaction<'_>) -> Result<(), SigningKeyError> {
+    advisory::xact_lock(tx, "signing-key", "global").await?;
+    Ok(())
+}
+
+async fn insert_key(
+    tx: &mut PgTransaction<'_>,
+    project_id: Option<i64>,
+    key: &NewSigningKey<'_>,
+    secret: &WrappedSecret,
+) -> Result<PublicSigningKey, SigningKeyError> {
+    let public = sqlx::query_as!(
+        PublicSigningKey,
+        "INSERT INTO signing_keys
+                 (project_id, fingerprint, algorithm, key_size, user_id, public_key, ssl_certificate, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             RETURNING id, project_id, fingerprint, algorithm, key_size, user_id, public_key,
+                       ssl_certificate, created_at, expires_at, retired_at",
+        project_id,
+        key.fingerprint,
+        key.algorithm,
+        key.key_size,
+        key.user_id,
+        key.public_key,
+        key.ssl_certificate,
+        key.expires_at,
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    sqlx::query!(
+        "INSERT INTO signing_key_secrets (key_id, kek_id, envelope) VALUES ($1, $2, $3)",
+        public.id,
+        secret.kek_id(),
+        secret.envelope(),
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(public)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WrappedSecret;
+
+    #[test]
+    fn debug_redacts_both_kek_id_and_envelope() {
+        let secret = WrappedSecret::new("kek-example".into(), vec![0x13, 0x57, 0x9b, 0xdf]);
+        let other = WrappedSecret::new("another-kek".into(), vec![0x00, 0xff]);
+        assert_eq!(
+            format!("{secret:?} {secret:#?}"),
+            format!("{other:?} {other:#?}")
+        );
     }
 }

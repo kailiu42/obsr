@@ -93,8 +93,8 @@
           "description": "Decrypt project signing keys with a local key encryption key.",
           "properties": {
             "kek_file": {
-              "$ref": "#/$defs/Secret",
-              "description": "Key encryption key, encoded as text by the operator."
+              "$ref": "#/$defs/PrivateFileSecret",
+              "description": "Path to the text-encoded key encryption key. The file must grant no\npermissions to other users."
             },
             "type": {
               "const": "envelope",
@@ -147,6 +147,10 @@
           "type": "string"
         }
       ]
+    },
+    "PrivateFileSecret": {
+      "description": "Sensitive text loaded from a file that grants no permissions to other users.\n\n[`crate::load`] enforces the file requirement and permissions. Debug and\ndisplay representations never reveal the value.",
+      "type": "string"
     },
     "ProbesConfig": {
       "additionalProperties": false,
