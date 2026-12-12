@@ -2,9 +2,16 @@
 
 from pathlib import PurePosixPath
 import re
-from urllib.parse import quote
 
 from common import Cache, Recipe, RECIPE_LIMIT, parallel, read_bytes, tar_stream
+
+
+def project_slug(pkgbase):
+    """Match Arch devtools' gitlab_project_convert_name, not the package identity."""
+    name = re.sub(r"([a-zA-Z0-9]+)\+([a-zA-Z]+)", r"\1-\2", pkgbase)
+    name = re.sub(r"[^a-zA-Z0-9_.-]", "-", name.replace("+", "plus"))
+    name = re.sub(r"[_-]{2,}", "-", name)
+    return "unix-tree" if name == "tree" else name
 
 
 def collect(settings, cache: Cache, limit):
@@ -33,7 +40,7 @@ def collect(settings, cache: Cache, limit):
 
     def fetch(row):
         repo, pkgbase, version, commit = row
-        url = f"{base}/packages/{quote(pkgbase, safe='')}/-/raw/{commit}/PKGBUILD"
+        url = f"{base}/packages/{project_slug(pkgbase)}/-/raw/{commit}/PKGBUILD"
         path, reason = cache.resolve(url, lambda: read_bytes(url, RECIPE_LIMIT))
         return Recipe(f"{repo}/{pkgbase}", "PKGBUILD", path, url, version, reason)
 
