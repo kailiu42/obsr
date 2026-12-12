@@ -125,6 +125,16 @@ RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=2 cargo test --release -p <crate> lo
 cargo xtask verify-plan --json
 ```
 
+For protocol changes, run the [Quint checks](spec/README.md):
+
+```sh
+(cd spec && npm ci --ignore-scripts)
+spec/scripts/quint-ci.sh typecheck
+spec/scripts/quint-ci.sh test
+spec/scripts/quint-ci.sh sim
+spec/scripts/quint-ci.sh transitions --check
+```
+
 For a fuzz target, install `cargo-fuzz` with
 `cargo install --locked cargo-fuzz --version "$CARGO_FUZZ_VERSION"`, install
 the pinned nightly with `rustup toolchain install "$KANI_TOOLCHAIN"`, then
