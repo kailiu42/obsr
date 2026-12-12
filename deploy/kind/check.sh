@@ -265,7 +265,7 @@ SH
     k label namespace "$namespace" obsr.dev/gateway-access=true >/dev/null
     h -n "$namespace" install obsr-check "$here/../helm/obsr" \
         --values "$here/values-dev.yaml" \
-        --set api.enabled=true --set api.replicas=0 \
+        --set api.enabled=true --set api.replicas=0 --set webui.enabled=false \
         --set-string "routing.hosts.api=$policy_host" \
         --set routing.routes.uiApi=null \
         --set routing.routes.api.component=api --set routing.routes.api.kind=http \

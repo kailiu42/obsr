@@ -39,12 +39,6 @@ routing:
         port: 8080
       timeouts:
         request: 35s
-    ui:
-      component: webui
-      kind: http
-      host: build
-      backend:
-        port: 3000
     worker:
       component: dispatcher
       kind: grpc

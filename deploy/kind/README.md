@@ -19,7 +19,6 @@ running rootless. The first `up` pulls all the cluster images.
 deploy/kind/obsr-kind.sh up
 deploy/kind/obsr-kind.sh status
 deploy/kind/obsr-kind.sh check
-deploy/kind/obsr-kind.sh deploy
 ```
 
 The cluster publishes HTTPS on loopback `:8443` and worker gRPC on
@@ -40,15 +39,6 @@ client. `obsr-webui` uses Authorization Code with PKCE S256;
 `obsr-worker-default` and `obsr-ci` use client credentials. Do not publish
 the output, the kubeconfig or any `.state/` files.
 
-`up` creates the browser session encryption key in `obsr-api-session`
-and reuses it from local state on later runs. To try browser login after
-deploying the API and applying database migrations, open
-`https://build.obsr.localhost:8443/ui-api/v1/auth/login` and sign in as
-`alice` or `bob`. Visit
-`https://build.obsr.localhost:8443/ui-api/v1/session` in the same browser
-to check the signed-in user. Replace `obsr.localhost` if you chose a
-different domain.
-
 The script writes its own kubeconfig and never changes the current context
 in your usual kubeconfig. To access dependencies from the host:
 
@@ -67,6 +57,32 @@ in `host`, the loopback address in `hostaddr`, and `ca.crt` from Secret
 `obsr-pg-ca` as `sslrootcert`. Valkey uses a plaintext `redis://` connection
 in kind only. It requires the generated password for the default user;
 the chart reads it from the copied `obsr-valkey` Secret's `password` key.
+
+## Deploy and try the browser UI
+
+`up` creates the browser session encryption key in `obsr-api-session`
+and reuses it from local state on later runs. After `up`, load images
+([build instructions](../container/README.md)) and run the chart with
+migrations enabled. For example, with local images tagged `dev-1`:
+
+```sh
+deploy/kind/obsr-kind.sh load-image obsr-admin:dev-1 obsr-api:dev-1 obsr-webui:dev-1
+deploy/kind/obsr-kind.sh deploy \
+  --set-string global.image.registry= \
+  --set migrations.enabled=true \
+  --set-string migrations.image.tag=dev-1 \
+  --set-string api.image.tag=dev-1 \
+  --set-string webui.image.tag=dev-1
+
+export KUBECONFIG="$PWD/deploy/kind/.state/kubeconfig"
+kubectl -n obsr rollout status deployment/obsr-api --timeout=180s
+kubectl -n obsr rollout status deployment/obsr-webui --timeout=180s
+```
+
+Open `https://build.obsr.localhost:8443/` in a browser that trusts the
+development CA. Choose **Log In**, sign in as `alice` or `bob`, then choose
+**Log Out** from the user menu. Replace `obsr.localhost` if you chose a
+different domain.
 
 ## Smoke-test the admin image
 
@@ -98,6 +114,7 @@ origin if the cluster was created with a different development domain.
 deploy/kind/obsr-kind.sh load-image obsr-admin:dev-1 obsr-backend:dev-1
 deploy/kind/obsr-kind.sh deploy -f deploy/kind/values-storage.yaml \
   --set-string global.image.registry= \
+  --set api.enabled=false --set webui.enabled=false \
   --set-string migrations.image.tag=dev-1 \
   --set-string srcstore.image.tag=dev-1 \
   --set-string repostore.image.tag=dev-1 \

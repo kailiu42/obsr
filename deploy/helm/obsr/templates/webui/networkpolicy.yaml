@@ -1,0 +1,3 @@
+{{- if and .Values.webui.enabled .Values.networkPolicy.enabled -}}
+{{- include "obsr.networkPolicy" (dict "root" . "component" "webui") | trim -}}
+{{- end -}}

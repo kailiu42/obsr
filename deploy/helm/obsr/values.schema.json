@@ -224,7 +224,12 @@
         }
       }
     },
-    "webui": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
+    "webui": {
+      "allOf": [{ "$ref": "#/$defs/componentBase" }],
+      "required": ["replicas"],
+      "properties": { "config": false },
+      "unevaluatedProperties": false
+    },
     "srcstore": { "$ref": "#/$defs/storageRole" },
     "repostore": { "$ref": "#/$defs/storageRole" },
     "scheduler": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },

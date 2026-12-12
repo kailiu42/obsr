@@ -31,9 +31,10 @@ spec:
   policyTypes: [Egress]
   egress: []
 {{- end }}
+{{- /* The Web UI renders its policy in templates/webui/networkpolicy.yaml. */}}
 {{- range $name, $_ := .Values.networkPolicy.allow }}
   {{- $component := get $.Values $name }}
-  {{- if $component.enabled }}
+  {{- if and (ne $name "webui") $component.enabled }}
     {{- with include "obsr.networkPolicy" (dict "root" $ "component" $name) | trim }}
 ---
 {{ . }}

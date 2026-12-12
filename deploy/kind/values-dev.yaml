@@ -36,6 +36,9 @@ api:
         client_id: obsr-webui
         scopes: [openid, profile, email]
 
+webui:
+  enabled: true
+
 oidc:
   existingSecret: obsr-oidc
   clientSecretKey: client-secret
