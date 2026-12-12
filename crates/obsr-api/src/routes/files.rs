@@ -23,7 +23,7 @@ use obsr_backend::source::{
 };
 use obsr_model::types::{FileName, PackageName, ProjectName, Rev, SrcMd5};
 use obsr_model::xml::{
-    Constraints, Directory, Link,
+    Constraints, Directory,
     directory::{DirectoryItem, DirectorySource},
 };
 
@@ -277,12 +277,10 @@ async fn upload_stream(
             validation_failed("Could not read source XML")
         }
     })?;
-    let input = xml_input(&bytes)?;
     if name.as_str() == "_link" {
-        let link: Link = parse_xml(input)?;
-        links::authorize_upload(state, subject, &target.project, &target.package, link).await?;
+        links::authorize_link_xml(state, subject, target, &bytes).await?;
     } else {
-        let _: Constraints = parse_xml(input)?;
+        let _: Constraints = parse_xml(xml_input(&bytes)?)?;
     }
     Ok(Box::pin(stream::once(async move { Ok(bytes) })))
 }
@@ -347,6 +345,7 @@ pub(crate) async fn package_command(
             if !matches!(query.revision(), None | Some("upload")) {
                 return Err(invalid("rev"));
             }
+            links::authorize_staged_link(state, subject, target).await?;
             let directory = state
                 .sources
                 .commit_upload(project, package, options)
@@ -355,6 +354,12 @@ pub(crate) async fn package_command(
         }
         PackageWriteCommand::CommitFileList => {
             let entries = params::file_list(body)?;
+            for entry in &entries {
+                if entry.name.as_str() == "_link" {
+                    links::authorize_stored_link(state, subject, target, &entry.name, &entry.md5)
+                        .await?;
+                }
+            }
             let validate = query.withvalidate.unwrap_or_default();
             if validate {
                 let read = ReadOptions {

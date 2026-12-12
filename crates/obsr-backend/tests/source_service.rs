@@ -4,9 +4,9 @@ use bytes::Bytes;
 use futures_util::{TryStreamExt as _, stream};
 use md5::{Digest as _, Md5 as Md5Hasher};
 use obsr_backend::source::{
-    BackendSourceService, ByteRange, CommitEntry, CommitOptions, CommitTarget, ContentRange,
-    DeferredOptions, FileListCommit, MetaUpdate, ReadOptions, SourceErrorKind, SourceService,
-    SourceStream, UploadFile, UploadTarget,
+    BackendSourceService, BlobRead, ByteRange, CommitEntry, CommitOptions, CommitTarget,
+    ContentRange, DeferredOptions, FileListCommit, MetaUpdate, ReadOptions, SourceErrorKind,
+    SourceService, SourceStream, UploadFile, UploadTarget,
 };
 use obsr_db::pool::Db;
 use obsr_db::source::Visibility;
@@ -42,6 +42,95 @@ fn assert_requests(shard: &TestSrcstore, expected: &[(Method, &str)]) {
         .map(|(method, path)| (method.clone(), path.as_str()))
         .collect();
     assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn read_blob_is_bounded_name_qualified_and_reports_absent_blobs() {
+    let fixture = TestDb::start().await;
+    let db = fixture.db();
+    let shard = TestSrcstore::start(db).await;
+    register_other_shards(db).await;
+    let service = source_service(db, &shard);
+    let project = "BlobRead".parse().expect("project");
+    let package = "sources".parse().expect("package");
+    let user = "tester".parse().expect("user");
+    let name = "file".parse().expect("file name");
+    service
+        .create_project(
+            &project,
+            meta_update(
+                &ProjectMetaSpec::default(),
+                br#"<project name="BlobRead"/>"#,
+                &user,
+            ),
+        )
+        .await
+        .expect("create project");
+    service
+        .create_package(
+            &project,
+            &package,
+            meta_update(
+                &PackageMetaSpec::default(),
+                br#"<package project="BlobRead" name="sources"/>"#,
+                &user,
+            ),
+        )
+        .await
+        .expect("create package");
+    let uploaded = service
+        .upload_file(
+            &project,
+            &package,
+            upload(&name, UploadTarget::Repository, commit(&user)),
+            body([FILE]),
+        )
+        .await
+        .expect("upload repo-only blob");
+    let request = BlobRead {
+        name: &name,
+        md5: &uploaded.blob.md5,
+        max_len: FILE.len() as u64,
+    };
+    let downloaded = service
+        .read_blob(&project, &package, request)
+        .await
+        .expect("read at the size limit")
+        .expect("find the blob without a source revision");
+    assert_eq!(downloaded.as_ref(), FILE);
+
+    let other_name = "other".parse().expect("different file name");
+    let absent_md5 = EMPTY_SRCMD5.parse().expect("different digest");
+    for request in [
+        BlobRead {
+            name: &other_name,
+            ..request
+        },
+        BlobRead {
+            md5: &absent_md5,
+            ..request
+        },
+    ] {
+        let missing = service
+            .read_blob(&project, &package, request)
+            .await
+            .expect("treat a missing blob as absent");
+        assert_eq!(missing, None, "unexpected blob for {request:?}");
+    }
+
+    let too_large = service
+        .read_blob(
+            &project,
+            &package,
+            BlobRead {
+                max_len: request.max_len - 1,
+                ..request
+            },
+        )
+        .await
+        .expect_err("reject a blob exceeding the read size limit");
+    assert_eq!(too_large.kind, SourceErrorKind::BadRequest);
+    assert_eq!(too_large.code, "blob_too_large");
 }
 
 #[tokio::test]

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use obsr_db::pool::Db;
 use obsr_db::source::Visibility;
 use obsr_db::source::packages::{Package, PackageMetaSpec};
@@ -17,9 +18,9 @@ use obsr_storage_client::v1::{
 use obsr_storage_client::{ServiceToken, ShardRouter, StorageClient};
 
 use super::{
-    BlobInfo, ByteRange, CommitOptions, CommitTarget, FileDownload, FileListCommit, FileUpload,
-    MetaUpdate, ReadOptions, SourceErrorKind, SourceFuture, SourceService, SourceServiceError,
-    SourceStream, UploadFile, UploadTarget, listing, metadata,
+    BlobInfo, BlobRead, ByteRange, CommitOptions, CommitTarget, FileDownload, FileListCommit,
+    FileUpload, MetaUpdate, ReadOptions, SourceErrorKind, SourceFuture, SourceService,
+    SourceServiceError, SourceStream, UploadFile, UploadTarget, listing, metadata,
 };
 
 /// Reads repository state from PostgreSQL and routes blob, commit and expansion operations.
@@ -236,6 +237,15 @@ impl SourceService for BackendSourceService {
             options,
             range,
         ))
+    }
+
+    fn read_blob<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        request: BlobRead<'a>,
+    ) -> SourceFuture<'a, Option<Bytes>> {
+        Box::pin(listing::read_blob(&self.storage, project, package, request))
     }
 
     fn upload_file<'a>(

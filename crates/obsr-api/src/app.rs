@@ -48,7 +48,7 @@ pub(crate) struct StateInner {
     pub(crate) metadata_path: String,
     pub(crate) trusted_proxies: Vec<IpNet>,
     pub(crate) limits: api_middleware::RateLimits,
-    max_body_size: usize,
+    pub(crate) max_body_size: usize,
 }
 
 impl Deref for AppState {

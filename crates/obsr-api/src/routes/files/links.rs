@@ -1,6 +1,6 @@
 use axum::http::StatusCode;
-use obsr_backend::source::ReadOptions;
-use obsr_model::types::{PackageName, ProjectName};
+use obsr_backend::source::{BlobRead, ReadOptions};
+use obsr_model::types::{FileName, Md5, PackageName, ProjectName};
 use obsr_model::xml::{
     Directory, Link,
     directory::{DirectoryItem, DirectorySource},
@@ -9,11 +9,13 @@ use obsr_model::xml::{
 
 use crate::{
     app::AppState,
-    authz::{Denial, Subject},
+    authz::{Denial, ModifyPackage, Subject},
     error::ApiError,
 };
 
-use super::{PROJECT_PACKAGE, read_error, revision::EMPTY_SRCMD5, validation_failed};
+use super::{
+    PROJECT_PACKAGE, parse_xml, read_error, revision::EMPTY_SRCMD5, validation_failed, xml_input,
+};
 
 const MAX_LINK_DEPTH: usize = 64;
 
@@ -104,13 +106,72 @@ pub(super) async fn authorize(
     ))
 }
 
-pub(super) async fn authorize_upload(
+pub(super) async fn authorize_staged_link(
     state: &AppState,
     subject: &Subject,
-    project: &ProjectName,
-    package: &PackageName,
-    link: Link,
+    target: &ModifyPackage,
 ) -> Result<(), ApiError> {
+    let read = ReadOptions {
+        rev: Some("upload".parse().map_err(ApiError::internal)?),
+        ..ReadOptions::default()
+    };
+    let directory = state
+        .sources
+        .list_files(&target.project, &target.package, &read)
+        .await
+        .map_err(read_error)?;
+    // Without a staged tree, rev=upload can fall back to the checked-in tree.
+    if directory.srcmd5 == Some(DirectorySource::Upload) {
+        for item in directory.items {
+            if let DirectoryItem::Entry(entry) = item
+                && let Some(name) = entry.name
+                && name == "_link"
+            {
+                let name = FileName::try_from(name).map_err(ApiError::internal)?;
+                let md5 = entry
+                    .md5
+                    .ok_or_else(|| validation_failed("Missing file checksum"))?;
+                authorize_stored_link(state, subject, target, &name, &md5).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn authorize_stored_link(
+    state: &AppState,
+    subject: &Subject,
+    target: &ModifyPackage,
+    name: &FileName,
+    md5: &Md5,
+) -> Result<(), ApiError> {
+    let request = BlobRead {
+        name,
+        md5,
+        max_len: state.max_body_size as u64,
+    };
+    match state
+        .sources
+        .read_blob(&target.project, &target.package, request)
+        .await
+    {
+        Ok(Some(bytes)) => authorize_link_xml(state, subject, target, &bytes).await,
+        // Storage negotiates missing files with osc before accepting the tree.
+        Ok(None) => Ok(()),
+        Err(error) if error.code == "blob_too_large" => {
+            Err(validation_failed("Source link is too large"))
+        }
+        Err(error) => Err(read_error(error)),
+    }
+}
+
+pub(super) async fn authorize_link_xml(
+    state: &AppState,
+    subject: &Subject,
+    source: &ModifyPackage,
+    bytes: &[u8],
+) -> Result<(), ApiError> {
+    let link: Link = parse_xml(xml_input(bytes)?)?;
     if link.project.is_none() && link.package.is_none() && link.rev.is_none() {
         return Err(validation_failed("Source link has no target description"));
     }
@@ -124,7 +185,7 @@ pub(super) async fn authorize_upload(
             "A branch link requires a base revision and no other patches",
         ));
     }
-    let target_project = link.project.as_ref().unwrap_or(project);
+    let target_project = link.project.as_ref().unwrap_or(&source.project);
     let target = link
         .package
         .as_ref()
@@ -135,7 +196,7 @@ pub(super) async fn authorize_upload(
         state,
         subject,
         target_project,
-        target.as_ref().unwrap_or(package),
+        target.as_ref().unwrap_or(&source.package),
         link.missingok.is_some(),
     )
     .await?;

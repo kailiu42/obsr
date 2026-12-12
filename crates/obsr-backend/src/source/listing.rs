@@ -19,13 +19,16 @@ use obsr_model::xml::directory::{
 use obsr_model::xml::revision::Revision;
 use obsr_model::xml::{self, Directory, Link, RevisionList};
 use obsr_source::manifest::{EMPTY_SRCMD5, tree_digest};
-use obsr_storage_client::StorageClient;
 use obsr_storage_client::v1::{ContentRange as WireContentRange, ExpandRequest};
+use obsr_storage_client::{ClientError, StorageClient};
 use reqwest::{Response, StatusCode, header};
 use sqlx::PgConnection;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
-use super::{ByteRange, ContentRange, FileDownload, ReadOptions, SourceServiceError, metadata};
+use super::{
+    BlobRead, ByteRange, ContentRange, FileDownload, ReadOptions, SourceErrorKind,
+    SourceServiceError, metadata,
+};
 
 const CONFIG: &str = "_config";
 const PROJECT_PACKAGE: &str = "_project";
@@ -549,6 +552,51 @@ fn contains_link(files: &[TreeEntry]) -> bool {
     files.iter().any(|entry| entry.name() == "_link")
 }
 
+pub(super) async fn read_blob(
+    storage: &StorageClient,
+    project: &ProjectName,
+    package: &PackageName,
+    request: BlobRead<'_>,
+) -> Result<Option<Bytes>, SourceServiceError> {
+    let slot = acquire_read_slot().await;
+    let response = match storage
+        .get_source_blob(project, package, request.md5, request.name, None)
+        .await
+    {
+        Ok(response) => response,
+        Err(ClientError::Http(error))
+            if error.status() == StatusCode::NOT_FOUND
+                && error
+                    .body()
+                    .is_some_and(|body| body.error == "blob_not_found") =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let body = read_bounded(response, request.max_len, || {
+        SourceServiceError::new(
+            SourceErrorKind::BadRequest,
+            "blob_too_large",
+            "source blob exceeds the read size limit",
+        )
+    })
+    .await?;
+    let expected =
+        u128::from_str_radix(request.md5.as_str(), 16).expect("model MD5 is exactly 32 hex digits");
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        if u128::from_be_bytes(Md5Hasher::digest(&body).into()) != expected {
+            return Err(SourceServiceError::internal(
+                "stored source blob does not match its requested MD5",
+            ));
+        }
+        Ok(Some(Bytes::from(body)))
+    })
+    .await
+    .map_err(SourceServiceError::internal)?
+}
+
 async fn read_link(
     storage: &StorageClient,
     project: &ProjectName,
@@ -564,26 +612,14 @@ async fn read_link(
     if *size > MAX_LINK_BYTES {
         return Ok(None);
     }
-    let slot = LINK_READS
-        .acquire()
-        .await
-        .expect("link read limit is never closed");
-    let mut response = storage
+    let slot = acquire_read_slot().await;
+    let response = storage
         .get_source_blob(project, package, md5, name, None)
         .await?;
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| SourceServiceError::from(obsr_storage_client::ClientError::from(error)))?
-    {
-        if body.len() + chunk.len() > *size as usize {
-            return Err(SourceServiceError::internal(
-                "stored _link length exceeds its tree entry",
-            ));
-        }
-        body.extend_from_slice(&chunk);
-    }
+    let body = read_bounded(response, *size, || {
+        SourceServiceError::internal("stored _link length exceeds its tree entry")
+    })
+    .await?;
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
         std::str::from_utf8(&body)
@@ -592,6 +628,34 @@ async fn read_link(
     })
     .await
     .map_err(SourceServiceError::internal)
+}
+
+async fn acquire_read_slot() -> SemaphorePermit<'static> {
+    LINK_READS
+        .acquire()
+        .await
+        .expect("link read limit is never closed")
+}
+
+async fn read_bounded(
+    mut response: Response,
+    max_len: u64,
+    too_large: impl FnOnce() -> SourceServiceError,
+) -> Result<Vec<u8>, SourceServiceError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_len)
+    {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(ClientError::from)? {
+        if chunk.len() as u64 > max_len - body.len() as u64 {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn link_info(project: &ProjectName, package: &PackageName, link: Option<Link>) -> LinkInfo {
