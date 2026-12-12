@@ -1,0 +1,57 @@
+.live-build-log {
+  .log-actions {
+    margin-block: 0.5rem;
+
+    a,
+    button {
+      display: inline-flex;
+      align-items: center;
+      min-block-size: var(--target-size);
+    }
+  }
+
+  .log-status {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.25rem 1rem;
+    padding: 0.5rem 1rem;
+    color: $white;
+    background: $info;
+
+    &[data-code="succeeded"] {
+      background: $success;
+    }
+
+    &[data-code="failed"],
+    &[data-code="broken"] {
+      background: $red-700;
+    }
+  }
+
+  .log-viewport {
+    block-size: clamp(15rem, 55vh, 50rem);
+    overflow: auto;
+    overflow-anchor: none;
+    background: $gray-200;
+    font-family: $font-family-monospace;
+    font-size: 0.875rem;
+    white-space: pre;
+
+    &:focus-visible {
+      outline: 2px solid var(--focus-color);
+      outline-offset: 2px;
+    }
+  }
+
+  .log-lines {
+    position: relative;
+  }
+
+  .log-line {
+    position: absolute;
+    inset: 0 auto auto 0;
+    padding-inline: 0.75rem;
+    inline-size: max-content;
+  }
+}

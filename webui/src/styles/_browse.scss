@@ -1,0 +1,46 @@
+.browse-filter {
+  flex: 1 1 14rem;
+  max-inline-size: 32rem;
+}
+
+.browse-description {
+  white-space: pre-wrap;
+  max-inline-size: 76ch;
+}
+
+.browse-overview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.5rem;
+
+  @include media-breakpoint-up(lg) {
+    grid-template-columns: minmax(0, 2fr) minmax(18rem, 1fr);
+
+    .browse-results {
+      grid-column: 2;
+      grid-row: 1;
+    }
+  }
+
+  .table-responsive table {
+    min-inline-size: 35rem;
+  }
+}
+
+.browse-revisions {
+  list-style: none;
+  padding: 0;
+
+  li {
+    padding-block: 0.875rem;
+    border-block-start: 1px solid var(--bs-border-color);
+  }
+
+  a {
+    font-weight: 700;
+  }
+
+  time {
+    margin-inline-start: auto;
+  }
+}

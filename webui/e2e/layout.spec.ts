@@ -1,6 +1,7 @@
 import { AxeBuilder } from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 import { anonymous } from "../src/test/fixtures";
+import { mockProjects } from "./support/mockApi";
 
 declare global {
   interface Window {
@@ -9,6 +10,7 @@ declare global {
 }
 
 test.beforeEach(async ({ page }) => {
+  await mockProjects(page);
   await page.route("/ui-api/v1/session", (route) =>
     route.fulfill({ json: anonymous }),
   );

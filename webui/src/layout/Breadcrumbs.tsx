@@ -1,10 +1,21 @@
 import { Link, useMatches, useParams } from "@tanstack/react-router";
 import { places } from "./places";
 
+const sections: Record<string, string> = {
+  "/repositories/$project": "Repositories",
+  "/project/monitor/$project": "Monitor",
+  "/projects/$project/prjconf": "Project Config",
+  "/projects/$project/meta": "Meta",
+  "/projects/$project/packages/$package/meta": "Meta",
+  "/package/revisions/$project/$package": "Revisions",
+  "/package/live_build_log/$project/$package/$repository/$arch": "Build Log",
+};
+
 export function Breadcrumbs() {
-  const onProjectList = useMatches({
-    select: (matches) => matches.at(-1)?.routeId === places.projects.to,
+  const route = useMatches({
+    select: (matches) => matches.at(-1)?.routeId,
   });
+  const section = route && sections[route];
   const { project, package: packageName } = useParams({ strict: false });
 
   return (
@@ -15,7 +26,7 @@ export function Breadcrumbs() {
             Home
           </Link>
         </li>
-        {(onProjectList || project) && (
+        {(route === places.projects.to || project) && (
           <li className="breadcrumb-item">
             <Link
               to={places.projects.to}
@@ -45,6 +56,11 @@ export function Breadcrumbs() {
             >
               {packageName}
             </Link>
+          </li>
+        )}
+        {section && (
+          <li className="breadcrumb-item" aria-current="page">
+            {section}
           </li>
         )}
       </ol>
