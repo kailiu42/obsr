@@ -8,6 +8,24 @@ use url::form_urlencoded;
 use crate::error::ApiError;
 pub(crate) use crate::source::unsupported;
 
+const MAX_FILTER_COMBINATIONS: usize = 256;
+
+/// Bound independent backend calls before dispatch. An omitted filter
+/// selects all values in one call rather than skipping that dimension.
+pub(super) fn check_combinations(filters: &str, counts: &[usize]) -> Result<(), ApiError> {
+    let combinations = counts
+        .iter()
+        .fold(1usize, |total, &count| total.saturating_mul(count.max(1)));
+    if combinations > MAX_FILTER_COMBINATIONS {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_parameter",
+            format!("too many {filters} combinations (maximum {MAX_FILTER_COMBINATIONS})"),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Query(HashMap<String, Vec<String>>);
 

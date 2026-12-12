@@ -23,7 +23,7 @@ use obsr_model::{
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 
-use super::query::{Query, unsupported};
+use super::query::{Query, check_combinations, unsupported};
 use crate::{
     app::AppState,
     authz::{Denial, Subject},
@@ -34,7 +34,6 @@ use crate::{
 };
 
 const DEFAULT_LIMIT: u32 = 100;
-const MAX_FILTER_COMBINATIONS: usize = 256;
 
 pub(crate) async fn package(
     State(state): State<AppState>,
@@ -171,13 +170,7 @@ impl JobFilters {
             return Err(unsupported("code=lastfailures"));
         }
         let names: BTreeSet<_> = query.many("package").iter().map(String::as_str).collect();
-        if names.len().max(1).saturating_mul(codes.len().max(1)) > MAX_FILTER_COMBINATIONS {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_parameter",
-                format!("too many package/code combinations (maximum {MAX_FILTER_COMBINATIONS})"),
-            ));
-        }
+        check_combinations("package/code", &[names.len(), codes.len()])?;
         let packages = names
             .into_iter()
             .map(|name| name.parse().map_err(|_| invalid("package")))
