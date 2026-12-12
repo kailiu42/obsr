@@ -481,6 +481,10 @@ pub(crate) fn expand_buildinfo(
         (!options.repository_upload).then_some(options.name),
         package,
     );
+    if options.upload {
+        // The upload filename identifies the parser, not a stored source file.
+        info.file = None;
+    }
     let recipe = package.recipe.as_ref();
     if let Some(error) = &package.error {
         info.error = Some(error.clone());
@@ -498,15 +502,16 @@ pub(crate) fn expand_buildinfo(
             info.error = Some(error);
         } else {
             match solve_buildinfo(input, &options, recipe, &mut info) {
-                Ok(()) => {
-                    if let Err(error) = JobInfo::set_recipe_fields(
+                Ok(previous_subpacks) => {
+                    match JobInfo::set_recipe_fields(
                         &mut info,
                         &input.config,
                         package,
                         recipe,
                         options.view(),
                     ) {
-                        info.error = Some(error);
+                        Ok(()) => info.subpackages = previous_subpacks,
+                        Err(error) => info.error = Some(error),
                     }
                 }
                 Err(BuildInfoIssue::Broken(error)) => info.error = Some(error),
@@ -520,7 +525,7 @@ pub(crate) fn expand_buildinfo(
         info.error = Some("excluded".into());
     }
     if !options.internal {
-        fixup(&mut info, recipe);
+        fixup(&mut info, recipe.filter(|_| options.upload));
     }
     Ok(info)
 }
@@ -536,7 +541,7 @@ fn solve_buildinfo(
     options: &BuildInfoOptions<'_>,
     recipe: &PreparedRecipe,
     info: &mut BuildInfo,
-) -> Result<(), BuildInfoIssue> {
+) -> Result<Vec<String>, BuildInfoIssue> {
     let mut pool = Pool::new();
     if let Some(repo) = options.local_deps {
         let invalid =
@@ -553,9 +558,6 @@ fn solve_buildinfo(
     }
     let hashes = load_repositories(input, &mut pool).map_err(BuildInfoIssue::Unavailable)?;
     let previous_subpacks = subpackages(options.name, recipe, &hashes);
-    if options.internal {
-        info.subpackages = previous_subpacks.to_vec();
-    }
     let mut config = config_for_solv(&input.config)
         .map_err(|error| BuildInfoIssue::Broken(format!("project config: {error}")))?;
     if options.debug {
@@ -610,7 +612,12 @@ fn solve_buildinfo(
         .dependencies(installs, &pending.tracked, &build)
         .map_err(BuildInfoIssue::Unresolvable)?;
     info.paths = JobInfo::paths(input);
-    Ok(())
+    // Public uploads use the parsed recipe instead of the repository binaries.
+    if options.upload && !options.internal {
+        Ok(Vec::new())
+    } else {
+        Ok(previous_subpacks.to_vec())
+    }
 }
 
 fn local_binary(package: &RepoPackage) -> Result<BinaryInfo, String> {

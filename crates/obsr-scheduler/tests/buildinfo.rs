@@ -258,7 +258,7 @@ async fn get_matches_scheduled_inputs_without_scheduling() -> Result<()> {
     assert_eq!(info.release.as_deref(), Some("fixture.1.7"));
     assert_eq!(info.specfile.as_deref(), Some("app.spec"));
     assert_eq!(info.specfile, info.file);
-    assert_eq!(info.subpackages, ["a-current", "app", "z-current"]);
+    assert_eq!(info.subpackages, ["a-first", "z-last"]);
     assert_eq!(info.debuginfo, Some(false));
 
     let writes: (i64, i64, i64) = sqlx::query_as(
@@ -311,7 +311,7 @@ async fn get_matches_scheduled_inputs_without_scheduling() -> Result<()> {
     assert_eq!(internal.project_constraints, job.project_constraints);
     assert!(!internal.project_constraints.is_empty());
     assert_eq!(internal.subpackages, job.subpackages);
-    assert_eq!(internal.subpackages, ["a-first", "z-last"]);
+    assert_eq!(internal.subpackages, info.subpackages);
     let pinned = dep(&internal, "dep");
     assert_eq!(
         pinned.package.as_ref().map(MultibuildName::as_str),
@@ -366,6 +366,38 @@ async fn get_matches_scheduled_inputs_without_scheduling() -> Result<()> {
             .is_some_and(|trace| !trace.trim().is_empty()),
         "debug requests must carry an expansion trace"
     );
+
+    for (internal, specfile) in [(false, Some("app.spec")), (true, None)] {
+        let unresolved = f
+            .checker
+            .buildinfo(GetBuildInfoRequest {
+                internal,
+                add: vec!["absent-extra".into()],
+                ..get(ROOT, APP)
+            })
+            .await?;
+        assert_eq!(
+            unresolved.error.as_deref(),
+            Some("unresolvable: nothing provides absent-extra"),
+            "internal={internal}"
+        );
+        assert!(
+            unresolved.subpackages.is_empty(),
+            "internal={internal}: {:?}",
+            unresolved.subpackages
+        );
+        assert_eq!(
+            unresolved.file.as_deref(),
+            Some("app.spec"),
+            "internal={internal}"
+        );
+        assert_eq!(
+            unresolved.specfile.as_deref(),
+            specfile,
+            "internal={internal}"
+        );
+    }
+
     assert_eq!(f.checker.buildinfo(get(ROOT, APP)).await?, info);
     assert_eq!(f.job_count(ROOT).await?, 1);
     let stored_xml: String =
@@ -722,7 +754,7 @@ async fn post_uses_uploaded_recipe_and_prefers_unpinned_local_deps() -> Result<(
         dep(&info, "app-debug").project.as_ref().map(|p| p.as_str()),
         Some(INPUTS)
     );
-    assert_post_version_fields_absent(&info);
+    assert_post_recipe_fields(&info, &["uploaded"]);
 
     let flavored = b"Name: repository-upload\nVersion: 99\nBuildRequires: @BUILD_FLAVOR@\n\
                      %description\nrepository recipe\n%package -n @OBS_PACKAGE@\n";
@@ -735,16 +767,15 @@ async fn post_uses_uploaded_recipe_and_prefers_unpinned_local_deps() -> Result<(
         .await?;
     assert_eq!(info.error, None);
     assert_eq!(info.package, None, "repository POST has no OBS package");
-    assert_eq!(info.subpackages, ["@OBS_PACKAGE@", "repository-upload"]);
+    assert_post_recipe_fields(&info, &["@OBS_PACKAGE@", "repository-upload"]);
     let public_xml = xml::to_string(&info)?;
     assert!(!public_xml.contains(" package="), "{public_xml}");
     assert_eq!(
         dep(&info, "dep").hdrmd5.as_ref().map(|v| v.as_str()),
         Some(DEP_HDR)
     );
-    assert_post_version_fields_absent(&info);
 
-    let spec = b"Name: uploaded\nVersion: 99\nRelease: 1\nBuildRequires: dep\n";
+    let spec = b"Name: app\nVersion: 99\nRelease: 1\nBuildRequires: dep\n";
     let intrepo = b"P:dep.x86_64-0/1/2: dep = 12-4\n";
     let mut request = post(
         Subject::RepositoryFlavor(String::new()),
@@ -756,9 +787,9 @@ async fn post_uses_uploaded_recipe_and_prefers_unpinned_local_deps() -> Result<(
         ]),
     );
     request.add = vec!["extra".into()];
-    let info = f.checker.buildinfo(request).await?;
+    let info = f.checker.buildinfo(request.clone()).await?;
     assert_eq!(info.error, None);
-    assert_eq!(info.file.as_deref(), Some("uploaded.spec"));
+    assert_post_recipe_fields(&info, &["app"]);
     assert_eq!(info.package, None);
     let local = dep(&info, "dep");
     assert_eq!(
@@ -773,7 +804,16 @@ async fn post_uses_uploaded_recipe_and_prefers_unpinned_local_deps() -> Result<(
     assert_eq!(remote.project.as_ref().map(|p| p.as_str()), Some(INPUTS));
     assert!(remote.hdrmd5.is_some());
     assert_eq!(remote.notmeta, Some(true));
-    assert_post_version_fields_absent(&info);
+
+    let internal = f
+        .checker
+        .buildinfo(GetBuildInfoRequest {
+            internal: true,
+            ..request
+        })
+        .await?;
+    assert_eq!(internal.error, None);
+    assert_post_recipe_fields(&internal, &["a-first", "z-last"]);
 
     let mut request = post(Subject::RepositoryFlavor(String::new()), spec.to_vec());
     request.add = vec!["absent-extra".into()];
@@ -783,7 +823,7 @@ async fn post_uses_uploaded_recipe_and_prefers_unpinned_local_deps() -> Result<(
         Some("unresolvable: nothing provides absent-extra"),
         "the build-only expansion failure belongs in XML"
     );
-    assert_post_version_fields_absent(&info);
+    assert_post_recipe_fields(&info, &["app"]);
     assert_eq!(f.job_count(ROOT).await?, 0);
     f.close().await;
     Ok(())
@@ -837,7 +877,10 @@ async fn post_rejects_archives_without_a_supported_recipe_or_with_unsupported_me
     Ok(())
 }
 
-fn assert_post_version_fields_absent(info: &BuildInfo) {
+fn assert_post_recipe_fields(info: &BuildInfo, subpackages: &[&str]) {
+    assert_eq!(info.file, None);
+    assert_eq!(info.specfile, None);
+    assert_eq!(info.subpackages.as_slice(), subpackages);
     assert_eq!(info.versrel, None);
     assert_eq!(info.bcnt, None);
     assert_eq!(info.release, None);
