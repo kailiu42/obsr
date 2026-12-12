@@ -1,0 +1,14 @@
+pkgname=(fuzz-array fuzz-array-doc)
+pkgver=1.2
+_tool=compiler
+makedepends=(
+  "${_tool}>=2"
+  'literal $pkgver'
+  "tool with spaces"
+  percent%26
+)
+makedepends+=(
+  "${pkgname}-devel"
+  "$_tool"
+)
+checkdepends=(test-runner)

@@ -1,0 +1,24 @@
+Name: fuzz-suite
+Version: 1.2
+Release: 1
+ExclusiveArch: x86_64 aarch64
+ExcludeArch: i586
+BuildArch: noarch
+
+%description
+Main package.
+
+%package -n standalone-tools
+Summary: Standalone tools
+ExclusiveArch: s390x
+ExcludeArch: x86_64
+BuildArch: noarch
+BuildRequires: compiler >= 2
+
+%description -n standalone-tools
+Tools for the main package.
+
+%package doc
+Summary: Documentation
+ExclusiveArch: ppc64le
+BuildArch: noarch

@@ -1,0 +1,11 @@
+Format: 3.0 (quilt)
+Source: fuzz-folded
+Version: 2:1.3-rc2-4
+Architecture: linux-amd64 any-i386
+Build-Depends: formatter:native (>> 1.0),
+ compiler:any (<< 3.0) [amd64] |
+ cross-compiler [!amd64],
+ docs-generator
+Build-Depends-Indep: doc-tool,
+ doc-theme
+Build-Conflicts-Arch: old-sdk (<= 2.0) [linux-any]

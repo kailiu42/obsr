@@ -1,0 +1,11 @@
+pkgname=(fuzz-arch fuzz-arch-tools)
+pkgver=2
+arch=('x86_64' 'i586')
+makedepends=(common-build)
+depends=(common-runtime)
+makedepends_x86_64=(amd64-build)
+checkdepends_x86_64=(amd64-tests)
+depends_x86_64=(amd64-runtime)
+makedepends_i686=(x86-build)
+checkdepends_i686=(x86-tests)
+depends_i686=(x86-runtime)

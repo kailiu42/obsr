@@ -1,0 +1,9 @@
+pkgname=fuzz-split
+pkgver=1.2
+pkgrel=0
+arch="all"
+subpackages="$pkgname-dev:dev $pkgname-doc:doc $pkgname-tools:tools"
+depends="libfuzz~1.2"
+makedepends="compiler"
+checkdepends="test-runner"
+options="!check"
