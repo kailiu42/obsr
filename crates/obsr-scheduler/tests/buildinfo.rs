@@ -69,6 +69,7 @@ projects:
       link:
         files: { _link: '<link package="does-not-exist"/>' }
       no-spec: { files: { README: "this is not a spec" } }
+      nameless: { files: { nameless.spec: "Version: 1" } }
       foreign:
         files:
           foreign.spec: |
@@ -569,6 +570,15 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
         scheduled.state.packstatus.packages[&service].code,
         PackageCode::Broken
     );
+
+    let info = f.checker.buildinfo(get("Failures", "nameless")).await?;
+    let error = "can not parse name from nameless.spec";
+    assert_eq!(info.error.as_deref(), Some(error));
+    assert_eq!(info.file.as_deref(), Some("nameless.spec"));
+    let nameless: MultibuildName = "nameless".parse()?;
+    let status = &scheduled.state.packstatus.packages[&nameless];
+    assert_eq!(status.code, PackageCode::Broken);
+    assert_eq!(status.details.as_deref(), Some(error));
 
     for package in ["no-spec", "foreign", "excluded"] {
         let info = f.checker.buildinfo(get("Failures", package)).await?;

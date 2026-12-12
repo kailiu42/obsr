@@ -886,6 +886,10 @@ impl Sources {
                 file: file.clone(),
             };
             match self.parse_recipe(context, key, base, tree).await {
+                // bs_srcserver:1959-1963 checks the name before architecture exclusions.
+                Ok(info) if info.name.is_none() => {
+                    output.error = Some(format!("can not parse name from {}", file.as_str()));
+                }
                 Ok(info) => output.recipe = Some(PreparedRecipe { file, info }),
                 Err(error) => output.error = Some(format!("{error:#}")),
             }
@@ -983,7 +987,6 @@ impl Sources {
         let package = base.clone();
         let name = key.name.clone();
         let tree = Arc::clone(tree);
-        let file = key.file.clone();
         let handle = tokio::runtime::Handle::current();
         let parsed = tokio::task::spawn_blocking(move || {
             // Only read files that the parser actually includes. The parser's
@@ -1011,8 +1014,8 @@ impl Sources {
                     }
                 },
             );
+            // A filename fallback would hide a missing Name from select_recipe.
             let mut context = RecipeContext::for_package(name.as_str().as_bytes());
-            context.recipe_name = Some(file.as_str().as_bytes());
             context.includes = Some(&includes);
             let result = sources.inner.recipe.parse(&cfg, &input, &context);
             match read_error.into_inner() {

@@ -66,6 +66,8 @@ projects:
         spec: producer.spec
         flags: { lock: enable }
       foreign: {}
+      nameless: {}
+      nameless-foreign: {}
       blacklisted:
         spec: producer.spec
   Broken: {}
