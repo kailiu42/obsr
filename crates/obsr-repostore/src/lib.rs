@@ -19,6 +19,7 @@ mod state;
 mod tests;
 mod upload;
 mod wipe;
+mod writer;
 
 use std::path::PathBuf;
 use std::sync::Arc;

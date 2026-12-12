@@ -191,12 +191,22 @@ impl PendingImport<'_> {
 async fn commit_for_publication(
     state: &RepostoreState,
     target: &Target,
-    tx: PgTransaction<'_>,
+    mut tx: PgTransaction<'_>,
+) -> Result<OwnedRwLockWriteGuard<()>> {
+    let view = lock_for_publication(state, target, &mut tx).await?;
+    tx.commit().await.context("committing build import")?;
+    Ok(view)
+}
+
+async fn lock_for_publication(
+    state: &RepostoreState,
+    target: &Target,
+    tx: &mut PgTransaction<'_>,
 ) -> Result<OwnedRwLockWriteGuard<()>> {
     let view = state.view_lock(target).write_owned().await;
     // Keep the target marked if committing or publishing does not finish.
     state.mark_unsettled(target);
-    tx.commit().await.context("committing build import")?;
+    crate::writer::lock_writer(tx, target).await?;
     Ok(view)
 }
 
@@ -266,6 +276,13 @@ pub(crate) async fn begin_import(state: &RepostoreState) -> Result<PendingImport
     prepare(state, claim)
         .await?
         .context("test build result was invalid")
+}
+
+#[cfg(test)]
+pub(crate) async fn pending_import(state: &RepostoreState) -> Result<PgTransaction<'_>> {
+    let mut pending = begin_import(state).await?;
+    let _view = lock_for_publication(state, &pending.target, &mut pending.tx).await?;
+    Ok(pending.tx)
 }
 
 #[cfg(test)]
