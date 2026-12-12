@@ -36,8 +36,13 @@ const BATCH: NonZeroU32 = NonZeroU32::new(64).expect("positive event batch");
 #[derive(Serialize, Deserialize)]
 struct Request {
     repository_id: i64,
-    // Absent for reconcile, null for an unfenced legacy event or a first publication.
-    row_generation: Option<i64>,
+    // Absent for reconcile, null when no publication row existed.
+    fence: Option<i64>,
+}
+
+fn dropped(reason: &'static str) -> Option<Request> {
+    metrics::counter!("obsr_publisher_requests_dropped_total", "reason" => reason).increment(1);
+    None
 }
 
 impl Request {
@@ -179,7 +184,7 @@ impl Publisher {
 
     async fn resolve(&self, conn: &mut PgConnection, event: &Event) -> Result<Option<Request>> {
         // Never substitute the generation at consumption: the outbox may lag an unpublish.
-        let (prpa, expected, row_generation) = match u16::try_from(event.version)? {
+        let (prpa, expected, fence) = match u16::try_from(event.version)? {
             RepoFinishedV2::VERSION => {
                 let e = RepoFinishedV2::deserialize(&event.payload)?;
                 (
@@ -192,22 +197,44 @@ impl Publisher {
                 let e = RepoFinishedV1::deserialize(&event.payload)?;
                 (Prpa::new(e.project, e.repository, e.arch), None, None)
             }
-            version => anyhow::bail!("unsupported repo.finished version {version}"),
+            version => {
+                tracing::warn!(
+                    version,
+                    event_id = event.id,
+                    "unsupported repo.finished version"
+                );
+                return Ok(dropped("unknown_version"));
+            }
         };
         let Some(target) = build::resolve_target(conn, &prpa).await? else {
-            return Ok(None);
+            return Ok(dropped("repository_gone"));
         };
-        if expected.is_some_and(|id| id != target.repository_id)
-            || !PgProjects
-                .get_by_name(conn, prpa.project())
-                .await?
-                .is_some_and(|p| p.repo_shard_id == self.shard_id)
+        if expected.is_some_and(|id| id != target.repository_id) {
+            return Ok(dropped("repository_gone"));
+        }
+        if !PgProjects
+            .get_by_name(conn, prpa.project())
+            .await?
+            .is_some_and(|p| p.repo_shard_id == self.shard_id)
         {
             return Ok(None);
         }
+        let repository_id = target.repository_id;
+        let row = PgPublishedRepos.get(conn, repository_id).await?;
+        if row
+            .as_ref()
+            .is_some_and(|r| r.state == PublishState::Unpublished && Some(r.generation) > fence)
+        {
+            return Ok(dropped("withdrawn"));
+        }
+        let fence = if expected.is_some() {
+            fence
+        } else {
+            row.map(|r| r.generation)
+        };
         Ok(Some(Request {
-            repository_id: target.repository_id,
-            row_generation,
+            repository_id,
+            fence,
         }))
     }
 
@@ -224,9 +251,13 @@ impl Publisher {
     }
 
     pub(crate) async fn begin(&self, id: i64, fence: Option<i64>) -> Result<Option<i64>> {
-        let mut tx = self.db.pool().begin().await?;
+        let mut tx = self
+            .db
+            .pool()
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
         // Keep the ordering lock only through Begin, never across a signing RPC.
-        advisory::xact_lock(&mut tx, "publish-order", &id.to_string()).await?;
+        advisory::xact_lock(&mut tx, crate::PUBLISH_REQUEST, &id.to_string()).await?;
         let generation = if self.pending(&mut tx, id, fence).await? {
             Some(PgPublishedRepos.begin(&mut tx, id).await?)
         } else {
@@ -268,7 +299,7 @@ impl Publisher {
                 Some(PublishError::StaleGeneration)
             ) {
                 let mut tx = self.db.pool().begin().await?;
-                advisory::xact_lock(&mut tx, "publish-order", &id.to_string()).await?;
+                advisory::xact_lock(&mut tx, crate::PUBLISH_REQUEST, &id.to_string()).await?;
                 match PgPublishedRepos
                     .mark_failed(&mut tx, id, generation, &error.to_string())
                     .await
@@ -310,7 +341,7 @@ impl Publisher {
             let key = format!("scan:{id}");
             Request {
                 repository_id: id,
-                row_generation: Some(row.generation),
+                fence: Some(row.generation),
             }
             .enqueue(&mut conn, self.shard_id, Some(&key))
             .await?;
@@ -326,7 +357,7 @@ impl TaskHandler for Publisher {
         let id = request.repository_id;
         match claim.item.kind.as_str() {
             "reconcile" => reconcile::recover(&self.area, &self.db, id).await,
-            "publish" => self.publish(id, request.row_generation).await,
+            "publish" => self.publish(id, request.fence).await,
             _ => return Err(TaskFailure::Permanent("unknown publisher task".into())),
         }
         .map_err(|error| {

@@ -245,7 +245,7 @@ impl Trace {
     async fn request(&mut self, arch: &str) -> Result<()> {
         let f = &self.fixture;
         let mut tx = f.db().pool().begin().await?;
-        advisory::xact_lock(&mut tx, "publish-order", &f.id.to_string()).await?;
+        advisory::xact_lock(&mut tx, "publish-request", &f.id.to_string()).await?;
         let fence = PgPublishedRepos
             .get(&mut tx, f.id)
             .await?
@@ -274,7 +274,7 @@ impl Trace {
             "wrong request"
         );
         ensure!(
-            task.payload["row_generation"].as_i64() == fence,
+            task.payload["fence"].as_i64() == fence,
             "wrong publication fence"
         );
         self.requests.append(&mut claims);
@@ -284,7 +284,7 @@ impl Trace {
     async fn ack(&mut self) -> Result<()> {
         let f = &self.fixture;
         while let Some(claim) = self.requests.last() {
-            let fence = claim.item.payload["row_generation"].as_i64();
+            let fence = claim.item.payload["fence"].as_i64();
             if !testing::covered(&f.publisher, f.id, fence).await? {
                 break;
             }
@@ -360,7 +360,7 @@ impl Trace {
             }
             ("Begin", Work::Ready) => {
                 let claim = self.requests.last().context("Begin without demand")?;
-                let fence = claim.item.payload["row_generation"].as_i64();
+                let fence = claim.item.payload["fence"].as_i64();
                 Work::Begun(
                     testing::begin(&f.publisher, f.id, fence)
                         .await?
@@ -408,7 +408,7 @@ impl Trace {
                     ensure!(result.is_err(), "signing ignored backend failure");
                 }
                 let mut tx = f.db().pool().begin().await?;
-                advisory::xact_lock(&mut tx, "publish-order", &f.id.to_string()).await?;
+                advisory::xact_lock(&mut tx, "publish-request", &f.id.to_string()).await?;
                 match PgPublishedRepos
                     .mark_failed(&mut tx, f.id, generation, "injected failure")
                     .await

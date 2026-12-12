@@ -103,8 +103,59 @@ async fn withdrawing_before_the_first_round_leaves_a_fence_and_repeated_requests
         .await?
         .context("fence")?;
     assert_eq!(first.state, PublishState::Unpublished);
-    backend.unpublish(prp).await?;
-    assert_eq!(PublishedRepos::status(backend, prp).await?, Some(first));
+    // A scheduler transaction produces a request between two withdrawals,
+    // but its event is not delivered until after the second one commits.
+    use obsr_model::events::{EventPayload, RepoFinishedV2};
+    let mut producer = fixture.db.db().pool().begin().await?;
+    let id = fixture.target.repository_id;
+    obsr_db::advisory::xact_lock(&mut producer, "publish-request", &id.to_string()).await?;
+    let event = RepoFinishedV2::new(
+        fixture.prpa.clone(),
+        id.try_into()?,
+        Some(first.generation.try_into()?),
+    );
+    obsr_db::events::append(
+        &mut producer,
+        &obsr_db::events::NewEvent {
+            kind: RepoFinishedV2::TYPE,
+            version: RepoFinishedV2::VERSION.try_into()?,
+            payload: &json!(event),
+        },
+    )
+    .await?;
+    let release = async move {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+                AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+        )
+        .fetch_one(&mut *producer)
+        .await?
+        {
+            tokio::task::yield_now().await;
+        }
+        producer.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::try_join!(
+            async { Ok::<_, anyhow::Error>(backend.unpublish(prp).await?) },
+            release
+        )
+    })
+    .await
+    .context("second withdrawal must wait for the producer")??;
+    let second = PublishedRepos::status(backend, prp)
+        .await?
+        .context("second withdrawal")?;
+    assert_eq!(second.state, PublishState::Unpublished);
+    assert!(
+        second.generation
+            > event
+                .publication_generation
+                .context("production fence")?
+                .get()
+    );
+    assert!(second.current_snapshot.is_none());
     let tasks = PgTaskQueue::new(fixture.db.db())
         .claim(
             &format!("publish:{shard_id}"),

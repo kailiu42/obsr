@@ -13,6 +13,7 @@ mbt = ["testing"]
 
 [dependencies]
 anyhow.workspace = true
+metrics.workspace = true
 obsr-config.workspace = true
 obsr-db.workspace = true
 obsr-filestore.workspace = true

@@ -44,6 +44,7 @@ use std::{
     path::PathBuf,
 };
 
+const PUBLISH_REQUEST: &str = "publish-request";
 type Targets = BTreeMap<i64, SchedulingTarget>;
 type States = BTreeMap<i64, PrpaStateUpdate>;
 type Jobs<'a> = BTreeMap<&'a MultibuildName, &'a TargetJob>;
@@ -653,7 +654,9 @@ impl Checker {
             // Order the outbox write with Begin and Unpublish, even when there
             // is no row to lock. Delivery can occur long after a withdrawal.
             let repository_id = target.target.repository_id;
-            advisory::xact_lock(&mut tx, "publish-order", &repository_id.to_string()).await?;
+            // READ COMMITTED gives the following get a fresh snapshot after
+            // a concurrent Unpublish releases this transaction lock.
+            advisory::xact_lock(&mut tx, PUBLISH_REQUEST, &repository_id.to_string()).await?;
             let publication_generation = PgPublishedRepos
                 .get(&mut tx, repository_id)
                 .await?

@@ -18,3 +18,5 @@ mod sign;
 pub mod testing;
 
 pub use requests::Publisher;
+
+const PUBLISH_REQUEST: &str = "publish-request";

@@ -190,7 +190,7 @@ impl Snapshot<Sealed> {
     pub async fn switch(self, db: &Db) -> Result<Snapshot<Current>> {
         let mut tx = db.pool().begin().await?;
         let id = self.round.repository_id;
-        obsr_db::advisory::xact_lock(&mut tx, "publish-order", &id.to_string()).await?;
+        obsr_db::advisory::xact_lock(&mut tx, crate::PUBLISH_REQUEST, &id.to_string()).await?;
         PgPublishedRepos
             .switch_snapshot(
                 &mut tx,

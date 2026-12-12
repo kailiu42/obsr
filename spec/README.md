@@ -295,7 +295,7 @@ Only `published/<repository_id>/<g>-<nonce>/tree/` is served; the sibling
 
 **Request ordering.** The scheduler commits `repo.finished` V2 in the
 same transaction as the `finished` architecture state (`EnvImport`).
-The producer, `Unpublish` and `Begin` take the `publish-order` transaction
+The producer, `Unpublish` and `Begin` take the `publish-request` transaction
 advisory lock keyed by `repository_id` before reading publication state.
 This orders requests even when no publication row exists, without waiting
 for the publisher's long-lived session lock. V2 carries the persistent ID
@@ -311,6 +311,9 @@ Legacy V1 has no fence and is always withdrawn while unpublished.
 A V2 request carrying the generation of the unpublish can restart
 publication. `Unpublish` clears the pointer and enqueues `reconcile` in
 one transaction; reconciliation removes `current` under the volume lock.
+Even a repeated withdrawal advances the fence: a new V2 request may be
+waiting in the outbox while the row still reads `unpublished`. In that
+case `Begin` and `Unpublish` run in the same transaction.
 
 **Durable demand.** The shard consumer advances its outbox cursor and
 enqueues the `publish` task on `publish:<shard_id>` in one transaction,

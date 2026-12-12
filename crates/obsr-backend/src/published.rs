@@ -15,6 +15,8 @@ use sqlx::PgConnection;
 
 use crate::{Backend, BackendError, ByteRange, Download};
 
+const PUBLISH_REQUEST: &str = "publish-request";
+
 /// A child of a published repository directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedListEntry {
@@ -179,31 +181,33 @@ impl PublishedRepos for Backend {
     }
 
     async fn unpublish(&self, prp: &Prp) -> Result<(), BackendError> {
+        let (project_id, id) = {
+            let mut conn = self.db.pool().acquire().await.map_err(PublishError::from)?;
+            let owner = project(&mut conn, prp.project()).await?;
+            (owner.id, repository_id(&mut conn, owner.id, prp).await?)
+        };
         let mut tx = self
             .db
             .pool()
             .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await
             .map_err(PublishError::from)?;
-        // Keep name resolution and shard placement stable across the separate reads.
-        let project = project(&mut tx, prp.project()).await?;
-        let project = PgProjects.lock(&mut tx, project.id).await?;
-        let id = repository_id(&mut tx, project.id, prp).await?;
-        advisory::xact_lock(&mut tx, "publish-order", &id.to_string())
+        advisory::xact_lock(&mut tx, PUBLISH_REQUEST, &id.to_string())
             .await
             .map_err(PublishError::from)?;
-        match PgPublishedRepos.get(&mut tx, id).await? {
-            Some(row) if row.state == PublishState::Unpublished => {}
-            previous => {
-                // A first finished event may still be waiting for delivery. Leave
-                // a generation fence even if the publisher has never started.
-                let generation = match previous {
-                    Some(row) => row.generation,
-                    None => PgPublishedRepos.begin(&mut tx, id).await?,
-                };
-                PgPublishedRepos.unpublish(&mut tx, id, generation).await?;
-            }
+        // Reject a replacement that acquired the same name while we waited.
+        let project = PgProjects.lock(&mut tx, project_id).await?;
+        if repository_id(&mut tx, project_id, prp).await? != id {
+            return Err(BackendError::not_found());
         }
+        // A completion can be in the outbox even before the first round or
+        // between withdrawals. Advance the fence through legal transitions;
+        // the intermediate Publishing state is never externally visible.
+        let generation = match PgPublishedRepos.get(&mut tx, id).await? {
+            Some(row) if row.state != PublishState::Unpublished => row.generation,
+            _ => PgPublishedRepos.begin(&mut tx, id).await?,
+        };
+        PgPublishedRepos.unpublish(&mut tx, id, generation).await?;
         let queue = format!("publish:{}", project.repo_shard_id);
         let payload = json!({ "repository_id": id });
         let mut task = NewTask::new(&queue, "reconcile", &payload);
