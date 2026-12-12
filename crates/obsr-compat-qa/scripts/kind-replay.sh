@@ -17,6 +17,7 @@ if [[ ${1:-} == up ]]; then
     mkdir -p "$kind_dir/keycloak"
     ln -s "$root/deploy/helm" "$workspace/helm"
     cp -r deploy/kind/*.{sh,yaml,env} deploy/kind/manifests "$kind_dir/"
+    cp deploy/kind/keycloak/realm-contract.jq "$kind_dir/keycloak/"
     # OBSR-145: the development realm currently imports no profile or basic
     # scope. Bind the two required identity claims to the real user, not a
     # hardcoded login. Leave authentication, groups and audience unchanged.
