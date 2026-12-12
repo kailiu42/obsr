@@ -66,7 +66,7 @@ jobs:
       - name: Stop oracle and collect logs
         if: always()
         timeout-minutes: 5
-        run: "$COMPAT_ROOT/oracle/down.sh"
+        run: '"$COMPAT_ROOT/oracle/down.sh"'
       - name: Upload reports and oracle logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -81,7 +81,7 @@ jobs:
   obsr-replay:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 120
     env:
       OBSR_COMPAT_OBSR_URL: ${{ vars.OBSR_COMPAT_OBSR_URL }}
     steps:
@@ -92,31 +92,60 @@ jobs:
           OBSR_COMPAT_OBSR_ALICE_TOKEN: ${{ secrets.OBSR_COMPAT_OBSR_ALICE_TOKEN }}
           OBSR_COMPAT_OBSR_BOB_TOKEN: ${{ secrets.OBSR_COMPAT_OBSR_BOB_TOKEN }}
         run: |
-          if [[ -z "$OBSR_COMPAT_OBSR_URL" || -z "$OBSR_COMPAT_OBSR_TOKEN" ||
-                -z "$OBSR_COMPAT_OBSR_ALICE_TOKEN" || -z "$OBSR_COMPAT_OBSR_BOB_TOKEN" ]]; then
-            echo "Skipped: OBSR target not configured (OBSR-33/OBSR-34)" | tee -a "$GITHUB_STEP_SUMMARY"
-            echo "configured=false" >> "$GITHUB_OUTPUT"
+          if [[ -z "$OBSR_COMPAT_OBSR_URL" ]]; then
+            echo "kind=true" >> "$GITHUB_OUTPUT"
+          elif [[ -z "$OBSR_COMPAT_OBSR_TOKEN" || -z "$OBSR_COMPAT_OBSR_ALICE_TOKEN" ||
+                  -z "$OBSR_COMPAT_OBSR_BOB_TOKEN" ]]; then
+            echo "::error::External OBSR target requires admin, alice and bob tokens"
+            exit 1
           else
-            echo "configured=true" >> "$GITHUB_OUTPUT"
+            echo "kind=false" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.target.outputs.configured == 'true'
         with:
           persist-credentials: false
-      - if: steps.target.outputs.configured == 'true'
-        run: rustup toolchain install
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: steps.target.outputs.configured == 'true'
       - name: Install XML validator
-        if: steps.target.outputs.configured == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxml2-utils
       - name: Build harness
-        if: steps.target.outputs.configured == 'true'
         run: cargo build -p obsr-compat-qa --locked
+      - name: Install pinned kind tools
+        if: steps.target.outputs.kind == 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir compat-bin
+          curl -fsSL https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 -o kind
+          curl -fsSL https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl -o kubectl
+          curl -fsSL https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz -o helm.tgz
+          sha256sum -c <<'HASHES'
+          aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind
+          6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f  kubectl
+          6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  helm.tgz
+          HASHES
+          tar xzf helm.tgz linux-amd64/helm
+          install -m755 kind kubectl linux-amd64/helm compat-bin/
+          echo "$RUNNER_TEMP/compat-bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/build-image
+        if: steps.target.outputs.kind == 'true'
+        with: { target: admin, arch: amd64, version: compat }
+      - uses: ./.github/actions/build-image
+        if: steps.target.outputs.kind == 'true'
+        with: { target: backend, arch: amd64, version: compat }
+      - uses: ./.github/actions/build-image
+        if: steps.target.outputs.kind == 'true'
+        with: { target: api, arch: amd64, version: compat }
+      - name: Start disposable OBSR deployment and replay both suites
+        id: local
+        if: steps.target.outputs.kind == 'true'
+        run: |
+          "$COMPAT_ROOT/scripts/kind-replay.sh" up
+          "$COMPAT_ROOT/scripts/kind-replay.sh" deploy
+          "$COMPAT_ROOT/scripts/kind-replay.sh" replay
       - name: Replay against OBSR
-        if: steps.target.outputs.configured == 'true'
+        if: steps.target.outputs.kind == 'false'
         env:
           OBSR_COMPAT_OBSR_TOKEN: ${{ secrets.OBSR_COMPAT_OBSR_TOKEN }}
           OBSR_COMPAT_OBSR_ALICE_TOKEN: ${{ secrets.OBSR_COMPAT_OBSR_ALICE_TOKEN }}
@@ -124,8 +153,11 @@ jobs:
         run: |
           target/debug/obsr-compat-qa --report-dir target/compat/obsr-report \
             replay --target obsr-kind --suite smoke --suite p1 --recordings "$COMMITTED_RECORDINGS"
+      - name: Stop disposable cluster
+        if: always() && steps.target.outputs.kind == 'true' && steps.local.outcome != 'skipped'
+        run: '"$COMPAT_ROOT/scripts/kind-replay.sh" down'
       - name: Upload OBSR report
-        if: always() && steps.target.outputs.configured == 'true'
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: obsr-replay-report-${{ github.run_attempt }}

@@ -13,6 +13,7 @@ body = { kind = "ignore" }
 [[steps]]
 kind = "http"
 name = "create-project"
+pending = { refs = ["OBSR-148"], reason = "Source XML response shape differs", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-project-meta/_meta?comment=create%20project", body_file = "data/project-meta/initial.xml", headers = { "Content-Type" = "application/xml" } }
 expect = { status = 200 }
@@ -29,6 +30,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "update-project"
+pending = { refs = ["OBSR-148"], reason = "Source XML response shape differs", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-project-meta/_meta?comment=update%20project", body_file = "data/project-meta/updated.xml", headers = { "Content-Type" = "application/xml" } }
 expect = { status = 200 }
@@ -53,6 +55,7 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "meta-history"
+pending = { refs = ["OBSR-148"], reason = "Missing empty vrev and version in metadata history", only = "diff", http = 200 }
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-project-meta/_project/_history?meta=1" }
 expect = { status = 200, schema = "compat/source-metadata-history.rng" }

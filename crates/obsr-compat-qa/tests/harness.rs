@@ -372,6 +372,20 @@ async fn exact_exceptions_pending_and_oracle_drift() -> Result<()> {
     )?;
     diff("bearer", 1)?;
     assert_eq!(status()?, "checksum-mismatch");
+    let scoped = format!(
+        "{}\npending = {{ refs = ['OBSR-148'], reason = 'media type', only = 'diff', http = 200 }}",
+        PROBE.replace("/auth", "/dep")
+    );
+    fs::write(&scenario, &scoped)?;
+    diff("bearer", 1)?;
+    assert_eq!(status()?, "checksum-mismatch");
+    let auth = scoped.replace("/dep", "/auth");
+    fs::write(&scenario, &auth)?;
+    diff("bearer", 1)?;
+    assert_eq!(status()?, "diff");
+    fs::write(&scenario, auth.replace("http = 200", "http = 401"))?;
+    diff("bearer", 0)?;
+    assert_eq!(status()?, "pending");
     Ok(())
 }
 

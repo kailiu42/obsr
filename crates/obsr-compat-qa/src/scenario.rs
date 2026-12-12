@@ -58,10 +58,23 @@ pub(crate) struct Step {
 pub(crate) struct Pending {
     pub refs: Vec<String>,
     pub reason: String,
+    pub(crate) only: Option<crate::report::Status>,
+    pub(crate) http: Option<u16>,
 }
 
 impl Pending {
     fn validate(&self) -> Result<()> {
+        use crate::report::Status;
+        if let Some(http) = self.http {
+            StatusCode::from_u16(http).context("invalid pending HTTP status")?;
+        }
+        ensure!(
+            !matches!(
+                self.only,
+                Some(Status::Pass | Status::ExpectedDiff | Status::Pending)
+            ),
+            "pending.only must name a failure verdict"
+        );
         ensure!(
             !self.refs.is_empty(),
             "pending must list at least one issue"

@@ -29,6 +29,7 @@ body = { kind = "text" }
 [[steps]]
 kind = "http"
 name = "write-config"
+pending = { refs = ["OBSR-148"], reason = "Source XML media type differs", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-prjconf/_config?comment=set%20project%20config", body_file = "data/prjconf/prjconf", headers = { "Content-Type" = "text/plain" } }
 expect = { status = 200 }
@@ -45,6 +46,7 @@ body = { kind = "text" }
 [[steps]]
 kind = "http"
 name = "config-history"
+pending = { refs = ["OBSR-148"], reason = "Missing empty vrev and version in metadata history", only = "diff", http = 200 }
 identity = "bob"
 request = { method = "GET", path = "/source/home:alice:compat-prjconf/_project/_history" }
 expect = { status = 200, schema = "compat/source-metadata-history.rng" }
