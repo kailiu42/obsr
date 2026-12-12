@@ -4,7 +4,8 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
 use obsr_db::build::binaries::{
-    BinaryDeps, BinaryFile, BinaryKind, BinaryPackage, BinaryRepository, FullEntry, PgBinaries,
+    BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository, FullEntry,
+    PgBinaries,
 };
 use obsr_db::build::jobs::{BuildJobRepository, NewBuildJob, PgBuildJobs};
 use obsr_db::build::{Target, resolve_target};
@@ -22,7 +23,7 @@ use obsr_dispatcher::testing::{
     FakeWorker, FaultLiveness, JobFixture, Loopback, WORKER_BEARER, gateway, hello, rpc_request,
     settings,
 };
-use obsr_model::types::{Attempt, JobId, MultibuildName, Prpa};
+use obsr_model::types::{Attempt, JobId, Producer, Prpa};
 use obsr_proto::worker::v1::{
     BeginUploadRequest, Ready, ResolveInputsRequest, SourceInput, session_request, session_response,
 };
@@ -328,8 +329,10 @@ fn file(name: &str, filename: &str, hdrmd5: &str, sha256: &str) -> anyhow::Resul
         sha256: sha256.parse()?,
         size: 5,
         mtime: OffsetDateTime::UNIX_EPOCH,
-        job_id: JobId::new(1),
-        job_attempt: Attempt::new(1),
+        origin: BinaryOrigin::Job {
+            id: JobId::new(1),
+            attempt: Attempt::new(1),
+        },
     })
 }
 
@@ -341,7 +344,7 @@ async fn index(
     select: bool,
 ) -> anyhow::Result<()> {
     let mut tx = db.pool().begin().await?;
-    let package: MultibuildName = package.parse()?;
+    let package = Producer::Package(package.parse()?);
     let generation = PgBinaries
         .replace_package_results(&mut tx, target, &package, files, None)
         .await?;

@@ -11,7 +11,7 @@ use obsr_db::build::meta::{BuildMetaRepository, PgBuildMeta};
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMetaRepository};
 use obsr_db::build::{BuildError, Target};
 use obsr_filestore::{StoreError, VolumePath, layout::RepoLayout};
-use obsr_model::types::{Arch, MultibuildName, ProjectName, Prpa, RepoName};
+use obsr_model::types::{Arch, MultibuildName, Producer, ProjectName, Prpa, RepoName};
 use obsr_storage_client::routes::WIPE_PATH;
 use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
@@ -185,7 +185,7 @@ pub(crate) async fn replay(
             if !last.contains_key(package)
                 && !success.contains_key(package)
                 && PgBinaries
-                    .list_package(&mut conn, target, package)
+                    .list_package(&mut conn, target, &Producer::from(package.clone()))
                     .await?
                     .is_empty()
             {

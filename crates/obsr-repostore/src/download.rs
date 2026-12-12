@@ -16,7 +16,7 @@ use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{ObjectReader, StoreError, VolumePath};
 use obsr_model::types::{
-    Arch, Attempt, FileName, JobId, MultibuildName, ProjectName, Prpa, RepoName, Sha256,
+    Arch, Attempt, FileName, JobId, MultibuildName, Producer, ProjectName, Prpa, RepoName, Sha256,
 };
 use obsr_proto::capability::StorageAccess;
 use obsr_storage_client::routes::{
@@ -69,7 +69,7 @@ async fn package_binary(
     indexed_binary(
         &state,
         &prpa,
-        BinaryView::Package(&package),
+        BinaryView::Package(Producer::from(package)),
         name,
         &method,
         &headers,
@@ -96,7 +96,7 @@ async fn worker_binary(
     indexed_binary(
         &state,
         &prpa,
-        BinaryView::Package(&package),
+        BinaryView::Package(Producer::from(package)),
         name,
         &method,
         &headers,
@@ -116,15 +116,15 @@ async fn full_binary(
     indexed_binary(&state, &prpa, BinaryView::Full, name, &method, &headers).await
 }
 
-enum BinaryView<'a> {
-    Package(&'a MultibuildName),
+enum BinaryView {
+    Package(Producer),
     Full,
 }
 
 async fn indexed_binary(
     state: &RepostoreState,
     prpa: &Prpa,
-    view: BinaryView<'_>,
+    view: BinaryView,
     name: FileName,
     method: &Method,
     headers: &HeaderMap,
@@ -134,8 +134,8 @@ async fn indexed_binary(
         let _guard = read_view(state, &target).await?;
         let mut conn = state.db.pool().acquire().await.map_err(internal_error)?;
         let binary = match view {
-            BinaryView::Package(package) => PgBinaries
-                .list_package(&mut conn, &target, package)
+            BinaryView::Package(producer) => PgBinaries
+                .list_package(&mut conn, &target, &producer)
                 .await
                 .map_err(internal_error)?
                 .into_iter()
@@ -154,7 +154,14 @@ async fn indexed_binary(
         };
         drop(conn);
         // The :full link is only a projection. Open its producer directly.
-        let path = RepoLayout::package(target.repository_id, &target.arch, &binary.package)
+        // OBSR-123: Uploaded binaries need a volume path outside the package view.
+        let package = binary.package.as_package().ok_or_else(|| {
+            internal_error(format!(
+                "cannot download binary {} from _volatile",
+                binary.id
+            ))
+        })?;
+        let path = RepoLayout::package(target.repository_id, &target.arch, package)
             .and_then(|dir| dir.join(binary.file.filename.as_str()))
             .map_err(store_error)?;
         let reader = match state.volume.open_object(&path).await {

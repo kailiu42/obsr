@@ -6,12 +6,12 @@ mod solv;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use obsr_db::build::binaries::{BinaryFile, BinaryRepository, FullChange, FullEntry, PgBinaries};
 use obsr_db::build::{Target, describe_target};
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_filestore::{ObjectReader, VolumePath};
-use obsr_model::types::{FileName, MultibuildName, ProjectKind};
+use obsr_model::types::{FileName, MultibuildName, Producer, ProjectKind};
 use obsr_solv::PackageOrder;
 use sqlx::PgTransaction;
 
@@ -28,7 +28,7 @@ pub(crate) struct Delta {
 
 struct Selection {
     name: FileName,
-    producer: MultibuildName,
+    producer: Producer,
     filename: FileName,
     size: u64,
 }
@@ -49,12 +49,13 @@ pub(crate) async fn replace_many(
     let mut names = BTreeSet::new();
     let mut changes = Vec::new();
     for &(package, replacement) in replacements {
-        let old = PgBinaries.list_package(tx, target, package).await?;
+        let producer = Producer::from(package.clone());
+        let old = PgBinaries.list_package(tx, target, &producer).await?;
         if old.is_empty() && replacement.is_none() {
             continue;
         }
         let files = replacement.unwrap_or_default();
-        changes.push((package, files));
+        changes.push((producer, files));
         for file in old.iter().map(|row| &row.file).chain(files) {
             if let Some((header, _)) = Candidate::header(file) {
                 names.insert(header.name.clone());
@@ -74,17 +75,22 @@ pub(crate) async fn replace_many(
     let previous = PgBinaries.resolve_full(tx, target, &affected_paths).await?;
 
     let mut replaced = before;
-    for (package, files) in changes {
+    for (producer, files) in changes {
         replaced = PgBinaries
-            .replace_package_results(tx, target, package, files, Some(replaced))
+            .replace_package_results(tx, target, &producer, files, Some(replaced))
             .await?;
     }
-    let candidates = PgBinaries.list_by_names(tx, target, &affected).await?;
-
-    let mut candidates: Vec<_> = candidates
-        .iter()
-        .filter_map(|row| Candidate::new(&row.file, &row.package, row.id))
-        .collect();
+    let rows = PgBinaries.list_by_names(tx, target, &affected).await?;
+    let mut candidates = Vec::new();
+    for row in &rows {
+        // OBSR-123: Uploaded binaries need their own :full selection rules.
+        let Some(package) = row.package.as_package() else {
+            bail!("cannot select :full candidate {} from _volatile", row.id);
+        };
+        if let Some(candidate) = Candidate::new(&row.file, package, row.id) {
+            candidates.push(candidate);
+        }
+    }
     let mut order = PackageOrder::Standard;
     if !candidates.is_empty() {
         let info = describe_target(tx, target)
@@ -117,7 +123,7 @@ pub(crate) async fn replace_many(
             }));
             selected.push(Selection {
                 name,
-                producer: winner.producer.clone(),
+                producer: Producer::from(winner.producer.clone()),
                 filename: winner.file.filename.clone(),
                 size: winner.file.size,
             });

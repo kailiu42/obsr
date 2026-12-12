@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::future::Future;
 
-use obsr_model::types::{Arch, Attempt, FileName, JobId, Md5, MultibuildName, Sha256};
+use obsr_model::types::{Arch, Attempt, FileName, JobId, Md5, Producer, Sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgConnection, PgTransaction};
@@ -98,7 +98,49 @@ pub enum BinaryKind {
     Other,
 }
 
-/// One file in the replacement result of a package build.
+/// How a file entered the binary index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOrigin {
+    /// Build identity retained even after the job is purged.
+    Job {
+        /// Originating build job.
+        id: JobId,
+        /// Attempt that produced the file.
+        attempt: Attempt,
+    },
+    /// Direct `_repository` upload, with no build job.
+    Upload,
+}
+
+impl BinaryOrigin {
+    fn decode(
+        producer: &Producer,
+        job_id: Option<i64>,
+        job_attempt: Option<i32>,
+    ) -> Result<Self, BuildError> {
+        match (producer, job_id, job_attempt) {
+            (Producer::Package(_), Some(id), Some(attempt)) if id > 0 && attempt > 0 => {
+                Ok(Self::Job {
+                    id: JobId::new(id),
+                    attempt: Attempt::new(attempt.cast_unsigned()),
+                })
+            }
+            (Producer::Volatile, None, None) => Ok(Self::Upload),
+            _ => Err(BuildError::InvalidInput),
+        }
+    }
+
+    /// Returns the originating job for build results only.
+    #[must_use]
+    pub fn job_id(self) -> Option<JobId> {
+        match self {
+            Self::Job { id, .. } => Some(id),
+            Self::Upload => None,
+        }
+    }
+}
+
+/// One file in a producer's replacement result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinaryFile {
     /// A single result filename.
@@ -111,10 +153,8 @@ pub struct BinaryFile {
     pub size: u64,
     /// File modification time.
     pub mtime: OffsetDateTime,
-    /// Originating build job, even after the job is purged.
-    pub job_id: JobId,
-    /// Attempt of the originating job.
-    pub job_attempt: Attempt,
+    /// Build attempt or direct upload.
+    pub origin: BinaryOrigin,
 }
 
 /// Stored file with the identity used by `:full` entries.
@@ -123,8 +163,8 @@ pub struct BinaryFile {
 pub struct Binary {
     /// Identity of an immutable row. Reimporting identical stored values preserves it.
     pub id: i64,
-    /// Package or multibuild flavor that produced the file.
-    pub package: MultibuildName,
+    /// Package, multibuild flavor, or reserved upload producer.
+    pub package: Producer,
     /// File details.
     pub file: BinaryFile,
 }
@@ -176,7 +216,10 @@ pub struct FullBinary {
 /// When changing multiple targets in one transaction, visit them in ascending
 /// `(repository_id, arch)` order.
 pub trait BinaryRepository: Send + Sync {
-    /// Reconciles the package results and returns the new target generation.
+    /// Reconciles one producer's results and returns the new target generation.
+    ///
+    /// [`Producer::Volatile`] accepts only [`BinaryOrigin::Upload`]; packages
+    /// accept only [`BinaryOrigin::Job`]. Mismatches fail before any write.
     ///
     /// Files with identical stored values keep their IDs and selections.
     /// Changed and removed files lose their previous IDs and any `:full`
@@ -193,7 +236,7 @@ pub trait BinaryRepository: Send + Sync {
         &self,
         tx: &mut PgTransaction<'_>,
         target: &Target,
-        package: &MultibuildName,
+        package: &Producer,
         files: &[BinaryFile],
         expected_generation: Option<i64>,
     ) -> impl Future<Output = Result<i64, BuildError>> + Send;
@@ -248,7 +291,7 @@ pub trait BinaryRepository: Send + Sync {
         target: &Target,
     ) -> impl Future<Output = Result<i64, BuildError>> + Send;
 
-    /// Lists all files produced by one package or flavor, ordered by filename.
+    /// Lists all files from one producer, ordered by filename.
     ///
     /// # Errors
     ///
@@ -257,7 +300,7 @@ pub trait BinaryRepository: Send + Sync {
         &self,
         conn: &mut PgConnection,
         target: &Target,
-        package: &MultibuildName,
+        package: &Producer,
     ) -> impl Future<Output = Result<Vec<Binary>, BuildError>> + Send;
 
     /// Lists package binaries on the target whose header names match any requested name.
@@ -314,11 +357,11 @@ impl BinaryRepository for PgBinaries {
         &self,
         tx: &mut PgTransaction<'_>,
         target: &Target,
-        package: &MultibuildName,
+        package: &Producer,
         files: &[BinaryFile],
         expected_generation: Option<i64>,
     ) -> Result<i64, BuildError> {
-        let batch = BinaryBatch::new(files)?;
+        let batch = BinaryBatch::new(package, files)?;
         let generation = advance_generation(tx, target, expected_generation).await?;
         sqlx::query!(
             "DELETE FROM binaries b
@@ -344,8 +387,8 @@ impl BinaryRepository for PgBinaries {
             &batch.sha256s as _,
             &batch.sizes,
             &batch.mtimes,
-            &batch.job_ids,
-            &batch.attempts,
+            &batch.job_ids as _,
+            &batch.attempts as _,
             &batch.names as _,
             &batch.epochs as _,
             &batch.versions as _,
@@ -379,8 +422,8 @@ impl BinaryRepository for PgBinaries {
                 &batch.sha256s as _,
                 &batch.sizes,
                 &batch.mtimes,
-                &batch.job_ids,
-                &batch.attempts,
+                &batch.job_ids as _,
+                &batch.attempts as _,
                 &batch.names as _,
                 &batch.epochs as _,
                 &batch.versions as _,
@@ -518,7 +561,7 @@ impl BinaryRepository for PgBinaries {
         &self,
         conn: &mut PgConnection,
         target: &Target,
-        package: &MultibuildName,
+        package: &Producer,
     ) -> Result<Vec<Binary>, BuildError> {
         sqlx::query_as!(
             BinaryRow,
@@ -675,7 +718,9 @@ fn validate_unique_filename<'a>(
 fn mutation_error(error: sqlx::Error) -> BuildError {
     match constraint(&error) {
         Some("binary_full_entries_binary_fkey") => BuildError::Conflict,
-        Some("prpa_full_state_arch_fkey" | "binaries_name_check") => BuildError::InvalidInput,
+        Some("prpa_full_state_arch_fkey" | "binaries_name_check" | "binaries_origin_check") => {
+            BuildError::InvalidInput
+        }
         _ => BuildError::Database(error),
     }
 }
@@ -685,8 +730,8 @@ struct BinaryBatch<'a> {
     sha256s: Vec<&'a str>,
     sizes: Vec<i64>,
     mtimes: Vec<OffsetDateTime>,
-    job_ids: Vec<i64>,
-    attempts: Vec<i32>,
+    job_ids: Vec<Option<i64>>,
+    attempts: Vec<Option<i32>>,
     names: Vec<Option<&'a str>>,
     epochs: Vec<Option<i64>>,
     versions: Vec<Option<&'a str>>,
@@ -697,7 +742,7 @@ struct BinaryBatch<'a> {
 }
 
 impl<'a> BinaryBatch<'a> {
-    fn new(files: &'a [BinaryFile]) -> Result<Self, BuildError> {
+    fn new(producer: &Producer, files: &'a [BinaryFile]) -> Result<Self, BuildError> {
         let n = files.len();
         let mut seen = HashSet::with_capacity(n);
         let mut batch = Self {
@@ -717,19 +762,25 @@ impl<'a> BinaryBatch<'a> {
         };
         for file in files {
             validate_unique_filename(&file.filename, &mut seen)?;
-            if file.job_id.get() <= 0 || file.job_attempt.get() == 0 {
-                return Err(BuildError::InvalidInput);
-            }
+            let (job_id, attempt) = match (producer, file.origin) {
+                (Producer::Package(_), BinaryOrigin::Job { id, attempt })
+                    if id.get() > 0 && attempt.get() > 0 =>
+                {
+                    let attempt =
+                        i32::try_from(attempt.get()).map_err(|_| BuildError::InvalidInput)?;
+                    (Some(id.get()), Some(attempt))
+                }
+                (Producer::Volatile, BinaryOrigin::Upload) => (None, None),
+                _ => return Err(BuildError::InvalidInput),
+            };
             batch.filenames.push(file.filename.as_str());
             batch.sha256s.push(file.sha256.as_str());
             batch
                 .sizes
                 .push(i64::try_from(file.size).map_err(|_| BuildError::InvalidInput)?);
             batch.mtimes.push(file.mtime);
-            batch.job_ids.push(file.job_id.get());
-            batch
-                .attempts
-                .push(i32::try_from(file.job_attempt.get()).map_err(|_| BuildError::InvalidInput)?);
+            batch.job_ids.push(job_id);
+            batch.attempts.push(attempt);
             let package = match &file.kind {
                 BinaryKind::Package(package) => {
                     package.validate()?;
@@ -766,8 +817,8 @@ struct BinaryRow {
     sha256: String,
     size: i64,
     mtime: OffsetDateTime,
-    job_id: i64,
-    job_attempt: i32,
+    job_id: Option<i64>,
+    job_attempt: Option<i32>,
     full_name: Option<String>,
 }
 
@@ -787,6 +838,8 @@ impl TryFrom<BinaryRow> for Binary {
     type Error = BuildError;
 
     fn try_from(row: BinaryRow) -> Result<Self, Self::Error> {
+        let package = Producer::try_from(row.package_name)?;
+        let origin = BinaryOrigin::decode(&package, row.job_id, row.job_attempt)?;
         let kind = match (
             row.kind.as_str(),
             row.name,
@@ -820,18 +873,40 @@ impl TryFrom<BinaryRow> for Binary {
         };
         Ok(Self {
             id: row.id,
-            package: MultibuildName::try_from(row.package_name)?,
+            package,
             file: BinaryFile {
                 filename: FileName::try_from(row.filename)?,
                 kind,
                 sha256: Sha256::try_from(row.sha256)?,
                 size: u64::try_from(row.size).map_err(|_| BuildError::InvalidInput)?,
                 mtime: row.mtime,
-                job_id: JobId::new(row.job_id),
-                job_attempt: Attempt::new(
-                    u32::try_from(row.job_attempt).map_err(|_| BuildError::InvalidInput)?,
-                ),
+                origin,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inconsistent_stored_origins_are_not_exposed_as_uploads_or_jobs() {
+        let package = "pkg".parse::<Producer>().expect("valid package");
+        for (producer, id, attempt) in [
+            (&package, None, None),
+            (&package, Some(1), None),
+            (&package, None, Some(1)),
+            (&package, Some(0), Some(1)),
+            (&package, Some(1), Some(-1)),
+            (&Producer::Volatile, Some(1), Some(1)),
+            (&Producer::Volatile, Some(1), None),
+            (&Producer::Volatile, None, Some(1)),
+        ] {
+            assert!(matches!(
+                BinaryOrigin::decode(producer, id, attempt),
+                Err(BuildError::InvalidInput)
+            ));
+        }
     }
 }

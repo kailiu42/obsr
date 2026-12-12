@@ -7,7 +7,7 @@ use futures_util::TryStreamExt;
 use obsr_db::build::Target;
 use obsr_db::build::binaries::{BinaryRepository, FullBinary, PgBinaries};
 use obsr_filestore::{ObjectReader, StoreError, Volume, VolumePath, layout::RepoLayout};
-use obsr_model::types::{FileName, MultibuildName};
+use obsr_model::types::{FileName, Producer};
 use obsr_solv::{BinRef, Pool, SolvError};
 use sqlx::PgTransaction;
 
@@ -181,11 +181,15 @@ async fn link(
     target: &Target,
     directory: &VolumePath,
     name: &FileName,
-    producer: &MultibuildName,
+    producer: &Producer,
     filename: &FileName,
     size: u64,
 ) -> Result<()> {
-    let source = RepoLayout::package(target.repository_id, &target.arch, producer)?
+    // OBSR-123: Uploaded binaries need a volume path outside the package view.
+    let package = producer
+        .as_package()
+        .with_context(|| format!("cannot materialize :full entry {name} from _volatile"))?;
+    let source = RepoLayout::package(target.repository_id, &target.arch, package)?
         .join(filename.as_str())?;
     let reader = volume
         .open_object(&source)

@@ -1,6 +1,7 @@
 use obsr_model::events::{
     BuildCancelledV1, BuildFinishedV1, Event, EventPayload, ProjectChange, ProjectChangedV1,
-    RepoAbortV1, RepoFinishedV1, RepoRebuildV1, RepoWipeV1, SourceChange, SourceChangedV1,
+    RepoAbortV1, RepoFinishedV1, RepoRebuildV1, RepoScanV1, RepoWipeV1, SourceChange,
+    SourceChangedV1,
 };
 use obsr_model::types::{Attempt, BuildOutcome, JobId, PackageCode, ProjectName, Prpa, Rev};
 use serde_json::{Value, json};
@@ -142,6 +143,16 @@ fn build_cancelled_v1() {
 }
 
 #[test]
+fn repo_scan_v1() {
+    assert_golden(
+        "repo.scan",
+        include_str!("data/events/repo.scan.v1.json"),
+        RepoScanV1::new(target()),
+        Event::RepoScanV1,
+    );
+}
+
+#[test]
 fn repo_finished_v1() {
     assert_golden(
         "repo.finished",
@@ -262,6 +273,10 @@ fn malformed_known_payloads_are_errors_not_unknown_events() {
         (
             "repo.abort",
             json!({"project": "home:alice", "arch": ["x86_64"]}),
+        ),
+        (
+            "repo.scan",
+            json!({"project": "home:alice", "repository": "Factory"}),
         ),
         (
             "build.finished",

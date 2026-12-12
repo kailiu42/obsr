@@ -3,12 +3,12 @@
 use std::time::Duration;
 
 use obsr_db::build::binaries::{
-    BinaryDeps, BinaryFile, BinaryKind, BinaryPackage, BinaryRepository, FullChange, FullEntry,
-    PgBinaries,
+    BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository, FullChange,
+    FullEntry, PgBinaries,
 };
 use obsr_db::build::{BuildError, Target};
 use obsr_db::testing::TestDb;
-use obsr_model::types::{Attempt, FileName, JobId, MultibuildName};
+use obsr_model::types::{Attempt, FileName, JobId, Producer};
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 
@@ -48,8 +48,10 @@ fn file(name: &str, kind: BinaryKind) -> BinaryFile {
             .expect("valid sha256"),
         size: 3241,
         mtime: OffsetDateTime::from_unix_timestamp(1_701_234_567).expect("valid mtime"),
-        job_id: JobId::new(11),
-        job_attempt: Attempt::new(2),
+        origin: BinaryOrigin::Job {
+            id: JobId::new(11),
+            attempt: Attempt::new(2),
+        },
     }
 }
 
@@ -598,7 +600,7 @@ async fn nul_in_package_metadata_is_rejected_before_mutating_results() {
 async fn concurrent_replacements_do_not_merge_two_results_for_the_same_package() {
     let (db, target, _) = fixture().await;
     let pool = db.db().pool();
-    let package: MultibuildName = "example".parse().expect("valid package");
+    let package: Producer = "example".parse().expect("valid package");
     let mut first = pool.begin().await.expect("begin first importer");
     PgBinaries
         .replace_package_results(
@@ -1015,7 +1017,10 @@ async fn replacing_identical_results_keeps_ids_and_full_entries() {
         .expect("read selections after checksum change");
     assert_eq!(after_cascade.as_slice(), &selected[..1]);
 
-    files[1].job_id = JobId::new(12);
+    files[1].origin = BinaryOrigin::Job {
+        id: JobId::new(12),
+        attempt: Attempt::new(2),
+    };
     assert_eq!(
         PgBinaries
             .replace_package_results(&mut tx, &target, &package, &files, Some(changed))
@@ -1029,8 +1034,254 @@ async fn replacing_identical_results_keeps_ids_and_full_entries() {
         .expect("read binaries after job ID change");
     assert_eq!(after_origin[0], original[0]);
     assert_ne!(after_origin[1].id, after_checksum[1].id);
-    assert_eq!(after_origin[1].file.job_id, files[1].job_id);
+    assert_eq!(after_origin[1].file.origin, files[1].origin);
     tx.commit().await.expect("commit updated results");
+}
+
+#[tokio::test]
+async fn uploads_round_trip_and_keep_their_full_selection_on_exact_replay() {
+    let (db, target, _) = fixture().await;
+    let pool = db.db().pool();
+    let producer = Producer::Volatile;
+    let mut upload = package_file();
+    upload.origin = BinaryOrigin::Upload;
+    let mut tx = pool.begin().await.expect("begin upload");
+    let generation = PgBinaries
+        .replace_package_results(
+            &mut tx,
+            &target,
+            &producer,
+            std::slice::from_ref(&upload),
+            Some(0),
+        )
+        .await
+        .expect("index upload");
+    let original = PgBinaries
+        .list_package(&mut tx, &target, &producer)
+        .await
+        .expect("list uploaded files");
+    let [uploaded] = original.as_slice() else {
+        panic!("expected one uploaded file, got {original:?}");
+    };
+    assert_eq!(uploaded.package, Producer::Volatile);
+    assert_eq!(uploaded.file, upload);
+
+    let entry = full_entry("selected.rpm", uploaded.id);
+    let names = [entry.name.clone()];
+    let generation = PgBinaries
+        .update_full_entries(&mut tx, &target, &[FullChange::Select(entry)], generation)
+        .await
+        .expect("select upload in :full");
+    tx.commit().await.expect("commit upload and selection");
+
+    let mut tx = pool.begin().await.expect("begin upload replay");
+    assert_eq!(
+        PgBinaries
+            .list_by_names(&mut tx, &target, &["example"])
+            .await
+            .expect("find upload by its package header"),
+        original
+    );
+    let selected = PgBinaries
+        .list_full(&mut tx, &target)
+        .await
+        .expect("list upload in :full");
+    let [selection] = selected.as_slice() else {
+        panic!("expected one :full selection, got {selected:?}");
+    };
+    assert_eq!(selection.name, names[0]);
+    assert_eq!(&selection.binary, uploaded);
+    assert_eq!(
+        PgBinaries
+            .resolve_full(&mut tx, &target, &names)
+            .await
+            .expect("resolve selected upload"),
+        selected
+    );
+
+    let replayed = PgBinaries
+        .replace_package_results(
+            &mut tx,
+            &target,
+            &producer,
+            std::slice::from_ref(&upload),
+            Some(generation),
+        )
+        .await
+        .expect("replay identical upload");
+    assert_eq!(replayed, generation + 1);
+    assert_eq!(
+        PgBinaries
+            .list_package(&mut tx, &target, &producer)
+            .await
+            .expect("read upload after replay"),
+        original
+    );
+    assert_eq!(
+        PgBinaries
+            .list_full(&mut tx, &target)
+            .await
+            .expect("read selection after replay"),
+        selected
+    );
+
+    upload.sha256 = "1234123412341234123412341234123412341234123412341234123412341234"
+        .parse()
+        .expect("valid changed sha256");
+    let changed = PgBinaries
+        .replace_package_results(
+            &mut tx,
+            &target,
+            &producer,
+            std::slice::from_ref(&upload),
+            Some(replayed),
+        )
+        .await
+        .expect("replace upload contents");
+    assert_eq!(changed, replayed + 1);
+    let replaced = PgBinaries
+        .list_package(&mut tx, &target, &producer)
+        .await
+        .expect("read changed upload");
+    let [replacement] = replaced.as_slice() else {
+        panic!("expected one replacement upload, got {replaced:?}");
+    };
+    assert_ne!(replacement.id, uploaded.id);
+    assert_eq!(replacement.file, upload);
+    assert!(
+        PgBinaries
+            .resolve_full(&mut tx, &target, &names)
+            .await
+            .expect("read selection after upload contents changed")
+            .is_empty()
+    );
+    tx.commit().await.expect("commit changed upload");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn mismatched_and_mixed_origins_are_invalid_before_replacing_results() {
+    let (db, target, _) = fixture().await;
+    let pool = db.db().pool();
+    let package: Producer = "example:flavor".parse().expect("valid multibuild name");
+    let volatile = Producer::Volatile;
+    let mut files = [
+        file("build.log", BinaryKind::Other),
+        file("upload.log", BinaryKind::Other),
+    ];
+    files[1].origin = BinaryOrigin::Upload;
+
+    let mut tx = pool.begin().await.expect("begin setup");
+    let mut generation = 0;
+    for (producer, file) in [(&package, &files[0]), (&volatile, &files[1])] {
+        generation = PgBinaries
+            .replace_package_results(
+                &mut tx,
+                &target,
+                producer,
+                std::slice::from_ref(file),
+                Some(generation),
+            )
+            .await
+            .expect("index a valid producer and origin pair");
+    }
+    let before_package = PgBinaries
+        .list_package(&mut tx, &target, &package)
+        .await
+        .expect("read package results before rejected replacements");
+    let before_volatile = PgBinaries
+        .list_package(&mut tx, &target, &volatile)
+        .await
+        .expect("read uploads before rejected replacements");
+    tx.commit().await.expect("commit both kinds of results");
+
+    let mut tx = pool.begin().await.expect("begin invalid replacements");
+    for (producer, candidates) in [
+        (&package, &files[1..]),
+        (&volatile, &files[..1]),
+        (&package, &files[..]),
+    ] {
+        let result = PgBinaries
+            .replace_package_results(&mut tx, &target, producer, candidates, Some(generation))
+            .await;
+        assert!(
+            matches!(result, Err(BuildError::InvalidInput)),
+            "invalid origins for {producer}: {candidates:?}, got {result:?}"
+        );
+    }
+    files.swap(0, 1);
+    let result = PgBinaries
+        .replace_package_results(&mut tx, &target, &volatile, &files, Some(generation))
+        .await;
+    assert!(
+        matches!(result, Err(BuildError::InvalidInput)),
+        "mixed origins for {volatile}: {files:?}, got {result:?}"
+    );
+
+    assert_eq!(
+        PgBinaries
+            .full_generation(&mut tx, &target)
+            .await
+            .expect("read generation after rejecting origins"),
+        generation
+    );
+    assert_eq!(
+        PgBinaries
+            .list_package(&mut tx, &target, &package)
+            .await
+            .expect("read package results after rejecting origins"),
+        before_package
+    );
+    assert_eq!(
+        PgBinaries
+            .list_package(&mut tx, &target, &volatile)
+            .await
+            .expect("read uploads after rejecting origins"),
+        before_volatile
+    );
+    tx.commit()
+        .await
+        .expect("invalid input did not abort the transaction");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn database_rejects_inconsistent_binary_origins() {
+    let (db, target, _) = fixture().await;
+    let pool = db.db().pool();
+    for (producer, job_id, attempt) in [
+        ("_volatile", Some(11_i64), Some(2_i32)),
+        ("_volatile", Some(11), None),
+        ("_volatile", None, Some(2)),
+        ("example", None, None),
+        ("example", Some(11), None),
+        ("example", None, Some(2)),
+        ("example", Some(0), Some(2)),
+        ("example", Some(-1), Some(2)),
+        ("example", Some(11), Some(0)),
+        ("example", Some(11), Some(-1)),
+    ] {
+        let error = sqlx::query(
+            "INSERT INTO binaries (
+                 repository_id, arch, package_name, filename, kind, sha256, size, mtime,
+                 job_id, job_attempt
+             ) VALUES ($1, $2, $3, 'result.log', 'other', repeat('a', 64), 1, now(), $4, $5)",
+        )
+        .bind(target.repository_id)
+        .bind(target.arch.as_str())
+        .bind(producer)
+        .bind(job_id)
+        .bind(attempt)
+        .execute(pool)
+        .await
+        .expect_err("schema rejects an invalid producer and job origin pair");
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.constraint()),
+            Some("binaries_origin_check"),
+            "producer={producer}, job ID={job_id:?}, attempt={attempt:?}: {error}"
+        );
+    }
+    db.close().await;
 }
 
 #[tokio::test]
