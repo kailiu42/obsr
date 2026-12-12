@@ -1,5 +1,7 @@
 name: Base images
 
+# Workflow-level paths are safe because no job is required. Switch to job-level
+# change selection before adding any job here to the ruleset.
 on:
   pull_request:
     paths:
@@ -12,6 +14,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   pins:

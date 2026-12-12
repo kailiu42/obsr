@@ -11,6 +11,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use crate::verify_plan::Plan;
 use verification::{UnsafeLints, Verification};
 
+mod changes;
 mod reexports;
 mod rust_scan;
 mod verification;
@@ -166,8 +167,18 @@ pub(crate) fn check() -> Result<()> {
 
 pub(crate) fn verification_plan() -> Result<Plan> {
     let (architecture, workspace) = load_workspace()?;
+    validated_plan(&architecture, &workspace)
+}
+
+pub(crate) fn change_plan(input: &str) -> Result<crate::ci_changes::ChangePlan<'_>> {
+    let (architecture, workspace) = load_workspace()?;
+    let plan = validated_plan(&architecture, &workspace)?;
+    changes::select(&workspace, &plan, input)
+}
+
+fn validated_plan(architecture: &Architecture, workspace: &Workspace) -> Result<Plan> {
     let mut violations = Vec::new();
-    let plan = verification::validate(&architecture, &workspace, &mut violations);
+    let plan = verification::validate(architecture, workspace, &mut violations);
     if !violations.is_empty() {
         bail!(
             "workspace verification violations:\n{}",

@@ -1,4 +1,5 @@
 mod architecture;
+mod ci_changes;
 mod verify_plan;
 
 use std::{env, ffi::OsStr};
@@ -19,7 +20,10 @@ fn main() -> Result<()> {
             println!("Workspace architecture checks passed.");
         }
         (Some(b"verify-plan"), Some(b"--json"), None) => verify_plan::print()?,
-        _ => bail!("usage: cargo xtask check-arch | cargo xtask verify-plan --json"),
+        (Some(b"ci-changes"), None, None) => ci_changes::print()?,
+        _ => bail!(
+            "usage: cargo xtask check-arch | cargo xtask verify-plan --json | cargo xtask ci-changes"
+        ),
     }
     Ok(())
 }
