@@ -166,6 +166,7 @@ tlc_pass() {
       awk '
         /^\[TLC\] Searching for observations:/ { searching = 1 }
         / states generated, .* distinct states found/ && !searching { counts = $0 }
+        /^Finished (checking temporal properties )?in / && !searching { print }
         /^[[:space:]]*\[(ok|violation|failure|warning)\]|^\[TLC\] Searching for observations:|^Observations:| was (not )?observed$/ { print }
         END { if (counts) print counts }
       ' "$log"

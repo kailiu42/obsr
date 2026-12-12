@@ -218,12 +218,18 @@ jobs:
     needs: plan
     if: needs.plan.outputs.quint_models != '[]'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.job_timeout || 60 }}
     strategy:
       fail-fast: false
       matrix:
         model: ${{ fromJSON(needs.plan.outputs.quint_models) }}
         property: [safety, liveness]
+        include:
+          # P-L3 checks liveness over the full signing component.
+          - model: publish
+            property: liveness
+            job_timeout: 180
+            tlc_timeout: 170
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -232,6 +238,8 @@ jobs:
         with:
           java: 'true'
       - name: Verify Quint model with TLC
+        # Leave time for setup and log upload even if TLC times out.
+        timeout-minutes: ${{ matrix.tlc_timeout || 50 }}
         env:
           QUINT_MODEL: ${{ matrix.model }}
           QUINT_PROPERTY: ${{ matrix.property }}
