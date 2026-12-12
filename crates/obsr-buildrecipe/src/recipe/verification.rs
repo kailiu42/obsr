@@ -105,7 +105,11 @@ fn remove_first_shortens_by_one_needle_or_not_at_all() {
 #[kani::proof]
 fn budget_charge_deducts_exactly_or_rejects() {
     let (bytes, depth, len): (usize, usize, usize) = kani::any();
-    let mut budget = Budget { bytes, depth };
+    let mut budget = Budget {
+        bytes,
+        depth,
+        max_depth: 0,
+    };
     let result = budget.charge(len);
     if bytes >= len {
         assert_eq!(result, Ok(()));
@@ -120,7 +124,11 @@ fn budget_charge_deducts_exactly_or_rejects() {
 #[kani::proof]
 fn budget_enter_and_leave_restore_depth() {
     let (bytes, depth): (usize, usize) = kani::any();
-    let mut budget = Budget { bytes, depth };
+    let mut budget = Budget {
+        bytes,
+        depth,
+        max_depth: 0,
+    };
     let result = budget.enter();
     if depth == 0 {
         assert_eq!(result, Err(RecipeError::ResourceLimit));

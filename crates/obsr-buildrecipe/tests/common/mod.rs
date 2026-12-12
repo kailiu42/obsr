@@ -15,7 +15,8 @@ use obsr_buildrecipe::expand::{BuildExpander, ExpandRequest, IntrepoOptions, Mem
 use obsr_buildrecipe::macros::{ExpansionBudget, MacroError, MacroTable};
 use obsr_buildrecipe::prjconf::{BuildConfig, combine_configs, read_config};
 use obsr_buildrecipe::recipe::{
-    PackageIncludes, RecipeContext, RecipeError, RecipeInfo, RecipeType, apk, arch, deb,
+    PackageIncludes, RecipeContext, RecipeError, RecipeInfo, RecipeType, RecipeUsage, apk, arch,
+    deb,
 };
 use obsr_buildrecipe::spec::{SpecError, SpecOptions, SpecParser, SpecUsage};
 use obsr_buildrecipe::version::{self, VersionMode};
@@ -157,7 +158,7 @@ pub(crate) fn load(kind: Kind, path: &Path) -> Result<LoadedCase> {
 pub(crate) fn dump(kind: Kind, path: &Path) -> Result<Value> {
     match kind {
         Kind::Spec => dump_spec_manifest(path),
-        Kind::Recipe => dump_recipe_manifest(path),
+        Kind::Recipe => dump_recipe_manifest(path, RecipeBatchOutput::Canonical),
         _ => {
             let loaded = load(kind, path)?;
             evaluate(kind, &loaded.case, &loaded.input, &loaded.layers)
@@ -294,7 +295,7 @@ pub(crate) fn evaluate(kind: Kind, case: &Case, input: &[u8], layers: &[Vec<u8>]
             Kind::Recipe => {
                 let name = case.recipe_path.as_deref().context("missing recipe path")?;
                 let config = read_config(arch.as_bytes(), config_input);
-                recipe_outcome(&config, name, input)?
+                recipe_outcome(&config, name, input, None)?
             }
             Kind::Spec => unreachable!("spec evaluates all architectures together"),
         };
@@ -349,7 +350,23 @@ fn load_recipe_manifest(path: &Path, manifest: RecipeManifest) -> Result<LoadedC
     })
 }
 
-fn dump_recipe_manifest(path: &Path) -> Result<Value> {
+enum RecipeBatchOutput {
+    Canonical,
+    Measured,
+}
+
+struct RecipeBatchMeasurements {
+    usage: Vec<RecipeUsage>,
+    resource_limits: Vec<usize>,
+}
+
+/// Dumps a recipe case with Rust measurements for multi-recipe manifests only.
+pub(crate) fn dump_recipe_measured(path: &Path) -> Result<Value> {
+    dump_recipe_manifest(path, RecipeBatchOutput::Measured)
+        .with_context(|| path.display().to_string())
+}
+
+fn dump_recipe_manifest(path: &Path, output: RecipeBatchOutput) -> Result<Value> {
     let case: RecipeManifest = read_manifest(path)?;
     if case.recipes.is_empty() {
         let loaded = load_recipe_manifest(path, case)?;
@@ -368,32 +385,69 @@ fn dump_recipe_manifest(path: &Path) -> Result<Value> {
     let layers = read_layers(path, &case.configs)?;
     let parts: Vec<_> = layers.iter().map(Vec::as_slice).collect();
     let config_input = combine_configs(&parts);
+    let mut measurements =
+        matches!(output, RecipeBatchOutput::Measured).then(|| RecipeBatchMeasurements {
+            usage: vec![RecipeUsage::default(); names.len()],
+            resource_limits: vec![0; names.len()],
+        });
     let mut arches = Map::new();
     for arch in &case.arches {
         let config = read_config(arch.as_bytes(), &config_input);
-        let outcomes = names
-            .iter()
-            .zip(&inputs)
-            .map(|(name, input)| recipe_outcome(&config, name, input))
-            .collect::<Result<Vec<_>>>()?;
-        let value = json!({"recipes": outcomes});
+        let mut outcomes = Vec::with_capacity(names.len());
+        for (index, (name, input)) in names.iter().zip(&inputs).enumerate() {
+            let measurement = measurements
+                .as_mut()
+                .map(|m| (&mut m.usage[index], &mut m.resource_limits[index]));
+            outcomes.push(recipe_outcome(&config, name, input, measurement)?);
+        }
+        let mut value = Map::new();
+        value.insert("recipes".to_owned(), Value::Array(outcomes));
+        let value = Value::Object(value);
         ensure!(
             arches.insert(arch.clone(), value).is_none(),
             "duplicate arch {arch}"
         );
     }
-    Ok(Value::Object(arches))
+    let result = Value::Object(arches);
+    if let Some(RecipeBatchMeasurements {
+        usage,
+        resource_limits,
+    }) = measurements
+    {
+        let mut envelope = Map::new();
+        envelope.insert("result".to_owned(), result);
+        envelope.insert("usage".to_owned(), serde_json::to_value(usage)?);
+        envelope.insert(
+            "resource_limits".to_owned(),
+            serde_json::to_value(resource_limits)?,
+        );
+        Ok(Value::Object(envelope))
+    } else {
+        Ok(result)
+    }
 }
 
-fn recipe_outcome(config: &BuildConfig, name: &str, input: &[u8]) -> Result<Value> {
+fn recipe_outcome(
+    config: &BuildConfig,
+    name: &str,
+    input: &[u8],
+    measurement: Option<(&mut RecipeUsage, &mut usize)>,
+) -> Result<Value> {
     let (buildtype, parse): (_, fn(&BuildConfig, &[u8]) -> _) =
         match RecipeType::from_recipe_name(name.as_bytes()) {
-            Some(RecipeType::Dsc) => ("dsc", deb::parse),
-            Some(RecipeType::Arch) => ("arch", arch::parse),
-            Some(RecipeType::Apk) => ("apk", apk::parse),
+            Some(RecipeType::Dsc) => ("dsc", deb::parse_measured),
+            Some(RecipeType::Arch) => ("arch", arch::parse_measured),
+            Some(RecipeType::Apk) => ("apk", apk::parse_measured),
             _ => anyhow::bail!("{name} is not a dsc, PKGBUILD, or APKBUILD recipe"),
         };
-    Ok(match parse(config, input) {
+    let (result, sample) = parse(config, input);
+    if let Some((usage, resource_limits)) = measurement {
+        usage.accumulate_max(sample);
+        if matches!(result, Err(RecipeError::ResourceLimit)) {
+            *resource_limits += 1;
+        }
+    }
+    Ok(match result {
         Ok(info) => json!({"buildtype": buildtype, "result": canonical_recipe(&info)}),
         Err(RecipeError::Malformed(_)) => json!({"buildtype": buildtype, "died": true}),
         Err(error) => json!({"buildtype": buildtype, "error": error.to_string()}),

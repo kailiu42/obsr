@@ -7,7 +7,7 @@ use bstr::{BString, ByteSlice};
 use regex::bytes::Regex;
 
 use super::{
-    RecipeError, RecipeInfo,
+    RecipeError, RecipeInfo, RecipeUsage,
     text::{check_size, lines, regex, remove_first, split, trim_space},
 };
 use crate::{
@@ -92,6 +92,25 @@ impl Target<'_> {
 /// Returns an error if the input is too large or the project's
 /// `%deb_build_profiles` macro cannot be expanded.
 pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeError> {
+    parse_measured(config, input).0
+}
+
+/// Parses a Debian recipe and returns resource usage even if parsing fails.
+pub fn parse_measured(
+    config: &BuildConfig,
+    input: &[u8],
+) -> (Result<RecipeInfo, RecipeError>, RecipeUsage) {
+    let result = parse_control(config, input);
+    (
+        result,
+        RecipeUsage {
+            input_bytes: input.len(),
+            ..RecipeUsage::default()
+        },
+    )
+}
+
+fn parse_control(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeError> {
     check_size(input)?;
     let (arch, os) = get_target_arch_os(config);
     let expanded = MacroTable::from_definitions(&config.macros)

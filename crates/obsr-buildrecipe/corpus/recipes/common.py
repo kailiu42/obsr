@@ -381,7 +381,7 @@ def make_version_batches(root, manifest, cache_dir, rust_bin, limit, report):
             default_profile_only=True,
         ):
             raw = subprocess.check_output([rust_bin, "recipe", case], timeout=120)
-            rejected += add_versions(json.loads(raw), recipes, groups)
+            rejected += add_versions(json.loads(raw)["result"], recipes, groups)
 
         pairs = set()
         observed = set()
@@ -422,9 +422,43 @@ def make_version_batches(root, manifest, cache_dir, rust_bin, limit, report):
             yield "version", case
 
 
+def describe_pins(report, manifest, family):
+    print("## Corpus pins\n", file=report)
+    if family.startswith("debian-") or family == "versions":
+        debian = manifest["debian"]
+        suite = debian["suite"]
+        print(f"- Debian snapshot (`{suite}`): `{debian['snapshot']}`", file=report)
+        for component, digest in sorted(debian["sources_sha256"].items()):
+            print(f"  - `dists/{suite}/{component}/source/Sources.xz` SHA-256: `{digest}`", file=report)
+    if family in ("arch", "versions"):
+        arch = manifest["arch"]
+        repositories = ", ".join(f"`{repo}`" for repo in arch["repositories"])
+        print(f"- Arch packaging state commit: `{arch['commit']}` ({repositories})", file=report)
+    if family in ("alpine", "versions"):
+        print(f"- Alpine aports commit: `{manifest['alpine']['commit']}`", file=report)
+    if family == "versions":
+        settings = manifest["versions"]
+        print(f"- Version pair sampling seed: `{settings['seed']}`; "
+              f"configured random draws per type: `{settings['random_pairs_per_type']}`", file=report)
+
+
+def describe_fingerprint(report, path):
+    # Keep the header first and sort data rows bytewise so sha256sum of the TSV reproduces this.
+    with path.open("r+b") as mapping:
+        header = mapping.readline()
+        rows = sorted(mapping)
+        mapping.seek(len(header))
+        digest = sha256(header)
+        for row in rows:
+            mapping.write(row)
+            digest.update(row)
+    print(f"\n## Corpus fingerprint\n\n- `{path.name}` SHA-256: `{digest.hexdigest()}`", file=report)
+    print(f"- Input rows: {len(rows)}", file=report)
+
+
 def describe(report, family, rows, limit):
     excluded = [row for row in rows if row.reason is not None]
-    qualifier = "sample" if limit is not None else "pinned corpus"
+    qualifier = f"sample, limit {limit}" if limit is not None else "pinned corpus"
     print(f"\n## {family}\n\n{len(rows) - len(excluded)} recipes ({qualifier}), "
           f"{len(excluded)} exclusions.\n", file=report)
     for row in excluded:
@@ -435,28 +469,39 @@ def prepare(args):
     with (HERE / "recipes.toml").open("rb") as file:
         manifest = tomllib.load(file)
     with (args.out / "coverage.md").open("w", encoding="utf-8") as report:
+        describe_pins(report, manifest, args.family)
         if args.family == "versions":
             cases = make_version_batches(args.out, manifest, args.cache, args.rust_bin, args.limit, report)
             for kind, case in cases:
                 print(kind, case, sep="\t")
+            describe_fingerprint(report, args.out / "version-pairs.tsv")
             return
         cache = Cache(args.cache / args.family)
         section, rows = collect(args.family, manifest, cache, args.limit)
         describe(report, args.family, rows, args.limit)
         config = debian_config(section["config"], cache) if args.family.startswith("debian-") else None
-        with (args.out / "sources.tsv").open("w", encoding="utf-8") as mapping:
+        sources = args.out / "sources.tsv"
+        with sources.open("w", encoding="utf-8", newline="\n") as mapping:
             print("case base\tidentity\tsource\tsha256", file=mapping)
             for row in rows:
                 if row.blob:
                     print(name_for(args.family, row.identity), row.identity, row.source, row.blob.name,
                           sep="\t", file=mapping)
+        describe_fingerprint(report, sources)
         for case, _ in make_batches(args.out / "cases", args.family, manifest["arches"], section, rows, config):
             print("recipe", case, sep="\t")
 
 
-def split(case, source, dest):
+def split(case, source, dest, usage):
     ids = json.loads((case / "recipe-ids.json").read_bytes())
     document = json.loads(source.read_bytes())
+    if usage is not None:
+        with usage.open("w", encoding="ascii") as output:
+            for identity, work, limits in zip(
+                ids, document["usage"], document["resource_limits"], strict=True,
+            ):
+                print(json.dumps({"id": identity, "usage": work, "resource_limits": limits}), file=output)
+        document = document["result"]
     with (case / "case.toml").open("rb") as manifest:
         expected_arches = set(tomllib.load(manifest)["arches"])
     if document.keys() != expected_arches or any(
@@ -483,6 +528,7 @@ def main():
     unpack.add_argument("case", type=Path)
     unpack.add_argument("source", type=Path)
     unpack.add_argument("dest", type=Path)
+    unpack.add_argument("--usage", type=Path, help="extract Rust recipe measurements as NDJSON")
     args = parser.parse_args()
     try:
         if args.command == "prepare":
@@ -490,7 +536,7 @@ def main():
                 parser.error("--limit must be positive")
             prepare(args)
         else:
-            split(args.case, args.source, args.dest)
+            split(args.case, args.source, args.dest, args.usage)
     except (ValueError, OSError, tarfile.TarError, Excluded, subprocess.SubprocessError) as error:
         print(f"recipe corpus {args.command}: {error}", file=sys.stderr)
         return 1

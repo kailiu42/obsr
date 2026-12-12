@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
+use obsr_buildrecipe::recipe::RecipeUsage;
 use obsr_buildrecipe::spec::SpecUsage;
 use serde::Deserialize;
 use serde_json::Value;
@@ -31,6 +32,61 @@ struct Args {
     /// Directory of ordered requests, perl and rust NDJSON batches.
     #[arg(long)]
     spec_batches: Option<PathBuf>,
+    /// Per-recipe measurements, excluding synthetic limit cases.
+    #[arg(long)]
+    recipe_usage: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct Measurement {
+    id: String,
+    usage: RecipeUsage,
+    resource_limits: usize,
+}
+
+fn report_usage(path: &Path, report: &mut impl Write) -> Result<usize> {
+    let mut peaks = [
+        ("input_bytes", 0, String::new()),
+        ("expansion_bytes", 0, String::new()),
+        ("max_depth", 0, String::new()),
+        ("line_visits", 0, String::new()),
+        ("glob_compilations", 0, String::new()),
+    ];
+    let mut limits = 0;
+    let mut cases = 0_usize;
+    for line in BufReader::new(File::open(path)?).lines() {
+        let Measurement {
+            id,
+            usage,
+            resource_limits,
+        } = serde_json::from_str(&line?)?;
+        limits += resource_limits;
+        cases += 1;
+        for ((_, max, case), value) in peaks.iter_mut().zip([
+            usage.input_bytes,
+            usage.expansion_bytes,
+            usage.max_depth,
+            usage.line_visits,
+            usage.glob_compilations,
+        ]) {
+            if value > *max || (value == *max && id < *case) {
+                *max = value;
+                case.clone_from(&id);
+            }
+        }
+    }
+    writeln!(
+        report,
+        "\n{cases} recipe cases excluding limit fixtures, {limits} Rust resource limits.\n"
+    )?;
+    for (metric, value, case) in peaks {
+        if value == 0 {
+            writeln!(report, "- `{metric}`: 0")?;
+        } else {
+            writeln!(report, "- `{metric}`: {value} (`{case}`)")?;
+        }
+    }
+    Ok(limits)
 }
 
 #[derive(Deserialize)]
@@ -125,7 +181,7 @@ impl<'a> Comparison<'a> {
         );
     }
 
-    fn finish(mut self, has_spec_batches: bool) -> Result<ExitCode> {
+    fn finish(mut self, has_spec_batches: bool, recipe_usage: Option<&Path>) -> Result<ExitCode> {
         ensure!(self.documents != 0, "no oracle documents");
         let mut stale = 0;
         for known in self.registry {
@@ -162,8 +218,13 @@ impl<'a> Comparison<'a> {
                 usage.lua_work,
             )?;
         }
+        let recipe_failed = if let Some(path) = recipe_usage {
+            report_usage(path, &mut self.report)? != 0 || stale != 0
+        } else {
+            false
+        };
         self.report.flush()?;
-        Ok(if self.unregistered == 0 {
+        Ok(if self.unregistered == 0 && !recipe_failed {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -212,7 +273,7 @@ fn main() -> Result<ExitCode> {
         comparison.report.flush()?;
         return Err(error);
     }
-    comparison.finish(args.spec_batches.is_some())
+    comparison.finish(args.spec_batches.is_some(), args.recipe_usage.as_deref())
 }
 
 fn compare_batches(

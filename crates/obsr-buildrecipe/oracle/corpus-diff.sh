@@ -39,8 +39,8 @@ case $family in ''|debian-dsc|debian-control|arch|alpine|versions) ;; *) usage ;
 [[ $jobs =~ ^[1-9][0-9]{0,5}$ && $shard =~ ^([1-9][0-9]{0,8})/([1-9][0-9]{0,8})$ ]] || usage
 ((BASH_REMATCH[1] <= BASH_REMATCH[2])) || usage
 [[ -z $case_dir || $shard == 1/1 ]] || usage
-if [[ $kind == spec && -z $case_dir && -n ${OBS_BUILD_CHECKOUT:-} ]]; then
-    echo "The rolling spec corpus requires the container oracle, not OBS_BUILD_CHECKOUT." >&2
+if [[ ( -n $family || ( $kind == spec && -z $case_dir ) ) && -n ${OBS_BUILD_CHECKOUT:-} ]]; then
+    echo "The corpus requires the container oracle, not OBS_BUILD_CHECKOUT." >&2
     exit 2
 fi
 mkdir -p -- "$out"
@@ -71,29 +71,39 @@ bin=$repo/target/debug/examples
 mkdir -- "$run_dir"/{perl,rust}
 mkdir -p -- "$run_dir/batch"/{requests,perl,rust}
 failures=0
+timeouts=0
 compare_case() {
-    local kind=$1 path=$2 id
+    local kind=$1 path=$2 id status=0
     id=$(basename -- "${path%/}")
     mkdir -p -- "$run_dir"/{perl,rust}/"$kind"
-    if [[ -f $path/recipe-ids.json ]]; then
+    local stage=$run_dir/stage
+    mkdir -p -- "$stage"
+    "$oracle/run.sh" "$kind" "$path" > "$stage/perl.json" || status=$?
+    if ((status == 124)); then
+        timeouts=$((timeouts + 1))
+        printf -- '- Oracle timeout: `%s/%s`\n' "$kind" "$id" >> "$report"
+        rm -rf -- "$stage"
+        return
+    fi
+    if ((status == 0)) && "$bin/recipe-dump" "$kind" "$path" > "$stage/rust.json"; then
+        if [[ ! -f $path/recipe-ids.json ]]; then
+            mv -- "$stage/perl.json" "$run_dir/perl/$kind/$id.json"
+            mv -- "$stage/rust.json" "$run_dir/rust/$kind/$id.json"
+            return
+        fi
         # Both parsers run once per shard; results are compared per recipe.
-        local stage=$run_dir/stage
         mkdir -p -- "$stage"/{perl,rust}
-        if "$oracle/run.sh" "$kind" "$path" > "$stage/perl.json" &&
-            "$bin/recipe-dump" "$kind" "$path" > "$stage/rust.json" &&
-            python3 -B "$crate/corpus/recipes" split "$path" "$stage/perl.json" "$stage/perl" &&
-            python3 -B "$crate/corpus/recipes" split "$path" "$stage/rust.json" "$stage/rust"; then
+        if python3 -B "$crate/corpus/recipes" split "$path" "$stage/perl.json" "$stage/perl" &&
+            python3 -B "$crate/corpus/recipes" split "$path" "$stage/rust.json" "$stage/rust" \
+                --usage "$stage/usage.ndjson"; then
+            cat -- "$stage/usage.ndjson" >> "$run_dir/usage.ndjson"
             find "$stage/perl" -name '*.json' -exec mv -t "$run_dir/perl/$kind/" -- {} +
             find "$stage/rust" -name '*.json' -exec mv -t "$run_dir/rust/$kind/" -- {} +
             rm -rf -- "$stage"
             return
         fi
-        rm -rf -- "$stage"
-    elif "$oracle/run.sh" "$kind" "$path" > "$run_dir/perl/$kind/$id.json" &&
-        "$bin/recipe-dump" "$kind" "$path" > "$run_dir/rust/$kind/$id.json"; then
-        return
     fi
-    rm -f -- "$run_dir"/{perl,rust}/"$kind/$id.json"
+    rm -rf -- "$stage"
     failures=$((failures + 1))
     printf -- '- Runner failure: `%s/%s`\n' "$kind" "$id" >> "$report"
 }
@@ -147,6 +157,7 @@ if [[ -n $family ]]; then
         compare_case "$shard_kind" "$shard_dir"
     done < "$run_dir/shards.tsv"
     if [[ $family != versions ]]; then
+        touch "$run_dir/usage.ndjson"
         for case_dir in "$oracle"/limits/recipe/*/; do
             compare_case recipe "$case_dir"
         done
@@ -214,6 +225,8 @@ fi
 diff_args=()
 if [[ $kind == spec ]]; then
     diff_args+=(--spec-batches "$run_dir/batch")
+elif [[ -n $family && $family != versions ]]; then
+    diff_args+=(--recipe-usage "$run_dir/usage.ndjson")
 fi
 status=0
 "$bin/recipe-diff" "$run_dir/perl" "$run_dir/rust" \
@@ -224,9 +237,10 @@ if [[ -f $run_dir/diff.md ]]; then
     printf '\n' >> "$report"
     cat -- "$run_dir/diff.md" >> "$report"
 fi
-printf '\nElapsed: %ss. Runner failures: %s.\n' "$SECONDS" "$failures" >> "$report"
+printf '\nElapsed: %ss. Runner failures: %s. Oracle timeouts: %s.\n' \
+    "$SECONDS" "$failures" "$timeouts" >> "$report"
 cat -- "$report"
-if ((failures > 0)); then
+if ((failures + timeouts > 0)); then
     exit 1
 fi
 exit "$status"

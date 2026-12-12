@@ -61,6 +61,13 @@ undefined remote asset fields are omitted; an undefined array element is
 `null`. Corpus batches list several files in `recipes` instead of `input`;
 each architecture then holds `{"recipes": [...]}` in the same order, and
 `corpus/recipes split` turns a batch into one document per recipe.
+For these multi-file cases only, `recipe-dump` wraps the architecture map
+in `result`. Parallel arrays `usage` and `resource_limits` hold each recipe's
+per-field maxima and count of `ResourceLimit` outcomes across architectures,
+respectively, in input order. `split --usage FILE` writes one NDJSON record
+per recipe (`id`, `usage`, `resource_limits`) outside the compared documents.
+The report excludes synthetic limit cases from these measurements. Ties for
+nonzero maxima use the lexicographically first case ID.
 
 A `version` case uses `input.versions` if that file is present. It reads one
 `BINARYTYPE<TAB>LEFT<TAB>RIGHT` comparison per line and returns

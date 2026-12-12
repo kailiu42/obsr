@@ -9,7 +9,7 @@ use clap::Parser;
 
 use common::Kind;
 
-/// Print a recipe case as canonical JSON without running the Perl oracle.
+/// Print canonical JSON without running the Perl oracle; recipe batches include usage.
 #[derive(Parser)]
 struct Args {
     #[arg(
@@ -34,7 +34,11 @@ fn main() -> Result<()> {
     }
     let kind = args.kind.expect("clap requires a kind outside batch mode");
     let case = args.case.expect("clap requires a case outside batch mode");
-    let output = common::dump(kind, &case)?;
+    let output = if kind == Kind::Recipe {
+        common::dump_recipe_measured(&case)?
+    } else {
+        common::dump(kind, &case)?
+    };
     serde_json::to_writer(&mut stdout, &output)?;
     stdout.write_all(b"\n")?;
     Ok(())

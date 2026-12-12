@@ -84,3 +84,7 @@ Upstream has no work limits. The ports reject recipes over 4 MiB, more than
 `RecipeError::ResourceLimit`. An APKBUILD multi-line quoted value is scanned
 for balance incrementally instead of being re-split for each added line.
 The corresponding oracle cases are in `oracle/limits/recipe/`.
+`deb::parse_measured`, `arch::parse_measured` and `apk::parse_measured`
+return `RecipeUsage` even on errors. Input size applies to all three formats;
+Arch and Alpine also track expansion bytes. Alpine tracks peak nesting,
+line visits (262,144 per parse) and glob compilations (512 per parse).

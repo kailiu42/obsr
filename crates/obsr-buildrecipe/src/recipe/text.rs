@@ -137,6 +137,7 @@ pub(super) fn escape_percent(input: &[u8]) -> Vec<u8> {
 pub(super) struct Budget {
     pub(super) bytes: usize,
     pub(super) depth: usize,
+    pub(super) max_depth: usize,
 }
 
 impl Budget {
@@ -144,7 +145,16 @@ impl Budget {
         Self {
             bytes: MAX_EXPANSION_BYTES,
             depth: MAX_EXPANSION_DEPTH,
+            max_depth: 0,
         }
+    }
+
+    pub(super) fn bytes_used(&self) -> usize {
+        MAX_EXPANSION_BYTES.saturating_sub(self.bytes)
+    }
+
+    pub(super) fn max_depth(&self) -> usize {
+        self.max_depth
     }
 
     /// Charges for producing `len` bytes of expanded text.
@@ -162,6 +172,9 @@ impl Budget {
             .depth
             .checked_sub(1)
             .ok_or(RecipeError::ResourceLimit)?;
+        self.max_depth = self
+            .max_depth
+            .max(MAX_EXPANSION_DEPTH.saturating_sub(self.depth));
         Ok(())
     }
 

@@ -12,7 +12,7 @@ use bstr::BString;
 use regex::bytes::{Captures, Regex};
 
 use super::{
-    RecipeError, RecipeInfo, RemoteAsset,
+    RecipeError, RecipeInfo, RecipeUsage, RemoteAsset,
     ifs::IfStack,
     text::{Budget, check_size, escape_percent, lines, percent_decode, push_percent, regex, split},
 };
@@ -44,8 +44,32 @@ type Vars = HashMap<BString, Vec<BString>>;
 /// Returns [`RecipeError::Malformed`] where upstream dies (an `elif` without
 /// `if`) and [`RecipeError::ResourceLimit`] when expansion grows too large.
 pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeError> {
-    check_size(input)?;
+    parse_measured(config, input).0
+}
+
+/// Parses a `PKGBUILD` and returns resource usage even if parsing fails.
+pub fn parse_measured(
+    config: &BuildConfig,
+    input: &[u8],
+) -> (Result<RecipeInfo, RecipeError>, RecipeUsage) {
     let mut budget = Budget::new();
+    let result = check_size(input).and_then(|()| parse_variables(config, input, &mut budget));
+    (
+        result,
+        RecipeUsage {
+            input_bytes: input.len(),
+            expansion_bytes: budget.bytes_used(),
+            max_depth: budget.max_depth(),
+            ..RecipeUsage::default()
+        },
+    )
+}
+
+fn parse_variables(
+    config: &BuildConfig,
+    input: &[u8],
+    budget: &mut Budget,
+) -> Result<RecipeInfo, RecipeError> {
     let mut vars = Vars::new();
     let mut ifs = IfStack::default();
     let mut lines = lines(input).into_iter();
@@ -62,7 +86,7 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
                 continue;
             }
             let empty_test = captures.get(2).is_some_and(|flag| flag.as_bytes() == b"-z");
-            let words = unquotesplit(group(&captures, 3), &vars, &mut budget)?;
+            let words = unquotesplit(group(&captures, 3), &vars, budget)?;
             let empty = words.iter().all(|word| word.is_empty());
             ifs.push(empty == empty_test);
             continue;
@@ -98,7 +122,7 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
                 budget.charge(next.len() + 1)?;
             }
         }
-        let words = unquotesplit(&value, &vars, &mut budget)?;
+        let words = unquotesplit(&value, &vars, budget)?;
         if append {
             vars.entry(name).or_default().extend(words);
         } else {
