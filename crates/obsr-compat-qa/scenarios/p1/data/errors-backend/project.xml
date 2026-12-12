@@ -1,0 +1,10 @@
+<project name="home:alice:compat-errors-backend">
+  <title>Compatibility backend errors</title>
+  <description/>
+  <publish>
+    <disable/>
+  </publish>
+  <repository name="standard">
+    <arch>x86_64</arch>
+  </repository>
+</project>
