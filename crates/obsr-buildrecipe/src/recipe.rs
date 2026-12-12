@@ -121,12 +121,11 @@ impl RecipeType {
     #[must_use]
     pub const fn is_enabled(self) -> bool {
         match self {
-            Self::Dsc | Self::Apk => true,
+            Self::Dsc | Self::Apk | Self::Arch => true,
             Self::Spec
             | Self::Kiwi
             | Self::ProductCompose
             | Self::LiveBuild
-            | Self::Arch
             | Self::Collax
             | Self::Snapcraft
             | Self::Appimage
