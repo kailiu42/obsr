@@ -7,10 +7,14 @@
 #[path = "../strategies/mod.rs"]
 mod strategies;
 
+mod apk;
+mod arch;
+mod deb;
 mod deps;
 mod expand;
 mod expr;
 mod macros;
 mod preprocess;
 mod prjconf;
+mod spec;
 mod version;
