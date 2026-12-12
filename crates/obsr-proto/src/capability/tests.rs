@@ -6,8 +6,8 @@ use ed25519_dalek::Signer as _;
 use prost::Message as _;
 
 use super::{
-    AccessDenied, CapabilityKeyring, CapabilitySigner, IssueError, KeyError, StorageAccess,
-    VerifyError,
+    AccessDenied, CapabilityKeyring, CapabilitySigner, CapabilityToken, IssueError, KeyError,
+    MalformedCapability, StorageAccess, VerifyError,
 };
 use crate::worker::v1::{BinaryGrant, CapabilityClaims, SourceGrant};
 
@@ -97,6 +97,34 @@ fn fixed_vector_is_issued_and_verified() {
     let verified = keyring().verify(TOKEN, NOW).expect("verify fixed vector");
     assert_eq!(verified.worker_id(), "worker-7");
     assert_eq!(verified.ensure_lease(42, 3, 9), Ok(()));
+}
+
+#[test]
+fn opaque_wrapper_does_not_require_v1_envelope() {
+    let wire = "obsrcap.v2.Opaque-token_01";
+    let token = CapabilityToken::try_from(wire.to_owned()).expect("transport-safe fixture");
+    assert_eq!(token.as_str(), wire);
+}
+
+#[test]
+fn opaque_wrapper_rejects_nonconforming_wire_values() {
+    for (kind, wire) in [
+        ("empty", ""),
+        ("wrong prefix", "notcap.v1.test"),
+        ("missing prefix separator", "obsrcap-v1.test"),
+        ("carriage return", "obsrcap.v1.test\r"),
+        ("line feed", "obsrcap.v1.test\n"),
+        ("tab", "obsrcap.v1.test\t"),
+        ("space", "obsrcap.v1.test value"),
+        ("non-ASCII", "obsrcap.v1.tést"),
+        ("padding", "obsrcap.v1.test="),
+    ] {
+        assert_eq!(
+            CapabilityToken::try_from(wire.to_owned()),
+            Err(MalformedCapability),
+            "{kind}",
+        );
+    }
 }
 
 #[test]
@@ -288,12 +316,13 @@ fn issuer_and_verifier_enforce_claim_limits() {
 }
 
 #[test]
-fn issuer_and_verifier_enforce_the_wire_size_limit() {
+fn issuer_wrapper_and_verifier_enforce_the_wire_size_limit() {
     let signer = signer();
     let keyring = keyring();
     let mut claims = claims();
     claims.worker_id = "w".repeat(5961);
     let token = signer.issue(&claims).expect("issue at 8192 bytes");
+    let token = CapabilityToken::try_from(token.into_string()).expect("wrap signed capability");
     assert_eq!(token.as_str().len(), 8192);
     assert!(keyring.verify(token.as_str(), NOW).is_ok());
 
@@ -304,6 +333,10 @@ fn issuer_and_verifier_enforce_the_wire_size_limit() {
     assert_eq!(
         keyring.verify(&oversized, NOW).err(),
         Some(VerifyError::TokenTooLong),
+    );
+    assert_eq!(
+        CapabilityToken::try_from(oversized),
+        Err(MalformedCapability),
     );
 }
 

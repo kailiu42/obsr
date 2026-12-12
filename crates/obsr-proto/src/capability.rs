@@ -25,7 +25,7 @@ const ENCODED_SIGNATURE_LEN: usize = (Signature::BYTE_SIZE * 8).div_ceil(6);
 // Excludes the key ID and claims; includes both separators after PREFIX.
 const FRAMING_LEN: usize = PREFIX.len() + 2 + ENCODED_SIGNATURE_LEN;
 
-/// An issued bearer token. Its wire value is deliberately omitted from `Debug`.
+/// An opaque bearer token. Its wire value is deliberately omitted from `Debug`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CapabilityToken(String);
 
@@ -46,6 +46,33 @@ impl CapabilityToken {
 impl fmt::Debug for CapabilityToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("CapabilityToken([redacted])")
+    }
+}
+
+/// A bearer token wire value failed the lexical checks for transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("malformed capability token")]
+pub struct MalformedCapability;
+
+impl TryFrom<String> for CapabilityToken {
+    type Error = MalformedCapability;
+
+    /// Wraps a received token for transport without parsing or verifying it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MalformedCapability`] if the wire value does not start with
+    /// `obsrcap.`, exceeds 8 KiB, or contains bytes outside `[A-Za-z0-9._-]`.
+    fn try_from(wire: String) -> Result<Self, Self::Error> {
+        if wire.len() > MAX_TOKEN_BYTES
+            || !wire.starts_with("obsrcap.")
+            || !wire
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err(MalformedCapability);
+        }
+        Ok(Self(wire))
     }
 }
 
