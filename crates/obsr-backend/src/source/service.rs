@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use bytes::Bytes;
 use obsr_db::pool::Db;
@@ -10,18 +9,18 @@ use obsr_db::source::projects::{Project, ProjectMetaSpec};
 use obsr_model::types::{FileName, PackageName, ProjectName, Rev};
 use obsr_model::xml::directory::{DirectoryEntry, DirectoryItem};
 use obsr_model::xml::{Directory, RevisionList};
-use obsr_source::placement::PgShardCatalog;
+use obsr_storage_client::StorageClient;
 use obsr_storage_client::v1::{
     CommitEntry as WireEntry, CommitFiles, CommitTarget as WireTarget,
     PackageCommitRequest as CommitRequest, PackageCommitResponse as CommitResponse,
 };
-use obsr_storage_client::{ServiceToken, ShardRouter, StorageClient};
 
 use super::{
     BlobInfo, BlobRead, ByteRange, CommitOptions, CommitTarget, FileDownload, FileListCommit,
     FileUpload, MetaUpdate, ReadOptions, SourceErrorKind, SourceFuture, SourceService,
     SourceServiceError, SourceStream, UploadFile, UploadTarget, listing, metadata,
 };
+use crate::backend::service_storage_client;
 
 /// Reads repository state from PostgreSQL and routes blob, commit and expansion operations.
 #[derive(Debug, Clone)]
@@ -45,9 +44,8 @@ impl BackendSourceService {
     ///
     /// Returns an internal error if the storage HTTP client cannot be initialized.
     pub fn connect(db: Db, token_path: impl Into<PathBuf>) -> Result<Self, SourceServiceError> {
-        let router = ShardRouter::new(Arc::new(PgShardCatalog::new(db.clone())));
-        let client = StorageClient::new(router, ServiceToken::new(token_path))
-            .map_err(|error| SourceServiceError::internal(error.without_url()))?;
+        let client =
+            service_storage_client(&db, token_path.into()).map_err(SourceServiceError::internal)?;
         Ok(Self::new(db, client))
     }
 

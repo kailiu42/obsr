@@ -8,10 +8,11 @@ publish.workspace = true
 repository.workspace = true
 
 [features]
-# Loopback srcstore fixture for dependents' integration tests.
-testing = ["obsr-source/testing"]
+# Loopback storage fixtures for dependents' integration tests.
+testing = ["obsr-source/testing", "obsr-storage-client/server", "dep:axum", "dep:serde", "dep:tempfile"]
 
 [dependencies]
+axum = { workspace = true, optional = true }
 bytes.workspace = true
 futures-util.workspace = true
 httpdate = "1"
@@ -21,8 +22,10 @@ obsr-model.workspace = true
 obsr-source.workspace = true
 obsr-storage-client.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
+serde = { workspace = true, optional = true }
 serde_json.workspace = true
 sqlx.workspace = true
+tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true

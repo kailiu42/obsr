@@ -1,10 +1,14 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use obsr_db::build::BuildError;
 use obsr_db::pool::Db;
 use obsr_db::publish::PublishError;
 use obsr_db::redis::Redis;
 use obsr_db::source::projects::ProjectError;
+use obsr_source::placement::PgShardCatalog;
 use obsr_storage_client::v1::ContentRange;
-use obsr_storage_client::{ClientError, RoutingError, StorageClient};
+use obsr_storage_client::{ClientError, RoutingError, ServiceToken, ShardRouter, StorageClient};
 use reqwest::StatusCode;
 use reqwest::header::HeaderName;
 use thiserror::Error;
@@ -28,6 +32,19 @@ impl Backend {
         }
     }
 
+    /// Uses the application database as the shard catalog and reads credentials from `token_path`.
+    ///
+    /// The token file is not opened until a storage request is made.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error if the storage HTTP client cannot be initialized.
+    pub fn connect(db: Db, token_path: impl Into<PathBuf>) -> Result<Self, BackendError> {
+        let storage = service_storage_client(&db, token_path.into())
+            .map_err(|error| BackendError(Failure::Client(error)))?;
+        Ok(Self::new(db, storage))
+    }
+
     /// Enables best-effort live log reads and worker heartbeat lookups.
     #[must_use]
     pub fn with_redis(mut self, redis: Redis) -> Self {
@@ -36,7 +53,15 @@ impl Backend {
     }
 }
 
-/// A build control, result lookup, or storage operation failed.
+pub(crate) fn service_storage_client(
+    db: &Db,
+    token_path: PathBuf,
+) -> Result<StorageClient, reqwest::Error> {
+    let router = ShardRouter::new(Arc::new(PgShardCatalog::new(db.clone())));
+    StorageClient::new(router, ServiceToken::new(token_path)).map_err(reqwest::Error::without_url)
+}
+
+/// Build backend initialization or an operation failed.
 #[derive(Debug, Error)]
 #[error(transparent)]
 pub struct BackendError(Failure);
@@ -131,6 +156,8 @@ enum Failure {
     Project(#[source] ProjectError),
     #[error("repository publication lookup failed")]
     Publication(#[source] PublishError),
+    #[error("repository storage client initialization failed")]
+    Client(#[source] reqwest::Error),
     #[error("repository storage operation failed")]
     Storage(#[source] ClientError),
     #[error("invalid storage {0} header")]

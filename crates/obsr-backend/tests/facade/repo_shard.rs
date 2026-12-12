@@ -1,0 +1,245 @@
+use std::error::Error;
+use std::time::{Duration, UNIX_EPOCH};
+
+use obsr_backend::testing::{TestRepoShard, TestSourceStore};
+use obsr_backend::{
+    Backend, BackendErrorKind, BuildResults, ByteRange, ContentRange, Download, LogSelect,
+    LogService,
+};
+use obsr_db::testing::{TestDb, TestRedis};
+use obsr_model::types::FileName;
+use obsr_storage_client::ClientError;
+use reqwest::StatusCode;
+
+use super::{ARTIFACT, Fixture, LIVE_LOG_TEST_LOCK, REPOSITORY_NAME, body};
+
+const ARCHIVE: &[u8] = b"archived";
+
+async fn start() -> (Fixture, TestRepoShard) {
+    let db = TestDb::start().await;
+    let source = TestSourceStore::start(db.db()).await;
+    let repo = TestRepoShard::start(db.db()).await;
+    assert_eq!(
+        source.repo_shard_id(),
+        repo.shard_id(),
+        "starting the repo fixture replaces the placeholder without changing its ID"
+    );
+    let backend =
+        Backend::connect(db.db().clone(), repo.token_path()).expect("connect to test repository");
+    let fixture = Fixture::with_registered_shards(db, backend, None).await;
+    (fixture, repo)
+}
+
+async fn assert_download(download: Download, expected: &[u8], range: Option<ContentRange>) {
+    assert_eq!(download.len, expected.len() as u64);
+    assert_eq!(download.content_range, range);
+    assert_eq!(body(download).await, expected);
+}
+
+#[tokio::test]
+async fn reads_archived_logs_with_ranges_and_requires_the_repository_token() {
+    let (fixture, repo) = start().await;
+    let Fixture {
+        db,
+        backend,
+        prpa,
+        package,
+        ..
+    } = fixture;
+    let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for (which, expected) in [
+        (LogSelect::Last, ARCHIVE),
+        (LogSelect::LastSucceeded, b"successful"),
+    ] {
+        repo.put_package_log(&prpa, &package, which, expected, modified);
+        let log = backend
+            .archived_log(&prpa, &package, which, None)
+            .await
+            .expect("read selected archive");
+        assert_download(log, expected, None).await;
+    }
+
+    for (requested, start, end, expected) in [
+        (
+            ByteRange::Inclusive { start: 1, end: 3 },
+            1,
+            3,
+            b"rch".as_slice(),
+        ),
+        (ByteRange::From(5), 5, 7, b"ved"),
+        (ByteRange::Suffix(2), 6, 7, b"ed"),
+    ] {
+        let log = backend
+            .archived_log(&prpa, &package, LogSelect::Last, Some(requested))
+            .await
+            .expect("read a range from the archive");
+        let selected = ContentRange {
+            start,
+            end,
+            complete_length: ARCHIVE.len() as u64,
+        };
+        assert_download(log, expected, Some(selected)).await;
+    }
+    let error = backend
+        .archived_log(
+            &prpa,
+            &package,
+            LogSelect::Last,
+            Some(ByteRange::From(ARCHIVE.len() as u64)),
+        )
+        .await
+        .expect_err("read starting at the end of the archive");
+    assert_eq!(
+        error.kind(),
+        BackendErrorKind::RangeNotSatisfiable {
+            complete_length: Some(ARCHIVE.len() as u64),
+        }
+    );
+    let entry = backend
+        .archived_log_entry(&prpa, &package, LogSelect::Last)
+        .await
+        .expect("read archive metadata with HEAD");
+    assert_eq!(entry.len, ARCHIVE.len() as u64);
+    assert_eq!(entry.last_modified, Some(modified));
+
+    let token_dir = tempfile::tempdir().expect("create service token directory");
+    let token = token_dir.path().join("token");
+    let late_token = Backend::connect(db.db().clone(), token.as_path())
+        .expect("connect before the token file is created");
+    std::fs::copy(repo.token_path(), &token).expect("publish valid service token after connecting");
+    let log = late_token
+        .archived_log(&prpa, &package, LogSelect::Last, None)
+        .await
+        .expect("read with the newly available token file");
+    assert_download(log, ARCHIVE, None).await;
+
+    std::fs::write(token, "wrong-repository-token").expect("write mismatched service token");
+    let error = late_token
+        .archived_log(&prpa, &package, LogSelect::Last, None)
+        .await
+        .expect_err("an incorrect service token must not read an existing archive");
+    assert_eq!(error.kind(), BackendErrorKind::Internal);
+    let Some(ClientError::Http(response)) = error
+        .source()
+        .and_then(|cause| cause.downcast_ref::<ClientError>())
+    else {
+        panic!("expected a storage HTTP error, got {error:?}");
+    };
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    repo.remove_package_log(&prpa, &package, LogSelect::Last);
+    let error = backend
+        .archived_log(&prpa, &package, LogSelect::Last, None)
+        .await
+        .expect_err("an absent archive must not return another selection");
+    assert_eq!(error.kind(), BackendErrorKind::NotFound);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn reads_package_and_repository_binaries_with_ranges() {
+    let (fixture, repo) = start().await;
+    let Fixture {
+        db,
+        backend,
+        prpa,
+        package,
+        ..
+    } = fixture;
+    let artifact: FileName = ARTIFACT.parse().expect("artifact filename");
+    let repository: FileName = REPOSITORY_NAME.parse().expect("repository filename");
+    repo.put_binary(&prpa, &package, &artifact, b"artifact".as_slice());
+    repo.put_repository_binary(&prpa, &repository, b"selected".as_slice());
+
+    let partial = ContentRange {
+        start: 3,
+        end: 7,
+        complete_length: 8,
+    };
+    for (range, selected, artifact_bytes, repository_bytes) in [
+        (None, None, b"artifact".as_slice(), b"selected".as_slice()),
+        (Some(ByteRange::From(3)), Some(partial), b"ifact", b"ected"),
+    ] {
+        let file = backend
+            .open_binary(&prpa, &package, &artifact, range)
+            .await
+            .expect("read package artifact");
+        assert_eq!(
+            file.etag.as_deref(),
+            Some("\"8e5b948a454515dbabfc7eb718daa52f\"")
+        );
+        assert_download(file, artifact_bytes, selected).await;
+
+        let file = backend
+            .open_repository_binary(&prpa, &repository, range)
+            .await
+            .expect("read repository selection");
+        assert_eq!(
+            file.etag.as_deref(),
+            Some("\"ef7de3f485174ff47f061ad27d83d0ee\"")
+        );
+        assert_download(file, repository_bytes, selected).await;
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn switches_from_live_to_staged_then_archived_log() {
+    let _guard = LIVE_LOG_TEST_LOCK.lock().await;
+    let (mut fixture, repo) = start().await;
+    let valkey = TestRedis::start().await;
+    let redis = valkey.redis();
+    fixture.backend = fixture.backend.with_redis(redis.clone());
+    fixture.enqueue_jobs(&[&fixture.package]).await;
+    let lease = fixture.claim_job("worker").await;
+    let job = lease.job;
+    let prpa = &fixture.prpa;
+    let package = &fixture.package;
+    let backend = &fixture.backend;
+    let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    repo.put_package_log(prpa, package, LogSelect::Last, ARCHIVE, modified);
+    redis
+        .append_log(&job.id.to_string(), job.attempt.get(), 0, b"building")
+        .await
+        .expect("write live build output");
+    let live = backend
+        .live_log(prpa, package, 0, 100)
+        .await
+        .expect("query active attempt")
+        .expect("active attempt has a live log");
+    assert_eq!(live.job, job);
+    assert_eq!(live.data, b"building");
+
+    fixture.settle_job(lease).await;
+    let staged = b"staged".as_slice();
+    let staged_modified = modified + Duration::from_secs(1);
+    repo.put_job_log(job, staged, staged_modified);
+    assert!(
+        backend
+            .live_log(prpa, package, 0, 100)
+            .await
+            .expect("query settled attempt")
+            .is_none(),
+        "settlement ends the live log even while Valkey retains it"
+    );
+    let log = backend
+        .archived_log(prpa, package, LogSelect::Last, None)
+        .await
+        .expect("read staged job log");
+    assert_download(log, staged, None).await;
+    let entry = backend
+        .archived_log_entry(prpa, package, LogSelect::Last)
+        .await
+        .expect("read staged job metadata with HEAD");
+    assert_eq!(entry.len, staged.len() as u64);
+    assert_eq!(entry.last_modified, Some(staged_modified));
+
+    repo.remove_job_log(job);
+    let log = backend
+        .archived_log(prpa, package, LogSelect::Last, None)
+        .await
+        .expect("fall back to the archive after the staged log is retired");
+    assert_download(log, ARCHIVE, None).await;
+    valkey.close().await;
+    fixture.db.close().await;
+}
