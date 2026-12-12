@@ -4,7 +4,10 @@ use std::time::{Duration, Instant};
 
 use obsr_buildrecipe::{
     prjconf::{BuildConfig, read_config},
-    recipe::{RecipeError, RecipeInfo, RecipeParser, RecipeType, RecipeUsage, apk, arch, deb},
+    recipe::{
+        RecipeContext, RecipeError, RecipeInfo, RecipeParser, RecipeType, RecipeUsage, apk, arch,
+        deb, parse_typed,
+    },
 };
 
 type Parse = fn(&BuildConfig, &[u8]) -> Result<RecipeInfo, RecipeError>;
@@ -37,9 +40,38 @@ fn resource_limit_usage(
 }
 
 #[test]
-fn new_types_stay_disabled_until_full_corpus_parity() {
+fn production_dispatch_matches_debian_and_alpine_parsers() {
     let config = read_config(b"x86_64", b"");
-    for ty in [RecipeType::Dsc, RecipeType::Arch, RecipeType::Apk] {
+    let ctx = RecipeContext::default();
+    let cases: [(RecipeType, Parse, &[u8]); 3] = [
+        (
+            RecipeType::Dsc,
+            deb::parse,
+            include_bytes!("golden/recipe/dsc-basic/demo.dsc"),
+        ),
+        (
+            RecipeType::Dsc,
+            deb::parse,
+            include_bytes!("golden/recipe/control-basic/debian/control"),
+        ),
+        (
+            RecipeType::Apk,
+            apk::parse,
+            include_bytes!("golden/recipe/apkbuild-basic/APKBUILD"),
+        ),
+    ];
+    for (ty, parse, input) in cases {
+        let expected = parse(&config, input).expect("golden recipe parses");
+        let parser = RecipeParser::new(ty, &config).expect("enabled parser");
+        assert_eq!(parser.parse(input, &ctx).as_ref(), Ok(&expected));
+        assert_eq!(parse_typed(ty, &config, input, &ctx), Ok(expected));
+    }
+}
+
+#[test]
+fn unverified_types_remain_unsupported() {
+    let config = read_config(b"x86_64", b"");
+    for ty in [RecipeType::Arch, RecipeType::Spec, RecipeType::Kiwi] {
         assert!(!ty.is_enabled(), "{ty:?}");
         assert!(
             matches!(
