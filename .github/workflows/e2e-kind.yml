@@ -1,0 +1,110 @@
+name: Kind end-to-end
+
+on:
+  schedule:
+    - cron: '41 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-kind
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_INCREMENTAL: '0'
+  COMPAT_ROOT: crates/obsr-compat-qa
+
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free disk space and install host dependencies
+        run: |
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cpio rpm python3-rpm libxml2-utils
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/compat/e2e/cache
+          key: e2e-rpms-${{ runner.os }}-${{ hashFiles('crates/obsr-compat-qa/e2e/fixtures/base/rpms.lock') }}
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install cluster tools and upstream osc
+        run: |
+          bash "$COMPAT_ROOT/e2e/env.sh" tools
+          echo "$GITHUB_WORKSPACE/target/compat/e2e/bin" >> "$GITHUB_PATH"
+      - name: Build harness and osc
+        run: cargo build --locked -p obsr-compat-qa -p obsr-osc
+      - name: Build admin image
+        uses: ./.github/actions/build-image
+        with:
+          target: admin
+          arch: amd64
+          version: e2e
+      - name: Build backend image
+        uses: ./.github/actions/build-image
+        with:
+          target: backend
+          arch: amd64
+          version: e2e
+      - name: Build API image
+        uses: ./.github/actions/build-image
+        with:
+          target: api
+          arch: amd64
+          version: e2e
+      - name: Build worker image
+        uses: ./.github/actions/build-image
+        with:
+          target: worker
+          arch: amd64
+          version: e2e
+      - name: Start cluster and trust its development CA
+        run: |
+          echo '127.0.0.1 api.obsr.localhost id.obsr.localhost storage.obsr.localhost download.obsr.localhost' | sudo tee -a /etc/hosts
+          bash "$COMPAT_ROOT/e2e/env.sh" up
+          sudo install -m 644 deploy/kind/.state/ca.crt /usr/local/share/ca-certificates/obsr-kind.crt
+          sudo update-ca-certificates
+      - name: Deploy OBSR
+        run: |
+          bash "$COMPAT_ROOT/e2e/env.sh" deploy
+          docker image prune -f
+      - name: Run end-to-end flow
+        run: |
+          target/debug/obsr-compat-qa \
+            --root "$GITHUB_WORKSPACE/$COMPAT_ROOT" --report-dir "$GITHUB_WORKSPACE/target/compat/e2e/report" \
+            e2e run --api https://api.obsr.localhost:8443 \
+            --token-url https://id.obsr.localhost:8443/realms/obsr/protocol/openid-connect/token \
+            --secret-file "$GITHUB_WORKSPACE/target/compat/e2e/private/client-secret" \
+            --ca "$GITHUB_WORKSPACE/deploy/kind/.state/ca.crt" \
+            --cache "$GITHUB_WORKSPACE/target/compat/e2e/cache" \
+            --osc "$GITHUB_WORKSPACE/target/debug/osc" \
+            --python-osc "$GITHUB_WORKSPACE/target/compat/e2e/venv/bin/osc"
+      - name: Collect cluster diagnostics
+        if: always()
+        timeout-minutes: 5
+        run: bash "$COMPAT_ROOT/e2e/env.sh" collect
+      - name: Upload report and diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-kind-${{ github.run_attempt }}
+          path: target/compat/e2e/report/
+          retention-days: 14
+      - name: Tear down cluster
+        if: always()
+        timeout-minutes: 5
+        run: bash "$COMPAT_ROOT/e2e/env.sh" down

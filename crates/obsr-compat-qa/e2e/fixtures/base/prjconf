@@ -1,0 +1,9 @@
+Type: spec
+Preinstall: filesystem glibc bash coreutils rpm
+Runscripts: filesystem glibc bash coreutils rpm
+Required: rpm-build bash coreutils gzip make sed grep gawk tar xz diffutils findutils patch which
+Prefer: rpm-build
+Macros:
+%_topdir /usr/src/packages
+%_tmppath /tmp
+:Macros

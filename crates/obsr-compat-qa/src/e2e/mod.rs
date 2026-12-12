@@ -1,0 +1,174 @@
+//! Black-box RPM lifecycle checks against a disposable kind deployment.
+
+mod base;
+mod exec;
+mod obs;
+mod osc;
+mod pending;
+mod publish;
+mod report;
+mod steps;
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use reqwest::{Certificate, Client, Url, redirect, retry};
+
+use crate::http;
+
+#[derive(clap::Subcommand)]
+pub(crate) enum Command {
+    /// Delete and recreate obsr-e2e:hello and obsr-e2e:base, then test both clients.
+    Run(Args),
+}
+
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    #[arg(long)]
+    api: String,
+    #[arg(long)]
+    token_url: String,
+    /// Private file containing the disposable obsr-ci client secret.
+    #[arg(long)]
+    secret_file: PathBuf,
+    #[arg(long)]
+    ca: Option<PathBuf>,
+    #[arg(long, default_value = "docker", value_parser = ["docker", "podman"])]
+    engine: String,
+    #[arg(long)]
+    pending: Option<PathBuf>,
+    #[arg(long, default_value_t = 5000)]
+    poll_ms: u64,
+    #[arg(long, default_value = "target/compat/e2e/cache")]
+    cache: PathBuf,
+    #[arg(long, default_value = "obsr-osc")]
+    osc: PathBuf,
+    #[arg(long, default_value = "osc")]
+    python_osc: PathBuf,
+}
+
+struct Run {
+    root: PathBuf,
+    private: PathBuf,
+    artifacts: PathBuf,
+    cache: PathBuf,
+    api: String,
+    token_url: Url,
+    ca: Option<PathBuf>,
+    engine: String,
+    osc: PathBuf,
+    python_osc: PathBuf,
+    client: Client,
+    token: String,
+    refresh_at: Instant,
+    secret: String,
+    step: &'static str,
+    poll: Duration,
+}
+
+// Preserve PATH lookup for bare names, but resolve relative binaries before chdir.
+fn program(path: PathBuf) -> Result<PathBuf> {
+    if path.components().count() > 1 {
+        return Ok(std::path::absolute(path)?);
+    }
+    Ok(path)
+}
+
+pub(crate) async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> {
+    let root = root.canonicalize()?;
+    let pending = pending::load(
+        &args
+            .pending
+            .unwrap_or_else(|| root.join("e2e/pending.toml")),
+    )?;
+    let api = http::credential_url(&args.api)?;
+    let token_url = http::credential_url(&args.token_url)?;
+    let ca = args.ca.map(fs::canonicalize).transpose()?;
+    let mut client = Client::builder()
+        .no_proxy()
+        .retry(retry::never())
+        .redirect(redirect::Policy::none())
+        .timeout(Duration::from_secs(300));
+    if let Some(path) = &ca {
+        client = client.tls_certs_merge(Certificate::from_pem_bundle(&fs::read(path)?)?);
+    }
+    let secret = fs::read_to_string(args.secret_file).context("reading obsr-ci secret")?;
+    let secret = secret.trim_end();
+    ensure!(!secret.is_empty(), "empty obsr-ci secret");
+    fs::create_dir_all(&artifacts)?;
+    let artifacts = artifacts.canonicalize()?;
+    let private = artifacts
+        .parent()
+        .context("report directory cannot be /")?
+        .join("private");
+    ensure!(artifacts != private, "report directory cannot be private");
+    fs::create_dir_all(&private)?;
+    let work = tempfile::tempdir_in(private)?;
+    let mut run = Run {
+        root,
+        private: work.path().to_owned(),
+        artifacts,
+        api: api.as_str().trim_end_matches('/').to_owned(),
+        token_url,
+        ca,
+        engine: args.engine,
+        osc: program(args.osc)?,
+        python_osc: program(args.python_osc)?,
+        client: client.build()?,
+        token: String::new(),
+        refresh_at: Instant::now(),
+        secret: secret.to_owned(),
+        step: "auth.token",
+        poll: Duration::from_millis(args.poll_ms),
+        cache: std::path::absolute(args.cache)?,
+    };
+    run.execute(&pending).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clients_use_separate_authentication_and_private_files() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let run = Run {
+            root: PathBuf::new(),
+            private: tmp.path().into(),
+            artifacts: PathBuf::new(),
+            cache: PathBuf::new(),
+            api: "https://api.example".into(),
+            token_url: Url::parse("https://id.example/token")?,
+            ca: Some(PathBuf::from("/dev/ca.pem")),
+            engine: String::new(),
+            osc: PathBuf::new(),
+            python_osc: PathBuf::new(),
+            client: Client::new(),
+            token: "token-value".into(),
+            secret: "secret-value".into(),
+            refresh_at: Instant::now(),
+            step: "auth.token",
+            poll: Duration::ZERO,
+        };
+        run.write_configs()?;
+        for name in ["obsr.oscrc", "python.oscrc"] {
+            let path = run.private.join(name);
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+            let text = fs::read_to_string(path)?;
+            assert!(text.contains("cafile = /dev/ca.pem"));
+            assert!(!text.contains(&run.secret));
+            if name == "python.oscrc" {
+                assert!(text.contains("user = obsr-e2e"));
+                assert!(text.contains("http_headers =\n    Authorization: Bearer token-value"));
+            } else {
+                assert!(text.contains("oidc_client_id = obsr-ci"));
+                assert!(!text.contains(&run.token));
+            }
+        }
+        Ok(())
+    }
+}

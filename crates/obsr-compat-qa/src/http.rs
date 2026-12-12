@@ -98,10 +98,10 @@ struct CachedToken {
 }
 
 #[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
+pub(crate) struct TokenResponse {
+    pub(crate) access_token: String,
     token_type: String,
-    expires_in: Option<u64>,
+    pub(crate) expires_in: Option<u64>,
 }
 
 /// Configured destination and isolated credentials for each scenario identity.
@@ -385,6 +385,13 @@ fn read_env(name: &str) -> Result<String> {
     env::var(name).map_err(|_| anyhow!("environment variable {name} is missing or not UTF-8"))
 }
 
+pub(crate) fn credential_url(value: &str) -> Result<Url> {
+    let url = parse_url(value)?;
+    require_secure_transport(&url)?;
+    ensure!(url.query().is_none(), "unexpected query in endpoint");
+    Ok(url)
+}
+
 fn parse_url(value: &str) -> Result<Url> {
     let url = Url::parse(value)?;
     ensure!(
@@ -429,7 +436,7 @@ fn bearer_header(token: &str) -> Result<HeaderValue> {
     Ok(header)
 }
 
-async fn exchange_token(
+pub(crate) async fn exchange_token(
     client: &Client,
     url: &Url,
     id: &str,

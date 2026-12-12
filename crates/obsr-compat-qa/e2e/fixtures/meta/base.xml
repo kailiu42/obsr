@@ -1,0 +1,9 @@
+<project name="obsr-e2e:base">
+  <title>OBSR e2e build base</title>
+  <description>Build dependencies for the OBSR end-to-end test.</description>
+  <person userid="obsr-e2e" role="maintainer"/>
+  <build><disable/></build>
+  <repository name="standard">
+    <arch>x86_64</arch>
+  </repository>
+</project>

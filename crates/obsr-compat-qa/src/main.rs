@@ -2,6 +2,7 @@
 
 mod checksum;
 mod compare;
+mod e2e;
 mod http;
 mod known;
 mod poll;
@@ -33,6 +34,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Exercise the RPM lifecycle on a disposable kind cluster.
+    #[command(subcommand)]
+    E2e(e2e::Command),
     /// Record the responses to a scenario suite.
     Record {
         #[arg(long)]
@@ -82,6 +86,9 @@ enum Action {
 
 async fn run(cli: Cli) -> Result<ExitCode> {
     let command = match cli.command {
+        Action::E2e(e2e::Command::Run(args)) => {
+            return e2e::run(args, cli.root, cli.report_dir).await;
+        }
         Action::Normalize { file } => {
             let body = std::fs::read(&file).with_context(|| file.display().to_string())?;
             let normalized = xml::normalize(
@@ -138,7 +145,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let recordings = recordings.unwrap_or_else(|| cli.root.join("recordings/upstream"));
             harness.check_recordings(&suite, &recordings, explicit)?
         }
-        Action::Validate { .. } | Action::Normalize { .. } => unreachable!("handled above"),
+        Action::E2e(_) | Action::Validate { .. } | Action::Normalize { .. } => {
+            unreachable!("handled above")
+        }
     };
     report.write(&cli.report_dir)?;
     println!("{}", report.markdown());
