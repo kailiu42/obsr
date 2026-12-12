@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.name, p.title FROM projects p\n               WHERE p.deleted_at IS NULL\n                 AND p.name > COALESCE($1, '')\n                 AND ($2::text IS NULL\n                      OR strpos(lower(p.name), lower($2 COLLATE \"C\")) > 0\n                      OR strpos(lower(p.title COLLATE \"und-x-icu\"), lower($2 COLLATE \"und-x-icu\")) > 0)\n                 AND ($3::text IS NULL OR p.name !~ $3)\n                 AND ($4 OR NOT EXISTS (\n                     SELECT 1 FROM flags f\n                     WHERE f.project_id = p.id AND f.package_id IS NULL\n                       AND f.kind = 'access' AND f.state = 'disable'\n                       AND NOT EXISTS (\n                           SELECT 1 FROM role_assignments ra\n                           WHERE ra.project_id = f.project_id AND ra.package_id IS NULL\n                             AND ra.user_id = $5\n                       )\n                       AND NOT EXISTS (\n                           SELECT 1 FROM role_assignments ra\n                           JOIN group_members gm ON gm.group_id = ra.group_id\n                           WHERE ra.project_id = f.project_id AND ra.package_id IS NULL\n                             AND gm.user_id = $5\n                       )\n                 ))\n               ORDER BY p.name, p.id LIMIT $6",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "title",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "title"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "2ed9133abd302ba5ebfdad857cdef80099142dce349d70a74ff191d78004feb4"
+}

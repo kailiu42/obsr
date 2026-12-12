@@ -6,7 +6,8 @@ use obsr_db::source::meta::{
 };
 use obsr_db::source::packages::{PackageMetaSpec, PackageRepository, PgPackages};
 use obsr_db::source::projects::{
-    PgProjects, Project, ProjectMetaSpec, ProjectRepository, ProjectViewer,
+    PageLimit, PgProjects, Project, ProjectListQuery, ProjectMetaSpec, ProjectRepository,
+    ProjectViewer,
 };
 use obsr_db::testing::TestDb;
 use obsr_model::types::{FlagKind, FlagState, LocalRole};
@@ -98,6 +99,57 @@ fn project_names(projects: &[Project]) -> Vec<&str> {
         .iter()
         .map(|project| project.name.as_str())
         .collect()
+}
+
+async fn assert_visible_pages(
+    tx: &mut PgTransaction<'_>,
+    viewer: ProjectViewer,
+    names: &[&str],
+    case: &str,
+) {
+    for limit in [2, PageLimit::MAX] {
+        let mut remaining = names;
+        let mut after = None;
+        loop {
+            let page = PgProjects
+                .list_visible_page(
+                    tx,
+                    viewer,
+                    &ProjectListQuery {
+                        search: None,
+                        exclude_pattern: None,
+                        after: after.as_ref(),
+                        limit: PageLimit::new(limit).expect("valid fixture page limit"),
+                    },
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("list {case}, limit {limit}, after {after:?}: {error}")
+                });
+            let (expected, rest) = remaining.split_at(remaining.len().min(usize::from(limit)));
+            let actual = page.items.iter().map(|project| project.name.as_str());
+            assert!(
+                actual.clone().eq(expected.iter().copied()),
+                "{case}, limit {limit}, after {after:?}: expected {expected:?}, got {:?}",
+                actual.collect::<Vec<_>>(),
+            );
+            let expected_after = if rest.is_empty() {
+                None
+            } else {
+                expected.last().copied()
+            };
+            assert_eq!(
+                page.next_after.as_ref().map(|name| name.as_str()),
+                expected_after,
+                "{case}, limit {limit}, after {after:?}: continuation cursor",
+            );
+            let Some(next_after) = page.next_after else {
+                break;
+            };
+            after = Some(next_after);
+            remaining = rest;
+        }
+    }
 }
 
 #[tokio::test]
@@ -262,7 +314,9 @@ async fn project_listing_applies_only_live_project_access_and_local_roles() {
             .list_visible(&mut tx, viewer)
             .await
             .unwrap_or_else(|error| panic!("list projects for {case}: {error}"));
-        assert_eq!(project_names(&visible).as_slice(), expected, "{case}");
+        let names = project_names(&visible);
+        assert_eq!(names.as_slice(), expected, "{case}");
+        assert_visible_pages(&mut tx, viewer, &names, case).await;
     }
     let admin = PgProjects
         .list_visible(&mut tx, ProjectViewer::Admin)
@@ -273,8 +327,9 @@ async fn project_listing_applies_only_live_project_access_and_local_roles() {
         .await
         .expect("list all live projects");
     assert_eq!(admin, live);
+    let admin_names = project_names(&admin);
     assert_eq!(
-        project_names(&admin),
+        admin_names,
         [
             "ArchScope",
             "PackageFlag",
@@ -287,6 +342,38 @@ async fn project_listing_applies_only_live_project_access_and_local_roles() {
             "enabled",
         ],
     );
+    assert_visible_pages(&mut tx, ProjectViewer::Admin, &admin_names, "admin").await;
+
+    let search = ProjectListQuery {
+        search: Some("parent"),
+        exclude_pattern: None,
+        after: None,
+        limit: PageLimit::new(2).expect("valid search page limit"),
+    };
+    for (case, viewer, expected) in [
+        (
+            "project group member",
+            user(project_member),
+            ["Parent", "Parent:Public"].as_slice(),
+        ),
+        (
+            "anonymous",
+            ProjectViewer::Anonymous,
+            ["Parent:Public"].as_slice(),
+        ),
+    ] {
+        let page = PgProjects
+            .list_visible_page(&mut tx, viewer, &search)
+            .await
+            .unwrap_or_else(|error| panic!("search for parent projects as {case}: {error}"));
+        let actual = page.items.iter().map(|project| project.name.as_str());
+        assert!(
+            actual.clone().eq(expected.iter().copied()),
+            "{case}: expected search results {expected:?}, got {:?}",
+            actual.collect::<Vec<_>>(),
+        );
+        assert_eq!(page.next_after, None, "{case}: search continuation cursor");
+    }
 
     PgProjects
         .replace_meta(&mut tx, roleless, &ProjectMetaSpec::default())
@@ -296,8 +383,9 @@ async fn project_listing_applies_only_live_project_access_and_local_roles() {
         .list_visible(&mut tx, ProjectViewer::Anonymous)
         .await
         .expect("list projects immediately after flag removal");
+    let names = project_names(&visible);
     assert_eq!(
-        project_names(&visible),
+        names,
         [
             "PackageFlag",
             "Parent:Public",
@@ -306,6 +394,13 @@ async fn project_listing_applies_only_live_project_access_and_local_roles() {
             "enabled"
         ],
     );
+    assert_visible_pages(
+        &mut tx,
+        ProjectViewer::Anonymous,
+        &names,
+        "anonymous after flag removal",
+    )
+    .await;
 
     let has_index: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
         .bind("flags_hidden_project_idx")
