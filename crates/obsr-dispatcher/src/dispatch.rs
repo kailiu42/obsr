@@ -41,6 +41,7 @@ struct Request {
     cursor: MatchCursor,
     idle_since: Instant,
     claim_until: Instant,
+    withdrawn: CancellationToken,
     reply: oneshot::Sender<Answer>,
 }
 
@@ -49,7 +50,7 @@ pub(crate) enum ClaimResult {
     Completed(Result<Option<Claim<BuildAssignment>>, BuildError>),
     /// A preceding request in the batch failed. Retry through session backoff.
     Deferred,
-    /// No work was attempted and this request does not need backoff.
+    /// Withdrawn or otherwise skipped before scanning; no backoff needed.
     Skipped,
 }
 
@@ -140,7 +141,9 @@ async fn run_lane(
             if request.reply.is_closed() {
                 continue;
             }
-            let skipped = if deferred {
+            let skipped = if request.withdrawn.is_cancelled() {
+                Some(ClaimResult::Skipped)
+            } else if deferred {
                 Some(ClaimResult::Deferred)
             } else if exhausted || Instant::now() >= request.claim_until {
                 Some(ClaimResult::Skipped)
@@ -161,7 +164,7 @@ async fn run_lane(
                 &request.selector.arch,
                 &settings.secure_sandboxes,
             );
-            // Cutoff only prevents starting a scan. Cancelling an in-flight
+            // Pause and cutoff only prevent starting a scan. Cancelling a running
             // scan could lose a claim whose transaction has already committed.
             let completed = tokio::select! {
                 biased;
@@ -231,6 +234,7 @@ struct Slot {
 
 struct InFlight {
     arch: usize,
+    withdrawn: CancellationToken,
     reply: oneshot::Receiver<Answer>,
 }
 
@@ -319,9 +323,14 @@ impl SessionClaims {
         self.wake = true;
     }
 
+    /// Withdraw only queued work. Keep the receiver so `claim_completed`
+    /// can deliver or release a claim from a scan that already started.
     pub(crate) fn pause(&mut self) {
         self.order.stop();
         self.wake = false;
+        if let Some(in_flight) = &self.in_flight {
+            in_flight.withdrawn.cancel();
+        }
     }
 
     pub(crate) fn defer(&mut self) {
@@ -361,6 +370,7 @@ impl SessionClaims {
         let Some(index) = arch else { return };
         let slot = &mut self.slots[index];
         let (reply, receive) = oneshot::channel();
+        let withdrawn = CancellationToken::new();
         let request = Request {
             gateway: gateway.clone(),
             profile: self.profile.clone(),
@@ -368,11 +378,13 @@ impl SessionClaims {
             cursor: std::mem::take(&mut slot.cursor),
             idle_since: slot.idle_since,
             claim_until: self.claim_until,
+            withdrawn: withdrawn.clone(),
             reply,
         };
         if slot.lane.0.send(request).is_ok() {
             self.in_flight = Some(InFlight {
                 arch: index,
+                withdrawn,
                 reply: receive,
             });
             #[cfg(feature = "testing")]
