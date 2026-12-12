@@ -1,0 +1,77 @@
+name: Set up pinned Quint
+description: Install Quint and checksum-verified backend releases on Linux x64.
+inputs:
+  java:
+    description: Install Temurin Java for TLC.
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Load verification tool versions
+      shell: bash
+      run: cat .github/verify-tools.env >> "$GITHUB_ENV"
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: ${{ env.QUINT_NODE_VERSION }}
+        package-manager-cache: false
+    - name: Install Quint CLI
+      shell: bash
+      working-directory: spec
+      run: |
+        set -euo pipefail
+        test "$(node --version)" = "v$QUINT_NODE_VERSION"
+        npm ci --ignore-scripts --no-audit --no-fund
+        test "$(node -p "require('@informalsystems/quint/package.json').version")" \
+          = "$(node -p "require('./package.json').devDependencies['@informalsystems/quint']")"
+        test "$(node -p "require('@informalsystems/quint/dist/src/apalache').DEFAULT_APALACHE_VERSION_TAG")" \
+          = "$APALACHE_VERSION"
+        test "$(node -p "require('@informalsystems/quint/dist/src/rust/binaryManager').QUINT_EVALUATOR_VERSION")" \
+          = "v$QUINT_EVALUATOR_VERSION"
+    - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ~/.quint/obsr-archives
+        key: quint-${{ runner.os }}-${{ runner.arch }}-${{ env.APALACHE_VERSION }}-${{ env.QUINT_EVALUATOR_VERSION }}-${{ hashFiles('spec/package-lock.json', '.github/verify-tools.env') }}
+    - name: Verify and unpack backend releases
+      shell: bash
+      run: |
+        set -euo pipefail
+        test "$(uname -s)/$(uname -m)" = Linux/x86_64
+        archives="$HOME/.quint/obsr-archives"
+        mkdir -p -- "$archives"
+        downloads=$(mktemp -d)
+        trap 'rm -rf -- "$downloads"' EXIT
+        verified_archive() {
+          local file="$archives/$1" url=$2 digest=$3
+          if [[ ! -f "$file" ]]; then
+            curl --fail --silent --show-error --location --retry 3 \
+              --proto '=https' --proto-redir '=https' "$url" -o "$downloads/$1"
+            mv -T -- "$downloads/$1" "$file"
+          fi
+          printf '%s  %s\n' "$digest" "$file" | sha256sum --check --strict
+        }
+        apalache="apalache-$APALACHE_VERSION.tgz"
+        evaluator="quint_evaluator-x86_64-unknown-linux-gnu.tar.gz"
+        verified_archive "$apalache" \
+          "https://github.com/apalache-mc/apalache/releases/download/v$APALACHE_VERSION/apalache.tgz" \
+          "$APALACHE_SHA256"
+        verified_archive "$evaluator" \
+          "https://github.com/quint-co/quint/releases/download/evaluator/v$QUINT_EVALUATOR_VERSION/$evaluator" \
+          "$QUINT_EVALUATOR_SHA256"
+        # Never run a restored executable. Install from checked archives into
+        # a fresh QUINT_HOME outside the cache.
+        quint_home=$(mktemp -d "$RUNNER_TEMP/obsr-quint.XXXXXXXX")
+        apalache_home="$quint_home/apalache-dist-$APALACHE_VERSION"
+        evaluator_home="$quint_home/rust-evaluator-v$QUINT_EVALUATOR_VERSION"
+        mkdir -p -- "$apalache_home" "$evaluator_home"
+        tar -xzf "$archives/$apalache" -C "$apalache_home"
+        tar -xzf "$archives/$evaluator" -C "$evaluator_home"
+        chmod +x "$evaluator_home/quint_evaluator"
+        test -x "$apalache_home/apalache/bin/apalache-mc"
+        test -f "$apalache_home/apalache/lib/apalache.jar"
+        printf 'QUINT_HOME=%s\n' "$quint_home" >> "$GITHUB_ENV"
+    - if: inputs.java == 'true'
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with:
+        distribution: temurin
+        java-version: ${{ env.JAVA_VERSION }}
+        java-package: jre
