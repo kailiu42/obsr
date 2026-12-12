@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "machines": [
+    {
+      "machine": "build_jobs",
+      "states": [
+        "building",
+        "cancelled",
+        "dispatched",
+        "done",
+        "failed",
+        "finished",
+        "scheduled",
+        "signing"
+      ],
+      "initial": [
+        "scheduled"
+      ],
+      "transitions": [
+        [
+          "building",
+          "cancelled"
+        ],
+        [
+          "building",
+          "finished"
+        ],
+        [
+          "building",
+          "scheduled"
+        ],
+        [
+          "building",
+          "signing"
+        ],
+        [
+          "dispatched",
+          "building"
+        ],
+        [
+          "dispatched",
+          "cancelled"
+        ],
+        [
+          "dispatched",
+          "finished"
+        ],
+        [
+          "dispatched",
+          "scheduled"
+        ],
+        [
+          "dispatched",
+          "signing"
+        ],
+        [
+          "finished",
+          "cancelled"
+        ],
+        [
+          "finished",
+          "done"
+        ],
+        [
+          "finished",
+          "failed"
+        ],
+        [
+          "scheduled",
+          "cancelled"
+        ],
+        [
+          "scheduled",
+          "dispatched"
+        ],
+        [
+          "scheduled",
+          "failed"
+        ],
+        [
+          "signing",
+          "cancelled"
+        ],
+        [
+          "signing",
+          "finished"
+        ]
+      ]
+    }
+  ]
+}
