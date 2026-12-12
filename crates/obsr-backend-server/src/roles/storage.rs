@@ -23,6 +23,7 @@ use obsr_repostore::{Repostore, VolumeSettings};
 use obsr_source::srcstore::SrcstoreState;
 use obsr_storage_client::server::auth::CallerAuthenticator;
 use obsr_storage_client::server::token_review::{TokenReviewOptions, TokenReviewVerifier};
+use obsr_storage_client::sign::{DEFAULT_SIGNER_TOKEN_PATH, SignClient};
 use obsr_storage_client::{ServiceToken, ShardDescription, ShardEndpoint, ShardId, ShardKind};
 use obsr_telemetry::{Health, LogFormat, LogOptions, Readiness, admin_router, init_logging};
 use sqlx::Connection;
@@ -48,6 +49,21 @@ struct Config {
     probes: ProbesConfig,
     database: DatabaseConfig,
     storage: StorageConfig,
+    role: StorageRole,
+}
+
+enum StorageRole {
+    Source,
+    Repository(SignClient),
+}
+
+impl StorageRole {
+    fn kind(&self) -> ShardKind {
+        match self {
+            Self::Source => ShardKind::Source,
+            Self::Repository(_) => ShardKind::Repository,
+        }
+    }
 }
 
 impl Config {
@@ -60,6 +76,7 @@ impl Config {
             ShardKind::Source => {
                 let config = load::<SrcstoreConfig>(&options)?;
                 Self {
+                    role: StorageRole::Source,
                     log: config.log,
                     probes: config.probes,
                     database: config.database,
@@ -69,6 +86,13 @@ impl Config {
             ShardKind::Repository => {
                 let config = load::<RepostoreConfig>(&options)?;
                 Self {
+                    role: StorageRole::Repository(
+                        SignClient::new(
+                            config.signer_endpoint.as_str(),
+                            DEFAULT_SIGNER_TOKEN_PATH.into(),
+                        )
+                        .context("configure signer endpoint")?,
+                    ),
                     log: config.log,
                     probes: config.probes,
                     database: config.database,
@@ -168,6 +192,7 @@ pub async fn run(args: Args, kind: ShardKind) -> Result<()> {
         probes,
         database,
         storage,
+        role,
     } = Config::load(args, kind).context("load storage role configuration")?;
     let component = component_name(kind);
     let _logging = init_logging(&LogOptions {
@@ -186,18 +211,7 @@ pub async fn run(args: Args, kind: ShardKind) -> Result<()> {
     let admin = TcpListener::bind(probes.listen)
         .await
         .context("bind storage admin listener")?;
-    #[cfg(unix)]
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("install SIGTERM handler")?;
-    let signal = async {
-        #[cfg(unix)]
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result,
-            _ = terminate.recv() => Ok(()),
-        }
-        #[cfg(not(unix))]
-        tokio::signal::ctrl_c().await
-    };
+    let signal = super::shutdown_signal().context("install shutdown handler")?;
 
     let shutdown = CancellationToken::new();
     let admin_shutdown = CancellationToken::new();
@@ -205,7 +219,7 @@ pub async fn run(args: Args, kind: ShardKind) -> Result<()> {
         .with_graceful_shutdown(admin_shutdown.clone().cancelled_owned());
     let (data, admin, signal) = tokio::join!(
         async {
-            let result = serve(kind, storage, database, &checks, &shutdown).await;
+            let result = serve(role, storage, database, &checks, &shutdown).await;
             checks.unready();
             shutdown.cancel();
             admin_shutdown.cancel();
@@ -232,12 +246,13 @@ pub async fn run(args: Args, kind: ShardKind) -> Result<()> {
 }
 
 async fn serve(
-    kind: ShardKind,
+    role: StorageRole,
     storage: StorageConfig,
     database: DatabaseConfig,
     checks: &Checks,
     shutdown: &CancellationToken,
 ) -> Result<()> {
+    let kind = role.kind();
     let RunningStorage {
         listener,
         router,
@@ -246,7 +261,7 @@ async fn serve(
     } = tokio::select! {
         biased;
         () = shutdown.cancelled() => return Ok(()),
-        result = initialize(kind, storage, database, checks) => result?,
+        result = initialize(role, storage, database, checks) => result?,
     };
     let metrics = StorageMetrics::for_shard(kind);
     let server = axum::serve(listener, metrics.instrument(router))
@@ -254,7 +269,7 @@ async fn serve(
         .into_future();
     tokio::pin!(server);
     let service_shutdown = shutdown.child_token();
-    let (result, (), ()) = tokio::join!(
+    let (result, (), signing) = tokio::join!(
         async {
             let result = server.await;
             service_shutdown.cancel();
@@ -262,19 +277,28 @@ async fn serve(
         },
         checks.monitor(&dependencies, metrics, &service_shutdown),
         async {
-            if let Some(repository) = repository {
-                repository.run(&service_shutdown).await;
+            if let Some((repository, signer)) = repository {
+                let ((), result) = tokio::join!(repository.run(&service_shutdown), async {
+                    let result = repository.run_signing(&signer, &service_shutdown).await;
+                    if result.is_err() {
+                        shutdown.cancel();
+                    }
+                    result
+                });
+                result
+            } else {
+                Ok(())
             }
         },
     );
-    result.context("serve storage data listener")
+    result.context("serve storage data listener").and(signing)
 }
 
 struct RunningStorage {
     listener: TcpListener,
     router: Router,
     dependencies: Dependencies,
-    repository: Option<Repostore>,
+    repository: Option<(Repostore, SignClient)>,
 }
 
 struct Dependencies {
@@ -284,11 +308,12 @@ struct Dependencies {
 }
 
 async fn initialize(
-    kind: ShardKind,
+    role: StorageRole,
     storage: StorageConfig,
     database: DatabaseConfig,
     checks: &Checks,
 ) -> Result<RunningStorage> {
+    let kind = role.kind();
     let component = component_name(kind);
     let volume = checks.open_volume(kind, &storage).await?;
 
@@ -336,13 +361,13 @@ async fn initialize(
         internal_url: storage.internal_url,
         external_url: storage.external_url,
     };
-    let (router, repository) = match kind {
-        ShardKind::Source => {
+    let (router, repository) = match role {
+        StorageRole::Source => {
             let state = SrcstoreState::new(volume.clone(), &endpoint, db.clone(), auth)
                 .context("configure source storage routes")?;
             (obsr_source::srcstore::router(state), None)
         }
-        ShardKind::Repository => {
+        StorageRole::Repository(signer) => {
             let repository = Repostore::open(
                 volume.clone(),
                 &endpoint,
@@ -363,7 +388,10 @@ async fn initialize(
                     name: endpoint.name,
                 },
             );
-            (repository.router().merge(identity), Some(repository))
+            (
+                repository.router().merge(identity),
+                Some((repository, signer)),
+            )
         }
     };
     checks.registration.set(true);
