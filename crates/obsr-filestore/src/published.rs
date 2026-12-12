@@ -3,6 +3,8 @@
 mod download;
 mod lock;
 mod snapshot;
+#[cfg(test)]
+mod tests;
 
 use std::{
     fmt,

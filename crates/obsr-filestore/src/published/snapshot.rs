@@ -97,9 +97,20 @@ impl PrpDir {
     ///
     /// Abandoned directories, including interrupted stages, are left to publisher GC.
     ///
+    /// # Blocking
+    ///
+    /// Acquires the publisher lock internally, blocking the calling thread while
+    /// another holder owns the lock.
+    ///
+    /// # Deadlocks
+    ///
+    /// Do not call this method while holding a [`PrpLock`](crate::PrpLock) for the same
+    /// repository. Drop the guard returned by [`PrpDir::lock`] before calling `stage`.
+    ///
     /// # Errors
     ///
-    /// Fails if the name is already staged or the filesystem cannot create the tree.
+    /// Fails if the publisher lock cannot be acquired, the name is already staged,
+    /// or the filesystem cannot create the tree.
     pub fn stage(&self, name: &SnapshotName) -> Result<StagedSnapshot, StoreError> {
         let _lock = self.lock_sync()?;
         let parent = &self.0.dir;
@@ -242,10 +253,21 @@ impl StagedSnapshot {
 
     /// Syncs the staged contents bottom-up, then atomically seals the snapshot.
     ///
+    /// # Blocking
+    ///
+    /// Acquires the publisher lock internally after syncing the staged contents,
+    /// blocking the calling thread while another holder owns the lock.
+    ///
+    /// # Deadlocks
+    ///
+    /// Do not call this method while holding a [`PrpLock`](crate::PrpLock) for the same
+    /// repository. Drop the guard returned by [`PrpDir::lock`] before calling `seal`.
+    ///
     /// # Errors
     ///
-    /// Fails if the staging directory has been reclaimed, the sealed name is
-    /// occupied, or an entry cannot be safely accessed or synced.
+    /// Fails if the publisher lock cannot be acquired, the staging directory has
+    /// been reclaimed, the sealed name is occupied, or an entry cannot be safely
+    /// accessed or synced.
     pub fn seal(self) -> Result<SealedSnapshot, StoreError> {
         let device = self.repo.device();
         open_regular(&self.dir, MANIFEST, device)?;
