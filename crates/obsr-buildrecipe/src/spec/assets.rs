@@ -143,7 +143,8 @@ impl Assets {
                 Archive::Automatic => ARCHIVE
                     .captures(file)
                     .and_then(|c| c.get(1))
-                    .map(|m| m.as_bytes()),
+                    .map(|m| m.as_bytes())
+                    .filter(|dir| truthy(dir)),
                 Archive::Named(dir) => Some(dir.as_slice()),
             };
             if let Some(dir) = dir {
@@ -268,5 +269,37 @@ impl fmt::Display for Number {
             Self::Exact(number) => number.fmt(f),
             Self::Float(number) => PerlNum::Float(number).fmt(f),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bstr::BString;
+
+    use super::Assets;
+    use crate::recipe::RecipeInfo;
+
+    #[test]
+    fn automatic_archive_ignores_zero_directory() {
+        let mut assets = Assets::default();
+        let mut info = RecipeInfo::default();
+        assets.begin_archive(b"");
+        assets.attach(b"0.tar.gz", &mut info);
+        assets.finish(&mut info);
+
+        assert!(info.dir_assets.is_empty());
+        assert!(info.move_assets.is_empty());
+    }
+
+    #[test]
+    fn zero_archive_argument_falls_back_to_filename() {
+        let mut assets = Assets::default();
+        let mut info = RecipeInfo::default();
+        assets.begin_archive(b"0");
+        assets.attach(b"demo.tar.xz", &mut info);
+        assets.finish(&mut info);
+
+        assert_eq!(info.dir_assets, [BString::from("demo")]);
+        assert_eq!(info.move_assets, [BString::from("demo/demo.tar.xz")]);
     }
 }
