@@ -169,6 +169,22 @@ direct session per concurrent publication. Set
 `publisher.config.publisher.max_concurrency` (default 4) within the available
 connection budget.
 
+The publisher sidecar has only a `/livez` probe. Its `/readyz` endpoint is
+still available on the admin port for monitoring, but does not gate Pod
+readiness. The publisher retries initialization failures, such as an
+unavailable database or missing volume marker, with exponential backoff
+without restarting the container. This lets repostore serve while publication
+is unavailable, as long as repostore itself is ready. Failures loading the
+configuration, binding the admin listener, or installing signal handlers
+still cause the publisher to exit.
+
+On SIGTERM the publisher stops claiming new tasks and gives in-flight tasks
+up to 20 seconds to finish. It interrupts any remaining tasks and releases
+their leases through the normal task retry policy. If shutdown cannot finish
+within 25 seconds, the publisher exits with an error; any unsettled task
+is recovered when its lease expires. The Pod's default termination grace
+period is 30 seconds.
+
 With routing enabled, `routing.routes.download` sends anonymous requests
 under `https://download.<global.domain>/repositories/` to the default
 repostore shard on port 8080. Set `routing.hosts.download` for another

@@ -4,16 +4,24 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use obsr_config::components::PublisherConfig;
+use obsr_config::components::{PublisherConfig, PublisherSettings};
 use obsr_config::sections::LogFormat as ConfigLogFormat;
 use obsr_config::{FileSource, LoadOptions, load};
 use obsr_db::pool::{Db, DbOptions};
 use obsr_publisher::Publisher;
 use obsr_telemetry::{
-    Health, LogFormat, LogOptions, admin_router, init_logging, install_metrics, serve_admin,
+    Health, LogFormat, LogOptions, Readiness, admin_router, init_logging, install_metrics,
+    serve_admin,
 };
 use sqlx::Connection;
+use tokio::time;
 use tokio_util::sync::CancellationToken;
+
+// Leave five seconds for claim settlement and another five before Kubernetes SIGKILL.
+const DRAIN: Duration = Duration::from_secs(20);
+const STOP_TIMEOUT: Duration = Duration::from_secs(25);
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -52,41 +60,105 @@ pub async fn run(args: Args) -> Result<()> {
         #[cfg(not(unix))]
         tokio::signal::ctrl_c().await
     };
-    let serve = async {
-        let db = Db::connect(&DbOptions::from(&config.database).application_name("obsr-publisher"))
-            .await?;
-        let concurrency = config.publisher.max_concurrency;
-        let publisher = Publisher::open(db.clone(), config.publisher).await?;
-        let monitor = async {
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
-            loop {
-                interval.tick().await;
-                let ping = async { db.pool().acquire().await?.ping().await };
-                ready.set(
-                    tokio::time::timeout(Duration::from_secs(3), ping)
-                        .await
-                        .is_ok_and(|r| r.is_ok()),
-                );
-            }
-        };
-        tokio::select! {
-            result = publisher.run(concurrency, shutdown.clone()) => result,
-            () = monitor => Ok(()),
-        }
+    let stop_admin = CancellationToken::new();
+    let database = DbOptions::from(&config.database).application_name("obsr-publisher");
+    let services = async {
+        let (publisher, admin) = tokio::join!(
+            async {
+                let result = serve(&database, &config.publisher, &ready, &shutdown).await;
+                ready.set(false);
+                stop_admin.cancel();
+                result
+            },
+            async {
+                let result = serve_admin(
+                    config.probes.listen,
+                    router,
+                    stop_admin.clone().cancelled_owned(),
+                )
+                .await;
+                shutdown.cancel();
+                result.context("serve publisher admin listener")
+            },
+        );
+        publisher.and(admin)
     };
-    let admin = serve_admin(
-        config.probes.listen,
-        router,
-        shutdown.clone().cancelled_owned(),
-    );
-    tokio::pin!(admin);
-    let result = tokio::select! {
-        result = serve => result,
-        result = &mut admin => return result.context("serve publisher admin listener"),
+    tokio::pin!(services);
+    let signal = tokio::select! {
+        result = &mut services => return result,
         result = signal => result.context("wait for publisher shutdown"),
     };
     ready.set(false);
     shutdown.cancel();
-    admin.await.context("stop publisher admin listener")?;
-    result
+    time::timeout(STOP_TIMEOUT, services)
+        .await
+        .map_err(|error| {
+            tracing::warn!("publisher shutdown timed out; outstanding claims will expire");
+            anyhow::Error::new(error).context("stop publisher")
+        })??;
+    signal
+}
+
+async fn serve(
+    database: &DbOptions,
+    settings: &PublisherSettings,
+    ready: &Readiness,
+    shutdown: &CancellationToken,
+) -> Result<()> {
+    let mut delay = INITIAL_BACKOFF;
+    loop {
+        let initialize = async {
+            let db = Db::connect(database).await?;
+            let publisher = Publisher::open(db.clone(), settings).await?;
+            Ok::<_, anyhow::Error>((db, publisher))
+        };
+        let opened = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Ok(()),
+            result = initialize => result,
+        };
+        let error = match opened {
+            Ok((db, publisher)) => {
+                delay = INITIAL_BACKOFF;
+                let run = publisher.run(settings.max_concurrency, DRAIN, shutdown.clone());
+                tokio::pin!(run);
+                let result = tokio::select! {
+                    biased;
+                    result = &mut run => result,
+                    () = monitor_database(&db, ready, shutdown) => run.await,
+                };
+                ready.set(false);
+                match result {
+                    Err(error) if !shutdown.is_cancelled() => error,
+                    _ => return result,
+                }
+            }
+            Err(error) => error,
+        };
+        tracing::error!(%error, ?delay, "publisher initialization failed; retrying");
+        metrics::counter!("obsr_publisher_init_failures_total").increment(1);
+        tokio::select! {
+            () = shutdown.cancelled() => return Ok(()),
+            () = time::sleep(delay) => {},
+        }
+        delay = (delay * 2).min(MAX_BACKOFF);
+    }
+}
+
+async fn monitor_database(db: &Db, ready: &Readiness, shutdown: &CancellationToken) {
+    let mut interval = time::interval(Duration::from_secs(5));
+    loop {
+        let check = async {
+            interval.tick().await;
+            let ping = async { db.pool().acquire().await?.ping().await };
+            time::timeout(Duration::from_secs(3), ping)
+                .await
+                .is_ok_and(|r| r.is_ok())
+        };
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            connected = check => ready.set(connected),
+        }
+    }
 }
