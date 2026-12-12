@@ -297,6 +297,18 @@ use `deploy/kind/obsr-kind.sh deploy --set migrations.enabled=true`
 with available API and admin images to initialize the database before
 authenticated API requests.
 
+Budget PostgreSQL connections for the peak number of API Pods, including
+rollout overlap. Each Pod uses up to `N = database.max_connections` main
+connections plus `min(N, 4)` connections for metadata writers holding or
+waiting for locks. With two replicas and the default `N = 10`, the API
+needs up to `2 × (10 + 4) = 28` connections. Size the server so that:
+
+```text
+Σ API Pods (N + min(N, 4)) + other components' connection limits
+  + migration Job connections + superuser_reserved_connections
+  ≤ PostgreSQL max_connections
+```
+
 The API advertises HTTPS URLs using the hosts of `routing.routes.api`
 and `routing.routes.uiApi` (default host keys `api` and `build`).
 The UI URL is omitted in single layout. Set `routing.publicPort`

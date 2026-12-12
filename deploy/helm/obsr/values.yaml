@@ -130,6 +130,7 @@ storageAuth:
 
 api:
   enabled: false
+  # See "OBS-compatible API" in README.md for the PostgreSQL connection budget.
   replicas: 2
   image: {}
   config: {}

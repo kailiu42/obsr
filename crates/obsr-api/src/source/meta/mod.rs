@@ -420,11 +420,27 @@ async fn write_lock(
     state: &AppState,
     project: &ProjectName,
 ) -> Result<PgTransaction<'static>, ApiError> {
-    let mut tx = state.meta_locks.begin().await.map_err(ApiError::internal)?;
+    let mut tx = state.meta_locks.begin().await.map_err(lock_error)?;
     advisory::xact_lock(&mut tx, "source-meta", project.as_str())
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(lock_error)?;
     Ok(tx)
+}
+
+fn lock_error(error: sqlx::Error) -> ApiError {
+    match &error {
+        sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_) => {}
+        // PostgreSQL cancels the advisory lock wait at statement_timeout.
+        sqlx::Error::Database(db) if db.code().as_deref() == Some("57014") => {}
+        _ => return ApiError::internal(error),
+    }
+    tracing::warn!(%error, "meta write lock unavailable");
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "service_unavailable",
+        "Metadata write lock unavailable",
+    )
+    .header(header::RETRY_AFTER, HeaderValue::from_static("5"))
 }
 
 async fn finish_write(state: &AppState, tx: PgTransaction<'_>) -> Result<Response, ApiError> {

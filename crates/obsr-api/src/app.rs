@@ -33,6 +33,22 @@ use crate::{
 
 pub(crate) const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
+const META_LOCK_MAX_CONNECTIONS: u32 = 4;
+const META_LOCK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Each replica budgets N main connections plus min(N, 4) for meta writers.
+/// Holders and waiters cannot exhaust the main pool. Inside the critical
+/// section, writers use only the main pool and never need a second lock slot.
+fn meta_lock_pool(pool: &PgPool) -> PgPool {
+    let options = pool.options();
+    PgPoolOptions::new()
+        .max_connections(options.get_max_connections().min(META_LOCK_MAX_CONNECTIONS))
+        .min_connections(0)
+        .idle_timeout(META_LOCK_IDLE_TIMEOUT)
+        .acquire_timeout(options.get_acquire_timeout())
+        .connect_lazy_with((*pool.connect_options()).clone())
+}
+
 #[derive(Clone)]
 pub(crate) struct AppState(Arc<StateInner>);
 
@@ -90,12 +106,7 @@ impl Api {
         let authz = Authz::new(pool.clone(), cache);
         let bearer = Bearer::new(&config.oidc, pool.clone(), &authz, &metadata_url)?;
         let ui = ui::Bff::new(config, &bearer)?;
-        // Lock holders and waiters must not exhaust the pool needed by the
-        // independent authz and source transactions inside the critical section.
-        let meta_locks = PgPoolOptions::new()
-            .max_connections(pool.options().get_max_connections())
-            .acquire_timeout(pool.options().get_acquire_timeout())
-            .connect_lazy_with((*pool.connect_options()).clone());
+        let meta_locks = meta_lock_pool(&pool);
         Ok(Self(AppState(Arc::new(StateInner {
             pool,
             sources,
@@ -110,6 +121,11 @@ impl Api {
             limits: api_middleware::RateLimits::new(&config.api.rate_limit),
             max_body_size: config.api.max_body_size.get(),
         }))))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> &AppState {
+        &self.0
     }
 
     /// Builds the public router. Serve with socket connect information for client IP quotas.
@@ -231,6 +247,24 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn meta_lock_pool_is_bounded_and_lazy() {
+        let timeout = Duration::from_millis(750);
+        for (main, expected) in [(16, 4), (2, 2)] {
+            let pool = PgPoolOptions::new()
+                .max_connections(main)
+                .acquire_timeout(timeout)
+                .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+            let locks = meta_lock_pool(&pool);
+            assert_eq!(locks.size(), 0);
+            let options = locks.options();
+            assert_eq!(options.get_max_connections(), expected);
+            assert_eq!(options.get_min_connections(), 0);
+            assert_eq!(options.get_idle_timeout(), Some(Duration::from_secs(60)));
+            assert_eq!(options.get_acquire_timeout(), timeout);
+        }
+    }
 
     #[tokio::test]
     async fn every_unsafe_method_on_a_protected_ui_route_requires_session_and_csrf() {
