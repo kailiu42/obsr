@@ -19,12 +19,15 @@ use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse, XML_BODY_LIMIT};
 const PACKAGE: &str = "/source/home:alice/simple";
 const FILE: &str = "/source/home:alice/simple/foo";
 const HISTORY: &str = "/source/home:alice/simple/_history";
+const LINK_REPOSITORY: &str = "/source/home:alice/simple/_link?rev=repository";
 const METADATA: &str = "/source/home:alice/simple/_meta";
+const UPLOAD: &str = "/source/home:alice/simple?rev=upload";
 const NEGOTIATE: &str =
     "/source/home:alice/simple?cmd=commitfilelist&withvalidate=1&user=bob&comment=osc%20ci";
 const COMMIT_FILELIST: &str =
     "/source/home:alice/simple?cmd=commitfilelist&user=bob&comment=osc%20ci";
 const EMPTY_TREE: &str = "d41d8cd98f00b204e9800998ecf8427e";
+const HIDDEN_LINK: &str = r#"<link project="Hidden" package="target"/>"#;
 
 const GOLDEN: &str =
     include_str!("../../obsr-osc-core/tests/data/store/upstream/deletefile/_files");
@@ -128,6 +131,15 @@ fn missing(response: &TestResponse) -> Directory {
     directory
 }
 
+fn sha256(contents: &[u8]) -> String {
+    let mut hash = String::with_capacity(71);
+    hash.push_str("sha256:");
+    for byte in Sha256::digest(contents) {
+        write!(hash, "{byte:02x}").expect("write digest");
+    }
+    hash
+}
+
 #[tokio::test]
 async fn osc_checkout_add_commit_negotiates_missing_and_matches_upstream_srcmd5() {
     let api = fixture().await;
@@ -199,12 +211,7 @@ async fn osc_checkout_add_commit_negotiates_missing_and_matches_upstream_srcmd5(
             panic!("filelist contains a non-entry")
         };
         assert_eq!(entry.name.as_deref(), Some(name));
-        let mut hash = String::with_capacity(71);
-        hash.push_str("sha256:");
-        for byte in Sha256::digest(contents) {
-            write!(hash, "{byte:02x}").expect("write digest");
-        }
-        entry.hash = Some(hash);
+        entry.hash = Some(sha256(contents));
     }
     let validated = Bytes::from(xml::to_string(&filelist).expect("osc filelist with hashes"));
     let mut response = api
@@ -744,5 +751,254 @@ async fn expanded_link_can_be_downloaded_by_digest_but_not_through_source_protec
     let allowed = api.call(Method::GET, linked_source, Some(ALICE), "").await;
     allowed.assert_status(StatusCode::OK);
     assert_eq!(allowed.text(), "new target content");
+    api.close().await;
+}
+
+async fn create_hidden_target(api: &SourceApi) {
+    for (path, body) in [
+        (
+            "/source/Hidden/_meta",
+            "<project><access><disable/></access></project>",
+        ),
+        ("/source/Hidden/target/_meta", "<package/>"),
+    ] {
+        api.call(Method::PUT, path, Some(ADMIN), body)
+            .await
+            .assert_ok();
+    }
+}
+
+async fn assert_no_source_revisions(api: &SourceApi) {
+    let log = api.call(Method::GET, HISTORY, Some(ALICE), "").await;
+    assert!(
+        history(&log).revisions.is_empty(),
+        "request must not create a source revision"
+    );
+    let upload = api.call(Method::GET, UPLOAD, Some(ALICE), "").await;
+    // Reading rev=upload falls back to the empty head when there is no stage.
+    let upload = directory(&upload);
+    assert_digest(&upload, EMPTY_TREE);
+    assert!(upload.items.is_empty(), "request must not stage files");
+}
+
+#[tokio::test]
+async fn commitfilelist_cannot_reuse_a_link_blob_whose_target_is_hidden() {
+    let api = fixture().await;
+    create_hidden_target(&api).await;
+    api.call(
+        Method::PUT,
+        "/source/Hidden/simple/_meta",
+        Some(ADMIN),
+        "<package/>",
+    )
+    .await
+    .assert_ok();
+    let seeded = api
+        .call(
+            Method::PUT,
+            "/source/Hidden/simple/_link",
+            Some(ADMIN),
+            HIDDEN_LINK,
+        )
+        .await;
+    revision(&seeded, "1");
+    let listed = api
+        .call(Method::GET, "/source/Hidden/simple", Some(ADMIN), "")
+        .await;
+    let listed = directory(&listed);
+    assert_eq!(entry_names(&listed), ["_link"]);
+    let md5 = entries(&listed)
+        .next()
+        .and_then(|entry| entry.md5.as_ref())
+        .expect("hidden package link checksum");
+    let filelist = Bytes::from(format!(
+        r#"<directory><entry name="_link" md5="{md5}"/></directory>"#
+    ));
+
+    let direct = api
+        .call(Method::PUT, LINK_REPOSITORY, Some(ALICE), HIDDEN_LINK)
+        .await;
+    direct.assert_error(StatusCode::NOT_FOUND, "unknown_project");
+    // Both packages are called simple and use the fixture's single source shard.
+    for options in ["", "&withvalidate=1", "&rev=upload"] {
+        let response = api
+            .call(
+                Method::POST,
+                &format!("{PACKAGE}?cmd=commitfilelist{options}"),
+                Some(ALICE),
+                filelist.clone(),
+            )
+            .await;
+        response.assert_error(StatusCode::NOT_FOUND, "unknown_project");
+        assert_eq!(response.body, direct.body, "commitfilelist{options}");
+        assert_no_source_revisions(&api).await;
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn renamed_link_upload_is_negotiated_as_missing_then_rejected() {
+    let api = fixture().await;
+    create_hidden_target(&api).await;
+    let put = api
+        .call(
+            Method::PUT,
+            "/source/home:alice/simple/foo?rev=repository",
+            Some(ALICE),
+            HIDDEN_LINK,
+        )
+        .await;
+    assert_eq!(revision(&put, "repository").srcmd5, EMPTY_TREE);
+
+    // MD5 of HIDDEN_LINK; its bytes are stored as foo, not _link.
+    let md5 = "461ca9e396267c9dbed1d4ff8686650b";
+    let response = api
+        .call(
+            Method::POST,
+            COMMIT_FILELIST,
+            Some(ALICE),
+            format!(r#"<directory><entry name="_link" md5="{md5}"/></directory>"#),
+        )
+        .await;
+    let needed = missing(&response);
+    assert_eq!(entry_names(&needed), ["_link"]);
+    assert_eq!(
+        entries(&needed)
+            .next()
+            .and_then(|entry| entry.md5.as_ref())
+            .map(|digest| digest.as_str()),
+        Some(md5)
+    );
+    assert_no_source_revisions(&api).await;
+
+    api.call(Method::PUT, LINK_REPOSITORY, Some(ALICE), HIDDEN_LINK)
+        .await
+        .assert_error(StatusCode::NOT_FOUND, "unknown_project");
+    assert_no_source_revisions(&api).await;
+    api.close().await;
+}
+
+#[tokio::test]
+async fn link_commits_revalidate_target_access() {
+    let api = fixture().await;
+    let base_meta = "/source/Core/base/_meta";
+    for (path, body) in [
+        ("/source/Core/_meta", "<project/>"),
+        (base_meta, "<package/>"),
+    ] {
+        api.call(Method::PUT, path, Some(ADMIN), body)
+            .await
+            .assert_ok();
+    }
+    let base = api
+        .call(
+            Method::PUT,
+            "/source/Core/base/base.txt",
+            Some(ADMIN),
+            "base content",
+        )
+        .await;
+    revision(&base, "1");
+
+    let checkout = api
+        .call(
+            Method::GET,
+            "/source/home:alice/simple?rev=latest",
+            Some(ALICE),
+            "",
+        )
+        .await;
+    let checkout = directory(&checkout);
+    assert_digest(&checkout, EMPTY_TREE);
+    assert!(checkout.items.is_empty());
+
+    let link = r#"<link project="Core" package="base"/>"#;
+    let md5 = "95998f952289a08c46537f505ad04a18"; // MD5 of link.
+    let first = api
+        .call(
+            Method::POST,
+            NEGOTIATE,
+            Some(ALICE),
+            format!(r#"<directory><entry name="_link" md5="{md5}"/></directory>"#),
+        )
+        .await;
+    let needed = missing(&first);
+    assert_eq!(entry_names(&needed), ["_link"]);
+    assert_no_source_revisions(&api).await;
+
+    let put = api
+        .call(Method::PUT, LINK_REPOSITORY, Some(ALICE), link)
+        .await;
+    assert_eq!(revision(&put, "repository").srcmd5, EMPTY_TREE);
+    let hash = sha256(link.as_bytes());
+    let committed = api
+        .call(
+            Method::POST,
+            COMMIT_FILELIST,
+            Some(ALICE),
+            format!(r#"<directory><entry name="_link" md5="{md5}" hash="{hash}"/></directory>"#),
+        )
+        .await;
+    let committed = directory(&committed);
+    assert_eq!(entry_names(&committed), ["_link"]);
+    let info = link_info(&committed);
+    assert_eq!(
+        info.project.as_ref().map(|name| name.as_str()),
+        Some("Core")
+    );
+    assert_eq!(
+        info.package.as_ref().map(|name| name.as_str()),
+        Some("base")
+    );
+    assert!(
+        info.xsrcmd5.is_some(),
+        "expected the committed link to expand"
+    );
+    let log = api.call(Method::GET, HISTORY, Some(ALICE), "").await;
+    let original_history = history(&log);
+    let [commit] = original_history.revisions.as_slice() else {
+        panic!("expected a single revision: {original_history:?}");
+    };
+    assert_eq!(commit.rev.get(), 1);
+
+    for (path, body) in [
+        ("/source/home:alice/simple/_link?rev=upload", link),
+        ("/source/home:alice/simple/foo?rev=upload", "new local file"),
+    ] {
+        let put = api.call(Method::PUT, path, Some(ALICE), body).await;
+        revision(&put, "upload");
+    }
+    api.call(
+        Method::PUT,
+        base_meta,
+        Some(ADMIN),
+        "<package><sourceaccess><disable/></sourceaccess></package>",
+    )
+    .await
+    .assert_ok();
+
+    let staged = api.call(Method::GET, UPLOAD, Some(ADMIN), "").await;
+    let staged = directory(&staged);
+    assert_eq!(staged.srcmd5, Some(DirectorySource::Upload));
+    assert_eq!(entry_names(&staged), ["_link", "foo"]);
+    let new_md5 = entries(&staged)
+        .find(|entry| entry.name.as_deref() == Some("foo"))
+        .and_then(|entry| entry.md5.as_ref())
+        .expect("staged file checksum");
+    let filelist = format!(
+        r#"<directory><entry name="_link" md5="{md5}"/><entry name="foo" md5="{new_md5}"/></directory>"#
+    );
+    for (path, body) in [
+        ("/source/home:alice/simple?cmd=commit", String::new()),
+        (COMMIT_FILELIST, filelist),
+    ] {
+        api.call(Method::POST, path, Some(ALICE), body)
+            .await
+            .assert_error(StatusCode::FORBIDDEN, "source_access_no_permission");
+        let log = api.call(Method::GET, HISTORY, Some(ALICE), "").await;
+        assert_eq!(history(&log), original_history, "{path} changed history");
+        let upload = api.call(Method::GET, UPLOAD, Some(ADMIN), "").await;
+        assert_eq!(directory(&upload), staged, "{path} changed the staged tree");
+    }
     api.close().await;
 }

@@ -223,6 +223,17 @@ pub struct CommitEntry {
     pub hash: Option<String>,
 }
 
+/// A bounded read of a blob by file name and content checksum.
+#[derive(Debug, Clone, Copy)]
+pub struct BlobRead<'a> {
+    /// Source file name used to store the blob.
+    pub name: &'a FileName,
+    /// MD5 of the complete file.
+    pub md5: &'a Md5,
+    /// Maximum number of bytes to buffer.
+    pub max_len: u64,
+}
+
 /// A streaming single-file write.
 #[derive(Debug, Clone, Copy)]
 pub struct UploadFile<'a> {
@@ -397,6 +408,18 @@ pub trait SourceService: Send + Sync {
         options: &'a ReadOptions,
         range: Option<ByteRange>,
     ) -> SourceFuture<'a, FileDownload>;
+    /// Reads a blob without selecting a revision, returning `None` if the blob is absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns `blob_too_large` if the body exceeds `max_len`, an internal error if
+    /// the bytes do not match the requested MD5, or an error from storage.
+    fn read_blob<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        request: BlobRead<'a>,
+    ) -> SourceFuture<'a, Option<Bytes>>;
     /// Uploads a file without buffering its contents in the facade.
     fn upload_file<'a>(
         &'a self,
