@@ -164,10 +164,7 @@ impl<T: AsRef<[u8]>> Patch<T> {
     }
 
     pub(crate) fn file_names(&self, index: usize) -> impl Iterator<Item = &str> {
-        let diff = &self.files[index];
-        let old = diff.old.as_ref().filter(|_| diff.action != Action::Create);
-        let new = diff.new.as_ref().filter(|&name| Some(name) != old);
-        [old, new].into_iter().flatten().map(FileName::as_str)
+        self.files[index].candidates().map(FileName::as_str)
     }
 
     pub(crate) fn apply_file(
@@ -229,6 +226,25 @@ struct FileUpdate<'a> {
 }
 
 impl FileDiff {
+    /// GNU patch(1)'s best name rule without `-p`: after stripping directories
+    /// all names have one component and their full length is their basename
+    /// length. Prefer fewer bytes, keeping the old name first on ties.
+    fn candidates(&self) -> impl Iterator<Item = &FileName> {
+        let old = self.old.as_ref().filter(|_| self.action != Action::Create);
+        let new = self.new.as_ref().filter(|&name| Some(name) != old);
+        let names = match (old, new) {
+            (Some(a), Some(b)) if b.as_str().len() < a.as_str().len() => [new, old],
+            _ => [old, new],
+        };
+        names.into_iter().flatten()
+    }
+
+    fn appears_to_create(&self) -> bool {
+        self.hunks.first().is_some_and(|hunk| {
+            hunk.start == 0 && hunk.rows.iter().all(|row| row.kind == Kind::Add)
+        })
+    }
+
     fn apply<'src>(
         &self,
         patch: &[u8],
@@ -245,12 +261,20 @@ impl FileDiff {
                 return Err(format!("patch would overwrite existing file {name}"));
             }
             (name, &[][..])
+        } else if let Some(existing) = self
+            .candidates()
+            .map(FileName::as_str)
+            .find_map(|name| lookup(name).map(|source| (name, source)))
+        {
+            existing
+        } else if self.action == Action::Modify && self.appears_to_create() {
+            let name = self
+                .candidates()
+                .next()
+                .ok_or("patch has no name for new file")?;
+            (name.as_str(), &[][..])
         } else {
-            [&self.old, &self.new]
-                .into_iter()
-                .flatten()
-                .find_map(|name| lookup(name.as_str()).map(|source| (name.as_str(), source)))
-                .ok_or("patch target file does not exist")?
+            return Err("patch target file does not exist".to_owned());
         };
         if self.action == Action::Modify && self.hunks.is_empty() {
             check_text(source)?;
@@ -893,6 +917,121 @@ mod tests {
     use similar::TextDiff;
 
     use super::{MAX_LINES, Patch, SEARCH_LIMIT, SearchBudget, apply, locate, property_config};
+
+    #[test]
+    fn selects_gnu_best_name() -> Result<(), String> {
+        const BOTH: &[&str] = &["x.spec.orig", "x.spec"];
+        const OLD: &[&str] = &["x.spec.orig"];
+        const HEADER: &str = "--- x.spec.orig\n+++ x.spec\n";
+        const CHANGE: &str = "@@ -1 +1 @@\n-old\n+new\n";
+        const ADD: &str = "@@ -0,0 +1 @@\n+new\n";
+        const CONTEXT: &str = "*** x.spec.orig\n--- x.spec\n***************\n";
+        let changed = Some(("x.spec", "new\n"));
+        for (names, header, hunk, update) in [
+            (BOTH, HEADER, CHANGE, changed),
+            (BOTH, "--- a/x.spec.orig\n+++ b/x.spec\n", CHANGE, changed),
+            (
+                BOTH,
+                "--- pkg.orig/x.spec.orig\n+++ pkg/x.spec\n",
+                CHANGE,
+                changed,
+            ),
+            (
+                &["x.spec", "x.spec.new"],
+                "--- x.spec\n+++ x.spec.new\n",
+                CHANGE,
+                changed,
+            ),
+            (
+                &["ab", "cd"],
+                "--- ab\n+++ cd\n",
+                CHANGE,
+                Some(("ab", "new\n")),
+            ),
+            (
+                &["abc", "éa"],
+                "--- abc\n+++ éa\n",
+                CHANGE,
+                Some(("abc", "new\n")),
+            ),
+            (
+                &["yy", "x"],
+                "--- yy\n+++ d/x\n",
+                CHANGE,
+                Some(("x", "new\n")),
+            ),
+            (OLD, HEADER, CHANGE, Some(("x.spec.orig", "new\n"))),
+            (
+                BOTH,
+                CONTEXT,
+                "*** 1 ****\n! old\n--- 1 ----\n! new\n",
+                changed,
+            ),
+            (
+                BOTH,
+                "diff --git a/x.spec.orig b/x.spec\n--- a/x.spec.orig\n+++ b/x.spec\n",
+                CHANGE,
+                changed,
+            ),
+            (
+                &["x.spec.orig", "x.spec", "zz"],
+                "Index: zz\n--- x.spec.orig\n+++ x.spec\n",
+                CHANGE,
+                changed,
+            ),
+            (&[], HEADER, ADD, changed),
+            (&[], CONTEXT, "*** 0 ****\n--- 1 ----\n+ new\n", changed),
+            (&[], HEADER, "@@ -1,0 +2 @@\n+new\n", None),
+            (&[], HEADER, CHANGE, None),
+            (OLD, HEADER, ADD, Some(("x.spec.orig", "new\nold\n"))),
+            (
+                BOTH,
+                "--- x.spec.orig\n+++ /dev/null\n",
+                "@@ -1 +0,0 @@\n-old\n",
+                Some(("x.spec.orig", "")),
+            ),
+            (OLD, "--- /dev/null\n+++ x.spec\n", ADD, changed),
+        ] {
+            let delta = format!("{header}{hunk}");
+            let patch = Patch::parse(delta.as_bytes())?;
+            let mut files: BTreeMap<_, _> = names
+                .iter()
+                .map(|name| (name.to_string(), b"old\n".to_vec()))
+                .collect();
+            let mut expected = files.clone();
+            let result = match update {
+                Some((name, "")) => {
+                    expected.remove(name);
+                    Ok(())
+                }
+                Some((name, contents)) => {
+                    expected.insert(name.to_owned(), contents.as_bytes().to_vec());
+                    Ok(())
+                }
+                None => Err("patch target file does not exist".to_owned()),
+            };
+
+            // Expansion loads only the first existing candidate for each section.
+            let mut expanded = files.clone();
+            let mut loaded = BTreeMap::new();
+            if let Some(entry) = patch
+                .file_names(0)
+                .find_map(|name| expanded.remove_entry(name))
+            {
+                loaded.insert(entry.0, entry.1);
+            }
+            assert_eq!(
+                patch.apply_file(0, &mut loaded, &mut SearchBudget::default()),
+                result,
+                "{delta}"
+            );
+            expanded.extend(loaded);
+            assert_eq!(expanded, expected, "{delta}");
+            assert_eq!(apply(&mut files, delta.as_bytes()), result, "{delta}");
+            assert_eq!(files, expected, "{delta}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn nearest_hunk_prefers_forward_and_stops_at_the_first_matching_distance() {
