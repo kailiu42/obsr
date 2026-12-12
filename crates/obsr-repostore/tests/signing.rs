@@ -1,5 +1,8 @@
+use std::future::poll_fn;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
+use std::pin::pin;
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use obsr_db::build::jobs::{BuildJobRepository as _, CancelMode};
@@ -25,11 +28,19 @@ const RPM_NAME: &str = "payload.rpm";
 const LOG: &[u8] = b"build completed; result should be archived\n";
 
 async fn commit(fixture: &Fixture, artifacts: &[(&str, &'static [u8])]) -> Result<JobLease> {
+    commit_with_buildtime(fixture, artifacts, 1_700_000_011).await
+}
+
+async fn commit_with_buildtime(
+    fixture: &Fixture,
+    artifacts: &[(&str, &'static [u8])],
+    buildtime: u64,
+) -> Result<JobLease> {
     let lease = fixture
         .schedule_job(
             &format!("{VERIFY}  {PACKAGE}\n"),
             true,
-            "<buildinfo><buildtime>1700000011</buildtime></buildinfo>",
+            &format!("<buildinfo><buildtime>{buildtime}</buildtime></buildinfo>"),
         )
         .await?;
     let mut files = fixture.stage(lease, artifacts).await;
@@ -223,7 +234,14 @@ async fn competing_claims_preserve_late_valid_writeback_and_skip_it_on_retry() -
     ));
 
     signer.set_fault(Fault::BackendError);
-    run_claim(&fixture.store, &queue, &client, retry_claim).await;
+    run_claim(
+        &fixture.store,
+        &queue,
+        &client,
+        retry_claim,
+        &CancellationToken::new(),
+    )
+    .await;
     assert_eq!(fixture.state(lease).await?, BuildJobState::Finished);
     assert_eq!(tokio::fs::read(path).await?, written);
     fixture.close().await;
@@ -311,7 +329,14 @@ async fn signer_faults_leave_bytes_untouched_and_retry_exhaustion_only_archives_
         let claim = claim_one(&fixture, &queue).await?;
         assert_eq!(claim.id, task_id);
         signer.set_fault(fault);
-        run_claim(&fixture.store, &queue, &client, claim).await;
+        run_claim(
+            &fixture.store,
+            &queue,
+            &client,
+            claim,
+            &CancellationToken::new(),
+        )
+        .await;
         assert_eq!(task_state(&fixture, task_id).await?, "running");
         assert_eq!(fixture.state(lease).await?, BuildJobState::Signing);
         assert_eq!(tokio::fs::read(&path).await?, RPM_1);
@@ -381,7 +406,14 @@ async fn permanent_artifact_errors_finish_with_readable_build_diagnostics() -> R
         let claim = claim_one(&fixture, &queue).await?;
         let task_id = claim.id;
         signer.set_fault(fault);
-        run_claim(&fixture.store, &queue, &client, claim).await;
+        run_claim(
+            &fixture.store,
+            &queue,
+            &client,
+            claim,
+            &CancellationToken::new(),
+        )
+        .await;
         assert_eq!(task_state(&fixture, task_id).await?, "failed");
         let (result, reason): (String, String) =
             sqlx::query_as("SELECT result, failure_reason FROM build_jobs WHERE id = $1")
@@ -395,6 +427,146 @@ async fn permanent_artifact_errors_finish_with_readable_build_diagnostics() -> R
         );
         assert!(importer::import_one(&fixture.store.state).await?);
     }
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn future_build_timestamps_fail_on_first_claim_with_an_artifact_diagnostic() -> Result<()> {
+    let fixture = Fixture::start().await?;
+    let signer = TestSigner::new().await?;
+    let client = signer.client();
+    let queue = PgSignTaskQueue::new(fixture.db());
+    let shutdown = CancellationToken::new();
+    for buildtime in [u64::from(u32::MAX), u64::MAX] {
+        let lease = commit_with_buildtime(&fixture, &[(RPM_NAME, RPM_1)], buildtime).await?;
+        let claim = claim_one(&fixture, &queue).await?;
+        let task_id = claim.id;
+        run_claim(&fixture.store, &queue, &client, claim, &shutdown).await;
+        assert_eq!(task_state(&fixture, task_id).await?, "failed");
+        assert_eq!(fixture.state(lease).await?, BuildJobState::Finished);
+        assert_eq!(tokio::fs::read(rpm_path(&fixture, lease)?).await?, RPM_1);
+        let reason: String =
+            sqlx::query_scalar("SELECT failure_reason FROM build_jobs WHERE id = $1")
+                .bind(lease.job.id.get())
+                .fetch_one(fixture.db().pool())
+                .await?;
+        assert!(reason.contains(RPM_NAME), "{reason}");
+        assert!(reason.contains(&buildtime.to_string()), "{reason}");
+        assert!(reason.contains("too far in the future"), "{reason}");
+        assert!(importer::import_one(&fixture.store.state).await?);
+    }
+    fixture.close().await;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct ShutdownOnFile(CancellationToken);
+
+impl metrics::HistogramFn for ShutdownOnFile {
+    fn record(&self, _value: f64) {
+        self.0.cancel();
+    }
+}
+
+impl metrics::Recorder for ShutdownOnFile {
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn register_counter(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        metrics::Counter::noop()
+    }
+
+    fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+        metrics::Gauge::noop()
+    }
+
+    fn register_histogram(
+        &self,
+        key: &metrics::Key,
+        _: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        if key.name() == "obsr_repostore_sign_file_seconds" {
+            metrics::Histogram::from_arc(Arc::new(self.clone()))
+        } else {
+            metrics::Histogram::noop()
+        }
+    }
+}
+
+#[tokio::test]
+async fn shutdown_leaves_remaining_files_for_the_next_claim() -> Result<()> {
+    const SECOND: &str = "second.rpm";
+
+    let fixture = Fixture::start().await?;
+    let signer = TestSigner::new().await?;
+    let client = signer.client();
+    let lease = commit(&fixture, &[(RPM_NAME, RPM_1), (SECOND, RPM_1)]).await?;
+    let path = rpm_path(&fixture, lease)?;
+    let second = RepoLayout::job_file(lease.job.id, lease.job.attempt, SECOND)?;
+    let second = fixture.dir.path().join(second.as_str());
+    let queue = PgSignTaskQueue::new(fixture.db());
+    let claim = claim_one(&fixture, &queue).await?;
+    let shutdown = CancellationToken::new();
+    let recorder = ShutdownOnFile(shutdown.clone());
+    {
+        // Cancel exactly at the first RPM boundary, without polling the file or
+        // changing the recorder used by other tests.
+        let mut work = pin!(run_claim(
+            &fixture.store,
+            &queue,
+            &client,
+            claim.clone(),
+            &shutdown,
+        ));
+        timeout(
+            VIEW_TIMEOUT,
+            poll_fn(|cx| metrics::with_local_recorder(&recorder, || work.as_mut().poll(cx))),
+        )
+        .await
+        .context("signing claim did not stop")?;
+    }
+    let first_signed = tokio::fs::read(&path).await?;
+    verified_rpm(&first_signed, &client).await?;
+    assert_eq!(tokio::fs::read(&second).await?, RPM_1);
+    assert_eq!(task_state(&fixture, claim.id).await?, "running");
+    assert_eq!(fixture.state(lease).await?, BuildJobState::Signing);
+    assert!(!importer::import_one(&fixture.store.state).await?);
+
+    let retry = reclaim(&fixture, &queue, &claim).await?;
+    run_claim(
+        &fixture.store,
+        &queue,
+        &client,
+        retry,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(task_state(&fixture, claim.id).await?, "succeeded");
+    assert_eq!(fixture.state(lease).await?, BuildJobState::Finished);
+    assert_eq!(tokio::fs::read(path).await?, first_signed);
+    verified_rpm(&tokio::fs::read(second).await?, &client).await?;
     fixture.close().await;
     Ok(())
 }

@@ -311,8 +311,9 @@ impl Prepared {
 ///
 /// # Errors
 ///
-/// Returns a permanent error for missing files, unsupported formats or invalid
-/// RPMs, and a retryable error for I/O failures or a conflicting signing claim.
+/// Returns a permanent error for missing files, unsupported formats, invalid
+/// RPMs or timestamps too far ahead of the signer, and a retryable error for I/O
+/// failures or a conflicting signing claim.
 pub async fn prepare(task: &Task<'_>, name: &str) -> Result<Preparation, StepError> {
     let path = RepoLayout::job_file(task.job.job_id, task.job.job_attempt, name)
         .map_err(|error| sealed_error(error, name))?;
@@ -343,10 +344,15 @@ pub async fn prepare(task: &Task<'_>, name: &str) -> Result<Preparation, StepErr
         Some(time) => time,
         None => rpm.build_time()?,
     };
-    // Inputs larger than the protocol's u32 range are necessarily future times.
-    let requested = u32::try_from(requested).unwrap_or(u32::MAX);
+    let now = task.key.created();
+    let requested = requested_time(requested, now).ok_or_else(|| {
+        StepError::permanent(format!(
+            "{name}: build timestamp {requested} is too far in the future \
+             (signer time {now}, tolerance {FUTURE_TOLERANCE} seconds)"
+        ))
+    })?;
     let key_created = task.key.public_key().primary_key.created_at().as_secs();
-    if let Some(created) = expected_created(requested, key_created, task.key.created())
+    if let Some(created) = expected_created(requested, key_created, now)
         && rpm.already_signed(&task.key, created)
     {
         let mut newest = task.lock.write().await;
@@ -463,9 +469,14 @@ fn replaced(path: &VolumePath) -> StepError {
     ))
 }
 
+fn requested_time(requested: u64, now: u32) -> Option<u32> {
+    u32::try_from(requested)
+        .ok()
+        .filter(|&requested| requested <= now.saturating_add(FUTURE_TOLERANCE))
+}
+
 fn expected_created(requested: u32, key_created: u32, now: u32) -> Option<u32> {
-    (key_created <= now && requested <= now.saturating_add(FUTURE_TOLERANCE))
-        .then(|| requested.clamp(key_created, now))
+    (key_created <= now).then(|| requested.clamp(key_created, now))
 }
 
 fn sealed_error(error: StoreError, name: &str) -> StepError {
@@ -488,7 +499,7 @@ fn unsupported(name: &str) -> StepError {
 mod tests {
     use proptest::prelude::*;
 
-    use super::{FUTURE_TOLERANCE, expected_created};
+    use super::{FUTURE_TOLERANCE, expected_created, requested_time};
 
     proptest! {
         #[test]
@@ -496,8 +507,10 @@ mod tests {
             requested in any::<u32>(), key_created in any::<u32>(), now in any::<u32>(),
         ) {
             let key_created = key_created.min(now);
-            match expected_created(requested, key_created, now) {
-                Some(created) => {
+            match requested_time(u64::from(requested), now) {
+                Some(requested) => {
+                    let created = expected_created(requested, key_created, now)
+                        .expect("the key is no later than the signer clock");
                     prop_assert!((key_created..=now).contains(&created));
                     if (key_created..=now).contains(&requested) {
                         prop_assert_eq!(created, requested);
@@ -517,10 +530,8 @@ mod tests {
         #[test]
         fn signing_time_handles_future_threshold_without_wrapping(now in any::<u32>()) {
             let threshold = now.saturating_add(FUTURE_TOLERANCE);
-            prop_assert_eq!(expected_created(threshold, 0, now), Some(now));
-            if let Some(over) = threshold.checked_add(1) {
-                prop_assert_eq!(expected_created(over, 0, now), None);
-            }
+            prop_assert_eq!(requested_time(u64::from(threshold), now), Some(threshold));
+            prop_assert_eq!(requested_time(u64::from(threshold) + 1, now), None);
         }
     }
 }
