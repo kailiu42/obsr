@@ -23,7 +23,10 @@ use jwt::Jws;
 
 pub use config::{IntrospectionConfig, VerifierConfig};
 pub use error::{ConfigError, VerifyError};
-pub use rp::{AuthorizationRequest, IdToken, RelyingParty, RelyingPartyConfig, RpError, TokenSet};
+pub use rp::{
+    AuthorizationRequest, IdToken, RefreshResponse, RelyingParty, RelyingPartyConfig, RpError,
+    TokenSet,
+};
 pub use token::{TokenSource, VerifiedToken};
 
 /// Verifies JWTs and, if configured, opaque bearer tokens from one issuer.

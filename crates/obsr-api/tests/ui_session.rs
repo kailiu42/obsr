@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -16,7 +17,7 @@ use axum::{
     http::{Request, StatusCode, header, request::Builder},
     response::Response,
 };
-use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
+use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD, Engine as _};
 use cookie::{Cookie, SameSite};
 use obsr_api::Api;
 use obsr_config::{EnvSource, FileSource, LoadOptions, components::ApiConfig};
@@ -205,6 +206,24 @@ async fn problem(response: Response, status: StatusCode, code: &str) {
     );
 }
 
+async fn retryable_idp_outage(response: Response) {
+    no_store(&response);
+    assert!(
+        response.headers()[header::RETRY_AFTER]
+            .to_str()
+            .expect("ASCII retry time")
+            .parse::<u64>()
+            .is_ok_and(|seconds| seconds > 0)
+    );
+    assert!(set_cookies(&response).all(|cookie| cookie.name() != SESSION_COOKIE));
+    problem(
+        response,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "identity_provider_unavailable",
+    )
+    .await;
+}
+
 async fn current_user(response: Response) -> Value {
     no_store(&response);
     assert_eq!(response.status(), StatusCode::OK);
@@ -338,6 +357,38 @@ async fn stored_tokens(pool: &PgPool) -> (Vec<u8>, Vec<u8>, String) {
         .fetch_one(pool)
         .await
         .expect("read sealed tokens and IdP session")
+}
+
+async fn session_expiries(pool: &PgPool) -> (OffsetDateTime, OffsetDateTime) {
+    sqlx::query_as("SELECT access_expires_at, expires_at FROM ui_sessions")
+        .fetch_one(pool)
+        .await
+        .expect("read access and absolute session expiry")
+}
+
+fn open_refresh<'a>(cookie: &str, sealed: &'a mut [u8]) -> &'a str {
+    let cookie_value = cookie.split_once('=').expect("fixture session cookie").1;
+    let mut aad = [0; b"refresh".len() + 32];
+    let (label, hash) = aad.split_at_mut(b"refresh".len());
+    label.copy_from_slice(b"refresh");
+    hash.copy_from_slice(&Sha256::digest(cookie_value.as_bytes()));
+    let mut key = [0; 32];
+    BASE64_STANDARD
+        .decode_slice(TEST_KEY, &mut key)
+        .expect("decode fixture session key");
+    let cipher = RandomizedNonceKey::new(&AES_256_GCM, &key).expect("fixture session key");
+    // The v1 envelope starts with a version byte and four-byte key ID before the nonce.
+    let (nonce, payload) = sealed[5..]
+        .split_first_chunk_mut::<NONCE_LEN>()
+        .expect("fixture refresh token nonce");
+    let opened = cipher
+        .open_in_place(
+            Nonce::assume_unique_for_key(*nonce),
+            Aad::from(aad),
+            payload,
+        )
+        .expect("decrypt saved refresh token");
+    std::str::from_utf8(opened).expect("UTF-8 refresh token")
 }
 
 fn assert_sealed(sealed: &[u8], raw: &str) {
@@ -756,22 +807,7 @@ async fn refresh_keeps_the_session_on_outage_but_revokes_on_rejection_or_identit
     access_due(pool).await;
     let stored = stored_tokens(pool).await;
     fixture.idp.refresh_with(RefreshReply::Unavailable);
-    let response = send(&router, session(&cookie)).await;
-    no_store(&response);
-    assert!(
-        response.headers()[header::RETRY_AFTER]
-            .to_str()
-            .expect("ASCII retry time")
-            .parse::<u64>()
-            .is_ok_and(|seconds| seconds > 0)
-    );
-    assert!(set_cookies(&response).all(|cookie| cookie.name() != SESSION_COOKIE));
-    problem(
-        response,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "identity_provider_unavailable",
-    )
-    .await;
+    retryable_idp_outage(send(&router, session(&cookie)).await).await;
     assert_eq!(
         stored_tokens(pool).await,
         stored,
@@ -795,6 +831,154 @@ async fn refresh_keeps_the_session_on_outage_but_revokes_on_rejection_or_identit
         assert_eq!(counts(pool).await, (0, 0));
         anonymous(send(&router, session(&cookie)).await, Some(LOGIN)).await;
     }
+    fixture.db.close().await;
+}
+
+async fn retry_with_rotated_token(router: &Router, idp: &FakeIdp, cookie: &str, rotated: &str) {
+    current_user(send(router, session(cookie)).await).await;
+    let grants = idp.token_forms().await;
+    assert_eq!(grants.len(), 3, "login, failed refresh, and retry");
+    assert_ne!(grants[1]["refresh_token"], rotated);
+    assert_eq!(grants[2]["refresh_token"], rotated);
+}
+
+async fn refresh_preserves_rotation_during_jwks_outage(id_token: bool) {
+    let fixture = Fixture::start().await;
+    let router = fixture.api().router();
+    let pool = fixture.pool();
+    let cookie = login(&router, &fixture.idp).await;
+    access_due(pool).await;
+    let (_, previous_id, previous_sid) = stored_tokens(pool).await;
+    let expiries = session_expiries(pool).await;
+    fixture
+        .idp
+        .refresh_with(RefreshReply::RotateUnpublishedKey { id_token });
+    fixture.idp.jwks_available(false);
+
+    // A cold replica can fetch JWKS without hitting the login router's refresh cooldown.
+    let replica = fixture.api().router();
+    retryable_idp_outage(send(&replica, session(&cookie)).await).await;
+    let issued = fixture.idp.last_tokens();
+    let rotated = issued
+        .refresh
+        .as_deref()
+        .expect("IdP rotated refresh token");
+    let (mut refresh, id, sid) = stored_tokens(pool).await;
+    assert_eq!(open_refresh(&cookie, &mut refresh), rotated);
+    assert_eq!(id, previous_id);
+    assert_eq!(sid, previous_sid);
+    assert_eq!(session_expiries(pool).await, expiries);
+    assert_eq!(groups(pool).await, ["build", "site-staff"]);
+
+    fixture.idp.jwks_available(true);
+    fixture.idp.refresh_with(RefreshReply::Rotate);
+    retry_with_rotated_token(&router, &fixture.idp, &cookie, rotated).await;
+    fixture.db.close().await;
+}
+
+#[tokio::test]
+async fn refresh_preserves_rotation_during_id_token_jwks_outage() {
+    refresh_preserves_rotation_during_jwks_outage(true).await;
+}
+
+#[tokio::test]
+async fn refresh_preserves_rotation_during_access_token_jwks_outage() {
+    refresh_preserves_rotation_during_jwks_outage(false).await;
+}
+
+#[tokio::test]
+async fn refresh_preserves_rotation_when_identity_sync_fails() {
+    let fixture = Fixture::start().await;
+    let router = fixture.api().router();
+    let pool = fixture.pool();
+    let cookie = login(&router, &fixture.idp).await;
+    access_due(pool).await;
+    sqlx::raw_sql(
+        "
+        CREATE FUNCTION fail_identity_sync() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            RAISE EXCEPTION 'fixture identity sync failure';
+        END;
+        $$;
+        CREATE TRIGGER fail_identity_sync BEFORE UPDATE ON users
+            FOR EACH ROW EXECUTE FUNCTION fail_identity_sync();
+        ",
+    )
+    .execute(pool)
+    .await
+    .expect("install the identity sync failure trigger");
+
+    let response = send(&router, session(&cookie)).await;
+    assert!(set_cookies(&response).all(|cookie| cookie.name() != SESSION_COOKIE));
+    problem(
+        response,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "uncaught_exception",
+    )
+    .await;
+    let issued = fixture.idp.last_tokens();
+    let rotated = issued
+        .refresh
+        .as_deref()
+        .expect("IdP rotated refresh token");
+    let (mut refresh, _, _) = stored_tokens(pool).await;
+    assert_eq!(open_refresh(&cookie, &mut refresh), rotated);
+    assert_eq!(groups(pool).await, ["build", "site-staff"]);
+
+    sqlx::query("DROP TRIGGER fail_identity_sync ON users")
+        .execute(pool)
+        .await
+        .expect("restore identity sync");
+    retry_with_rotated_token(&router, &fixture.idp, &cookie, rotated).await;
+    assert_eq!(groups(pool).await, ["review", "site-admins"]);
+    fixture.db.close().await;
+}
+
+#[tokio::test]
+async fn refresh_preserves_rotation_after_request_is_aborted() {
+    let fixture = Fixture::start().await;
+    let router = fixture.api().router();
+    let pool = fixture.pool();
+    let cookie = login(&router, &fixture.idp).await;
+    let previous = stored_tokens(pool).await.0;
+    access_due(pool).await;
+    fixture.idp.delay_refresh(Duration::from_millis(500));
+
+    let request = session(&cookie);
+    let request_router = router.clone();
+    let task = tokio::spawn(async move { send(&request_router, request).await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while fixture.idp.token_forms().await.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("IdP received the refresh grant");
+    task.abort();
+    assert!(task.await.expect_err("request was aborted").is_cancelled());
+
+    let mut refresh = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let refresh: Vec<u8> =
+                sqlx::query_scalar("SELECT refresh_token_sealed FROM ui_sessions")
+                    .fetch_one(pool)
+                    .await
+                    .expect("read persisted refresh token");
+            if refresh != previous {
+                break refresh;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("refresh rotation was saved despite request cancellation");
+    let issued = fixture.idp.last_tokens();
+    let rotated = issued
+        .refresh
+        .as_deref()
+        .expect("IdP rotated refresh token");
+    assert_eq!(open_refresh(&cookie, &mut refresh), rotated);
+    current_user(send(&router, session(&cookie)).await).await;
     fixture.db.close().await;
 }
 
