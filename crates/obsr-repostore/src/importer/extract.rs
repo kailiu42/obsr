@@ -1,14 +1,15 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use anyhow::{Context, Result};
-use obsr_db::build::binaries::{BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage};
+use anyhow::Result;
+use obsr_db::build::binaries::{BinaryFile, BinaryKind, BinaryOrigin};
 use obsr_db::build::jobs::{BuildImport, JobAttempt};
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{StoreError, Volume, VolumePath};
 use obsr_model::types::FileName;
-use obsr_solv::{BinRef, BinaryInfo, Pool};
+
+use crate::headers::{self, FailureDetail, HeaderError, lower_hex};
 
 pub(super) const LOG: &str = "logfile";
 pub(super) const META: &str = "meta";
@@ -90,78 +91,26 @@ pub(super) async fn binaries(
         return Ok(files);
     }
     let dir = root.join(view.as_str());
-    tokio::task::spawn_blocking(move || extract_headers(dir, files)).await?
-}
-
-fn extract_headers(dir: PathBuf, mut files: Vec<BinaryFile>) -> Result<Vec<BinaryFile>> {
-    let mut pool = Pool::new();
-    let bins: Vec<_> = files
-        .iter()
-        .map(|file| BinRef {
-            path: Path::new(file.filename.as_str()),
-            id: file.sha256.as_str(),
-        })
-        .collect();
-    let repo = pool
-        .repo_from_bins("import", &dir, &bins)
-        .map_err(|error| {
-            tracing::debug!(%error, "could not read build result package header");
-            InvalidResult("cannot parse build result package header")
-        })?;
-    let mut seen = HashSet::new();
-    for id in pool.packages(repo) {
-        let pkg = pool.pkg(id).context("solver returned a missing package")?;
-        let mut header = pkg.data();
-        let filename = header.path.take().context("solver omitted package path")?;
-        let position = files
-            .binary_search_by(|file| file.filename.as_str().cmp(&filename))
-            .map_err(|_| InvalidResult("solver returned an unexpected package filename"))?;
-        if !seen.insert(position) {
-            return Err(InvalidResult("multiple package headers for a result file").into());
-        }
-        files[position].kind = BinaryKind::Package(Box::new(convert_header(header)?));
-    }
-    Ok(files)
-}
-
-fn convert_header(info: BinaryInfo) -> Result<BinaryPackage> {
-    let invalid = || InvalidResult("package header contains invalid binary metadata");
-    Ok(BinaryPackage {
-        name: info.name,
-        epoch: info
-            .epoch
-            .map(|epoch| epoch.parse())
-            .transpose()
-            .map_err(|_| invalid())?
-            .unwrap_or_default(),
-        version: info.version,
-        release: info.release.unwrap_or_default(),
-        arch: info.arch.try_into().map_err(|_| invalid())?,
-        hdrmd5: info
-            .hdrmd5
-            .ok_or_else(invalid)?
-            .try_into()
-            .map_err(|_| invalid())?,
-        deps: BinaryDeps {
-            provides: info.provides,
-            requires: info.requires,
-            conflicts: info.conflicts,
-            obsoletes: info.obsoletes,
-            recommends: info.recommends,
-            supplements: info.supplements,
-            suggests: info.suggests,
-            enhances: info.enhances,
-            source: info.source,
-        },
+    tokio::task::spawn_blocking(move || {
+        headers::extract(&dir, &mut files, FailureDetail::Summary).map_err(
+            |error| match error {
+                HeaderError::Read { source, .. } => {
+                    tracing::debug!(%source, "could not read build result package header");
+                    InvalidResult("cannot parse build result package header").into()
+                }
+                HeaderError::Missing | HeaderError::MissingPath => anyhow::Error::new(error),
+                HeaderError::UnexpectedPath => {
+                    InvalidResult("solver returned an unexpected package filename").into()
+                }
+                HeaderError::Multiple => {
+                    InvalidResult("multiple package headers for a result file").into()
+                }
+                HeaderError::Metadata(_) => {
+                    InvalidResult("package header contains invalid binary metadata").into()
+                }
+            },
+        )?;
+        Ok(files)
     })
-}
-
-pub(super) fn lower_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        text.push(char::from(HEX[usize::from(byte >> 4)]));
-        text.push(char::from(HEX[usize::from(byte & 0xf)]));
-    }
-    text
+    .await?
 }

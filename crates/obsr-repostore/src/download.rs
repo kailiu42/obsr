@@ -35,6 +35,8 @@ type BinaryRoute = std::result::Result<
     Path<(ProjectName, RepoName, Arch, MultibuildName, FileName)>,
     PathRejection,
 >;
+type WorkerBinaryRoute =
+    std::result::Result<Path<(ProjectName, RepoName, Arch, Producer, FileName)>, PathRejection>;
 type FullBinaryRoute =
     std::result::Result<Path<(ProjectName, RepoName, Arch, FileName)>, PathRejection>;
 type TargetRoute = std::result::Result<Path<(ProjectName, RepoName, Arch)>, PathRejection>;
@@ -80,11 +82,11 @@ async fn package_binary(
 async fn worker_binary(
     WorkerCaller(capability): WorkerCaller,
     State(state): State<RepostoreHandle>,
-    path: BinaryRoute,
+    path: WorkerBinaryRoute,
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response> {
-    let Path((project, repository, arch, package, name)) = path.map_err(invalid_path)?;
+    let Path((project, repository, arch, producer, name)) = path.map_err(invalid_path)?;
     capability
         .authorize(&StorageAccess::ReadBinary {
             project: project.as_str(),
@@ -96,7 +98,7 @@ async fn worker_binary(
     indexed_binary(
         &state,
         &prpa,
-        BinaryView::Package(Producer::from(package)),
+        BinaryView::Package(producer),
         name,
         &method,
         &headers,
@@ -154,14 +156,7 @@ async fn indexed_binary(
         };
         drop(conn);
         // The :full link is only a projection. Open its producer directly.
-        // OBSR-123: Uploaded binaries need a volume path outside the package view.
-        let package = binary.package.as_package().ok_or_else(|| {
-            internal_error(format!(
-                "cannot download binary {} from _volatile",
-                binary.id
-            ))
-        })?;
-        let path = RepoLayout::package(target.repository_id, &target.arch, package)
+        let path = RepoLayout::producer(target.repository_id, &target.arch, &binary.package)
             .and_then(|dir| dir.join(binary.file.filename.as_str()))
             .map_err(store_error)?;
         let reader = match state.volume.open_object(&path).await {

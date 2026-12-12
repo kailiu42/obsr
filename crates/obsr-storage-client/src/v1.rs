@@ -61,6 +61,24 @@ pub struct WipeResponse {
     pub generation: u64,
 }
 
+/// Query flags for uploading files to a repository.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RepositoryUploadOptions {
+    /// Clear existing uploads before importing the new files.
+    pub wipe: bool,
+    /// Skip RPMs that would replace a newer upload of the same name.
+    pub ignore_older: bool,
+}
+
+/// The target state after a repository upload or deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryChange {
+    /// Current `:full` index generation.
+    pub generation: u64,
+    /// Whether the upload set changed.
+    pub changed: bool,
+}
+
 /// Selects an archived package logfile.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogSelect {

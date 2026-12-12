@@ -10,7 +10,7 @@ use obsr_db::build::BuildError;
 pub enum ConflictCause {
     /// The active job set or cancellation mode changed.
     Jobs,
-    /// A local dependency no longer matches the current binary producer.
+    /// A dependency no longer matches the binary producer in its repository snapshot.
     Producers,
     /// The checked repository's binary generation changed.
     Generation,

@@ -1,4 +1,6 @@
 mod meta;
+#[path = "../tests/repository.rs"]
+mod repository;
 #[path = "../tests/signing.rs"]
 mod signing;
 mod wipe;
@@ -100,6 +102,10 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> anyhow::Result<Self> {
+        Self::start_with_max_object_bytes(12 * 1024 * 1024).await
+    }
+
+    async fn start_with_max_object_bytes(max_object_bytes: u64) -> anyhow::Result<Self> {
         let test = TestDb::start().await;
         let mut tx = test.db().pool().begin().await?;
         let internal_url = "http://repo.test";
@@ -202,7 +208,7 @@ impl Fixture {
             CallerAuthenticator::new(keys, InternalService),
             VolumeSettings {
                 root: dir.path().to_owned(),
-                max_object_bytes: 12 * 1024 * 1024,
+                max_object_bytes,
             },
         )
         .await?;

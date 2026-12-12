@@ -94,7 +94,7 @@ fn invalid_input(
     local: &Prpa,
     dep: &BuildDependency,
     obsolete: &[MultibuildName],
-    replaced: &BTreeSet<&str>,
+    replaced: &BTreeSet<String>,
 ) -> Option<ConflictCause> {
     if dep.project.as_ref() != Some(local.project())
         || dep.repository.as_ref() != Some(local.repository())
@@ -419,9 +419,7 @@ impl Checker {
         let mut conn = self.pool.acquire().await?;
         let by_package: Jobs<'_> = jobs.iter().map(|job| (&job.package_name, job)).collect();
         let replaced = expanded
-            .resolve_producers(&mut conn, &target.target, |name| {
-                by_package.contains_key(name)
-            })
+            .resolve_producers(&mut conn, &path, |name| by_package.contains_key(name))
             .await?;
         let now = crate::clock(&mut conn).await?;
         drop(conn);
@@ -462,17 +460,13 @@ impl Checker {
         // Include install-only dependencies: even a non-blocking consumer
         // cannot fetch a binary we already know has disappeared.
         if !obsolete.is_empty() || !replaced.is_empty() {
-            let names = replaced
-                .iter()
-                .map(|file| expanded.binary_name(file))
-                .collect();
             for (name, decision) in &result.decisions {
                 if matches!(decision, Decision::Build(_))
                     && let Some(info) = build_info(&expanded, name)
                     && let Some(cause) = info
                         .build_dependencies
                         .iter()
-                        .find_map(|dep| invalid_input(&prepared.target, dep, &obsolete, &names))
+                        .find_map(|dep| invalid_input(&prepared.target, dep, &obsolete, &replaced))
                 {
                     return Err(CheckConflict::new(cause).into());
                 }
@@ -693,7 +687,7 @@ mod tests {
         dep.package = Some("provider".parse().expect("producer"));
         dep.name = Some("libprovider".into());
         let obsolete = ["provider".parse().expect("obsolete producer")];
-        let replaced = BTreeSet::from(["libprovider"]);
+        let replaced = BTreeSet::from(["libprovider".to_owned()]);
         assert_eq!(
             invalid_input(&local, &dep, &obsolete, &replaced),
             Some(ConflictCause::Wipe)

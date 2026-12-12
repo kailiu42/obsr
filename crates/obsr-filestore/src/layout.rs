@@ -2,7 +2,7 @@
 
 use std::fmt::Display;
 
-use obsr_model::types::{Arch, Attempt, JobId, MultibuildName};
+use obsr_model::types::{Arch, Attempt, JobId, MultibuildName, Producer};
 
 use crate::{StoreError, VolumePath};
 
@@ -88,6 +88,28 @@ impl RepoLayout {
         package: &MultibuildName,
     ) -> Result<VolumePath, StoreError> {
         build_path(repository_id, arch, package)
+    }
+
+    /// Returns the current artifact directory for a build package or repository uploads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidPath`] if the path is invalid.
+    pub fn producer(
+        repository_id: i64,
+        arch: &Arch,
+        producer: &Producer,
+    ) -> Result<VolumePath, StoreError> {
+        build_path(repository_id, arch, producer.as_str())
+    }
+
+    /// Returns the private staging root for uncommitted repository uploads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidPath`] if the path is invalid.
+    pub fn repository_staging() -> Result<VolumePath, StoreError> {
+        VolumePath::from_owned("repository-staging".into())
     }
 
     /// Returns the logfile in the current package view.

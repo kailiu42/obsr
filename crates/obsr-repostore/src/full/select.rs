@@ -2,30 +2,23 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use obsr_db::build::binaries::{BinaryFile, BinaryKind, BinaryPackage};
-use obsr_model::types::{FileName, MultibuildName, NameError};
+use obsr_db::build::binaries::{BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage};
+use obsr_model::types::{FileName, NameError, Producer};
 use obsr_solv::{PackageOrder, Pool, orderpackids};
 
-pub(super) const SUFFIXES: [&str; 6] = [
-    "rpm",
-    "deb",
-    "pkg.tar.gz",
-    "pkg.tar.xz",
-    "pkg.tar.zst",
-    "apk",
-];
+use crate::headers::binary_suffix;
 
 #[derive(Clone, Copy)]
 pub(super) struct Candidate<'a> {
     pub(super) id: i64,
-    pub(super) producer: &'a MultibuildName,
+    pub(super) producer: &'a Producer,
     pub(super) file: &'a BinaryFile,
     pub(super) header: &'a BinaryPackage,
     pub(super) suffix: &'static str,
 }
 
 impl<'a> Candidate<'a> {
-    pub(super) fn new(file: &'a BinaryFile, producer: &'a MultibuildName, id: i64) -> Option<Self> {
+    pub(super) fn new(file: &'a BinaryFile, producer: &'a Producer, id: i64) -> Option<Self> {
         let (header, suffix) = Self::header(file)?;
         Some(Self {
             id,
@@ -40,7 +33,10 @@ impl<'a> Candidate<'a> {
         let BinaryKind::Package(header) = &file.kind else {
             return None;
         };
-        if header.name.is_empty() || header.deps.source.as_deref().is_none_or(str::is_empty) {
+        if header.name.is_empty()
+            || (matches!(file.origin, BinaryOrigin::Job { .. })
+                && header.deps.source.as_deref().is_none_or(str::is_empty))
+        {
             return None;
         }
         let filename = file.filename.as_str();
@@ -50,11 +46,7 @@ impl<'a> Candidate<'a> {
         {
             return None;
         }
-        let suffix = SUFFIXES.into_iter().find(|&suffix| {
-            filename
-                .strip_suffix(suffix)
-                .is_some_and(|prefix| prefix.ends_with('.'))
-        })?;
+        let (_, suffix) = binary_suffix(filename)?;
         Some((header, suffix))
     }
 }
@@ -129,7 +121,7 @@ fn prefers(
 
 #[cfg(test)]
 mod tests {
-    use obsr_db::build::binaries::{BinaryDeps, BinaryOrigin};
+    use obsr_db::build::binaries::BinaryDeps;
     use obsr_model::types::{Attempt, JobId};
     use time::OffsetDateTime;
 
@@ -181,6 +173,22 @@ mod tests {
                 .expect("maintenance repository selection");
             assert_eq!(maintenance["tool"].id, 2);
             assert_eq!(maintenance["tool"].suffix, "deb");
+        }
+    }
+
+    #[test]
+    fn uploads_are_selected_only_when_no_build_producer_supplies_the_binary() {
+        let producer = "z-tool.1".parse().expect("valid incident package");
+        let built = binary("tool-1.rpm", 0, "1", "1", "x86_64");
+        let mut uploaded = binary("tool-99.rpm", 9, "99", "1", "noarch");
+        uploaded.origin = BinaryOrigin::Upload;
+        let built = Candidate::new(&built, &producer, 1).expect("eligible build result");
+        let uploaded = Candidate::new(&uploaded, &Producer::Volatile, 2).expect("eligible upload");
+        for mode in [PackageOrder::Standard, PackageOrder::MaintenanceRelease] {
+            let mixed = select(mode, vec![uploaded, built]).expect("mixed selection");
+            assert_eq!(mixed["tool"].id, 1);
+            let uploads = select(mode, vec![uploaded]).expect("upload-only selection");
+            assert_eq!(uploads["tool"].id, 2);
         }
     }
 
@@ -242,5 +250,7 @@ mod tests {
         };
         header.deps.source = None;
         assert!(Candidate::new(&missing_source, &producer, 3).is_none());
+        missing_source.origin = BinaryOrigin::Upload;
+        assert!(Candidate::new(&missing_source, &Producer::Volatile, 3).is_some());
     }
 }

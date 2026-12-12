@@ -22,8 +22,8 @@ use obsr_db::{
             FullChange, FullEntry, PgBinaries,
         },
         jobs::{
-            BuildJobRepository, BuildJobSelector, JobAttempt, JobLease, MatchCursor,
-            PgBuildJobQueue, PgBuildJobs,
+            BuildJobRepository, BuildJobSelector, JobLease, MatchCursor, PgBuildJobQueue,
+            PgBuildJobs,
         },
         meta::{BuildMeta, BuildMetaContents, BuildMetaRepository, PgBuildMeta, meta_md5},
         prpa_state::{PgPrpaState, PrpaStateRepository, PrpaStateUpdate},
@@ -626,6 +626,26 @@ impl Fixture {
         );
     }
 
+    pub fn race_upload(&self, project: &str, binary: BinaryInfo) {
+        self.after_solv_read(
+            project,
+            Box::new(move |tx, target| {
+                Box::pin(async move {
+                    let generation = PgBinaries.full_generation(tx, target).await?;
+                    let file = binary_file(binary, BinaryOrigin::Upload)?;
+                    let (generation, entries) =
+                        replace_results(tx, target, &Producer::Volatile, &[file], generation)
+                            .await?;
+                    let changes: Vec<_> = entries.into_iter().map(FullChange::Select).collect();
+                    PgBinaries
+                        .update_full_entries(tx, target, &changes, generation)
+                        .await?;
+                    Ok(())
+                })
+            }),
+        );
+    }
+
     pub async fn update_solv(
         &self,
         project: &str,
@@ -723,7 +743,13 @@ async fn import_job(
     if let Some(binary) = binary {
         let target = &import.target;
         let generation = PgBinaries.full_generation(tx, target).await?;
-        let file = binary_file(binary, import.job)?;
+        let file = binary_file(
+            binary,
+            BinaryOrigin::Job {
+                id: import.job.id,
+                attempt: import.job.attempt,
+            },
+        )?;
         let producer = Producer::Package(import.package_name);
         let (generation, entries) =
             replace_results(tx, target, &producer, &[file], generation).await?;
@@ -749,7 +775,7 @@ pub(super) fn binary(name: &str, source: &str, hdrmd5: &str) -> BinaryInfo {
     }
 }
 
-fn binary_file(binary: BinaryInfo, job: JobAttempt) -> Result<BinaryFile> {
+fn binary_file(binary: BinaryInfo, origin: BinaryOrigin) -> Result<BinaryFile> {
     let release = binary.release.context("fixture RPM release")?;
     let filename = format!(
         "{}-{}-{}.{}.rpm",
@@ -778,10 +804,7 @@ fn binary_file(binary: BinaryInfo, job: JobAttempt) -> Result<BinaryFile> {
         sha256: "0".repeat(64).parse()?,
         size: 1,
         mtime: OffsetDateTime::UNIX_EPOCH,
-        origin: BinaryOrigin::Job {
-            id: job.id,
-            attempt: job.attempt,
-        },
+        origin,
     })
 }
 
@@ -816,7 +839,7 @@ async fn set_binaries(
     binaries: impl IntoIterator<Item = BinaryInfo>,
 ) -> Result<()> {
     // The schema keeps binary provenance even after a job has been purged.
-    let seed_job = JobAttempt {
+    let seed_origin = BinaryOrigin::Job {
         id: JobId::new(i64::MAX),
         attempt: Attempt::new(1),
     };
@@ -830,7 +853,7 @@ async fn set_binaries(
         packages
             .entry(producer)
             .or_default()
-            .push(binary_file(binary, seed_job)?);
+            .push(binary_file(binary, seed_origin)?);
     }
     let mut generation = PgBinaries.full_generation(tx, target).await?;
     let mut entries = Vec::new();

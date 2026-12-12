@@ -1,12 +1,12 @@
 //! Scheduler-to-worker build information and pinned RPM build inputs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str;
 
 use bstr::BString;
 use obsr_buildrecipe::prjconf::BuildConfig;
 use obsr_model::{
-    types::{MultibuildName, Prpa, VRev},
+    types::{FileName, MultibuildName, Prpa, VRev},
     xml::{
         BuildInfo,
         buildinfo::{BuildDependency, BuildPath},
@@ -139,6 +139,9 @@ pub(super) struct InstallLists {
     pub runscripts: Vec<BString>,
 }
 
+/// Catalog row IDs and RPM names keyed by the selected filenames in one repository.
+pub(super) type IndexedBinaries = BTreeMap<FileName, (i64, String)>;
+
 /// Reuse the selected binary's job fields across builds of different source packages.
 pub(super) struct BinaryInputs<'a> {
     pool: &'a Pool,
@@ -147,7 +150,7 @@ pub(super) struct BinaryInputs<'a> {
     producers: HashMap<&'a str, Option<&'a MultibuildName>>,
     repositories: HashMap<String, &'a Prpa>,
     resolved: HashMap<&'a str, BuildDependency>,
-    pub local_binaries: std::collections::BTreeMap<obsr_model::types::FileName, (i64, String)>,
+    pub(super) indexed_binaries: BTreeMap<&'a Prpa, IndexedBinaries>,
 }
 
 impl<'a> BinaryInputs<'a> {
@@ -168,7 +171,7 @@ impl<'a> BinaryInputs<'a> {
                 .map(|target| (target.prp().to_string(), target))
                 .collect(),
             resolved: HashMap::new(),
-            local_binaries: Default::default(),
+            indexed_binaries: BTreeMap::new(),
         }
     }
 
@@ -216,17 +219,20 @@ impl<'a> BinaryInputs<'a> {
                     .pool
                     .pkg(*id)
                     .ok_or_else(|| format!("unknown binary {name}"))?;
-                let target = self
+                let &target = self
                     .repositories
                     .get(package.repo_name())
                     .ok_or_else(|| format!("unknown repository for {name}"))?;
                 let source = &self.hashes.dep2src[name];
                 let binary = package.data();
-                if *target == self.local
-                    && let Some(id) = binary.id.as_deref().and_then(|s| s.parse::<i64>().ok())
-                    && let Some(path) = binary.path
-                {
-                    self.local_binaries.insert(
+                let index = binary
+                    .id
+                    .as_deref()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .zip(binary.path);
+                let indexed = index.is_some();
+                if let Some((id, path)) = index {
+                    self.indexed_binaries.entry(target).or_default().insert(
                         path.try_into()
                             .map_err(|e| format!("invalid :full path: {e}"))?,
                         (id, binary.name.clone()),
@@ -238,10 +244,14 @@ impl<'a> BinaryInputs<'a> {
                     .ok_or_else(|| format!("missing hdrmd5 for {name}"))?;
                 let mut dep = BuildDependency::default();
                 dep.name = Some(binary.name);
-                dep.package = if *target != self.local {
+                dep.package = if target != self.local {
                     // A remote RPM source need not be a valid OBS package.
                     // Its pinned header, not a local success meta, is used.
                     source.parse().ok()
+                } else if indexed {
+                    // A catalogued local binary's source name is not its ownership.
+                    // An upload has no package to resolve, even if its source name is valid.
+                    None
                 } else if let Some(Some(producer)) = self.producers.get(source.as_str()) {
                     Some((*producer).clone())
                 } else {
@@ -316,6 +326,35 @@ mod tests {
         let dep = binaries.resolve("libtool").expect("remote binary");
         assert_eq!(dep.package, None);
         assert_eq!(dep.project.as_ref(), Some(remote.project()));
+        assert_eq!(
+            dep.hdrmd5.as_ref().map(obsr_model::types::Md5::as_str),
+            Some("123456789abcdef0123456789abcdef0")
+        );
+    }
+
+    #[test]
+    fn catalogued_local_rpm_does_not_require_an_obs_source_package_name() {
+        let mut pool = Pool::new();
+        let local: Prpa = "Build/standard/x86_64".parse().expect("local target");
+        pool.repo_from_data(
+            "Build/standard",
+            &[BinaryInfo {
+                name: "libtool".into(),
+                arch: "noarch".into(),
+                version: "1".into(),
+                source: Some("s".repeat(201)),
+                hdrmd5: Some("123456789abcdef0123456789abcdef0".into()),
+                path: Some("libtool.rpm".into()),
+                id: Some("1".into()),
+                ..BinaryInfo::default()
+            }],
+        )
+        .expect("repository");
+        pool.create_whatprovides(RepoOrder::Ordered).expect("index");
+        let hashes = pool.prepare_hashes("Build/standard", &Default::default());
+        let mut binaries = BinaryInputs::new(&pool, &hashes, &local, HashMap::new(), [&local]);
+        let dep = binaries.resolve("libtool").expect("local binary");
+        assert_eq!(dep.package, None);
         assert_eq!(
             dep.hdrmd5.as_ref().map(obsr_model::types::Md5::as_str),
             Some("123456789abcdef0123456789abcdef0")

@@ -7,7 +7,9 @@
 
 mod download;
 mod full;
+mod headers;
 mod importer;
+mod repository;
 #[cfg(not(feature = "testing"))]
 mod signing;
 #[cfg(feature = "testing")]
@@ -95,12 +97,18 @@ impl Repostore {
             auth,
             root: settings.root,
             max_object_bytes: settings.max_object_bytes,
+            staging_id: Default::default(),
+            staging: Default::default(),
             attempts: Default::default(),
             imports: Default::default(),
             views: Default::default(),
             unsettled: Default::default(),
             import_claim: Default::default(),
         }));
+        state
+            .volume
+            .remove_tree(&obsr_filestore::layout::RepoLayout::repository_staging()?)
+            .await?;
         importer::recover(&state)
             .await
             .context("recover repository volume")?;
@@ -117,6 +125,7 @@ impl Repostore {
             .without_v07_checks()
             .merge(upload::routes())
             .merge(download::routes())
+            .merge(repository::routes())
             .merge(wipe::routes())
             .merge(worker.clone());
         if !self.external_prefix.is_empty() {

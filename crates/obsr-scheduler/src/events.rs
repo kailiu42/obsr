@@ -11,7 +11,7 @@ use obsr_db::build::scheduling::list_target_jobs;
 use obsr_db::events::{Event as OutboxEvent, EventConsumer};
 use obsr_model::events::{
     BuildCancelledV1, BuildFinishedV1, Event, EventPayload, ProjectChangedV1, RepoAbortV1,
-    RepoRebuildV1, RepoWipeV1, SourceChangedV1,
+    RepoRebuildV1, RepoScanV1, RepoWipeV1, SourceChangedV1,
 };
 use obsr_model::types::Arch;
 use sqlx::{Connection as _, PgPool, PgTransaction};
@@ -22,7 +22,7 @@ use crate::state::ArchState;
 
 const BATCH_SIZE: NonZeroU32 = NonZeroU32::new(64).expect("event batch size is nonzero");
 // A kind skipped by this group cannot be recovered by changing this filter.
-const KINDS: [&str; 7] = [
+const KINDS: [&str; 8] = [
     SourceChangedV1::TYPE,
     ProjectChangedV1::TYPE,
     BuildFinishedV1::TYPE,
@@ -30,6 +30,7 @@ const KINDS: [&str; 7] = [
     RepoRebuildV1::TYPE,
     RepoWipeV1::TYPE,
     RepoAbortV1::TYPE,
+    RepoScanV1::TYPE,
 ];
 
 pub(crate) async fn consumer(pool: &PgPool, arch: &Arch) -> Result<EventConsumer> {
@@ -198,6 +199,18 @@ async fn apply(
                 dirty.insert(id);
             }
         }
+        Event::RepoScanV1(event) if event.arch == epoch.arch => {
+            if let Some(id) = state
+                .repositories(&event.project, Some(&event.repository))
+                .next()
+            {
+                queue.push(id, Priority::High);
+                dirty.insert(id);
+                for dependent in state.path_dependents(id) {
+                    queue.push(dependent, Priority::Next);
+                }
+            }
+        }
         Event::RepoAbortV1(event) if matches_arch(event.arch.as_ref(), &epoch.arch) => {
             abort(&event, epoch, state, queue, tx).await?;
         }
@@ -271,18 +284,136 @@ async fn abort(
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
 
+    use anyhow::Result;
+    use obsr_db::build::Target;
     use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, CancelMode, PgBuildJobs};
-    use obsr_db::build::prpa_state::{PackStatusSnapshot, PackageStatus, PrpaStateUpdate};
+    use obsr_db::build::prpa_state::{
+        PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
+    };
+    use obsr_db::events::{NewEvent, append};
     use obsr_db::testing::TestDb;
-    use obsr_model::events::{Event, RepoAbortV1, RepoRebuildV1};
-    use obsr_model::types::{PackageCode, RepoStateCode};
+    use obsr_model::events::{Event, EventPayload, RepoAbortV1, RepoRebuildV1, RepoScanV1};
+    use obsr_model::types::{PackageCode, ProjectName, RepoStateCode};
+    use obsr_storage_client::{
+        CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardEndpoint, ShardRouter,
+        StorageClient,
+    };
     use serde_json::json;
 
-    use super::{apply, clear_exhaustion};
-    use crate::core::lookat::Lookat;
+    use super::{apply, clear_exhaustion, consumer, process_batch};
+    use crate::checker::Checker;
+    use crate::core::lookat::{Lookat, Priority};
     use crate::runtime::fixtures::Fixture;
     use crate::state::ArchState;
+
+    struct NoStorage;
+
+    impl ShardCatalog for NoStorage {
+        fn endpoints(&self) -> CatalogFuture<'_, Vec<ShardEndpoint>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn placement<'a>(
+            &'a self,
+            _: &'a ProjectName,
+        ) -> CatalogFuture<'a, Option<ProjectPlacement>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    #[tokio::test]
+    async fn scans_queue_the_matching_arch_and_revisit_path_dependents() -> Result<()> {
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let pool = test.db().pool();
+        let mut tx = pool.begin().await?;
+        let dependent = Target {
+            repository_id: sqlx::query_scalar(
+                "INSERT INTO repositories (project_id, name)
+                 SELECT project_id, 'dependent' FROM repositories WHERE id = $1 RETURNING id",
+            )
+            .bind(fixture.target.repository_id)
+            .fetch_one(&mut *tx)
+            .await?,
+            arch: fixture.target.arch.clone(),
+        };
+        sqlx::query(
+            "INSERT INTO repository_architectures (repository_id, arch, position) VALUES ($1, $2, 0)",
+        )
+        .bind(dependent.repository_id)
+        .bind(dependent.arch.as_str())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO repository_paths (repository_id, kind, position, target_repository_id)
+             VALUES ($1, 'path', 0, $2)",
+        )
+        .bind(dependent.repository_id)
+        .bind(fixture.target.repository_id)
+        .execute(&mut *tx)
+        .await?;
+        let clean = PrpaStateUpdate {
+            state: RepoStateCode::Finished,
+            details: None,
+            dirty: false,
+            packstatus: PackStatusSnapshot {
+                format: 1,
+                packages: BTreeMap::new(),
+            },
+            lastcheck: None,
+        };
+        for target in [&fixture.target, &dependent] {
+            PgPrpaState
+                .store_if_changed(&mut tx, &fixture.epoch, target, &clean)
+                .await?;
+        }
+        let mut state = ArchState::default();
+        state.reload(&mut tx, &fixture.epoch.arch).await?;
+        tx.commit().await?;
+
+        let temp = tempfile::tempdir()?;
+        let storage = StorageClient::new(
+            ShardRouter::new(Arc::new(NoStorage)),
+            ServiceToken::new(temp.path().join("unused-token")),
+        )?;
+        let checker = Checker::new(pool.clone(), storage, temp.path().into());
+        let consumer = consumer(pool, &fixture.epoch.arch).await?;
+        let mut queue = Lookat::default();
+        let id = fixture.target.repository_id;
+        for (arch, matching) in [("aarch64", false), ("x86_64", true)] {
+            let event = RepoScanV1::new(format!("Project/standard/{arch}").parse()?);
+            let payload = serde_json::to_value(event)?;
+            let mut conn = pool.acquire().await?;
+            append(
+                &mut conn,
+                &NewEvent {
+                    kind: RepoScanV1::TYPE,
+                    version: i16::try_from(RepoScanV1::VERSION)?,
+                    payload: &payload,
+                },
+            )
+            .await?;
+            drop(conn);
+            process_batch(&consumer, &fixture.epoch, &mut state, &mut queue, &checker).await?;
+            assert_eq!(state.states[&id].dirty, matching);
+            assert!(!state.states[&dependent.repository_id].dirty);
+            if matching {
+                assert_eq!(queue.len(Priority::High), 1);
+                assert_eq!(queue.len(Priority::Next), 1);
+                assert_eq!(queue.pop(0), Some(id));
+                assert_eq!(queue.pop(0), Some(dependent.repository_id));
+                let mut conn = pool.acquire().await?;
+                let stored = PgPrpaState.load(&mut conn, &fixture.target).await?;
+                assert!(stored.expect("persisted repository state").content.dirty);
+            }
+            assert_eq!(queue.pop(0), None);
+        }
+        drop(fixture);
+        test.close().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn abort_kills_only_the_selected_package_and_queues_the_repository() {

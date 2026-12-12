@@ -185,11 +185,7 @@ async fn link(
     filename: &FileName,
     size: u64,
 ) -> Result<()> {
-    // OBSR-123: Uploaded binaries need a volume path outside the package view.
-    let package = producer
-        .as_package()
-        .with_context(|| format!("cannot materialize :full entry {name} from _volatile"))?;
-    let source = RepoLayout::package(target.repository_id, &target.arch, package)?
+    let source = RepoLayout::producer(target.repository_id, &target.arch, producer)?
         .join(filename.as_str())?;
     let reader = volume
         .open_object(&source)

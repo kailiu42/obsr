@@ -32,6 +32,8 @@ pub(crate) struct RepostoreState {
     pub(crate) auth: CallerAuthenticator,
     pub(crate) root: PathBuf,
     pub(crate) max_object_bytes: u64,
+    pub(super) staging_id: std::sync::atomic::AtomicU64,
+    pub(super) staging: Locks<u64, AsyncMutex<()>>,
     // The protected value is the newest signing claim to validate or replace an RPM.
     pub(super) attempts: Locks<(JobId, Attempt), RwLock<i32>>,
     pub(super) imports: Locks<Target, AsyncMutex<()>>,
@@ -43,6 +45,10 @@ pub(crate) struct RepostoreState {
 }
 
 impl RepostoreState {
+    pub(crate) fn staging_lock(&self, id: u64) -> Arc<AsyncMutex<()>> {
+        self.staging.get(&id)
+    }
+
     pub(crate) fn attempt_lock(&self, job: JobId, attempt: Attempt) -> Arc<RwLock<i32>> {
         self.attempts.get(&(job, attempt))
     }

@@ -6,16 +6,17 @@ mod solv;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use obsr_db::build::binaries::{BinaryFile, BinaryRepository, FullChange, FullEntry, PgBinaries};
 use obsr_db::build::{Target, describe_target};
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_filestore::{ObjectReader, VolumePath};
-use obsr_model::types::{FileName, MultibuildName, Producer, ProjectKind};
+use obsr_model::types::{FileName, Producer, ProjectKind};
 use obsr_solv::PackageOrder;
 use sqlx::PgTransaction;
 
 use crate::RepostoreState;
+use crate::headers::SUFFIXES;
 use select::Candidate;
 
 /// Previously committed generation and exactly the selections changed by this import.
@@ -34,7 +35,7 @@ struct Selection {
 }
 
 /// `None` wipes an existing result; `Some` imports a result even if it has no binaries.
-type Replacement<'a> = (&'a MultibuildName, Option<&'a [BinaryFile]>);
+type Replacement<'a> = (&'a Producer, Option<&'a [BinaryFile]>);
 
 /// Reconcile all affected names once, after replacing every producer in the batch.
 ///
@@ -48,9 +49,8 @@ pub(crate) async fn replace_many(
     let before = PgBinaries.full_generation(tx, target).await?;
     let mut names = BTreeSet::new();
     let mut changes = Vec::new();
-    for &(package, replacement) in replacements {
-        let producer = Producer::from(package.clone());
-        let old = PgBinaries.list_package(tx, target, &producer).await?;
+    for &(producer, replacement) in replacements {
+        let old = PgBinaries.list_package(tx, target, producer).await?;
         if old.is_empty() && replacement.is_none() {
             continue;
         }
@@ -66,9 +66,9 @@ pub(crate) async fn replace_many(
         return Ok(None);
     }
     let affected: Vec<_> = names.iter().map(String::as_str).collect();
-    let mut affected_paths = Vec::with_capacity(affected.len() * select::SUFFIXES.len());
+    let mut affected_paths = Vec::with_capacity(affected.len() * SUFFIXES.len());
     for name in &affected {
-        for suffix in select::SUFFIXES {
+        for suffix in SUFFIXES {
             affected_paths.push(select::full_name(name, suffix)?);
         }
     }
@@ -77,22 +77,19 @@ pub(crate) async fn replace_many(
     let mut replaced = before;
     for (producer, files) in changes {
         replaced = PgBinaries
-            .replace_package_results(tx, target, &producer, files, Some(replaced))
+            .replace_package_results(tx, target, producer, files, Some(replaced))
             .await?;
     }
     let rows = PgBinaries.list_by_names(tx, target, &affected).await?;
-    let mut candidates = Vec::new();
-    for row in &rows {
-        // OBSR-123: Uploaded binaries need their own :full selection rules.
-        let Some(package) = row.package.as_package() else {
-            bail!("cannot select :full candidate {} from _volatile", row.id);
-        };
-        if let Some(candidate) = Candidate::new(&row.file, package, row.id) {
-            candidates.push(candidate);
-        }
-    }
+    let mut candidates: Vec<_> = rows
+        .iter()
+        .filter_map(|row| Candidate::new(&row.file, &row.package, row.id))
+        .collect();
     let mut order = PackageOrder::Standard;
-    if !candidates.is_empty() {
+    if candidates
+        .iter()
+        .any(|candidate| candidate.producer.as_package().is_some())
+    {
         let info = describe_target(tx, target)
             .await?
             .context("build target disappeared during import")?;
@@ -102,7 +99,7 @@ pub(crate) async fn replace_many(
         }
         let enabled =
             flags::enabled_producers(tx, &info, &project.children.flags, &candidates).await?;
-        candidates.retain(|candidate| enabled.contains(flags::base_package(candidate.producer)));
+        candidates.retain(|candidate| flags::use_for_build(candidate.producer, &enabled));
     }
     let winners = select::select(order, candidates)?;
 
@@ -123,7 +120,7 @@ pub(crate) async fn replace_many(
             }));
             selected.push(Selection {
                 name,
-                producer: Producer::from(winner.producer.clone()),
+                producer: winner.producer.clone(),
                 filename: winner.file.filename.clone(),
                 size: winner.file.size,
             });

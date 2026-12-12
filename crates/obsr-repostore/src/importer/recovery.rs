@@ -33,7 +33,18 @@ pub(super) async fn recover(state: &RepostoreState) -> Result<()> {
         }
     }
     sweep_jobs(state).await?;
-    sweep_incoming(state, SystemTime::now()).await
+    let now = SystemTime::now();
+    let root = RepoLayout::repository_staging()?;
+    for entry in directories(volume, &root).await? {
+        if now
+            .duration_since(entry.mtime)
+            .is_ok_and(|age| age > crate::GC_INTERVAL)
+            && let Ok(_guard) = state.staging_lock(entry.name.parse()?).try_lock_owned()
+        {
+            volume.remove_tree(&root.join(&entry.name)?).await?;
+        }
+    }
+    sweep_incoming(state, now).await
 }
 
 pub(crate) async fn repair_target(state: &RepostoreState, target: &Target) -> Result<()> {
@@ -46,6 +57,7 @@ pub(crate) async fn repair_target(state: &RepostoreState, target: &Target) -> Re
 pub(super) struct Pending {
     imports: Vec<Journal>,
     wipe: Option<VolumePath>,
+    repository: Option<VolumePath>,
 }
 
 /// Checks for repair work under the import lock, without blocking view readers.
@@ -54,10 +66,11 @@ pub(super) async fn pending_repair(
     target: &Target,
 ) -> Result<Option<Pending>> {
     let pending = journals(state, target).await?;
-    Ok(
-        (!pending.imports.is_empty() || pending.wipe.is_some() || state.is_unsettled(target))
-            .then_some(pending),
-    )
+    Ok((!pending.imports.is_empty()
+        || pending.wipe.is_some()
+        || pending.repository.is_some()
+        || state.is_unsettled(target))
+    .then_some(pending))
 }
 
 /// Repairs pending journals and clears the marker. The caller holds the import lock.
@@ -82,8 +95,13 @@ async fn journals(state: &RepostoreState, target: &Target) -> Result<Pending> {
     let tmp = RepoLayout::tmp(target.repository_id, &target.arch)?;
     let mut imports = Vec::new();
     let mut wipe = None;
+    let mut repository = None;
     for entry in directories(&state.volume, &tmp).await? {
         let path = tmp.join(&entry.name)?;
+        if entry.name == crate::repository::DIRECTORY {
+            repository = Some(path);
+            continue;
+        }
         if entry.name == crate::wipe::DIRECTORY {
             wipe = Some(path);
             continue;
@@ -97,7 +115,11 @@ async fn journals(state: &RepostoreState, target: &Target) -> Result<Pending> {
             job: job_attempt(job, attempt)?,
         });
     }
-    Ok(Pending { imports, wipe })
+    Ok(Pending {
+        imports,
+        wipe,
+        repository,
+    })
 }
 
 async fn replay(state: &RepostoreState, target: &Target, pending: Pending) -> Result<()> {
@@ -133,6 +155,9 @@ async fn replay(state: &RepostoreState, target: &Target, pending: Pending) -> Re
     }
     if let Some(path) = pending.wipe {
         crate::wipe::replay(state, target, &path).await?;
+    }
+    if let Some(path) = pending.repository {
+        crate::repository::replay(state, target, &path).await?;
     }
     Ok(())
 }

@@ -11,8 +11,9 @@ use obsr_buildrecipe::{
     expand::{BuildEnv, DepExpander, ExpandError, ExpandRequest, ExpandResult, Expansion},
     prjconf::BuildConfig,
 };
+use obsr_db::build::scheduling::SchedulingTarget;
 use obsr_model::{
-    types::{FileName, FlagKind, FlagState, LinkedBuildMode, MultibuildName, Producer},
+    types::{FlagKind, FlagState, LinkedBuildMode, MultibuildName, Producer, Prpa},
     xml::BuildInfo,
 };
 use obsr_solv::{
@@ -22,7 +23,7 @@ use obsr_solv::{
 };
 
 use crate::{
-    buildinfo::{BinaryInputs, InstallLists, JobInfo},
+    buildinfo::{BinaryInputs, IndexedBinaries, InstallLists, JobInfo},
     conflict::{CheckConflict, ConflictCause},
     core::{LinkOrigin, flags},
     sources::{Prepared, PreparedRecipe},
@@ -31,7 +32,7 @@ use crate::{
 /// Dependency order and per-package build inputs for a single scheduler target.
 #[derive(Debug)]
 pub struct Expanded {
-    local_binaries: BTreeMap<FileName, (i64, String)>,
+    indexed_binaries: BTreeMap<Prpa, IndexedBinaries>,
     /// Package names with known dependencies before their consumers.
     pub order: Vec<MultibuildName>,
     /// Individual loops cut to compute dependency-first order.
@@ -52,62 +53,65 @@ pub struct Expanded {
 }
 
 impl Expanded {
-    /// A source RPM name is not necessarily unique. Match repostore's
-    /// immutable binary row ID before using a producer's successful meta.
+    /// Resolve ownership against the immutable binary row IDs from the solver snapshots.
     pub(crate) async fn resolve_producers(
         &mut self,
         conn: &mut sqlx::PgConnection,
-        target: &obsr_db::build::Target,
+        path: &[SchedulingTarget],
         in_flight: impl Fn(&MultibuildName) -> bool,
-    ) -> Result<BTreeSet<FileName>> {
+    ) -> Result<BTreeSet<String>> {
         use obsr_db::build::binaries::{BinaryRepository, PgBinaries};
         let mut replaced = BTreeSet::new();
-        if self.local_binaries.is_empty() {
-            return Ok(replaced);
-        }
-        let names: Vec<_> = self.local_binaries.keys().cloned().collect();
-        let full = PgBinaries.resolve_full(conn, target, &names).await?;
-        if full.len() != names.len() {
-            return Err(CheckConflict::new(ConflictCause::Producers).into());
-        }
         let mut producers = HashMap::new();
-        let mut volatile = BTreeSet::new();
-        for entry in full {
-            let (id, binary) = &self.local_binaries[&entry.name];
-            if entry.binary.id != *id {
-                // OBSR-123: An upload has no in-flight build to explain a changed row.
-                if !entry.binary.package.as_package().is_some_and(&in_flight) {
-                    return Err(CheckConflict::new(ConflictCause::Producers).into());
-                }
-                replaced.insert(entry.name);
+        for (prpa, binaries) in &self.indexed_binaries {
+            let repo = path
+                .iter()
+                .find(|repo| {
+                    &repo.project == prpa.project()
+                        && &repo.repository == prpa.repository()
+                        && &repo.target.arch == prpa.arch()
+                })
+                .context("indexed binary originates outside the build path")?;
+            let local = repo.target == path[0].target;
+            let names: Vec<_> = binaries.keys().cloned().collect();
+            let full = PgBinaries.resolve_full(conn, &repo.target, &names).await?;
+            if full.len() != names.len() {
+                return Err(CheckConflict::new(ConflictCause::Producers).into());
             }
-            match entry.binary.package {
-                Producer::Package(package) => {
-                    producers.insert(binary.as_str(), package);
+            for entry in full {
+                let (id, binary) = &binaries[&entry.name];
+                let producer = entry.binary.package;
+                if entry.binary.id != *id {
+                    // Only a local in-flight build can explain a changed selection.
+                    // Repository uploads have no in-flight job.
+                    if !local || !producer.as_package().is_some_and(&in_flight) {
+                        return Err(CheckConflict::new(ConflictCause::Producers).into());
+                    }
+                    replaced.insert(binary.clone());
                 }
-                Producer::Volatile => {
-                    volatile.insert(binary.as_str());
+                match producer {
+                    Producer::Package(package) if local => {
+                        producers.insert(binary.as_str(), Some(package));
+                    }
+                    Producer::Volatile => {
+                        producers.insert(binary.as_str(), None);
+                    }
+                    // Preserve the RPM source name used for remote build readiness.
+                    Producer::Package(_) => {}
                 }
             }
+        }
+        if producers.is_empty() {
+            return Ok(replaced);
         }
         for info in self.packages.values_mut().filter_map(|r| r.as_mut().ok()) {
             for dep in &mut info.build_dependencies {
-                if let Some(name) = dep.name.as_deref() {
-                    if let Some(producer) = producers.get(name) {
-                        dep.package = Some(producer.clone());
-                    } else if volatile.contains(name) {
-                        // OBSR-123: Do not keep an inferred package for uploads.
-                        dep.package = None;
-                    }
+                if let Some(producer) = dep.name.as_deref().and_then(|name| producers.get(name)) {
+                    dep.package.clone_from(producer);
                 }
             }
         }
         Ok(replaced)
-    }
-
-    /// Buildinfo contains RPM names, not the filenames used to look up :full.
-    pub(crate) fn binary_name(&self, filename: &FileName) -> &str {
-        &self.local_binaries[filename].1
     }
 }
 
@@ -412,7 +416,11 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
         .collect();
 
     Ok(Expanded {
-        local_binaries: binaries.local_binaries,
+        indexed_binaries: binaries
+            .indexed_binaries
+            .into_iter()
+            .map(|(target, binaries)| (target.clone(), binaries))
+            .collect(),
         order: order.packages,
         cycles: order.cycles,
         sccs: order.sccs,

@@ -1,13 +1,13 @@
 //! Route templates and safe URL construction for `obsr.storage.v1`.
 
 use obsr_model::types::{
-    Attempt, FileName, JobId, Md5, MultibuildName, PackageName, ProjectName, Prpa, SrcMd5,
+    Attempt, FileName, JobId, Md5, MultibuildName, PackageName, Producer, ProjectName, Prpa, SrcMd5,
 };
 use obsr_proto::dataplane::{InvalidResultName, validate_result_name};
 use thiserror::Error;
 use url::Url;
 
-use crate::v1::{BuildMetaKind, LogSelect};
+use crate::v1::{BuildMetaKind, LogSelect, RepositoryUploadOptions};
 
 /// Service shard identity.
 pub const SHARD_PATH: &str = "/v1/shard";
@@ -29,7 +29,7 @@ pub const WORKER_UPLOAD_PATH: &str = "/v1/worker/incoming/{job}/{attempt}/{*name
 pub const WORKER_BINARY_PATH: &str = "/v1/worker/repo/{project}/{repo}/{arch}/{package}/{name}";
 /// Service-facing package result file.
 pub const REPO_BINARY_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}/{name}";
-/// Service-facing binary selected by its `:full` name.
+/// Service-facing read of a `:full` selection, or write of a repository upload.
 pub const REPOSITORY_BINARY_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_repository/{name}";
 /// Service-facing solver cache for a build target.
 pub const FULL_SOLV_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_full.solv";
@@ -256,7 +256,7 @@ pub fn worker_result_url(upload_url: &Url, name: &str) -> Result<Url, UploadRout
 pub fn worker_binary_url(
     external_url: &Url,
     target: &Prpa,
-    package: &MultibuildName,
+    producer: &Producer,
     name: &FileName,
 ) -> Result<Url, RouteError> {
     append(
@@ -268,7 +268,7 @@ pub fn worker_binary_url(
             target.project().as_str(),
             target.repository().as_str(),
             target.arch().as_str(),
-            package.as_str(),
+            producer.as_str(),
             name.as_str(),
         ],
     )
@@ -288,7 +288,7 @@ pub fn binary_url(
     repo_url(base, target, [package.as_str(), name.as_str()])
 }
 
-/// Builds the service URL for a binary selected by its `:full` name.
+/// Builds the service URL for reading a `:full` selection or deleting an upload.
 ///
 /// # Errors
 ///
@@ -299,6 +299,30 @@ pub fn repository_binary_url(
     name: &FileName,
 ) -> Result<Url, RouteError> {
     repo_url(base, target, ["_repository", name.as_str()])
+}
+
+/// Builds the service URL for uploading a repository binary or archive.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn repository_binary_put_url(
+    base: &Url,
+    target: &Prpa,
+    name: &FileName,
+    options: RepositoryUploadOptions,
+) -> Result<Url, RouteError> {
+    let mut url = repository_binary_url(base, target, name)?;
+    if options.wipe || options.ignore_older {
+        let mut query = url.query_pairs_mut();
+        if options.wipe {
+            query.append_pair("wipe", "1");
+        }
+        if options.ignore_older {
+            query.append_pair("ignoreolder", "1");
+        }
+    }
+    Ok(url)
 }
 
 /// Builds the service URL for a target's solver cache.

@@ -9,6 +9,7 @@ use obsr_db::build::jobs::{BuildImport, BuildJobRepository as _, FailureStage, P
 use obsr_db::build::meta::{BuildMetaRepository as _, PgBuildMeta};
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository as _};
 use obsr_db::build::{BuildError, Target};
+use obsr_model::types::Producer;
 use sqlx::{Acquire as _, PgTransaction};
 use tokio::sync::{OwnedMutexGuard, OwnedRwLockWriteGuard};
 
@@ -208,7 +209,10 @@ async fn write_settlement(
         full::replace_many(
             tx,
             &import.target,
-            &[(&import.package_name, Some(&prepared.binaries))],
+            &[(
+                &Producer::from(import.package_name.clone()),
+                Some(&prepared.binaries),
+            )],
         )
         .await?
     } else {
