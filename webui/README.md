@@ -23,13 +23,6 @@ endpoint reports login as unavailable.
 typecheck and build regenerate the types. Vitest checks the published
 operation IDs used by the project, package, editor and build pages.
 
-Set `OBSR_LIVE_URL` to run the anonymous smoke against a deployed UI
-with a trusted certificate, public projects and archived logs:
-
-```sh
-OBSR_LIVE_URL=https://build.obsr.localhost:8443 pnpm exec playwright test e2e/live/
-```
-
 ```sh
 pnpm lint && pnpm typecheck && pnpm test
 pnpm build && pnpm licenses:check && pnpm audit --prod --audit-level high
@@ -42,6 +35,48 @@ Vitest uses MSW. Playwright starts a production preview on port 4173 with
 Playwright emulates `prefers-reduced-motion: reduce` so axe scans settled styles.
 For animation tests, override it with `test.use({ reducedMotion: "no-preference" })`.
 Run `pnpm licenses:notice` after building to generate the image notices.
+
+## Live Gateway checks
+
+Setting `OBSR_LIVE_URL` runs only live tests, one worker at a time, against
+the deployed UI. No preview build is needed. For [kind](../deploy/kind/README.md),
+install `certutil` (`mozilla-nss-tools` on openSUSE, `libnss3-tools` on Debian).
+`OBSR_LIVE_CA` rebuilds an isolated Chromium NSS database under
+`node_modules/.cache/obsr-live-home` and supplies the CA to Node workers.
+If `NODE_EXTRA_CA_CERTS` is already set, its bundle must include this CA.
+Both the browser and Node must resolve the hostname. If `.localhost` fails
+in Node, create the cluster with `OBSR_DEV_DOMAIN=obsr.test`, add the hosts
+entries in the kind guide and use `https://build.obsr.test:8443` below.
+
+Set `OBSR_LIVE_PROJECT` to a quiet public project with a repository and
+architecture, or omit it to use the first public project. To create one,
+enable the kind storage profile, then as `alice` send an authenticated
+`PUT /source/home:alice/_meta`
+with a title, description, maintainer `alice` and a repository containing
+`<arch>x86_64</arch>`.
+
+```sh
+export OBSR_LIVE_URL=https://build.obsr.localhost:8443
+export OBSR_LIVE_CA=../deploy/kind/.state/ca.crt
+export OBSR_LIVE_PROJECT=home:alice
+pnpm exec playwright test e2e/live/sse-gateway.live.spec.ts
+OBSR_LIVE_SOAK=1 pnpm exec playwright test e2e/live/sse-gateway.live.spec.ts
+pnpm exec playwright test e2e/live
+```
+
+Allow 11 minutes for the soak. Avoid competing subscriptions: the seven-tab
+check shares the API's eight-stream client quota. The full suite also needs
+a completed public build with an archived log. Set
+`OBSR_LIVE_BUILD=project/package/repository/arch` for the interruption and
+resume check while a public build is actively writing its log. Start before
+the initial log tail omits any bytes and allow time for output both before
+and after the five-second interruption.
+
+The Gateway must negotiate HTTP/2, forward `Last-Event-ID` and flush SSE
+immediately. Disable buffering and allow at least one hour for streaming
+reads and any route deadline, longer than the API's ten-minute stream lifetime.
+Compare event arrival times against a direct API stream: polling on the
+server can itself delay results by three seconds and logs by two seconds.
 
 ## Serving
 

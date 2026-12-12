@@ -2,8 +2,6 @@ import { expect, test } from "@playwright/test";
 import type { APIRequestContext } from "@playwright/test";
 import type { Schema } from "../../src/api/client";
 
-test.use({ baseURL: process.env.OBSR_LIVE_URL });
-
 async function projectWithCompletedBuild(request: APIRequestContext) {
   let cursor: string | null = null;
   do {
