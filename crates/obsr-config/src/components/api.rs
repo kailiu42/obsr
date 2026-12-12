@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU32, NonZeroUsize};
 
 use ipnet::IpNet;
+use obsr_model::types::Arch;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -40,6 +42,8 @@ pub struct ApiConfig {
     /// `createkey` and `extendkey` return 503 on this replica, while `_pubkey`
     /// and `_keyinfo` continue to read from PostgreSQL.
     pub signer: Option<SignerClientConfig>,
+    /// On-demand build information. If omitted, `_buildinfo` GET and POST return HTTP 503.
+    pub buildinfo: Option<BuildInfoClientConfig>,
 }
 
 /// Connection to the signer for project key administration.
@@ -66,6 +70,49 @@ impl Validate for ApiConfig {
         self.oidc.validate(issues);
         if let Some(signer) = &self.signer {
             validate_http_endpoint(&signer.endpoint, "signer.endpoint", issues);
+        }
+        if let Some(client) = &self.buildinfo {
+            client.validate(issues);
+        }
+    }
+}
+
+/// Scheduler RPC destinations. The API uses the projected token at
+/// `/var/run/secrets/obsr/buildinfo/token` (`DEFAULT_BUILDINFO_TOKEN_PATH`).
+/// Each scheduler must include the API service account in `allowed_service_accounts`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct BuildInfoClientConfig {
+    /// OBS architecture names (at most 200 UTF-8 bytes) mapped to credential-free HTTP(S) URLs.
+    #[schemars(extend(
+        "minProperties" = 1,
+        "propertyNames" = {
+            "pattern": r"^(?:[A-Za-z0-9_+=,%{}@#~^-]|[^\u0000-\u007f])+$",
+            "maxLength": 200,
+            "not": {"const": "0"}
+        }
+    ))]
+    pub endpoints: BTreeMap<String, Url>,
+}
+
+impl Validate for BuildInfoClientConfig {
+    fn validate(&self, issues: &mut ValidationIssues) {
+        if self.endpoints.is_empty() {
+            issues.add(
+                "buildinfo.endpoints",
+                "must not be empty; omit the buildinfo section instead",
+            );
+        }
+        for (arch, url) in &self.endpoints {
+            if Arch::try_from(arch.as_str()).is_err() {
+                issues.add(
+                    "buildinfo.endpoints",
+                    "keys must be valid OBS architecture names",
+                );
+                continue;
+            }
+            validate_http_endpoint(url, &format!("buildinfo.endpoints.{arch}"), issues);
         }
     }
 }

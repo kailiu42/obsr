@@ -140,6 +140,32 @@
       },
       "type": "object"
     },
+    "BuildInfoClientConfig": {
+      "additionalProperties": false,
+      "description": "Scheduler RPC destinations. The API uses the projected token at\n`/var/run/secrets/obsr/buildinfo/token` (`DEFAULT_BUILDINFO_TOKEN_PATH`).\nEach scheduler must include the API service account in `allowed_service_accounts`.",
+      "properties": {
+        "endpoints": {
+          "additionalProperties": {
+            "format": "uri",
+            "type": "string"
+          },
+          "description": "OBS architecture names (at most 200 UTF-8 bytes) mapped to credential-free HTTP(S) URLs.",
+          "minProperties": 1,
+          "propertyNames": {
+            "maxLength": 200,
+            "not": {
+              "const": "0"
+            },
+            "pattern": "^(?:[A-Za-z0-9_+=,%{}@#~^-]|[^\\u0000-\\u007f])+$"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "endpoints"
+      ],
+      "type": "object"
+    },
     "ClaimsConfig": {
       "additionalProperties": false,
       "description": "Claims used to map an identity provider's user to an OBSR account.",
@@ -632,6 +658,17 @@
         "trusted_proxies": []
       },
       "description": "API listener and request settings."
+    },
+    "buildinfo": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BuildInfoClientConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "On-demand build information. If omitted, `_buildinfo` GET and POST return HTTP 503."
     },
     "database": {
       "$ref": "#/$defs/DatabaseConfig",

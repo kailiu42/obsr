@@ -101,6 +101,27 @@ bundle, set `redis.tls_ca_cert_file` with a `rediss://` or `valkeys://` URL.
 Mount the bundle where the client can read it. Override the connection URL
 and CA path with `OBSR__REDIS__URL` and `OBSR__REDIS__TLS_CA_CERT_FILE`.
 
+## Scheduler
+
+Use the [scheduler sample](samples/scheduler.yaml) to configure on-demand
+buildinfo RPC. Omit `scheduler.buildinfo` if this replica should not serve
+these requests.
+
+- `scheduler.buildinfo.listen` is the required RPC bind address.
+- `scheduler.buildinfo.max_concurrency` limits concurrent requests. It
+  defaults to `2` and must be at least `1`.
+- `scheduler.buildinfo.service_auth` is required. Its `audience` defaults
+  to `obsr-buildinfo` and must not be empty, `obsr-storage`, or `obsr-signer`.
+  If you customize audiences, keep the buildinfo, storage, and signer
+  audiences distinct: the loader cannot compare separate files.
+- `service_auth.allowed_service_accounts` must list at least one explicit
+  `system:serviceaccount:<namespace>:<name>` identity, including the account
+  used by the API server.
+- `service_auth.token_review` uses the
+  [in-cluster defaults](#service-account-authentication) for omitted fields.
+  `service_auth.cache_ttl` defaults to `5m`, has a maximum of `10m`, and
+  disables caching at `0s`.
+
 ## Dispatcher
 
 Use the [dispatcher sample](samples/dispatcher.yaml) as a starting point.
@@ -259,6 +280,23 @@ bucket is keyed by login and defaults to 50 requests per second with a burst
 of 200. The anonymous bucket is keyed by client IP and defaults to 10 requests
 per second with a burst of 50. To override a bucket, supply both `per_second`
 and `burst` as positive integers in the effective configuration.
+
+Use the top-level `buildinfo.endpoints` mapping to route on-demand `_buildinfo`
+requests to schedulers by OBS architecture name. The mapping must have at
+least one entry; architecture keys are case-sensitive, and each value must
+be an HTTP(S) URL with a host and no credentials. To override endpoints
+through the environment, use a flow mapping rather than one variable per
+architecture:
+
+```sh
+export OBSR__BUILDINFO__ENDPOINTS='{x86_64: "http://obsr-scheduler-x86-64.obsr.svc:9444/"}'
+```
+
+Mount the API's service account token at the fixed path
+`/var/run/secrets/obsr/buildinfo/token`. Its audience must match the
+scheduler's buildinfo audience, and its service account must be on the
+scheduler's allowlist. If the top-level `buildinfo` section is omitted, GET
+and POST requests to `_buildinfo` return HTTP 503.
 
 ## Identity provider
 

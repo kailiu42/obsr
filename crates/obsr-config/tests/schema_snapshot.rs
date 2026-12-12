@@ -2,6 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use obsr_config::{Component, schema};
+use obsr_model::types::Arch;
 use serde_json::{Value, json};
 
 #[test]
@@ -101,6 +102,151 @@ fn signer_and_storage_share_the_token_review_contract() {
         for field in ["token_review", "cache_ttl"] {
             assert_eq!(auth["properties"][field], shared["properties"][field]);
         }
+    }
+}
+
+#[test]
+fn scheduler_buildinfo_schema_is_optional_and_rejects_unknown_fields() {
+    let scheduler = schema(Component::Scheduler);
+    let audience = &scheduler["$defs"]["BuildInfoAuthConfig"]["properties"]["audience"];
+    assert_eq!(audience["default"], "obsr-buildinfo");
+    assert_eq!(
+        audience["not"]["enum"],
+        json!(["obsr-storage", "obsr-signer"])
+    );
+    let concurrency = &scheduler["$defs"]["BuildInfoServerConfig"]["properties"]["max_concurrency"];
+    assert_eq!(concurrency["default"], 2);
+    assert_eq!(concurrency["minimum"], 1);
+
+    let validator = jsonschema::validator_for(&scheduler).expect("compile scheduler schema");
+    let mut sample: Value = serde_saphyr::from_str(include_str!("../samples/scheduler.yaml"))
+        .expect("parse scheduler sample");
+    assert!(
+        validator.is_valid(&sample),
+        "scheduler sample with buildinfo"
+    );
+
+    let mut buildinfo = sample["scheduler"]
+        .as_object_mut()
+        .expect("scheduler settings object")
+        .remove("buildinfo")
+        .expect("scheduler sample includes buildinfo");
+    assert!(
+        validator.is_valid(&sample),
+        "scheduler sample without buildinfo"
+    );
+
+    buildinfo
+        .as_object_mut()
+        .expect("scheduler buildinfo object")
+        .insert("token_path".to_owned(), json!("/tmp/token"));
+    sample["scheduler"]["buildinfo"] = buildinfo;
+    assert!(
+        !validator.is_valid(&sample),
+        "unknown scheduler buildinfo field"
+    );
+}
+
+#[test]
+fn api_buildinfo_schema_is_optional_but_endpoints_must_not_be_empty() {
+    let api = schema(Component::Api);
+    let endpoints = &api["$defs"]["BuildInfoClientConfig"]["properties"]["endpoints"];
+    assert_eq!(endpoints["minProperties"], 1);
+
+    let validator = jsonschema::validator_for(&api).expect("compile API schema");
+    let mut sample: Value =
+        serde_saphyr::from_str(include_str!("../samples/api.yaml")).expect("parse API sample");
+    let original_endpoints = std::mem::take(
+        sample["buildinfo"]["endpoints"]
+            .as_object_mut()
+            .expect("API sample includes buildinfo endpoints"),
+    );
+    assert!(
+        !validator.is_valid(&sample),
+        "empty API buildinfo endpoints"
+    );
+
+    sample["buildinfo"]["endpoints"] = Value::Object(original_endpoints);
+    assert!(validator.is_valid(&sample), "API sample with buildinfo");
+
+    sample["buildinfo"]["token_file"] = json!("/tmp/token");
+    assert!(!validator.is_valid(&sample), "unknown API buildinfo field");
+
+    sample
+        .as_object_mut()
+        .expect("API sample object")
+        .remove("buildinfo");
+    assert!(validator.is_valid(&sample), "API sample without buildinfo");
+}
+
+#[test]
+fn buildinfo_endpoint_names_follow_arch_rules() {
+    let api = schema(Component::Api);
+    let names = &api["$defs"]["BuildInfoClientConfig"]["properties"]["endpoints"]["propertyNames"];
+    assert!(
+        names["pattern"].is_string(),
+        "endpoint names have an arch pattern"
+    );
+    assert_eq!(names["maxLength"], 200);
+    assert_eq!(names["not"]["const"], "0");
+    let validator = jsonschema::validator_for(names).expect("compile endpoint name schema");
+
+    let longest_ascii = "a".repeat(200);
+    let too_long_ascii = "a".repeat(201);
+    let longest_multibyte = "é".repeat(100);
+    for arch in [
+        "x86_64",
+        "aarch64_ilp32",
+        "PPC64LE",
+        "arm-v7",
+        "arch-+=,%{}@#~^",
+        "架构🐧",
+        "\u{80}",
+        &longest_ascii,
+        &longest_multibyte,
+        "",
+        "0",
+        "x86.64",
+        "x86:64",
+        "x86/64",
+        "a b",
+        "x86_64\n",
+        "x86_64\x7f",
+        &too_long_ascii,
+    ] {
+        let arch_accepts = Arch::try_from(arch).is_ok();
+        // JSON Schema counts characters, whereas Arch bounds the UTF-8 byte length.
+        if arch_accepts || arch.is_ascii() {
+            assert_eq!(
+                validator.is_valid(&json!(arch)),
+                arch_accepts,
+                "arch {arch:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn buildinfo_and_storage_share_the_token_review_contract() {
+    let scheduler = schema(Component::Scheduler);
+    let auth = &scheduler["$defs"]["BuildInfoAuthConfig"];
+    for component in [Component::Srcstore, Component::Repostore] {
+        let storage = schema(component);
+        let shared = &storage["$defs"]["ServiceAuthConfig"];
+        assert_eq!(
+            auth["required"], shared["required"],
+            "{component} required fields"
+        );
+        for field in ["token_review", "cache_ttl"] {
+            assert_eq!(
+                auth["properties"][field], shared["properties"][field],
+                "{component} {field}",
+            );
+        }
+        assert_eq!(
+            scheduler["$defs"]["TokenReviewConfig"], storage["$defs"]["TokenReviewConfig"],
+            "{component} token review definition",
+        );
     }
 }
 

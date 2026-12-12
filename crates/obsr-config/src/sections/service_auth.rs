@@ -8,6 +8,8 @@ use super::{Duration, names, validate_base_url};
 use crate::ValidationIssues;
 
 pub(crate) const STORAGE_AUDIENCE: &str = "obsr-storage";
+pub(crate) const SIGNER_AUDIENCE: &str = "obsr-signer";
+pub(crate) const BUILDINFO_AUDIENCE: &str = "obsr-buildinfo";
 const MAX_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// Kubernetes identity verification settings for internal service requests.

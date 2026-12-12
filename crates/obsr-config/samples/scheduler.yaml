@@ -11,3 +11,10 @@ redis:
 scheduler:
   arch: x86_64
   solv_cache_dir: /var/cache/obsr/solv
+  # Omit this section if this replica should not serve on-demand buildinfo RPC.
+  buildinfo:
+    listen: "0.0.0.0:9444"
+    max_concurrency: 2
+    service_auth:
+      audience: obsr-buildinfo
+      allowed_service_accounts: ["system:serviceaccount:obsr:obsr-api"]

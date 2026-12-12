@@ -7,12 +7,10 @@ use serde::{Deserialize, Deserializer};
 use crate::{
     Component, ComponentConfig, PrivateFileSecret, Validate, ValidationIssues,
     sections::{
-        DatabaseConfig, Duration, LogConfig, ProbesConfig, STORAGE_AUDIENCE, TokenReviewConfig,
-        default_cache_ttl, validate_service_accounts, validate_service_auth,
+        DatabaseConfig, Duration, LogConfig, ProbesConfig, SIGNER_AUDIENCE, STORAGE_AUDIENCE,
+        TokenReviewConfig, default_cache_ttl, validate_service_accounts, validate_service_auth,
     },
 };
-
-const SIGNER_AUDIENCE: &str = "obsr-signer";
 
 /// Configuration for a signer service.
 #[derive(Debug, Deserialize, JsonSchema)]

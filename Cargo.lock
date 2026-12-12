@@ -4085,6 +4085,7 @@ version = "0.1.0"
 dependencies = [
  "ipnet",
  "jsonschema",
+ "obsr-model",
  "rustix",
  "schemars 1.2.3",
  "serde",
