@@ -3,6 +3,7 @@
 //! Requests and answers are JSON lines with one request in flight, so neither
 //! side can block on a full pipe while the other waits.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -17,7 +18,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::common::{self, Case, Kind};
+use crate::common::{self, Case, Kind, SpecRequest};
 
 /// One request: the `case-input.py` encoding plus an id and a kind.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -35,10 +36,24 @@ pub(crate) struct Record {
     pub(crate) binary_versions: bool,
     /// Base64 contents of the main input.
     pub(crate) input: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipe_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    profiles: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipe_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    obspackage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buildflavor: Option<String>,
+    /// Base64 contents of the package includes, keyed by package filename.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    includes: BTreeMap<String, String>,
 }
 
 impl Record {
     pub(crate) fn new(id: u64, kind: Kind, case: &Case, input: &[u8], layers: &[Vec<u8>]) -> Self {
+        let spec = case.spec.as_ref();
         Self {
             id,
             kind,
@@ -49,26 +64,53 @@ impl Record {
             extract_native: case.extract_native,
             binary_versions: case.binary_versions,
             input: STANDARD.encode(input),
+            recipe_path: case.recipe_path.clone(),
+            profiles: spec.map_or_else(Vec::new, |spec| spec.profiles.clone()),
+            recipe_name: spec.and_then(|spec| spec.recipe_name.clone()),
+            obspackage: spec.and_then(|spec| spec.obspackage.clone()),
+            buildflavor: spec.and_then(|spec| spec.buildflavor.clone()),
+            includes: spec.map_or_else(BTreeMap::new, |spec| {
+                spec.includes
+                    .iter()
+                    .map(|(name, content)| (name.clone(), STANDARD.encode(content.as_slice())))
+                    .collect()
+            }),
         }
     }
 
-    fn decode(&self) -> Result<(Case, Vec<u8>, Vec<Vec<u8>>)> {
+    fn decode(self) -> Result<(Case, Vec<u8>, Vec<Vec<u8>>)> {
         let layers = self
             .configs
-            .iter()
+            .into_iter()
             .map(|layer| STANDARD.decode(layer))
             .collect::<Result<Vec<_>, _>>()?;
+        let spec = if self.kind == Kind::Spec {
+            let includes = self
+                .includes
+                .into_iter()
+                .map(|(name, content)| STANDARD.decode(content).map(|bytes| (name, bytes.into())))
+                .collect::<Result<_, _>>()?;
+            Some(SpecRequest {
+                profiles: self.profiles,
+                recipe_name: self.recipe_name,
+                obspackage: self.obspackage,
+                buildflavor: self.buildflavor,
+                includes,
+            })
+        } else {
+            None
+        };
         let case = Case {
-            arches: self.arches.clone(),
-            configs: (0..layers.len())
-                .map(|index| format!("layer{index}.conf"))
-                .collect(),
+            arches: self.arches,
             probe_macros: self.probe_macros,
-            requests: self.requests.clone(),
+            requests: self.requests,
             extract_native: self.extract_native,
             binary_versions: self.binary_versions,
+            recipe_path: self.recipe_path,
+            spec,
+            ..Case::default()
         };
-        Ok((case, STANDARD.decode(&self.input)?, layers))
+        Ok((case, STANDARD.decode(self.input)?, layers))
     }
 }
 
@@ -176,7 +218,7 @@ impl ProcessOracle {
         let ready = match running.lines.recv_timeout(READY_TIMEOUT) {
             Ok(Ok(line)) => serde_json::from_str::<Ready>(&line)
                 .ok()
-                .filter(|ready| ready.ready == 1 && ready.protocol == 1)
+                .filter(|ready| ready.ready == 1 && ready.protocol == 2)
                 .is_some(),
             _ => false,
         };
@@ -299,9 +341,10 @@ impl Oracle for InProcessOracle {
     fn ask(&mut self, record: &Record) -> Result<Answer> {
         let line = serde_json::to_string(record)?;
         let record: Record = serde_json::from_str(&line)?;
-        let answer = record.decode().and_then(|(case, input, layers)| {
-            common::evaluate(record.kind, &case, &input, &layers)
-        });
+        let kind = record.kind;
+        let answer = record
+            .decode()
+            .and_then(|(case, input, layers)| common::evaluate(kind, &case, &input, &layers));
         Ok(match answer {
             Ok(value) => Answer::Result(serde_json::from_str(&serde_json::to_string(&value)?)?),
             Err(error) => Answer::Failure(format!("{error:#}")),

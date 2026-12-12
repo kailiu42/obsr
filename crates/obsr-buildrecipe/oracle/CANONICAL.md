@@ -131,7 +131,7 @@ Perl/Rust comparison.
 ## Batch protocol
 
 `run.sh --batch` (and `dump.pl --batch`) starts one oracle process for many
-cases. It first writes `{"ready":1,"protocol":1}`. Each input line is one
+cases. It first writes `{"ready":1,"protocol":2}`. Each input line is one
 request: the `case-input.py` encoding of a case (the input and each config
 layer in base64) with a numeric `id` and a `kind`. Each request gets one answer
 line, `{"id":ID,"result":OUTPUT}` or `{"id":ID,"failure":BYTES}`; a failure
@@ -139,6 +139,11 @@ means that the oracle died on or timed out (5 s) on that case. Answers go
 through a private copy of standard output, so prints from obs-build go to
 standard error. Set `binary_versions: true` on a `version` request to use the
 three-column format; omitting it uses the two-column format.
+`recipe` requests carry `recipe_path` to select the parser. `spec` requests
+use `profiles`, `recipe_name`, `obspackage`, `buildflavor` and base64-encoded
+include contents in `includes`, as in the spec protocol. Each spec runs in
+a separate child; child errors and timeouts produce `failure`, not a result.
+
 `ORACLE_BATCH_TIMEOUT` (default `1200s`) bounds the whole batch. For directory
 cases, including recipe corpus shards, `ORACLE_TIMEOUT` (default `45s`)
 bounds the container run. `ORACLE_MEMORY` sets the container memory limit
@@ -146,12 +151,21 @@ bounds the container run. `ORACLE_MEMORY` sets the container memory limit
 
 ## Generated inputs
 
-`recipe-gen-diff` compares generated `prjconf`, `macros`, `version` and `rich`
-cases. A differing field has the signature `KIND POINTER PERL/RUST`, where the
+`recipe-gen-diff` compares generated `prjconf`, `macros`, `version`, `rich`,
+`spec`, `dsc`, `pkgbuild` and `apkbuild` cases. The last three use the
+`recipe` protocol kind but have distinct targets for replay and rules.
+A differing field has the signature `TARGET POINTER PERL/RUST`, where the
 architecture, array indexes and macro probe names in the pointer are `*` and
 each side is its outcome class (`output`, `error`, `bytes`, `number`, `absent`,
 ...). Generated inputs never contain the TAB or LF that would split a `version`
 or `rich` line.
+
+When both recipe outcomes have the same build type and a `result`, compare
+fields inside it (for example `pkgbuild /*/result/deps/* bytes/bytes`).
+Otherwise compare the outcomes as a whole (`result`, `died` or `error`).
+A case-level error such as a Rust spec limit produces a single root
+difference (`field = ""`). `rust_error` accepts errors encoded as JSON
+strings as well as byte arrays.
 
 `[[generated]]` entries in `known-differences.toml` explain such fields. Each
 has an `id`, a `kind`, a pointer pattern `field` (`*` matches one segment), a

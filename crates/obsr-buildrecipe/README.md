@@ -57,7 +57,14 @@ Rust, and compares the canonical output. It needs Docker or Podman (or
 ```sh
 crates/obsr-buildrecipe/oracle/gen-diff.sh --seed 1 --out target/recipe-gen-diff
 crates/obsr-buildrecipe/oracle/gen-diff.sh --seed 1 --cases 500 --inject-difference rpm-tilde
+crates/obsr-buildrecipe/oracle/gen-diff.sh --seed 1 --kinds spec,dsc,pkgbuild,apkbuild --inject-difference deps-order
 ```
+
+By default `--cases` requests 2000 inputs **each** for `prjconf`, `macros`,
+`version`, `rich`, `spec`, `dsc` (including `debian.control`), `pkgbuild` and
+`apkbuild`. Each target gets an equal share of the remaining `--time-budget`
+for generation and comparison. Unused time rolls forward. See `compare:<target>`
+in `report.json` for elapsed seconds; shrinking is timed separately.
 
 Each run first checks the oracle on every golden case. It writes `report.md`,
 `report.json`, `oracle-stderr.log` and one case directory per new difference
@@ -66,9 +73,9 @@ input of a group is shrunk while it keeps that signature and is then checked
 again in a new oracle process. The exit status is 0 if every difference is
 registered, 1 for new differences, and 2 if the run is unreliable: the
 self-check fails, more than 1% of oracle calls fail, a new process disagrees,
-or fewer than 25% of the inputs run within `--time-budget`.
+or any target runs fewer than 25% of its requested inputs.
 
-To triage a group, rerun it with the `--replay KIND:INDEX` command from the
+To triage a group, rerun it with the `--replay TARGET:INDEX` command from the
 report. Then either
 - fix the Rust code, or open an issue and add a `tracked` `[[generated]]`
   entry naming it, or
@@ -76,7 +83,8 @@ report. Then either
   `[[difference]]` and an `intended` `[[generated]]` entry that refers to it.
 
 A useful case can become a golden test: move `cases/<group>/` without
-`perl.json` and `rust.json` to `tests/golden/<kind>/<name>/` and run
+`perl.json` and `rust.json` to `tests/golden/<kind>/<name>/` (use `recipe`
+for `dsc`, `pkgbuild` and `apkbuild`) and run
 `oracle/regen-golden.sh`. `cargo run --example recipe-gen-diff -- --in-process`
 runs the harness without Perl, which only checks the protocol and generators.
 

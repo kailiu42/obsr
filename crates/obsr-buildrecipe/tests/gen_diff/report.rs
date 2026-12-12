@@ -1,16 +1,20 @@
 //! `report.md`, `report.json` and one golden-style case directory per group.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bstr::BStr;
+use serde::Serialize;
 use serde_json::Value;
 
+use super::generate::Target;
 use super::{Example, Summary};
+use crate::common::Kind;
 use crate::oracle_diff::byte_string;
 
 /// Writes the report files under `out`, replacing earlier `cases/`.
@@ -27,7 +31,7 @@ pub(crate) fn write(out: &Path, summary: &Summary) -> Result<()> {
             .map_or(&group.original, |minimized| &minimized.example);
         export(
             &cases.join(format!("{}-{number}", group.kind.name())),
-            group.kind.input_name(),
+            group.kind,
             example,
         )?;
     }
@@ -41,15 +45,54 @@ pub(crate) fn write(out: &Path, summary: &Summary) -> Result<()> {
 
 /// A case directory that `regen-golden.sh` accepts after moving it to
 /// `tests/golden/<kind>/`, plus both outputs.
-fn export(directory: &Path, input_name: &str, example: &Example) -> Result<()> {
+fn export(directory: &Path, target: Target, example: &Example) -> Result<()> {
     fs::create_dir_all(directory)?;
     let generated = &example.generated;
-    fs::write(
-        directory.join("case.toml"),
-        toml::to_string(&generated.case)?,
-    )?;
+    let case = &generated.case;
+    let (input_name, manifest) = match target.kind() {
+        Kind::Recipe => {
+            let input = case
+                .recipe_path
+                .as_deref()
+                .context("generated recipe is missing its input filename")?;
+            let manifest = toml::to_string(&RecipeManifest {
+                arches: &case.arches,
+                configs: &case.configs,
+                input,
+            })?;
+            (input, manifest)
+        }
+        Kind::Spec => {
+            let spec = case
+                .spec
+                .as_ref()
+                .context("generated spec is missing its request")?;
+            let includes = spec
+                .includes
+                .iter()
+                .enumerate()
+                .map(|(index, (name, bytes))| {
+                    let file = format!("include{index}.inc");
+                    fs::write(directory.join(&file), bytes)?;
+                    Ok((name.as_str(), file))
+                })
+                .collect::<Result<_>>()?;
+            let manifest = toml::to_string(&SpecManifest {
+                arches: &case.arches,
+                configs: &case.configs,
+                profiles: (!spec.profiles.is_empty()).then_some(&spec.profiles),
+                recipe_name: spec.recipe_name.as_deref(),
+                obspackage: spec.obspackage.as_deref(),
+                buildflavor: spec.buildflavor.as_deref(),
+                includes,
+            })?;
+            (Kind::Spec.input_name(), manifest)
+        }
+        kind => (kind.input_name(), toml::to_string(case)?),
+    };
+    fs::write(directory.join("case.toml"), manifest)?;
     fs::write(directory.join(input_name), &generated.input)?;
-    for (name, layer) in generated.case.configs.iter().zip(&generated.layers) {
+    for (name, layer) in case.configs.iter().zip(&generated.layers) {
         fs::write(directory.join(name), layer)?;
     }
     fs::write(
@@ -61,6 +104,29 @@ fn export(directory: &Path, input_name: &str, example: &Example) -> Result<()> {
         serde_json::to_string(&example.rust)? + "\n",
     )?;
     Ok(())
+}
+
+#[derive(Serialize)]
+struct RecipeManifest<'case> {
+    arches: &'case [String],
+    configs: &'case [String],
+    input: &'case str,
+}
+
+#[derive(Serialize)]
+struct SpecManifest<'case> {
+    arches: &'case [String],
+    configs: &'case [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profiles: Option<&'case [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipe_name: Option<&'case str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    obspackage: Option<&'case str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buildflavor: Option<&'case str>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    includes: BTreeMap<&'case str, String>,
 }
 
 fn markdown(summary: &Summary) -> String {
@@ -85,13 +151,13 @@ fn markdown(summary: &Summary) -> String {
     }
     let _ = writeln!(
         out,
-        "\n| Kind | Requested | Completed | Same | Known | Tracked | New | Oracle failures |\n|---|---:|---:|---:|---:|---:|---:|---:|"
+        "\n| Target | Requested | Completed | Same | Known | Tracked | New | Oracle failures |\n|---|---:|---:|---:|---:|---:|---:|---:|"
     );
     for kind in &summary.kinds {
         let _ = writeln!(
             out,
             "| {} | {} | {} | {} | {} | {} | {} | {} |",
-            kind.kind,
+            kind.kind.name(),
             kind.requested,
             kind.completed,
             kind.same,
@@ -154,7 +220,7 @@ fn markdown(summary: &Summary) -> String {
                 &minimized.example
             }
             None => {
-                let _ = writeln!(out, "- Not minimized (per-kind limit)");
+                let _ = writeln!(out, "- Not minimized (per-target limit)");
                 &group.original
             }
         };

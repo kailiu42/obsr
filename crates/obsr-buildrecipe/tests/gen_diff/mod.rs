@@ -29,7 +29,7 @@ use serde_json::Value;
 use crate::common::{self, Kind};
 use crate::oracle_diff::{Registry, RuleStatus};
 use classify::{Difference, Verdict};
-use generate::Generated;
+use generate::{Generated, Target};
 use inject::Injection;
 use oracle::{Answer, Factory, Oracle, Record};
 
@@ -39,13 +39,13 @@ pub(crate) struct Options {
     pub(crate) seed: u64,
     /// Inputs per kind.
     pub(crate) cases: u64,
-    pub(crate) kinds: Vec<Kind>,
+    pub(crate) kinds: Vec<Target>,
     /// Wall-clock limit for generating and comparing; shrinking comes after.
     pub(crate) time_budget: Duration,
     pub(crate) max_shrink_iters: u32,
     pub(crate) injection: Option<Injection>,
     /// Evaluate only this input.
-    pub(crate) replay: Option<(Kind, u64)>,
+    pub(crate) replay: Option<(Target, u64)>,
     /// Check the oracle on `tests/golden` first.
     pub(crate) golden: Option<PathBuf>,
     /// New groups minimized per kind.
@@ -59,7 +59,7 @@ impl Options {
         Self {
             seed,
             cases: 2000,
-            kinds: generate::KINDS.to_vec(),
+            kinds: generate::TARGETS.to_vec(),
             time_budget: Duration::from_secs(900),
             max_shrink_iters: 512,
             injection: None,
@@ -71,7 +71,7 @@ impl Options {
     }
 
     /// The command that regenerates and minimizes one input.
-    pub(crate) fn replay_command(&self, kind: Kind, index: u64) -> String {
+    pub(crate) fn replay_command(&self, kind: Target, index: u64) -> String {
         let mut command = format!(
             "crates/obsr-buildrecipe/oracle/gen-diff.sh --seed {} --replay {}:{index}",
             self.seed,
@@ -89,9 +89,9 @@ impl Options {
 }
 
 /// Per-kind counters.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct KindSummary {
-    pub(crate) kind: String,
+    pub(crate) kind: Target,
     pub(crate) requested: u64,
     pub(crate) completed: u64,
     pub(crate) same: u64,
@@ -126,7 +126,7 @@ pub(crate) struct FieldReport {
 /// Unexplained differences with one signature.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Group {
-    pub(crate) kind: Kind,
+    pub(crate) kind: Target,
     pub(crate) signature: String,
     pub(crate) count: u64,
     pub(crate) replay: String,
@@ -144,7 +144,7 @@ pub(crate) struct Minimized {
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct FailureSample {
-    pub(crate) kind: Kind,
+    pub(crate) kind: Target,
     pub(crate) index: u64,
     pub(crate) reason: String,
 }
@@ -201,12 +201,13 @@ impl Checker<'_> {
     fn check(
         &self,
         oracle: &mut dyn Oracle,
-        kind: Kind,
+        target: Target,
         index: u64,
         generated: &Generated,
     ) -> Result<Checked> {
+        let kind = target.kind();
         let record = Record::new(
-            generate::record_id(kind, index),
+            generate::record_id(target, index),
             kind,
             &generated.case,
             &generated.input,
@@ -217,12 +218,12 @@ impl Checker<'_> {
             Answer::Failure(reason) => return Ok(Checked::Failure(reason)),
         };
         let mut rust = common::evaluate(kind, &generated.case, &generated.input, &generated.layers)
-            .with_context(|| format!("Rust evaluation of {}:{index}", kind.name()))?;
+            .with_context(|| format!("Rust evaluation of {}:{index}", target.name()))?;
         if let Some(injection) = self.injection {
-            inject::apply(injection, kind, &generated.input, &mut rust);
+            inject::apply(injection, target, &generated.input, &mut rust);
         }
         let differences =
-            classify::differences(self.registry, kind, &perl, &rust, &generated.input)?;
+            classify::differences(self.registry, target, &perl, &rust, &generated.input)?;
         Ok(Checked::Compared {
             perl,
             rust,
@@ -254,6 +255,11 @@ fn example(
             })
             .collect(),
     }
+}
+
+/// Unused time rolls forward to the remaining targets, including this one.
+pub(crate) fn target_budget(budget: Duration, elapsed: Duration, remaining: usize) -> Duration {
+    budget.saturating_sub(elapsed) / u32::try_from(remaining).expect("bounded target count")
 }
 
 /// Runs the comparison; `factory` starts an oracle process.
@@ -299,19 +305,30 @@ pub(crate) fn run(
     phase = Instant::now();
     let mut groups: Vec<Group> = Vec::new();
     let mut out_of_time = false;
-    for &kind in &options.kinds {
+    for (position, &kind) in options.kinds.iter().enumerate() {
         let indices = match options.replay {
             Some((replay, index)) if replay == kind => index..index + 1,
             Some(_) => continue,
             None => 0..options.cases,
         };
         let mut counts = KindSummary {
-            kind: kind.name().to_owned(),
+            kind,
             requested: indices.end - indices.start,
-            ..KindSummary::default()
+            completed: 0,
+            same: 0,
+            known: 0,
+            tracked: 0,
+            new: 0,
+            oracle_failures: 0,
         };
+        let start = Instant::now();
+        let allowance = target_budget(
+            options.time_budget,
+            start - phase,
+            options.kinds.len() - position,
+        );
         for index in indices {
-            if options.replay.is_none() && phase.elapsed() > options.time_budget {
+            if options.replay.is_none() && start.elapsed() >= allowance {
                 out_of_time = true;
                 break;
             }
@@ -369,6 +386,18 @@ pub(crate) fn run(
                 }
             }
         }
+        summary.seconds.insert(
+            format!("compare:{}", kind.name()),
+            start.elapsed().as_secs_f64(),
+        );
+        if counts.completed * 4 < counts.requested {
+            summary.infrastructure.push(format!(
+                "{}: only {} of {} inputs ran within the time budget (minimum 25%)",
+                kind.name(),
+                counts.completed,
+                counts.requested
+            ));
+        }
         summary.kinds.push(counts);
     }
     summary
@@ -376,7 +405,7 @@ pub(crate) fn run(
         .insert("generate_compare".to_owned(), phase.elapsed().as_secs_f64());
 
     phase = Instant::now();
-    let mut minimized_per_kind: BTreeMap<Kind, usize> = BTreeMap::new();
+    let mut minimized_per_kind: BTreeMap<Target, usize> = BTreeMap::new();
     for group in &mut groups {
         let minimized = minimized_per_kind.entry(group.kind).or_default();
         if *minimized >= options.max_minimized {
@@ -430,17 +459,11 @@ pub(crate) fn run(
         .insert("shrink_recheck".to_owned(), phase.elapsed().as_secs_f64());
     summary.groups = groups;
 
-    let requested: u64 = summary.kinds.iter().map(|kind| kind.requested).sum();
     let completed: u64 = summary.kinds.iter().map(|kind| kind.completed).sum();
     let failures: u64 = summary.kinds.iter().map(|kind| kind.oracle_failures).sum();
     if failures * 100 > completed {
         summary.infrastructure.push(format!(
             "{failures} of {completed} oracle evaluations failed (limit 1%)"
-        ));
-    }
-    if completed * 4 < requested {
-        summary.infrastructure.push(format!(
-            "only {completed} of {requested} inputs ran within the time budget (minimum 25%)"
         ));
     }
     summary.time_budget_exhausted = out_of_time;
@@ -457,9 +480,7 @@ fn self_check(
     let mut id = 1 << 62;
     for kind in Kind::BATCH {
         let root = golden.join(kind.name());
-        let Ok(entries) = fs::read_dir(&root) else {
-            continue;
-        };
+        let entries = fs::read_dir(&root).with_context(|| root.display().to_string())?;
         let mut paths = entries
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<Result<Vec<_>, _>>()?;

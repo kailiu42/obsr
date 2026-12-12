@@ -21,7 +21,10 @@ pub(crate) fn minimize(
         iterations += 1;
         let candidate = tree.current();
         if fails(&candidate)? {
-            smallest = candidate;
+            // Switching prop_oneof branches can increase the rendered size.
+            if candidate.len() <= smallest.len() {
+                smallest = candidate;
+            }
             if !tree.simplify() {
                 break;
             }

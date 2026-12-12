@@ -6,6 +6,8 @@ use serde_json::Value;
 
 use crate::common::Kind;
 
+use super::generate::Target;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Injection {
@@ -13,13 +15,16 @@ pub(crate) enum Injection {
     RpmTilde,
     /// Reverse the `Prefer:` list of a project config.
     PrjconfPreferOrder,
+    /// Reverse the dependency list of a recipe or default spec profile.
+    DepsOrder,
 }
 
 /// Perturbs the Rust output for `input` in place.
-pub(crate) fn apply(injection: Injection, kind: Kind, input: &[u8], rust: &mut Value) {
+pub(crate) fn apply(injection: Injection, target: Target, input: &[u8], rust: &mut Value) {
     let Some(arches) = rust.as_object_mut() else {
         return;
     };
+    let kind = target.kind();
     for value in arches.values_mut() {
         match (injection, kind) {
             (Injection::RpmTilde, Kind::Version) => {
@@ -42,15 +47,16 @@ pub(crate) fn apply(injection: Injection, kind: Kind, input: &[u8], rust: &mut V
                         (version::rpm(&left, &right, VersionMode::Full) as i8).into();
                 }
             }
-            (Injection::PrjconfPreferOrder, Kind::Prjconf) => {
-                if let Some(prefer) = value
-                    .pointer_mut("/config/prefer")
-                    .and_then(Value::as_array_mut)
-                {
-                    prefer.reverse();
-                }
-            }
+            (Injection::PrjconfPreferOrder, Kind::Prjconf) => reverse(value, "/config/prefer"),
+            (Injection::DepsOrder, Kind::Spec) => reverse(value, "/default/result/deps"),
+            (Injection::DepsOrder, Kind::Recipe) => reverse(value, "/result/deps"),
             _ => {}
         }
+    }
+}
+
+fn reverse(value: &mut Value, pointer: &str) {
+    if let Some(items) = value.pointer_mut(pointer).and_then(Value::as_array_mut) {
+        items.reverse();
     }
 }

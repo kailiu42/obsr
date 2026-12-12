@@ -8,7 +8,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// `known-differences.toml`.
 #[derive(Debug, Deserialize)]
@@ -190,7 +190,7 @@ impl Registry {
                 rule.id,
             );
             ensure!(
-                rule.field.starts_with('/'),
+                rule.field.is_empty() || rule.field.starts_with('/'),
                 "rule {} field must be a JSON Pointer",
                 rule.id
             );
@@ -234,7 +234,8 @@ impl GeneratedRule {
                     )
                 })
             });
-            return canonical_text(value, error);
+            return value.and_then(Value::as_str) == Some(error.as_str())
+                || canonical_text(value, error);
         }
         self.matcher.as_deref().is_some_and(|name| {
             MATCHERS
@@ -359,11 +360,63 @@ pub(crate) fn compare<'doc>(
     right: Option<&'doc Value>,
     emit: &mut impl FnMut(&str, Option<&'doc Value>, Option<&'doc Value>) -> Result<()>,
 ) -> Result<()> {
+    compare_with(Comparison::Fixed, path, left, right, emit)
+}
+
+/// Compares generated inputs, expanding matching recipe results for triage.
+pub(crate) fn compare_generated<'doc>(
+    left: &'doc Value,
+    right: &'doc Value,
+    emit: &mut impl FnMut(&str, Option<&'doc Value>, Option<&'doc Value>) -> Result<()>,
+) -> Result<()> {
+    compare_with(
+        Comparison::Generated,
+        &mut String::new(),
+        Some(left),
+        Some(right),
+        emit,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Comparison {
+    Fixed,
+    Generated,
+}
+
+impl Comparison {
+    fn descend(self, path: &str, a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+        if let Self::Generated = self {
+            let case_error =
+                |object: &Map<String, Value>| object.len() == 1 && object.contains_key("error");
+            if path.is_empty() && (case_error(a) || case_error(b)) {
+                return false;
+            }
+            let (a_recipe, b_recipe) = (recipe_outcome(a), recipe_outcome(b));
+            if a_recipe || b_recipe {
+                return a_recipe
+                    && b_recipe
+                    && a.get("buildtype") == b.get("buildtype")
+                    && a.contains_key("result")
+                    && b.contains_key("result");
+            }
+        }
+        !outcome(a) || !outcome(b)
+    }
+}
+
+fn compare_with<'doc>(
+    comparison: Comparison,
+    path: &mut String,
+    left: Option<&'doc Value>,
+    right: Option<&'doc Value>,
+    emit: &mut impl FnMut(&str, Option<&'doc Value>, Option<&'doc Value>) -> Result<()>,
+) -> Result<()> {
     if left == right {
         return Ok(());
     }
     match (left, right) {
-        (Some(Value::Object(a)), Some(Value::Object(b))) if !outcome(a) || !outcome(b) => {
+        (Some(Value::Object(a)), Some(Value::Object(b))) if comparison.descend(path, a, b) => {
             let fields: BTreeSet<_> = a.keys().chain(b.keys()).collect();
             for field in fields {
                 let start = path.len();
@@ -375,7 +428,7 @@ pub(crate) fn compare<'doc>(
                         _ => path.push(c),
                     }
                 }
-                compare(path, a.get(field), b.get(field), emit)?;
+                compare_with(comparison, path, a.get(field), b.get(field), emit)?;
                 path.truncate(start);
             }
         }
@@ -384,7 +437,7 @@ pub(crate) fn compare<'doc>(
                 let start = path.len();
                 path.push('/');
                 path.push_str(&index.to_string());
-                compare(path, a.get(index), b.get(index), emit)?;
+                compare_with(comparison, path, a.get(index), b.get(index), emit)?;
                 path.truncate(start);
             }
         }
@@ -394,20 +447,25 @@ pub(crate) fn compare<'doc>(
 }
 
 /// Whether an object is one outcome that is compared as a unit.
-pub(crate) fn outcome(object: &serde_json::Map<String, Value>) -> bool {
+pub(crate) fn outcome(object: &Map<String, Value>) -> bool {
     match object.len() {
         1 => ["output", "error", "diagnostics"]
             .iter()
             .any(|&key| object.contains_key(key)),
         2 => {
             (object.contains_key("packages") && object.contains_key("native"))
-                || (object.contains_key("buildtype")
-                    && ["result", "died", "error"]
-                        .iter()
-                        .any(|&key| object.contains_key(key)))
+                || recipe_outcome(object)
         }
         _ => false,
     }
+}
+
+fn recipe_outcome(object: &Map<String, Value>) -> bool {
+    object.len() == 2
+        && object.contains_key("buildtype")
+        && ["result", "died", "error"]
+            .iter()
+            .any(|&key| object.contains_key(key))
 }
 
 /// Whether an array is a byte string.
@@ -486,7 +544,8 @@ pub(crate) fn canonical_text(value: Option<&Value>, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Selector, Value};
+    use super::{Result, Selector, Value, compare_generated};
+    use serde_json::json;
 
     #[test]
     fn a_missing_spec_outcome_does_not_match_json_null() {
@@ -502,5 +561,35 @@ perl_spec_json = '[65]'
 
         assert!(selector.matches(Some(&summary), None));
         assert!(!selector.matches(Some(&summary), Some(&Value::Null)));
+    }
+
+    #[test]
+    fn generated_recipe_outcomes_with_different_buildtypes_are_atomic() -> Result<()> {
+        let perl = json!({"x86_64": {"buildtype": "arch", "result": {"deps": [[97]]}}});
+        let rust = json!({"x86_64": {"buildtype": "apk", "result": {"deps": [[98]]}}});
+        let mut pointers = Vec::new();
+        compare_generated(&perl, &rust, &mut |pointer, _, _| {
+            pointers.push(pointer.to_owned());
+            Ok(())
+        })?;
+        assert_eq!(
+            pointers,
+            ["/x86_64"],
+            "different buildtypes must not descend"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn generated_case_error_is_compared_at_the_root() -> Result<()> {
+        let perl = json!({"x86_64": {}, "aarch64": {}});
+        let rust = json!({"error": "parse limit"});
+        let mut pointers = Vec::new();
+        compare_generated(&perl, &rust, &mut |pointer, _, _| {
+            pointers.push(pointer.to_owned());
+            Ok(())
+        })?;
+        assert_eq!(pointers, [""], "a case error replaces the whole document");
+        Ok(())
     }
 }
