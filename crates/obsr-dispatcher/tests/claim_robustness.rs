@@ -18,7 +18,7 @@ use obsr_model::types::JobId;
 use obsr_proto::worker::v1::session_request::Message as Request;
 use obsr_proto::worker::v1::session_response::Message as Reply;
 use obsr_proto::worker::v1::{
-    CommitResultRequest, CommitResultStatus, Heartbeat, JobFinished, JobOutcome, Ready,
+    AssignJob, CommitResultRequest, CommitResultStatus, Heartbeat, JobFinished, JobOutcome, Ready,
 };
 use time::OffsetDateTime;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
@@ -67,6 +67,58 @@ fn short_lease_settings() -> DispatcherSettings {
     config
 }
 
+async fn pause_and_renew(fixture: &Fixture, worker: &mut FakeWorker, already_assigned: &AssignJob) {
+    ready(worker, 0).await;
+    // A renewal of the earlier assignment acknowledges the heartbeat sent
+    // after Ready(0) on the ordered stream, without opening the claim gate.
+    fixture.advance_to_renewal(already_assigned);
+    worker
+        .send(heartbeat(already_assigned))
+        .await
+        .expect("send a barrier heartbeat");
+    let Reply::LeaseRenewed(renewal) = reply(worker).await else {
+        panic!("the earlier assignment should renew while new credit is zero");
+    };
+    assert_eq!(renewal.job_id, already_assigned.job_id);
+}
+
+async fn assert_unclaimed(fixture: &Fixture, id: JobId) {
+    let inputs = dispatch_inputs(fixture, id).await;
+    assert_eq!(inputs.state, BuildJobState::Scheduled);
+    assert_eq!(inputs.job.attempt.get(), 0);
+}
+
+#[tokio::test]
+async fn queued_claim_is_withdrawn_by_ready_zero() {
+    let fixture = Fixture::start().await;
+    let replica = fixture.replica(None).await;
+    let mut worker = replica.worker("paused", 2).await;
+    fixture.enqueue("already-assigned").await;
+    let already_assigned = assign(&mut worker).await;
+
+    let id = fixture.enqueue("queued").await;
+    let hooks = lane_hooks(&replica.gateway);
+    let mut gate = hooks.hold_next_batch();
+    ready(&worker, 2).await;
+    entered(&mut gate).await;
+    pause_and_renew(&fixture, &mut worker, &already_assigned).await;
+    let scans = hooks.scan_counts();
+    gate.release();
+    timeout(DEADLINE, hooks.wait_for_batches(2))
+        .await
+        .expect("the paused request left the lane");
+    assert_eq!(hooks.scan_counts(), scans);
+    assert_unclaimed(&fixture, id).await;
+
+    ready(&worker, 2).await;
+    let assignment = assigned(&mut worker).await;
+    assert_eq!(assignment.job_id, id.get().cast_unsigned());
+    assert_eq!(assignment.attempt, 1);
+
+    drop((worker, replica));
+    fixture.close().await;
+}
+
 #[tokio::test]
 async fn committed_claim_survives_pause() {
     let fixture = Fixture::start().await;
@@ -84,19 +136,7 @@ async fn committed_claim_survives_pause() {
     assert_eq!(committed.state, BuildJobState::Dispatched);
     let lease = committed.lease_id.expect("the claim has committed a lease");
 
-    ready(&worker, 0).await;
-    // A renewal of the earlier assignment acknowledges the heartbeat sent
-    // after Ready(0) on the ordered stream, without opening the claim gate.
-    fixture.advance_to_renewal(&already_assigned);
-    worker
-        .send(heartbeat(&already_assigned))
-        .await
-        .expect("send a barrier heartbeat");
-    let Reply::LeaseRenewed(renewal) = reply(&mut worker).await else {
-        panic!("the earlier assignment should renew while new credit is zero");
-    };
-    assert_eq!(renewal.job_id, already_assigned.job_id);
-
+    pause_and_renew(&fixture, &mut worker, &already_assigned).await;
     gate.release();
     let assignment = assigned(&mut worker).await;
     assert_eq!(assignment.job_id, id.get().cast_unsigned());
@@ -148,17 +188,7 @@ async fn committed_claim_at_cutoff_is_assigned_and_resumable() {
     fixture.close().await;
 }
 
-#[tokio::test]
-async fn committed_claim_after_drain_is_released() {
-    let fixture = Fixture::start().await;
-    let id = fixture.enqueue("drained").await;
-    let replica = fixture.replica(None).await;
-    let mut worker = replica.worker("disabled", 1).await;
-    let mut gate = lane_hooks(&replica.gateway).hold_next_claim();
-    ready(&worker, 1).await;
-    entered(&mut gate).await;
-    assert_eq!(fixture.location(id).await.state, BuildJobState::Dispatched);
-
+async fn drain_worker(fixture: &Fixture, worker: &mut FakeWorker) {
     let mut tx = fixture.db().pool().begin().await.expect("start disable");
     assert!(
         PgWorkers
@@ -179,8 +209,49 @@ async fn committed_claim_after_drain_is_released() {
         .send(Request::Heartbeat(Heartbeat::default()))
         .await
         .expect("trigger registration refresh");
-    assert!(matches!(reply(&mut worker).await, Reply::Drain(_)));
+    assert!(matches!(reply(worker).await, Reply::Drain(_)));
+}
 
+#[tokio::test]
+async fn queued_claim_is_withdrawn_by_drain() {
+    let fixture = Fixture::start().await;
+    let id = fixture.enqueue("queued").await;
+    let replica = fixture.replica(None).await;
+    let mut worker = replica.worker("disabled", 1).await;
+    let hooks = lane_hooks(&replica.gateway);
+    let mut gate = hooks.hold_next_batch();
+    ready(&worker, 1).await;
+    entered(&mut gate).await;
+    drain_worker(&fixture, &mut worker).await;
+    gate.release();
+    timeout(DEADLINE, hooks.wait_for_batches(1))
+        .await
+        .expect("the drained request left the lane");
+    assert_eq!(hooks.scan_counts(), (0, 0));
+    assert_unclaimed(&fixture, id).await;
+    assert!(
+        timeout(Duration::from_millis(100), worker.recv())
+            .await
+            .is_err(),
+        "the drained worker must remain connected without an assignment"
+    );
+
+    drop((worker, replica));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn committed_claim_after_drain_is_released() {
+    let fixture = Fixture::start().await;
+    let id = fixture.enqueue("drained").await;
+    let replica = fixture.replica(None).await;
+    let mut worker = replica.worker("disabled", 1).await;
+    let mut gate = lane_hooks(&replica.gateway).hold_next_claim();
+    ready(&worker, 1).await;
+    entered(&mut gate).await;
+    assert_eq!(fixture.location(id).await.state, BuildJobState::Dispatched);
+
+    drain_worker(&fixture, &mut worker).await;
     gate.release();
     timeout(DEADLINE, async {
         loop {

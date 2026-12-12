@@ -298,8 +298,8 @@ impl Actor<'_> {
         match result {
             ClaimResult::Completed(Ok(result)) => {
                 self.claims.db_succeeded();
-                // A pause prevents new scans, but it cannot undo a committed
-                // claim. Only Drain forbids delivering it on this stream.
+                // Pause withdraws queued requests, but a scan already underway
+                // can still commit. Only Drain forbids delivering that claim.
                 if let Some(claim) = result {
                     if self.drained {
                         self.release(claim.item.lease).await?;
