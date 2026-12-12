@@ -5,7 +5,7 @@ use std::time::Duration;
 use obsr_db::migrate::{self, SchemaError};
 use obsr_db::pool::{Db, DbOptions};
 use obsr_db::testing::TestDb;
-use sqlx::migrate::Migrate;
+use sqlx::migrate::{Migrate, Migrator};
 use tokio::time;
 
 #[tokio::test]
@@ -98,6 +98,101 @@ async fn migrate_waits_for_a_concurrent_migrator_beyond_statement_timeout() {
     assert!(!report.newly_applied.is_empty());
     drop(first);
     db.pool().close().await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn dispatch_fencing_migrates_jobs_above_the_default_attempt_limit() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    const BEFORE_DISPATCH_FENCING: i64 = 20261212130000;
+    const EXPAND_DISPATCH_FENCING: i64 = 20261212140000;
+    const CHECKS: &str = "SELECT convalidated FROM pg_constraint
+                         WHERE conrelid = 'build_jobs'::regclass
+                           AND conname IN ('build_jobs_attempt_limit_check', 'build_jobs_badhosts_check')";
+
+    let fixture = TestDb::empty().await;
+    let db = fixture.db();
+    MIGRATOR
+        .run_to(BEFORE_DISPATCH_FENCING, db.pool())
+        .await
+        .expect("apply migrations before dispatch fencing");
+    sqlx::query(
+        "WITH shards AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src', 'source', 'https://src.test', 'https://src.test'),
+                    ('repo', 'results', 'https://repo.test', 'https://repo.test')
+             RETURNING id, kind
+         ), project AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT 'Test', s.id, r.id FROM shards s, shards r WHERE s.kind = 'src' AND r.kind = 'repo'
+             RETURNING id, repo_shard_id
+         ), repo AS (
+             INSERT INTO repositories (project_id, name)
+             SELECT id, 'standard' FROM project RETURNING id
+         )
+         INSERT INTO build_jobs (
+             repository_id, arch, package_name, repo_shard_id, job_name, srcmd5,
+             versrel, bcnt, buildinfo, epoch, attempt
+         )
+         SELECT repo.id, 'x86_64', job.name, project.repo_shard_id, job.name,
+                '0123456789abcdef0123456789abcdef', '1-1', 1, '<buildinfo/>', 1, job.attempt
+         FROM repo CROSS JOIN project CROSS JOIN (VALUES ('legacy', 9), ('retryable', 2)) job(name, attempt)",
+    )
+    .execute(db.pool())
+    .await
+    .expect("seed historical jobs before attempts are capped");
+
+    MIGRATOR
+        .run_to(EXPAND_DISPATCH_FENCING, db.pool())
+        .await
+        .expect("backfill and add the dispatch fencing constraints");
+    let unvalidated: Vec<bool> = sqlx::query_scalar(CHECKS)
+        .fetch_all(db.pool())
+        .await
+        .expect("read dispatch fencing constraints after expansion");
+    assert_eq!(unvalidated, [false, false]);
+
+    migrate::run(db)
+        .await
+        .expect("validate constraints and build the exhausted jobs index");
+    let jobs: Vec<(String, String, i32, i32, bool)> = sqlx::query_as(
+        "SELECT package_name, state, attempt, max_attempts, badhosts = '{}'::jsonb
+         FROM build_jobs ORDER BY package_name",
+    )
+    .fetch_all(db.pool())
+    .await
+    .expect("read migrated jobs");
+    assert_eq!(
+        jobs,
+        [
+            (
+                String::from("legacy"),
+                String::from("scheduled"),
+                9,
+                9,
+                true
+            ),
+            (
+                String::from("retryable"),
+                String::from("scheduled"),
+                2,
+                5,
+                true
+            ),
+        ]
+    );
+    let validated: Vec<bool> = sqlx::query_scalar(CHECKS)
+        .fetch_all(db.pool())
+        .await
+        .expect("read dispatch fencing constraints after validation");
+    assert_eq!(validated, [true, true]);
+    let index_valid: bool = sqlx::query_scalar(
+        "SELECT indisvalid FROM pg_index WHERE indexrelid = 'build_jobs_exhausted_idx'::regclass",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("read exhausted jobs index status");
+    assert!(index_valid, "exhausted jobs index must be usable");
     fixture.close().await;
 }
 

@@ -3,8 +3,6 @@
 use std::future::Future;
 use std::time::Duration;
 
-use time::OffsetDateTime;
-
 use crate::lease::Claim;
 
 /// Claims, renews, and recovers leased work without holding a processing transaction.
@@ -13,6 +11,10 @@ pub trait DispatchQueue: Sync {
     type Item: Send + Sync;
     /// Filter used when claiming work.
     type Selector: Sync + ?Sized;
+    /// Backend-measured lease expiration and any accompanying renewal information.
+    type Renewal: Send + Sync;
+    /// Authority required to recover expired work, or `()` for an unfenced queue.
+    type ReapFence: Sync;
     /// Backend errors, including loss of the lease.
     type Error: std::error::Error + Send + Sync + 'static;
 
@@ -29,7 +31,7 @@ pub trait DispatchQueue: Sync {
         owner: &str,
     ) -> impl Future<Output = Result<Vec<Claim<Self::Item>>, Self::Error>> + Send;
 
-    /// Renews a live attempt and returns the new expiration as measured by the backend.
+    /// Renews a live attempt and reports its effective expiration as measured by the backend.
     ///
     /// # Errors
     ///
@@ -38,12 +40,16 @@ pub trait DispatchQueue: Sync {
         &self,
         claim: &Claim<Self::Item>,
         lease: Duration,
-    ) -> impl Future<Output = Result<OffsetDateTime, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<Self::Renewal, Self::Error>> + Send;
 
-    /// Recovers up to `limit` expired attempts and returns the number handled.
+    /// Recovers up to `limit` expired attempts under `fence` and returns the number handled.
     ///
     /// # Errors
     ///
-    /// Returns an error if the backend cannot recover expired work.
-    fn requeue_expired(&self, limit: u32) -> impl Future<Output = Result<u64, Self::Error>> + Send;
+    /// Returns an error if the fence is no longer valid or the backend cannot recover expired work.
+    fn requeue_expired(
+        &self,
+        fence: &Self::ReapFence,
+        limit: u32,
+    ) -> impl Future<Output = Result<u64, Self::Error>> + Send;
 }

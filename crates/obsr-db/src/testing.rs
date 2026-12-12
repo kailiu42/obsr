@@ -24,7 +24,7 @@ mod transitions;
 
 #[cfg(feature = "redis")]
 pub use crate::redis::testing::TestRedis;
-pub use lease::{expire_build_job_lease, expire_sign_task_lease};
+pub use lease::{expire_build_job_badhost, expire_build_job_lease, expire_sign_task_lease};
 #[cfg(feature = "redis")]
 pub use redis_tls::TestRedisTls;
 pub use session::terminate_advisory_lock_holder;

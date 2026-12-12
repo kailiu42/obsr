@@ -22,6 +22,31 @@ pub async fn expire_build_job_lease<'executor>(
     Ok(updated.rows_affected() != 0)
 }
 
+/// Backdates one worker's badhost penalty without changing other penalties or the job state.
+///
+/// Returns `false` if the job or the worker's penalty does not exist.
+///
+/// # Errors
+///
+/// Returns a database error if the update fails.
+pub async fn expire_build_job_badhost<'executor>(
+    executor: impl PgExecutor<'executor>,
+    id: JobId,
+    worker: &str,
+) -> Result<bool, sqlx::Error> {
+    let updated = sqlx::query!(
+        "UPDATE build_jobs
+         SET badhosts = jsonb_set(badhosts, ARRAY[$2::text],
+                                 to_jsonb(clock_timestamp() - interval '1 second'), false)
+         WHERE id = $1 AND badhosts ? $2::text",
+        id.get(),
+        worker,
+    )
+    .execute(executor)
+    .await?;
+    Ok(updated.rows_affected() != 0)
+}
+
 /// Backdates a test signing task's lease without changing its attempt or state.
 ///
 /// Returns `false` if the task does not exist or has no lease.

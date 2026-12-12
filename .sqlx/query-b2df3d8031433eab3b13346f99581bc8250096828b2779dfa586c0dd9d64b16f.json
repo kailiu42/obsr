@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT sign, arch, repo_shard_id, cancel_mode, committed_lease_id, manifest_digest,\n                   sha256(convert_to(jsonb_build_array($4::text, $5::jsonb)::text, 'UTF8')) AS \"digest!\"\n               FROM build_jobs WHERE id = $1 AND attempt = $2\n                   AND (lease_id = $3 OR committed_lease_id = $3)\n               FOR UPDATE",
+  "query": "SELECT sign, arch, repo_shard_id, cancel_mode, committed_lease_id, manifest_digest, max_attempts,\n                   sha256(convert_to(jsonb_build_array($4::text, $5::jsonb)::text, 'UTF8')) AS \"digest!\"\n               FROM build_jobs WHERE id = $1 AND attempt = $2\n                   AND (lease_id = $3 OR committed_lease_id = $3)\n               FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -71,6 +71,17 @@
       },
       {
         "ordinal": 6,
+        "name": "max_attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "max_attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
         "name": "digest!",
         "type_info": "Bytea",
         "origin": "Expression"
@@ -92,8 +103,9 @@
       true,
       true,
       true,
+      false,
       null
     ]
   },
-  "hash": "87bfcb4e549692582f7a1fada18591b4f3d3b25951b09c39f6b34c69eda0997b"
+  "hash": "b2df3d8031433eab3b13346f99581bc8250096828b2779dfa586c0dd9d64b16f"
 }

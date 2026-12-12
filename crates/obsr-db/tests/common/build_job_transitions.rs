@@ -127,7 +127,6 @@ async fn build_job_writers_record_every_transition_in_the_table() {
     }
     assert_eq!(
         fixture
-            .queue
             .requeue_expired(10)
             .await
             .expect("recover expired builds"),
@@ -277,7 +276,7 @@ async fn exercise_release_writes(fixture: &Fixture, trace: &mut Trace, source: B
         .renew(&claim, LIVE_LEASE * 2)
         .await
         .expect("renew live lease");
-    assert!(renewed > claim.lease_expires_at);
+    assert!(renewed.lease_expires_at > claim.lease_expires_at);
     trace.expect(&[]).await;
 
     let mut tx = fixture.begin().await;
@@ -526,7 +525,11 @@ fn assert_fenced<T: std::fmt::Debug>(
     );
 }
 
-fn assert_invalid(state: BuildJobState, operation: &str, result: Result<(), BuildError>) {
+fn assert_invalid(
+    state: BuildJobState,
+    operation: &str,
+    result: Result<impl std::fmt::Debug, BuildError>,
+) {
     assert!(
         matches!(result, Err(BuildError::InvalidTransition)),
         "{operation} in {state:?}: {result:?}"
@@ -585,7 +588,6 @@ async fn exercise_batch_writes(
 
     assert_eq!(
         fixture
-            .queue
             .requeue_expired(10)
             .await
             .expect("skip fresh leases and unleased jobs"),

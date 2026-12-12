@@ -1,0 +1,55 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH tied AS MATERIALIZED (\n                       SELECT id, repository_id, package_name, constraints, dispatch_score\n                       FROM build_jobs\n                       WHERE arch = $1 AND state = 'scheduled' AND dispatch_score = $2 AND id > $3\n                           AND attempt < max_attempts\n                           AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE\n                       ORDER BY id LIMIT $4 FOR UPDATE SKIP LOCKED\n                   ), lower AS (\n                       SELECT id, repository_id, package_name, constraints, dispatch_score\n                       FROM build_jobs\n                       WHERE arch = $1 AND state = 'scheduled' AND dispatch_score < $2\n                           AND attempt < max_attempts\n                           AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE\n                       ORDER BY dispatch_score DESC, id\n                       LIMIT ($4 - (SELECT count(*) FROM tied)) FOR UPDATE SKIP LOCKED\n                   )\n                   SELECT id AS \"id!\", repository_id AS \"repository_id!\",\n                       package_name AS \"package_name!\", constraints, dispatch_score AS \"dispatch_score!\"\n                   FROM tied\n                   UNION ALL SELECT id, repository_id, package_name, constraints, dispatch_score FROM lower\n                   ORDER BY \"dispatch_score!\" DESC, \"id!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "repository_id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "package_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "constraints",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "dispatch_score!",
+        "type_info": "Float8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Float8",
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "be21137687e12d3660c66765c4c67cb25fdea8ab6dfb7069ddaebb8ad55322fe"
+}

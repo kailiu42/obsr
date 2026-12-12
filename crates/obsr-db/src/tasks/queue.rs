@@ -365,6 +365,8 @@ impl PgTaskQueue {
 impl DispatchQueue for PgTaskQueue {
     type Item = Task;
     type Selector = str;
+    type Renewal = OffsetDateTime;
+    type ReapFence = ();
     type Error = TaskError;
 
     async fn claim(
@@ -385,7 +387,7 @@ impl DispatchQueue for PgTaskQueue {
         PgTaskQueue::renew(self, claim, lease).await
     }
 
-    async fn requeue_expired(&self, limit: u32) -> Result<u64, TaskError> {
+    async fn requeue_expired(&self, _: &(), limit: u32) -> Result<u64, TaskError> {
         PgTaskQueue::requeue_expired(self, limit).await
     }
 }

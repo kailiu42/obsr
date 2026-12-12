@@ -1,5 +1,6 @@
 //! Durable build jobs, worker lease fencing, and shard-local import claims.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use sqlx::postgres::PgTransaction;
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
-use super::{BuildError, SchedulerEpoch, Target, history};
+use super::{BuildError, ReaperEpoch, SchedulerEpoch, Target, history};
 use crate::dispatch::DispatchQueue;
 use crate::error::constraint;
 use crate::lease::{Attempt as QueueAttempt, Claim};
@@ -22,6 +23,9 @@ use crate::wakeup::{self, Topic};
 
 const MATCH_BATCH: i64 = 64;
 const MATCH_BUDGET: i64 = 4_096;
+
+/// Exclude a worker from this job for one day after accepting its bad-host result.
+pub const BADHOST_PENALTY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// State of a job in the scheduler, dispatcher, signing, or import pipeline.
 ///
@@ -159,6 +163,8 @@ pub struct JobLocation {
     pub job: JobAttempt,
     /// State when the job was read.
     pub state: BuildJobState,
+    /// Effective cancellation mode, including requests missed by the dispatcher.
+    pub cancel_mode: Option<CancelMode>,
     /// Destination repository and architecture.
     pub target: Target,
     /// Source package, with its flavor if applicable.
@@ -228,6 +234,25 @@ pub enum CancelMode {
 }
 
 impl CancelMode {
+    /// Merges requests without restoring an earlier result's import eligibility.
+    #[must_use]
+    pub const fn stronger(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Discard, _) | (_, Self::Discard) => Self::Discard,
+            (Self::Kill, _) | (_, Self::Kill) => Self::Kill,
+            _ => Self::BadHost,
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, BuildError> {
+        match value {
+            "kill" => Ok(Self::Kill),
+            "discard" => Ok(Self::Discard),
+            "badhost" => Ok(Self::BadHost),
+            _ => Err(BuildError::InvalidInput),
+        }
+    }
+
     const fn as_str(self) -> &'static str {
         match self {
             Self::Kill => "kill",
@@ -235,6 +260,39 @@ impl CancelMode {
             Self::BadHost => "badhost",
         }
     }
+}
+
+/// Effect of cancelling a specific attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CancelOutcome {
+    /// The unleased job was cancelled immediately.
+    Cancelled,
+    /// The worker still holds the lease.
+    Requested {
+        /// Strongest request for this attempt.
+        mode: CancelMode,
+        /// Whether the request changed and a notification was queued.
+        changed: bool,
+    },
+}
+
+/// Lease deadline and any cancellation the dispatcher must forward to the worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildRenewal {
+    /// Database deadline, unchanged during cancellation.
+    pub lease_expires_at: OffsetDateTime,
+    /// Pending request, even if its notification was lost.
+    pub cancel: Option<CancelMode>,
+}
+
+/// An expired attempt recovered by the dispatcher leader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reaped {
+    /// The attempt whose lease expired.
+    pub job: JobAttempt,
+    /// Scheduled for retry or cancelled.
+    pub state: BuildJobState,
 }
 
 /// A verified staging entry in a committed build result.
@@ -307,6 +365,15 @@ pub trait BuildJobRepository: Sync {
         id: JobId,
     ) -> impl Future<Output = Result<Option<JobLocation>, BuildError>> + Send;
 
+    /// Lists scheduled attempts that the scheduler must settle with `mark_failed`.
+    /// Poll even when no `exhausted` notification arrives.
+    fn exhausted(
+        &self,
+        connection: &mut PgConnection,
+        arch: &Arch,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<JobAttempt>, BuildError>> + Send;
+
     /// Finds the highest-ID attempt for the package awaiting signing or import.
     ///
     /// The job may settle after this read. If its staged log disappears, retry
@@ -345,7 +412,7 @@ pub trait BuildJobRepository: Sync {
         epoch: &SchedulerEpoch,
         job: JobAttempt,
         mode: CancelMode,
-    ) -> impl Future<Output = Result<(), BuildError>> + Send;
+    ) -> impl Future<Output = Result<CancelOutcome, BuildError>> + Send;
 
     /// Transitions a live dispatched attempt to building.
     fn mark_started(
@@ -355,6 +422,7 @@ pub trait BuildJobRepository: Sync {
     ) -> impl Future<Output = Result<(), BuildError>> + Send;
 
     /// Replaces the lease generation and session on a live attempt; the worker is unchanged.
+    /// Pending cancellation fences handover: forward the mode from `locate` instead.
     fn hand_over(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -363,13 +431,14 @@ pub trait BuildJobRepository: Sync {
         duration: Duration,
     ) -> impl Future<Output = Result<HandedOver, BuildError>> + Send;
 
-    /// Extends a live assignment without changing its lease ID.
+    /// Extends a live assignment unless cancellation is pending. Forward the returned
+    /// request; the worker has only the remaining lease to submit permitted logs.
     fn renew(
         &self,
         tx: &mut PgTransaction<'_>,
         lease: JobLease,
         duration: Duration,
-    ) -> impl Future<Output = Result<OffsetDateTime, BuildError>> + Send;
+    ) -> impl Future<Output = Result<BuildRenewal, BuildError>> + Send;
 
     /// Accepts a result or recognizes an identical retry of the same fenced submission.
     fn commit_result(
@@ -434,7 +503,7 @@ impl BuildJobRepository for PgBuildJobs {
     ) -> Result<Option<JobLocation>, BuildError> {
         let row = sqlx::query!(
             "SELECT attempt, state, repository_id, arch, package_name, repo_shard_id,
-                    committed_lease_id
+                    committed_lease_id, cancel_mode
              FROM build_jobs WHERE id = $1",
             id.get(),
         )
@@ -444,6 +513,11 @@ impl BuildJobRepository for PgBuildJobs {
             Ok(JobLocation {
                 job: from_db_attempt(id.get(), row.attempt)?,
                 state: BuildJobState::parse(&row.state)?,
+                cancel_mode: row
+                    .cancel_mode
+                    .as_deref()
+                    .map(CancelMode::parse)
+                    .transpose()?,
                 target: Target {
                     repository_id: row.repository_id,
                     arch: row.arch.try_into()?,
@@ -454,6 +528,26 @@ impl BuildJobRepository for PgBuildJobs {
             })
         })
         .transpose()
+    }
+
+    async fn exhausted(
+        &self,
+        connection: &mut PgConnection,
+        arch: &Arch,
+        limit: u32,
+    ) -> Result<Vec<JobAttempt>, BuildError> {
+        sqlx::query!(
+            "SELECT id, attempt FROM build_jobs
+             WHERE arch = $1 AND state = 'scheduled' AND attempt >= max_attempts
+             ORDER BY id LIMIT $2",
+            arch.as_str(),
+            i64::from(limit),
+        )
+        .fetch_all(connection)
+        .await?
+        .into_iter()
+        .map(|row| from_db_attempt(row.id, row.attempt))
+        .collect()
     }
 
     async fn committed_for_package(
@@ -512,7 +606,7 @@ impl BuildJobRepository for PgBuildJobs {
         .await
         .map_err(job_write)?
         .ok_or(BuildError::InvalidInput)?;
-        notify_job(tx, job.target.arch.as_str()).await?;
+        notify_job(tx, job.target.arch.as_str(), false).await?;
         Ok(JobId::new(id))
     }
 
@@ -564,11 +658,12 @@ impl BuildJobRepository for PgBuildJobs {
         epoch: &SchedulerEpoch,
         job: JobAttempt,
         mode: CancelMode,
-    ) -> Result<(), BuildError> {
+    ) -> Result<CancelOutcome, BuildError> {
         epoch.fence(tx, &epoch.arch).await?;
         let (id, attempt) = job.db()?;
-        let state = sqlx::query_scalar!(
-            "SELECT state FROM build_jobs WHERE id = $1 AND attempt = $2 AND arch = $3 FOR UPDATE",
+        let row = sqlx::query!(
+            "SELECT state, cancel_mode FROM build_jobs
+             WHERE id = $1 AND attempt = $2 AND arch = $3 FOR UPDATE",
             id,
             attempt,
             epoch.arch.as_str(),
@@ -576,9 +671,18 @@ impl BuildJobRepository for PgBuildJobs {
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(BuildError::Fenced)?;
-        let state = BuildJobState::parse(&state)?;
+        let state = BuildJobState::parse(&row.state)?;
         match state {
             BuildJobState::Dispatched | BuildJobState::Building => {
+                if let Some(current) = row.cancel_mode.as_deref() {
+                    let current = CancelMode::parse(current)?;
+                    if current.stronger(mode) == current {
+                        return Ok(CancelOutcome::Requested {
+                            mode: current,
+                            changed: false,
+                        });
+                    }
+                }
                 sqlx::query!(
                     "UPDATE build_jobs SET cancel_mode = $2,
                          cancel_requested_at = coalesce(cancel_requested_at, clock_timestamp()),
@@ -591,6 +695,10 @@ impl BuildJobRepository for PgBuildJobs {
                 .await
                 .map_err(job_write)?;
                 wakeup::notify(tx, Topic::Dispatch, &format!("cancel:{id}")).await?;
+                Ok(CancelOutcome::Requested {
+                    mode,
+                    changed: true,
+                })
             }
             BuildJobState::Scheduled | BuildJobState::Signing | BuildJobState::Finished => {
                 sqlx::query!(
@@ -615,10 +723,10 @@ impl BuildJobRepository for PgBuildJobs {
                     .execute(&mut **tx)
                     .await?;
                 }
+                Ok(CancelOutcome::Cancelled)
             }
-            _ => return Err(BuildError::InvalidTransition),
+            _ => Err(BuildError::InvalidTransition),
         }
-        Ok(())
     }
 
     async fn mark_started(
@@ -659,7 +767,7 @@ impl BuildJobRepository for PgBuildJobs {
             r#"UPDATE build_jobs SET lease_id = nextval('build_job_lease_seq'), session_id = $2,
                    lease_expires_at = clock_timestamp() + $3::bigint * interval '1 microsecond',
                    updated_at = clock_timestamp()
-               WHERE id = $1 AND lease_expires_at > clock_timestamp()
+               WHERE id = $1 AND cancel_mode IS NULL AND lease_expires_at > clock_timestamp()
                RETURNING lease_id AS "lease_id!", lease_expires_at AS "lease_expires_at!""#,
             id,
             session_id,
@@ -683,23 +791,43 @@ impl BuildJobRepository for PgBuildJobs {
         tx: &mut PgTransaction<'_>,
         lease: JobLease,
         duration: Duration,
-    ) -> Result<OffsetDateTime, BuildError> {
+    ) -> Result<BuildRenewal, BuildError> {
         let (id, attempt, lease_id) = lease.db()?;
         let micros = lease_micros(duration)?;
-        lock_live(tx, id, attempt, lease_id).await?;
-        sqlx::query_scalar!(
-            r#"UPDATE build_jobs SET lease_expires_at = greatest(lease_expires_at,
-                   clock_timestamp() + $2::bigint * interval '1 microsecond'),
-                   updated_at = clock_timestamp()
-               WHERE id = $1 AND lease_expires_at > clock_timestamp()
-               RETURNING lease_expires_at AS "lease_expires_at!""#,
+        let row = sqlx::query!(
+            r#"WITH locked AS MATERIALIZED (
+                   SELECT id, lease_expires_at, cancel_mode FROM build_jobs
+                   WHERE id = $1 AND attempt = $2 AND lease_id = $3
+                       AND state IN ('dispatched', 'building') FOR UPDATE
+               ), extended AS (
+                   UPDATE build_jobs j SET lease_expires_at = greatest(l.lease_expires_at,
+                       clock_timestamp() + $4::bigint * interval '1 microsecond'),
+                       updated_at = clock_timestamp()
+                   FROM locked l WHERE j.id = l.id AND l.cancel_mode IS NULL
+                       AND l.lease_expires_at > clock_timestamp()
+                   RETURNING j.lease_expires_at
+               )
+               SELECT lease_expires_at AS "lease_expires_at!", NULL::text AS "cancel_mode?"
+               FROM extended UNION ALL
+               SELECT lease_expires_at, cancel_mode FROM locked
+               WHERE cancel_mode IS NOT NULL AND lease_expires_at > clock_timestamp()"#,
             id,
+            attempt,
+            lease_id,
             micros,
         )
         .fetch_optional(&mut **tx)
         .await
         .map_err(job_write)?
-        .ok_or(BuildError::Fenced)
+        .ok_or(BuildError::Fenced)?;
+        Ok(BuildRenewal {
+            lease_expires_at: row.lease_expires_at,
+            cancel: row
+                .cancel_mode
+                .as_deref()
+                .map(CancelMode::parse)
+                .transpose()?,
+        })
     }
 
     async fn commit_result(
@@ -728,7 +856,7 @@ impl BuildJobRepository for PgBuildJobs {
         }
         let manifest = serde_json::to_value(&ordered)?;
         let row = sqlx::query!(
-            r#"SELECT sign, arch, repo_shard_id, cancel_mode, committed_lease_id, manifest_digest,
+            r#"SELECT sign, arch, repo_shard_id, cancel_mode, committed_lease_id, manifest_digest, max_attempts,
                    sha256(convert_to(jsonb_build_array($4::text, $5::jsonb)::text, 'UTF8')) AS "digest!"
                FROM build_jobs WHERE id = $1 AND attempt = $2
                    AND (lease_id = $3 OR committed_lease_id = $3)
@@ -774,6 +902,9 @@ impl BuildJobRepository for PgBuildJobs {
              )
              UPDATE build_jobs j SET state = $4, result = $5, manifest = $6, manifest_digest = $7,
                  committed_lease_id = $3, committed_at = live.checked_at,
+                 badhosts = CASE WHEN $4 = 'scheduled' THEN j.badhosts || jsonb_build_object(
+                     j.worker_id, live.checked_at + $8::bigint * interval '1 microsecond')
+                     ELSE j.badhosts END,
                  finished_at = CASE WHEN $4 <> 'scheduled' THEN live.checked_at END,
                  updated_at = live.checked_at, lease_id = NULL, session_id = NULL,
                  lease_expires_at = NULL, cancel_requested_at = NULL, cancel_mode = NULL
@@ -786,13 +917,14 @@ impl BuildJobRepository for PgBuildJobs {
             result,
             manifest,
             row.digest,
+            lease_micros(BADHOST_PENALTY)?,
         )
         .execute(&mut **tx)
         .await
         .map_err(job_write)?;
         fence_updated(updated.rows_affected())?;
         match state {
-            "scheduled" => notify_job(tx, &row.arch).await?,
+            "scheduled" => notify_job(tx, &row.arch, attempt >= row.max_attempts).await?,
             "signing" => notify_shard(tx, "sign", row.repo_shard_id).await?,
             _ => notify_shard(tx, "import", row.repo_shard_id).await?,
         }
@@ -808,7 +940,7 @@ impl BuildJobRepository for PgBuildJobs {
                  finished_at = CASE WHEN cancel_requested_at IS NOT NULL THEN clock_timestamp() END,
                  updated_at = clock_timestamp(), lease_id = NULL, lease_expires_at = NULL, session_id = NULL
              WHERE id = $1 AND lease_expires_at > clock_timestamp()
-             RETURNING state, arch",
+             RETURNING state, arch, max_attempts",
             id,
         )
         .fetch_optional(&mut **tx)
@@ -816,7 +948,7 @@ impl BuildJobRepository for PgBuildJobs {
         .map_err(job_write)?
         .ok_or(BuildError::Fenced)?;
         if row.state == "scheduled" {
-            notify_job(tx, &row.arch).await?;
+            notify_job(tx, &row.arch, attempt >= row.max_attempts).await?;
         }
         Ok(())
     }
@@ -1063,11 +1195,15 @@ impl PgBuildJobQueue {
                        SELECT id, repository_id, package_name, constraints, dispatch_score
                        FROM build_jobs
                        WHERE arch = $1 AND state = 'scheduled' AND dispatch_score = $2 AND id > $3
+                           AND attempt < max_attempts
+                           AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE
                        ORDER BY id LIMIT $4 FOR UPDATE SKIP LOCKED
                    ), lower AS (
                        SELECT id, repository_id, package_name, constraints, dispatch_score
                        FROM build_jobs
                        WHERE arch = $1 AND state = 'scheduled' AND dispatch_score < $2
+                           AND attempt < max_attempts
+                           AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE
                        ORDER BY dispatch_score DESC, id
                        LIMIT ($4 - (SELECT count(*) FROM tied)) FOR UPDATE SKIP LOCKED
                    )
@@ -1080,6 +1216,7 @@ impl PgBuildJobQueue {
                 cursor_score,
                 cursor_id,
                 page_size,
+                worker,
             )
             .fetch_all(&mut *tx)
             .await?;
@@ -1119,6 +1256,8 @@ impl PgBuildJobQueue {
 
 impl DispatchQueue for PgBuildJobQueue {
     type Item = BuildAssignment;
+    type Renewal = BuildRenewal;
+    type ReapFence = ReaperEpoch;
     type Selector = BuildJobSelector;
     type Error = BuildError;
 
@@ -1143,41 +1282,98 @@ impl DispatchQueue for PgBuildJobQueue {
         &self,
         claim: &Claim<BuildAssignment>,
         lease: Duration,
-    ) -> Result<OffsetDateTime, BuildError> {
+    ) -> Result<BuildRenewal, BuildError> {
         let mut tx = self.db.pool().begin().await?;
-        let expires_at = PgBuildJobs.renew(&mut tx, claim.item.lease, lease).await?;
+        let renewal = PgBuildJobs.renew(&mut tx, claim.item.lease, lease).await?;
         tx.commit().await?;
-        Ok(expires_at)
+        Ok(renewal)
     }
 
-    async fn requeue_expired(&self, limit: u32) -> Result<u64, BuildError> {
+    async fn requeue_expired(&self, fence: &ReaperEpoch, limit: u32) -> Result<u64, BuildError> {
+        self.recover(fence, Recovery::Batch(limit)).await
+    }
+}
+
+enum Recovery<'a> {
+    Batch(u32),
+    Targeted(&'a [JobLease], &'a mut Vec<Reaped>),
+}
+
+impl PgBuildJobQueue {
+    /// Recovers only listed expired leases. Busy rows and replaced tokens are skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Fenced` for stale leadership or malformed tokens, or a database error.
+    pub async fn reap(
+        &self,
+        fence: &ReaperEpoch,
+        leases: &[JobLease],
+    ) -> Result<Vec<Reaped>, BuildError> {
+        let mut recovered = Vec::new();
+        self.recover(fence, Recovery::Targeted(leases, &mut recovered))
+            .await?;
+        Ok(recovered)
+    }
+
+    async fn recover(&self, fence: &ReaperEpoch, mode: Recovery<'_>) -> Result<u64, BuildError> {
+        let (limit, leases, mut output) = match mode {
+            Recovery::Batch(limit) => (Some(i64::from(limit)), &[][..], None),
+            Recovery::Targeted(leases, output) => (None, leases, Some(output)),
+        };
+        let mut ids = Vec::with_capacity(leases.len());
+        let mut attempts = Vec::with_capacity(leases.len());
+        let mut generations = Vec::with_capacity(leases.len());
+        for token in leases {
+            let (id, attempt, generation) = token.db()?;
+            ids.push(id);
+            attempts.push(attempt);
+            generations.push(generation);
+        }
         let mut tx = self.db.pool().begin().await?;
+        fence.fence(&mut tx).await?;
         let rows = sqlx::query!(
-            r#"WITH expired AS (
-                   SELECT id FROM build_jobs WHERE state IN ('dispatched', 'building')
-                       AND lease_expires_at <= now()
+            r#"WITH expired AS MATERIALIZED (
+                   SELECT id, lease_expires_at FROM build_jobs
+                   WHERE state IN ('dispatched', 'building')
+                       AND lease_expires_at <= clock_timestamp()
+                       AND ($1::bigint IS NOT NULL OR (id, attempt, lease_id) IN (
+                           SELECT * FROM unnest($2::bigint[], $3::integer[], $4::bigint[])
+                       ))
                    ORDER BY lease_expires_at, id LIMIT $1 FOR UPDATE SKIP LOCKED
-               ), recovered AS (
-                   UPDATE build_jobs j SET lease_id = NULL, lease_expires_at = NULL, session_id = NULL,
-                       state = CASE WHEN cancel_requested_at IS NULL THEN 'scheduled' ELSE 'cancelled' END,
-                       finished_at = CASE WHEN cancel_requested_at IS NOT NULL THEN clock_timestamp() END,
-                       updated_at = clock_timestamp()
-                   FROM expired WHERE j.id = expired.id
-                   RETURNING j.arch, j.state
                )
-               SELECT count(*) AS "count!",
-                   ARRAY(SELECT DISTINCT arch FROM recovered WHERE state = 'scheduled') AS "arches!"
-               FROM recovered"#,
-            i64::from(limit),
+               UPDATE build_jobs j SET lease_id = NULL, lease_expires_at = NULL, session_id = NULL,
+                   state = CASE WHEN cancel_requested_at IS NULL THEN 'scheduled' ELSE 'cancelled' END,
+                   finished_at = CASE WHEN cancel_requested_at IS NOT NULL THEN clock_timestamp() END,
+                   updated_at = clock_timestamp()
+               FROM expired WHERE j.id = expired.id AND expired.lease_expires_at <= clock_timestamp()
+               RETURNING j.id, j.attempt, j.arch, j.state, j.max_attempts"#,
+            limit,
+            &ids,
+            &attempts,
+            &generations,
         )
-        .fetch_one(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(job_write)?;
-        for arch in rows.arches {
-            notify_job(&mut tx, &arch).await?;
+        let mut hints = HashSet::new();
+        for row in &rows {
+            let state = BuildJobState::parse(&row.state)?;
+            if state == BuildJobState::Scheduled {
+                hints.insert((&row.arch, row.attempt >= row.max_attempts));
+            }
+            if let Some(output) = &mut output {
+                output.push(Reaped {
+                    job: from_db_attempt(row.id, row.attempt)?,
+                    state,
+                });
+            }
+        }
+        for (arch, exhausted) in hints {
+            notify_job(&mut tx, arch, exhausted).await?;
         }
         tx.commit().await?;
-        Ok(rows.count.cast_unsigned())
+        Ok(rows.len() as u64)
     }
 }
 
@@ -1192,6 +1388,8 @@ async fn assign(
     let rows = sqlx::query!(
         r#"WITH picked AS (
                SELECT id FROM build_jobs WHERE arch = $1 AND state = 'scheduled'
+                   AND attempt < max_attempts
+                   AND ((badhosts ->> $4::text)::timestamptz > clock_timestamp()) IS NOT TRUE
                    AND ($6::bigint[] IS NULL OR id = ANY($6))
                ORDER BY dispatch_score DESC, id LIMIT $2 FOR UPDATE SKIP LOCKED
            ), assigned AS (
@@ -1260,8 +1458,13 @@ async fn lock_live(
     BuildJobState::parse(&state)
 }
 
-async fn notify_job(tx: &mut PgTransaction<'_>, arch: &str) -> Result<(), BuildError> {
-    wakeup::notify(tx, Topic::Dispatch, &format!("job:{arch}")).await?;
+async fn notify_job(
+    tx: &mut PgTransaction<'_>,
+    arch: &str,
+    exhausted: bool,
+) -> Result<(), BuildError> {
+    let route = if exhausted { "exhausted" } else { "job" };
+    wakeup::notify(tx, Topic::Dispatch, &format!("{route}:{arch}")).await?;
     Ok(())
 }
 
@@ -1311,11 +1514,33 @@ fn fence_updated(rows: u64) -> Result<(), BuildError> {
 
 fn job_write(error: sqlx::Error) -> BuildError {
     match constraint(&error) {
-        Some("build_jobs_transition") => BuildError::InvalidTransition,
-        Some("build_jobs_runnable_key") => BuildError::Conflict,
-        Some("build_jobs_arch_fkey" | "build_jobs_bcnt_check" | "build_jobs_score_check") => {
-            BuildError::InvalidInput
+        Some("build_jobs_transition" | "build_jobs_cancel_monotonic") => {
+            BuildError::InvalidTransition
         }
+        Some("build_jobs_runnable_key") => BuildError::Conflict,
+        Some(
+            "build_jobs_arch_fkey"
+            | "build_jobs_bcnt_check"
+            | "build_jobs_score_check"
+            | "build_jobs_attempt_limit_check"
+            | "build_jobs_badhosts_check",
+        ) => BuildError::InvalidInput,
         _ => error.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CancelMode::{BadHost, Discard, Kill};
+
+    #[test]
+    fn cancellation_cannot_restore_an_earlier_result() {
+        for mode in [BadHost, Kill, Discard] {
+            assert_eq!(mode.stronger(Discard), Discard);
+            assert_eq!(Discard.stronger(mode), Discard);
+            assert_eq!(mode.stronger(mode), mode);
+        }
+        assert_eq!(Kill.stronger(BadHost), Kill);
+        assert_eq!(BadHost.stronger(Kill), Kill);
     }
 }
