@@ -8,6 +8,7 @@
 pub mod deps;
 pub mod expand;
 pub mod expr;
+pub mod findfile;
 pub mod macros;
 mod perl;
 pub mod preprocess;

@@ -261,7 +261,7 @@ pub(super) fn package_dir(package: &PackageName) -> Result<VolumePath, ApiError>
     SOURCE_ROOT.join(package.as_str()).map_err(store_error)
 }
 
-pub(super) fn blob_path(
+pub(crate) fn blob_path(
     package: &PackageName,
     md5: &Md5,
     name: &FileName,
@@ -291,7 +291,7 @@ fn expected_digest(headers: &HeaderMap) -> Result<Option<[u8; 32]>, ApiError> {
     decode_repr_digest(value).map(Some).map_err(|_| invalid())
 }
 
-pub(super) fn lower_hex(bytes: &[u8]) -> String {
+pub(crate) fn lower_hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut hex = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

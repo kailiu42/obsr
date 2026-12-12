@@ -1,0 +1,4 @@
+{
+  "package": "padded",
+  "commits": [{ "files": { "padded.spec": "padded.spec" } }]
+}

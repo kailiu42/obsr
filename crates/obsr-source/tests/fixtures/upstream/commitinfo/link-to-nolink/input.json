@@ -1,0 +1,13 @@
+{
+  "package": "downstream",
+  "setup": [
+    {
+      "package": "linktarget",
+      "commits": [{ "files": { "linktarget.spec": "linktarget.spec" } }]
+    }
+  ],
+  "commits": [
+    { "files": { "_link": "_link" }, "expanded_vrev": "10" },
+    { "files": { "downstream.spec": "downstream.spec" } }
+  ]
+}

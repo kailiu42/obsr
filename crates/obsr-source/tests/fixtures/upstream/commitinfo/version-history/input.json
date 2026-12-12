@@ -1,0 +1,9 @@
+{
+  "package": "history",
+  "commits": [
+    { "files": { "history.spec": "history-v1.spec" } },
+    { "files": { "history.spec": "history-v1.spec", "README": "README" } },
+    { "files": { "history.spec": "history-v2.spec" } },
+    { "files": { "history.spec": "history-v1.spec" } }
+  ]
+}

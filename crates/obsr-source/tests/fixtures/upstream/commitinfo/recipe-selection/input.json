@@ -1,0 +1,15 @@
+{
+  "package": "selector",
+  "commits": [
+    { "files": { "selector.spec": "exact.spec", "selector-a.spec": "fallback-a.spec" } },
+    { "files": { "Selector-A.spec": "fallback-a.spec", "selector-z.spec": "fallback-z.spec" } },
+    { "files": { "aaa.spec": "fallback-a.spec", "zzz.spec": "fallback-z.spec" } },
+    {
+      "files": {
+        "_service": "_service",
+        "_service:generate:selector.spec": "generated.spec",
+        "selector-a.spec": "fallback-a.spec"
+      }
+    }
+  ]
+}

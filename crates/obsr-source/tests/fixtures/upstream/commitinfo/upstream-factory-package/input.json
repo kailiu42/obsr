@@ -1,0 +1,6 @@
+{
+  "package": "factory_package",
+  "commits": [
+    { "files": { "factory_package.spec": "factory_package.spec" } }
+  ]
+}

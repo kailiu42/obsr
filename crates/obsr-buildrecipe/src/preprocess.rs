@@ -16,7 +16,7 @@ mod verification;
 
 const MAX_INCLUDES: usize = 10;
 const MAX_INCLUDED_BYTES: usize = 4 * expr::MAX_BYTES;
-const MAX_SPEC_BYTES: usize = 16 * expr::MAX_BYTES;
+pub(crate) const MAX_SPEC_BYTES: usize = 16 * expr::MAX_BYTES;
 const MAX_SPEC_LINES: usize = 1024 * 1024;
 const MAX_SPEC_TOKENS: usize = 1024 * 1024;
 const MAX_SPEC_EXPANSION_BYTES: usize = 64 * expr::MAX_BYTES;

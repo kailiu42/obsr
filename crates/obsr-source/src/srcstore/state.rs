@@ -14,6 +14,8 @@ use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::{BlobInfo, ShardDescription, ShardEndpoint, ShardKind};
 use sqlx::PgConnection;
 
+use crate::commitinfo::{GatedRecipes, RecipeBackend};
+
 const MAX_CACHED_TREES: usize = 64;
 const MAX_CACHED_TREE_ENTRIES: usize = 256;
 // The model allows variable-length file names independently of the volume layout.
@@ -33,7 +35,7 @@ pub enum InvalidSourceShard {
 
 /// State shared between the service and worker routes on one source shard.
 #[derive(Clone)]
-pub struct SrcstoreState(Arc<Inner>);
+pub struct SrcstoreState(Arc<Inner>, Arc<dyn RecipeBackend>);
 
 struct Inner {
     volume: Volume,
@@ -71,21 +73,35 @@ impl SrcstoreState {
         if !path.starts_with('/') || path.contains(['{', '}']) {
             return Err(InvalidSourceShard::ExternalPath);
         }
-        Ok(Self(Arc::new(Inner {
-            volume,
-            shard: ShardDescription {
-                kind: ShardKind::Source,
-                id: endpoint.id,
-                name: endpoint.name.clone(),
-            },
-            external_prefix: path.strip_suffix('/').unwrap_or(path).to_owned(),
-            db,
-            auth,
-            trees: Mutex::default(),
-        })))
+        Ok(Self(
+            Arc::new(Inner {
+                volume,
+                shard: ShardDescription {
+                    kind: ShardKind::Source,
+                    id: endpoint.id,
+                    name: endpoint.name.clone(),
+                },
+                external_prefix: path.strip_suffix('/').unwrap_or(path).to_owned(),
+                db,
+                auth,
+                trees: Mutex::default(),
+            }),
+            Arc::new(GatedRecipes),
+        ))
     }
 
-    pub(super) fn volume(&self) -> &Volume {
+    /// Uses the real spec parser independently of its production rollout gate.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn with_ungated_spec_recipes(self) -> Self {
+        Self(self.0, Arc::new(crate::commitinfo::UngatedSpec))
+    }
+
+    pub(crate) fn recipes(&self) -> &Arc<dyn RecipeBackend> {
+        &self.1
+    }
+
+    pub(crate) fn volume(&self) -> &Volume {
         &self.0.volume
     }
 
