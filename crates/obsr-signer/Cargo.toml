@@ -7,5 +7,32 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
+hex.workspace = true
+moka.workspace = true
+obsr-config.workspace = true
+obsr-db.workspace = true
+obsr-model.workspace = true
+obsr-storage-client = { workspace = true, features = ["server", "sign"] }
+pgp.workspace = true
+rsa.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tokio-stream = { workspace = true, features = ["net"] }
+tonic = { workspace = true, features = ["router", "server"] }
+tower.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+obsr-db = { workspace = true, features = ["testing"] }
+proptest.workspace = true
+rand.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true
