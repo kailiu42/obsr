@@ -9,8 +9,7 @@ use std::{
 use obsr_config::{
     Component, ConfigError, EnvSource, FileSource, LoadOptions, SecretFiles, check,
     components::{
-        AdminConfig, ApiConfig, DispatcherConfig, DispatcherSettings, KeyBackend, SignerConfig,
-        SrcstoreConfig,
+        AdminConfig, ApiConfig, DispatcherConfig, DispatcherSettings, SignerConfig, SrcstoreConfig,
     },
     load,
     sections::{DatabaseSslMode, DomainMode, LogFormat},
@@ -1050,12 +1049,20 @@ signer:
         "OBSR__SIGNER__KEY_BACKEND__KEK".to_owned(),
         "test-envelope-key".to_owned(),
     )]);
-    let config_from_env =
-        load::<SignerConfig>(&options).expect("environment KEK overrides its file");
-    let KeyBackend::Envelope { kek } = config_from_env.signer.key_backend else {
-        panic!("expected the envelope key backend");
-    };
-    assert_eq!(kek.expose(), "test-envelope-key");
+    let load_error = load::<SignerConfig>(&options).expect_err("direct KEK env override");
+    options.secret_files = SecretFiles::PathOnly;
+    let check_error =
+        check(Component::Signer, &options).expect_err("direct KEK in path-only check");
+    for error in [load_error, check_error] {
+        let issue = &error.issues()[0];
+        assert_eq!(issue.path(), "signer.key_backend.kek");
+        assert_eq!(
+            issue.reason(),
+            "this secret must be read from a file; direct values are not accepted"
+        );
+        assert!(!error.to_string().contains("test-envelope-key"));
+        assert!(!format!("{error:?}").contains("test-envelope-key"));
+    }
 
     for backend in [
         "{kek_file: /run/secrets/obsr/signer-kek}",

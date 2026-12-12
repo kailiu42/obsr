@@ -4,8 +4,8 @@ mod keys;
 mod tasks;
 
 pub use keys::{
-    NewSigningKey, PgSigningKeys, PublicSigningKey, SigningKeyError, SigningKeyRepository,
-    WrappedSecret,
+    GlobalKeyInstall, NewSigningKey, PgSigningKeys, PublicSigningKey, SigningKeyError,
+    SigningKeyRepository, WrappedSecret,
 };
 pub use tasks::{
     PgSignTaskQueue, SignCompletion, SignOutcome, SignTask, SignTaskError, SignTaskState,

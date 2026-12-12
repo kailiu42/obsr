@@ -1,8 +1,10 @@
 use std::fmt;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use rustix::fs::{Mode, OFlags};
 use schemars::JsonSchema;
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer};
@@ -10,6 +12,7 @@ use serde::{Deserialize, Deserializer};
 use crate::loader::SecretFiles;
 
 pub(crate) const NEWTYPE_NAME: &str = "obsr-config::Secret";
+pub(crate) const PRIVATE_FILE_NEWTYPE_NAME: &str = "obsr-config::PrivateFileSecret";
 
 /// Sensitive text whose debug and display representations never reveal its value.
 #[derive(JsonSchema)]
@@ -36,52 +39,98 @@ impl fmt::Display for Secret {
 }
 
 impl<'de> Deserialize<'de> for Secret {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct SecretVisitor;
-
-        impl<'de> Visitor<'de> for SecretVisitor {
-            type Value = Secret;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("secret text")
-            }
-
-            fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                String::deserialize(deserializer).map(Secret)
-            }
-        }
-
-        deserializer.deserialize_newtype_struct(NEWTYPE_NAME, SecretVisitor)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_newtype_struct(NEWTYPE_NAME, SecretVisitor(Secret))
     }
 }
 
-pub(crate) fn read_file(path: &str, mode: SecretFiles) -> Result<String, &'static str> {
+/// Sensitive text loaded from a file that grants no permissions to other users.
+///
+/// [`crate::load`] enforces the file requirement and permissions. Debug and
+/// display representations never reveal the value.
+#[derive(JsonSchema)]
+#[schemars(transparent)]
+pub struct PrivateFileSecret(#[schemars(with = "String")] Secret);
+
+impl PrivateFileSecret {
+    /// Returns the secret text. Treat the result as confidential.
+    pub fn expose(&self) -> &str {
+        self.0.expose()
+    }
+}
+
+impl fmt::Debug for PrivateFileSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl fmt::Display for PrivateFileSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl<'de> Deserialize<'de> for PrivateFileSecret {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_newtype_struct(
+            PRIVATE_FILE_NEWTYPE_NAME,
+            SecretVisitor(|value| PrivateFileSecret(Secret(value))),
+        )
+    }
+}
+
+struct SecretVisitor<T>(fn(String) -> T);
+
+impl<'de, T> Visitor<'de> for SecretVisitor<T> {
+    type Value = T;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("secret text")
+    }
+
+    fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(self.0)
+    }
+}
+
+pub(crate) fn read_file(
+    path: &str,
+    mode: SecretFiles,
+) -> Result<(String, Option<u32>), &'static str> {
     if path.is_empty() || path.contains('\0') {
         return Err("expected a nonempty secret file path without NUL bytes");
     }
     if mode == SecretFiles::PathOnly {
         // Only the validation entry point can reach this branch; it drops the config.
-        return Ok(String::new());
+        return Ok((String::new(), None));
     }
 
-    let path = Path::new(path);
-    if !fs::metadata(path).map_err(read_error)?.is_file() {
+    // Follow projected-secret symlinks once. A nonblocking open lets us reject
+    // a FIFO without waiting for a writer.
+    let fd = rustix::fs::open(
+        Path::new(path),
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
+        Mode::empty(),
+    )
+    .map_err(|error| read_error(error.into()))?;
+    let mut file = File::from(fd);
+    let metadata = file.metadata().map_err(read_error)?;
+    if !metadata.is_file() {
         return Err("secret file is not a regular file");
     }
-    let mut value = fs::read_to_string(path).map_err(read_error)?;
+    let mut value = String::new();
+    file.read_to_string(&mut value).map_err(read_error)?;
     if let Some(line) = value.strip_suffix('\n') {
         value.truncate(line.strip_suffix('\r').unwrap_or(line).len());
     }
     if value.is_empty() {
         return Err("secret file is empty");
     }
-    Ok(value)
+    Ok((value, Some(metadata.mode())))
 }
 
 fn read_error(error: std::io::Error) -> &'static str {

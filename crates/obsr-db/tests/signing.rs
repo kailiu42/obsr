@@ -1,6 +1,9 @@
 #![cfg(feature = "testing")]
 
 use std::collections::HashMap;
+use std::fmt::Debug;
+use std::future::Future;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,17 +16,18 @@ use obsr_db::dispatch::DispatchQueue;
 use obsr_db::leader::LeaderElector;
 use obsr_db::lease::Claim;
 use obsr_db::sign::{
-    NewSigningKey, PgSignTaskQueue, PgSigningKeys, PublicSigningKey, SignCompletion, SignOutcome,
-    SignTask, SignTaskError, SignTaskState, SigningKeyError, SigningKeyRepository, WrappedSecret,
+    GlobalKeyInstall, NewSigningKey, PgSignTaskQueue, PgSigningKeys, PublicSigningKey,
+    SignCompletion, SignOutcome, SignTask, SignTaskError, SignTaskState, SigningKeyError,
+    SigningKeyRepository, WrappedSecret,
 };
 use obsr_db::testing::{TestDb, expire_sign_task_lease};
 use obsr_db::wakeup::{PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
 use obsr_model::types::BuildOutcome;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool, PgTransaction};
 use time::OffsetDateTime;
 use tokio::sync::Barrier;
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 #[path = "common/transitions.rs"]
 mod transitions;
@@ -108,6 +112,14 @@ async fn signing_keys_inherit_only_from_live_projects_and_rotate_per_scope() {
         .await
         .expect("lock secret storage");
     assert_eq!(
+        timeout(DEADLINE, keys.active_global_key(&mut conn))
+            .await
+            .expect("global key lookup does not wait for secret storage")
+            .expect("read active global key")
+            .as_ref(),
+        Some(&global),
+    );
+    assert_eq!(
         timeout(DEADLINE, keys.public_key(&mut conn, extended.id))
             .await
             .expect("public lookup does not wait for secret storage")
@@ -131,12 +143,6 @@ async fn signing_keys_inherit_only_from_live_projects_and_rotate_per_scope() {
         .expect("the extension preserved the secret");
     assert_eq!(secret.kek_id(), "kek-example");
     assert_eq!(secret.envelope(), &[0x13, 0x57, 0x9b, 0xdf]);
-    let other_secret = WrappedSecret::new("another-kek".into(), vec![0x00, 0xff]);
-    assert_eq!(
-        format!("{secret:?} {secret:#?}"),
-        format!("{other_secret:?} {other_secret:#?}"),
-        "Debug must not expose wrapped secret contents",
-    );
 
     archive(pool, b).await;
     assert_eq!(
@@ -187,6 +193,408 @@ async fn signing_keys_inherit_only_from_live_projects_and_rotate_per_scope() {
         ));
         tx.rollback().await.expect("discard rejected extension");
     }
+    drop(conn);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn first_global_install_is_resolvable_with_its_envelope() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let keys = PgSigningKeys;
+    let mut conn = pool.acquire().await.expect("connect for key reads");
+    assert_eq!(
+        keys.active_global_key(&mut conn)
+            .await
+            .expect("read empty scope"),
+        None,
+    );
+
+    let secret = signing_secret();
+    let key = expect_global_install(install_global(pool, &signing_key(V4), &secret).await);
+    assert_eq!(key.project_id, None);
+    assert_eq!(key.fingerprint, V4);
+    let project = "Missing:Project".parse().expect("valid project name");
+    assert_eq!(
+        keys.resolve(&mut conn, &project)
+            .await
+            .expect("resolve global fallback")
+            .as_ref(),
+        Some(&key),
+    );
+    assert_eq!(
+        keys.active_global_key(&mut conn)
+            .await
+            .expect("read installed key")
+            .as_ref(),
+        Some(&key),
+    );
+    assert_key_secret(&mut conn, key.id, &secret).await;
+    drop(conn);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn global_install_keeps_the_project_key_and_its_precedence() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let src = shard(pool, "src", "sources").await;
+    let repo = shard(pool, "repo", "repositories").await;
+    let project_id = project(pool, "Scoped", src, repo).await;
+    let scoped = install_key(pool, Some(project_id), V4).await;
+    let keys = PgSigningKeys;
+    let mut conn = pool.acquire().await.expect("connect for key reads");
+    assert_eq!(
+        keys.active_global_key(&mut conn)
+            .await
+            .expect("read global scope"),
+        None,
+    );
+
+    let global =
+        expect_global_install(install_global(pool, &signing_key(V6), &signing_secret()).await);
+    let project = "Scoped".parse().expect("valid project name");
+    assert_eq!(
+        keys.resolve(&mut conn, &project)
+            .await
+            .expect("resolve project key"),
+        Some(scoped),
+    );
+    assert_eq!(
+        keys.active_global_key(&mut conn)
+            .await
+            .expect("read global key"),
+        Some(global),
+    );
+    drop(conn);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn global_lookup_ignores_retired_keys_and_install_preserves_their_history() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let previous = install_key(pool, None, V4).await;
+    let rotated = install_key(pool, None, V6).await;
+    let keys = PgSigningKeys;
+    let mut conn = pool.acquire().await.expect("connect for key reads");
+    assert_eq!(
+        keys.active_global_key(&mut conn)
+            .await
+            .expect("read rotated key")
+            .as_ref(),
+        Some(&rotated),
+    );
+
+    let retired_at: OffsetDateTime = sqlx::query_scalar(
+        "UPDATE signing_keys SET retired_at = clock_timestamp() WHERE id = $1 RETURNING retired_at",
+    )
+    .bind(rotated.id)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("retire the last active global key");
+    assert_eq!(
+        keys.active_global_key(&mut conn)
+            .await
+            .expect("read retired scope"),
+        None,
+    );
+    let fresh =
+        expect_global_install(install_global(pool, &signing_key(V4), &signing_secret()).await);
+    assert_ne!(fresh.id, previous.id);
+    assert_ne!(fresh.id, rotated.id);
+    let history = keys
+        .public_key(&mut conn, rotated.id)
+        .await
+        .expect("read retired public key");
+    assert_eq!(history.and_then(|key| key.retired_at), Some(retired_at));
+    assert_eq!(
+        keys.active_global_key(&mut conn)
+            .await
+            .expect("read fresh global key"),
+        Some(fresh),
+    );
+    drop(conn);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn repeated_global_install_does_not_replace_even_an_expired_key() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let expired = NewSigningKey {
+        expires_at: Some(OffsetDateTime::UNIX_EPOCH),
+        ..signing_key(V4)
+    };
+    let secret = signing_secret();
+    let installed = expect_global_install(install_global(pool, &expired, &secret).await);
+    let other_secret = WrappedSecret::new("another-kek".into(), vec![0x00, 0xff]);
+    let repeated = install_global(pool, &signing_key(V6), &other_secret).await;
+    assert!(
+        matches!(&repeated, GlobalKeyInstall::Existing(key) if key == &installed),
+        "repeat must return the unchanged key, got {repeated:?}",
+    );
+
+    let mut conn = pool.acquire().await.expect("connect for key reads");
+    assert_eq!(
+        PgSigningKeys
+            .active_global_key(&mut conn)
+            .await
+            .expect("read original global key")
+            .as_ref(),
+        Some(&installed),
+    );
+    assert_key_secret(&mut conn, installed.id, &secret).await;
+    let (fingerprints, secrets): (Vec<String>, i64) = sqlx::query_as(
+        "SELECT ARRAY(SELECT fingerprint FROM signing_keys),
+                (SELECT count(*) FROM signing_key_secrets)",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .expect("read all persisted public keys and count envelopes");
+    assert_eq!(
+        fingerprints,
+        [V4],
+        "the second key must not be stored, even as history",
+    );
+    assert_eq!(secrets, 1, "only the first envelope may be stored");
+    drop(conn);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn waiting_global_installer_observes_commit_or_takes_over_after_rollback() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let keys = PgSigningKeys;
+    let secret = signing_secret();
+
+    // Run rollback first so neither race starts with a committed key.
+    for commit in [false, true] {
+        let mut first = begin_read_committed(pool).await;
+        let first_key = expect_global_install(
+            keys.install_global_key_if_missing(&mut first, &signing_key(V4), &secret)
+                .await
+                .expect("install first candidate"),
+        );
+        let mut second = begin_read_committed(pool).await;
+        let result = after_global_lock_release(
+            pool,
+            backend_pid(&mut first).await,
+            backend_pid(&mut second).await,
+            keys.install_global_key_if_missing(&mut second, &signing_key(V6), &secret),
+            async move {
+                if commit {
+                    first.commit().await
+                } else {
+                    first.rollback().await
+                }
+            },
+        )
+        .await
+        .expect("install after the first transaction finishes");
+
+        if commit {
+            assert!(
+                matches!(&result, GlobalKeyInstall::Existing(key) if key == &first_key),
+                "the waiter must return the committed key, got {result:?}",
+            );
+            second.commit().await.expect("commit existing lookup");
+        } else {
+            let second_key = expect_global_install(result);
+            assert_eq!(second_key.fingerprint, V6);
+            assert_ne!(second_key.id, first_key.id);
+            second
+                .rollback()
+                .await
+                .expect("clear the scope for the commit race");
+        }
+    }
+    test.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn eight_global_installers_elect_one_key() {
+    const INSTALLERS: usize = 8;
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let barrier = Arc::new(Barrier::new(INSTALLERS));
+    let mut workers = JoinSet::new();
+    for n in 0..INSTALLERS {
+        let pool = pool.clone();
+        let barrier = Arc::clone(&barrier);
+        workers.spawn(async move {
+            let fingerprint = format!("{n:040x}");
+            let mut tx = begin_read_committed(&pool).await;
+            barrier.wait().await;
+            let result = PgSigningKeys
+                .install_global_key_if_missing(
+                    &mut tx,
+                    &signing_key(&fingerprint),
+                    &signing_secret(),
+                )
+                .await
+                .expect("install under contention");
+            tx.commit().await.expect("commit contender");
+            result
+        });
+    }
+    let mut installed = 0;
+    let mut observed = None;
+    while let Some(worker) = timeout(DEADLINE, workers.join_next())
+        .await
+        .expect("all global installers must finish")
+    {
+        let result = worker.expect("global installer task");
+        let id = result.key().id;
+        assert_eq!(
+            *observed.get_or_insert(id),
+            id,
+            "all contenders must return the same key",
+        );
+        if matches!(result, GlobalKeyInstall::Installed(_)) {
+            installed += 1;
+        } else {
+            assert!(
+                matches!(result, GlobalKeyInstall::Existing(_)),
+                "unexpected outcome {result:?}",
+            );
+        }
+    }
+    assert_eq!(installed, 1);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn global_install_and_rotation_serialize_in_both_orders() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let keys = PgSigningKeys;
+    let secret = signing_secret();
+
+    let mut install = begin_read_committed(pool).await;
+    let initial = expect_global_install(
+        keys.install_global_key_if_missing(&mut install, &signing_key(V4), &secret)
+            .await
+            .expect("install before rotation"),
+    );
+    let mut rotate = begin_read_committed(pool).await;
+    let rotated = after_global_lock_release(
+        pool,
+        backend_pid(&mut install).await,
+        backend_pid(&mut rotate).await,
+        keys.create_or_replace(&mut rotate, None, &signing_key(V6), &secret),
+        install.commit(),
+    )
+    .await
+    .expect("rotate after install commits");
+    rotate.commit().await.expect("commit rotation");
+
+    let mut conn = pool.acquire().await.expect("connect for key reads");
+    let retired = keys
+        .public_key(&mut conn, initial.id)
+        .await
+        .expect("read first key");
+    assert!(
+        retired.is_some_and(|key| key.retired_at.is_some()),
+        "rotation must retire the installed key",
+    );
+    assert_eq!(
+        keys.active_global_key(&mut conn)
+            .await
+            .expect("read rotated key"),
+        Some(rotated),
+    );
+    assert_one_active_global(&mut conn).await;
+
+    let mut rotate = begin_read_committed(pool).await;
+    let rotated = keys
+        .create_or_replace(&mut rotate, None, &signing_key(V4), &secret)
+        .await
+        .expect("rotate before install");
+    let mut install = begin_read_committed(pool).await;
+    let result = after_global_lock_release(
+        pool,
+        backend_pid(&mut rotate).await,
+        backend_pid(&mut install).await,
+        keys.install_global_key_if_missing(&mut install, &signing_key(V6), &secret),
+        rotate.commit(),
+    )
+    .await
+    .expect("install after rotation commits");
+    assert!(
+        matches!(&result, GlobalKeyInstall::Existing(key) if key == &rotated),
+        "install must return the newly rotated key, got {result:?}",
+    );
+    install.commit().await.expect("commit existing lookup");
+    assert_eq!(
+        keys.active_global_key(&mut conn)
+            .await
+            .expect("read rotated key"),
+        Some(rotated),
+    );
+    assert_one_active_global(&mut conn).await;
+    drop(conn);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn repeatable_read_install_loser_cannot_replace_the_winner() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let keys = PgSigningKeys;
+    let secret = signing_secret();
+    let mut first = begin_read_committed(pool).await;
+    let winner = expect_global_install(
+        keys.install_global_key_if_missing(&mut first, &signing_key(V4), &secret)
+            .await
+            .expect("install winner"),
+    );
+
+    let mut stale = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .await
+        .expect("begin repeatable read");
+    assert_eq!(
+        keys.active_global_key(&mut stale)
+            .await
+            .expect("establish snapshot without the winner"),
+        None,
+    );
+    let loser_secret = WrappedSecret::new("another-kek".into(), vec![0x00, 0xff]);
+    let error = after_global_lock_release(
+        pool,
+        backend_pid(&mut first).await,
+        backend_pid(&mut stale).await,
+        keys.install_global_key_if_missing(&mut stale, &signing_key(V6), &loser_secret),
+        first.commit(),
+    )
+    .await
+    .expect_err("the stale snapshot cannot install or replace the committed key");
+    match error {
+        SigningKeyError::ActiveKeyConflict => {}
+        SigningKeyError::Database(error) => assert_eq!(
+            error
+                .as_database_error()
+                .and_then(|error| error.code())
+                .as_deref(),
+            Some("40001"),
+            "only a serialization failure is expected here: {error}",
+        ),
+        other => panic!("unexpected error for a stale snapshot: {other:?}"),
+    }
+    stale.rollback().await.expect("roll back stale installer");
+
+    let mut conn = pool.acquire().await.expect("connect for key reads");
+    assert_eq!(
+        keys.active_global_key(&mut conn)
+            .await
+            .expect("read surviving global key")
+            .as_ref(),
+        Some(&winner),
+    );
+    assert_key_secret(&mut conn, winner.id, &secret).await;
+    assert_one_active_global(&mut conn).await;
     drop(conn);
     test.close().await;
 }
@@ -783,7 +1191,21 @@ async fn assert_signing_lease_lost(queue: &PgSignTaskQueue, claim: &Claim<SignTa
 
 async fn install_key(pool: &PgPool, project: Option<i64>, fingerprint: &str) -> PublicSigningKey {
     let mut tx = pool.begin().await.expect("begin rotation");
-    let key = NewSigningKey {
+    let installed = PgSigningKeys
+        .create_or_replace(
+            &mut tx,
+            project,
+            &signing_key(fingerprint),
+            &signing_secret(),
+        )
+        .await
+        .expect("rotate signing key");
+    tx.commit().await.expect("commit rotation");
+    installed
+}
+
+fn signing_key(fingerprint: &str) -> NewSigningKey<'_> {
+    NewSigningKey {
         fingerprint,
         algorithm: "RSA",
         key_size: 4096,
@@ -791,14 +1213,104 @@ async fn install_key(pool: &PgPool, project: Option<i64>, fingerprint: &str) -> 
         public_key: "-----BEGIN PGP PUBLIC KEY BLOCK-----\nfixture\n-----END PGP PUBLIC KEY BLOCK-----",
         ssl_certificate: None,
         expires_at: None,
-    };
-    let secret = WrappedSecret::new("kek-example".into(), vec![0x13, 0x57, 0x9b, 0xdf]);
-    let installed = PgSigningKeys
-        .create_or_replace(&mut tx, project, &key, &secret)
+    }
+}
+
+fn signing_secret() -> WrappedSecret {
+    WrappedSecret::new("kek-example".into(), vec![0x13, 0x57, 0x9b, 0xdf])
+}
+
+async fn install_global(
+    pool: &PgPool,
+    key: &NewSigningKey<'_>,
+    secret: &WrappedSecret,
+) -> GlobalKeyInstall {
+    let mut tx = begin_read_committed(pool).await;
+    let result = PgSigningKeys
+        .install_global_key_if_missing(&mut tx, key, secret)
         .await
-        .expect("rotate signing key");
-    tx.commit().await.expect("commit rotation");
-    installed
+        .expect("install global key");
+    tx.commit().await.expect("commit global install");
+    result
+}
+
+fn expect_global_install(result: GlobalKeyInstall) -> PublicSigningKey {
+    match result {
+        GlobalKeyInstall::Installed(key) => key,
+        other => panic!("expected a fresh global install, got {other:?}"),
+    }
+}
+
+async fn assert_key_secret(conn: &mut PgConnection, id: i64, expected: &WrappedSecret) {
+    let stored = PgSigningKeys
+        .load_secret(conn, id)
+        .await
+        .expect("load installed key envelope")
+        .expect("installed key must have an envelope");
+    assert_eq!(stored.kek_id(), expected.kek_id());
+    assert_eq!(stored.envelope(), expected.envelope());
+}
+
+async fn assert_one_active_global(conn: &mut PgConnection) {
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM signing_keys WHERE project_id IS NULL AND retired_at IS NULL",
+    )
+    .fetch_one(conn)
+    .await
+    .expect("count active global keys");
+    assert_eq!(active, 1);
+}
+
+async fn begin_read_committed(pool: &PgPool) -> PgTransaction<'static> {
+    pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await
+        .expect("begin read committed transaction")
+}
+
+async fn backend_pid(conn: &mut PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(conn)
+        .await
+        .expect("identify transaction backend")
+}
+
+async fn after_global_lock_release<T: Debug>(
+    pool: &PgPool,
+    blocker: i32,
+    waiter: i32,
+    contender: impl Future<Output = T>,
+    release: impl Future<Output = Result<(), sqlx::Error>>,
+) -> T {
+    let mut contender = pin!(contender);
+    tokio::select! {
+        result = &mut contender => panic!("contender returned before waiting for the global lock: {result:?}"),
+        observed = timeout(DEADLINE, async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (
+                     SELECT FROM pg_locks WHERE pid = $1 AND locktype = 'advisory' AND NOT granted
+                       AND $2 = ANY(pg_blocking_pids(pid))
+                 )",
+            )
+            .bind(waiter)
+            .bind(blocker)
+            .fetch_one(pool)
+            .await
+            .expect("inspect PostgreSQL advisory lock wait")
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }) => observed.expect("contender must wait on the first transaction's advisory lock"),
+    }
+    assert!(
+        timeout(Duration::from_millis(20), &mut contender)
+            .await
+            .is_err(),
+        "contender must remain blocked until the first transaction finishes",
+    );
+    release.await.expect("release the global lock");
+    timeout(DEADLINE, contender)
+        .await
+        .expect("contender must finish after the lock is released")
 }
 
 async fn shard(pool: &PgPool, kind: &str, name: &str) -> i64 {

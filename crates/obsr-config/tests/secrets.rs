@@ -1,10 +1,12 @@
 use std::fs;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
 
 use obsr_config::components::{AdminConfig, ApiConfig, KeyBackend, SchedulerConfig, SignerConfig};
 use obsr_config::sections::DatabaseSslMode;
 use obsr_config::{
-    Component, ConfigSource, EnvSource, FileSource, LoadOptions, SecretFiles, check, load,
+    Component, ConfigError, ConfigSource, EnvSource, FileSource, LoadOptions, PrivateFileSecret,
+    SecretFiles, check, load,
 };
 use tempfile::tempdir;
 
@@ -42,6 +44,9 @@ oidc:
 const WEB_CLIENT_SECRET: (&str, &str) = ("OBSR__OIDC__WEB_CLIENT__CLIENT_SECRET", "test-secret");
 const SESSION_KEYS: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n\
     AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+const KEK_FILE: &str = "signer.key_backend.kek_file";
+const KEK_FILE_ENV: &str = "OBSR__SIGNER__KEY_BACKEND__KEK_FILE";
+const KEK_CONTENTS: &str = "file-kek-marker";
 
 fn options(dir: &Path, yaml: &str, vars: &[(&str, &str)]) -> LoadOptions {
     let config = dir.join("component.yaml");
@@ -62,6 +67,7 @@ fn secret_file_strips_only_one_line_ending_and_formats_redacted() {
     let dir = tempdir().expect("temporary secret directory");
     let path = dir.path().join("password");
     fs::write(&path, "secret-file-marker\n\n").expect("write secret");
+    set_mode(&path, 0o644);
     let yaml = format!(
         "database:\n  url: postgres://obsr@localhost/obsr\n  password_file: '{}'\n  \
          ssl_mode: verify-full\n  ssl_root_cert_file: /example/ca.crt\n",
@@ -302,11 +308,8 @@ fn path_only_check_validates_paths_without_creating_loadable_secrets() {
     }
 }
 
-#[test]
-fn signer_secret_aliases_work_under_the_tagged_backend() {
-    let dir = tempdir().expect("temporary secret directory");
-    let missing = dir.path().join("not-mounted");
-    let yaml = format!(
+fn signer_yaml(kek_file: &Path) -> String {
+    format!(
         "{DATABASE}signer:
   listen: '127.0.0.1:9443'
   key_backend:
@@ -317,17 +320,194 @@ fn signer_secret_aliases_work_under_the_tagged_backend() {
   service_auth:
     allowed_service_accounts: [system:serviceaccount:obsr:obsr-repostore]
 ",
-        missing.display()
-    );
-    let opts = options(
-        dir.path(),
-        &yaml,
-        &[("OBSR__SIGNER__KEY_BACKEND", "{kek: signer-override}")],
-    );
-    let config =
-        load::<SignerConfig>(&opts).expect("merge tagged backend and replace the file secret");
+        kek_file.display()
+    )
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set test secret mode");
+}
+
+fn load_kek(opts: &LoadOptions) -> PrivateFileSecret {
+    let config = load::<SignerConfig>(opts).expect("load signer KEK file");
     let KeyBackend::Envelope { kek } = config.signer.key_backend else {
         panic!("expected signer envelope backend");
     };
-    assert_eq!(kek.expose(), "signer-override");
+    kek
+}
+
+fn assert_redacted(error: &ConfigError, markers: &[&str]) {
+    for rendered in [error.to_string(), format!("{error:?}")] {
+        for &marker in markers {
+            assert!(!rendered.contains(marker), "secret diagnostic leaked data");
+        }
+    }
+}
+
+fn assert_kek_mode_error(error: &ConfigError, path: &Path, contents: &str) {
+    let issue = &error.issues()[0];
+    assert_eq!(issue.path(), KEK_FILE);
+    assert_eq!(
+        issue.reason(),
+        "secret file must not grant permissions to other users"
+    );
+    assert_redacted(error, &[path.to_str().expect("UTF-8 test path"), contents]);
+}
+
+#[test]
+fn signer_kek_accepts_owner_and_group_read_permissions() {
+    let dir = tempdir().expect("temporary secret directory");
+    let path = dir.path().join("signer-kek");
+    fs::write(&path, format!("{KEK_CONTENTS}\n\n")).expect("write test KEK");
+    let opts = options(dir.path(), &signer_yaml(&path), &[]);
+
+    for mode in [0o400, 0o440] {
+        set_mode(&path, mode);
+        let kek = load_kek(&opts);
+        assert_eq!(kek.expose(), format!("{KEK_CONTENTS}\n"), "mode {mode:o}");
+        assert_eq!(format!("{kek}"), "***");
+        assert_eq!(format!("{kek:?}"), "***");
+    }
+}
+
+#[test]
+fn signer_kek_rejects_any_other_permission_bit_without_leaking_data() {
+    let dir = tempdir().expect("temporary secret directory");
+    let path = dir.path().join("sensitive-kek-path-marker");
+    fs::write(&path, KEK_CONTENTS).expect("write test KEK");
+    let opts = options(dir.path(), &signer_yaml(&path), &[]);
+
+    for mode in [0o444, 0o404, 0o402, 0o401] {
+        set_mode(&path, mode);
+        let error = load::<SignerConfig>(&opts).expect_err("reject other permissions on a KEK");
+        assert_kek_mode_error(&error, &path, KEK_CONTENTS);
+    }
+}
+
+#[test]
+fn signer_kek_checks_the_projected_secret_target() {
+    let dir = tempdir().expect("temporary projected secret directory");
+    let generation = "..2026_12_12_1";
+    fs::create_dir(dir.path().join(generation)).expect("create projected secret generation");
+    let target = dir.path().join(generation).join("kek");
+    fs::write(&target, KEK_CONTENTS).expect("write projected KEK");
+    symlink(generation, dir.path().join("..data")).expect("link projected data");
+    let path = dir.path().join("kek");
+    symlink("..data/kek", &path).expect("link projected KEK");
+    let opts = options(dir.path(), &signer_yaml(&path), &[]);
+
+    set_mode(&target, 0o400);
+    assert_eq!(load_kek(&opts).expose(), KEK_CONTENTS);
+
+    set_mode(&target, 0o444);
+    let error = load::<SignerConfig>(&opts).expect_err("reject permissive projected KEK target");
+    assert_kek_mode_error(&error, &path, KEK_CONTENTS);
+    assert_redacted(&error, &[target.to_str().expect("UTF-8 test path")]);
+}
+
+#[test]
+fn signer_kek_checks_the_effective_file_and_reports_its_source() {
+    const OVERRIDE_CONTENTS: &str = "override-kek-marker";
+
+    let dir = tempdir().expect("temporary secret directory");
+    let yaml_path = dir.path().join("yaml-kek");
+    let env_path = dir.path().join("env-kek");
+    fs::write(&yaml_path, KEK_CONTENTS).expect("write YAML-selected KEK");
+    fs::write(&env_path, OVERRIDE_CONTENTS).expect("write environment-selected KEK");
+    let opts = options(
+        dir.path(),
+        &signer_yaml(&yaml_path),
+        &[(KEK_FILE_ENV, env_path.to_str().expect("UTF-8 test path"))],
+    );
+
+    set_mode(&yaml_path, 0o444);
+    set_mode(&env_path, 0o400);
+    assert_eq!(load_kek(&opts).expose(), OVERRIDE_CONTENTS);
+
+    set_mode(&yaml_path, 0o400);
+    set_mode(&env_path, 0o444);
+    let error = load::<SignerConfig>(&opts).expect_err("reject permissive environment override");
+    assert_kek_mode_error(&error, &env_path, OVERRIDE_CONTENTS);
+    assert_eq!(
+        error.issues()[0].source(),
+        &ConfigSource::Env(KEK_FILE_ENV.into())
+    );
+}
+
+#[test]
+fn signer_rejects_direct_kek_in_a_backend_env_mapping() {
+    let dir = tempdir().expect("temporary secret directory");
+    let missing = dir.path().join("not-mounted");
+    let name = "OBSR__SIGNER__KEY_BACKEND";
+    let mut opts = options(
+        dir.path(),
+        &signer_yaml(&missing),
+        &[(name, "{kek: signer-override-marker}")],
+    );
+    let load_error = load::<SignerConfig>(&opts).expect_err("direct KEK in env mapping");
+    opts.secret_files = SecretFiles::PathOnly;
+    let check_error = check(Component::Signer, &opts).expect_err("direct KEK in path-only check");
+
+    for error in [load_error, check_error] {
+        let issue = &error.issues()[0];
+        assert_eq!(issue.path(), "signer.key_backend.kek");
+        assert_eq!(issue.source(), &ConfigSource::Env(name.into()));
+        assert_eq!(
+            issue.reason(),
+            "this secret must be read from a file; direct values are not accepted"
+        );
+        assert_redacted(&error, &["signer-override-marker"]);
+    }
+}
+
+#[test]
+fn path_only_check_skips_opening_and_checking_kek_file_permissions() {
+    let dir = tempdir().expect("temporary secret directory");
+    let path = dir.path().join("signer-kek");
+    let mut opts = options(dir.path(), &signer_yaml(&path), &[]);
+    opts.secret_files = SecretFiles::PathOnly;
+    check(Component::Signer, &opts).expect("path-only check accepts a missing KEK mount");
+
+    fs::write(&path, KEK_CONTENTS).expect("write test KEK");
+    set_mode(&path, 0o444);
+    check(Component::Signer, &opts).expect("path-only check does not check the KEK file mode");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fifo_secret_files_are_rejected_without_blocking() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use rustix::fs::{CWD, FileType, Mode, mknodat};
+
+    let dir = tempdir().expect("temporary secret directory");
+    let path = dir.path().join("secret-fifo");
+    mknodat(CWD, &path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).expect("create secret FIFO");
+    set_mode(&path, 0o600);
+    for (component, yaml, field) in [
+        (
+            Component::Admin,
+            format!("{DATABASE}  password_file: '{}'\n", path.display()),
+            "database.password_file",
+        ),
+        (Component::Signer, signer_yaml(&path), KEK_FILE),
+    ] {
+        let opts = options(dir.path(), &yaml, &[]);
+        let (done, result) = mpsc::channel();
+        // Leave the FIFO without any writer so a blocking open cannot complete.
+        let worker = thread::spawn(move || {
+            done.send(check(component, &opts))
+                .expect("receive secret FIFO check");
+        });
+        let error = result
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|err| panic!("{field} FIFO check did not complete: {err}"))
+            .expect_err("reject the FIFO as a secret file");
+        worker.join().expect("join secret FIFO check");
+        assert_eq!(error.issues()[0].path(), field);
+        assert_eq!(
+            error.issues()[0].reason(),
+            "secret file is not a regular file"
+        );
+    }
 }

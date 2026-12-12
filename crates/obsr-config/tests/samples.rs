@@ -1,4 +1,5 @@
 use std::fs::{self, File};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use obsr_config::{Component, EnvSource, FileSource, LoadOptions, SecretFiles, check, schema};
@@ -39,6 +40,10 @@ fn mount_secrets(document: &mut Value, mount: &Path) {
                 let path = mount.join(name);
                 fs::write(&path, contents)
                     .unwrap_or_else(|err| panic!("write mounted secret {}: {err}", path.display()));
+                if key == "kek_file" {
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                        .expect("set mounted KEK permissions");
+                }
                 *value = Value::String(
                     path.into_os_string()
                         .into_string()

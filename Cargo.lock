@@ -3237,6 +3237,7 @@ version = "0.1.0"
 dependencies = [
  "ipnet",
  "jsonschema",
+ "rustix",
  "schemars 1.2.3",
  "serde",
  "serde-saphyr",

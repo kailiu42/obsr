@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
 
 use crate::{
-    Component, ComponentConfig, Secret, Validate, ValidationIssues,
+    Component, ComponentConfig, PrivateFileSecret, Validate, ValidationIssues,
     sections::{
         DatabaseConfig, Duration, LogConfig, ProbesConfig, STORAGE_AUDIENCE, TokenReviewConfig,
         default_cache_ttl, validate_service_accounts, validate_service_auth,
@@ -129,9 +129,10 @@ fn default_audience() -> String {
 pub enum KeyBackend {
     /// Decrypt project signing keys with a local key encryption key.
     Envelope {
-        /// Key encryption key, encoded as text by the operator.
+        /// Path to the text-encoded key encryption key. The file must grant no
+        /// permissions to other users.
         #[schemars(rename = "kek_file")]
-        kek: Secret,
+        kek: PrivateFileSecret,
     },
 }
 
@@ -151,7 +152,7 @@ impl<'de> Deserialize<'de> for KeyBackend {
             #[serde(rename = "type")]
             kind: BackendType,
             #[serde(rename = "kek_file", alias = "kek")]
-            kek: Secret,
+            kek: PrivateFileSecret,
         }
 
         let backend = Backend::deserialize(deserializer)?;

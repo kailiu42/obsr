@@ -56,6 +56,13 @@ If a deployment must supply a secret through the environment, set either
 `OBSR__DATABASE__PASSWORD` to provide the value directly. Either overrides
 the YAML setting; do not set both.
 
+The signer's key encryption key (KEK) is file-only: use
+`signer.key_backend.kek_file` in YAML or `OBSR__SIGNER__KEY_BACKEND__KEK_FILE`
+to override its path. Direct values are rejected, even in an environment
+override. The file must grant no permissions to other users: `0400` and `0440`
+are accepted, but `0444` is not. `--skip-secret-files` checks the path setting
+without checking file permissions; it still rejects direct values.
+
 ## PostgreSQL
 
 `database.url` is required and must use `postgres://` or `postgresql://`.
@@ -199,8 +206,11 @@ export OBSR__STORAGE__SERVICE_AUTH__ALLOWED_SERVICE_ACCOUNTS='["system:serviceac
 In [signer.yaml](samples/signer.yaml), set `signer.listen` to the RPC bind
 address, `max_concurrency` to at least `1`, and `key_cache_ttl` to `1s` through
 `1h` inclusive. All three are required. The only supported `key_backend.type`
-is `envelope`: mount the key encryption key at `kek_file`. Plaintext project
-private key files are not accepted.
+is `envelope`: set `kek_file` to the path of the mounted key encryption key.
+Do not supply the key itself. Use mode `0400`, or `0440` for a group-readable
+mount such as one using `fsGroup`. The permissions are checked on the target
+file, so projected Secret symlinks work. `--skip-secret-files` skips this
+permission check. Plaintext project private key files are not accepted.
 
 `signer.service_auth` is required. Its `audience` defaults to `obsr-signer`.
 The signer rejects `obsr-storage` so tokens intended for storage cannot be
@@ -308,9 +318,9 @@ semantic rules and, by default, mounted secret files.
 
 Call `obsr_config::load::<ApiConfig>(&LoadOptions::default())` (using the
 configuration type for your component) at startup and pass the resulting
-configuration to the code that needs it. `Secret` values are redacted in
-`Debug` and `Display`; call `expose()` only when passing the value to its
-consumer.
+configuration to the code that needs it. `Secret` and `PrivateFileSecret`
+values are redacted in `Debug` and `Display`; call `expose()` only when passing
+the value to its consumer.
 
 To open a PostgreSQL pool with this configuration, pass
 `obsr_db::pool::DbOptions::from(&config.database)` to `obsr_db::pool::Db::connect`.
