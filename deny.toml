@@ -4,7 +4,14 @@ all-features = true
 [advisories]
 yanked = "deny"
 ignore = [
-    { id = "RUSTSEC-2023-0071", reason = "rPGP uses rsa for verification and offline key import. RSA generation and signing, including self-signatures, use aws-lc-rs." },
+    # OBSR-122: AWS-LC handles RSA generation, self-signatures and online signing, not rsa.
+    { id = "RUSTSEC-2023-0071", expiry = "2027-03-31", reason = "Remove on upstream fix or expiry, whichever comes first. No RSA private operations via rsa." },
+    # OBSR-122: AWS-LC handles private operations; crypto-bigint comes from unused EC algorithms.
+    { id = "RUSTSEC-2026-0387", expiry = "2027-03-31", reason = "Remove on upstream fix or expiry, whichever comes first. No private operations via crypto-bigint." },
+    # OBSR-122: The pinned stable toolchain does not enable curve25519-dalek 4.1.3's AVX-512 backend.
+    { id = "RUSTSEC-2026-0620", expiry = "2027-03-31", reason = "Remove on upstream fix or expiry, whichever comes first. AVX-512 backend disabled." },
+    # OBSR-122: rpm's PGP parser pulls in ml-dsa, but the signer only enables RSA/SHA-256.
+    { id = "RUSTSEC-2025-0144", expiry = "2027-03-31", reason = "Remove on upstream fix or expiry, whichever comes first. No ML-DSA signing." },
 ]
 
 [licenses]
@@ -15,6 +22,8 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "BSL-1.0",
+    # rpm/signature-pgp -> pgp -> bzip2 -> libbz2-rs-sys: GPL-compatible BSD-style license.
+    "bzip2-1.0.6",
     "CC0-1.0",
     "CDLA-Permissive-2.0",
     "GPL-2.0-or-later",
