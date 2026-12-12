@@ -1,0 +1,64 @@
+// The halves spend separate budgets. Erasing a fault from the other half
+// only frees capacity. EnvImport may arrive in either order, or never.
+module publish_sign_tlc {
+  import publish_core.* from "./publish"
+  import publish_bounds.TLC from "./publish"
+  var s: SignState
+  var f: Faults
+  action init = all { s' = signInit, f' = clean }
+  action move(e: Event): bool = all {
+    allowed(f, e.kind, TLC), canSign(s, rpc(e), TLC),
+    s' = signNext(s, rpc(e), TLC), f' = spend(f, e.kind),
+  }
+  action step = any {
+    { nondet e = signEvents.oneOf() move(e) },
+    all { s' = s, f' = f },
+  }
+  invariant safety = safeSign(s)
+  observation allEdgesCovered = signEdges(s).size() == 6
+  pure val progress = signEvents.filter(e => not(crashes.contains(e.kind)) and
+    not(disruptions.contains(e.kind)) and e.kind != "BackendUp" and e.kind != "Renew")
+  temporal fair = progress.forall(e => weakFair(move(e), (s, f)))
+  temporal liveness = (fair and eventually(always(signerOk(s)))) implies eventually(always(terminal(s)))
+}
+
+module publish_projection {
+  import publish_core.* from "./publish"
+  import publish_bounds.SIM from "./publish"
+  var x: System
+  var sf: Faults
+  var pf: Faults
+  var projects: bool
+  action traceInit = all { x' = initial, sf' = clean, pf' = clean, projects' = true }
+  // A concrete step must be either a stutter or a member of each component's
+  // action relation. Compare the entire record, including timers and ghosts.
+  action traceStep = {
+    val publishers = pubEvents(x.pub)
+    val events = signEvents.union(publishers.exclude(Set(env(1), env(2))))
+    // At most 93 choices in a safe state including Idle, below Quint's
+    // default retry threshold. Failed guards backtrack without taking a step.
+    nondet e = events.union(Set(at("Idle", 1))).oneOf()
+    all {
+      if (e.kind == "Idle") not(events.exists(a => enabledEvent(x, a, SIM)))
+      else enabledEvent(x, e, SIM),
+      {
+        val y = if (e.kind == "Idle") x else advance(x, e, SIM)
+        val pe = if (imported(y.sign) > imported(x.sign)) env(e.j) else e
+        val sm = signEvents.contains(e) and canSign(x.sign, rpc(e), SIM)
+        val pm = publishers.contains(pe) and canPub(x.pub, pe, SIM)
+        all {
+          x' = y,
+          sf' = if (sm) spend(sf, e.kind) else sf,
+          pf' = if (pm) spend(pf, pe.kind) else pf,
+          projects' = all {
+            if (sm) allowed(sf, e.kind, SIM) and y.sign == signNext(x.sign, rpc(e), SIM)
+            else y.sign == x.sign,
+            if (pm) allowed(pf, pe.kind, SIM) and y.pub == pubNext(x.pub, pe, SIM)
+            else y.pub == x.pub,
+          },
+        }
+      },
+    }
+  }
+  invariant safety = projects and safe(x)
+}
