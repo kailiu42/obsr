@@ -110,6 +110,7 @@ allowed-dependencies = [
 [crates.obsr-dispatcher]
 domain = "obsr-backend-core"
 allowed-dependencies = [
+    "obsr-buildrecipe",
     "obsr-model",
     "obsr-config",
     "obsr-db",
@@ -117,6 +118,10 @@ allowed-dependencies = [
     "obsr-proto",
     "obsr-storage-client",
 ]
+
+[crates.obsr-dispatcher.verification]
+level = "required"
+modules = ["src/lease", "src/matching"]
 
 [crates.obsr-signer]
 domain = "obsr-backend-core"
