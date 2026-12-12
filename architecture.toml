@@ -187,6 +187,10 @@ allowed-dependencies = [
     "obsr-telemetry",
 ]
 
+[crates.obsr-webui]
+domain = "obsr-webui"
+allowed-dependencies = ["obsr-telemetry"]
+
 [crates.obsr-osc-core]
 domain = "obsr-osc"
 allowed-dependencies = ["obsr-model"]
