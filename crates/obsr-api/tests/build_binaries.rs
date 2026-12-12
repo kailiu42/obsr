@@ -11,7 +11,10 @@ use axum::{
 };
 use build_reads::{FakeBuildReads, TestFile};
 use obsr_db::build::{
-    binaries::{BinaryFile, BinaryKind, BinaryOrigin, BinaryRepository, FullEntry, PgBinaries},
+    binaries::{
+        BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository,
+        FullEntry, PgBinaries,
+    },
     resolve_target,
 };
 use obsr_model::{
@@ -27,6 +30,12 @@ const REPOSITORY: &str = "/build/Core/standard/x86_64/_repository";
 const RPM: &str = "/build/Core/standard/x86_64/app:debug/app-1-1.x86_64.rpm";
 const FULL: &str = "/build/Core/standard/x86_64/_repository/app.deb";
 const BUILDINFO: &str = "/build/Core/standard/x86_64/app:debug/_buildinfo";
+const FLAVOR: &str = "app:debug";
+const SHA256: &str = "d5bb4f50cf9e3d667fd4aa6a48545d51426e292f9bb06b906ebbd7a942ad5179";
+const JOB: BinaryOrigin = BinaryOrigin::Job {
+    id: JobId::new(3),
+    attempt: Attempt::new(1),
+};
 
 async fn fixture() -> (SourceApi, Arc<FakeBuildReads>) {
     let fake = Arc::new(FakeBuildReads::default());
@@ -56,62 +65,18 @@ async fn fixture() -> (SourceApi, Arc<FakeBuildReads>) {
 
 async fn seed(api: &SourceApi, fake: &FakeBuildReads) {
     let target: Prpa = TARGET.parse().expect("build target");
-    let package: MultibuildName = "app:debug".parse().expect("flavor");
+    let package: MultibuildName = FLAVOR.parse().expect("flavor");
     let file = BinaryFile {
         filename: "app-1-1.x86_64.rpm".parse().expect("binary filename"),
         kind: BinaryKind::Other,
-        sha256: "d5bb4f50cf9e3d667fd4aa6a48545d51426e292f9bb06b906ebbd7a942ad5179"
-            .parse()
-            .expect("valid checksum"),
+        sha256: SHA256.parse().expect("valid checksum"),
         size: 6,
         mtime: OffsetDateTime::from_unix_timestamp(123).expect("file mtime"),
-        origin: BinaryOrigin::Job {
-            id: JobId::new(3),
-            attempt: Attempt::new(1),
-        },
+        origin: JOB,
     };
     let alias: FileName = "app.deb".parse().expect("repository alias");
-    // Obtain the non-exhaustive index DTOs through their public repository.
-    let mut tx = api.db().pool().begin().await.expect("start binary seed");
-    let resolved = resolve_target(&mut tx, &target)
-        .await
-        .expect("resolve target")
-        .expect("metadata registered the target");
-    let producer = Producer::Package(package.clone());
-    let generation = PgBinaries
-        .replace_package_results(
-            &mut tx,
-            &resolved,
-            &producer,
-            std::slice::from_ref(&file),
-            None,
-        )
-        .await
-        .expect("seed package binary");
-    let binaries = PgBinaries
-        .list_package(&mut tx, &resolved, &producer)
-        .await
-        .expect("read indexed package binaries");
-    PgBinaries
-        .set_full_entries(
-            &mut tx,
-            &resolved,
-            &[FullEntry {
-                name: alias.clone(),
-                binary_id: binaries[0].id,
-            }],
-            generation,
-        )
-        .await
-        .expect("seed repository alias");
-    let selected = PgBinaries
-        .list_full(&mut tx, &resolved)
-        .await
-        .expect("read selected aliases");
-    tx.rollback().await.expect("discard index data");
+    seed_repository(api, fake, &target, &package, (&file, &alias), &[]).await;
 
-    fake.set_binaries(target.clone(), package.clone(), binaries);
-    fake.set_repository(target.clone(), selected);
     fake.set_file(
         target.clone(),
         Some(package.clone()),
@@ -126,6 +91,124 @@ async fn seed(api: &SourceApi, fake: &FakeBuildReads) {
             name.parse().expect("extra filename"),
             b"<entry/>",
         );
+    }
+}
+
+async fn seed_repository(
+    api: &SourceApi,
+    fake: &FakeBuildReads,
+    target: &Prpa,
+    package: &MultibuildName,
+    (built, alias): (&BinaryFile, &FileName),
+    uploads: &[BinaryFile],
+) {
+    // Obtain the non-exhaustive index DTOs through their public repository.
+    let mut tx = api.db().pool().begin().await.expect("start binary seed");
+    let resolved = resolve_target(&mut tx, target)
+        .await
+        .expect("resolve target")
+        .expect("metadata registered the target");
+    let producer = Producer::Package(package.clone());
+    let mut generation = PgBinaries
+        .replace_package_results(
+            &mut tx,
+            &resolved,
+            &producer,
+            std::slice::from_ref(built),
+            None,
+        )
+        .await
+        .expect("seed package binary");
+    let binaries = PgBinaries
+        .list_package(&mut tx, &resolved, &producer)
+        .await
+        .expect("read indexed package binaries");
+    let mut entries = vec![FullEntry {
+        name: alias.clone(),
+        binary_id: binaries[0].id,
+    }];
+    if !uploads.is_empty() {
+        generation = PgBinaries
+            .replace_package_results(
+                &mut tx,
+                &resolved,
+                &Producer::Volatile,
+                uploads,
+                Some(generation),
+            )
+            .await
+            .expect("seed uploaded binaries");
+        let indexed = PgBinaries
+            .list_package(&mut tx, &resolved, &Producer::Volatile)
+            .await
+            .expect("read indexed upload binaries");
+        for binary in indexed {
+            let BinaryKind::Package(header) = binary.file.kind else {
+                panic!("expected package header for {}", binary.file.filename);
+            };
+            entries.push(FullEntry {
+                name: format!("{}.rpm", header.name)
+                    .parse()
+                    .expect("canonical RPM alias"),
+                binary_id: binary.id,
+            });
+        }
+    }
+    PgBinaries
+        .set_full_entries(&mut tx, &resolved, &entries, generation)
+        .await
+        .expect("seed repository aliases");
+    let selected = PgBinaries
+        .list_full(&mut tx, &resolved)
+        .await
+        .expect("read selected aliases");
+    tx.rollback().await.expect("discard index data");
+
+    fake.set_binaries(target.clone(), package.clone(), binaries);
+    fake.set_repository(target.clone(), selected);
+}
+
+fn package_file(
+    filename: &str,
+    name: &str,
+    size: u64,
+    mtime: i64,
+    origin: BinaryOrigin,
+) -> BinaryFile {
+    BinaryFile {
+        filename: filename.parse().expect("binary filename"),
+        kind: BinaryKind::Package(Box::new(BinaryPackage {
+            name: name.to_owned(),
+            epoch: 0,
+            version: "1".to_owned(),
+            release: "1".to_owned(),
+            arch: "noarch".parse().expect("binary arch"),
+            hdrmd5: "ab00ab00ab00ab00ab00ab00ab00ab00"
+                .parse()
+                .expect("header checksum"),
+            deps: BinaryDeps::default(),
+        })),
+        sha256: SHA256.parse().expect("valid checksum"),
+        size,
+        mtime: OffsetDateTime::from_unix_timestamp(mtime).expect("file mtime"),
+        origin,
+    }
+}
+
+async fn assert_repository(api: &SourceApi, expected: &[(&str, u64, u64)]) {
+    let response = api.call(Method::GET, REPOSITORY, Some(BOB), "").await;
+    response.assert_backend_wire_xml(StatusCode::OK);
+    let binarylist: BinaryList = xml::from_str(response.text()).expect("binarylist XML");
+    assert_eq!(
+        binarylist.binaries.len(),
+        expected.len(),
+        "{}",
+        response.text()
+    );
+    for (entry, &(name, size, mtime)) in binarylist.binaries.iter().zip(expected) {
+        assert_eq!(entry.filename.as_str(), name);
+        assert_eq!(entry.size, Some(WireValue::Value(size)), "{name}");
+        assert_eq!(entry.mtime, Some(WireValue::Value(mtime)), "{name}");
     }
 }
 
@@ -194,6 +277,78 @@ async fn lists_flavor_artifacts_and_repository_aliases_and_downloads_ranges() {
         reply.assert_status(StatusCode::OK);
         assert_eq!(reply.headers[header::CONTENT_TYPE], content_type);
     }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn repository_lists_upload_names_in_package_order() {
+    let (api, fake) = fixture().await;
+    let target: Prpa = TARGET.parse().expect("build target");
+    let package = FLAVOR.parse().expect("flavor");
+    let app = package_file("app_1-1_all.deb", "app", 6, 123, JOB);
+    let alias = "app.deb".parse().expect("repository alias");
+    let uploads = [
+        package_file(
+            "foo-devel-1-1.noarch.rpm",
+            "foo-devel",
+            9,
+            345,
+            BinaryOrigin::Upload,
+        ),
+        package_file("foo-1-1.noarch.rpm", "foo", 3, 234, BinaryOrigin::Upload),
+    ];
+    seed_repository(&api, &fake, &target, &package, (&app, &alias), &uploads).await;
+
+    assert_repository(
+        &api,
+        &[
+            ("app.deb", 6, 123),
+            ("foo-1-1.noarch.rpm", 3, 234),
+            ("foo-devel-1-1.noarch.rpm", 9, 345),
+        ],
+    )
+    .await;
+
+    for (original, short, bytes) in [
+        ("foo-1-1.noarch.rpm", "foo.rpm", b"foo".as_slice()),
+        ("foo-devel-1-1.noarch.rpm", "foo-devel.rpm", b"foo-devel"),
+    ] {
+        fake.set_file(
+            target.clone(),
+            None,
+            original.parse().expect("original upload filename"),
+            bytes,
+        );
+        let response = api
+            .call(
+                Method::GET,
+                &format!("{REPOSITORY}/{original}"),
+                Some(BOB),
+                "",
+            )
+            .await;
+        response.assert_status(StatusCode::OK);
+        assert_eq!(response.headers[header::CONTENT_TYPE], "application/x-rpm");
+        assert_eq!(response.body.as_ref(), bytes);
+
+        api.call(Method::GET, &format!("{REPOSITORY}/{short}"), Some(BOB), "")
+            .await
+            .assert_error(StatusCode::NOT_FOUND, "not_found");
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn repository_prefers_build_when_upload_has_same_listed_name() {
+    let (api, fake) = fixture().await;
+    let target = TARGET.parse().expect("build target");
+    let package = FLAVOR.parse().expect("flavor");
+    let built = package_file("bar-1-1.noarch.rpm", "bar", 6, 123, JOB);
+    let alias = "bar.rpm".parse().expect("repository alias");
+    let upload = package_file("bar.rpm", "zsh", 9, 234, BinaryOrigin::Upload);
+    seed_repository(&api, &fake, &target, &package, (&built, &alias), &[upload]).await;
+
+    assert_repository(&api, &[("bar.rpm", 6, 123)]).await;
     api.close().await;
 }
 

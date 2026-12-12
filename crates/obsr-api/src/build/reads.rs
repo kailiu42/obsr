@@ -71,7 +71,7 @@ pub trait BuildReads: Send + Sync {
         package: &'a MultibuildName,
     ) -> BoxFuture<'a, Result<Vec<Binary>, BuildReadError>>;
 
-    /// List the names selected for the repository-wide `:full` view.
+    /// List selected `_repository` entries. Use [`FullBinary::listed_name`] for OBS filenames.
     fn list_repository<'a>(
         &'a self,
         prpa: &'a Prpa,
@@ -86,7 +86,7 @@ pub trait BuildReads: Send + Sync {
         range: Option<ByteRange>,
     ) -> BoxFuture<'a, Result<Download, BuildReadError>>;
 
-    /// Open the file selected under a repository-wide name.
+    /// Open an OBS `_repository` file by [`FullBinary::listed_name`] or an unselected upload name.
     fn open_repository_binary<'a>(
         &'a self,
         prpa: &'a Prpa,
