@@ -83,6 +83,12 @@ async fn configuration_updates_schedulers_and_immediately_changes_authorization(
     original.assert_xml(StatusCode::OK, "configuration.rng");
     let original: Configuration =
         xml::from_str(original.text()).expect("decode seeded configuration");
+    assert!(
+        original
+            .settings
+            .contains(&Setting::EnforceProjectKeys(OnOff::Off)),
+        "the seeded configuration must leave project key enforcement off",
+    );
     let desired = "<configuration>\
         <title>API configuration &amp; schedulers</title>\
         <anonymous>off</anonymous>\
