@@ -94,6 +94,37 @@ bundle, set `redis.tls_ca_cert_file` with a `rediss://` or `valkeys://` URL.
 Mount the bundle where the client can read it. Override the connection URL
 and CA path with `OBSR__REDIS__URL` and `OBSR__REDIS__TLS_CA_CERT_FILE`.
 
+## Dispatcher
+
+Use the [dispatcher sample](samples/dispatcher.yaml) as a starting point.
+`dispatcher.listen` is the required bind address for worker connections.
+`keepalive_interval` defaults to `30s`, and `max_connection_age` defaults to `45m`.
+`heartbeat_ttl` defaults to `45s` and must be at least `3s`. The dispatcher
+uses `heartbeat_ttl / 3` as the heartbeat interval (`15s` by default).
+`lease_duration` defaults to `300s` and must be at least twice
+`heartbeat_ttl` and no more than `23h`, inclusive.
+
+`dispatcher.tls` is optional. To terminate TLS at the dispatcher, set both
+`cert_file` and `key_file`. Set `client_ca_file` to require worker client
+certificates (mTLS). All supplied TLS paths must be nonempty.
+
+`dispatcher.capability` is required. Mount the private Ed25519 PKCS#8 PEM
+as `signing_key_file`. Set `signing_kid` to the ID of the matching public key
+in `verification_keys`. Each verification entry must have a unique `kid`
+and a nonempty `public_key_file` pointing to an Ed25519 SubjectPublicKeyInfo
+(SPKI) PEM. Key IDs must contain 1–64 ASCII letters, digits, underscores,
+or hyphens.
+
+To rotate a capability signing key:
+
+1. Add the new public key under a new `kid` to all verifiers, including
+   `dispatcher.capability.verification_keys` and each storage shard's
+   `storage.capability_keys`.
+2. After all verifiers accept the new key, switch `signing_kid` and
+   `signing_key_file` to the new pair and restart the dispatcher.
+3. Keep the old public key in every verifier for at least
+   `lease_duration + 60s` after the last token was signed with it.
+
 ## Storage shards
 
 [`srcstore`](samples/srcstore.yaml) and [`repostore`](samples/repostore.yaml)

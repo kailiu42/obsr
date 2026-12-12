@@ -1,5 +1,53 @@
 {
   "$defs": {
+    "CapabilityIssuerConfig": {
+      "additionalProperties": false,
+      "description": "Keys for issuing and verifying worker capability tokens.",
+      "properties": {
+        "signing_key_file": {
+          "$ref": "#/$defs/Secret",
+          "description": "Ed25519 PKCS#8 PEM signing key loaded from a mounted secret."
+        },
+        "signing_kid": {
+          "description": "Key ID attached to newly issued tokens.",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "type": "string"
+        },
+        "verification_keys": {
+          "description": "Public keys used to verify tokens, including the current signing key's public key.",
+          "items": {
+            "$ref": "#/$defs/CapabilityPublicKeyConfig"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "signing_kid",
+        "signing_key_file",
+        "verification_keys"
+      ],
+      "type": "object"
+    },
+    "CapabilityPublicKeyConfig": {
+      "additionalProperties": false,
+      "description": "A verification key for worker capability tokens.",
+      "properties": {
+        "kid": {
+          "description": "Key ID carried in the token.",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "type": "string"
+        },
+        "public_key_file": {
+          "description": "Ed25519 SubjectPublicKeyInfo PEM file read by the verifier.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kid",
+        "public_key_file"
+      ],
+      "type": "object"
+    },
     "DatabaseConfig": {
       "additionalProperties": false,
       "description": "PostgreSQL connection and pool settings.",
@@ -150,8 +198,12 @@
     },
     "DispatcherSettings": {
       "additionalProperties": false,
-      "description": "Connection settings for dispatcher clients.",
+      "description": "Worker connection, job lease, and capability issuance settings.",
       "properties": {
+        "capability": {
+          "$ref": "#/$defs/CapabilityIssuerConfig",
+          "description": "Signing and verification keys for worker capability tokens."
+        },
         "heartbeat_ttl": {
           "$ref": "#/$defs/Duration",
           "default": "45s",
@@ -162,6 +214,11 @@
           "default": "30s",
           "description": "Interval between transport keepalives."
         },
+        "lease_duration": {
+          "$ref": "#/$defs/Duration",
+          "default": "5m",
+          "description": "Lifetime of a job lease, at least twice the heartbeat TTL."
+        },
         "listen": {
           "description": "Address for worker connections.",
           "type": "string"
@@ -170,10 +227,48 @@
           "$ref": "#/$defs/Duration",
           "default": "45m",
           "description": "Maximum age of a worker connection."
+        },
+        "tls": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DispatcherTlsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "TLS settings for the worker listener, if it terminates TLS."
         }
       },
       "required": [
-        "listen"
+        "listen",
+        "capability"
+      ],
+      "type": "object"
+    },
+    "DispatcherTlsConfig": {
+      "additionalProperties": false,
+      "description": "Certificate paths for establishing TLS with workers.",
+      "properties": {
+        "cert_file": {
+          "description": "Server certificate chain in PEM format.",
+          "type": "string"
+        },
+        "client_ca_file": {
+          "description": "CA bundle for authenticating client certificates; setting it enables mTLS.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key_file": {
+          "description": "Private key for the server certificate.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cert_file",
+        "key_file"
       ],
       "type": "object"
     },
@@ -311,7 +406,7 @@
     },
     "dispatcher": {
       "$ref": "#/$defs/DispatcherSettings",
-      "description": "Worker connection settings."
+      "description": "Worker connection, lease, and capability settings."
     },
     "log": {
       "$ref": "#/$defs/LogConfig",

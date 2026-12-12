@@ -23,7 +23,9 @@ fn mount_secrets(document: &mut Value, mount: &Path) {
         Value::Object(fields) => {
             for (key, value) in fields {
                 let contents: &[u8] = match key.as_str() {
-                    "password_file" | "client_secret_file" | "kek_file" => b"sample-test-only\n",
+                    "password_file" | "client_secret_file" | "kek_file" | "signing_key_file" => {
+                        b"sample-test-only\n"
+                    }
                     "session_keys_file" => b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n",
                     _ => {
                         mount_secrets(value, mount);
@@ -54,19 +56,33 @@ fn mount_secrets(document: &mut Value, mount: &Path) {
 }
 
 #[test]
-fn pre_obsr_47_samples_still_validate() {
+fn pre_obsr_47_api_sample_still_validates() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pre-obsr-47");
-    for component in [Component::Api, Component::Dispatcher] {
-        check(
-            component,
-            &LoadOptions {
-                file: FileSource::Path(fixtures.join(format!("{component}.yaml"))),
-                env: EnvSource::None,
-                secret_files: SecretFiles::PathOnly,
-            },
-        )
-        .unwrap_or_else(|err| panic!("{component} pre-OBSR-47 sample: {err}"));
-    }
+    check(
+        Component::Api,
+        &LoadOptions {
+            file: FileSource::Path(fixtures.join("api.yaml")),
+            env: EnvSource::None,
+            secret_files: SecretFiles::PathOnly,
+        },
+    )
+    .expect("pre-OBSR-47 API sample");
+}
+
+#[test]
+fn pre_obsr_47_dispatcher_sample_requires_capability_configuration() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pre-obsr-47");
+    let error = check(
+        Component::Dispatcher,
+        &LoadOptions {
+            file: FileSource::Path(fixtures.join("dispatcher.yaml")),
+            env: EnvSource::None,
+            secret_files: SecretFiles::PathOnly,
+        },
+    )
+    .expect_err("dispatcher must have capability configuration");
+    assert_eq!(error.issues()[0].path(), "dispatcher.capability");
+    assert_eq!(error.issues()[0].reason(), "missing required field");
 }
 
 #[test]
@@ -111,21 +127,34 @@ fn samples_load_with_mounted_secret_files() {
         check(component, &options)
             .unwrap_or_else(|err| panic!("{component} sample with mounted secrets: {err}"));
 
-        let sections: &[&str] = match component {
-            Component::Api | Component::Dispatcher | Component::Scheduler => &["database", "redis"],
-            _ => &["database"],
-        };
-        for &section in sections {
-            let password_file = document[section]["password_file"]
+        let mounted_files = [
+            Some((
+                "database.password_file",
+                &document["database"]["password_file"],
+            )),
+            matches!(
+                component,
+                Component::Api | Component::Dispatcher | Component::Scheduler
+            )
+            .then(|| ("redis.password_file", &document["redis"]["password_file"])),
+            (component == Component::Dispatcher).then(|| {
+                (
+                    "dispatcher.capability.signing_key_file",
+                    &document["dispatcher"]["capability"]["signing_key_file"],
+                )
+            }),
+        ];
+        for (field, value) in mounted_files.into_iter().flatten() {
+            let secret_file = value
                 .as_str()
-                .unwrap_or_else(|| panic!("{component} sample must mount {section}.password_file"));
-            let unmounted = mount.join("unmounted-password");
-            fs::rename(password_file, &unmounted).expect("unmount the sample password");
+                .unwrap_or_else(|| panic!("{component} sample must mount {field}"));
+            let unmounted = mount.join("unmounted-secret");
+            fs::rename(secret_file, &unmounted).expect("unmount the sample secret");
             let error = check(component, &options)
-                .expect_err("sample must fail when its mounted password is absent");
-            assert_eq!(error.issues()[0].path(), format!("{section}.password_file"));
+                .expect_err("sample must fail when its mounted secret is absent");
+            assert_eq!(error.issues()[0].path(), field);
             assert_eq!(error.issues()[0].reason(), "secret file not found");
-            fs::rename(unmounted, password_file).expect("restore the sample password");
+            fs::rename(unmounted, secret_file).expect("restore the sample secret");
         }
     }
 }
