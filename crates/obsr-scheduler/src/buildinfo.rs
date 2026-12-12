@@ -226,8 +226,10 @@ pub(crate) async fn add_build_counter(
     Ok(())
 }
 
-/// Strip scheduler-only state and project the recipe's public compatibility fields.
-pub(crate) fn fixup(info: &mut BuildInfo, recipe: Option<&PreparedRecipe>) {
+/// Strip worker fields and mirror BSRepServer/BuildInfo.pm:212,221-223.
+/// GET keeps the filename and repository subpackages from BuildJob.pm:955,961.
+/// Only POST supplies parsed subpackages, even when resolution failed.
+pub(crate) fn fixup(info: &mut BuildInfo, uploaded: Option<&PreparedRecipe>) {
     info.job = None;
     info.needed = None;
     info.constraintsmd5 = None;
@@ -239,8 +241,7 @@ pub(crate) fn fixup(info: &mut BuildInfo, recipe: Option<&PreparedRecipe>) {
     info.nosrcpkgs = None;
     info.config = None;
     info.specfile.clone_from(&info.file);
-    if let Some(recipe) = recipe {
-        // Public subpackages describe this recipe, not the previous build's binaries.
+    if let Some(recipe) = uploaded {
         info.subpackages = recipe
             .info
             .subpacks
@@ -472,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn public_buildinfo_describes_the_current_recipe_without_worker_fields() {
+    fn public_upload_replaces_repository_subpackages_without_a_filename() {
         let mut parsed = RecipeInfo::default();
         parsed.subpacks = vec!["current-z".into(), "current-a".into()];
         let recipe = PreparedRecipe {
@@ -480,7 +481,18 @@ mod tests {
             info: Arc::new(parsed),
         };
         let mut info = BuildInfo::default();
-        info.file = Some(recipe.file.to_string());
+        info.subpackages.push("previous".into());
+
+        fixup(&mut info, Some(&recipe));
+
+        assert_eq!(info.subpackages, ["current-a", "current-z"]);
+        assert!(info.file.is_none() && info.specfile.is_none());
+    }
+
+    #[test]
+    fn public_get_keeps_repository_subpackages_without_worker_fields() {
+        let mut info = BuildInfo::default();
+        info.file = Some("pkg.spec".into());
         info.job = Some("old-job".into());
         info.needed = Some(1);
         info.revtime = Some(2);
@@ -491,7 +503,7 @@ mod tests {
         info.versrel = Some("1-2".into());
         info.bcnt = Some(3);
         info.release = Some("2.3".into());
-        info.subpackages.push("stale-binary".into());
+        info.subpackages = vec!["previous-z".into(), "previous-a".into()];
         let mut dep = BuildDependency::default();
         dep.name = Some("gcc".into());
         dep.package = Some("toolchain".parse().expect("OBS package"));
@@ -504,9 +516,9 @@ mod tests {
         dep.notmeta = Some(true);
         info.build_dependencies.push(dep);
 
-        fixup(&mut info, Some(&recipe));
+        fixup(&mut info, None);
 
-        assert_eq!(info.subpackages, ["current-a", "current-z"]);
+        assert_eq!(info.subpackages, ["previous-a", "previous-z"]);
         assert_eq!(info.specfile.as_deref(), Some("pkg.spec"));
         assert_eq!(info.debuginfo, Some(false));
         assert_eq!(info.versrel.as_deref(), Some("1-2"));
