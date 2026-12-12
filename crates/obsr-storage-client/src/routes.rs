@@ -30,7 +30,7 @@ pub const WORKER_UPLOAD_PATH: &str = "/v1/worker/incoming/{job}/{attempt}/{*name
 pub const WORKER_BINARY_PATH: &str = "/v1/worker/repo/{project}/{repo}/{arch}/{package}/{name}";
 /// Service-facing package result file.
 pub const REPO_BINARY_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}/{name}";
-/// Service-facing read of a `:full` selection, or write of a repository upload.
+/// Service-facing read by `_repository` filename, or write of a repository upload.
 pub const REPOSITORY_BINARY_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_repository/{name}";
 /// Service-facing root directory of a published repository.
 pub const PUBLISHED_ROOT: &str = "/v1/published/{project}/{repo}";
@@ -293,7 +293,7 @@ pub fn binary_url(
     repo_url(base, target, [package.as_str(), name.as_str()])
 }
 
-/// Builds the service URL for reading a `:full` selection or deleting an upload.
+/// Builds the service URL for reading by `_repository` filename or deleting an upload.
 ///
 /// # Errors
 ///
