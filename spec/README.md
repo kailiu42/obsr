@@ -3,8 +3,9 @@
 These Quint models specify the protocol behavior required by RFC-0002.
 Change the model with (or before) a corresponding implementation change.
 Each modeled PostgreSQL operation must be atomic in the implementation.
-The dispatcher model exposes named actions for model-based testing and a
-versioned `build_jobs` transition export for comparison with `obsr-db`.
+The models expose named actions for model-based testing and versioned
+transition exports for comparison with `obsr-db`: M1 exports `build_jobs`;
+M2 exports `sign_tasks` and `published_repos`.
 
 ## Running the checks
 
@@ -24,6 +25,7 @@ To update the committed transition export after changing the model:
 
 ```sh
 spec/scripts/quint-ci.sh transitions dispatch > spec/dispatch/transitions.json
+spec/scripts/quint-ci.sh transitions publish > spec/publish/transitions.json
 ```
 
 The runner uses pre-installed backends. On Linux x86-64, use the versions
@@ -163,4 +165,309 @@ capability-token cryptography (tokens are assumed unforgeable),
 `_constraints` matching, signing or import internals, priority preemption,
 wall-clock skew, `Sysrq`, or `UpgradeRequired`. `Drain` stops new claims;
 it does not interrupt running work. Signing and publishing internals
-belong to M2. The MBT driver belongs to OBSR-20.
+belong to M2 below. The dispatcher MBT driver belongs to OBSR-20.
+
+## M2: signing and publishing
+
+### Commit order, recovery, and fencing
+
+1. **Commit in PostgreSQL first, then update `current`.** The
+   `switch_snapshot` compare-and-swap (CAS) is the publication commit
+   point. The PostgreSQL pointer is authoritative; the `current` symlink
+   used for downloads is derived from it. A crash between commit and
+   `Flip` leaves readers on the previous complete snapshot (or with no
+   snapshot on first publication) until reconciliation.
+2. **Recover from durable state, not from an interrupted step.** A crash
+   drops instance-local state. Signing resumes on a new lease after
+   reaping; already signed files can be reused. A publisher reconciles
+   `current` on restart, then uses a fresh `Begin` for any retry. It does
+   not resume an interrupted staging directory or write to PostgreSQL
+   during recovery. The next `Begin` supersedes an abandoned `publishing`
+   row; unacknowledged requests are redelivered.
+3. **Fence database writes and serialize volume updates separately.** A
+   PostgreSQL session advisory lock coordinates publishers for a
+   project/repository pair (prp), but an instance can lose it without
+   knowing. `Begin` can supersede in-flight work even on a stale instance;
+   it is not a CAS. Every publication row update advances its generation.
+   `Switch` and `Fail` require the generation returned by `Begin` and
+   state `publishing`. This generation CAS also rules out an intervening
+   pointer write, even one that restored the same pointer. `Unpublish`
+   requires the expected generation, clears the PostgreSQL pointer, and
+   reconciles the link under the same rules as `Flip`.
+
+Each staging and sealed directory has a unique `<generation>-<nonce>`
+name, where the generation comes from `Begin`. The nonce prevents name
+reuse after a point-in-time PostgreSQL restore. Only its creator writes
+the directory, and no one mutates a sealed snapshot.
+
+`Flip`, `Recover`, and `GC` take `flock` on `published/<prp>/.lock`.
+`Flip` and `Recover` re-read the PostgreSQL pointer **while holding that
+lock**, and remove `current` if the pointer is null. Without the lock and
+re-read, a paused publisher could point `current` at a snapshot that GC
+has already removed, even if its earlier CAS was valid.
+
+Under the same lock, GC reads the row generation (`G_read`), the
+PostgreSQL pointer and the `current` target. It only removes directories
+that are strictly older than `G_read`, are named by neither reference,
+and have passed the grace period. The generation check excludes
+unreferenced snapshots that can still win `Switch`. Removal first
+renames the directory into `.trash/` atomically, then deletes it
+recursively. The volume lock relies on RFC-0001 D11: one repostore writer
+per shard, a publisher sidecar sharing its local RWO volume, and working
+atomic rename, symlink and `flock` semantics on that volume. Moving to a
+shared filesystem such as NFS requires re-evaluating those guarantees.
+
+### Signing executor (OBSR-21)
+
+| Step | Operation | Durable change |
+| --- | --- | --- |
+| S0 `Claim` | `PgSignTaskQueue::claim` uses `SKIP LOCKED` and issues a new attempt and lease. `Renew` extends a still-valid lease. | Running task and lease in PostgreSQL. |
+| S1 `Prepare` | Read the RPM header and compute the digest. | None. |
+| S2 `SignParams` | Ask `SignService` for the timestamp, key ID, and hashed subpackets. | None. |
+| S3 `SignDigest` | Ask `SignService` to sign the digest. A backend error produces no writeback and no success. | None. |
+| S4 `WriteBack` | For each RPM, write a temporary file, fsync it, rename it over the original in the sealed job tree, and fsync the directory. Skip RPMs already bearing a valid project signature. Never modify a linked inode in place. | Valid signed RPMs on the volume. |
+| S5 `Complete` | After all files are durable, call `PgSignTaskQueue::complete`. Fence on the task attempt and lease and on the job still being `signing` on the expected job attempt. | Task success and job `signing → finished` in one transaction, with import notification. |
+| `Recover` | Remove only this instance's temporary files. `Reap` (`requeue_expired`) retries expired tasks up to the attempt cap; the next claim can reuse completed writebacks. | Recovery itself does not write PostgreSQL. |
+
+Cancellation cancels a pending task with its job. A running task is
+settled by `Complete` or `Reap` after cancellation. Late writeback
+from a stale attempt must still write a valid signature, but cannot
+complete the job. Exhausted signing attempts finish the job with a failed
+result. The importer may archive that failure, but must not link its
+binaries into `build/`. Successful imports link only signed RPMs and
+request publication of the resulting inputs.
+
+### Publisher (OBSR-22)
+
+| Step | Operation for one prp | Durable change |
+| --- | --- | --- |
+| P0 `Acquire` | Take `session_lock("publish", prp)`. | Session-owned PostgreSQL lock; released on session loss. |
+| P1 `Recover` | Reconcile `current` to a fresh read of the PostgreSQL pointer under the volume lock. | Link only. |
+| P2 `Begin` | `PgPublishedRepos::begin` returns a fresh generation `g`. | `publishing(g)` in PostgreSQL. |
+| P3 `Stage` | Create `published/<prp>/.<g>-<nonce>.tmp` and hard-link the imported RPMs for the captured inputs from `build/`. | Unsealed directory. |
+| P4 `Meta` | Generate metadata with `createrepo_c`. | Unsealed directory. |
+| P5 `SignMeta` | Sign `repomd.xml` with `SignService`. An error must not allow sealing. | Unsealed directory. |
+| P6 `Seal` | Fsync the tree, rename it to `<g>-<nonce>` and fsync the parent directory. Do not write to the snapshot again. | Sealed snapshot. |
+| P7 `Switch` | Call `switch_snapshot(expected_generation = g)`. On `StaleGeneration`, abandon this round and leave its directory to GC. A failed run can call `mark_failed` with the same fence. | On success, the new pointer and its inputs commit in PostgreSQL. |
+| P8 `Flip` | Under the volume lock, re-read the pointer, rename a temporary symlink over `current` (or remove `current` for a null pointer), then fsync the directory. | Link only. |
+| P9 `Ack` | Acknowledge a persistent publish request only if the snapshot referenced by PostgreSQL contains inputs at least as recent as the request's. | Request acknowledgement. |
+| P10 `GC` | Apply the deletion rule above under the volume lock. | Eligible directories moved out of the snapshot namespace. |
+
+Publication requests are durable and delivered at least once. The model
+does not choose between an event consumer cursor and a task queue.
+Duplicate delivery is safe; neither an advisory lock nor a cached
+generation is evidence that a request has been satisfied.
+On restart, reconciliation may take the volume lock directly, without
+waiting for an advisory holder blocked on a signing RPC. If GC removed
+a superseded staging directory, abandon that round and release the
+session rather than waiting forever for a file that cannot reappear.
+
+### Properties and regression tests
+
+| Property | Contract |
+| --- | --- |
+| P-S1 | Both references, when present, target existing sealed snapshots with signed metadata and immutable contents. |
+| P-S2 | Imported RPMs have valid project signatures and do not become unsigned; every published RPM comes from the imported inputs captured at `Stage`. |
+| P-S3 | Each job attempt finishes signing at most once, task success requires complete writeback, and stale attempts can write back only valid signatures. |
+| P-S4 | Each generation is fenced to the publisher that began it, and each directory is written only by its creator. |
+| P-S5 | GC removes only unreferenced, old-enough directories whose generation cannot win a CAS. |
+| P-S6 | The generation visible through `current` does not go backwards between unpublishes. |
+| P-S7 | Pointer divergence retains a pending flip or recovery; inputs newer than the committed snapshot retain a pending request or in-flight publication. |
+| P-S8 | Writes follow the `sign_tasks`, `published_repos`, and shared `build_jobs` transition tables. |
+| P-L1 | With fair progress, `current` eventually remains equal to the PostgreSQL pointer. |
+| P-L2 | With fair progress and a signer that eventually remains available, each imported version eventually becomes visible or an unpublish is requested. A newer visible version also satisfies the obligation. |
+| P-L3 | With fair progress and a signer that eventually remains available, all signing tasks eventually remain terminal. |
+
+Safety requires no fairness. Liveness uses weak fairness for protocol
+progress (including `Reap`, `Import` and `Tick`) and `Restart`, not for
+faults. `signerOk` means at least one signer is available and the key
+backend is healthy. P-L2 and P-L3 assume that condition eventually holds
+permanently; neither requires a particular signer instance to remain up.
+
+Deterministic witness tests exercise the safety properties, including
+late writeback, and cover the six `sign_tasks` and eight
+`published_repos` edges across scenarios. `allEdgesCovered` is a
+reachability observation, not an invariant. The `TransitionExport` v1
+file contains those two tables in database export order; `build_jobs`
+is checked by P-S8 and exported only by M1.
+
+The normative instances have no `BUGS` enabled. The mutant checks and
+counterexample tests exercise these implementation requirements:
+
+| Mutation | Required behavior |
+| --- | --- |
+| `switch_no_cas` | Losing the session lock must not let a stale instance win `Switch` (P-S4). |
+| `pg_first_no_recover` | A crash after `Switch` must leave a route to reconcile `current` (P-S7). |
+| `flip_before_switch` | Do not expose a speculative snapshot before its CAS; a losing attempt can make readers go backwards (P-S6). |
+| `flip_unlocked` | Serialize `Flip` with GC and re-read the pointer under the lock (P-S1). |
+| `gc_ignores_inflight` | Do not remove an unreferenced snapshot that can still win `Switch` (P-S1). |
+| `complete_before_writeback` | Complete only after all RPMs have durable valid signatures (P-S2). |
+| `fail_open` | A signing error must not produce a writeback or a successful import of unsigned RPMs (P-S2). |
+| `ack_without_check` | Do not acknowledge new inputs on the strength of an older snapshot (P-S7). |
+
+### Bounds and composition
+
+| Setting | TLC | Fixed-seed simulation |
+| --- | --- | --- |
+| Repository pairs | 1 | 1 |
+| Jobs and RPMs | 2 jobs, 1 RPM each | 2 jobs, with a second RPM in job 1 |
+| Executors, signers, publishers | 2 of each | 2 of each |
+| `SIGN_ATTEMPTS`, `LEASE_TICKS`, `GRACE_TICKS` | 2, 2, 1 | 2, 2, 1 |
+| Total disturbances | 3 | 5 |
+
+Allow at most two crashes and one each of advisory lock loss, duplicate
+delivery, key backend error, signer outage, publish failure, cancellation
+and unpublish. Lock loss and crash can occur in the same trace. Time is
+represented by saturating lease and grace countdowns. `MAX_GEN` is
+checked as an invariant bound, not used to clip generations or suppress
+writes. The model omits the directory nonce, treats signing RPCs as
+synchronous, and records temporary directory contents only as far as the
+publisher needs to decide its next step. Recovery never resumes an
+unsealed directory.
+
+The whole `publish` model and the two components share pure transitions.
+`Import` is the only action that transfers data from signing to
+publication. The publishing component replaces successful imports with
+bounded `EnvImport` actions that can occur at any time and represent
+already signed inputs. Thus it must admit every successful import
+sequence from the signing component. A step local to one half stutters
+in the other; `Tick` projects to the two local countdown updates, or
+stutters where no countdown advances. The full model also gates
+`SignMeta` on signer availability. The publication liveness argument
+uses only a suffix on which this gate stays open for P-L2; P-L1 depends on
+flip and recovery, not on a signer.
+
+`publish_sign_tlc` exhausts signing safety and P-L3. A successful import
+is possible only once per job (`finished → done`); a failure archive
+does not add inputs. Consequently the publisher can always take the
+corresponding `EnvImport`. The components each count just their own
+faults: deleting the other component's faults can only enable more
+choices. Signer crashes and outages project to the same endpoint
+removal with different budget charges. P-S2 and P-S8 are conjunctions
+of the two local checks. `publish_projection` additionally samples the
+before/after mapping, but is not the induction or the liveness proof.
+
+#### Publication induction
+
+`publish_induction` starts from `pubInit`. For every enabled event it
+calls `pubNext`, checks `safePub`, the directory shape and the progress
+mapping **on the result of the write**, then keeps a representative for
+the next step. The `checked` bit carries a failed obligation into TLC
+even if two writes have the same projected successor. The generation
+bound (`< 12`) is checked on successors, never a guard on `Begin`.
+
+The following reductions preserve the reads of every action:
+
+* Rename the two job IDs by first successful import. Publication uses
+  only membership, subset and cardinality; actor IDs are independent.
+  `Redeliver` ignores the caller. Both publishers otherwise remain
+  distinct, including their local phases after `LockLoss`.
+* Keep PG, `current`, and all directories of building actors, even
+  superseded ones. `Stage` uses the fresh generation from `Begin`;
+  `Meta`, `SignMeta` and `Seal` must see whether GC removed their
+  directory. `Switch` can reference only its own sealed generation,
+  and `Flip`/`RecoverPub` read PG. No action can reintroduce an omitted
+  name: generations increase, and even a delayed `Stage` has reserved
+  its name in the retained footprint. After the build phase, cached
+  inputs, generation and target are dead; only the phase is read.
+* A discarded directory is never written again except for its timer
+  and deletion. `Tick` updates each retained timer independently. A
+  `GC` of a discarded directory stutters on the representative;
+  `frameCase` checks the guard and removal for both timer values and
+  all orderings against the PG generation. Neither the owner's ID nor
+  the contents enter the guard. For retained directories TLC explores
+  actual `Tick` and `GC`, including a stale builder losing its files.
+* The transition **history** is observational only. Keep the cumulative
+  edge-validity bit checked by P-S8, not the set used for coverage.
+  `pS8WitnessTest` checks the union of edges over independent traces:
+  two tasks cannot take all mutually exclusive terminal edges at once.
+
+#### Fairness transfer
+
+The system schedules action families, not individual actors. In the
+signing projection, `Claim` is bounded by attempts; `Prepare`, both RPC
+steps, `WriteBack` and `Complete` are bounded by those claims and file
+counts. `Reap`, `Import`, restarts, recoveries and signer returns are
+also finite (each needs a claim, job or budgeted fault). A continuously
+enabled instance cannot be starved by infinitely many other instances
+of its family. `Tick` is shared: a positive signing timer continuously
+enables it, and on every such tick the signing projection changes.
+No fairness is assumed for `Renew`, backend recovery or faults.
+
+Publication uses `publish_progress` for P-L1/P-L2. The induction checks
+the rank descent and enabled progress witnesses for each representative.
+The abstract state records pointer disagreement, unmet demand (not
+withdrawn and visible input count below imported count), and fuel.
+The concrete rank orders remaining disturbances plus imports, remaining
+PG writes, disagreement, pending demand and the sum of actor phase
+ranks lexicographically. Fuel starts at the initial rank and bounds it
+from above: a control step decreases rank by at least one and spends
+one fuel unit. `refines` checks that the abstract successor is allowed
+even at the smallest such fuel. Zero fuel admits no outstanding
+obligation. Inputs only grow, so eventual permanent absence of unmet
+demand implies P-L2 for each imported version, including when a newer
+version satisfies an earlier request.
+Local signing events and `Idle` stutter, successful `Import` advances,
+and timers and GC preserve the progress projection. Once control stops
+changing, GC can still remove files but cannot disable a phase: missing
+files cause an abort. While the pointers differ, a pending flip,
+restart or recovery can advance independently of signer availability.
+While publication is owed, a protocol action can advance once the
+signer stays available. In a frozen control state the corresponding
+family stays enabled, and **any** instance executing it advances control.
+Weak fairness therefore rules out a permanent stutter in each case;
+there is no fairness premise on new inputs or faults. Recheck the
+mapping if actions acquire new cross-component reads or repeatable faults.
+
+### Verification
+
+Run `typecheck`, `test`, `sim`, `mutants`, and `transitions --check` as
+above. The runner's `sim` uses 5,000 samples with seed `0x5eed57` and also
+runs `publish_projection` from `publish/components.qnt` with `traceInit`
+and `traceStep`. The nightly jobs discover `publish` automatically.
+These commands route TLC to `publish_sign_tlc` in `components.qnt` and
+the publication checks in `induction.qnt` and `progress.qnt`:
+
+```sh
+spec/scripts/quint-ci.sh tlc publish safety
+spec/scripts/quint-ci.sh tlc publish liveness
+spec/scripts/quint-ci.sh sim-deep
+```
+
+The optional full-graph attempt uses `publish_tlc`:
+
+```sh
+timeout 60m spec/scripts/quint-ci.sh tlc publish safety --full
+timeout 60m spec/scripts/quint-ci.sh tlc publish liveness --full
+```
+
+A timeout is not a proof, and an observation trace is not an invariant
+failure. Keep the commands, bounds, elapsed times, generated and
+distinct state counts, and observation results with the verification
+record. Component state counts are not counts of reachable states in
+the full model. The approved composition uses the same RFC bounds;
+the full-graph attempt is not required for the component proofs.
+
+Changes to the shared table also need the M1 checks above. Compare the
+M2 export's six plus eight edges to `obsr-db` and run its transition
+tests. For runner changes, check shell syntax and lint:
+
+```sh
+bash -n spec/scripts/quint-ci.sh && shellcheck spec/scripts/quint-ci.sh
+cargo test --locked -p obsr-db --lib transitions::tests
+cargo xtask check-arch
+```
+
+### Out of scope
+
+* Key and KEK rotation, historical key lookup, and cryptographic
+  correctness. Successful `SignService` signatures are assumed valid
+  and unforgeable.
+* Metadata contents generated by `createrepo_c`, HTTP downloads and
+  range requests, and rsync hooks.
+* Filesystem reordering on power loss. The implementation must preserve
+  file fsync → rename → directory fsync before the corresponding
+  PostgreSQL commit.
+* How the scheduler produces `repo.finished`; an import is assumed
+  eventually to produce a durable publication request. Non-RPM
+  formats such as deb, arch, and apk are not modeled.
