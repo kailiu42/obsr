@@ -28,6 +28,9 @@ pub use connection::RedisConnection;
 
 use keys::Keys;
 
+/// Largest exclusive log end for which Lua doubles represent every byte offset exactly.
+pub const MAX_LOG_END: u64 = 1 << 53;
+
 // XADD and expiration must be indivisible even if the producer dies immediately.
 // Lua does not roll back earlier writes on error, so check expiration permission
 // before XADD. The TTL argument has already been validated by the caller.
@@ -35,9 +38,31 @@ const APPEND_LOG: &str = r"
 if not redis.acl_check_cmd('PEXPIRE', KEYS[1], ARGV[4]) then
     return redis.error_reply('NOPERM log append requires PEXPIRE')
 end
-redis.call('XADD', KEYS[1], 'MAXLEN', '~', ARGV[1], ARGV[2], 'd', ARGV[3])
+local tail = 0
+local last = redis.call('XREVRANGE', KEYS[1], '+', '-', 'COUNT', 1)[1]
+if last then
+    local digits = string.match(last[1], '^(%d+)%-1$')
+    local fields = last[2]
+    -- Neither parsing 2^53 + 1 nor adding 1 to 2^53 can detect overflow.
+    if not digits or #digits > 16 or (#digits == 16 and digits > '9007199254740992')
+        or #fields ~= 2 or fields[1] ~= 'd' then
+        return redis.error_reply('ERR invalid live log stream tail')
+    end
+    local base = tonumber(digits)
+    if #fields[2] > 9007199254740992 - base then
+        return redis.error_reply('ERR invalid live log stream tail')
+    end
+    tail = base + #fields[2]
+end
+local offset, data = tonumber(ARGV[2]), ARGV[3]
+local stop = offset + #data
+if #data == 0 or tail >= stop then return math.min(tail, stop) end
+local start = math.max(tail, offset)
+if start > offset then data = string.sub(data, start - offset + 1) end
+-- Implicit conversion can round large IDs or use scientific notation.
+redis.call('XADD', KEYS[1], 'MAXLEN', '~', ARGV[1], string.format('%.0f-1', start), 'd', data)
 redis.call('PEXPIRE', KEYS[1], ARGV[4])
-return 1
+return stop
 ";
 
 /// Configuration for the ephemeral Valkey client.
@@ -235,26 +260,38 @@ impl Redis {
             .await
     }
 
-    /// Append a log chunk at a byte offset and atomically refresh the stream TTL.
+    /// Atomically append only bytes beyond the current tail and return the acknowledged offset.
+    ///
+    /// A new suffix refreshes the TTL and acknowledges `offset + data.len()`.
+    /// Gaps are preserved. Empty or already covered chunks acknowledge the smaller
+    /// of that end and the tail (zero for a missing stream), without creating a
+    /// key or refreshing its TTL. Retrying after a timeout is idempotent while
+    /// the stream exists, even if another writer has advanced the tail.
     ///
     /// # Errors
     ///
-    /// Valkey rejects an offset that is no greater than the last appended offset.
-    /// Other command failures and timeouts are also returned to the caller.
+    /// Rejects ends above [`MAX_LOG_END`] locally. Also returns errors for an
+    /// invalid stream tail, command failures or timeouts.
     pub async fn append_log(
         &self,
         job: &str,
         attempt: u32,
         offset: u64,
         data: &[u8],
-    ) -> RedisResult<()> {
+    ) -> RedisResult<u64> {
+        if offset
+            .checked_add(data.len() as u64)
+            .is_none_or(|end| end > MAX_LOG_END)
+        {
+            return Err((ErrorKind::Client, "log end exceeds MAX_LOG_END").into());
+        }
         self.query(
             client::cmd("EVAL")
                 .arg(APPEND_LOG)
                 .arg(1)
                 .arg(self.0.keys.log(job, attempt))
                 .arg(self.0.log_max_chunks)
-                .arg(format!("{offset}-1"))
+                .arg(offset)
                 .arg(data)
                 .arg(self.0.log_ttl_ms),
         )
@@ -288,37 +325,60 @@ impl Redis {
         chunks.into_iter().map(parse_log_chunk).collect()
     }
 
+    /// Find the last retained chunk starting at or before `offset` across the full `u64` range.
+    ///
+    /// The chunk may end at or before `offset` in a gap or past the tail.
+    /// Returns `None` before the first retained chunk or for a missing, expired
+    /// or empty stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the command fails, times out, or returns an invalid chunk.
+    pub async fn seek_log(
+        &self,
+        job: &str,
+        attempt: u32,
+        offset: u64,
+    ) -> RedisResult<Option<LogChunk>> {
+        self.last_chunk(self.0.keys.log(job, attempt), &format!("{offset}-1"))
+            .await
+    }
+
     /// Return the exclusive end byte offset of the latest live log chunk, if any.
     ///
     /// Trimming older chunks does not change this offset. Missing, expired,
     /// and empty streams return `None`.
     ///
-    /// Calling this and then [`Self::append_log`] is not atomic; use a single
-    /// writer per job attempt when resuming a stream from this offset.
+    /// Use [`Self::append_log`] directly to read the tail and append atomically.
     ///
     /// # Errors
     ///
     /// Returns an error if the command fails, times out, returns an invalid
     /// chunk, or the exclusive end exceeds `u64::MAX`.
     pub async fn log_end(&self, job: &str, attempt: u32) -> RedisResult<Option<u64>> {
+        let Some(LogChunk { offset, data }) =
+            self.last_chunk(self.0.keys.log(job, attempt), "+").await?
+        else {
+            return Ok(None);
+        };
+        offset
+            .checked_add(data.len() as u64)
+            .map(Some)
+            .ok_or_else(|| (ErrorKind::UnexpectedReturnType, "log end offset overflow").into())
+    }
+
+    async fn last_chunk(&self, key: String, upper: &str) -> RedisResult<Option<LogChunk>> {
         let mut chunks: Vec<WireChunk> = self
             .query(
                 client::cmd("XREVRANGE")
-                    .arg(self.0.keys.log(job, attempt))
-                    .arg("+")
+                    .arg(key)
+                    .arg(upper)
                     .arg("-")
                     .arg("COUNT")
                     .arg(1),
             )
             .await?;
-        let Some(chunk) = chunks.pop() else {
-            return Ok(None);
-        };
-        let LogChunk { offset, data } = parse_log_chunk(chunk)?;
-        offset
-            .checked_add(data.len() as u64)
-            .map(Some)
-            .ok_or_else(|| (ErrorKind::UnexpectedReturnType, "log end offset overflow").into())
+        chunks.pop().map(parse_log_chunk).transpose()
     }
 
     /// Start the configured retention period at job completion without creating a key.
@@ -442,6 +502,8 @@ pub enum RedisOp {
     AppendLog,
     /// Read log chunks.
     ReadLog,
+    /// Locate a retained chunk by byte offset.
+    SeekLog,
     /// Read the exclusive end offset of a live log.
     LogEnd,
     /// Set a finished stream's retention.
@@ -465,6 +527,7 @@ impl RedisOp {
             Self::PutCache => "put_cache",
             Self::AppendLog => "append_log",
             Self::ReadLog => "read_log",
+            Self::SeekLog => "seek_log",
             Self::LogEnd => "log_end",
             Self::FinishLog => "finish_log",
             Self::Publish => "publish",

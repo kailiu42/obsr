@@ -7,7 +7,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 use std::time::Duration;
 
-use obsr_db::redis::{LogChunk, Redis, RedisOp, RedisOptions, best_effort};
+use obsr_db::redis::{LogChunk, MAX_LOG_END, Redis, RedisOp, RedisOptions, best_effort};
 use obsr_db::testing::TestRedis;
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncConnectionConfig, Client, ConnectionAddr, ConnectionInfo, RedisResult};
@@ -108,15 +108,15 @@ async fn worker_hints_cache_and_abandoned_logs_expire() -> TestResult {
 }
 
 #[tokio::test]
-async fn stream_rejects_retries_and_ranges_by_byte_offset() -> TestResult {
+async fn stream_ranges_by_byte_offset() -> TestResult {
     let test = TestRedis::start().await;
     let redis = test.redis();
     redis.append_log("job", 1, 0, b"zero").await?;
     assert_eq!(redis.log_end("job", 1).await?, Some(4));
     redis.append_log("job", 1, 4, b"\0\xff").await?;
     redis.append_log("job", 1, 6, b"last").await?;
-    assert!(redis.append_log("job", 1, 6, b"retry").await.is_err());
-    assert!(redis.append_log("job", 1, 5, b"late").await.is_err());
+    assert_eq!(redis.append_log("job", 1, 6, b"last").await?, 10);
+    assert_eq!(redis.append_log("job", 1, 5, b"late").await?, 9);
     assert_eq!(redis.log_end("job", 1).await?, Some(10));
     assert_eq!(redis.log_end("job", 2).await?, None);
 
@@ -151,7 +151,15 @@ async fn stream_rejects_retries_and_ranges_by_byte_offset() -> TestResult {
             .is_empty()
     );
 
-    redis.append_log("job", 1, u64::MAX, b"highest").await?;
+    let mut conn = wire(&test).await?;
+    let key = format!("{}log:job:1", test.key_prefix());
+    redis::cmd("XADD")
+        .arg(&key)
+        .arg(format!("{}-1", u64::MAX))
+        .arg("d")
+        .arg(b"highest")
+        .query_async::<String>(&mut conn)
+        .await?;
     assert!(
         redis
             .log_end("job", 1)
@@ -177,8 +185,6 @@ async fn stream_rejects_retries_and_ranges_by_byte_offset() -> TestResult {
         }]
     );
 
-    let mut conn = wire(&test).await?;
-    let key = format!("{}log:job:1", test.key_prefix());
     assert!(
         redis::cmd("PEXPIRE")
             .arg(&key)
@@ -190,6 +196,310 @@ async fn stream_rejects_retries_and_ranges_by_byte_offset() -> TestResult {
     let remaining: i64 = redis::cmd("PTTL").arg(key).query_async(&mut conn).await?;
     assert!((3_590_000..=3_600_000).contains(&remaining));
     assert!(!redis.finish_log("job", 2).await?);
+
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn append_log_deduplicates_retries_without_refreshing_expiration() -> TestResult {
+    let test = TestRedis::start().await;
+    let redis = test.redis();
+    let mut conn = wire(&test).await?;
+    let key = format!("{}log:job:1", test.key_prefix());
+    let empty_key = format!("{}log:job:2", test.key_prefix());
+    assert_eq!(redis.append_log("job", 2, 8, b"").await?, 0);
+    assert_eq!(
+        redis::cmd("EXISTS")
+            .arg(empty_key)
+            .query_async::<usize>(&mut conn)
+            .await?,
+        0
+    );
+
+    assert_eq!(redis.append_log("job", 1, 0, b"abcd").await?, 4);
+    // Shorten the deadline so even an immediate refresh to the configured TTL changes it.
+    assert!(
+        redis::cmd("PEXPIRE")
+            .arg(&key)
+            .arg(20_000)
+            .query_async::<bool>(&mut conn)
+            .await?
+    );
+    let deadline: i64 = redis::cmd("PEXPIRETIME")
+        .arg(&key)
+        .query_async(&mut conn)
+        .await?;
+
+    assert_eq!(redis.append_log("job", 1, 0, b"abcd").await?, 4);
+    assert_eq!(redis.append_log("job", 1, 1, b"bc").await?, 3);
+    assert_eq!(redis.append_log("job", 1, 2, b"").await?, 2);
+    assert_eq!(redis.append_log("job", 1, 8, b"").await?, 4);
+    assert_eq!(
+        redis::cmd("XLEN")
+            .arg(&key)
+            .query_async::<usize>(&mut conn)
+            .await?,
+        1
+    );
+    assert_eq!(
+        redis::cmd("PEXPIRETIME")
+            .arg(&key)
+            .query_async::<i64>(&mut conn)
+            .await?,
+        deadline
+    );
+
+    assert_eq!(redis.append_log("job", 1, 2, b"cdef").await?, 6);
+    assert_eq!(redis.append_log("job", 1, 8, b"ghi").await?, 11);
+    let limit = NonZeroUsize::new(4).expect("range limit is nonzero");
+    assert_eq!(
+        redis.read_log("job", 1, .., limit).await?,
+        [
+            LogChunk {
+                offset: 0,
+                data: b"abcd".to_vec(),
+            },
+            LogChunk {
+                offset: 4,
+                data: b"ef".to_vec(),
+            },
+            LogChunk {
+                offset: 8,
+                data: b"ghi".to_vec(),
+            },
+        ]
+    );
+    let remaining: i64 = redis::cmd("PTTL").arg(key).query_async(&mut conn).await?;
+    let ttl_ms = i64::try_from(RedisOptions::default().log_ttl.as_millis())?;
+    assert!(
+        (ttl_ms / 2..=ttl_ms).contains(&remaining),
+        "new bytes should reset the TTL; remaining {remaining}ms"
+    );
+
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn append_log_validates_its_offset_range_before_sending() -> TestResult {
+    let test = TestRedis::start().await;
+    let redis = test.redis();
+    let offset = MAX_LOG_END - 2;
+    assert_eq!(
+        redis.append_log("job", 1, offset, b"ab").await?,
+        MAX_LOG_END
+    );
+    assert_eq!(
+        redis
+            .read_log("job", 1, offset..=offset, NonZeroUsize::MIN)
+            .await?,
+        [LogChunk {
+            offset,
+            data: b"ab".to_vec(),
+        }]
+    );
+
+    // Nothing accepts connections or replies at this address.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let unresponsive = Redis::new(
+        format!("redis://{}/", listener.local_addr()?),
+        RedisOptions {
+            key_prefix: test.key_prefix().to_owned(),
+            ..RedisOptions::default()
+        },
+    )?;
+    for client in [redis, &unresponsive] {
+        for offset in [MAX_LOG_END, u64::MAX] {
+            let error = timeout(WAIT, client.append_log("job", 2, offset, b"x"))
+                .await?
+                .expect_err("the end is outside the permitted append range");
+            assert_eq!(error.kind(), redis::ErrorKind::Client, "offset {offset}");
+        }
+    }
+
+    let mut conn = wire(&test).await?;
+    assert_eq!(
+        redis::cmd("EXISTS")
+            .arg(format!("{}log:job:2", test.key_prefix()))
+            .query_async::<usize>(&mut conn)
+            .await?,
+        0
+    );
+
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn append_log_rejects_a_tail_beyond_the_exact_integer_range() -> TestResult {
+    let test = TestRedis::start().await;
+    let redis = test.redis();
+    let mut conn = wire(&test).await?;
+    // Both an out-of-range start and an in-range start with an out-of-range end
+    // must be rejected rather than rounded down and treated as a duplicate.
+    for (attempt, offset) in [(1, MAX_LOG_END + 1), (2, MAX_LOG_END)] {
+        let key = format!("{}log:job:{attempt}", test.key_prefix());
+        redis::cmd("XADD")
+            .arg(&key)
+            .arg(format!("{offset}-1"))
+            .arg("d")
+            .arg(b"x")
+            .query_async::<String>(&mut conn)
+            .await?;
+        redis::cmd("PEXPIRE")
+            .arg(&key)
+            .arg(20_000)
+            .query_async::<bool>(&mut conn)
+            .await?;
+        assert!(
+            redis.append_log("job", attempt, 0, b"x").await.is_err(),
+            "accepted invalid tail starting at {offset}"
+        );
+        assert_eq!(
+            redis::cmd("XLEN")
+                .arg(key)
+                .query_async::<usize>(&mut conn)
+                .await?,
+            1,
+            "tail at offset {offset} should be untouched"
+        );
+    }
+
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_log_writers_acknowledge_their_own_windows() -> TestResult {
+    async fn append_windows(
+        redis: &Redis,
+        source: &[u8],
+        step: usize,
+        width: usize,
+    ) -> RedisResult<()> {
+        for start in (0..source.len()).step_by(step) {
+            let end = (start + width).min(source.len());
+            let ack = redis
+                .append_log("job", 1, start as u64, &source[start..end])
+                .await?;
+            assert_eq!(ack, end as u64, "window {start}..{end}");
+        }
+        Ok(())
+    }
+
+    let test = TestRedis::start().await;
+    let redis = test.redis();
+    let other = Redis::new(
+        test.url(),
+        RedisOptions {
+            key_prefix: test.key_prefix().to_owned(),
+            ..RedisOptions::default()
+        },
+    )?;
+    let source: Vec<u8> = (0..=u8::MAX).cycle().take(2048).collect();
+    let (first, second) = tokio::join!(
+        append_windows(redis, &source, 7, 7),
+        append_windows(&other, &source, 5, 11),
+    );
+    first?;
+    second?;
+
+    let limit = NonZeroUsize::new(source.len() + 1).expect("range limit is nonzero");
+    let chunks = redis.read_log("job", 1, .., limit).await?;
+    let mut end = 0;
+    for LogChunk { offset, data } in chunks {
+        assert_eq!(offset, end as u64, "chunks must be contiguous");
+        assert!(!data.is_empty(), "empty chunk at offset {offset}");
+        let start = end;
+        end += data.len();
+        assert_eq!(
+            source.get(start..end),
+            Some(data.as_slice()),
+            "bytes at offsets {start}..{end}"
+        );
+    }
+    assert_eq!(end, source.len());
+    assert_eq!(redis.log_end("job", 1).await?, Some(source.len() as u64));
+
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn seek_log_finds_the_last_retained_chunk_at_or_before_an_offset() -> TestResult {
+    let test = TestRedis::start().await;
+    let redis = test.redis();
+    let first = LogChunk {
+        offset: 10,
+        data: b"abcd".to_vec(),
+    };
+    let second = LogChunk {
+        offset: 14,
+        data: b"ef".to_vec(),
+    };
+    let last = LogChunk {
+        offset: 20,
+        data: b"ghi".to_vec(),
+    };
+    for chunk in [&first, &second, &last] {
+        redis
+            .append_log("job", 1, chunk.offset, &chunk.data)
+            .await?;
+    }
+    for (offset, expected) in [
+        (9, None),
+        (10, Some(&first)),
+        (12, Some(&first)),
+        (16, Some(&second)),
+        (25, Some(&last)),
+        (u64::MAX, Some(&last)),
+    ] {
+        assert_eq!(
+            redis.seek_log("job", 1, offset).await?.as_ref(),
+            expected,
+            "seek offset {offset}"
+        );
+    }
+    assert_eq!(redis.seek_log("job", 2, 12).await?, None);
+
+    let mut conn = wire(&test).await?;
+    redis.append_log("job", 2, 0, b"x").await?;
+    assert_eq!(
+        redis::cmd("XTRIM")
+            .arg(format!("{}log:job:2", test.key_prefix()))
+            .arg("MAXLEN")
+            .arg(0)
+            .query_async::<usize>(&mut conn)
+            .await?,
+        1
+    );
+    assert_eq!(redis.seek_log("job", 2, 12).await?, None);
+
+    let key = format!("{}log:job:1", test.key_prefix());
+    redis::cmd("XTRIM")
+        .arg(&key)
+        .arg("MAXLEN")
+        .arg(1)
+        .query_async::<usize>(&mut conn)
+        .await?;
+    assert_eq!(redis.seek_log("job", 1, 12).await?, None);
+    assert_eq!(redis.seek_log("job", 1, 25).await?, Some(last));
+
+    assert!(
+        redis::cmd("PEXPIRE")
+            .arg(key)
+            .arg(1)
+            .query_async::<bool>(&mut conn)
+            .await?
+    );
+    timeout(WAIT, async {
+        while redis.seek_log("job", 1, 25).await?.is_some() {
+            sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, redis::RedisError>(())
+    })
+    .await??;
 
     test.close().await;
     Ok(())
