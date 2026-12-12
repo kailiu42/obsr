@@ -21,8 +21,8 @@ mod xml;
 
 pub use app::Api;
 pub use build::{
-    BuildCommands, BuildReads, PublishedReads, RepositoryUploadError, RepositoryUploads,
-    WorkerStatusReads,
+    BuildCommands, BuildInfoError, BuildInfoReads, BuildReads, PublishedReads,
+    RepositoryUploadError, RepositoryUploads, WorkerStatusReads,
 };
 pub use signing::ProjectKeys;
 pub use ui::{openapi::ui_openapi, sse::SseOptions};

@@ -28,7 +28,10 @@ use url::Url;
 use crate::{
     auth::{Bearer, well_known},
     authz::Authz,
-    build::{BuildCommands, BuildReads, PublishedReads, RepositoryUploads, WorkerStatusReads},
+    build::{
+        BuildCommands, BuildInfoReads, BuildReads, PublishedReads, RepositoryUploads,
+        WorkerStatusReads,
+    },
     error::ApiError,
     middleware as api_middleware, routes,
     signing::ProjectKeys,
@@ -40,6 +43,8 @@ pub(crate) const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id"
 
 const META_LOCK_MAX_CONNECTIONS: u32 = 4;
 const META_LOCK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+// At most 256 MiB of in-flight recipe or cpio data across the 16 MiB upload slots.
+const BUILDINFO_SLOTS: usize = 16;
 
 /// Each replica budgets N main connections plus min(N, 4) for meta writers.
 /// Holders and waiters cannot exhaust the main pool. Inside the critical
@@ -63,12 +68,14 @@ pub(crate) struct AppState {
     pub(crate) workers: Option<Arc<dyn WorkerStatusReads>>,
     pub(crate) repository_uploads: Option<Arc<dyn RepositoryUploads>>,
     pub(crate) signing_keys: Option<Arc<dyn ProjectKeys>>,
+    pub(crate) buildinfo: Option<Arc<dyn BuildInfoReads>>,
     pub(crate) sse: Sse,
 }
 
 pub(crate) struct StateInner {
     pub(crate) log_slots: Arc<Semaphore>,
     pub(crate) result_slots: Arc<Semaphore>,
+    pub(crate) buildinfo_slots: Arc<Semaphore>,
     pub(crate) build_shutdown: CancellationToken,
     pub(crate) redis: Option<Redis>,
     pub(crate) hub: ResultsHub,
@@ -134,10 +141,12 @@ impl Api {
             workers: None,
             repository_uploads: None,
             signing_keys: None,
+            buildinfo: None,
             sse: Sse::new(SseOptions::default(), build_shutdown.clone()),
             inner: Arc::new(StateInner {
                 log_slots: Arc::new(Semaphore::new(128)),
                 result_slots: Arc::new(Semaphore::new(256)),
+                buildinfo_slots: Arc::new(Semaphore::new(BUILDINFO_SLOTS)),
                 build_shutdown,
                 redis: cache,
                 hub: ResultsHub::new(),
@@ -161,6 +170,13 @@ impl Api {
     #[must_use]
     pub fn with_signing_keys(mut self, keys: Arc<dyn ProjectKeys>) -> Self {
         self.0.signing_keys = Some(keys);
+        self
+    }
+
+    /// Configures on-demand buildinfo reads.
+    #[must_use]
+    pub fn with_buildinfo(mut self, reads: Arc<dyn BuildInfoReads>) -> Self {
+        self.0.buildinfo = Some(reads);
         self
     }
 

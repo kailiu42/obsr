@@ -1,6 +1,7 @@
 //! Build reads and repository writes for the HTTP APIs.
 
 pub(crate) mod access;
+mod buildinfo;
 mod control;
 mod error;
 pub(crate) mod live;
@@ -9,6 +10,8 @@ mod reads;
 mod uploads;
 mod workers;
 
+pub(crate) use buildinfo::buildinfo;
+pub use buildinfo::{BuildInfoError, BuildInfoReads};
 pub use control::BuildCommands;
 pub use error::BuildReadError;
 pub use published::PublishedReads;

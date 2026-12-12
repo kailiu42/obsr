@@ -9,6 +9,7 @@ use axum::{
 use futures_util::TryStreamExt;
 use obsr_backend::RepositoryUploadOptions;
 use obsr_db::source::projects::{PgProjects, ProjectError, ProjectRepository};
+use obsr_model::types::Prpa;
 use serde::Deserialize;
 
 use super::{BuildFile, FilePath, binaries::with_visible_project};
@@ -52,35 +53,33 @@ impl BuildFile {
         )
         .await
     }
+}
 
-    pub(super) async fn preflight(&self, state: &AppState, id: i64) -> Result<(), ApiError> {
-        let project = self.target.project();
-        let repo = self.target.repository();
-        let arch = self.target.arch();
-        let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-        let meta = PgProjects
-            .load_meta(&mut conn, id)
-            .await
-            .map_err(|error| match error {
-                ProjectError::NotFound => Denial::UnknownProject(project.clone()).into(),
-                other => ApiError::internal(other),
-            })?;
-        let Some(repository) = meta.children.repositories.iter().find(|r| &r.name == repo) else {
-            return Err(ApiError::new(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                format!("project '{project}' has no repository '{repo}'"),
-            ));
-        };
-        if !repository.architectures.contains(arch) {
-            return Err(ApiError::new(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                format!("repository '{project}/{repo}' has no architecture '{arch}'"),
-            ));
-        }
-        Ok(())
+pub(super) async fn check_target(state: &AppState, id: i64, target: &Prpa) -> Result<(), ApiError> {
+    let project = target.project();
+    let repo = target.repository();
+    let arch = target.arch();
+    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
+    let meta = PgProjects
+        .load_meta(&mut conn, id)
+        .await
+        .map_err(|error| match error {
+            ProjectError::NotFound => Denial::UnknownProject(project.clone()).into(),
+            other => ApiError::internal(other),
+        })?;
+    let Some(repository) = meta.children.repositories.iter().find(|r| &r.name == repo) else {
+        return Err(ApiError::backend(
+            StatusCode::NOT_FOUND,
+            format!("project '{project}' has no repository '{repo}'"),
+        ));
+    };
+    if !repository.architectures.contains(arch) {
+        return Err(ApiError::backend(
+            StatusCode::NOT_FOUND,
+            format!("repository '{project}/{repo}' has no architecture '{arch}'"),
+        ));
     }
+    Ok(())
 }
 
 pub(super) async fn put(
@@ -117,7 +116,7 @@ pub(super) async fn put(
     let mut options = RepositoryUploadOptions::new();
     options.wipe = query.wipe.unwrap_or_default();
     options.ignore_older = query.ignoreolder.unwrap_or_default();
-    file.preflight(&state, id).await?;
+    check_target(&state, id, &file.target).await?;
     let body = request
         .into_body()
         .into_data_stream()
@@ -160,7 +159,7 @@ pub(super) async fn delete(
             "Delete operation of build results is not allowed",
         ));
     }
-    file.preflight(&state, id).await?;
+    check_target(&state, id, &file.target).await?;
     uploads(&state)?.delete(&file.target, &file.file).await?;
     // build/file_controller.rb:35 forwards deletion.
     Ok(backend_ok())

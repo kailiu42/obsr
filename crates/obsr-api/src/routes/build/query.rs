@@ -69,6 +69,10 @@ impl Query {
         self.0.get(name).map_or(&[], Vec::as_slice)
     }
 
+    pub(super) fn take_many(&mut self, name: &str) -> Vec<String> {
+        self.0.remove(name).unwrap_or_default()
+    }
+
     pub(crate) fn flag(&self, name: &str) -> bool {
         self.one(name) == Some("1")
     }
