@@ -29,7 +29,6 @@ body = { kind = "ignore" }
 [[steps]]
 kind = "http"
 name = "negotiate-missing"
-pending = { refs = ["OBSR-148"], reason = "Source XML media type differs", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "POST", path = "/source/home:alice:compat-commitfilelist/demo?cmd=commitfilelist&withvalidate=1", body_file = "data/commitfilelist/filelist.xml", headers = { "Content-Type" = "application/xml" } }
 expect = { status = 200, schema = "compat/commitfilelist-missing.rng" }
@@ -40,7 +39,6 @@ body = { kind = "xml", mask = ["/directory/entry/@hash"] }
 [[steps]]
 kind = "http"
 name = "upload-missing-blob"
-pending = { refs = ["OBSR-148"], reason = "Source XML media type differs", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-commitfilelist/demo/payload.txt?rev=repository", body_file = "data/commitfilelist/payload.txt", headers = { "Content-Type" = "application/octet-stream" } }
 expect = { status = 200 }
@@ -49,7 +47,6 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "negotiate-hash"
-pending = { refs = ["OBSR-148"], reason = "Source XML media type differs", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "POST", path = "/source/home:alice:compat-commitfilelist/demo?cmd=commitfilelist&withvalidate=1", body_file = "data/commitfilelist/filelist.xml", headers = { "Content-Type" = "application/xml" } }
 expect = { status = 200, schema = "compat/commitfilelist-missing.rng" }
@@ -58,7 +55,6 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "commit-complete-filelist"
-pending = { refs = ["OBSR-148"], reason = "Source XML media type differs", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "POST", path = "/source/home:alice:compat-commitfilelist/demo?cmd=commitfilelist&withvalidate=1&comment=validated%20commit", body_file = "data/commitfilelist/verified-filelist.xml", headers = { "Content-Type" = "application/xml" } }
 expect = { status = 200 }
