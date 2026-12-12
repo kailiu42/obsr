@@ -28,6 +28,7 @@ tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
 
 [dev-dependencies]
+anyhow.workspace = true
 obsr-db = { workspace = true, features = ["testing"] }
 obsr-source = { workspace = true, features = ["testing"] }
 tempfile.workspace = true

@@ -5,6 +5,9 @@
 {{- $ports := $allow.ports -}}
 {{- if include "obsr.isStorage" .component -}}
   {{- $ports = list (include "obsr.storagePort" .) -}}
+  {{- if .root.Values.scheduler.enabled -}}
+    {{- $components = append $components "scheduler" | mustUniq -}}
+  {{- end -}}
   {{- range $allow.ports -}}
     {{- if ne (toString .) (first $ports) -}}
       {{- fail (printf "networkPolicy.allow.%s.ports may only list storage port %s" $.component (first $ports)) -}}
@@ -16,7 +19,26 @@
 {{- end -}}
 {{- $appIngress := or $components $allow.gateway -}}
 {{- $ingress := or $appIngress $allow.metrics -}}
-{{- $egress := and $policy.egress.enabled $allow.egress -}}
+{{- $egress := list -}}
+{{- if $policy.egress.enabled -}}
+  {{- $egress = $allow.egress | default list -}}
+  {{- if eq .component "scheduler" -}}
+    {{- if not $egress -}}
+      {{- fail "networkPolicy.allow.scheduler.egress must allow PostgreSQL and DNS when scheduler egress is restricted" -}}
+    {{- end -}}
+    {{- $stores := list -}}
+    {{- range $store := list "srcstore" "repostore" -}}
+      {{- if (get $.root.Values $store).enabled -}}
+        {{- $labels := include "obsr.selectorLabels" (dict "root" $.root "component" $store) | fromYaml -}}
+        {{- $stores = append $stores (dict "podSelector" (dict "matchLabels" $labels)) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if $stores -}}
+      {{- $port := include "obsr.storagePort" . | int -}}
+      {{- $egress = append $egress (dict "to" $stores "ports" (list (dict "protocol" "TCP" "port" $port))) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- if or $ingress $egress }}
 {{- if and $appIngress (not $ports) -}}
 {{- fail (printf "networkPolicy.allow.%s.ports must list the destination ports for component or Gateway traffic" .component) -}}
@@ -72,7 +94,7 @@ spec:
   {{- end }}
   {{- if $egress }}
   egress:
-    {{- toYaml $allow.egress | nindent 4 }}
+    {{- toYaml $egress | nindent 4 }}
   {{- end }}
 {{- end }}
 {{- end -}}

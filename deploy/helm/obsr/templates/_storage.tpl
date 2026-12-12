@@ -124,6 +124,10 @@
   {{- $dispatcher := include "obsr.componentFullname" (dict "root" .root "component" "dispatcher") -}}
   {{- $accounts = append $accounts (printf "system:serviceaccount:%s:%s" .root.Release.Namespace $dispatcher) | uniq -}}
 {{- end -}}
+{{- if .root.Values.scheduler.enabled -}}
+  {{- $scheduler := include "obsr.componentFullname" (dict "root" .root "component" "scheduler") -}}
+  {{- $accounts = append $accounts (printf "system:serviceaccount:%s:%s" .root.Release.Namespace $scheduler) | mustUniq -}}
+{{- end -}}
 {{- if not $accounts -}}
   {{- fail (printf "%s.serviceAuth.allowedServiceAccounts must list at least one caller" .component) -}}
 {{- end -}}

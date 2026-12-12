@@ -1,0 +1,126 @@
+//! Materialize scheduling requests inside the fenced target transaction.
+use crate::{buildinfo, core::score::dispatch_score, meta::JobMeta, sources::Prepared};
+use anyhow::{Context, Result, anyhow};
+use md5::{Digest, Md5};
+use obsr_db::build::{
+    SchedulerEpoch, Target,
+    history::next_bcnt,
+    jobs::{BuildJobRepository, NewBuildJob, PgBuildJobs},
+};
+use obsr_model::{
+    types::{MultibuildName, Prp, SrcMd5},
+    xml::{self, BuildInfo},
+};
+use sqlx::PgTransaction;
+
+// BSSched/BuildJob.pm:1341. The source suffix does not count towards the limit.
+fn job_name(prp: &Prp, package: &MultibuildName, source: &SrcMd5) -> String {
+    let mut stem = format!("{}::{}::{}", prp.project(), prp.repository(), package);
+    if stem.len() > 200 {
+        let pkg = if package.as_str().len() > 160 {
+            format!(
+                ":{:032x}",
+                u128::from_be_bytes(Md5::digest(package.as_str()).into())
+            )
+        } else {
+            package.to_string()
+        };
+        stem = format!(
+            ":{:032x}::{pkg}",
+            u128::from_be_bytes(Md5::digest(prp.to_string()).into())
+        );
+    }
+    format!("{stem}-{source}")
+}
+
+pub(crate) struct Writer<'a> {
+    pub epoch: &'a SchedulerEpoch,
+    pub target: &'a Target,
+    pub prepared: &'a Prepared,
+    pub sign: bool,
+    pub now: i64,
+}
+impl Writer<'_> {
+    pub async fn enqueue(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        name: &MultibuildName,
+        info: &mut BuildInfo,
+        meta: &JobMeta,
+        reason: &str,
+    ) -> Result<()> {
+        let package = &self.prepared.packages[name];
+        let srcmd5 = info
+            .srcmd5
+            .as_ref()
+            .context("recipe has no source digest")?;
+        let job = job_name(self.prepared.target.prp(), name, srcmd5);
+        let versrel = info.versrel.as_deref().context("recipe has no versrel")?;
+        let bcnt = next_bcnt(tx, self.target, name, versrel).await?;
+        let count = u64::try_from(bcnt)?;
+        info.bcnt = Some(count);
+        info.job = Some(job.clone());
+        info.reason = Some(reason.to_owned());
+        info.readytime = Some(self.now.try_into()?);
+        let vrev = package.vrev.as_ref().map_or("0", |rev| rev.as_str());
+        info.release =
+            Some(buildinfo::release(&self.prepared.config, vrev, count).map_err(|e| anyhow!(e))?);
+        // Attach the potentially large merged configuration only to jobs
+        // selected for dispatch, not every parsed recipe in the target.
+        info.config = Some(self.prepared.config_text.clone());
+        let buildinfo = xml::to_string(info)?;
+        info.config = None;
+        PgBuildJobs
+            .create(
+                tx,
+                self.epoch,
+                NewBuildJob {
+                    target: self.target,
+                    package_name: name,
+                    job_name: &job,
+                    srcmd5,
+                    verifymd5: info.verifymd5.as_ref(),
+                    rev: info.rev.as_ref(),
+                    versrel,
+                    bcnt,
+                    reason: Some(reason),
+                    buildinfo: &buildinfo,
+                    meta: &meta.text,
+                    meta_md5: &meta.md5,
+                    constraints: None,
+                    sign: self.sign,
+                    dispatch_score: dispatch_score(
+                        0,
+                        0,
+                        reason == "source change",
+                        info.needed.unwrap_or_default(),
+                        0,
+                    ),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shorten_only_long_stems() {
+        let source = "0123456789abcdef0123456789abcdef".parse().expect("digest");
+        let prp = "Build/standard".parse().expect("prp");
+        let name = "hello".parse().expect("package");
+        assert_eq!(
+            job_name(&prp, &name, &source),
+            format!("Build::standard::hello-{source}")
+        );
+        let long: MultibuildName = "a".repeat(190).parse().expect("long name");
+        assert_eq!(
+            job_name(&prp, &long, &source),
+            format!(
+                ":3d61f9056202aaa59149525e409df5a5:::54d1e41ebac5db7886f01ab0afb65b17-{source}"
+            )
+        );
+    }
+}

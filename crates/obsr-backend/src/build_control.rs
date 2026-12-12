@@ -1,0 +1,255 @@
+use std::collections::BTreeSet;
+use std::future::Future;
+
+use obsr_db::build::meta::{BuildMetaRepository, PgBuildMeta};
+use obsr_db::build::prpa_state::{PgPrpaState, PrpaStateRepository};
+use obsr_db::build::{BuildError, Target};
+use obsr_db::events::{self, NewEvent};
+use obsr_model::events::{EventPayload, RepoAbortV1, RepoRebuildV1, RepoWipeV1};
+use obsr_model::types::{Arch, MultibuildName, PackageCode, ProjectName, Prpa, RepoName};
+use sqlx::PgConnection;
+
+use crate::{Backend, BackendError, build_targets};
+
+/// Selects the targets and packages affected by an authorized build command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BuildControlQuery {
+    /// Project to operate on.
+    pub project: ProjectName,
+    /// Limit the command to this repository.
+    pub repository: Option<RepoName>,
+    /// Limit the command to this architecture.
+    pub arch: Option<Arch>,
+    /// Limit the command to these packages or flavors; empty selects all packages.
+    pub packages: Vec<MultibuildName>,
+    /// Limit the command to packages with this code in the scheduler snapshot.
+    pub code: Option<PackageCode>,
+}
+
+impl BuildControlQuery {
+    /// Selects the whole project without narrowing by architecture or package.
+    #[must_use]
+    pub fn new(project: ProjectName) -> Self {
+        Self {
+            project,
+            repository: None,
+            arch: None,
+            packages: Vec::new(),
+            code: None,
+        }
+    }
+}
+
+/// Changes build controls after the caller has authorized the selected scope.
+pub trait BuildControl: Send + Sync {
+    /// Clears selected last-build metadata and requests a new scheduler check atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if target resolution, metadata removal, or event append fails.
+    fn rebuild(
+        &self,
+        query: &BuildControlQuery,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    /// Removes selected results from repository storage without cancelling jobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a lookup, storage request, or event append fails.
+    /// Earlier targets may already have been wiped and notified.
+    fn wipe(
+        &self,
+        query: &BuildControlQuery,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    /// Requests scheduler-owned cancellation using the Kill mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if target resolution or event append fails.
+    fn abort(
+        &self,
+        query: &BuildControlQuery,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+}
+
+impl BuildControl for Backend {
+    async fn rebuild(&self, query: &BuildControlQuery) -> Result<(), BackendError> {
+        let mut tx = self
+            .db
+            .pool()
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .await
+            .map_err(BuildError::from)?;
+        for (prpa, target) in targets(&mut tx, query).await? {
+            let packages = result_packages(&mut tx, &target, query).await?;
+            PgBuildMeta.delete_many(&mut tx, &target, &packages).await?;
+            for package in event_packages(query, &packages) {
+                let mut event = RepoRebuildV1::new(prpa.project().clone());
+                event.repository = Some(prpa.repository().clone());
+                event.arch = Some(prpa.arch().clone());
+                event.package = package.cloned();
+                event.code = query.code.clone();
+                append(&mut tx, &event).await?;
+            }
+        }
+        tx.commit().await.map_err(BuildError::from)?;
+        Ok(())
+    }
+
+    async fn wipe(&self, query: &BuildControlQuery) -> Result<(), BackendError> {
+        let mut tx = self
+            .db
+            .pool()
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await
+            .map_err(BuildError::from)?;
+        let mut selected = Vec::new();
+        for (prpa, target) in targets(&mut tx, query).await? {
+            let packages = result_packages(&mut tx, &target, query).await?;
+            if query.code.is_none() || !packages.is_empty() {
+                selected.push((prpa, packages));
+            }
+        }
+        tx.commit().await.map_err(BuildError::from)?;
+
+        for (prpa, packages) in selected {
+            self.storage
+                .wipe(&prpa, &packages)
+                .await
+                .map_err(BackendError::storage)?;
+            // Announce each completed target even if a later shard fails.
+            let mut tx = self.db.pool().begin().await.map_err(BuildError::from)?;
+            for package in event_packages(query, &packages) {
+                let mut event = RepoWipeV1::new(prpa.project().clone());
+                event.repository = Some(prpa.repository().clone());
+                event.arch = Some(prpa.arch().clone());
+                event.package = package.cloned();
+                append(&mut tx, &event).await?;
+            }
+            tx.commit().await.map_err(BuildError::from)?;
+        }
+        Ok(())
+    }
+
+    async fn abort(&self, query: &BuildControlQuery) -> Result<(), BackendError> {
+        let mut tx = self
+            .db
+            .pool()
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .await
+            .map_err(BuildError::from)?;
+        for (prpa, target) in targets(&mut tx, query).await? {
+            let packages = if query.code.is_some() {
+                result_packages(&mut tx, &target, query).await?
+            } else {
+                dedup_packages(&query.packages)
+            };
+            for package in event_packages(query, &packages) {
+                let mut event = RepoAbortV1::new(prpa.project().clone());
+                event.repository = Some(prpa.repository().clone());
+                event.arch = Some(prpa.arch().clone());
+                event.package = package.cloned();
+                append(&mut tx, &event).await?;
+            }
+        }
+        tx.commit().await.map_err(BuildError::from)?;
+        Ok(())
+    }
+}
+
+async fn targets(
+    conn: &mut PgConnection,
+    query: &BuildControlQuery,
+) -> Result<Vec<(Prpa, Target)>, BackendError> {
+    build_targets::targets(
+        conn,
+        &query.project,
+        query.repository.as_ref(),
+        query.arch.as_ref(),
+    )
+    .await
+}
+
+fn dedup_packages(packages: &[MultibuildName]) -> Vec<MultibuildName> {
+    packages
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+async fn result_packages(
+    conn: &mut PgConnection,
+    target: &Target,
+    query: &BuildControlQuery,
+) -> Result<Vec<MultibuildName>, BuildError> {
+    if query.code.is_none() && !query.packages.is_empty() {
+        return Ok(dedup_packages(&query.packages));
+    }
+    let snapshot = PgPrpaState
+        .load(conn, target)
+        .await?
+        .map(|state| state.content.packstatus);
+    let candidates = if query.packages.is_empty() {
+        let mut packages = BTreeSet::new();
+        if let Some(snapshot) = &snapshot {
+            packages.extend(snapshot.packages.keys().cloned());
+        }
+        if matches!(query.code, None | Some(PackageCode::Unknown)) {
+            // Results can already be imported, or still exist for an obsolete
+            // package, before the next scheduling snapshot.
+            packages.extend(
+                PgBuildMeta
+                    .list(conn, target)
+                    .await?
+                    .into_iter()
+                    .map(|meta| meta.package_name),
+            );
+        }
+        packages.into_iter().collect()
+    } else {
+        dedup_packages(&query.packages)
+    };
+    let Some(code) = &query.code else {
+        return Ok(candidates);
+    };
+    Ok(candidates
+        .into_iter()
+        .filter(|name| {
+            snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.packages.get(name))
+                .map_or(code == &PackageCode::Unknown, |status| &status.code == code)
+        })
+        .collect())
+}
+
+fn event_packages<'packages>(
+    query: &BuildControlQuery,
+    packages: &'packages [MultibuildName],
+) -> impl Iterator<Item = Option<&'packages MultibuildName>> + use<'packages> {
+    let whole_target = query.code.is_none() && query.packages.is_empty();
+    let selected = if whole_target { &[] } else { packages };
+    whole_target
+        .then_some(None)
+        .into_iter()
+        .chain(selected.iter().map(Some))
+}
+
+async fn append<T: EventPayload>(conn: &mut PgConnection, payload: &T) -> Result<(), BuildError> {
+    let payload = serde_json::to_value(payload)?;
+    events::append(
+        conn,
+        &NewEvent {
+            kind: T::TYPE,
+            version: i16::try_from(T::VERSION).map_err(|_| BuildError::InvalidInput)?,
+            payload: &payload,
+        },
+    )
+    .await?;
+    Ok(())
+}

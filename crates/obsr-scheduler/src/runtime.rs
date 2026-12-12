@@ -1,0 +1,551 @@
+//! The leader-owned scheduling loop for a single architecture.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result};
+use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, FailureStage, PgBuildJobs};
+use obsr_db::build::prpa_state::{
+    PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
+};
+use obsr_db::build::scheduling::{TargetJob, list_target_jobs};
+use obsr_db::build::{BuildError, SchedulerEpoch};
+use obsr_db::pool::Db;
+use obsr_db::wakeup::{PgWakeupBus, Subscription as _, Topic, Wakeup, WakeupBus as _};
+use obsr_model::types::{Arch, PackageCode, RepoStateCode};
+use obsr_storage_client::StorageClient;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tokio::time::{self, Instant, Interval, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
+
+use crate::checker::Checker;
+use crate::core::lookat::{Lookat, Priority};
+use crate::leader::{Election, Exit, build_error};
+use crate::state::ArchState;
+use crate::{events, score};
+
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const SCORE_INTERVAL: Duration = Duration::from_secs(30);
+const SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const CHECK_RETRY: Duration = Duration::from_secs(15);
+const EXHAUSTED_LIMIT: u32 = 64;
+const EXHAUSTED_REASON: &str = "build attempts exhausted";
+
+/// Schedules all configured repositories for one architecture.
+#[derive(Debug)]
+pub struct Scheduler {
+    db: Db,
+    storage: StorageClient,
+    arch: Arch,
+    cache: PathBuf,
+    pod: String,
+}
+
+impl Scheduler {
+    /// Builds a scheduler; election and storage access start in [`Self::run`].
+    #[must_use]
+    pub fn new(db: Db, storage: StorageClient, arch: Arch, cache: PathBuf, pod: String) -> Self {
+        Self {
+            db,
+            storage,
+            arch,
+            cache,
+            pod,
+        }
+    }
+
+    /// Competes for leadership and checks repositories until cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the leader cannot restore state, consume events,
+    /// or maintain the dispatch queue.
+    pub async fn run(self, shutdown: CancellationToken) -> Result<()> {
+        let election = Election::new(&self.db, &self.arch);
+        while let Some(session) = election.acquire(&self.pod, &shutdown).await? {
+            tracing::info!(arch = %self.arch, epoch = session.epoch.epoch, "scheduler elected");
+            let exit = session.run(&shutdown, self.lead(&session.epoch)).await?;
+            drop(session);
+            match exit {
+                Exit::Shutdown => return Ok(()),
+                Exit::Lost => tracing::warn!(arch = %self.arch, "scheduler leadership lost"),
+            }
+        }
+        Ok(())
+    }
+
+    async fn lead(&self, epoch: &SchedulerEpoch) -> Result<()> {
+        let bus = PgWakeupBus::connect(&self.db)
+            .await
+            .context("connect scheduler wakeups")?;
+        let mut subscription = bus.subscribe(&[Topic::Events, Topic::Dispatch]).await?;
+        let pool = self.db.pool();
+        let consumer = events::consumer(pool, &self.arch).await?;
+        let checker = Checker::new(pool.clone(), self.storage.clone(), self.cache.clone());
+        let mut state = ArchState::default();
+        {
+            let mut conn = pool.acquire().await?;
+            state
+                .reload(&mut conn, &self.arch)
+                .await
+                .context("restore scheduler state")?;
+        }
+
+        let mut queue = Lookat::default();
+        enqueue_sweep(&state, &mut queue);
+        let gauges = QueueGauges::new();
+        let origin = Instant::now();
+        let mut poll = interval(POLL_INTERVAL);
+        let mut rescore = interval(SCORE_INTERVAL);
+        let mut sweep = interval(SWEEP_INTERVAL);
+        let exhausted_hint = format!("exhausted:{}", self.arch);
+        let mut events_pending = true;
+        let mut exhausted_pending = settle_exhausted(pool, epoch, &mut state, &mut queue).await?;
+        let mut checks_pending = true;
+        score::refresh(pool, epoch)
+            .await
+            .context("refresh initial dispatch scores")?;
+
+        loop {
+            gauges.update(&queue);
+            tokio::select! {
+                _ = poll.tick() => {
+                    events_pending = true;
+                    exhausted_pending = true;
+                    checks_pending = true;
+                }
+                _ = sweep.tick() => {
+                    let mut conn = pool.acquire().await?;
+                    state.reload(&mut conn, &self.arch).await.context("reload scheduling targets")?;
+                    checker.invalidate_links();
+                    enqueue_sweep(&state, &mut queue);
+                    checks_pending = true;
+                }
+                _ = rescore.tick() => {
+                    score::refresh(pool, epoch).await.context("refresh periodic dispatch scores")?;
+                }
+                wakeup = subscription.recv() => match wakeup {
+                    Some(Wakeup::Hint { topic: Topic::Events, .. }) => events_pending = true,
+                    Some(Wakeup::Hint { topic: Topic::Dispatch, hint }) if hint == exhausted_hint => {
+                        exhausted_pending = true;
+                    }
+                    Some(Wakeup::Resync) => {
+                        events_pending = true;
+                        exhausted_pending = true;
+                    }
+                    None => anyhow::bail!("scheduler wakeup subscription closed"),
+                    Some(_) => {}
+                },
+                () = async {}, if events_pending => {
+                    events_pending = events::process_batch(&consumer, epoch, &mut state, &mut queue, &checker).await?;
+                    checks_pending = true;
+                }
+                () = async {}, if exhausted_pending => {
+                    exhausted_pending = settle_exhausted(pool, epoch, &mut state, &mut queue).await?;
+                    checks_pending = true;
+                }
+                () = async {}, if checks_pending => {
+                    let Some(id) = queue.pop(origin.elapsed().as_secs()) else {
+                        checks_pending = false;
+                        continue;
+                    };
+                    let Some(target) = state.targets.get(&id) else {
+                        continue;
+                    };
+                    gauges.update(&queue);
+                    let started = Instant::now();
+                    let result = checker.check(epoch, id, &state.targets, &state.states).await;
+                    metrics::histogram!("obsr_scheduler_check_seconds").record(started.elapsed());
+                    match result {
+                        Ok(checked) => {
+                            if notready(state.states.get(&id)) != notready(Some(&checked.state)) {
+                                for dependent in state.path_dependents(id) {
+                                    queue.push(dependent, Priority::Next);
+                                }
+                            }
+                            state.states.insert(id, checked.state);
+                            state.replace_links(id, checked.links, checked.link_projects);
+                            if checked.created != 0 {
+                                score::refresh(pool, epoch).await.context("score new scheduling jobs")?;
+                            }
+                        }
+                        Err(error) => match build_error(&error) {
+                            Some(BuildError::Fenced) => return Err(error),
+                            Some(BuildError::Conflict) => queue.push(id, Priority::Med),
+                            _ => {
+                                tracing::warn!(repository_id = id, error = %error, "prpa check failed");
+                                let mut tx = pool.begin().await?;
+                                PgPrpaState.mark_dirty(&mut tx, epoch, std::slice::from_ref(&target.target)).await?;
+                                tx.commit().await?;
+                                if let Some(previous) = state.states.get_mut(&id) {
+                                    previous.dirty = true;
+                                }
+                                queue.push(id, Priority::Med);
+                                queue.delay(id, origin.elapsed().as_secs() + CHECK_RETRY.as_secs());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn notready(state: Option<&PrpaStateUpdate>) -> Option<&[Value]> {
+    state?
+        .lastcheck
+        .as_ref()?
+        .get("notready")?
+        .as_array()
+        .filter(|packages| !packages.is_empty())
+        .map(Vec::as_slice)
+}
+
+fn interval(period: Duration) -> Interval {
+    let mut interval = time::interval_at(Instant::now() + period, period);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    interval
+}
+
+fn enqueue_sweep(state: &ArchState, queue: &mut Lookat) {
+    for id in state.dependency_order() {
+        queue.push(id, Priority::Low);
+    }
+}
+
+async fn settle_exhausted(
+    pool: &PgPool,
+    epoch: &SchedulerEpoch,
+    state: &mut ArchState,
+    queue: &mut Lookat,
+) -> Result<bool> {
+    let mut conn = pool.acquire().await?;
+    let attempts = PgBuildJobs
+        .exhausted(&mut conn, &epoch.arch, EXHAUSTED_LIMIT)
+        .await?;
+    if attempts.is_empty() {
+        return Ok(false);
+    }
+    let has_more = attempts.len() == EXHAUSTED_LIMIT as usize;
+    let mut targets = BTreeMap::new();
+    for attempt in &attempts {
+        if let Some(location) = PgBuildJobs.locate(&mut conn, attempt.id).await?
+            && location.job == *attempt
+            && location.state == BuildJobState::Scheduled
+        {
+            targets
+                .entry(location.target.repository_id)
+                .or_insert(location.target);
+        }
+    }
+    drop(conn);
+    if targets.is_empty() {
+        return Ok(has_more);
+    }
+
+    let attempts: HashSet<_> = attempts.into_iter().collect();
+    let mut tx = pool.begin().await?;
+    epoch.fence(&mut tx).await?;
+    let at = crate::clock(&mut tx).await?.unix_timestamp();
+    let mut changes = BTreeMap::new();
+    for (id, target) in targets {
+        for job in list_target_jobs(&mut tx, &target).await? {
+            if job.state != BuildJobState::Scheduled || !attempts.contains(&job.job) {
+                continue;
+            }
+            match PgBuildJobs
+                .mark_failed(
+                    &mut tx,
+                    job.job,
+                    FailureStage::Scheduling(epoch),
+                    EXHAUSTED_REASON,
+                )
+                .await
+            {
+                // A concurrent cancellation can settle the attempt after the scan.
+                Err(BuildError::InvalidTransition) => continue,
+                result => result.context("settle exhausted build job")?,
+            }
+            if state.targets.contains_key(&id) {
+                let previous = changes.entry(id).or_insert_with(|| {
+                    state
+                        .states
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_else(empty_dirty_state)
+                });
+                record_exhaustion(previous, job, at)?;
+            }
+        }
+        if let Some(update) = changes.get(&id) {
+            PgPrpaState
+                .store_if_changed(&mut tx, epoch, &target, update)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    for (id, update) in changes {
+        state.states.insert(id, update);
+        queue.push(id, Priority::Med);
+        for dependent in state.path_dependents(id) {
+            queue.push(dependent, Priority::Next);
+        }
+    }
+    Ok(has_more)
+}
+
+fn empty_dirty_state() -> PrpaStateUpdate {
+    PrpaStateUpdate {
+        state: RepoStateCode::Building,
+        details: None,
+        dirty: true,
+        packstatus: PackStatusSnapshot {
+            format: 1,
+            packages: BTreeMap::new(),
+        },
+        lastcheck: None,
+    }
+}
+
+fn record_exhaustion(state: &mut PrpaStateUpdate, job: TargetJob, at: i64) -> Result<()> {
+    state.dirty = true;
+    let lastcheck = state.lastcheck.get_or_insert_with(|| json!({}));
+    let mut record = json!({"job": job.job.id, "srcmd5": job.srcmd5, "at": at});
+    let name = job.package_name.as_str();
+    if let Some(meta) = lastcheck
+        .get("jobs")
+        .and_then(|jobs| jobs.get(name))
+        .and_then(Value::as_str)
+    {
+        record["meta_md5"] = json!(meta);
+    }
+    lastcheck
+        .as_object_mut()
+        .context("invalid scheduler lastcheck")?
+        .entry("exhausted")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("invalid scheduler exhaustion checkpoint")?
+        .insert(name.to_owned(), record);
+    state.packstatus.packages.insert(
+        job.package_name,
+        PackageStatus {
+            code: PackageCode::Failed,
+            details: Some(EXHAUSTED_REASON.to_owned()),
+        },
+    );
+    Ok(())
+}
+
+struct QueueGauges([(Priority, metrics::Gauge); 4]);
+
+impl QueueGauges {
+    fn new() -> Self {
+        Self([
+            (
+                Priority::High,
+                metrics::gauge!("obsr_scheduler_lookat_queue", "queue" => "high"),
+            ),
+            (
+                Priority::Med,
+                metrics::gauge!("obsr_scheduler_lookat_queue", "queue" => "med"),
+            ),
+            (
+                Priority::Low,
+                metrics::gauge!("obsr_scheduler_lookat_queue", "queue" => "low"),
+            ),
+            (
+                Priority::Next,
+                metrics::gauge!("obsr_scheduler_lookat_queue", "queue" => "next"),
+            ),
+        ])
+    }
+
+    fn update(&self, queue: &Lookat) {
+        for (priority, gauge) in &self.0 {
+            gauge.set(queue.len(*priority) as f64);
+        }
+    }
+}
+
+impl Drop for QueueGauges {
+    fn drop(&mut self) {
+        for (_, gauge) in &self.0 {
+            gauge.set(0.0);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use obsr_db::build::jobs::{BuildJobRepository, NewBuildJob, PgBuildJobs};
+    use obsr_db::build::meta::meta_md5;
+    use obsr_db::build::{SchedulerEpoch, Target};
+    use obsr_db::leader::{LeaderElector, Leadership};
+    use obsr_db::pool::Db;
+    use obsr_model::types::JobId;
+    use sqlx::PgTransaction;
+
+    pub(crate) const SRCMD5: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    pub(crate) const META: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  source";
+
+    pub(crate) struct Fixture {
+        pub(crate) target: Target,
+        pub(crate) epoch: SchedulerEpoch,
+        _leadership: Leadership,
+    }
+
+    impl Fixture {
+        pub(crate) async fn new(db: &Db) -> Self {
+            let target = Target {
+                repository_id: sqlx::query_scalar(
+                    "WITH shards AS (
+                         INSERT INTO storage_shards (kind, name, internal_url, external_url)
+                         VALUES ('src', 'main', 'https://src.test', 'https://src.test'),
+                                ('repo', 'main', 'https://repo.test', 'https://repo.test')
+                         RETURNING id, kind
+                     ), project AS (
+                         INSERT INTO projects (name, src_shard_id, repo_shard_id)
+                         SELECT 'Project', src.id, repo.id FROM shards src CROSS JOIN shards repo
+                         WHERE src.kind = 'src' AND repo.kind = 'repo' RETURNING id
+                     ), repository AS (
+                         INSERT INTO repositories (project_id, name)
+                         SELECT id, 'standard' FROM project RETURNING id
+                     )
+                     INSERT INTO repository_architectures (repository_id, arch, position)
+                     SELECT id, 'x86_64', 0 FROM repository RETURNING repository_id",
+                )
+                .fetch_one(db.pool())
+                .await
+                .expect("seed scheduling target"),
+                arch: "x86_64".parse().expect("valid arch"),
+            };
+            let leadership = LeaderElector::new(db)
+                .acquire(
+                    &SchedulerEpoch::election_name(&target.arch),
+                    "test-scheduler",
+                )
+                .await
+                .expect("elect fixture scheduler")
+                .expect("fixture lock is available");
+            let epoch = SchedulerEpoch {
+                arch: target.arch.clone(),
+                epoch: leadership.epoch(),
+            };
+            Self {
+                target,
+                epoch,
+                _leadership: leadership,
+            }
+        }
+
+        pub(crate) async fn job(&self, tx: &mut PgTransaction<'_>, name: &str) -> JobId {
+            PgBuildJobs
+                .create(
+                    tx,
+                    &self.epoch,
+                    NewBuildJob {
+                        target: &self.target,
+                        package_name: &name.parse().expect("valid package name"),
+                        job_name: &format!("Project::standard::{name}-{SRCMD5}"),
+                        srcmd5: &SRCMD5.parse().expect("valid source checksum"),
+                        verifymd5: None,
+                        rev: None,
+                        versrel: "1-1",
+                        bcnt: 1,
+                        reason: Some("new build"),
+                        buildinfo: "<buildinfo/>",
+                        meta: META,
+                        meta_md5: &meta_md5(META),
+                        constraints: None,
+                        sign: false,
+                        dispatch_score: 0.0,
+                    },
+                )
+                .await
+                .expect("schedule fixture job")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, PgBuildJobs};
+    use obsr_db::build::meta::meta_md5;
+    use obsr_db::build::prpa_state::{PgPrpaState, PrpaStateRepository};
+    use obsr_db::testing::TestDb;
+    use obsr_model::types::{MultibuildName, PackageCode};
+    use serde_json::json;
+
+    use super::fixtures::{Fixture, META, SRCMD5};
+    use super::{ArchState, Lookat, empty_dirty_state, settle_exhausted};
+
+    #[tokio::test]
+    async fn settling_the_attempt_persists_the_source_and_meta_guard_for_recovery() {
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let pool = test.db().pool();
+        let mut tx = pool.begin().await.expect("begin initial write");
+        let exhausted = fixture.job(&mut tx, "exhausted").await;
+        let runnable = fixture.job(&mut tx, "runnable").await;
+        sqlx::query("UPDATE build_jobs SET attempt = max_attempts WHERE id = $1")
+            .bind(exhausted.get())
+            .execute(&mut *tx)
+            .await
+            .expect("force an exhausted attempt in the fixture");
+        let digest = meta_md5(META);
+        let mut previous = empty_dirty_state();
+        previous.lastcheck = Some(json!({"jobs": {"exhausted": digest}}));
+        PgPrpaState
+            .store_if_changed(&mut tx, &fixture.epoch, &fixture.target, &previous)
+            .await
+            .expect("persist the current job's metadata checkpoint");
+        tx.commit().await.expect("commit seeded jobs");
+
+        let mut state = ArchState::default();
+        let mut conn = pool.acquire().await.expect("load initial state");
+        state
+            .reload(&mut conn, &fixture.epoch.arch)
+            .await
+            .expect("load target");
+        drop(conn);
+        let mut queue = Lookat::default();
+        settle_exhausted(pool, &fixture.epoch, &mut state, &mut queue)
+            .await
+            .expect("settle exhausted attempt");
+        assert_eq!(queue.pop(0), Some(fixture.target.repository_id));
+        drop(state);
+
+        let mut conn = pool.acquire().await.expect("recover scheduler state");
+        let mut recovered = ArchState::default();
+        recovered
+            .reload(&mut conn, &fixture.epoch.arch)
+            .await
+            .expect("reload durable state");
+        let snapshot = &recovered.states[&fixture.target.repository_id];
+        let pkg: MultibuildName = "exhausted".parse().expect("valid package");
+        let guard =
+            &snapshot.lastcheck.as_ref().expect("durable checkpoint")["exhausted"]["exhausted"];
+        assert_eq!(guard["job"], json!(exhausted));
+        assert_eq!(guard["srcmd5"], SRCMD5);
+        assert_eq!(guard["meta_md5"], digest.as_str());
+        assert_eq!(snapshot.packstatus.packages[&pkg].code, PackageCode::Failed);
+        let failed = PgBuildJobs
+            .locate(&mut conn, exhausted)
+            .await
+            .expect("load exhausted job")
+            .expect("job exists");
+        let pending = PgBuildJobs
+            .locate(&mut conn, runnable)
+            .await
+            .expect("load runnable job")
+            .expect("job exists");
+        assert_eq!(failed.state, BuildJobState::Failed);
+        assert_eq!(pending.state, BuildJobState::Scheduled);
+        drop(conn);
+        drop(fixture);
+        test.close().await;
+    }
+}

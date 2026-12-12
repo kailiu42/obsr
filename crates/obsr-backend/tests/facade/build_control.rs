@@ -1,0 +1,568 @@
+use std::num::NonZeroU32;
+
+use anyhow::{Context, Result};
+use obsr_backend::{BuildControl, BuildControlQuery, ResultQuery};
+use obsr_db::build::jobs::{BuildJobState, JobLease};
+use obsr_db::build::meta::{
+    BuildMeta, BuildMetaContents, BuildMetaRepository, PgBuildMeta, meta_md5,
+};
+use obsr_db::build::prpa_state::{
+    PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
+};
+use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository};
+use obsr_db::events::EventConsumer;
+use obsr_db::publish::{PgPublishedRepos, PublishInputs, PublishedRepoRepository};
+use obsr_model::events::{Event, EventPayload, RepoAbortV1, RepoRebuildV1, RepoWipeV1};
+use obsr_model::types::{PackageCode, RepoStateCode};
+use obsr_model::xml::result::{RepositoryResult, ResultEntry};
+use serde_json::json;
+use wiremock::matchers::body_json;
+
+use super::*;
+
+const SOURCE: &str = "0123456789abcdef0123456789abcdef";
+const WIPE_PATH: &str = "/v1/repo/Factory/standard/x86_64/_wipe";
+
+#[tokio::test]
+async fn rebuild_clears_only_matching_last_metadata_and_emits_a_scoped_request() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let retained = "retained".parse()?;
+    let other_prpa: Prpa = "Factory/standard/aarch64".parse()?;
+    let pool = fixture.db.db().pool();
+    let mut tx = pool.begin().await?;
+    let project = PgProjects
+        .get_by_name(&mut tx, fixture.prpa.project())
+        .await?
+        .context("fixture project")?;
+    let mut meta = PgProjects.load_meta(&mut tx, project.id).await?;
+    meta.children.repositories[0]
+        .architectures
+        .push(other_prpa.arch().clone());
+    PgProjects.replace_meta(&mut tx, project.id, &meta).await?;
+    let other = resolve_target(&mut tx, &other_prpa)
+        .await?
+        .context("additional architecture")?;
+    tx.commit().await?;
+
+    let leader = Lead::acquire(&fixture).await?;
+    leader
+        .snapshot(
+            &fixture,
+            RepoStateCode::Finished,
+            false,
+            [
+                (&fixture.package, PackageCode::Succeeded, None),
+                (&retained, PackageCode::Failed, None),
+            ],
+        )
+        .await?;
+    let job = leader.enqueue(&fixture, &fixture.package, false, 1).await?;
+    let lease = claim(&fixture).await?;
+    assert_eq!(lease.job.id, job);
+    finish(&fixture, lease, &BuildOutcome::Succeeded).await?;
+
+    let text = format!("{SOURCE}  {PACKAGE}\n");
+    let meta = BuildMeta {
+        srcmd5: SOURCE.parse()?,
+        meta_md5: meta_md5(&text),
+        is_fake: false,
+        contents: BuildMetaContents::Inline(text),
+        job_id: job,
+        job_attempt: lease.job.attempt,
+        consecutive_failures: 0,
+    };
+    let mut tx = pool.begin().await?;
+    PgBuildMeta
+        .put(&mut tx, &fixture.target, &fixture.package, &meta)
+        .await?;
+    PgSuccessMeta
+        .put(
+            &mut tx,
+            &fixture.target,
+            &fixture.package,
+            &SuccessMeta {
+                srcmd5: meta.srcmd5.clone(),
+                meta_md5: meta.meta_md5.clone(),
+                contents: meta.contents.clone(),
+                job_id: meta.job_id,
+                job_attempt: meta.job_attempt,
+            },
+        )
+        .await?;
+    PgBuildJobs.mark_imported(&mut tx, lease.job).await?;
+    PgBuildMeta
+        .put(&mut tx, &fixture.target, &retained, &meta)
+        .await?;
+    PgBuildMeta
+        .put(&mut tx, &other, &fixture.package, &meta)
+        .await?;
+    tx.commit().await?;
+
+    let outbox = consumer::<RepoRebuildV1>(&fixture).await?;
+    let mut query = BuildControlQuery::new(fixture.prpa.project().clone());
+    query.arch = Some(fixture.prpa.arch().clone());
+    query.code = Some(PackageCode::Succeeded);
+    query.packages = vec![
+        retained.clone(),
+        fixture.package.clone(),
+        fixture.package.clone(),
+    ];
+
+    // If the outbox rejects a rebuild, the deleted metadata must not be committed.
+    sqlx::query("ALTER TABLE events ADD CONSTRAINT reject_rebuild CHECK (kind <> 'repo.rebuild')")
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        fixture.backend.rebuild(&query).await.unwrap_err().kind(),
+        BackendErrorKind::Internal
+    );
+    assert!(
+        PgBuildMeta
+            .get(
+                &mut *pool.acquire().await?,
+                &fixture.target,
+                &fixture.package
+            )
+            .await?
+            .is_some(),
+        "failed rebuild must preserve metadata"
+    );
+    sqlx::query("ALTER TABLE events DROP CONSTRAINT reject_rebuild")
+        .execute(pool)
+        .await?;
+    fixture.backend.rebuild(&query).await?;
+
+    let mut conn = pool.acquire().await?;
+    assert!(
+        PgBuildMeta
+            .get(&mut conn, &fixture.target, &fixture.package)
+            .await?
+            .is_none()
+    );
+    assert!(
+        PgBuildMeta
+            .get(&mut conn, &fixture.target, &retained)
+            .await?
+            .is_some()
+    );
+    assert!(
+        PgBuildMeta
+            .get(&mut conn, &other, &fixture.package)
+            .await?
+            .is_some()
+    );
+    assert!(
+        PgSuccessMeta
+            .get_many(
+                &mut conn,
+                &fixture.target,
+                std::slice::from_ref(&fixture.package)
+            )
+            .await?
+            .contains_key(&fixture.package)
+    );
+    drop(conn);
+    let events = read_events(&outbox).await?;
+    let [Event::RepoRebuildV1(event)] = events.as_slice() else {
+        panic!("expected one rebuild request, got {events:?}");
+    };
+    assert_eq!(event.project, query.project);
+    assert_eq!(event.repository.as_ref(), Some(fixture.prpa.repository()));
+    assert_eq!(event.arch, query.arch);
+    assert_eq!(event.package.as_ref(), Some(&fixture.package));
+    assert_eq!(event.code, query.code);
+    drop(leader);
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wipe_only_announces_success_and_abort_only_requests_cancellation() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let leader = Lead::acquire(&fixture).await?;
+    let job = leader.enqueue(&fixture, &fixture.package, false, 1).await?;
+    let lease = claim(&fixture).await?;
+    let pool = fixture.db.db().pool();
+    let mut tx = pool.begin().await?;
+    PgBuildJobs.mark_started(&mut tx, lease).await?;
+    tx.commit().await?;
+
+    let mut query = BuildControlQuery::new(fixture.prpa.project().clone());
+    query.repository = Some(fixture.prpa.repository().clone());
+    query.arch = Some(fixture.prpa.arch().clone());
+    query.packages = vec![fixture.package.clone(), fixture.package.clone()];
+    let wipe_outbox = consumer::<RepoWipeV1>(&fixture).await?;
+    let matcher = || {
+        Mock::given(method("POST"))
+            .and(path(WIPE_PATH))
+            .and(header("authorization", "Bearer facade-test-token"))
+            .and(body_json(json!({ "packages": [PACKAGE] })))
+    };
+    let failed = matcher()
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount_as_scoped(&shard)
+        .await;
+    assert_eq!(
+        fixture.backend.wipe(&query).await.unwrap_err().kind(),
+        BackendErrorKind::Unavailable
+    );
+    assert!(
+        read_events(&wipe_outbox).await?.is_empty(),
+        "failed wipes must not be announced"
+    );
+    drop(failed);
+
+    matcher()
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "generation": 13 })))
+        .expect(1)
+        .mount(&shard)
+        .await;
+    fixture.backend.wipe(&query).await?;
+    let events = read_events(&wipe_outbox).await?;
+    let [Event::RepoWipeV1(event)] = events.as_slice() else {
+        panic!("expected one successful wipe, got {events:?}");
+    };
+    assert_eq!(event.project, query.project);
+    assert_eq!(event.repository, query.repository);
+    assert_eq!(event.arch, query.arch);
+    assert_eq!(event.package.as_ref(), Some(&fixture.package));
+
+    let abort_outbox = consumer::<RepoAbortV1>(&fixture).await?;
+    fixture.backend.abort(&query).await?;
+    let events = read_events(&abort_outbox).await?;
+    let [Event::RepoAbortV1(event)] = events.as_slice() else {
+        panic!("expected one abort request, got {events:?}");
+    };
+    assert_eq!(event.project, query.project);
+    assert_eq!(event.repository, query.repository);
+    assert_eq!(event.arch, query.arch);
+    assert_eq!(event.package.as_ref(), Some(&fixture.package));
+    let location = PgBuildJobs
+        .locate(&mut *pool.acquire().await?, job)
+        .await?
+        .context("job remains live for scheduler cancellation")?;
+    assert_eq!(location.state, BuildJobState::Building);
+    assert_eq!(
+        location.cancel_mode, None,
+        "facade does not write scheduler-owned state"
+    );
+    drop(leader);
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_combines_live_jobs_publication_and_latest_history() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let leader = Lead::acquire(&fixture).await?;
+    let sign: MultibuildName = "signed".parse()?;
+    let disabled: MultibuildName = "disabled".parse()?;
+    let absent = "not-in-snapshot".parse()?;
+    let mut query = ResultQuery::new(fixture.prpa.project().clone());
+    query.packages = vec![
+        fixture.package.clone(),
+        disabled.clone(),
+        sign.clone(),
+        absent,
+    ];
+    leader
+        .snapshot(
+            &fixture,
+            RepoStateCode::Finished,
+            true,
+            [
+                (&fixture.package, PackageCode::Scheduled, None),
+                (&sign, PackageCode::Scheduled, None),
+                (&disabled, PackageCode::Disabled, Some("build is disabled")),
+            ],
+        )
+        .await?;
+    let pool = fixture.db.db().pool();
+    let repo = fixture.target.repository_id;
+    let mut tx = pool.begin().await?;
+    let generation = PgPublishedRepos.begin(&mut tx, repo).await?;
+    tx.commit().await?;
+
+    leader.enqueue(&fixture, &fixture.package, false, 1).await?;
+    let result = status(&fixture, &query).await?;
+    assert_eq!(result.code, Some(RepoStateCode::Publishing));
+    assert_eq!(result.state, result.code);
+    assert_eq!(result.dirty, Some(true));
+    assert_eq!(
+        package_status(&result, PACKAGE)?,
+        (PackageCode::Scheduled, &[][..])
+    );
+    assert_eq!(
+        package_status(&result, "disabled")?,
+        (PackageCode::Disabled, &["build is disabled".to_owned()][..])
+    );
+    assert_eq!(
+        package_status(&result, "not-in-snapshot")?,
+        (PackageCode::Unknown, &[][..])
+    );
+
+    let lease = claim(&fixture).await?;
+    let result = status(&fixture, &query).await?;
+    assert_eq!(
+        package_status(&result, PACKAGE)?.0,
+        PackageCode::Dispatching
+    );
+    let mut tx = pool.begin().await?;
+    PgBuildJobs.mark_started(&mut tx, lease).await?;
+    PgPublishedRepos
+        .switch_snapshot(&mut tx, repo, generation, "snapshot", &PublishInputs::new())
+        .await?;
+    tx.commit().await?;
+    let result = status(&fixture, &query).await?;
+    assert_eq!(result.code, Some(RepoStateCode::Published));
+    assert_eq!(
+        package_status(&result, PACKAGE)?,
+        (
+            PackageCode::Building,
+            &["building on worker".to_owned()][..]
+        )
+    );
+
+    finish(&fixture, lease, &BuildOutcome::Succeeded).await?;
+    let result = status(&fixture, &query).await?;
+    assert_eq!(
+        package_status(&result, PACKAGE)?,
+        (PackageCode::Finished, &["succeeded".to_owned()][..])
+    );
+    let mut tx = pool.begin().await?;
+    PgBuildJobs.mark_imported(&mut tx, lease.job).await?;
+    let generation = PgPublishedRepos.begin(&mut tx, repo).await?;
+    PgPublishedRepos
+        .mark_failed(&mut tx, repo, generation, "publisher failed")
+        .await?;
+    tx.commit().await?;
+    let result = status(&fixture, &query).await?;
+    assert_eq!(result.code, Some(RepoStateCode::PublishFailed));
+    assert_eq!(result.details.as_deref(), Some("publisher failed"));
+    assert_eq!(
+        package_status(&result, PACKAGE)?,
+        (PackageCode::Finished, &["succeeded".to_owned()][..])
+    );
+
+    leader.enqueue(&fixture, &fixture.package, false, 2).await?;
+    let failed = claim(&fixture).await?;
+    finish(&fixture, failed, &BuildOutcome::Failed).await?;
+    let mut tx = pool.begin().await?;
+    PgBuildJobs.mark_imported(&mut tx, failed.job).await?;
+    tx.commit().await?;
+    leader.enqueue(&fixture, &sign, true, 1).await?;
+    finish(&fixture, claim(&fixture).await?, &BuildOutcome::Succeeded).await?;
+    query.codes = vec![PackageCode::Signing];
+    let result = status(&fixture, &query).await?;
+    assert_eq!(package_status(&result, "signed")?.0, PackageCode::Signing);
+    assert!(
+        package_status(&result, PACKAGE).is_err(),
+        "filter applies after overlay"
+    );
+
+    query.codes.clear();
+    query.lastbuild = true;
+    let result = status(&fixture, &query).await?;
+    assert_eq!(
+        package_status(&result, PACKAGE)?,
+        (PackageCode::Failed, &[][..])
+    );
+    assert_eq!(package_status(&result, "signed")?.0, PackageCode::Unknown);
+
+    leader
+        .snapshot(
+            &fixture,
+            RepoStateCode::Building,
+            false,
+            [(&sign, PackageCode::Scheduled, None)],
+        )
+        .await?;
+    let result = status(&fixture, &query).await?;
+    assert_eq!(result.code, Some(RepoStateCode::Building));
+    assert_eq!(result.dirty, Some(false));
+    drop(leader);
+    fixture.db.close().await;
+    Ok(())
+}
+
+struct Lead {
+    _leadership: obsr_db::leader::Leadership,
+    epoch: SchedulerEpoch,
+}
+
+impl Lead {
+    async fn acquire(fixture: &Fixture) -> Result<Self> {
+        let arch = fixture.prpa.arch();
+        let leadership = LeaderElector::new(fixture.db.db())
+            .acquire(&SchedulerEpoch::election_name(arch), "build-facade-test")
+            .await?
+            .context("fixture scheduler leadership")?;
+        Ok(Self {
+            epoch: SchedulerEpoch {
+                arch: arch.clone(),
+                epoch: leadership.epoch(),
+            },
+            _leadership: leadership,
+        })
+    }
+
+    async fn snapshot<'status>(
+        &self,
+        fixture: &Fixture,
+        state: RepoStateCode,
+        dirty: bool,
+        packages: impl IntoIterator<Item = (&'status MultibuildName, PackageCode, Option<&'status str>)>,
+    ) -> Result<()> {
+        let mut tx = fixture.db.db().pool().begin().await?;
+        PgPrpaState
+            .store_if_changed(
+                &mut tx,
+                &self.epoch,
+                &fixture.target,
+                &PrpaStateUpdate {
+                    state,
+                    details: None,
+                    dirty,
+                    packstatus: PackStatusSnapshot {
+                        format: 1,
+                        packages: packages
+                            .into_iter()
+                            .map(|(name, code, details)| {
+                                (
+                                    name.clone(),
+                                    PackageStatus {
+                                        code,
+                                        details: details.map(str::to_owned),
+                                    },
+                                )
+                            })
+                            .collect(),
+                    },
+                    lastcheck: None,
+                },
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn enqueue(
+        &self,
+        fixture: &Fixture,
+        package: &MultibuildName,
+        sign: bool,
+        bcnt: i32,
+    ) -> Result<JobId> {
+        let mut tx = fixture.db.db().pool().begin().await?;
+        let id = PgBuildJobs
+            .create(
+                &mut tx,
+                &self.epoch,
+                NewBuildJob {
+                    target: &fixture.target,
+                    package_name: package,
+                    job_name: &format!("{package}-{bcnt}"),
+                    srcmd5: &SOURCE.parse()?,
+                    meta: "",
+                    meta_md5: &meta_md5(""),
+                    verifymd5: None,
+                    rev: None,
+                    versrel: "1-1",
+                    bcnt,
+                    reason: None,
+                    buildinfo: "<buildinfo/>",
+                    constraints: None,
+                    sign,
+                    dispatch_score: 0.0,
+                },
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+}
+
+async fn claim(fixture: &Fixture) -> Result<JobLease> {
+    let arch = fixture.prpa.arch();
+    Ok(PgBuildJobQueue::new(fixture.db.db())
+        .claim(
+            &BuildJobSelector {
+                arch: arch.clone(),
+                host_arch: arch.clone(),
+                session_id: "session".into(),
+            },
+            1,
+            Duration::from_secs(60),
+            "worker",
+        )
+        .await?
+        .pop()
+        .context("fixture job ready")?
+        .item
+        .lease)
+}
+
+async fn finish(fixture: &Fixture, lease: JobLease, outcome: &BuildOutcome) -> Result<()> {
+    let mut tx = fixture.db.db().pool().begin().await?;
+    PgBuildJobs
+        .commit_result(&mut tx, lease, outcome, &[])
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn consumer<E: EventPayload>(fixture: &Fixture) -> Result<EventConsumer> {
+    Ok(
+        EventConsumer::register(fixture.db.db().pool(), E::TYPE, Some(&[E::TYPE.to_owned()]))
+            .await?,
+    )
+}
+
+async fn read_events(consumer: &EventConsumer) -> Result<Vec<Event>> {
+    let batch = consumer
+        .begin(NonZeroU32::new(64).context("nonzero outbox limit")?)
+        .await?;
+    let events = batch
+        .events()
+        .iter()
+        .map(|event| {
+            Event::decode(
+                &event.kind,
+                event.version.try_into()?,
+                event.payload.clone(),
+            )
+            .map_err(anyhow::Error::from)
+        })
+        .collect::<Result<_>>()?;
+    batch.commit().await?;
+    Ok(events)
+}
+
+async fn status(fixture: &Fixture, query: &ResultQuery) -> Result<RepositoryResult> {
+    let result = fixture.backend.status(query).await?;
+    let [target]: [_; 1] = result.results.try_into().expect("fixture has one target");
+    Ok(target)
+}
+
+fn package_status<'result>(
+    result: &'result RepositoryResult,
+    name: &str,
+) -> Result<(PackageCode, &'result [String])> {
+    result
+        .entries
+        .iter()
+        .find_map(|entry| {
+            let ResultEntry::Status(status) = entry else {
+                return None;
+            };
+            if status.package.as_ref()?.as_str() != name {
+                return None;
+            }
+            Some((status.code.clone()?, status.details.as_slice()))
+        })
+        .with_context(|| format!("missing status for {name}"))
+}

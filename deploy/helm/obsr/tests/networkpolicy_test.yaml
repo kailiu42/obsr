@@ -153,3 +153,52 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
+
+  - it: allows the scheduler to reach PostgreSQL and chart-managed storage under egress isolation
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      networkPolicy.egress.enabled: true
+    documentSelector:
+      path: metadata.name
+      value: check-scheduler
+    asserts:
+      - equal:
+          path: spec.policyTypes
+          value: [Egress]
+      - equal:
+          path: spec.egress[0].ports
+          value: [{protocol: TCP, port: 5432}]
+      - contains:
+          path: spec.egress
+          content:
+            to:
+              - podSelector:
+                  matchLabels:
+                    app.kubernetes.io/component: srcstore
+                    app.kubernetes.io/instance: check
+                    app.kubernetes.io/part-of: obsr
+              - podSelector:
+                  matchLabels:
+                    app.kubernetes.io/component: repostore
+                    app.kubernetes.io/instance: check
+                    app.kubernetes.io/part-of: obsr
+            ports: [{protocol: TCP, port: 8080}]
+
+  - it: admits scheduler data traffic to storage even without an operator ingress rule
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      networkPolicy.allow.repostore.gateway: false
+    documentSelector:
+      path: metadata.name
+      value: check-repostore
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/component: scheduler
+                      app.kubernetes.io/instance: check
+                      app.kubernetes.io/part-of: obsr
+              ports: [{protocol: TCP, port: 8080}]

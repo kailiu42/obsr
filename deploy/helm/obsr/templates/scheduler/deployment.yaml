@@ -1,0 +1,84 @@
+{{- $scheduler := .Values.scheduler -}}
+{{- if $scheduler.enabled -}}
+{{- range $arch := $scheduler.arches -}}
+{{- $suffix := include "obsr.scheduler.nameSuffix" $arch -}}
+{{- $context := dict "root" $ "component" "scheduler" "arch" $arch "nameSuffix" $suffix "imageName" "backend" "dependencies" (list "database" "redis") -}}
+{{- $_ := set $context "configData" (include "obsr.scheduler.configData" $context) }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "obsr.suffixedName" (dict "root" $ "suffix" $suffix) }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+spec:
+  replicas: {{ $scheduler.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "obsr.selectorLabels" $context | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "obsr.labels" $context | nindent 8 }}
+      annotations:
+        {{- include "obsr.podAnnotations" $context | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "obsr.componentFullname" $context }}
+      {{- include "obsr.podSecurity" $context | nindent 6 }}
+      containers:
+        - name: scheduler
+          image: {{ include "obsr.image" $context | quote }}
+          imagePullPolicy: {{ default "IfNotPresent" $scheduler.image.pullPolicy }}
+          command: [obsr-backend]
+          args:
+            - scheduler
+            - --config
+            - /etc/obsr/scheduler.yaml
+            - --pod
+            - $(POD_NAME)
+            - --storage-token-file
+            - {{ include "obsr.storageClientTokenPath" $context }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- with $scheduler.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- include "obsr.containerSecurity" $context | nindent 10 }}
+          ports:
+            {{- include "obsr.adminContainerPort" $context | nindent 12 }}
+          {{- include "obsr.adminProbes" $context | nindent 10 }}
+          {{- include "obsr.volumeMounts" $context | nindent 10 }}
+          {{- include "obsr.storageClientTokenMount" $context | nindent 12 }}
+            - name: solv-cache
+              mountPath: {{ include "obsr.scheduler.cacheDirectory" $context }}
+          {{- with $scheduler.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- include "obsr.volumes" $context | nindent 6 }}
+      {{- include "obsr.storageClientTokenVolume" $context | nindent 8 }}
+        - name: solv-cache
+          emptyDir:
+            sizeLimit: {{ $scheduler.solvCacheSizeLimit | quote }}
+      {{- with $scheduler.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $scheduler.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $scheduler.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end -}}
+{{- end -}}

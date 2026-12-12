@@ -1,0 +1,27 @@
+projects:
+  Origin:
+    config: &spec |
+      Type: spec
+    binaries:
+      foundation: {}
+  Transitive:
+    config: *spec
+    rebuild: transitive
+    paths: &origin [Origin]
+    packages: &packages
+      provider: {}
+      consumer: {}
+    binaries: &provider
+      provider-lib: { source: provider }
+  Direct:
+    config: *spec
+    rebuild: direct
+    paths: *origin
+    packages: *packages
+    binaries: *provider
+  Local:
+    config: *spec
+    rebuild: local
+    paths: *origin
+    packages: *packages
+    binaries: *provider

@@ -61,9 +61,12 @@ expect_schema_error /redis/url 'redis.url=redis://cache.example.test?password=ba
 expect_schema_error /redis/url 'redis.url=rediss://cache.example.test#insecure'
 expect_schema_error /redis/url 'redis.url=redis://cache.example.test' redis.tls.caSecret=ci-redis-ca
 expect_schema_error /redis/existingSecret redis.username=ci-scheduler
+expect_schema_error_args /scheduler/arches --set scheduler.enabled=true
+expect_schema_error_args /scheduler/arches --set-json 'scheduler.arches=["x86_64","x86_64"]'
 
 fixtures="$chart_dir/ci"
 storage_values=(--values "$fixtures/storage-values.yaml")
+scheduler_values=("${storage_values[@]}" --values "$fixtures/scheduler-values.yaml" --set networkPolicy.egress.enabled=true)
 expect_schema_error_args /srcstore/shards/0/name "${storage_values[@]}" --set-string 'srcstore.shards[0].name=BAD'
 expect_schema_error_args /srcstore/shards "${storage_values[@]}" \
   --set 'srcstore.shards[0].default=false'
@@ -168,6 +171,7 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" storage-gateway "${storage_values[@]}"
   render_case "$version" "$render_dir" storage-ingress "${storage_values[@]}" \
     --values "$fixtures/ingress-traefik-values.yaml" --set rbac.create=false
+  render_case "$version" "$render_dir" scheduler "${scheduler_values[@]}"
   render_case "$version" "$render_dir" dev --values "$chart_dir/../../kind/values-dev.yaml"
   render_case "$version" "$render_dir" dev-storage --values "$chart_dir/../../kind/values-dev.yaml" \
     --values "$chart_dir/../../kind/values-storage.yaml"
@@ -187,6 +191,7 @@ for version in 1.34.0 1.37.0; do
     validate_config "$render_dir/storage-gateway.yaml" srcstore check-srcstore-primary-config
     validate_config "$render_dir/storage-gateway.yaml" srcstore check-srcstore-archive-config
     validate_config "$render_dir/storage-gateway.yaml" repostore check-repostore-main-config
+    validate_config "$render_dir/scheduler.yaml" scheduler check-scheduler-aarch64-config
   fi
 
   printf '\n==> kubeconform (Kubernetes %s)\n' "$version"

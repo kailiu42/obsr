@@ -1,0 +1,116 @@
+suite: scheduling per architecture
+templates:
+  - templates/scheduler/configmap.yaml
+  - templates/scheduler/deployment.yaml
+release:
+  name: check
+  namespace: obsr
+tests:
+  - it: is disabled by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders exactly one deployment and config per architecture
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    asserts:
+      - hasDocuments:
+          count: 2
+
+  - it: isolates the x86_64 replicas, sets their exact architecture, and mounts credentials
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      scheduler.config.scheduler.arch: wrong-arch
+    documentSelector:
+      path: metadata.labels["obsr.io/scheduler-arch"]
+      value: x86_64
+    asserts:
+      - equal:
+          path: spec.selector.matchLabels["obsr.io/scheduler-arch"]
+          value: x86_64
+        template: templates/scheduler/deployment.yaml
+      - equal:
+          path: spec.replicas
+          value: 2
+        template: templates/scheduler/deployment.yaml
+      - equal:
+          path: spec.strategy
+          value:
+            type: RollingUpdate
+            rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+        template: templates/scheduler/deployment.yaml
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: check-scheduler
+        template: templates/scheduler/deployment.yaml
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+        template: templates/scheduler/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: storage-client-token
+            projected:
+              defaultMode: 288
+              sources:
+                - serviceAccountToken:
+                    audience: ci-storage
+                    expirationSeconds: 3600
+                    path: token
+        template: templates/scheduler/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: storage-client-token
+            mountPath: /var/run/secrets/obsr/storage
+            readOnly: true
+        template: templates/scheduler/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: solv-cache
+            emptyDir: {sizeLimit: 1Gi}
+        template: templates/scheduler/deployment.yaml
+      - equal:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: scheduler
+          value:
+            arch: x86_64
+            solv_cache_dir: /var/cache/obsr/solv
+        template: templates/scheduler/configmap.yaml
+
+  - it: wires aarch64 to its own config and injects the pod name at run time
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    documentSelector:
+      path: metadata.labels["obsr.io/scheduler-arch"]
+      value: aarch64
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[0].configMap.name
+          value: check-scheduler-aarch64-config
+        template: templates/scheduler/deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: [scheduler, --config, /etc/obsr/scheduler.yaml, --pod, $(POD_NAME),
+                  --storage-token-file, /var/run/secrets/obsr/storage/token]
+        template: templates/scheduler/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+        template: templates/scheduler/deployment.yaml
+      - equal:
+          path: metadata.name
+          value: check-scheduler-aarch64-config
+        template: templates/scheduler/configmap.yaml
+      - equal:
+          path: data["scheduler.yaml"]
+          parse: yaml
+          innerPath: scheduler.arch
+          value: aarch64
+        template: templates/scheduler/configmap.yaml

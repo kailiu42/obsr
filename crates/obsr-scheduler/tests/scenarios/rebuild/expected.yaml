@@ -1,0 +1,109 @@
+# BSSched/BuildJob/Package.pm:75-359: first build, retry and metadata comparison.
+provider_first:
+  state: building
+  packages: &provider_pending
+    consumer: { code: blocked, details: provider-lib }
+    provider: &scheduled { code: scheduled }
+  jobs:
+    provider:
+      reason: new build
+      bdeps:
+        foundation:
+          package: foundation
+          project: Origin
+          repository: standard
+          repoarch: x86_64
+          hdrmd5: &old_hdr "0123456789abcdef0123456789abcdef"
+          version: "1"
+          release: "2"
+Transitive_consumer_first:
+  state: building
+  packages: &consumer_pending
+    consumer: *scheduled
+    provider: &succeeded { code: succeeded }
+  jobs:
+    consumer:
+      reason: new build
+      bdeps:
+        provider-lib:
+          package: provider
+          project: Transitive
+          repository: standard
+          repoarch: x86_64
+          hdrmd5: *old_hdr
+          version: "1"
+          release: "2"
+Direct_consumer_first:
+  state: building
+  packages: *consumer_pending
+  jobs:
+    consumer:
+      reason: new build
+      bdeps:
+        provider-lib:
+          package: provider
+          project: Direct
+          repository: standard
+          repoarch: x86_64
+          hdrmd5: *old_hdr
+          version: "1"
+          release: "2"
+Local_consumer_first:
+  state: building
+  packages: *consumer_pending
+  jobs:
+    consumer:
+      reason: new build
+      bdeps:
+        provider-lib:
+          package: provider
+          project: Local
+          repository: standard
+          repoarch: x86_64
+          hdrmd5: *old_hdr
+          version: "1"
+          release: "2"
+provider_changed:
+  state: building
+  packages: *provider_pending
+  jobs:
+    provider:
+      reason: meta change
+      bdeps: &new_foundation
+        foundation:
+          package: foundation
+          project: Origin
+          repository: standard
+          repoarch: x86_64
+          hdrmd5: &new_hdr "fedcba9876543210fedcba9876543210"
+          version: "1"
+          release: "2"
+provider_forced:
+  state: building
+  packages:
+    consumer: *succeeded
+    provider: *scheduled
+  jobs:
+    provider:
+      reason: new build
+      bdeps: *new_foundation
+consumer_changed:
+  state: building
+  packages: *consumer_pending
+  jobs:
+    consumer:
+      reason: meta change
+      bdeps:
+        provider-lib:
+          package: provider
+          project: Transitive
+          repository: standard
+          repoarch: x86_64
+          hdrmd5: *new_hdr
+          version: "1"
+          release: "2"
+imported:
+  state: finished
+  packages:
+    consumer: *succeeded
+    provider: *succeeded

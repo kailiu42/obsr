@@ -1,0 +1,58 @@
+# BSSched/Checker.pm:1194-1400; BSSched/BuildJob.pm:1173-1214:
+# scheduled job inputs and install metadata flags.
+initial:
+  state: building
+  packages: &scheduled
+    app: { code: scheduled }
+  jobs:
+    app:
+      reason: new build
+      bdeps: &inputs
+        bootstrap:
+          package: bootstrap
+          project: Inputs
+          repository: standard
+          repoarch: x86_64
+          hdrmd5: "0123456789abcdef0123456789abcdef"
+          version: "1"
+          release: "2"
+          flags: [notmeta, preinstall, runscripts, vminstall]
+        vm:
+          package: vm
+          project: Inputs
+          repository: standard
+          repoarch: x86_64
+          hdrmd5: "0123456789abcdef0123456789abcdef"
+          version: "1"
+          release: "2"
+          flags: [notmeta, vminstall]
+        dep:
+          package: dep-source
+          project: Inputs
+          repository: standard
+          repoarch: x86_64
+          hdrmd5: "fedcba9876543210fedcba9876543210"
+          version: "1"
+          release: "2"
+# BSSched/BuildJob/Package.pm:75-359: matching, failed and aged fake metadata.
+imported:
+  state: finished
+  packages:
+    app: { code: succeeded }
+failed:
+  state: finished
+  packages:
+    app: { code: failed }
+retry:
+  state: building
+  packages: *scheduled
+  jobs:
+    app: { reason: retrying bad build, bdeps: *inputs }
+source_change:
+  state: building
+  packages: *scheduled
+  jobs:
+    app: { reason: source change, bdeps: *inputs }
+# BSSched/Checker.pm:541-611: wipeobsolete.
+deleted:
+  state: finished

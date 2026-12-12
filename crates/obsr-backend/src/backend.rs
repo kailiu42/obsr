@@ -1,13 +1,15 @@
 use obsr_db::build::BuildError;
 use obsr_db::pool::Db;
+use obsr_db::publish::PublishError;
 use obsr_db::redis::Redis;
+use obsr_db::source::projects::ProjectError;
 use obsr_storage_client::v1::ContentRange;
 use obsr_storage_client::{ClientError, RoutingError, StorageClient};
 use reqwest::StatusCode;
 use reqwest::header::HeaderName;
 use thiserror::Error;
 
-/// Reads the build index from PostgreSQL and downloads bytes from repository shards.
+/// Controls and reads builds through PostgreSQL and repository shards.
 #[derive(Debug, Clone)]
 pub struct Backend {
     pub(crate) db: Db,
@@ -34,7 +36,7 @@ impl Backend {
     }
 }
 
-/// A build index or storage read failed before its download body was opened.
+/// A build control, result lookup, or storage operation failed.
 #[derive(Debug, Error)]
 #[error(transparent)]
 pub struct BackendError(Failure);
@@ -104,13 +106,32 @@ impl From<BuildError> for BackendError {
     }
 }
 
+impl From<ProjectError> for BackendError {
+    fn from(error: ProjectError) -> Self {
+        match error {
+            ProjectError::NotFound | ProjectError::UnknownProject(_) => Self::not_found(),
+            _ => Self(Failure::Project(error)),
+        }
+    }
+}
+
+impl From<PublishError> for BackendError {
+    fn from(error: PublishError) -> Self {
+        Self(Failure::Publication(error))
+    }
+}
+
 #[derive(Debug, Error)]
 enum Failure {
     #[error("build target not found")]
     NotFound,
-    #[error("build index query failed")]
+    #[error("build database operation failed")]
     Database(#[source] BuildError),
-    #[error("storage read failed")]
+    #[error("project metadata lookup failed")]
+    Project(#[source] ProjectError),
+    #[error("repository publication lookup failed")]
+    Publication(#[source] PublishError),
+    #[error("repository storage operation failed")]
     Storage(#[source] ClientError),
     #[error("invalid storage {0} header")]
     InvalidHeader(HeaderName),

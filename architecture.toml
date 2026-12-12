@@ -98,6 +98,7 @@ allowed-dependencies = [
 
 [crates.obsr-scheduler]
 domain = "obsr-backend-core"
+verification = { level = "required", modules = ["src/core"] }
 allowed-dependencies = [
     "obsr-model",
     "obsr-config",

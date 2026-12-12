@@ -4,3 +4,23 @@
 //! election, rebuild decisions, build information, and build job creation.
 //!
 //! RFC-0001 §§4, 7; OBSR-19.
+
+pub mod buildinfo;
+pub mod checker;
+pub mod core;
+mod events;
+pub mod expand;
+mod jobs;
+mod leader;
+pub mod meta;
+mod runtime;
+mod score;
+pub mod solv;
+pub mod sources;
+mod state;
+
+pub use runtime::Scheduler;
+
+async fn clock(conn: &mut sqlx::PgConnection) -> anyhow::Result<time::OffsetDateTime> {
+    Ok(obsr_db::build::scheduling::database_time(conn).await?)
+}

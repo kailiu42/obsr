@@ -127,7 +127,9 @@ networkPolicy:
     dispatcher:
       gateway: true
       ports: [9090]
-    # Dispatcher-to-repostore access is added when both roles are enabled.
+    # Scheduler and dispatcher access to storage is added when enabled.
+    scheduler: {}
+    srcstore: {}
     repostore: {}
 
 rbac:
@@ -179,6 +181,12 @@ repostore:
   capabilityKeys: []
 scheduler:
   enabled: false
+  # Run a separate leader and standby for each configured build architecture.
+  arches: []
+  replicas: 2
+  solvCacheSizeLimit: 1Gi
+  image: {}
+  config: {}
 dispatcher:
   enabled: false
   replicas: 2
