@@ -15,7 +15,28 @@ export HELM_PLUGINS="$tools_dir/plugins"
 "$tools_dir/bin/shellcheck" -x -P SCRIPTDIR "$chart_dir"/hack/*.sh \
   "$chart_dir"/../../kind/*.sh "$chart_dir"/../../container/*.sh
 keycloak="$chart_dir/../../kind/keycloak"
-jq -e -f "$keycloak/realm-contract.jq" "$keycloak/obsr-realm.json" >/dev/null
+realm="$keycloak/obsr-realm.json"
+realm_contract="$keycloak/realm-contract.jq"
+jq -e -f "$realm_contract" "$realm" >/dev/null
+
+expect_realm_contract_error() {
+  local mutation status=0
+  mutation=$(jq -e "$2" "$realm")
+  jq -e -f "$realm_contract" <<<"$mutation" >/dev/null || status=$?
+  if (( status != 1 )); then
+    printf 'Expected realm contract to reject %s (jq status %s).\n' "$1" "$status" >&2
+    return 1
+  fi
+}
+expect_realm_contract_error 'obsr-osc without optional offline_access' \
+  '(.clients[] | select(.clientId == "obsr-osc") | .optionalClientScopes) -= ["offline_access"]'
+expect_realm_contract_error 'alice without the offline_access role' \
+  '(.users[] | select(.username == "alice") | .realmRoles) -= ["offline_access"]'
+expect_realm_contract_error 'obsr-webui with optional offline_access' \
+  '(.clients[] | select(.clientId == "obsr-webui") | .optionalClientScopes) += ["offline_access"]'
+expect_realm_contract_error 'obsr-osc with default offline_access' \
+  '(.clients[] | select(.clientId == "obsr-osc") | .defaultClientScopes) += ["offline_access"]'
+
 "$helm" unittest --strict "$chart_dir"
 
 tmp_dir=$(mktemp -d)

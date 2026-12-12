@@ -61,7 +61,7 @@ check_environment() (
     }
 
     login_form() {
-        local page=$1 action
+        local page=$1 expected=$2 action
         action=$(sed -n '/id="kc-form-login"/s/.* action="\([^"]*\)".*/\1/p' <<<"$page")
         action=${action//&amp;/\&}
         [[ $action == "$issuer/login-actions/authenticate?"* && $action != *[[:space:]\"\\]* ]] ||
@@ -70,9 +70,9 @@ check_environment() (
         location=$(printf '%s' "$password" |
             check_host_curl --globoff --config "$tmp/action" --cookie "$jar" --cookie-jar "$jar" \
                 --data "username=$user" --data-urlencode 'password@-' \
-                --output /dev/null --write-out '%{redirect_url}' 2>/dev/null) ||
+                --output "$tmp/page" --write-out '%{redirect_url}' 2>/dev/null) ||
             check_fail "login failed for $user"
-        [[ $location == "$callback?"* && $location != *error=* ]] ||
+        [[ $location == "$expected"* && $location != *error=* ]] ||
             check_fail "unexpected login redirect for $user"
     }
 
@@ -82,7 +82,7 @@ check_environment() (
             check_fail "could not start browser login for $user"
         [[ $location == "$oidc/auth?"* ]] || check_fail 'unexpected browser authorization endpoint'
         page=$(login_curl "$location") || check_fail 'could not load browser login form'
-        login_form "$page"
+        login_form "$page" "$callback?"
         location=$(login_curl "$location" -o /dev/null -w '%{redirect_url}') ||
             check_fail "browser callback failed for $user"
         [[ -n $location && $location != *login_error* ]] || check_fail "browser login failed for $user"
@@ -95,7 +95,7 @@ check_environment() (
 
     check_user() {
         local user=$1 password=$2 jar="$tmp/oidc-$1" location page
-        local verifier challenge request_state nonce code tokens status
+        local verifier challenge request_state nonce code tokens
         verifier=$(openssl rand -hex 32)
         challenge=$(printf '%s' "$verifier" | openssl dgst -sha256 -binary |
             openssl base64 -A | tr '/+' '_-' | tr -d '=')
@@ -104,7 +104,7 @@ check_environment() (
         page=$(login_curl "$oidc/auth" "${auth[@]}" --data "state=$request_state" \
             --data "nonce=$nonce" --data "code_challenge=$challenge") ||
             check_fail "authorization failed for $user"
-        login_form "$page"
+        login_form "$page" "$callback?"
         local query="&${location#*\?}&"
         [[ $query == *"&state=$request_state&"* && $query == *"&iss=$encoded_issuer&"* &&
             $OBSR_WEBUI_SECRET =~ ^[[:xdigit:]]+$ && $query =~ \&code=([a-zA-Z0-9._~-]+)\& ]] ||
@@ -115,22 +115,36 @@ check_environment() (
             check_host_curl --config - --data grant_type=authorization_code --data client_id=obsr-webui \
                 --data-urlencode "redirect_uri=$callback" "$oidc/token" 2>/dev/null) ||
             check_fail "code exchange failed for $user"
-        jq -e --arg issuer "$issuer" --arg user "$user" --arg nonce "$nonce" '
+        check_tokens "$user" "$tokens" obsr-webui "$nonce" || check_fail "unexpected token claims for $user"
+        printf '  ok S256 login and token claims for %s\n' "$user"
+        check_source "$user" "$tokens"
+    }
+
+    check_tokens() {
+        jq -e --arg issuer "$issuer" --arg user "$1" --arg client "$3" --arg nonce "${4:-}" '
             def claims:
                 split(".") | select(length == 3) | .[1]
                 | gsub("-"; "+") | gsub("_"; "/")
                 | . + ("=" * ((4 - (length % 4)) % 4)) | @base64d | fromjson;
             def audience($a): [.aud] | flatten | index($a) != null;
-            (.id_token | claims) as $id | .access_token | claims
-            | .iss == $issuer and (.sub | strings | length > 0)
-              and .azp == "obsr-webui" and audience("obsr-api")
+            (.access_token | claims) as $access
+            | ($access | .iss == $issuer and (.sub | strings | length > 0)
+              and .azp == $client and audience("obsr-api")
               and .preferred_username == $user and (.name | strings | length > 0)
               and .email == ($user + "@example.test") and .email_verified == true
               and (.groups | arrays | index(if $user == "admin" then "obsr-admins" else "obsr-users" end) != null)
-              and (.scope | split(" ") | contains(["openid", "profile", "email"]))
-              and .sub == $id.sub and ($id | audience("obsr-webui")) and $id.nonce == $nonce
-        ' <<<"$tokens" >/dev/null 2>&1 || check_fail "unexpected token claims for $user"
-        printf '  ok S256 login and token claims for %s\n' "$user"
+              and (.scope | split(" ") | contains(["openid", "profile", "email"])))
+            and if $client == "obsr-osc" then
+                (.scope | split(" ") | index("openid") != null and index("offline_access") != null)
+                and (.refresh_token | claims | .typ == "Offline" and .azp == $client)
+            else
+                (.id_token | claims | .sub == $access.sub and audience($client) and .nonce == $nonce)
+            end
+        ' <<<"$2" >/dev/null 2>&1
+    }
+
+    check_source() {
+        local user=$1 tokens=$2 status
         if [[ -n $deployed ]]; then
             status=$(jq -er '.access_token | select(test("^[A-Za-z0-9._-]+$"))
                 | "header = \"Authorization: Bearer \(.)\""' <<<"$tokens" 2>/dev/null |
@@ -144,6 +158,82 @@ check_environment() (
                 check_fail "expected /source directory for $user"
             printf '  ok /source 200 for %s\n' "$user"
         fi
+    }
+
+    # Follow only Keycloak redirects, including the redirect after consent.
+    device_page() {
+        local hop
+        for ((hop = 0; hop < 6; hop++)); do
+            [[ -n $location ]] || return 0
+            [[ $location == "$issuer/"* ]] || check_fail "unexpected device redirect for $user"
+            location=$(login_curl "$location" -o "$tmp/page" -w '%{redirect_url}') ||
+                check_fail "device verification failed for $user"
+        done
+        check_fail "too many device redirects for $user"
+    }
+
+    check_device_login() {
+        local user=$1 password=$2 jar="$tmp/device-$1" location request interval action code consent
+        local tokens attempt status refresh valid=true
+        request=$(check_host_curl --data client_id=obsr-osc --data-urlencode 'scope=openid offline_access' \
+            "$oidc/auth/device") || check_fail "osc device authorization failed for $user"
+        location=$(jq -er '.verification_uri_complete' <<<"$request")
+        [[ $location == "$issuer/device?"* ]] || check_fail "unexpected device URL for $user"
+        interval=$(jq -er '.interval // 5' <<<"$request")
+        [[ $interval =~ ^[1-9][0-9]?$ ]] || check_fail 'invalid device polling interval'
+        code=$(jq -er '.device_code | strings | select(length > 0)' <<<"$request") ||
+            check_fail 'missing device code'
+        device_page
+        login_form "$(<"$tmp/page")" ""
+        device_page
+        if grep -q 'name="accept"' "$tmp/page"; then
+            action=$(sed -n '/<form /s/.* action="\([^"]*\/login-actions\/consent[^"]*\)".*/\1/p' "$tmp/page")
+            action=${action//&amp;/\&}
+            if [[ $action == /realms/obsr/login-actions/consent* ]]; then
+                action="$issuer/${action#/realms/obsr/}"
+            fi
+            [[ $action == "$issuer/login-actions/consent"* ]] || check_fail "unexpected consent URL for $user"
+            consent=$(sed -n '/name="code"/s/.* value="\([^"]*\)".*/\1/p' "$tmp/page")
+            [[ $consent =~ ^[a-zA-Z0-9._~-]+$ && $action != *[[:space:]\"\\]* ]] ||
+                check_fail "unexpected consent form for $user"
+            location=$(printf 'url = "%s"\ndata = "code=%s&accept=Yes"\n' "$action" "$consent" |
+                check_host_curl --globoff --config - --cookie "$jar" --cookie-jar "$jar" \
+                    -o "$tmp/page" -w '%{redirect_url}' 2>/dev/null) ||
+                check_fail "device consent failed for $user"
+            device_page
+        fi
+        grep -q 'Device Login Successful' "$tmp/page" || check_fail "device login failed for $user"
+
+        for attempt in {1..5}; do
+            sleep "$interval"
+            tokens=$(printf '%s' "$code" | check_host_curl --no-fail --data client_id=obsr-osc \
+                --data grant_type=urn:ietf:params:oauth:grant-type:device_code \
+                --data-urlencode 'device_code@-' "$oidc/token" 2>/dev/null) ||
+                check_fail "device token request failed for $user"
+            case $(jq -r '.error // empty' <<<"$tokens" 2>/dev/null) in
+                '') break ;;
+                authorization_pending) ;;
+                slow_down) interval=$((interval + 5)) ;;
+                *) check_fail "device grant rejected for $user" ;;
+            esac
+        done
+        refresh=$(jq -er '.refresh_token | strings | select(length > 0)' <<<"$tokens" 2>/dev/null) ||
+            check_fail "no device refresh token for $user after $attempt attempts"
+        check_tokens "$user" "$tokens" obsr-osc || valid=false
+        if [[ $valid == true ]]; then
+            (check_source "$user" "$tokens") || valid=false
+        fi
+        status=$(printf '%s' "$refresh" | check_host_curl --data client_id=obsr-osc \
+            --data token_type_hint=refresh_token --data-urlencode 'token@-' \
+            -o /dev/null -w '%{http_code}' "$oidc/revoke" 2>/dev/null) ||
+            check_fail "device revocation failed for $user"
+        [[ $status == 200 ]] || check_fail "unexpected device revocation status for $user"
+        printf '%s' "$refresh" | check_host_curl --no-fail --data client_id=obsr-osc \
+            --data grant_type=refresh_token --data-urlencode 'refresh_token@-' "$oidc/token" 2>/dev/null |
+            jq -e '.error == "invalid_grant"' >/dev/null 2>&1 ||
+            check_fail "revoked refresh token did not return invalid_grant for $user"
+        [[ $valid == true ]] || check_fail "unexpected osc token claims or API response for $user"
+        printf '  ok osc device login with offline refresh token for %s\n' "$user"
     }
 
     check_client_claim() {
@@ -344,10 +434,7 @@ SH
         check_fail 'worker client credentials failed or access token lacks the OBSR audience and worker role'
     check_client_claim obsr-ci "$OBSR_CI_SECRET" groups obsr-bots ||
         check_fail 'CI client credentials failed or access token lacks the OBSR audience and bots group'
-    check_host_curl --data client_id=obsr-osc --data-urlencode 'scope=openid profile email' "$oidc/auth/device" |
-        jq -e '[.user_code, .device_code] | all(type == "string" and length > 0)' >/dev/null 2>&1 ||
-        check_fail 'osc device authorization did not issue device and user codes'
-    printf '  ok worker and CI token claims and osc device authorization\n'
+    printf '  ok worker and CI token claims\n'
 
     local rejected encoded_issuer status
     encoded_issuer=$(jq -nr --arg issuer "$issuer" '$issuer | @uri')
@@ -379,6 +466,9 @@ SH
     check_user admin "$OBSR_ADMIN_PASSWORD"
     check_user alice "$OBSR_ALICE_PASSWORD"
     check_user bob "$OBSR_BOB_PASSWORD"
+    check_device_login admin "$OBSR_ADMIN_PASSWORD"
+    check_device_login alice "$OBSR_ALICE_PASSWORD"
+    check_device_login bob "$OBSR_BOB_PASSWORD"
     if [[ -n $deployed ]]; then
         check_session admin "$OBSR_ADMIN_PASSWORD"
         check_session alice "$OBSR_ALICE_PASSWORD"
