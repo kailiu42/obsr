@@ -1,0 +1,11 @@
+pkgname=fuzz-loop
+pkgver=3
+case "$CARCH" in
+	x86_64) depends="amd64-runtime" ;;
+	x86|arm*) depends="32bit-runtime" ;;
+	*) depends="portable-runtime" ;;
+esac
+makedepends="native-tools"
+for tool in assembler linker; do
+	makedepends="$makedepends $tool"
+done

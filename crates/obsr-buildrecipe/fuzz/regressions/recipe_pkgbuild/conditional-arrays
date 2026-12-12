@@ -1,0 +1,17 @@
+pkgname=fuzz-condition
+pkgver=1.0
+_feature=enabled
+depends=(common)
+if test -n "$_missing"; then
+  depends+=(skipped)
+elif test -n "$_feature"; then
+  depends+=(visible)
+  if test -z "$_feature"; then
+    makedepends=(wrong)
+  else
+    makedepends=(compiler)
+  fi
+else
+  depends+=(also-skipped)
+fi
+checkdepends=(test-runner)

@@ -1,0 +1,15 @@
+Source: fuzz-suite
+Section: devel
+Priority: optional
+Build-Depends: debhelper-compat (= 13), pkg-config
+
+Package: fuzz-suite
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: parser fixture
+ The second paragraph is a binary package, not source metadata.
+
+Package: fuzz-suite-doc
+Architecture: all
+Build-Depends: ignored-after-source-paragraph
+Description: documentation fixture

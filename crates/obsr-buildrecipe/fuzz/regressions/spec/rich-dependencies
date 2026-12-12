@@ -1,0 +1,7 @@
+Name: fuzz-runtime
+Version: 2
+Release: 1
+BuildRequires: (runtime >= 2 with runtime-abi), (gui if desktop else cli)
+BuildRequires: (engine if (driver or fallback)), generator
+BuildConflicts: (old-engine or abandoned-engine)
+#!BuildIgnore: legacy-linker

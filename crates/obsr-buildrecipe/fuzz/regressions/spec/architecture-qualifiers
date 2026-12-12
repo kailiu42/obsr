@@ -1,0 +1,10 @@
+Version: 3
+Release: 1
+ExclusiveArch:
+BuildRequires: host-tools [x86_64], portable-tools [!x86_64]
+BuildRequires: optimized => 2 [aarch64 x86_64], guarded [!s390x,x86_64]
+BuildConflicts: old-sdk [x86_64]
+
+%package plugin
+Summary: Plugin with no explicit main Name
+BuildRequires: plugin-devel [x86_64]

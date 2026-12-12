@@ -1,0 +1,8 @@
+Source: fuzz-profiles
+Version: 1.0-1
+Architecture: any
+Build-Depends: stage1-tool <stage1> |
+ normal-tool <!stage1>,
+ test-tool [amd64] <!nocheck>,
+ cross-tool [!amd64] <cross> <!stage1 !nocheck>
+Build-Conflicts: native-sdk:native <!cross>

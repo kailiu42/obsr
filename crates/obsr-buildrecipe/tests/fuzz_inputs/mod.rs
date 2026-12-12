@@ -61,15 +61,21 @@ pub(crate) fn run(target: &str, input: &[u8]) {
             let _ = BuildExpander::new(&config, &repo).expand(&request);
         }
         "spec" => run_spec(input),
-        "recipe_dsc" => run_recipe(deb::parse, input),
-        "recipe_pkgbuild" => run_recipe(arch::parse, input),
-        "recipe_apkbuild" => run_recipe(apk::parse, input),
+        "recipe_dsc" => run_recipe(deb::parse, input, assert_no_subpacks),
+        "recipe_pkgbuild" => run_recipe(arch::parse, input, assert_no_subpacks),
+        "recipe_apkbuild" => run_recipe(apk::parse, input, |info| {
+            assert!(info.exclarch.is_none(), "APKBUILD must not report exclarch");
+        }),
         _ => panic!("unknown fuzz target {target:?}"),
     }
 }
 
-/// Parses `recipe NUL prjconf` for two architectures and checks determinism.
-fn run_recipe(parse: fn(&BuildConfig, &[u8]) -> Result<RecipeInfo, RecipeError>, input: &[u8]) {
+/// Checks determinism and output invariants for `recipe NUL prjconf` on two architectures.
+fn run_recipe(
+    parse: fn(&BuildConfig, &[u8]) -> Result<RecipeInfo, RecipeError>,
+    input: &[u8],
+    check_info: impl Fn(&RecipeInfo),
+) {
     if input.len() > MAX_RECIPE_INPUT_BYTES {
         return;
     }
@@ -85,7 +91,17 @@ fn run_recipe(parse: fn(&BuildConfig, &[u8]) -> Result<RecipeInfo, RecipeError>,
             parse(&config, recipe),
             "recipe parsing must be deterministic"
         );
+        if let Ok(info) = first {
+            check_info(&info);
+        }
     }
+}
+
+fn assert_no_subpacks(info: &RecipeInfo) {
+    assert!(
+        info.subpacks.is_empty(),
+        "dsc and PKGBUILD must not report subpackages"
+    );
 }
 
 fn run_spec(input: &[u8]) {
@@ -116,11 +132,33 @@ fn run_spec(input: &[u8]) {
         conflict_deps: true,
         with_description: true,
     };
+    let first = parser.parse(spec, &context, options);
     assert_eq!(
-        parser.parse(spec, &context, options),
+        first,
         parser.parse(spec, &context, options),
         "repeated spec parses must return identical results"
     );
+    if let Ok(info) = first {
+        for (tag, arches) in [
+            ("ExclusiveArch", &info.exclarch),
+            ("ExcludeArch", &info.badarch),
+        ] {
+            for arch in arches.iter().flatten() {
+                // Perl byte whitespace includes vertical tab, unlike ASCII whitespace in Rust.
+                assert!(
+                    !arch.is_empty()
+                        && !arch
+                            .iter()
+                            .any(|&byte| matches!(byte, b'\t'..=b'\r' | b' ')),
+                    "{tag} must contain only nonempty words"
+                );
+            }
+        }
+        assert!(
+            info.subpacks.iter().all(|name| !name.is_empty()),
+            "spec subpacks must not contain empty package names"
+        );
+    }
 }
 
 struct SpecIncludes<'a> {

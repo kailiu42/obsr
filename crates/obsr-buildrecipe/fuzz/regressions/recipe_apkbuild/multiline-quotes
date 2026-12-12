@@ -1,0 +1,10 @@
+pkgname=fuzz-quotes
+pkgver=2
+depends="runtime-one
+	runtime-two~2
+	runtime-three"
+makedepends_build='compiler
+	linker'
+makedepends_host="headers
+	$pkgname-dev"
+checkdepends="test-runner"
