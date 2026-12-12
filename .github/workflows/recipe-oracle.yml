@@ -45,14 +45,14 @@ jobs:
     env:
       CONTAINER_RUNTIME: docker
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Restore Factory sources indexed by srcmd5
         id: sources
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/recipe-corpus/factory
           key: factory-v1-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -66,11 +66,11 @@ jobs:
       # A comparison failure does not invalidate already verified source files.
       - name: Save verified Factory files
         if: ${{ !cancelled() && steps.sources.outcome == 'success' && hashFiles('target/spec-oracle/run.*/spec-lock.json') != '' }}
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/recipe-corpus/factory
           key: ${{ steps.sources.outputs.cache-primary-key }}
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: recipe-spec-${{ matrix.shard }}
