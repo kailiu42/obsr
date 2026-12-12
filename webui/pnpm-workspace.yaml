@@ -1,0 +1,6 @@
+minimumReleaseAge: 1440
+allowBuilds: {}
+ignoreScripts: true
+permissions:
+  "@tanstack/react-router":
+    skills: false
