@@ -2,6 +2,9 @@
 
 use std::{collections::HashSet, hash::Hash};
 
+#[cfg(kani)]
+mod verification;
+
 /// Tests for whitespace in an unflagged Perl byte string.
 pub fn is_space(byte: u8) -> bool {
     byte.is_ascii_whitespace() || byte == b'\x0b'
@@ -175,6 +178,37 @@ impl std::fmt::Display for PerlNum {
         } else {
             let (whole, rest) = fraction.split_at(place);
             write!(f, "{first}{whole}.{rest}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn split_discards_empty_fields(input in prop::collection::vec(any::<u8>(), 0..=256)) {
+            let mut rest = input.as_slice();
+            let mut words = super::split_ws(rest);
+            while let Some(start) = rest.iter().position(|&b| !matches!(b, 9..=13 | 32)) {
+                rest = &rest[start..];
+                let end = rest.iter().position(|&b| matches!(b, 9..=13 | 32)).unwrap_or(rest.len());
+                prop_assert_eq!(words.next(), Some(&rest[..end]));
+                rest = &rest[end..];
+            }
+            prop_assert_eq!(words.next(), None);
+        }
+
+        #[test]
+        fn unify_preserves_first_occurrences(items in prop::collection::vec(any::<u8>(), 0..=128)) {
+            let mut expected = Vec::new();
+            for &item in &items {
+                if !expected.contains(&item) {
+                    expected.push(item);
+                }
+            }
+            prop_assert_eq!(super::unify(items), expected);
         }
     }
 }

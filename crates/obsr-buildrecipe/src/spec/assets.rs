@@ -219,7 +219,7 @@ fn git_dir(url: &[u8]) -> Option<&[u8]> {
 
 /// Perl coerces oversized source and patch numbers to floating-point numbers.
 #[derive(Clone, Copy)]
-enum Number {
+pub(super) enum Number {
     Exact(u64),
     Float(f64),
 }
@@ -243,7 +243,7 @@ impl Number {
         }
     }
 
-    fn at_least(self, other: Self) -> bool {
+    pub(super) fn at_least(self, other: Self) -> bool {
         match (self, other) {
             (Self::Exact(a), Self::Exact(b)) => a >= b,
             (Self::Float(a), Self::Float(b)) => a >= b,
@@ -252,7 +252,7 @@ impl Number {
         }
     }
 
-    fn successor(self) -> Self {
+    pub(super) fn successor(self) -> Self {
         match self {
             Self::Exact(number) => number
                 .checked_add(1)

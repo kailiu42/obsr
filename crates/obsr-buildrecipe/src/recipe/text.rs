@@ -112,7 +112,7 @@ pub(super) fn percent_decode(input: &[u8], skip_nul: bool) -> Vec<u8> {
     out
 }
 
-fn hex(byte: u8) -> Option<u8> {
+pub(super) fn hex(byte: u8) -> Option<u8> {
     (byte as char).to_digit(16).map(|digit| digit as u8)
 }
 
@@ -135,8 +135,8 @@ pub(super) fn escape_percent(input: &[u8]) -> Vec<u8> {
 /// or time in Perl and are recorded in `known-differences.toml`.
 #[derive(Debug)]
 pub(super) struct Budget {
-    bytes: usize,
-    depth: usize,
+    pub(super) bytes: usize,
+    pub(super) depth: usize,
 }
 
 impl Budget {
@@ -181,6 +181,33 @@ pub(super) fn check_size(input: &[u8]) -> Result<(), RecipeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn escaped_percent_round_trips(
+            input in prop::collection::vec(
+                prop_oneof![prop::sample::select(&b"%015Aa\0"[..]), any::<u8>()],
+                0..=128,
+            ),
+        ) {
+            prop_assert_eq!(percent_decode(&escape_percent(&input), false), input);
+        }
+
+        #[test]
+        fn lines_match_chomped_records(
+            input in prop::collection::vec(
+                prop_oneof![Just(b'\n'), any::<u8>()],
+                0..=128,
+            ),
+        ) {
+            let expected: Vec<_> = input
+                .split_inclusive(|&byte| byte == b'\n')
+                .map(|record| record.strip_suffix(b"\n").unwrap_or(record))
+                .collect();
+            prop_assert_eq!(lines(&input), expected);
+        }
+    }
 
     #[test]
     fn split_keeps_leading_and_drops_trailing_empty_fields() {

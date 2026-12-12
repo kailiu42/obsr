@@ -43,7 +43,7 @@ fn group<'h>(captures: &Captures<'h>, index: usize) -> &'h [u8] {
 }
 
 /// The variable form at a `$`, as matched by upstream's expansion regex.
-enum Reference<'a> {
+pub(super) enum Reference<'a> {
     /// `$name`.
     Name(&'a [u8]),
     /// `${..}`: the whole braced text and its contents.
@@ -53,7 +53,7 @@ enum Reference<'a> {
 }
 
 /// Matches `\$([a-zA-Z0-9_]+|\{(.+?)\}(?!\})|\((.+?)\)(?!\)))` at `input[0] == '$'`.
-fn reference(input: &[u8]) -> Option<(Reference<'_>, usize)> {
+pub(super) fn reference(input: &[u8]) -> Option<(Reference<'_>, usize)> {
     let rest = &input[1..];
     let name = rest
         .iter()
@@ -418,7 +418,7 @@ impl Shell {
 }
 
 /// Perl `substr` with non-negative decimal offset and length.
-fn substr(value: &[u8], offset: &[u8], length: Option<&[u8]>) -> Vec<u8> {
+pub(super) fn substr(value: &[u8], offset: &[u8], length: Option<&[u8]>) -> Vec<u8> {
     // Offsets too large for `usize` are past the end, where Perl yields undef.
     let parse = |digits: &[u8]| {
         std::str::from_utf8(digits)
