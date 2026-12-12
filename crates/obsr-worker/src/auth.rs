@@ -3,6 +3,7 @@
 use std::{
     fmt,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -25,6 +26,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_JSON_BYTES: usize = 1024 * 1024;
 const REFRESH_MARGIN: Duration = Duration::from_secs(60);
+// Queued callers share a failed refresh as well as a successful one.
+const REFRESH_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 pub(super) struct OidcClient {
     http: Client,
@@ -40,6 +43,29 @@ pub(super) struct OidcClient {
 struct State {
     token_endpoint: Option<Url>,
     token: Option<AccessToken>,
+    failed_refresh: Option<FailedRefresh>,
+}
+
+struct FailedRefresh {
+    retry_at: Instant,
+    reason: Arc<str>,
+}
+
+impl State {
+    fn cached(&self, now: Instant) -> Option<Result<AccessToken>> {
+        let valid = self.token.as_ref().filter(|token| now < token.expires_at);
+        if let Some(token) = valid
+            && now < token.refresh_at
+        {
+            return Some(Ok(token.clone()));
+        }
+        let failure = self.failed_refresh.as_ref().filter(|f| now < f.retry_at)?;
+        Some(
+            valid
+                .cloned()
+                .ok_or_else(|| anyhow::Error::msg(Arc::clone(&failure.reason))),
+        )
+    }
 }
 
 /// An opaque, sensitive bearer header with the access token's local deadlines.
@@ -153,11 +179,38 @@ impl OidcClient {
     pub(super) async fn token(&self) -> Result<AccessToken> {
         // Concurrent slots share a single refresh, not one HTTP exchange per slot.
         let mut state = self.state.lock().await;
-        if let Some(token) = &state.token
-            && Instant::now() < token.refresh_at
-        {
-            return Ok(token.clone());
+        if let Some(result) = state.cached(Instant::now()) {
+            return result;
         }
+        match self.refresh(&mut state).await {
+            Ok(token) => {
+                state.failed_refresh = None;
+                state.token = Some(token.clone());
+                Ok(token)
+            }
+            Err(error) => {
+                let reason: Arc<str> = format!("{error:#}").into();
+                // A slow exchange may have outlasted the cached token.
+                let now = Instant::now();
+                let result = if let Some(token) = &state.token
+                    && now < token.expires_at
+                {
+                    tracing::warn!(error = %reason, "OIDC refresh failed; using cached access token");
+                    Ok(token.clone())
+                } else {
+                    state.token = None;
+                    Err(error)
+                };
+                state.failed_refresh = Some(FailedRefresh {
+                    retry_at: now + REFRESH_RETRY_DELAY,
+                    reason,
+                });
+                result
+            }
+        }
+    }
+
+    async fn refresh(&self, state: &mut State) -> Result<AccessToken> {
         let endpoint = match &state.token_endpoint {
             Some(endpoint) => endpoint.clone(),
             None => {
@@ -166,9 +219,7 @@ impl OidcClient {
                 endpoint
             }
         };
-        let token = self.exchange(endpoint).await?;
-        state.token = Some(token.clone());
-        Ok(token)
+        self.exchange(endpoint).await
     }
 
     async fn discover(&self) -> Result<Url> {
@@ -335,6 +386,27 @@ mod tests {
                 .into_token(requested_at, received_at)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_cooldown_never_extends_token_lifetime() -> Result<()> {
+        let now = Instant::now();
+        let token = response("fixture-original", 2).into_token(now, now)?;
+        let expiry = token.expires_at;
+        let retry_at = token.refresh_at + REFRESH_RETRY_DELAY;
+        let state = State {
+            failed_refresh: Some(FailedRefresh {
+                retry_at,
+                reason: "HTTP status 503".into(),
+            }),
+            token: Some(token),
+            ..State::default()
+        };
+        let cached = state.cached(expiry - Duration::from_millis(1)).unwrap()?;
+        assert_eq!(cached.expires_at, expiry);
+        assert!(state.cached(expiry).unwrap().is_err());
+        assert!(state.cached(retry_at).is_none());
         Ok(())
     }
 

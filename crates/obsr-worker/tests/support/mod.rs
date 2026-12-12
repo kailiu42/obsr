@@ -131,6 +131,7 @@ telemetry:
             .arg(&config)
             .env("OBSR_TEST_OUTSIDE_ENV", "not-for-builds")
             .env("TOKIO_WORKER_THREADS", "2")
+            .env("RUST_LOG", "info")
             .env("NO_PROXY", "127.0.0.1")
             .env("no_proxy", "127.0.0.1")
             .stdout(stdout)
@@ -210,6 +211,14 @@ telemetry:
         self.idp.credentials.rotate(NEW_SECRET);
     }
 
+    pub(crate) fn interrupt_idp(&self) {
+        self.idp.credentials.interrupt();
+    }
+
+    pub(crate) fn refresh_failures(&self) -> usize {
+        self.idp.credentials.failures()
+    }
+
     pub(crate) fn use_untrusted_input(&self) {
         self.gateway
             .use_input_url(format!("{}/untrusted-input", self.idp.issuer));
@@ -249,6 +258,16 @@ pub(crate) struct Build {
 }
 
 impl Build {
+    pub(crate) fn hold_pipes(&self) {
+        fs::write(self.control.join("hold-pipes"), []).expect("request inherited output pipes");
+    }
+
+    pub(crate) fn held_pipes(&self) -> bool {
+        self.control
+            .join(format!("holding-pipes.{}", self.pid))
+            .exists()
+    }
+
     pub(crate) fn finish(&self) {
         fs::write(self.control.join(format!("build.{}", self.pid)), [])
             .expect("release fake build");

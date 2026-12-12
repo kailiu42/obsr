@@ -387,9 +387,9 @@ enum Materialized {
 impl Materialized {
     fn stage(source: &Path, dest: &Path) -> io::Result<Self> {
         match fs::hard_link(source, dest) {
-            Ok(()) => Ok(Self::Linked(open_artifact(dest)?)),
+            Ok(()) => Ok(Self::Linked(open_artifact(dest)?.0)),
             Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-                Ok(Self::Copy(open_artifact(source)?))
+                Ok(Self::Copy(open_artifact(source)?.0))
             }
             Err(error) => Err(error),
         }
@@ -451,13 +451,30 @@ fn open_nofollow(path: &Path, flags: OFlags) -> io::Result<File> {
     .map_err(Into::into)
 }
 
-fn open_artifact(path: &Path) -> io::Result<File> {
+fn open_artifact(path: &Path) -> io::Result<(File, fs::Metadata)> {
     let file = open_nofollow(path, OFlags::RDONLY | OFlags::NONBLOCK)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.mode() & 0o222 != 0 {
         return Err(io::Error::other("invalid binary cache entry"));
     }
-    Ok(file)
+    Ok((file, metadata))
+}
+
+/// Replaces a staged package's shared inode without writing through any existing link.
+pub(super) fn detach_artifact(path: &Path) -> io::Result<()> {
+    let (mut file, metadata) = open_artifact(path)?;
+    if metadata.nlink() <= 1 {
+        return Ok(());
+    }
+    let directory = path
+        .parent()
+        .expect("staged package has a parent directory");
+    let mut copy = tempfile::NamedTempFile::new_in(directory)?;
+    io::copy(&mut file, copy.as_file_mut())?;
+    copy.as_file()
+        .set_permissions(Permissions::from_mode(READ_ONLY))?;
+    copy.persist(path)?;
+    Ok(())
 }
 
 fn used_now() -> FileTimes {
@@ -599,6 +616,39 @@ mod tests {
         assert_eq!(fs::read(gamma).expect("new cache entry"), b"gamma");
         assert_eq!(fs::read(alpha).expect("recent cache hit"), b"alpha");
         assert_eq!(fs::read(path).expect("materialized binary"), b"alpha");
+    }
+
+    #[tokio::test]
+    async fn exposed_package_writes_cannot_change_the_cache_or_another_slot() {
+        let dir = tempfile::tempdir().expect("cache directory");
+        let shared = seed(dir.path(), ALPHA, b"alpha", 1);
+        let first = tempfile::tempdir_in(dir.path()).expect("first build root");
+        let second = tempfile::tempdir_in(dir.path()).expect("second build root");
+        let exposed = first.path().join("alpha.rpm");
+        let other = second.path().join("alpha.rpm");
+        for path in [&exposed, &other] {
+            Materialized::stage(&shared, path)
+                .expect("stage a cached package on the same filesystem")
+                .finish(path)
+                .await
+                .expect("materialize a cached package");
+        }
+
+        let packages = BTreeMap::from([("alpha".into(), exposed.clone())]);
+        crate::inputs::isolate_packages(&packages)
+            .await
+            .expect("prepare exposed archives");
+        assert_eq!(fs::read(&exposed).expect("isolated archive"), b"alpha");
+        assert_eq!(
+            fs::metadata(&exposed).expect("isolated permissions").mode() & 0o222,
+            0
+        );
+        fs::set_permissions(&exposed, Permissions::from_mode(0o644))
+            .expect("change permissions on this slot's archive");
+        fs::write(exposed, b"changed").expect("update this slot's archive");
+
+        assert_eq!(fs::read(shared).expect("cache entry"), b"alpha");
+        assert_eq!(fs::read(other).expect("other slot's archive"), b"alpha");
     }
 
     #[tokio::test]

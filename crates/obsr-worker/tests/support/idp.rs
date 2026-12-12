@@ -23,9 +23,19 @@ pub(super) struct Credentials(Arc<Mutex<Issued>>);
 struct Issued {
     secret: String,
     count: u64,
+    unavailable: bool,
+    failures: usize,
 }
 
 impl Credentials {
+    pub(super) fn interrupt(&self) {
+        self.0.lock().expect("IdP credentials").unavailable = true;
+    }
+
+    pub(super) fn failures(&self) -> usize {
+        self.0.lock().expect("IdP credentials").failures
+    }
+
     pub(super) fn generation(&self, authorization: &str) -> Option<u64> {
         let generation = authorization
             .strip_prefix("Bearer fixture-access-")?
@@ -62,6 +72,8 @@ impl Idp {
         let credentials = Credentials(Arc::new(Mutex::new(Issued {
             secret: SECRET.into(),
             count: 0,
+            unavailable: false,
+            failures: 0,
         })));
         let untrusted_gets = Arc::new(AtomicUsize::new(0));
         let state = IdpState {
@@ -121,6 +133,10 @@ async fn token(State(state): State<IdpState>, headers: HeaderMap, body: Bytes) -
             .any(|field| field.starts_with(b"client_secret="))
     {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    if issued.unavailable {
+        issued.failures += 1;
+        return (StatusCode::SERVICE_UNAVAILABLE, "never-log-this-body").into_response();
     }
     issued.count += 1;
     Json(json!({

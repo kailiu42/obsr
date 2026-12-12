@@ -62,3 +62,7 @@ done
 [ -d "$control" ]
 printf '%s\n' 'fixture build is complete' >>"$log"
 printf '%s\n' 'fake rpm contents' >"$root/.build.packages/RPMS/x86_64/demo.rpm"
+if [ -e "$control/hold-pipes" ] && mv "$control/hold-pipes" "$control/holding-pipes.$$" 2>/dev/null; then
+    # Simulate a daemon left in the build's process group with inherited pipes.
+    sleep 10 &
+fi

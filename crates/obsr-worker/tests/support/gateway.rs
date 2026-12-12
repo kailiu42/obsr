@@ -136,6 +136,7 @@ impl Session {
 }
 
 pub(crate) enum CommitReply {
+    Unavailable,
     Rejected,
     Mismatch,
     AlreadyCommitted,
@@ -478,6 +479,9 @@ impl WorkerGateway for Gateway {
                 return Err(Status::failed_precondition("fixture fenced job"));
             }
             Some(CommitReply::AlreadyCommitted) => CommitResultStatus::AlreadyCommitted,
+            Some(CommitReply::Unavailable) => {
+                return Err(Status::unavailable("dispatcher failover"));
+            }
             Some(CommitReply::Held { entered, reply }) => {
                 let _ = entered.send(());
                 reply

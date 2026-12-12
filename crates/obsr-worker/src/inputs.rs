@@ -18,7 +18,7 @@ use tokio::sync::watch;
 
 use crate::{
     Runtime,
-    cache::{BinaryFile, digest_eq, digest_reader, disk},
+    cache::{BinaryFile, detach_artifact, digest_eq, digest_reader, disk},
 };
 
 const SOURCES: &str = ".build-srcdir";
@@ -126,6 +126,21 @@ pub(crate) async fn prepare(
     fs::rename(staged_sources, root.join(SOURCES))?;
     fs::rename(staged_packages, packages)?;
     Ok(paths)
+}
+
+/// Gives archives that obs-build exposes their own inodes before it can link them into the build.
+pub(crate) async fn isolate_packages(packages: &BTreeMap<String, PathBuf>) -> io::Result<()> {
+    if packages.is_empty() {
+        return Ok(());
+    }
+    let paths: Vec<_> = packages.values().cloned().collect();
+    disk(move || {
+        for path in paths {
+            detach_artifact(&path)?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 async fn verify_source(path: PathBuf, expected: &str) -> Result<(), InputError> {

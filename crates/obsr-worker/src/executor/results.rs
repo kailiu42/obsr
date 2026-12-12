@@ -37,7 +37,11 @@ pub(super) async fn collect(
     code: Option<i32>,
     package_error: bool,
 ) -> Result<BuildResult> {
+    let counter_sync = info.reason.as_deref() == Some("rebuild counter sync");
     let mut result = exit_result(code, package_error);
+    if counter_sync && result.outcome == JobOutcome::Unchanged {
+        result.outcome = JobOutcome::Succeeded;
+    }
     if matches!(code, Some(3 | 4)) {
         return Ok(result);
     }
@@ -48,7 +52,7 @@ pub(super) async fn collect(
         .and_then(|md5| u128::from_str_radix(md5.as_str(), 16).ok());
     let mount = vm::build_root(root, vm);
     let collected = tokio::task::spawn_blocking(move || {
-        collect_files(&mount, recipe_kind, expected, &mut result)?;
+        collect_files(&mount, recipe_kind, expected, counter_sync, &mut result)?;
         Ok::<_, anyhow::Error>(result)
     })
     .await?;
@@ -134,6 +138,7 @@ fn collect_files(
     mount: &Path,
     recipe: RecipeKind,
     expected: Option<u128>,
+    counter_sync: bool,
     result: &mut BuildResult,
 ) -> Result<()> {
     let Some(dir) = result_dir(mount)? else {
@@ -143,7 +148,7 @@ fn collect_files(
         );
         return Ok(());
     };
-    if regular(&dir, MARKER)? {
+    if result.outcome == JobOutcome::Succeeded && !counter_sync && regular(&dir, MARKER)? {
         result.outcome = JobOutcome::Unchanged;
     }
 
@@ -394,7 +399,7 @@ mod tests {
                 fs::write(path, b"artifact")?;
             }
             let mut result = exit_result(Some(0), false);
-            collect_files(&mount, kind, None, &mut result)?;
+            collect_files(&mount, kind, None, false, &mut result)?;
             assert!(result.files.contains_key("common.txt"));
             let basename = kept
                 .rsplit('/')
@@ -428,7 +433,7 @@ mod tests {
         symlink(outside.path(), topdir.join("SRPMS"))?;
 
         let mut result = exit_result(Some(0), false);
-        collect_files(&mount, RecipeKind::Rpm, None, &mut result)?;
+        collect_files(&mount, RecipeKind::Rpm, None, false, &mut result)?;
         assert_eq!(
             result.files.keys().map(String::as_str).collect::<Vec<_>>(),
             ["good"]
@@ -452,7 +457,7 @@ mod tests {
             fs::write(dir.join("same.rpm"), arch)?;
         }
         let mut result = exit_result(Some(0), false);
-        let error = collect_files(&mount, RecipeKind::Rpm, None, &mut result)
+        let error = collect_files(&mount, RecipeKind::Rpm, None, false, &mut result)
             .expect_err("duplicate result basenames must not overwrite each other");
         assert!(
             error
@@ -483,7 +488,7 @@ mod tests {
             fs::write(packages.join("test.rpm"), b"package")?;
             fs::write(packages.join("OTHER/_generated_buildreqs"), contents)?;
             let mut result = exit_result(Some(0), false);
-            let actual = collect_files(&mount, RecipeKind::Rpm, expected, &mut result);
+            let actual = collect_files(&mount, RecipeKind::Rpm, expected, false, &mut result);
             assert_eq!(
                 actual.ok().map(|()| result.outcome),
                 outcome,
@@ -504,22 +509,38 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn unchanged_marker_excludes_binary_artifacts() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let mount = vm::build_root(root.path(), VmType::Chroot);
-        let packages = mount.join(RESULT_DIR);
-        fs::create_dir_all(packages.join("OTHER"))?;
-        fs::write(packages.join("same_result_marker"), b"")?;
-        fs::write(packages.join("OTHER/_statistics"), b"stat")?;
-        fs::write(packages.join("test.rpm"), b"package")?;
-        let mut result = exit_result(Some(0), false);
-        collect_files(&mount, RecipeKind::Rpm, None, &mut result)?;
-        assert_eq!(result.outcome, JobOutcome::Unchanged);
-        assert_eq!(
-            result.files.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["_statistics"]
-        );
+    #[tokio::test]
+    async fn marker_never_hides_failure_or_prevents_counter_sync() -> Result<()> {
+        for (code, reason, expected) in [
+            (Some(1), None, JobOutcome::Failed),
+            (None, None, JobOutcome::Failed),
+            (Some(0), None, JobOutcome::Unchanged),
+            (Some(0), Some("rebuild counter sync"), JobOutcome::Succeeded),
+            (Some(2), Some("rebuild counter sync"), JobOutcome::Succeeded),
+        ] {
+            let mut info = BuildInfo::default();
+            info.reason = reason.map(str::to_owned);
+            let root = tempfile::tempdir()?;
+            let mount = vm::build_root(root.path(), VmType::Chroot);
+            let packages = mount.join(RESULT_DIR);
+            fs::create_dir_all(packages.join("OTHER"))?;
+            fs::write(packages.join("same_result_marker"), b"")?;
+            fs::write(packages.join("OTHER/_statistics"), b"stat")?;
+            fs::write(packages.join("test.rpm"), b"package")?;
+            let result =
+                collect(root.path(), VmType::Chroot, "test.spec", &info, code, false).await?;
+            assert_eq!(result.outcome, expected, "{code:?} {reason:?}");
+            assert_eq!(
+                result.files.contains_key("test.rpm"),
+                expected == JobOutcome::Succeeded
+            );
+            if expected == JobOutcome::Unchanged {
+                assert_eq!(
+                    result.files.keys().map(String::as_str).collect::<Vec<_>>(),
+                    ["_statistics"]
+                );
+            }
+        }
         Ok(())
     }
 }
