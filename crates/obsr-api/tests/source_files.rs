@@ -477,7 +477,7 @@ async fn streamed_upload_staging_and_ranges_preserve_files_and_revisions() {
         .assert_ok();
     api.call(Method::GET, FILE, Some(BOB), "")
         .await
-        .assert_error(StatusCode::NOT_FOUND, "unknown_file");
+        .assert_backend_error(StatusCode::NOT_FOUND, "foo: no such file");
     let empty = api
         .call(
             Method::GET,
@@ -514,9 +514,15 @@ async fn ranged(api: &SourceApi, range: &str) -> TestResponse {
 #[tokio::test]
 async fn file_writes_validate_permissions_options_and_xml_without_creating_revisions() {
     let api = fixture().await;
+    api.call(Method::DELETE, FILE, Some(BOB), "")
+        .await
+        .assert_error_summary(
+            StatusCode::FORBIDDEN,
+            "delete_file_no_permission",
+            "Insufficient permissions to delete file",
+        );
     for (method, uri, body, code) in [
         (Method::PUT, FILE, "hello", "put_file_no_permission"),
-        (Method::DELETE, FILE, "", "delete_file_no_permission"),
         (
             Method::POST,
             COMMIT_FILELIST,
@@ -540,8 +546,10 @@ async fn file_writes_validate_permissions_options_and_xml_without_creating_revis
             .await
             .assert_error(StatusCode::FORBIDDEN, code);
     }
+    api.call(Method::GET, FILE, Some(ALICE), "")
+        .await
+        .assert_backend_error(StatusCode::NOT_FOUND, "foo: no such file");
     for (method, uri, code) in [
-        (Method::GET, FILE, "unknown_file"),
         (Method::DELETE, FILE, "unknown_file"),
         (
             Method::PUT,
