@@ -26,7 +26,8 @@ pub use service_auth::{ServiceAuthConfig, TokenReviewConfig};
 pub(crate) use capability::validate_capability_keys;
 pub(crate) use public::{validate_base_url, validate_http_endpoint};
 pub(crate) use service_auth::{
-    STORAGE_AUDIENCE, default_cache_ttl, validate_service_accounts, validate_service_auth,
+    BUILDINFO_AUDIENCE, SIGNER_AUDIENCE, STORAGE_AUDIENCE, default_cache_ttl,
+    validate_service_accounts, validate_service_auth,
 };
 
 fn has_password_parameter(url: &url::Url) -> bool {

@@ -62,3 +62,7 @@ oidc:
       idle_timeout: "8h"
       max_lifetime: "24h"
       login_timeout: "10m"
+# Omit this section to return HTTP 503 for GET and POST requests to _buildinfo.
+buildinfo:
+  endpoints:
+    x86_64: http://obsr-scheduler-x86-64.obsr.svc:9444/

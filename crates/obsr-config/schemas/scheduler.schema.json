@@ -1,5 +1,75 @@
 {
   "$defs": {
+    "BuildInfoAuthConfig": {
+      "additionalProperties": false,
+      "description": "Kubernetes identities allowed to request build information.",
+      "properties": {
+        "allowed_service_accounts": {
+          "description": "Allowed identities in `system:serviceaccount:<namespace>:<name>` form.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "audience": {
+          "default": "obsr-buildinfo",
+          "description": "Caller token audience, distinct from the storage and signer audiences.",
+          "minLength": 1,
+          "not": {
+            "enum": [
+              "obsr-storage",
+              "obsr-signer"
+            ]
+          },
+          "type": "string"
+        },
+        "cache_ttl": {
+          "$ref": "#/$defs/Duration",
+          "default": "5m",
+          "description": "How long to cache a token review, up to 10m; 0s disables caching."
+        },
+        "token_review": {
+          "$ref": "#/$defs/TokenReviewConfig",
+          "default": {
+            "api_server": "https://kubernetes.default.svc/",
+            "ca_file": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+            "token_file": "/var/run/secrets/kubernetes.io/serviceaccount/token"
+          },
+          "description": "Kubernetes TokenReview endpoint and credentials."
+        }
+      },
+      "required": [
+        "allowed_service_accounts"
+      ],
+      "type": "object"
+    },
+    "BuildInfoServerConfig": {
+      "additionalProperties": false,
+      "description": "Scheduler RPC for on-demand build information.",
+      "properties": {
+        "listen": {
+          "description": "Address for build information requests.",
+          "type": "string"
+        },
+        "max_concurrency": {
+          "default": 2,
+          "description": "Maximum simultaneous computations per replica (default 2).",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "service_auth": {
+          "$ref": "#/$defs/BuildInfoAuthConfig",
+          "description": "Authentication for RPC callers."
+        }
+      },
+      "required": [
+        "listen",
+        "service_auth"
+      ],
+      "type": "object"
+    },
     "DatabaseConfig": {
       "additionalProperties": false,
       "description": "PostgreSQL connection and pool settings.",
@@ -184,6 +254,17 @@
           "description": "Architecture this scheduler leads or stands by for.",
           "type": "string"
         },
+        "buildinfo": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuildInfoServerConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "On-demand `_buildinfo` RPC. Omit to disable the listener on this replica."
+        },
         "solv_cache_dir": {
           "description": "Local directory for cached solver metadata.",
           "type": "string"
@@ -198,6 +279,29 @@
     "Secret": {
       "description": "Sensitive text whose debug and display representations never reveal its value.",
       "type": "string"
+    },
+    "TokenReviewConfig": {
+      "additionalProperties": false,
+      "description": "Endpoint and mounted files used to call the Kubernetes TokenReview API.",
+      "properties": {
+        "api_server": {
+          "default": "https://kubernetes.default.svc/",
+          "description": "HTTPS base URL of the Kubernetes API server.",
+          "format": "uri",
+          "type": "string"
+        },
+        "ca_file": {
+          "default": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+          "description": "CA certificate file used to verify the API server.",
+          "type": "string"
+        },
+        "token_file": {
+          "default": "/var/run/secrets/kubernetes.io/serviceaccount/token",
+          "description": "Mounted service account token file for submitting TokenReviews.",
+          "type": "string"
+        }
+      },
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 ipnet.workspace = true
+obsr-model.workspace = true
 rustix.workspace = true
 schemars.workspace = true
 serde.workspace = true
