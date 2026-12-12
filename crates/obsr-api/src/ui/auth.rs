@@ -265,7 +265,10 @@ fn login_db(error: impl std::fmt::Display) -> &'static str {
 fn login_identity(error: ApiError) -> &'static str {
     match error.code() {
         "identity_provider_unavailable" | "uncaught_exception" => "idp_unavailable",
-        "invalid_login" | "login_conflict" | "identity_conflict" | "inactive_user" => error.code(),
+        "invalid_login" => "invalid_login",
+        "login_conflict" => "login_conflict",
+        "identity_conflict" => "identity_conflict",
+        "inactive_user" => "inactive_user",
         _ => "invalid_token",
     }
 }

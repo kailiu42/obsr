@@ -1,0 +1,925 @@
+#[path = "support/source.rs"]
+pub mod support;
+
+use axum::{
+    body::Body,
+    http::{Method, StatusCode, header},
+};
+use obsr_model::xml::{
+    self, Directory, PackageMeta, ProjectMeta, RevisionList, directory::DirectoryItem,
+};
+use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse, XML_BODY_LIMIT};
+
+const PROJECT: &str = "/source/Core";
+const PROJECT_META: &str = "/source/Core/_meta";
+const PACKAGE: &str = "/source/Core/sources";
+const PACKAGE_META: &str = "/source/Core/sources/_meta";
+const CONFIG: &str = "/source/Core/_config";
+const EMPTY_PROJECT: &str = "<project><title/><description/></project>";
+const EMPTY_PACKAGE: &str = "<package/>";
+
+fn directory(response: &TestResponse) -> Directory {
+    response.assert_xml(StatusCode::OK, "directory.xsd");
+    xml::from_str(response.text()).expect("OBS directory")
+}
+
+fn names(directory: &Directory) -> Vec<&str> {
+    directory
+        .items
+        .iter()
+        .map(|item| match item {
+            DirectoryItem::Entry(entry) => entry.name.as_deref().expect("entry name"),
+            _ => panic!("expected a name-only list, got {item:?}"),
+        })
+        .collect()
+}
+
+async fn create_core(api: &SourceApi) {
+    // Core is an ordinary project, not Alice's home project. Its local role,
+    // not the special home rule, must authorize her writes.
+    api.call(Method::GET, "/source", Some(ALICE), Body::empty())
+        .await
+        .assert_xml(StatusCode::OK, "directory.xsd");
+    api.call(
+        Method::PUT,
+        PROJECT_META,
+        Some(ADMIN),
+        r#"<project><person userid="alice" role="maintainer"/></project>"#,
+    )
+    .await
+    .assert_ok();
+}
+
+#[tokio::test]
+async fn source_reads_and_writes_require_a_bearer() {
+    let api = SourceApi::start().await;
+    // None of these targets exist: authentication must precede resource lookup,
+    // XML parsing, and source command dispatch.
+    for (method, path) in [
+        (Method::GET, "/source"),
+        (Method::GET, PROJECT),
+        (Method::DELETE, PROJECT),
+        (Method::POST, "/source/Core?cmd=undelete"),
+        (Method::GET, PROJECT_META),
+        (Method::PUT, PROJECT_META),
+        (Method::GET, CONFIG),
+        (Method::PUT, CONFIG),
+        (Method::GET, "/source/Core/_project"),
+        (Method::GET, "/source/Core/_project/_config"),
+        (Method::GET, "/source/Core/_project/_history"),
+        (Method::GET, PACKAGE),
+        (Method::DELETE, PACKAGE),
+        (Method::POST, "/source/Core/sources?cmd=getprojectservices"),
+        (Method::GET, PACKAGE_META),
+        (Method::PUT, PACKAGE_META),
+        (Method::GET, "/source/Core/sources/_history"),
+        (Method::GET, "/source/Core/sources/archive"),
+        (Method::PUT, "/source/Core/sources/archive"),
+        (Method::DELETE, "/source/Core/sources/archive"),
+    ] {
+        api.call(method, path, None, Body::empty())
+            .await
+            .assert_error(StatusCode::UNAUTHORIZED, "authentication_required");
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn listing_deletion_and_restoration_obey_scope_and_deleted_presence() {
+    let api = SourceApi::start().await;
+    create_core(&api).await;
+    for (method, path, body, code) in [
+        (
+            Method::GET,
+            "/source?deleted=0",
+            "",
+            "no_permission_for_deleted",
+        ),
+        (
+            Method::PUT,
+            "/source/New/_meta",
+            EMPTY_PROJECT,
+            "create_project_no_permission",
+        ),
+        (
+            Method::PUT,
+            PROJECT_META,
+            EMPTY_PROJECT,
+            "change_project_no_permission",
+        ),
+        (Method::DELETE, PROJECT, "", "delete_project_no_permission"),
+        (
+            Method::POST,
+            "/source/Core?cmd=lock&comment=test",
+            "",
+            "cmd_execution_no_permission",
+        ),
+        (
+            Method::POST,
+            "/source/Core?cmd=undelete",
+            "",
+            "cmd_execution_no_permission",
+        ),
+        (
+            Method::PUT,
+            PACKAGE_META,
+            EMPTY_PACKAGE,
+            "update_project_not_authorized",
+        ),
+        (
+            Method::POST,
+            "/source/Core/sources?cmd=undelete",
+            "",
+            "create_package_not_authorized",
+        ),
+    ] {
+        api.call(method, path, Some(BOB), body)
+            .await
+            .assert_error(StatusCode::FORBIDDEN, code);
+    }
+    let projects = directory(&api.call(Method::GET, "/source", Some(BOB), "").await);
+    assert_eq!(projects.count, None);
+    assert_eq!(names(&projects), ["Core"]);
+    for (method, path, code) in [
+        (Method::DELETE, "/source/Missing", "unknown_project"),
+        (Method::POST, "/source/Missing?cmd=lock", "unknown_project"),
+        (
+            Method::POST,
+            "/source/Missing?cmd=undelete",
+            "unknown_project",
+        ),
+        (Method::PUT, "/source/Missing/_config", "not_found"),
+        (Method::DELETE, "/source/Core/missing", "unknown_package"),
+        (
+            Method::POST,
+            "/source/Core/missing?cmd=lock",
+            "unknown_package",
+        ),
+        (
+            Method::POST,
+            "/source/Core/missing?cmd=undelete",
+            "unknown_package",
+        ),
+    ] {
+        api.call(method, path, Some(ADMIN), "")
+            .await
+            .assert_error(StatusCode::NOT_FOUND, code);
+    }
+
+    api.call(Method::PUT, PACKAGE_META, Some(ALICE), EMPTY_PACKAGE)
+        .await
+        .assert_ok();
+    let packages = directory(&api.call(Method::GET, PROJECT, Some(BOB), "").await);
+    assert_eq!(packages.count, Some(1));
+    assert_eq!(names(&packages), ["sources"]);
+    for (method, path, body, code) in [
+        (Method::DELETE, PACKAGE, "", "delete_package_no_permission"),
+        (
+            Method::DELETE,
+            "/source/Core/_project",
+            "",
+            "delete_package_no_permission",
+        ),
+        (
+            Method::PUT,
+            PACKAGE_META,
+            EMPTY_PACKAGE,
+            "update_project_not_authorized",
+        ),
+        (
+            Method::POST,
+            "/source/Core/sources?cmd=lock&comment=test",
+            "",
+            "update_package_not_authorized",
+        ),
+    ] {
+        api.call(method, path, Some(BOB), body)
+            .await
+            .assert_error(StatusCode::FORBIDDEN, code);
+    }
+
+    api.call(Method::DELETE, PACKAGE, Some(ALICE), "")
+        .await
+        .assert_ok();
+    for path in [PACKAGE, PACKAGE_META] {
+        api.call(Method::GET, path, Some(BOB), "")
+            .await
+            .assert_error(StatusCode::NOT_FOUND, "unknown_package");
+    }
+    let live = directory(
+        &api.call(Method::GET, "/source/Core?deleted=0", Some(ALICE), "")
+            .await,
+    );
+    assert_eq!(live.count, None);
+    assert!(live.items.is_empty());
+    let deleted = directory(
+        &api.call(Method::GET, "/source/Core?deleted=1", Some(ALICE), "")
+            .await,
+    );
+    assert_eq!(deleted.count, None);
+    assert_eq!(names(&deleted), ["sources"]);
+    let restore_package = "/source/Core/sources?cmd=undelete";
+    api.call(Method::POST, restore_package, Some(ALICE), "")
+        .await
+        .assert_ok();
+    api.call(Method::GET, PACKAGE_META, Some(BOB), "")
+        .await
+        .assert_xml(StatusCode::OK, "package.rng");
+
+    // Restoring an archived incarnation over a replacement must not overwrite it.
+    api.call(Method::DELETE, PACKAGE, Some(ALICE), "")
+        .await
+        .assert_ok();
+    api.call(
+        Method::PUT,
+        PACKAGE_META,
+        Some(ALICE),
+        "<package><title>Replacement</title></package>",
+    )
+    .await
+    .assert_ok();
+    api.call(Method::POST, restore_package, Some(ALICE), "")
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "package_exists");
+    let replacement = api.call(Method::GET, PACKAGE_META, Some(BOB), "").await;
+    replacement.assert_xml(StatusCode::OK, "package.rng");
+    assert!(replacement.text().contains("<title>Replacement</title>"));
+
+    let project = "/source/home:alice";
+    let meta = "/source/home:alice/_meta";
+    let restore_project = "/source/home:alice?cmd=undelete";
+    api.call(Method::PUT, meta, Some(ALICE), EMPTY_PROJECT)
+        .await
+        .assert_ok();
+    api.call(Method::DELETE, project, Some(ALICE), "")
+        .await
+        .assert_ok();
+    api.call(Method::GET, project, Some(ALICE), "")
+        .await
+        .assert_error(StatusCode::NOT_FOUND, "unknown_project");
+    let all = directory(
+        &api.call(Method::GET, "/source?deleted=1", Some(ADMIN), "")
+            .await,
+    );
+    assert_eq!(all.count, None);
+    assert!(names(&all).contains(&"home:alice"));
+    let current = directory(
+        &api.call(Method::GET, "/source?deleted=0", Some(ADMIN), "")
+            .await,
+    );
+    assert_eq!(current.count, None);
+    assert_eq!(names(&current), ["Core"]);
+    api.call(Method::POST, restore_project, Some(ALICE), "")
+        .await
+        .assert_ok();
+    let restored = api.call(Method::GET, meta, Some(ALICE), "").await;
+    restored.assert_xml(StatusCode::OK, "project.rng");
+    let restored: ProjectMeta = xml::from_str(restored.text()).expect("restored project metadata");
+    assert!(restored.children.iter().any(|child| matches!(
+        child,
+        xml::project::ProjectChild::Person(person)
+            if person.user_id.as_str() == "alice" && person.role == obsr_model::types::LocalRole::Maintainer
+    )));
+
+    api.call(Method::DELETE, project, Some(ALICE), "")
+        .await
+        .assert_ok();
+    api.call(Method::PUT, meta, Some(ALICE), EMPTY_PROJECT)
+        .await
+        .assert_ok();
+    api.call(Method::POST, restore_project, Some(ALICE), "")
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "project_exists");
+    api.close().await;
+}
+
+#[tokio::test]
+async fn hidden_project_responses_are_identical_to_missing_project_responses() {
+    let api = SourceApi::start().await;
+    let paths = [
+        ("/source/Shadow", "unknown_project"),
+        ("/source/Shadow/_meta", "unknown_project"),
+        ("/source/Shadow/_config", "not_found"),
+        ("/source/Shadow/_project", "unknown_project"),
+        ("/source/Shadow/_project/_history", "unknown_project"),
+        ("/source/Shadow/sources", "unknown_project"),
+        ("/source/Shadow/sources/_meta", "unknown_project"),
+        ("/source/Shadow/sources/_history", "unknown_project"),
+        ("/source/Shadow/sources/archive", "unknown_project"),
+    ];
+    let mut missing = Vec::with_capacity(paths.len());
+    for (path, code) in paths {
+        let response = api.call(Method::GET, path, Some(BOB), "").await;
+        response.assert_error(StatusCode::NOT_FOUND, code);
+        missing.push(response.body);
+    }
+    api.call(
+        Method::PUT,
+        "/source/Shadow/_meta",
+        Some(ADMIN),
+        "<project><access><disable/></access></project>",
+    )
+    .await
+    .assert_ok();
+    api.call(
+        Method::PUT,
+        "/source/Shadow/sources/_meta",
+        Some(ADMIN),
+        EMPTY_PACKAGE,
+    )
+    .await
+    .assert_ok();
+    let admin = directory(&api.call(Method::GET, "/source", Some(ADMIN), "").await);
+    assert!(names(&admin).contains(&"Shadow"));
+    let bob = directory(&api.call(Method::GET, "/source", Some(BOB), "").await);
+    assert!(!names(&bob).contains(&"Shadow"));
+
+    for ((path, code), missing) in paths.into_iter().zip(missing) {
+        let response = api.call(Method::GET, path, Some(BOB), "").await;
+        response.assert_error(StatusCode::NOT_FOUND, code);
+        assert_eq!(
+            response.body, missing,
+            "GET {path} discloses project existence"
+        );
+    }
+    api.call(
+        Method::PUT,
+        "/source/Shadow/_meta",
+        Some(BOB),
+        EMPTY_PROJECT,
+    )
+    .await
+    .assert_error(StatusCode::FORBIDDEN, "create_project_no_permission");
+
+    // A home owner can pass creation authorization but still cannot learn
+    // about or replace a hidden project on which they do not have a role.
+    let shadow_home = "/source/home:bob/_meta";
+    api.call(
+        Method::PUT,
+        shadow_home,
+        Some(ADMIN),
+        "<project><access><disable/></access></project>",
+    )
+    .await
+    .assert_ok();
+    api.call(Method::PUT, shadow_home, Some(BOB), EMPTY_PROJECT)
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "create_project_no_permission");
+    api.close().await;
+}
+
+#[tokio::test]
+async fn config_and_meta_revisions_preserve_the_original_values_and_actor() {
+    let api = SourceApi::start().await;
+    create_core(&api).await;
+    let empty = api.call(Method::GET, CONFIG, Some(BOB), "").await;
+    empty.assert_status(StatusCode::OK);
+    assert!(
+        empty.headers[header::CONTENT_TYPE]
+            .to_str()
+            .expect("text type")
+            .starts_with("text/plain")
+    );
+    assert!(empty.body.is_empty());
+    api.call(Method::PUT, CONFIG, Some(BOB), "Macros:\n")
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "update_project_not_authorized");
+    api.call(Method::GET, "/source/Missing/_config", Some(BOB), "")
+        .await
+        .assert_error(StatusCode::NOT_FOUND, "not_found");
+
+    for text in [
+        "Macros:\n%demo one\n:Macros\n",
+        "Macros:\n%demo two\n:Macros\n",
+    ] {
+        api.call(
+            Method::PUT,
+            "/source/Core/_config?comment=prjconf&user=bob",
+            Some(ALICE),
+            text,
+        )
+        .await
+        .assert_ok();
+    }
+    let latest = api.call(Method::GET, CONFIG, Some(BOB), "").await;
+    latest.assert_status(StatusCode::OK);
+    assert_eq!(latest.text(), "Macros:\n%demo two\n:Macros\n");
+    for path in [
+        "/source/Core/_config?rev=1",
+        "/source/Core/_project/_config?rev=1",
+    ] {
+        let old = api.call(Method::GET, path, Some(BOB), "").await;
+        old.assert_status(StatusCode::OK);
+        assert_eq!(old.text(), "Macros:\n%demo one\n:Macros\n");
+    }
+    let fake = directory(
+        &api.call(Method::GET, "/source/Core/_project", Some(BOB), "")
+            .await,
+    );
+    assert_eq!(names(&fake), ["_config"]);
+    let history = api
+        .call(
+            Method::GET,
+            "/source/Core/_project/_history?limit=1",
+            Some(BOB),
+            "",
+        )
+        .await;
+    // prjconf is not a package revision and carries no vrev/version (see provenance).
+    history.assert_wire_xml(StatusCode::OK);
+    let config = xml::from_str::<RevisionList>(history.text())
+        .expect("config history")
+        .revisions;
+    let [head] = config.as_slice() else {
+        panic!("unexpected config revisions: {config:?}")
+    };
+    assert_eq!(head.rev.get(), 2);
+    assert_eq!(head.user.as_str(), "alice");
+    assert_eq!(head.comment.as_deref(), Some("prjconf"));
+
+    for (uri, title) in [
+        (
+            "/source/Core/sources/_meta?comment=initial&user=bob",
+            "Original",
+        ),
+        (
+            "/source/Core/sources/_meta?comment=changed&user=bob",
+            "Updated",
+        ),
+    ] {
+        api.call(
+            Method::PUT,
+            uri,
+            Some(ALICE),
+            format!("<package><title>{title}</title></package>"),
+        )
+        .await
+        .assert_ok();
+    }
+    let current = api.call(Method::GET, PACKAGE_META, Some(BOB), "").await;
+    current.assert_xml(StatusCode::OK, "package.rng");
+    let saved = api
+        .call(
+            Method::GET,
+            "/source/Core/sources/_meta?meta=1",
+            Some(BOB),
+            "",
+        )
+        .await;
+    saved.assert_xml(StatusCode::OK, "package.rng");
+    assert_eq!(
+        current.body, saved.body,
+        "rendered XML must be stored, not raw request text"
+    );
+    let initial = api
+        .call(
+            Method::GET,
+            "/source/Core/sources/_meta?rev=1",
+            Some(BOB),
+            "",
+        )
+        .await;
+    initial.assert_xml(StatusCode::OK, "package.rng");
+    assert!(
+        initial.text().contains("<title>Original</title>"),
+        "{}",
+        initial.text()
+    );
+    let history = api
+        .call(
+            Method::GET,
+            "/source/Core/sources/_history?meta=1&limit=1",
+            Some(BOB),
+            "",
+        )
+        .await;
+    history.assert_wire_xml(StatusCode::OK);
+    let meta = xml::from_str::<RevisionList>(history.text())
+        .expect("meta history")
+        .revisions;
+    let [head] = meta.as_slice() else {
+        panic!("unexpected meta revisions: {meta:?}")
+    };
+    assert_eq!(head.rev.get(), 2);
+    assert_eq!(head.user.as_str(), "alice");
+    assert_eq!(head.comment.as_deref(), Some("changed"));
+
+    let fake = directory(
+        &api.call(Method::GET, "/source/Core/_project?meta=1", Some(BOB), "")
+            .await,
+    );
+    assert_eq!(names(&fake), ["_meta"]);
+    let direct = api.call(Method::GET, PROJECT_META, Some(BOB), "").await;
+    direct.assert_xml(StatusCode::OK, "project.rng");
+    let stored = api
+        .call(
+            Method::GET,
+            "/source/Core/_project/_meta?meta=1",
+            Some(BOB),
+            "",
+        )
+        .await;
+    stored.assert_xml(StatusCode::OK, "project.rng");
+    assert_eq!(direct.body, stored.body);
+
+    let oversized = format!(
+        "<package><title>{}</title></package>",
+        "x".repeat(XML_BODY_LIMIT)
+    );
+    api.call(Method::PUT, PACKAGE_META, Some(ALICE), oversized)
+        .await
+        .assert_error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large");
+    api.close().await;
+}
+
+#[tokio::test]
+async fn commands_distinguish_unsupported_unknown_and_conflicting_operations() {
+    let api = SourceApi::start().await;
+    create_core(&api).await;
+    api.call(Method::PUT, PACKAGE_META, Some(ALICE), EMPTY_PACKAGE)
+        .await
+        .assert_ok();
+    for (method, path, status, code) in [
+        (
+            Method::GET,
+            "/source?deleted=yes",
+            StatusCode::BAD_REQUEST,
+            "invalid_parameter",
+        ),
+        (
+            Method::GET,
+            "/source/Core?expand=true",
+            StatusCode::BAD_REQUEST,
+            "invalid_parameter",
+        ),
+        (
+            Method::GET,
+            "/source/Core?view=bogus",
+            StatusCode::BAD_REQUEST,
+            "invalid_parameter",
+        ),
+        (
+            Method::GET,
+            "/source/Core/sources?deleted=0",
+            StatusCode::BAD_REQUEST,
+            "unsupported",
+        ),
+        (
+            Method::GET,
+            "/source/Core/sources?emptylink=1",
+            StatusCode::BAD_REQUEST,
+            "unsupported",
+        ),
+        (
+            Method::GET,
+            "/source/Core/sources?view=info",
+            StatusCode::BAD_REQUEST,
+            "unsupported",
+        ),
+        (
+            Method::GET,
+            "/source/Core/sources/_history?deleted=1",
+            StatusCode::BAD_REQUEST,
+            "unsupported",
+        ),
+        (
+            Method::POST,
+            PROJECT,
+            StatusCode::BAD_REQUEST,
+            "missing_parameter",
+        ),
+        (
+            Method::POST,
+            "/source/Core?cmd=bogus",
+            StatusCode::NOT_FOUND,
+            "illegal_request",
+        ),
+        (
+            Method::POST,
+            "/source/Core?cmd=showlinked",
+            StatusCode::BAD_REQUEST,
+            "unsupported",
+        ),
+        (
+            Method::POST,
+            "/source/Core/sources?cmd=bogus",
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            Method::POST,
+            "/source/Core/sources?cmd=diff",
+            StatusCode::BAD_REQUEST,
+            "unsupported",
+        ),
+        (
+            Method::POST,
+            "/source/Core/sources?cmd=branch",
+            StatusCode::BAD_REQUEST,
+            "unsupported",
+        ),
+        (
+            Method::POST,
+            "/source/Core/sources?cmd=showlinked",
+            StatusCode::BAD_REQUEST,
+            "unsupported",
+        ),
+        (
+            Method::POST,
+            "/source/Core/sources?cmd=runservice",
+            StatusCode::BAD_REQUEST,
+            "unsupported",
+        ),
+        (
+            Method::POST,
+            "/source/Core?cmd=unlock&comment=unlock",
+            StatusCode::BAD_REQUEST,
+            "not_locked",
+        ),
+        (
+            Method::POST,
+            "/source/Core/sources?cmd=unlock&comment=unlock",
+            StatusCode::BAD_REQUEST,
+            "not_locked",
+        ),
+    ] {
+        api.call(method, path, Some(ALICE), "")
+            .await
+            .assert_error(status, code);
+    }
+    let services = api
+        .call(
+            Method::POST,
+            "/source/Core/sources?cmd=getprojectservices",
+            Some(BOB),
+            "",
+        )
+        .await;
+    services.assert_wire_xml(StatusCode::OK);
+    assert_eq!(services.text().trim_end(), "<services/>");
+    api.call(
+        Method::POST,
+        "/source/Core/missing?cmd=getprojectservices",
+        Some(BOB),
+        "",
+    )
+    .await
+    .assert_error(StatusCode::NOT_FOUND, "unknown_package");
+
+    for (lock, unlock, meta, body, denied) in [
+        (
+            "/source/Core/sources?cmd=lock&comment=lock",
+            "/source/Core/sources?cmd=unlock",
+            PACKAGE_META,
+            EMPTY_PACKAGE,
+            "update_project_not_authorized",
+        ),
+        (
+            "/source/Core?cmd=lock&comment=lock",
+            "/source/Core?cmd=unlock",
+            PROJECT_META,
+            EMPTY_PROJECT,
+            "change_project_no_permission",
+        ),
+    ] {
+        api.call(Method::POST, lock, Some(ALICE), "")
+            .await
+            .assert_ok();
+        api.call(Method::PUT, meta, Some(ADMIN), body)
+            .await
+            .assert_error(StatusCode::FORBIDDEN, denied);
+        api.call(Method::POST, unlock, Some(ALICE), "")
+            .await
+            .assert_error(StatusCode::BAD_REQUEST, "missing_parameter");
+        api.call(
+            Method::POST,
+            &format!("{unlock}&comment=unlocked"),
+            Some(ALICE),
+            "",
+        )
+        .await
+        .assert_ok();
+    }
+    api.call(Method::PUT, PACKAGE_META, Some(ALICE), EMPTY_PACKAGE)
+        .await
+        .assert_ok();
+    api.close().await;
+}
+
+#[tokio::test]
+async fn metadata_is_validated_before_writes_and_rendered_in_obs_order() {
+    let api = SourceApi::start().await;
+    create_core(&api).await;
+    api.call(Method::GET, PROJECT, Some(BOB), "")
+        .await
+        .assert_xml(StatusCode::OK, "directory.xsd");
+    api.call(
+        Method::PUT,
+        "/source/Base/_meta",
+        Some(ADMIN),
+        r#"<project>
+  <repository name="standard"><arch>x86_64</arch></repository>
+  <repository name="backup"><arch>x86_64</arch></repository>
+</project>"#,
+    )
+    .await
+    .assert_ok();
+    api.call(
+        Method::PUT,
+        "/source/Base/devel/_meta",
+        Some(ADMIN),
+        EMPTY_PACKAGE,
+    )
+    .await
+    .assert_ok();
+    api.call(
+        Method::PUT,
+        "/source/Hidden/_meta",
+        Some(ADMIN),
+        r#"<project><access><disable/></access><repository name="standard"><arch>x86_64</arch></repository></project>"#,
+    )
+    .await
+    .assert_ok();
+    api.call(
+        Method::PUT,
+        "/source/Hidden/devel/_meta",
+        Some(ADMIN),
+        EMPTY_PACKAGE,
+    )
+    .await
+    .assert_ok();
+
+    let repo = |contents: &str| {
+        format!(r#"<project><repository name="standard">{contents}</repository></project>"#)
+    };
+    for (target, body, status, code) in [
+        (
+            PROJECT_META,
+            "<project>".to_owned(),
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+        ),
+        (
+            PROJECT_META,
+            r#"<project name="Other"/>"#.to_owned(),
+            StatusCode::BAD_REQUEST,
+            "project_name_mismatch",
+        ),
+        (
+            PROJECT_META,
+            "<project><unrecognized/></project>".to_owned(),
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+        ),
+        (
+            PROJECT_META,
+            r#"<project><link project="Hidden"/></project>"#.to_owned(),
+            StatusCode::NOT_FOUND,
+            "unknown_project",
+        ),
+        (
+            PROJECT_META,
+            r#"<project><devel project="Hidden"/></project>"#.to_owned(),
+            StatusCode::NOT_FOUND,
+            "unknown_project",
+        ),
+        (
+            PROJECT_META,
+            repo(r#"<path project="Hidden" repository="standard"/>"#),
+            StatusCode::NOT_FOUND,
+            "repository_access_failure",
+        ),
+        (
+            PROJECT_META,
+            repo(r#"<hostsystem project="Hidden" repository="standard"/>"#),
+            StatusCode::NOT_FOUND,
+            "repository_access_failure",
+        ),
+        (
+            PROJECT_META,
+            repo(r#"<path project="Base" repository="missing"/>"#),
+            StatusCode::NOT_FOUND,
+            "repository_access_failure",
+        ),
+        (
+            PROJECT_META,
+            repo("<arch>mystery</arch>"),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            PROJECT_META,
+            r#"<project><person userid="ghost" role="maintainer"/></project>"#.to_owned(),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            PROJECT_META,
+            r#"<project><group groupid="ghost" role="maintainer"/></project>"#.to_owned(),
+            StatusCode::BAD_REQUEST,
+            "relationship_save",
+        ),
+        (
+            PROJECT_META,
+            "<project><access><disable/></access></project>".to_owned(),
+            StatusCode::FORBIDDEN,
+            "change_project_protection_level",
+        ),
+        (
+            PACKAGE_META,
+            r#"<package name="Other"/>"#.to_owned(),
+            StatusCode::BAD_REQUEST,
+            "package_name_mismatch",
+        ),
+        (
+            PACKAGE_META,
+            r#"<package project="Other"/>"#.to_owned(),
+            StatusCode::BAD_REQUEST,
+            "project_name_mismatch",
+        ),
+        (
+            PACKAGE_META,
+            r#"<package><devel project="Hidden" package="devel"/></package>"#.to_owned(),
+            StatusCode::NOT_FOUND,
+            "unknown_package",
+        ),
+        (
+            PACKAGE_META,
+            r#"<package><devel project="Base" package="missing"/></package>"#.to_owned(),
+            StatusCode::NOT_FOUND,
+            "unknown_package",
+        ),
+    ] {
+        api.call(Method::PUT, target, Some(ALICE), body)
+            .await
+            .assert_error(status, code);
+    }
+    for element in [
+        "<mountproject>Base</mountproject>",
+        "<remoteurl>https://example.test</remoteurl>",
+        "<remoteproject>Base</remoteproject>",
+        "<scmsync>https://example.test</scmsync>",
+        r#"<maintenance><maintains project="Base"/></maintenance>"#,
+        "<config>Macros:</config>",
+    ] {
+        api.call(
+            Method::PUT,
+            PROJECT_META,
+            Some(ALICE),
+            format!("<project>{element}</project>"),
+        )
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "unsupported");
+    }
+    for element in [
+        r#"<download arch="x86_64" url="https://example.test" repotype="rpmmd"/>"#,
+        r#"<releasetarget project="Base" repository="standard"/>"#,
+        r#"<base project="Base" repository="standard"/>"#,
+        "<crosshostarch>x86_64</crosshostarch>",
+    ] {
+        api.call(Method::PUT, PROJECT_META, Some(ALICE), repo(element))
+            .await
+            .assert_error(StatusCode::BAD_REQUEST, "unsupported");
+    }
+    for element in [
+        "<enable/>",
+        "<disable/>",
+        "<scmsync>https://example.test</scmsync>",
+    ] {
+        api.call(
+            Method::PUT,
+            PACKAGE_META,
+            Some(ALICE),
+            format!("<package>{element}</package>"),
+        )
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "unsupported");
+    }
+
+    for (path, input) in [
+        (PROJECT_META, include_str!("data/project-input.xml")),
+        (PACKAGE_META, include_str!("data/package-input.xml")),
+    ] {
+        api.call(Method::PUT, path, Some(ALICE), input)
+            .await
+            .assert_ok();
+    }
+    let project = api.call(Method::GET, PROJECT_META, Some(BOB), "").await;
+    project.assert_xml(StatusCode::OK, "project.rng");
+    assert_eq!(
+        xml::from_str_strict::<ProjectMeta>(project.text()).expect("rendered project meta"),
+        xml::from_str_strict::<ProjectMeta>(include_str!("data/project-golden.xml"))
+            .expect("golden project meta")
+    );
+    let package = api.call(Method::GET, PACKAGE_META, Some(BOB), "").await;
+    package.assert_xml(StatusCode::OK, "package.rng");
+    assert_eq!(
+        xml::from_str_strict::<PackageMeta>(package.text()).expect("rendered package meta"),
+        xml::from_str_strict::<PackageMeta>(include_str!("data/package-golden.xml"))
+            .expect("golden package meta")
+    );
+    api.call(Method::GET, "/source/Core?expand=1", Some(BOB), "")
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "unsupported");
+    api.close().await;
+}

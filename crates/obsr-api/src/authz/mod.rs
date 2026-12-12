@@ -115,8 +115,30 @@ impl Authz {
             .map_err(ApiError::internal)
     }
 
+    /// Drops this replica's cached settings after a configuration commit.
+    pub(crate) async fn invalidate_settings(&self) {
+        self.0.settings.invalidate(&()).await;
+    }
+
     pub(crate) async fn subject(&self, principal: &Principal) -> Result<Subject, ApiError> {
         let generation = self.0.cache.generation().await;
+        self.subject_with_generation(principal, generation).await
+    }
+
+    /// Re-read policy facts after waiting for a metadata write lock. The
+    /// generation pinned by the request may predate the previous writer.
+    pub(crate) async fn subject_uncached(
+        &self,
+        principal: &Principal,
+    ) -> Result<Subject, ApiError> {
+        self.subject_with_generation(principal, None).await
+    }
+
+    async fn subject_with_generation(
+        &self,
+        principal: &Principal,
+        generation: Option<Uuid>,
+    ) -> Result<Subject, ApiError> {
         let facts = match principal {
             Principal::Anonymous => None,
             Principal::User { user_id, login, .. } => {

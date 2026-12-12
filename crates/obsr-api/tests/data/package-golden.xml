@@ -1,0 +1,10 @@
+<package name="sources" project="Core">
+  <title>Title example</title>
+  <description>Description example</description>
+  <releasename>example</releasename>
+  <devel project="Base" package="devel"/>
+  <build><enable/></build>
+  <useforbuild><disable/></useforbuild>
+  <url>https://example.test/sources</url>
+  <bcntsynctag>examples</bcntsynctag>
+</package>

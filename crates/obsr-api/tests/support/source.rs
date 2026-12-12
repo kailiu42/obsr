@@ -1,0 +1,240 @@
+use std::{fs, num::NonZeroUsize, sync::Arc};
+
+use axum::{
+    Router,
+    body::{Body, Bytes, to_bytes},
+    http::{HeaderMap, Method, Request, StatusCode, header},
+};
+use obsr_api::Api;
+use obsr_backend::{source::BackendSourceService, testing::TestSourceStore};
+use obsr_config::{EnvSource, FileSource, LoadOptions, components::ApiConfig};
+use obsr_db::{pool::Db, testing::TestDb};
+use obsr_model::xml::{self as model_xml, ApiStatus};
+use serde_json::json;
+use tower::ServiceExt;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{body_string_contains, method, path},
+};
+
+#[path = "xml.rs"]
+pub mod xml;
+
+pub const ALICE: &str = "source-alice";
+pub const BOB: &str = "source-bob";
+pub const ADMIN: &str = "source-admin";
+pub const XML_BODY_LIMIT: usize = 4096;
+
+pub struct SourceApi {
+    router: Router,
+    idp: MockServer,
+    store: TestSourceStore,
+    db: TestDb,
+}
+
+impl SourceApi {
+    pub async fn start() -> Self {
+        let db = TestDb::start().await;
+        let store = TestSourceStore::start(db.db()).await;
+        let sources = BackendSourceService::connect(db.db().clone(), store.token_path())
+            .expect("connect to the real source store");
+        let idp = MockServer::start().await;
+        let issuer = format!("{}/realm/", idp.uri());
+        Mock::given(method("GET"))
+            .and(path("/realm/.well-known/openid-configuration"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": issuer,
+                "jwks_uri": format!("{}/jwks", idp.uri()),
+                "introspection_endpoint": format!("{}/introspect", idp.uri()),
+            })))
+            .mount(&idp)
+            .await;
+        for (token, login, groups) in [
+            (ALICE, "alice", &["release_team"][..]),
+            (BOB, "bob", &[][..]),
+            (ADMIN, "admin", &["site-admins"][..]),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/introspect"))
+                .and(body_string_contains(format!("token={token}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "active": true,
+                    "sub": format!("subject-{login}"),
+                    "preferred_username": login,
+                    "groups": groups,
+                })))
+                .mount(&idp)
+                .await;
+        }
+
+        let router = Api::new(
+            &config(&issuer),
+            db.db().pool().clone(),
+            None,
+            Arc::new(sources),
+        )
+        .expect("assemble source API with test services")
+        .router();
+        Self {
+            router,
+            idp,
+            store,
+            db,
+        }
+    }
+
+    pub fn db(&self) -> &Db {
+        self.db.db()
+    }
+
+    pub async fn call(
+        &self,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        body: impl Into<Body>,
+    ) -> TestResponse {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        self.send(request.body(body.into()).expect("HTTP request"))
+            .await
+    }
+
+    pub async fn send(&self, request: Request<Body>) -> TestResponse {
+        let context = format!("{} {}", request.method(), request.uri());
+        let (parts, body) = self
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("infallible API router")
+            .into_parts();
+        let body = to_bytes(body, 1 << 20)
+            .await
+            .expect("read API response body");
+        TestResponse {
+            status: parts.status,
+            headers: parts.headers,
+            body,
+            context,
+        }
+    }
+
+    pub async fn close(self) {
+        let Self {
+            router,
+            idp,
+            store,
+            db,
+        } = self;
+        drop((router, idp, store));
+        db.close().await;
+    }
+}
+
+pub struct TestResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+    context: String,
+}
+
+impl TestResponse {
+    pub fn text(&self) -> &str {
+        std::str::from_utf8(&self.body).expect("UTF-8 API response")
+    }
+
+    pub fn assert_status(&self, expected: StatusCode) {
+        assert_eq!(
+            self.status,
+            expected,
+            "{}: {}",
+            self.context,
+            String::from_utf8_lossy(&self.body)
+        );
+    }
+
+    pub fn assert_xml(&self, status: StatusCode, schema: &str) {
+        self.assert_xml_response(status);
+        xml::validate(&self.body, schema);
+    }
+
+    pub fn assert_wire_xml(&self, status: StatusCode) {
+        self.assert_xml_response(status);
+        xml::well_formed(&self.body);
+    }
+
+    fn assert_xml_response(&self, status: StatusCode) {
+        self.assert_status(status);
+        assert_eq!(
+            self.headers[header::CONTENT_TYPE],
+            "application/xml; charset=utf-8",
+            "{}",
+            self.context
+        );
+    }
+
+    pub fn assert_error(&self, status: StatusCode, code: &str) {
+        self.assert_api_status(status, code);
+        assert_eq!(
+            self.headers["x-opensuse-errorcode"], code,
+            "{}",
+            self.context
+        );
+    }
+
+    pub fn assert_ok(&self) {
+        self.assert_api_status(StatusCode::OK, "ok");
+    }
+
+    fn assert_api_status(&self, status: StatusCode, code: &str) {
+        self.assert_xml(status, "status.rng");
+        let response: ApiStatus = model_xml::from_str(self.text()).expect("OBS status");
+        assert_eq!(response.code, code, "{}", self.context);
+    }
+}
+
+fn config(issuer: &str) -> ApiConfig {
+    let dir = tempfile::tempdir().expect("isolated API config directory");
+    let secret = dir.path().join("introspection-secret");
+    fs::write(&secret, "local-test-credential").expect("write fixture introspection secret");
+    let config_file = dir.path().join("api.yaml");
+    fs::write(
+        &config_file,
+        format!(
+            "\
+database: {{url: 'postgres://unused@localhost/unused'}}
+redis: {{url: 'redis://localhost:6379'}}
+public:
+  domain_mode: single
+  api_url: 'https://api.example.test'
+api:
+  rate_limit:
+    enabled: false
+oidc:
+  issuer: '{issuer}'
+  insecure_allow_http_issuer: true
+  audiences: [obsr-api]
+  clock_skew: '0s'
+  jwks_cache_ttl: '10m'
+  global_roles:
+    admin: [site-admins]
+  introspection:
+    client_id: local-test
+    client_secret_file: '{}'
+",
+            secret.display()
+        ),
+    )
+    .expect("write source test config");
+    let mut config: ApiConfig = obsr_config::load(&LoadOptions {
+        file: FileSource::Path(config_file),
+        env: EnvSource::None,
+        ..LoadOptions::default()
+    })
+    .expect("load source test config");
+    config.api.max_body_size = NonZeroUsize::new(XML_BODY_LIMIT).expect("nonzero test limit");
+    config
+}

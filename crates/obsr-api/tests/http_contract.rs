@@ -1,10 +1,15 @@
+#[path = "support/backend.rs"]
+mod backend;
+#[path = "support/xml.rs"]
+pub mod xml;
+
+use backend::sources;
+use xml::validate;
+
 use std::{
     fs,
-    io::Write,
     net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
-    path::Path,
-    process::{Command, Stdio},
 };
 
 use axum::{
@@ -22,7 +27,6 @@ use obsr_db::{
     testing::{TestDb, TestRedis},
 };
 use serde_json::json;
-use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -68,11 +72,8 @@ oidc:
     .expect("valid API test config")
 }
 
-fn idle_api(config: &ApiConfig) -> Api {
-    let pool = PgPoolOptions::new()
-        .connect_lazy("postgres://unused@localhost/unused")
-        .expect("test database options");
-    Api::new(config, pool, None).expect("assemble API")
+fn api(config: &ApiConfig, db: &TestDb) -> Api {
+    Api::new(config, db.db().pool().clone(), None, sources(db)).expect("assemble API")
 }
 
 async fn idp() -> (MockServer, String) {
@@ -115,38 +116,6 @@ async fn bytes(response: Response) -> Bytes {
         .expect("read API response")
 }
 
-fn validate(doc: &[u8], schema: &str) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../obsr-model/tests/data/upstream/schema")
-        .join(schema);
-    let mode = if schema.ends_with(".rng") {
-        "--relaxng"
-    } else {
-        "--schema"
-    };
-    let mut child = Command::new("xmllint")
-        .args(["--nonet", "--noout", mode])
-        .arg(path)
-        .arg("-")
-        .stdin(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("xmllint is required for XML contract tests");
-    child
-        .stdin
-        .take()
-        .expect("piped input")
-        .write_all(doc)
-        .expect("write XML");
-    let output = child.wait_with_output().expect("wait for xmllint");
-    assert!(
-        output.status.success(),
-        "{schema}: {}\n{}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(doc),
-    );
-}
-
 async fn assert_status(response: Response, expected: StatusCode, code: &str) {
     assert_eq!(response.status(), expected);
     assert_eq!(
@@ -178,10 +147,14 @@ async fn bearer_challenge_and_metadata_use_the_public_resource() {
         .expect(1)
         .mount(&server)
         .await;
-    let router = idle_api(&config(
-        discovered.trim_end_matches('/'),
-        "https://api.example.test/obs/",
-    ))
+    let db = TestDb::start().await;
+    let router = api(
+        &config(
+            discovered.trim_end_matches('/'),
+            "https://api.example.test/obs/",
+        ),
+        &db,
+    )
     .router();
 
     for authorization in [None, Some("Basic dGVzdDp0ZXN0")] {
@@ -257,7 +230,8 @@ async fn provider_failure_is_retryable_not_an_authentication_challenge() {
         .expect(1)
         .mount(&server)
         .await;
-    let router = idle_api(&config(&server.uri(), "https://api.example.test")).router();
+    let db = TestDb::start().await;
+    let router = api(&config(&server.uri(), "https://api.example.test"), &db).router();
     let response = request(
         &router,
         Method::GET,
@@ -283,7 +257,8 @@ async fn oversized_body_and_failed_auth_quota_preserve_obs_error_wire_format() {
     config.api.rate_limit.enabled = true;
     config.api.rate_limit.anonymous.per_second = NonZeroU32::MIN;
     config.api.rate_limit.anonymous.burst = NonZeroU32::MIN;
-    let router = idle_api(&config).router();
+    let db = TestDb::start().await;
+    let router = api(&config, &db).router();
     let oversized = router
         .clone()
         .oneshot(
@@ -302,6 +277,33 @@ async fn oversized_body_and_failed_auth_quota_preserve_obs_error_wire_format() {
         "request_too_large",
     )
     .await;
+
+    // The two PUTs have the same segment count. Only uploads may bypass
+    // the XML byte limit, and they must still pass bearer authentication.
+    for (path, status, code) in [
+        (
+            "/source/test/pkg/_meta",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request_too_large",
+        ),
+        (
+            "/source/test/pkg/archive",
+            StatusCode::UNAUTHORIZED,
+            "authentication_required",
+        ),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::put(path)
+                    .header(header::CONTENT_LENGTH, "9")
+                    .body(Body::from("123456789"))
+                    .expect("source PUT"),
+            )
+            .await
+            .expect("infallible router");
+        assert_status(response, status, code).await;
+    }
 
     let client = "192.0.2.10:1000"
         .parse::<SocketAddr>()
@@ -353,9 +355,7 @@ async fn authenticated_identity_routes_and_unsupported_operations_match_obs_xml(
         .await;
     let mut config = config(&issuer, "https://api.example.test");
     config.api.max_body_size = NonZeroUsize::new(512).expect("nonzero limit");
-    let router = Api::new(&config, db.db().pool().clone(), None)
-        .expect("configure API")
-        .router();
+    let router = api(&config, &db).router();
 
     let mut profile = String::new();
     for (uri, schema, snippet) in [
@@ -479,9 +479,7 @@ async fn anonymous_policy_depends_on_persisted_configuration() {
             .await
             .expect("set anonymous policy");
         tx.commit().await.expect("commit settings");
-        let router = Api::new(&config, pool.clone(), None)
-            .expect("configure API")
-            .router();
+        let router = api(&config, &db).router();
         let response = router
             .clone()
             .oneshot(
@@ -554,9 +552,14 @@ async fn suspension_invalidates_a_previously_authenticated_request() {
         .mount(&server)
         .await;
     let config = config(&issuer, "https://api.example.test");
-    let router = Api::new(&config, pool.clone(), Some(cache.redis().clone()))
-        .expect("configure cached API")
-        .router();
+    let router = Api::new(
+        &config,
+        pool.clone(),
+        Some(cache.redis().clone()),
+        sources(&db),
+    )
+    .expect("configure cached API")
+    .router();
     let get_group = || {
         request(
             &router,
