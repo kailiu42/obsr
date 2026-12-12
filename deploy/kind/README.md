@@ -35,14 +35,20 @@ the local state; changing it requires `down --purge`.
 Run `deploy/kind/obsr-kind.sh creds` in a private terminal to view the
 generated test credentials. Use `alice` or `bob` to test user login and
 `admin` for the OBSR administrator group. `obsr-osc` is a public device
-client. `obsr-webui` uses Authorization Code with PKCE S256;
+client. It can request an offline refresh token with the optional
+`offline_access` scope. Keycloak also requires the matching realm role,
+which is granted only to `admin`, `alice` and `bob`. `obsr-webui` uses
+Authorization Code with PKCE S256;
 `obsr-worker-default` and `obsr-ci` use client credentials. Do not publish
 the output, the kubeconfig or any `.state/` files.
 
-After a realm change, `up` restarts Keycloak to import the new settings.
-Sessions expire, but users and service accounts keep their `sub` across
-restarts. If an older cluster has bindings to random subjects, run
-`down --purge` and start over. This deletes cluster data and local keys.
+Rerun `deploy/kind/obsr-kind.sh up` after a realm change to restart
+Keycloak and import the new settings. Sign in again with `osc` after
+Keycloak restarts: its ephemeral database loses sessions, including
+those needed to refresh offline tokens. Users and service accounts keep
+their `sub` across restarts. If an older cluster has bindings to random
+subjects, run `down --purge` and start over. This deletes cluster data
+and local keys.
 
 The script writes its own kubeconfig and never changes the current context
 in your usual kubeconfig. To access dependencies from the host:

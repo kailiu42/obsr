@@ -95,7 +95,8 @@
       "attributes": {
         "oauth2.device.authorization.grant.enabled": "true"
       },
-      "defaultClientScopes": ["basic", "profile", "email", "obsr-token"]
+      "defaultClientScopes": ["basic", "profile", "email", "obsr-token"],
+      "optionalClientScopes": ["offline_access"]
     },
     {
       "clientId": "obsr-worker-default",
@@ -134,6 +135,7 @@
       "credentials": [
         { "type": "password", "value": "${OBSR_ADMIN_PASSWORD}" }
       ],
+      "realmRoles": ["offline_access"],
       "groups": ["/obsr-admins"]
     },
     {
@@ -147,6 +149,7 @@
       "credentials": [
         { "type": "password", "value": "${OBSR_ALICE_PASSWORD}" }
       ],
+      "realmRoles": ["offline_access"],
       "groups": ["/obsr-users"]
     },
     {
@@ -160,6 +163,7 @@
       "credentials": [
         { "type": "password", "value": "${OBSR_BOB_PASSWORD}" }
       ],
+      "realmRoles": ["offline_access"],
       "groups": ["/obsr-users"]
     },
     {
