@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM build_success_meta\n             WHERE repository_id = $1 AND arch = $2 AND package_name = ANY($3::text[])",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a481426f35deab535f0738da509a7311dcad03075f4845b421726c23656236af"
+}

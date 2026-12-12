@@ -1,0 +1,131 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT repo.id AS repository_id, repo.name AS repository, repo.rebuild, repo.block,\n                  repo.linkedbuild, project.id AS project_id, project.name AS project,\n                  project.kind AS project_kind, project.repo_shard_id,\n                  ARRAY(SELECT arch FROM repository_architectures\n                        WHERE repository_id = repo.id ORDER BY position) AS \"architectures!\"\n           FROM repository_architectures ra\n           JOIN repositories repo ON repo.id = ra.repository_id\n           JOIN projects project ON project.id = repo.project_id\n           WHERE ra.arch = $1 AND project.deleted_at IS NULL\n           ORDER BY repo.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "repository_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "repository",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "rebuild",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "rebuild"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "block",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "block"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "linkedbuild",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "linkedbuild"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "project_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "project",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "project_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "repo_shard_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "repo_shard_id"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "architectures!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "3f3eaf9f3a38c1e66865f77a72bac64c7c38e4cdfdb4474080917892d1f05b3a"
+}

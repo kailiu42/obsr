@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_jobs SET cancel_mode = $2,\n                     cancel_requested_at = coalesce(cancel_requested_at, clock_timestamp()),\n                     updated_at = clock_timestamp()\n                 WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cc883be83a5050085a547502499cd3ce7e4f6de1e877ef9810704d6d2ebb2a85"
+}

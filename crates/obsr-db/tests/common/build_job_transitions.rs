@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use obsr_db::build::BuildError;
 use obsr_db::build::jobs::{
-    BuildAssignment, BuildJobRepository, BuildJobState, CancelMode, CommitStatus, FailureStage,
-    JobLease, MatchCursor, PgBuildJobs,
+    BuildAssignment, BuildJobRepository, BuildJobState, CancelMode, CancelOutcome, CommitStatus,
+    FailureStage, JobLease, MatchCursor, PgBuildJobs,
 };
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::lease::Claim;
@@ -26,6 +26,28 @@ fn edge(
     (BuildJobState::MACHINE, Some(from.as_str()), to.as_str())
 }
 
+struct BuildJobTrace {
+    transitions: Trace,
+    cancellations: usize,
+}
+
+impl BuildJobTrace {
+    #[track_caller]
+    fn expect<'a>(
+        &'a mut self,
+        expected: &'a [(&str, Option<&str>, &str)],
+    ) -> impl Future<Output = ()> + 'a {
+        // Trace::expect checks the full multiset against the transition recorder.
+        self.cancellations += expected
+            .iter()
+            .filter(|(machine, from, to)| {
+                *machine == BuildJobState::MACHINE && from.is_some() && *to == Cancelled.as_str()
+            })
+            .count();
+        self.transitions.expect(expected)
+    }
+}
+
 async fn claim_named(fixture: &Fixture, id: JobId) -> Claim<BuildAssignment> {
     fixture
         .queue
@@ -43,7 +65,7 @@ async fn claim_named(fixture: &Fixture, id: JobId) -> Claim<BuildAssignment> {
         .expect("named scheduled job was eligible")
 }
 
-async fn schedule(fixture: &Fixture, trace: &mut Trace, name: &str, sign: bool) -> JobId {
+async fn schedule(fixture: &Fixture, trace: &mut BuildJobTrace, name: &str, sign: bool) -> JobId {
     let id = fixture.schedule(name, sign).await;
     trace
         .expect(&[(BuildJobState::MACHINE, None, Scheduled.as_str())])
@@ -53,7 +75,7 @@ async fn schedule(fixture: &Fixture, trace: &mut Trace, name: &str, sign: bool) 
 
 async fn assign(
     fixture: &Fixture,
-    trace: &mut Trace,
+    trace: &mut BuildJobTrace,
     name: &str,
     sign: bool,
     source: BuildJobState,
@@ -76,21 +98,30 @@ async fn assign(
 #[tokio::test]
 async fn build_job_writers_record_every_transition_in_the_table() {
     let fixture = Fixture::start().await;
-    let mut trace = Trace::install(fixture.test.db()).await;
+    let mut trace = BuildJobTrace {
+        transitions: Trace::install(fixture.test.db()).await,
+        cancellations: 0,
+    };
 
     let id = schedule(&fixture, &mut trace, "cancel-scheduled", false).await;
     let mut tx = fixture.begin().await;
-    PgBuildJobs
-        .cancel(
-            &mut tx,
-            &fixture.epoch,
-            undispatched(id),
-            CancelMode::Discard,
-        )
-        .await
-        .expect("cancel a scheduled job");
+    assert_eq!(
+        PgBuildJobs
+            .cancel(
+                &mut tx,
+                &fixture.epoch,
+                undispatched(id),
+                CancelMode::Discard,
+            )
+            .await
+            .expect("cancel a scheduled job"),
+        CancelOutcome::Cancelled
+    );
     tx.commit().await.expect("commit scheduler cancellation");
     trace.expect(&[edge(Scheduled, Cancelled)]).await;
+    fixture
+        .assert_cancelled_event(undispatched(id), "cancel-scheduled")
+        .await;
 
     let id = schedule(&fixture, &mut trace, "fail-scheduled", false).await;
     let mut tx = fixture.begin().await;
@@ -141,20 +172,32 @@ async fn build_job_writers_record_every_transition_in_the_table() {
         ])
         .await;
 
-    trace.assert_complete::<BuildJobState>();
+    trace.transitions.assert_complete::<BuildJobState>();
+    let events: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE kind = 'build.cancelled'")
+            .fetch_one(fixture.test.db().pool())
+            .await
+            .expect("count cancellation events");
+    assert_eq!(
+        usize::try_from(events).expect("cancellation count fits usize"),
+        trace.cancellations,
+        "every recorded entry into cancelled must emit exactly one event"
+    );
     fixture.close().await;
 }
 
-async fn exercise_result_writes(fixture: &Fixture, trace: &mut Trace, source: BuildJobState) {
+async fn exercise_result_writes(
+    fixture: &Fixture,
+    trace: &mut BuildJobTrace,
+    source: BuildJobState,
+) {
     for (name, outcome, target) in [
         ("badhost", BuildOutcome::BadHost, Scheduled),
         ("sign", BuildOutcome::Succeeded, Signing),
         ("finish", BuildOutcome::Succeeded, Finished),
     ] {
-        let lease = assign(fixture, trace, name, target == Signing, source)
-            .await
-            .item
-            .lease;
+        let claim = assign(fixture, trace, name, target == Signing, source).await;
+        let lease = claim.item.lease;
         assert_eq!(
             fixture
                 .commit(lease, &outcome, &[])
@@ -211,9 +254,11 @@ async fn exercise_result_writes(fixture: &Fixture, trace: &mut Trace, source: Bu
                         edge(Signing, Finished),
                     ])
                     .await;
-                cancel_result(fixture, trace, lease, Finished).await;
+                cancel_result(fixture, trace, lease, Finished, &claim.item.job_name).await;
             }
-            (Building, Signing) => cancel_result(fixture, trace, lease, Signing).await,
+            (Building, Signing) => {
+                cancel_result(fixture, trace, lease, Signing, &claim.item.job_name).await;
+            }
             (Dispatched, Finished) => {
                 let mut tx = fixture.begin().await;
                 PgBuildJobs
@@ -239,15 +284,33 @@ async fn exercise_result_writes(fixture: &Fixture, trace: &mut Trace, source: Bu
 
 async fn cancel_result(
     fixture: &Fixture,
-    trace: &mut Trace,
+    trace: &mut BuildJobTrace,
     lease: JobLease,
     source: BuildJobState,
+    package: &str,
 ) {
     let mut tx = fixture.begin().await;
-    PgBuildJobs
-        .cancel(&mut tx, &fixture.epoch, lease.job, CancelMode::Discard)
-        .await
-        .expect("cancel a committed result");
+    assert_eq!(
+        PgBuildJobs
+            .cancel_package(
+                &mut tx,
+                &fixture.epoch,
+                &fixture.target,
+                &package.parse().expect("valid package"),
+                CancelMode::Discard,
+            )
+            .await
+            .expect("look for a runnable job"),
+        None,
+        "{source:?} jobs must not be matched by cancel_package"
+    );
+    assert_eq!(
+        PgBuildJobs
+            .cancel(&mut tx, &fixture.epoch, lease.job, CancelMode::Discard)
+            .await
+            .expect("cancel a committed result"),
+        CancelOutcome::Cancelled
+    );
     tx.commit().await.expect("commit result cancellation");
     let change = edge(source, Cancelled);
     if source == Signing {
@@ -257,9 +320,10 @@ async fn cancel_result(
     } else {
         trace.expect(&[change]).await;
     }
+    fixture.assert_cancelled_event(lease.job, package).await;
 }
 
-async fn request_cancellation(fixture: &Fixture, trace: &mut Trace, lease: JobLease) {
+async fn request_cancellation(fixture: &Fixture, trace: &mut BuildJobTrace, lease: JobLease) {
     let mut tx = fixture.begin().await;
     PgBuildJobs
         .cancel(&mut tx, &fixture.epoch, lease.job, CancelMode::Discard)
@@ -269,7 +333,11 @@ async fn request_cancellation(fixture: &Fixture, trace: &mut Trace, lease: JobLe
     trace.expect(&[]).await;
 }
 
-async fn exercise_release_writes(fixture: &Fixture, trace: &mut Trace, source: BuildJobState) {
+async fn exercise_release_writes(
+    fixture: &Fixture,
+    trace: &mut BuildJobTrace,
+    source: BuildJobState,
+) {
     let claim = assign(fixture, trace, "release", false, source).await;
     let renewed = fixture
         .queue

@@ -212,6 +212,8 @@ impl Fixture {
                     package_name: &self.package,
                     job_name: "repostore-fixture",
                     srcmd5: &SRC.parse()?,
+                    meta: "",
+                    meta_md5: &obsr_db::build::meta::meta_md5(""),
                     verifymd5: Some(&VERIFY.parse()?),
                     rev: None,
                     versrel: "1-1",

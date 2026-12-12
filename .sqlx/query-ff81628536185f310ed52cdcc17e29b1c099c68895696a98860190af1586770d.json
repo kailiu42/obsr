@@ -1,0 +1,101 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT package_name, srcmd5, meta_md5, is_fake, consecutive_failures, meta_size,\n                    updated_at\n             FROM build_meta WHERE repository_id = $1 AND arch = $2 ORDER BY package_name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "package_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_meta",
+            "name": "package_name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "srcmd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_meta",
+            "name": "srcmd5"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "meta_md5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_meta",
+            "name": "meta_md5"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "is_fake",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "build_meta",
+            "name": "is_fake"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "consecutive_failures",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_meta",
+            "name": "consecutive_failures"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "meta_size",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_meta",
+            "name": "meta_size"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_meta",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "ff81628536185f310ed52cdcc17e29b1c099c68895696a98860190af1586770d"
+}

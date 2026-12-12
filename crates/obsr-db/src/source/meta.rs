@@ -78,7 +78,7 @@ impl RepositoryPathKind {
         }
     }
 
-    fn from_wire(wire: String) -> Result<Self, MetaError> {
+    pub(crate) fn from_wire(wire: String) -> Result<Self, MetaError> {
         match wire.as_str() {
             "path" => Ok(Self::Path),
             "hostsystem" => Ok(Self::HostSystem),
@@ -541,14 +541,7 @@ async fn load_assignments(
     .fetch_all(&mut *conn)
     .await?
     .into_iter()
-    .map(|row| {
-        Ok(FlagSpec {
-            kind: serde_json::from_value(row.kind.into())?,
-            state: serde_json::from_value(row.state.into())?,
-            repository: row.repository.map(RepoName::try_from).transpose()?,
-            arch: row.arch.map(Arch::try_from).transpose()?,
-        })
-    })
+    .map(|row| decode_flag(row.kind, row.state, row.repository, row.arch))
     .collect::<Result<_, MetaError>>()?;
 
     let people = sqlx::query!(
@@ -593,5 +586,19 @@ async fn load_assignments(
         flags,
         people,
         groups,
+    })
+}
+
+pub(crate) fn decode_flag(
+    kind: String,
+    state: String,
+    repository: Option<String>,
+    arch: Option<String>,
+) -> Result<FlagSpec, MetaError> {
+    Ok(FlagSpec {
+        kind: serde_json::from_value(kind.into())?,
+        state: serde_json::from_value(state.into())?,
+        repository: repository.map(RepoName::try_from).transpose()?,
+        arch: arch.map(Arch::try_from).transpose()?,
     })
 }

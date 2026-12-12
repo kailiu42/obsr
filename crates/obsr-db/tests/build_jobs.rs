@@ -8,6 +8,8 @@ mod build_dispatch_fencing;
 mod build_dispatch_reads;
 #[path = "common/build_job_transitions.rs"]
 mod build_job_transitions;
+#[path = "common/build_score_refresh.rs"]
+mod build_score_refresh;
 #[path = "common/transitions.rs"]
 mod transitions;
 
@@ -16,9 +18,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use obsr_db::build::jobs::{
-    BuildAssignment, BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode, CommitStatus,
-    FailureStage, JobAttempt, JobLease, MatchCursor, NewBuildJob, PgBuildJobQueue, PgBuildJobs,
-    ResultFile,
+    BuildAssignment, BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode,
+    CancelOutcome, CommitStatus, FailureStage, JobAttempt, JobLease, MatchCursor, NewBuildJob,
+    PgBuildJobQueue, PgBuildJobs, ResultFile,
 };
 use obsr_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, Target};
 use obsr_db::dispatch::DispatchQueue;
@@ -27,18 +29,21 @@ use obsr_db::lease::Claim;
 use obsr_db::sign::{PgSignTaskQueue, SignCompletion, SignOutcome};
 use obsr_db::testing::{TestDb, expire_build_job_lease};
 use obsr_db::wakeup::{PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
-use obsr_model::types::{Attempt, BuildOutcome, JobId, SrcMd5};
+use obsr_model::types::{Attempt, BuildOutcome, JobId, Md5, MultibuildName, SrcMd5};
+use serde_json::{Value, json};
 use sqlx::postgres::PgTransaction;
 use tokio::sync::Barrier;
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 const LEASE: Duration = Duration::from_secs(30);
 const DEADLINE: Duration = Duration::from_secs(5);
 const SRCMD5: &str = "0123456789abcdef0123456789abcdef";
+const JOB_META: &str = "abc\n";
+const JOB_META_MD5: &str = "900150983cd24fb0d6963f7d28e17f72";
 
 #[tokio::test]
-async fn import_claims_return_the_scheduled_source_checksums() {
+async fn import_claims_return_scheduled_source_checksums_and_meta() {
     let fixture = Fixture::start().await;
     let srcmd5 = SRCMD5.parse::<SrcMd5>().expect("valid source checksum");
     let other_srcmd5 = "fedcba9876543210fedcba9876543210"
@@ -47,34 +52,55 @@ async fn import_claims_return_the_scheduled_source_checksums() {
     let verifymd5 = "0123456789abcdef0123456789abcdef01234567"
         .parse::<SrcMd5>()
         .expect("valid Git object ID");
+    let meta_md5 = JOB_META_MD5.parse().expect("valid meta checksum");
     let sources = [(&srcmd5, Some(&verifymd5)), (&other_srcmd5, None)];
     let mut attempts = Vec::new();
     for ((srcmd5, verifymd5), package) in sources.into_iter().zip(["verified", "unverified"]) {
+        let package = package.parse().expect("valid package");
         let mut tx = fixture.begin().await;
-        let id = fixture
-            .create_with_sources(&mut tx, package, 0.0, false, srcmd5, verifymd5)
+        let id = PgBuildJobs
+            .create(
+                &mut tx,
+                &fixture.epoch,
+                NewBuildJob {
+                    verifymd5,
+                    ..fixture.new_job(&package, srcmd5, &meta_md5)
+                },
+            )
             .await
-            .expect("create job with source checksums");
+            .expect("create job with source checksums and meta");
         tx.commit().await.expect("schedule job");
         let lease = fixture.claim_one().await.item.lease;
         assert_eq!(lease.job.id, id);
         fixture
             .commit(lease, &BuildOutcome::Failed, &[])
             .await
-            .expect("commit failed result without meta");
+            .expect("commit failed result");
         attempts.push(lease.job);
     }
+
+    // Simulate a pre-migration job by inserting without either nullable column.
+    let legacy_id = fixture.seed(1).await[0];
+    let lease = fixture.claim_one().await.item.lease;
+    assert_eq!(lease.job.id, JobId::new(legacy_id));
+    fixture
+        .commit(lease, &BuildOutcome::Failed, &[])
+        .await
+        .expect("commit a legacy job's result");
 
     let mut tx = fixture.begin().await;
     let imports = PgBuildJobs
         .claim_imports(&mut tx, fixture.shard, 10)
         .await
         .expect("claim failed results");
-    assert_eq!(imports.len(), sources.len());
-    for ((import, attempt), (srcmd5, verifymd5)) in imports.iter().zip(attempts).zip(sources) {
+    let (legacy, current) = imports.split_last().expect("claim imports");
+    assert_eq!(current.len(), sources.len());
+    for ((import, attempt), (srcmd5, verifymd5)) in current.iter().zip(attempts).zip(sources) {
         assert_eq!(import.job, attempt);
         assert_eq!(&import.srcmd5, srcmd5);
         assert_eq!(import.verifymd5.as_ref(), verifymd5);
+        assert_eq!(import.meta.as_deref(), Some(JOB_META));
+        assert_eq!(import.meta_md5.as_ref(), Some(&meta_md5));
 
         let stored = sqlx::query_as::<_, (String, Option<String>)>(
             "SELECT srcmd5, verifymd5 FROM build_jobs WHERE id = $1",
@@ -91,7 +117,57 @@ async fn import_claims_return_the_scheduled_source_checksums() {
             (stored.0.as_str(), stored.1.as_deref())
         );
     }
+    assert_eq!(legacy.job, lease.job);
+    assert_eq!(legacy.meta, None);
+    assert_eq!(legacy.meta_md5, None);
     tx.rollback().await.expect("release imports");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn create_rejects_a_checksum_of_different_meta() {
+    let fixture = Fixture::start().await;
+    let package = "wrong-meta".parse().expect("valid package");
+    let srcmd5 = SRCMD5.parse().expect("valid source checksum");
+    let wrong_md5 = SRCMD5.parse().expect("valid but mismatched MD5");
+    let mut tx = fixture.begin().await;
+    assert!(matches!(
+        PgBuildJobs
+            .create(
+                &mut tx,
+                &fixture.epoch,
+                fixture.new_job(&package, &srcmd5, &wrong_md5),
+            )
+            .await,
+        Err(BuildError::InvalidInput)
+    ));
+    tx.rollback().await.expect("end rejected insert");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn database_requires_paired_job_meta_and_lowercase_checksum() {
+    let fixture = Fixture::start().await;
+    let id = fixture.schedule("meta-constraint", false).await;
+    let uppercase = JOB_META_MD5.to_ascii_uppercase();
+    for (meta, md5) in [
+        (Some(JOB_META), None),
+        (None, Some(JOB_META_MD5)),
+        (Some(JOB_META), Some(uppercase.as_str())),
+    ] {
+        let error = sqlx::query("UPDATE build_jobs SET meta = $2, meta_md5 = $3 WHERE id = $1")
+            .bind(id.get())
+            .bind(meta)
+            .bind(md5)
+            .execute(fixture.test.db().pool())
+            .await
+            .expect_err("invalid job meta must not bypass the database constraint");
+        assert_eq!(
+            error.as_database_error().and_then(|db| db.constraint()),
+            Some("build_jobs_meta_check"),
+            "meta {meta:?}, checksum {md5:?}"
+        );
+    }
     fixture.close().await;
 }
 
@@ -705,6 +781,7 @@ async fn expired_leases_requeue_unless_cancelled() {
     tx.commit().await.expect("commit cancellation request");
     expect_hint(&mut dispatch, &format!("cancel:{}", cancel.get())).await;
     assert_eq!(fixture.state(cancel).await, "dispatched");
+    assert!(fixture.cancellation_events(cancel).await.is_empty());
     for id in [retry, cancel] {
         assert!(
             expire_build_job_lease(fixture.test.db().pool(), id)
@@ -720,6 +797,10 @@ async fn expired_leases_requeue_unless_cancelled() {
         2
     );
     assert_eq!(fixture.state(cancel).await, "cancelled");
+    fixture
+        .assert_cancelled_event(cancel_lease.job, "cancel")
+        .await;
+    assert!(fixture.cancellation_events(retry).await.is_empty());
     let recovered = fixture.claim_one().await.item.lease;
     assert_eq!(recovered.job.id, retry);
     assert!(recovered.lease_id > cancel_lease.lease_id);
@@ -757,6 +838,10 @@ async fn releasing_cancelled_work_does_not_requeue_it() {
         .cancel(&mut tx, &fixture.epoch, lease.job, CancelMode::Discard)
         .await
         .expect("request discard");
+    tx.commit().await.expect("commit discard request");
+    assert!(fixture.cancellation_events(id).await.is_empty());
+
+    let mut tx = fixture.begin().await;
     assert!(matches!(
         PgBuildJobs
             .commit_result(&mut tx, lease, &BuildOutcome::Succeeded, &[])
@@ -769,6 +854,258 @@ async fn releasing_cancelled_work_does_not_requeue_it() {
         .expect("release after discard");
     tx.commit().await.expect("settle cancellation");
     assert_eq!(fixture.state(id).await, "cancelled");
+    fixture.assert_cancelled_event(lease.job, "release").await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn targeted_reap_emits_one_event_for_the_cancelled_attempt() {
+    let fixture = Fixture::start().await;
+    let id = fixture.schedule("targeted-reap", false).await;
+    let lease = fixture.claim_one().await.item.lease;
+    assert_eq!(lease.job.id, id);
+    let mut tx = fixture.begin().await;
+    assert_eq!(
+        PgBuildJobs
+            .cancel(&mut tx, &fixture.epoch, lease.job, CancelMode::Kill)
+            .await
+            .expect("request worker cancellation"),
+        CancelOutcome::Requested {
+            mode: CancelMode::Kill,
+            changed: true,
+        }
+    );
+    tx.commit().await.expect("commit cancellation request");
+    assert!(fixture.cancellation_events(id).await.is_empty());
+    assert!(
+        expire_build_job_lease(fixture.test.db().pool(), id)
+            .await
+            .expect("expire the cancelled lease")
+    );
+
+    let (leader, epoch) = fixture.elect_reaper().await;
+    let recovered = fixture
+        .queue
+        .reap(&epoch, &[lease])
+        .await
+        .expect("reap the cancelled lease");
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].job, lease.job);
+    assert_eq!(recovered[0].state, BuildJobState::Cancelled);
+    assert_eq!(fixture.state(id).await, "cancelled");
+    fixture
+        .assert_cancelled_event(lease.job, "targeted-reap")
+        .await;
+    drop(leader);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn cancel_package_waits_for_dispatch_and_requests_the_new_attempt() {
+    let fixture = Fixture::start().await;
+    let name = "concurrent:dispatch";
+    let package = name.parse().expect("valid package");
+    let id = fixture.schedule(name, false).await;
+    let mut assign = fixture.begin().await;
+    let assigned = sqlx::query(
+        "UPDATE build_jobs SET state = 'dispatched', attempt = attempt + 1,
+             lease_id = nextval('build_job_lease_seq'),
+             lease_expires_at = clock_timestamp() + interval '30 seconds',
+             worker_id = 'worker', session_id = 'session', host_arch = arch,
+             dispatched_at = clock_timestamp()
+         WHERE id = $1 AND state = 'scheduled'",
+    )
+    .bind(id.get())
+    .execute(&mut *assign)
+    .await
+    .expect("leave a dispatch uncommitted");
+    assert_eq!(assigned.rows_affected(), 1);
+
+    let mut cancel = fixture.begin().await;
+    let assign_pid = backend_pid(&mut assign).await;
+    let cancel_pid = backend_pid(&mut cancel).await;
+    let pool = fixture.test.db().pool();
+    let (result, ()) = timeout(DEADLINE, async {
+        tokio::join!(
+            PgBuildJobs.cancel_package(
+                &mut cancel,
+                &fixture.epoch,
+                &fixture.target,
+                &package,
+                CancelMode::Kill,
+            ),
+            async {
+                // Observe the lock dependency before committing the bumped attempt.
+                while !sqlx::query_scalar::<_, bool>("SELECT $1 = ANY(pg_blocking_pids($2))")
+                    .bind(assign_pid)
+                    .bind(cancel_pid)
+                    .fetch_one(pool)
+                    .await
+                    .expect("inspect cancellation lock wait")
+                {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                assign
+                    .commit()
+                    .await
+                    .expect("commit the concurrent dispatch");
+            }
+        )
+    })
+    .await
+    .expect("cancellation must wait for the dispatcher and then resume");
+    let cancelled = result
+        .expect("cancel the current attempt")
+        .expect("the dispatched job remains runnable");
+    assert_eq!(
+        cancelled.job,
+        JobAttempt {
+            id,
+            attempt: Attempt::new(1),
+        }
+    );
+    assert_eq!(
+        cancelled.outcome,
+        CancelOutcome::Requested {
+            mode: CancelMode::Kill,
+            changed: true,
+        }
+    );
+    cancel.commit().await.expect("commit cancellation request");
+    let mut tx = fixture.begin().await;
+    let job = PgBuildJobs
+        .locate(&mut tx, id)
+        .await
+        .expect("read the dispatched job")
+        .expect("the dispatched job still exists");
+    assert_eq!(job.job, cancelled.job);
+    assert_eq!(job.state, BuildJobState::Dispatched);
+    assert_eq!(job.cancel_mode, Some(CancelMode::Kill));
+    tx.commit().await.expect("finish reading the job");
+    assert!(fixture.cancellation_events(id).await.is_empty());
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn dispatch_skips_a_job_while_cancel_package_holds_its_lock() {
+    let fixture = Fixture::start().await;
+    let name = "concurrent:cancel";
+    let package = name.parse().expect("valid package");
+    let id = fixture.schedule(name, false).await;
+    for commit in [false, true] {
+        let mut tx = fixture.begin().await;
+        let cancelled = PgBuildJobs
+            .cancel_package(
+                &mut tx,
+                &fixture.epoch,
+                &fixture.target,
+                &package,
+                CancelMode::Kill,
+            )
+            .await
+            .expect("cancel the scheduled job")
+            .expect("the scheduled job is runnable");
+        assert_eq!(cancelled.job, undispatched(id));
+        assert_eq!(cancelled.outcome, CancelOutcome::Cancelled);
+        if !commit {
+            tx.rollback().await.expect("roll back package cancellation");
+            assert_eq!(fixture.state(id).await, "scheduled");
+            assert!(fixture.cancellation_events(id).await.is_empty());
+            continue;
+        }
+        let claimed = timeout(
+            DEADLINE,
+            fixture
+                .queue
+                .claim(&selector("session"), 1, LEASE, "worker"),
+        )
+        .await
+        .expect("dispatch must not wait on cancellation")
+        .expect("claim available jobs");
+        assert!(claimed.is_empty(), "dispatch must skip the locked job");
+        tx.commit().await.expect("commit package cancellation");
+    }
+    assert_eq!(fixture.state(id).await, "cancelled");
+    fixture.assert_cancelled_event(undispatched(id), name).await;
+
+    let mut tx = fixture.begin().await;
+    assert_eq!(
+        PgBuildJobs
+            .cancel_package(
+                &mut tx,
+                &fixture.epoch,
+                &fixture.target,
+                &package,
+                CancelMode::Kill,
+            )
+            .await
+            .expect("look for more runnable jobs"),
+        None
+    );
+    tx.commit().await.expect("commit the no-op");
+    fixture.assert_cancelled_event(undispatched(id), name).await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn cancel_package_fences_a_former_leader_and_a_leader_on_another_arch() {
+    let mut fixture = Fixture::start().await;
+    let name = "fenced:cancel";
+    let package = name.parse().expect("valid package");
+    let id = fixture.schedule(name, false).await;
+    let stale = fixture.epoch.clone();
+    drop(fixture.leader);
+    let elector = LeaderElector::new(fixture.test.db());
+    fixture.leader = timeout(DEADLINE, async {
+        loop {
+            if let Some(leader) = elector
+                .acquire(&SchedulerEpoch::election_name(&stale.arch), "successor")
+                .await
+                .expect("elect successor")
+            {
+                break leader;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("old leader relinquishes the election");
+    fixture.epoch.epoch = fixture.leader.epoch();
+    assert!(fixture.epoch.epoch > stale.epoch);
+
+    let arch = "aarch64".parse().expect("valid architecture");
+    let other_leader = elector
+        .acquire(&SchedulerEpoch::election_name(&arch), "other-arch")
+        .await
+        .expect("elect scheduler for the other architecture")
+        .expect("become scheduler for the other architecture");
+    let wrong_arch = SchedulerEpoch {
+        arch,
+        epoch: other_leader.epoch(),
+    };
+    let read_job_version = || {
+        sqlx::query_scalar::<_, String>("SELECT xmin::text FROM build_jobs WHERE id = $1")
+            .bind(id.get())
+            .fetch_one(fixture.test.db().pool())
+    };
+    let original = read_job_version()
+        .await
+        .expect("read original tuple version");
+    for epoch in [&stale, &wrong_arch] {
+        let mut tx = fixture.begin().await;
+        let result = PgBuildJobs
+            .cancel_package(&mut tx, epoch, &fixture.target, &package, CancelMode::Kill)
+            .await;
+        assert!(matches!(result, Err(BuildError::Fenced)), "{result:?}");
+        tx.commit().await.expect("commit the rejected cancellation");
+    }
+    assert_eq!(
+        read_job_version().await.expect("read final tuple version"),
+        original,
+        "fenced requests must not write to the job"
+    );
+    assert!(fixture.cancellation_events(id).await.is_empty());
+    drop(other_leader);
     fixture.close().await;
 }
 
@@ -986,19 +1323,20 @@ impl Fixture {
     }
 
     async fn requeue_expired(&self, limit: u32) -> Result<u64, BuildError> {
+        let (_leader, epoch) = self.elect_reaper().await;
+        self.queue.requeue_expired(&epoch, limit).await
+    }
+
+    async fn elect_reaper(&self) -> (Leadership, ReaperEpoch) {
         let leader = LeaderElector::new(self.test.db())
             .acquire(ReaperEpoch::ELECTION_NAME, "jobs-test")
             .await
             .expect("elect reaper")
             .expect("become reaper");
-        self.queue
-            .requeue_expired(
-                &ReaperEpoch {
-                    epoch: leader.epoch(),
-                },
-                limit,
-            )
-            .await
+        let epoch = ReaperEpoch {
+            epoch: leader.epoch(),
+        };
+        (leader, epoch)
     }
 
     async fn begin(&self) -> PgTransaction<'_> {
@@ -1017,47 +1355,45 @@ impl Fixture {
         score: f64,
         sign: bool,
     ) -> Result<JobId, BuildError> {
-        self.create_with_sources(
-            tx,
-            package,
-            score,
-            sign,
-            &SRCMD5.parse().expect("valid source hash"),
-            None,
-        )
-        .await
-    }
-
-    async fn create_with_sources(
-        &self,
-        tx: &mut PgTransaction<'_>,
-        package: &str,
-        score: f64,
-        sign: bool,
-        srcmd5: &SrcMd5,
-        verifymd5: Option<&SrcMd5>,
-    ) -> Result<JobId, BuildError> {
+        let package = package.parse().expect("valid package");
+        let srcmd5 = SRCMD5.parse().expect("valid source hash");
+        let meta_md5 = JOB_META_MD5.parse().expect("valid meta checksum");
         PgBuildJobs
             .create(
                 tx,
                 &self.epoch,
                 NewBuildJob {
-                    target: &self.target,
-                    package_name: &package.parse().expect("valid package"),
-                    job_name: package,
-                    srcmd5,
-                    verifymd5,
-                    rev: None,
-                    versrel: "1-1",
-                    bcnt: 1,
-                    reason: None,
-                    buildinfo: "<buildinfo/>",
-                    constraints: None,
                     sign,
                     dispatch_score: score,
+                    ..self.new_job(&package, &srcmd5, &meta_md5)
                 },
             )
             .await
+    }
+
+    fn new_job<'data>(
+        &'data self,
+        package: &'data MultibuildName,
+        srcmd5: &'data SrcMd5,
+        meta_md5: &'data Md5,
+    ) -> NewBuildJob<'data> {
+        NewBuildJob {
+            target: &self.target,
+            package_name: package,
+            job_name: package.as_str(),
+            srcmd5,
+            verifymd5: None,
+            meta: JOB_META,
+            meta_md5,
+            rev: None,
+            versrel: "1-1",
+            bcnt: 1,
+            reason: None,
+            buildinfo: "<buildinfo/>",
+            constraints: None,
+            sign: false,
+            dispatch_score: 0.0,
+        }
     }
 
     async fn schedule(&self, package: &str, sign: bool) -> JobId {
@@ -1130,10 +1466,46 @@ impl Fixture {
             .expect("fetch job state")
     }
 
+    async fn cancellation_events(&self, id: JobId) -> Vec<(i16, Value)> {
+        sqlx::query_as(
+            "SELECT version, payload FROM events
+             WHERE kind = 'build.cancelled' AND payload->>'job_id' = $1::bigint::text",
+        )
+        .bind(id.get())
+        .fetch_all(self.test.db().pool())
+        .await
+        .expect("read job cancellation events")
+    }
+
+    async fn assert_cancelled_event(&self, job: JobAttempt, package: &str) {
+        assert_eq!(
+            self.cancellation_events(job.id).await,
+            [(
+                1,
+                json!({
+                    "project": "Test",
+                    "repository": "standard",
+                    "arch": self.target.arch.as_str(),
+                    "package": package,
+                    "job_id": job.id.get(),
+                    "attempt": job.attempt.get(),
+                }),
+            )],
+            "exactly one v1 cancellation event for {package}, {job:?}"
+        );
+    }
+
     async fn close(self) {
         drop(self.leader);
         self.test.close().await;
     }
+}
+
+async fn backend_pid(tx: &mut PgTransaction<'_>) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut **tx)
+        .await
+        .expect("read transaction backend ID")
 }
 
 fn selector(session: &str) -> BuildJobSelector {

@@ -1,0 +1,6 @@
+{
+  "project": "home:alice",
+  "package": "hello:extra",
+  "repository": "Factory",
+  "arch": "aarch64"
+}

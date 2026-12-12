@@ -1,0 +1,547 @@
+//! Batched database reads for target discovery, scheduling, and dispatch scoring.
+
+use obsr_model::types::{
+    Arch, BlockMode, BuildOutcome, JobId, LinkedBuildMode, MultibuildName, PackageName,
+    ProjectKind, ProjectName, Prp, RebuildMode, RepoName, Rev, SrcMd5, VRev,
+};
+use sqlx::PgConnection;
+use time::OffsetDateTime;
+
+use super::jobs::{BuildJobState, CancelMode, JobAttempt, from_db_attempt};
+use super::{BuildError, Target};
+use crate::source::meta::{self, FlagSpec, MetaError, RepositoryPathKind};
+use crate::source::prjconf::{
+    PgProjectConfigs, ProjectConfigError, ProjectConfigRepository, ProjectConfigRevision,
+};
+use crate::source::projects::LinkRevisionMode;
+
+/// One live repository configured for the scheduler's architecture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SchedulingTarget {
+    /// Durable repository and scheduler architecture.
+    pub target: Target,
+    /// Durable identity of the owning project.
+    pub project_id: i64,
+    /// Name of the owning project.
+    pub project: ProjectName,
+    /// Maintenance classification of the project.
+    pub project_kind: ProjectKind,
+    /// Repository storage shard of the owning project.
+    pub repo_shard_id: i64,
+    /// Name of the repository within the project.
+    pub repository: RepoName,
+    /// How far source changes propagate rebuilds.
+    pub rebuild: Option<RebuildMode>,
+    /// Which unfinished dependencies block builds.
+    pub block: Option<BlockMode>,
+    /// Which packages inherited via project links are built.
+    pub linked_build: Option<LinkedBuildMode>,
+    /// Repository paths and host systems, preserving declaration order within each kind.
+    pub paths: Vec<SchedulingPath>,
+    /// All configured architectures in declaration order.
+    pub architectures: Vec<Arch>,
+}
+
+/// A repository dependency, including its durable identity even if it is not schedulable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SchedulingPath {
+    /// How the repository uses the dependency.
+    pub kind: RepositoryPathKind,
+    /// Durable ID of the referenced repository.
+    pub repository_id: i64,
+    /// Name of the referenced project and repository.
+    pub target: Prp,
+}
+
+/// Source and configuration inputs needed to schedule packages from one project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProjectBuildInputs {
+    /// Durable identity of the project.
+    pub project_id: i64,
+    /// Name of the project.
+    pub project: ProjectName,
+    /// Maintenance classification of the project.
+    pub project_kind: ProjectKind,
+    /// Source storage shard of the project.
+    pub src_shard_id: i64,
+    /// Linked projects in declaration order.
+    pub links: Vec<SchedulingProjectLink>,
+    /// Latest configuration revision; empty content records a deletion.
+    pub prjconf: Option<ProjectConfigRevision>,
+    /// Unevaluated project-level scheduling flags in declaration order.
+    pub flags: Vec<FlagSpec>,
+    /// Live source packages in package ID order.
+    pub packages: Vec<PackageBuildInput>,
+}
+
+/// A declared project link with the stable identity of the referenced project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SchedulingProjectLink {
+    /// Durable identity of the referenced project.
+    pub project_id: i64,
+    /// Name of the referenced project.
+    pub project: ProjectName,
+    /// How revisions from the referenced project are inherited.
+    pub vrevmode: LinkRevisionMode,
+}
+
+/// A live package and the inputs for scheduling its latest source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PackageBuildInput {
+    /// Durable identity of the package.
+    pub package_id: i64,
+    /// Case-sensitive package name within this project.
+    pub package: PackageName,
+    /// Latest committed revision, absent for a package without source history.
+    pub revision: Option<PackageBuildRevision>,
+    /// Unevaluated package-level scheduling flags in declaration order.
+    pub flags: Vec<FlagSpec>,
+}
+
+/// The latest committed source revision of a package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PackageBuildRevision {
+    /// Revision number within the package.
+    pub rev: Rev,
+    /// Per-version check-in identifier, if recorded.
+    pub vrev: Option<VRev>,
+    /// Unexpanded source tree checksum.
+    pub srcmd5: SrcMd5,
+    /// Source package version, if recorded.
+    pub version: Option<String>,
+    /// Timestamp of the source revision.
+    pub time: OffsetDateTime,
+    /// Whether the unexpanded tree contains the `/LINK` marker.
+    pub has_link: bool,
+}
+
+/// One job that has not yet reached a terminal state for a build target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TargetJob {
+    /// Durable job identity and current attempt.
+    pub job: JobAttempt,
+    /// Source package, including its build flavor if applicable.
+    pub package_name: MultibuildName,
+    /// Current state in the dispatch and import pipeline.
+    pub state: BuildJobState,
+    /// Source checksum selected for the build.
+    pub srcmd5: SrcMd5,
+    /// OBS backend job name.
+    pub job_name: String,
+    /// Outstanding cancellation request, if any.
+    pub cancel_mode: Option<CancelMode>,
+    /// Worker identity recorded on the job, if any.
+    pub worker_id: Option<String>,
+    /// Time the job became ready for dispatch.
+    pub ready_at: OffsetDateTime,
+    /// Committed build outcome, if any.
+    pub result: Option<BuildOutcome>,
+}
+
+/// A queued job and the inputs needed to recompute its dispatch priority.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ScoringJob {
+    /// Durable job identity.
+    pub id: JobId,
+    /// Destination repository.
+    pub repository_id: i64,
+    /// Project that owns the destination repository.
+    pub project_id: i64,
+    /// Time the job became ready for dispatch.
+    pub ready_at: OffsetDateTime,
+    /// Human-readable scheduling reason, if recorded.
+    pub reason: Option<String>,
+    /// Current priority; jobs with higher scores dispatch first.
+    pub dispatch_score: f64,
+}
+
+/// Timing from an imported build attempt for dispatch load accounting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RecentBuild {
+    /// Historical project and repository names, even if removed since the attempt.
+    pub prp: Prp,
+    /// Time the worker started the build, if recorded.
+    pub started_at: Option<OffsetDateTime>,
+    /// Time the attempt finished.
+    pub finished_at: OffsetDateTime,
+}
+
+/// Lists the live repositories configured for `arch` in repository ID order.
+///
+/// A dependency path remains visible if its destination is not configured for
+/// `arch` or its owning project is deleted. Call this within a
+/// `REPEATABLE READ READ ONLY` transaction when a consistent snapshot is needed.
+///
+/// # Errors
+///
+/// Returns an error if a query fails or a stored identifier or setting is invalid.
+pub async fn list_scheduling_targets(
+    conn: &mut PgConnection,
+    arch: &Arch,
+) -> Result<Vec<SchedulingTarget>, BuildError> {
+    let targets = sqlx::query!(
+        r#"SELECT repo.id AS repository_id, repo.name AS repository, repo.rebuild, repo.block,
+                  repo.linkedbuild, project.id AS project_id, project.name AS project,
+                  project.kind AS project_kind, project.repo_shard_id,
+                  ARRAY(SELECT arch FROM repository_architectures
+                        WHERE repository_id = repo.id ORDER BY position) AS "architectures!"
+           FROM repository_architectures ra
+           JOIN repositories repo ON repo.id = ra.repository_id
+           JOIN projects project ON project.id = repo.project_id
+           WHERE ra.arch = $1 AND project.deleted_at IS NULL
+           ORDER BY repo.id"#,
+        arch.as_str(),
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let repository_ids: Vec<_> = targets.iter().map(|row| row.repository_id).collect();
+    let mut paths = sqlx::query!(
+        "SELECT path.repository_id, path.kind, path.target_repository_id,
+                project.name AS target_project, repo.name AS target_repository
+         FROM repository_paths path
+         JOIN repositories repo ON repo.id = path.target_repository_id
+         JOIN projects project ON project.id = repo.project_id
+         WHERE path.repository_id = ANY($1)
+         ORDER BY path.repository_id, path.kind DESC, path.position",
+        &repository_ids,
+    )
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .peekable();
+
+    targets
+        .into_iter()
+        .map(|row| {
+            let mut target_paths = Vec::new();
+            while let Some(path) = paths.next_if(|path| path.repository_id == row.repository_id) {
+                target_paths.push(SchedulingPath {
+                    kind: RepositoryPathKind::from_wire(path.kind).map_err(meta_error)?,
+                    repository_id: path.target_repository_id,
+                    target: Prp::new(
+                        path.target_project.try_into()?,
+                        path.target_repository.try_into()?,
+                    ),
+                });
+            }
+            Ok(SchedulingTarget {
+                target: Target {
+                    repository_id: row.repository_id,
+                    arch: arch.clone(),
+                },
+                project_id: row.project_id,
+                project: row.project.try_into()?,
+                project_kind: serde_json::from_value(row.project_kind.into())?,
+                repo_shard_id: row.repo_shard_id,
+                repository: row.repository.try_into()?,
+                rebuild: row
+                    .rebuild
+                    .map(|value| serde_json::from_value(value.into()))
+                    .transpose()?,
+                block: row
+                    .block
+                    .map(|value| serde_json::from_value(value.into()))
+                    .transpose()?,
+                linked_build: row
+                    .linkedbuild
+                    .map(|value| serde_json::from_value(value.into()))
+                    .transpose()?,
+                paths: target_paths,
+                architectures: row
+                    .architectures
+                    .into_iter()
+                    .map(Arch::try_from)
+                    .collect::<Result<_, _>>()?,
+            })
+        })
+        .collect()
+}
+
+/// Reads the source and configuration snapshot of a live project in bulk.
+///
+/// Returns `None` for a missing or deleted project. Call this within a
+/// `REPEATABLE READ READ ONLY` transaction when a consistent snapshot is needed.
+///
+/// # Errors
+///
+/// Returns an error if a query fails or stored configuration or metadata is invalid.
+pub async fn load_project_build_inputs(
+    conn: &mut PgConnection,
+    project_id: i64,
+) -> Result<Option<ProjectBuildInputs>, BuildError> {
+    let Some(project) = sqlx::query!(
+        "SELECT name, kind, src_shard_id FROM projects WHERE id = $1 AND deleted_at IS NULL",
+        project_id,
+    )
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let links = load_project_links(conn, project_id).await?;
+    let prjconf =
+        PgProjectConfigs
+            .get(conn, project_id, None)
+            .await
+            .map_err(|error| match error {
+                ProjectConfigError::Database(error) => BuildError::Database(error),
+                ProjectConfigError::InvalidStoredValue(error) => BuildError::Name(error),
+                other => sqlx::Error::Decode(Box::new(other)).into(),
+            })?;
+    let (flags, packages) = load_packages_and_flags(conn, project_id).await?;
+
+    Ok(Some(ProjectBuildInputs {
+        project_id,
+        project: project.name.try_into()?,
+        project_kind: serde_json::from_value(project.kind.into())?,
+        src_shard_id: project.src_shard_id,
+        links,
+        prjconf,
+        flags,
+        packages,
+    }))
+}
+
+async fn load_project_links(
+    conn: &mut PgConnection,
+    project_id: i64,
+) -> Result<Vec<SchedulingProjectLink>, BuildError> {
+    sqlx::query!(
+        "SELECT link.linked_project_id, project.name, link.vrevmode
+         FROM project_links link
+         JOIN projects project ON project.id = link.linked_project_id
+         WHERE link.project_id = $1 ORDER BY link.position",
+        project_id,
+    )
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(|row| {
+        Ok(SchedulingProjectLink {
+            project_id: row.linked_project_id,
+            project: row.name.try_into()?,
+            vrevmode: match row.vrevmode.as_str() {
+                "standard" => LinkRevisionMode::Standard,
+                "unextend" => LinkRevisionMode::Unextend,
+                "extend" => LinkRevisionMode::Extend,
+                _ => return Err(BuildError::InvalidInput),
+            },
+        })
+    })
+    .collect()
+}
+
+async fn load_packages_and_flags(
+    conn: &mut PgConnection,
+    project_id: i64,
+) -> Result<(Vec<FlagSpec>, Vec<PackageBuildInput>), BuildError> {
+    let packages = sqlx::query!(
+        r#"SELECT package.id, package.name, latest.rev AS "rev?", latest.vrev,
+                  latest.srcmd5 AS "srcmd5?", latest.version, latest.time AS "time?",
+                  EXISTS (
+                      SELECT FROM source_tree_entries
+                      WHERE package_id = package.id AND srcmd5 = latest.srcmd5 AND name = '/LINK'
+                  ) AS "has_link!"
+           FROM packages package
+           LEFT JOIN LATERAL (
+               SELECT rev, vrev, srcmd5, version, time FROM source_revisions
+               WHERE package_id = package.id ORDER BY rev DESC LIMIT 1
+           ) latest ON true
+           WHERE package.project_id = $1 AND package.deleted_at IS NULL
+           ORDER BY package.id"#,
+        project_id,
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let package_ids: Vec<_> = packages.iter().map(|row| row.id).collect();
+    let mut flags = sqlx::query!(
+        "SELECT package_id, kind, state, repository, arch FROM flags
+         WHERE project_id = $1 AND (package_id IS NULL OR package_id = ANY($2))
+           AND kind IN ('build', 'lock', 'useforbuild', 'publish', 'debuginfo')
+         ORDER BY package_id NULLS FIRST, position",
+        project_id,
+        &package_ids,
+    )
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .peekable();
+
+    let mut project_flags = Vec::new();
+    while let Some(flag) = flags.next_if(|flag| flag.package_id.is_none()) {
+        project_flags.push(
+            meta::decode_flag(flag.kind, flag.state, flag.repository, flag.arch)
+                .map_err(meta_error)?,
+        );
+    }
+
+    let packages = packages
+        .into_iter()
+        .map(|row| {
+            let mut package_flags = Vec::new();
+            while let Some(flag) = flags.next_if(|flag| flag.package_id == Some(row.id)) {
+                package_flags.push(
+                    meta::decode_flag(flag.kind, flag.state, flag.repository, flag.arch)
+                        .map_err(meta_error)?,
+                );
+            }
+            let revision = row
+                .rev
+                .zip(row.srcmd5)
+                .zip(row.time)
+                .map(
+                    |((rev, srcmd5), time)| -> Result<PackageBuildRevision, BuildError> {
+                        Ok(PackageBuildRevision {
+                            rev: Rev::new(rev.cast_unsigned()),
+                            vrev: row.vrev.map(VRev::from),
+                            srcmd5: srcmd5.try_into()?,
+                            version: row.version,
+                            time,
+                            has_link: row.has_link,
+                        })
+                    },
+                )
+                .transpose()?;
+            Ok(PackageBuildInput {
+                package_id: row.id,
+                package: row.name.try_into()?,
+                revision,
+                flags: package_flags,
+            })
+        })
+        .collect::<Result<_, BuildError>>()?;
+    Ok((project_flags, packages))
+}
+
+fn meta_error(error: MetaError) -> BuildError {
+    match error {
+        MetaError::InvalidName(error) => BuildError::Name(error),
+        MetaError::InvalidSetting(error) => BuildError::Encoding(error),
+        other => sqlx::Error::Decode(Box::new(other)).into(),
+    }
+}
+
+/// Lists scheduled, dispatched, building, signing, and finished jobs for a target.
+///
+/// # Errors
+///
+/// Returns an error if the query fails or a stored job value is invalid.
+pub async fn list_target_jobs(
+    conn: &mut PgConnection,
+    target: &Target,
+) -> Result<Vec<TargetJob>, BuildError> {
+    sqlx::query!(
+        "SELECT id, attempt, package_name, state, srcmd5, job_name, cancel_mode, worker_id,
+                ready_at, result
+         FROM build_jobs
+         WHERE repository_id = $1 AND arch = $2
+           AND state IN ('scheduled', 'dispatched', 'building', 'signing', 'finished')
+         ORDER BY package_name, id",
+        target.repository_id,
+        target.arch.as_str(),
+    )
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(|row| {
+        Ok(TargetJob {
+            job: from_db_attempt(row.id, row.attempt)?,
+            package_name: row.package_name.try_into()?,
+            state: BuildJobState::parse(&row.state)?,
+            srcmd5: row.srcmd5.try_into()?,
+            job_name: row.job_name,
+            cancel_mode: row
+                .cancel_mode
+                .as_deref()
+                .map(CancelMode::parse)
+                .transpose()?,
+            worker_id: row.worker_id,
+            ready_at: row.ready_at,
+            result: row.result.map(BuildOutcome::from),
+        })
+    })
+    .collect()
+}
+
+/// Lists jobs awaiting dispatch on `arch`, with their current scores.
+///
+/// # Errors
+///
+/// Returns a database error if the query fails.
+pub async fn list_scheduled_for_scoring(
+    conn: &mut PgConnection,
+    arch: &Arch,
+) -> Result<Vec<ScoringJob>, BuildError> {
+    Ok(sqlx::query!(
+        "SELECT job.id, job.repository_id, repo.project_id, job.ready_at, job.reason,
+                job.dispatch_score
+         FROM build_jobs job
+         JOIN repositories repo ON repo.id = job.repository_id
+         WHERE job.arch = $1 AND job.state = 'scheduled'
+         ORDER BY job.dispatch_score DESC, job.id",
+        arch.as_str(),
+    )
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(|row| ScoringJob {
+        id: JobId::new(row.id),
+        repository_id: row.repository_id,
+        project_id: row.project_id,
+        ready_at: row.ready_at,
+        reason: row.reason,
+        dispatch_score: row.dispatch_score,
+    })
+    .collect())
+}
+
+/// Lists historical attempts on `arch` that finished at or after `since`.
+///
+/// Attempts without a recorded start are returned with `started_at: None`.
+///
+/// # Errors
+///
+/// Returns an error if the query fails or a stored project or repository name is invalid.
+pub async fn recent_builds(
+    conn: &mut PgConnection,
+    arch: &Arch,
+    since: OffsetDateTime,
+) -> Result<Vec<RecentBuild>, BuildError> {
+    sqlx::query!(
+        "SELECT project_name, repository_name, started_at, finished_at
+         FROM build_job_history
+         WHERE arch = $1 AND finished_at >= $2
+         ORDER BY finished_at, job_id, attempt",
+        arch.as_str(),
+        since,
+    )
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(|row| {
+        Ok(RecentBuild {
+            prp: Prp::new(
+                row.project_name.try_into()?,
+                row.repository_name.try_into()?,
+            ),
+            started_at: row.started_at,
+            finished_at: row.finished_at,
+        })
+    })
+    .collect()
+}

@@ -1,0 +1,114 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT package_name, srcmd5, meta_md5, meta, meta_size, job_id, job_attempt, updated_at\n             FROM build_success_meta\n             WHERE repository_id = $1 AND arch = $2 AND package_name = ANY($3::text[])",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "package_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_success_meta",
+            "name": "package_name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "srcmd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_success_meta",
+            "name": "srcmd5"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "meta_md5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_success_meta",
+            "name": "meta_md5"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "meta",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_success_meta",
+            "name": "meta"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "meta_size",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_success_meta",
+            "name": "meta_size"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "job_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_success_meta",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "job_attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_success_meta",
+            "name": "job_attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_success_meta",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "8e86f753ece4e43ade2da725bfb5abafa2650a6ffd91478424b8113dbc950bcf"
+}

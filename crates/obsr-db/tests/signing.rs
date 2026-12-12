@@ -534,6 +534,8 @@ async fn signing_repository_obeys_the_transition_matrix() {
                     package_name: &name.parse().expect("valid package name"),
                     job_name: name,
                     srcmd5: &srcmd5,
+                    meta: "",
+                    meta_md5: &obsr_db::build::meta::meta_md5(""),
                     verifymd5: None,
                     rev: None,
                     versrel: "1-1",

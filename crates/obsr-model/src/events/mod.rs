@@ -28,9 +28,9 @@ use serde::Serialize;
 use serde::de::{DeserializeOwned, Error as _};
 use serde_json::Value;
 
-pub use self::build::BuildFinishedV1;
+pub use self::build::{BuildCancelledV1, BuildFinishedV1};
 pub use self::project::{ProjectChange, ProjectChangedV1};
-pub use self::repo::{RepoFinishedV1, RepoRebuildV1, RepoWipeV1};
+pub use self::repo::{RepoAbortV1, RepoFinishedV1, RepoRebuildV1, RepoWipeV1};
 pub use self::source::{SourceChange, SourceChangedV1};
 
 /// A typed payload stored with its permanent event name and encoding version.
@@ -53,8 +53,12 @@ pub enum Event {
     RepoRebuildV1(RepoRebuildV1),
     /// Wipe request sent by the API to the scheduler and repository store.
     RepoWipeV1(RepoWipeV1),
+    /// Abort request sent by the API to the scheduler.
+    RepoAbortV1(RepoAbortV1),
     /// Build completion sent by the repository store to the scheduler.
     BuildFinishedV1(BuildFinishedV1),
+    /// Build cancellation notification sent to the scheduler.
+    BuildCancelledV1(BuildCancelledV1),
     /// Repository completion sent by the scheduler to the publisher.
     RepoFinishedV1(RepoFinishedV1),
     /// Unknown type or version. Consumers should log and skip this event.
@@ -91,8 +95,14 @@ impl Event {
             (RepoWipeV1::TYPE, RepoWipeV1::VERSION) => {
                 decode_payload(payload).map(Self::RepoWipeV1)
             }
+            (RepoAbortV1::TYPE, RepoAbortV1::VERSION) => {
+                decode_payload(payload).map(Self::RepoAbortV1)
+            }
             (BuildFinishedV1::TYPE, BuildFinishedV1::VERSION) => {
                 decode_payload(payload).map(Self::BuildFinishedV1)
+            }
+            (BuildCancelledV1::TYPE, BuildCancelledV1::VERSION) => {
+                decode_payload(payload).map(Self::BuildCancelledV1)
             }
             (RepoFinishedV1::TYPE, RepoFinishedV1::VERSION) => {
                 decode_payload(payload).map(Self::RepoFinishedV1)

@@ -1,0 +1,107 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT package.id, package.name, latest.rev AS \"rev?\", latest.vrev,\n                  latest.srcmd5 AS \"srcmd5?\", latest.version, latest.time AS \"time?\",\n                  EXISTS (\n                      SELECT FROM source_tree_entries\n                      WHERE package_id = package.id AND srcmd5 = latest.srcmd5 AND name = '/LINK'\n                  ) AS \"has_link!\"\n           FROM packages package\n           LEFT JOIN LATERAL (\n               SELECT rev, vrev, srcmd5, version, time FROM source_revisions\n               WHERE package_id = package.id ORDER BY rev DESC LIMIT 1\n           ) latest ON true\n           WHERE package.project_id = $1 AND package.deleted_at IS NULL\n           ORDER BY package.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "rev?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "rev"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "vrev",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "vrev"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "srcmd5?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "srcmd5"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "version",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "time?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "time"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "has_link!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      null
+    ]
+  },
+  "hash": "0f119da0578f500a9ab1f46d306d056af0da94da5b9b69133ac15a5d5b28a8ca"
+}

@@ -78,6 +78,41 @@ impl EventPayload for RepoWipeV1 {
     const VERSION: u16 = 1;
 }
 
+/// Requests aborting build jobs within a project, optionally narrowed by filters.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct RepoAbortV1 {
+    /// Project in which to abort builds.
+    pub project: ProjectName,
+    /// Limit the abort request to this package or build flavor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<MultibuildName>,
+    /// Limit the abort request to this repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<RepoName>,
+    /// Limit the abort request to this architecture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Arch>,
+}
+
+impl RepoAbortV1 {
+    /// Creates a project-wide abort request with no filters.
+    #[must_use]
+    pub fn new(project: ProjectName) -> Self {
+        Self {
+            project,
+            package: None,
+            repository: None,
+            arch: None,
+        }
+    }
+}
+
+impl EventPayload for RepoAbortV1 {
+    const TYPE: &'static str = "repo.abort";
+    const VERSION: u16 = 1;
+}
+
 /// Identifies a repository and architecture that the scheduler finished.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[non_exhaustive]

@@ -1,6 +1,6 @@
 use obsr_model::events::{
-    BuildFinishedV1, Event, EventPayload, ProjectChange, ProjectChangedV1, RepoFinishedV1,
-    RepoRebuildV1, RepoWipeV1, SourceChange, SourceChangedV1,
+    BuildCancelledV1, BuildFinishedV1, Event, EventPayload, ProjectChange, ProjectChangedV1,
+    RepoAbortV1, RepoFinishedV1, RepoRebuildV1, RepoWipeV1, SourceChange, SourceChangedV1,
 };
 use obsr_model::types::{Attempt, BuildOutcome, JobId, PackageCode, ProjectName, Prpa, Rev};
 use serde_json::{Value, json};
@@ -97,6 +97,20 @@ fn repo_wipe_v1() {
 }
 
 #[test]
+fn repo_abort_v1() {
+    let mut expected = RepoAbortV1::new(project());
+    expected.package = Some("hello:extra".parse().expect("valid build flavor"));
+    expected.repository = Some("Factory".parse().expect("valid repository name"));
+    expected.arch = Some("aarch64".parse().expect("valid architecture"));
+    assert_golden(
+        "repo.abort",
+        include_str!("data/events/repo.abort.v1.json"),
+        expected,
+        Event::RepoAbortV1,
+    );
+}
+
+#[test]
 fn build_finished_v1() {
     assert_golden(
         "build.finished",
@@ -109,6 +123,21 @@ fn build_finished_v1() {
             BuildOutcome::Succeeded,
         ),
         Event::BuildFinishedV1,
+    );
+}
+
+#[test]
+fn build_cancelled_v1() {
+    assert_golden(
+        "build.cancelled",
+        include_str!("data/events/build.cancelled.v1.json"),
+        BuildCancelledV1::new(
+            target(),
+            "hello:extra".parse().expect("valid build flavor"),
+            JobId::new(4_294_967_297),
+            Attempt::new(0),
+        ),
+        Event::BuildCancelledV1,
     );
 }
 
@@ -150,6 +179,7 @@ fn repository_commands_can_target_the_entire_project() {
     let project_scope = json!({"project": "home:alice"});
     let rebuild = RepoRebuildV1::new(project());
     let wipe = RepoWipeV1::new(project());
+    let abort = RepoAbortV1::new(project());
 
     assert_eq!(
         serde_json::to_value(&rebuild).expect("encode project-wide rebuild"),
@@ -160,13 +190,21 @@ fn repository_commands_can_target_the_entire_project() {
         project_scope
     );
     assert_eq!(
+        serde_json::to_value(&abort).expect("encode project-wide abort"),
+        project_scope
+    );
+    assert_eq!(
         Event::decode("repo.rebuild", 1, project_scope.clone())
             .expect("decode project-wide rebuild"),
         Event::RepoRebuildV1(rebuild)
     );
     assert_eq!(
-        Event::decode("repo.wipe", 1, project_scope).expect("decode project-wide wipe"),
+        Event::decode("repo.wipe", 1, project_scope.clone()).expect("decode project-wide wipe"),
         Event::RepoWipeV1(wipe)
+    );
+    assert_eq!(
+        Event::decode("repo.abort", 1, project_scope).expect("decode project-wide abort"),
+        Event::RepoAbortV1(abort)
     );
 }
 
@@ -222,10 +260,21 @@ fn malformed_known_payloads_are_errors_not_unknown_events() {
             json!({"project": "home:alice", "arch": ["x86_64"]}),
         ),
         (
+            "repo.abort",
+            json!({"project": "home:alice", "arch": ["x86_64"]}),
+        ),
+        (
             "build.finished",
             json!({
                 "project": "home:alice", "repository": "Factory", "arch": "x86_64",
                 "package": "hello", "job_id": 42, "attempt": -1, "outcome": "failed"
+            }),
+        ),
+        (
+            "build.cancelled",
+            json!({
+                "project": "home:alice", "repository": "Factory", "arch": "x86_64",
+                "package": "hello", "job_id": 42
             }),
         ),
         (

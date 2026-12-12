@@ -1,0 +1,138 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT package_name, srcmd5, meta_md5, is_fake, meta, meta_size, job_id, job_attempt,\n                    consecutive_failures, updated_at\n             FROM build_meta WHERE repository_id = $1 AND arch = $2 AND package_name = ANY($3::text[])",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "package_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_meta",
+            "name": "package_name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "srcmd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_meta",
+            "name": "srcmd5"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "meta_md5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_meta",
+            "name": "meta_md5"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "is_fake",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "build_meta",
+            "name": "is_fake"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "meta",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_meta",
+            "name": "meta"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "meta_size",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_meta",
+            "name": "meta_size"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "job_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_meta",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "job_attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_meta",
+            "name": "job_attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "consecutive_failures",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_meta",
+            "name": "consecutive_failures"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_meta",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "db3cdf2c356c489ca503c35123230fd1b8ceb726c3bac3596759771e51a13386"
+}

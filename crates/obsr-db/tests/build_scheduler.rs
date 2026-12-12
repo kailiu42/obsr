@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
+use obsr_db::build::jobs::{BuildJobRepository, PgBuildJobs};
 use obsr_db::build::meta::{BuildMeta, BuildMetaContents, BuildMetaRepository, PgBuildMeta};
 use obsr_db::build::prpa_state::{
     PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaState, PrpaStateRepository, PrpaStateUpdate,
@@ -130,6 +131,22 @@ async fn scheduler_state_fences_old_epochs_and_preserves_unchanged_rows() {
 
     let mut tx = pool.begin().await.expect("begin a stale scheduler write");
     assert!(matches!(
+        old_epoch.fence(&mut tx).await,
+        Err(BuildError::Fenced)
+    ));
+    assert!(matches!(
+        PgPrpaState
+            .mark_dirty(&mut tx, &old_epoch, std::slice::from_ref(&target))
+            .await,
+        Err(BuildError::Fenced)
+    ));
+    assert!(matches!(
+        PgBuildJobs
+            .refresh_dispatch_scores(&mut tx, &old_epoch, &[])
+            .await,
+        Err(BuildError::Fenced)
+    ));
+    assert!(matches!(
         PgPrpaState
             .store_if_changed(&mut tx, &old_epoch, &target, &update)
             .await,
@@ -159,6 +176,16 @@ async fn scheduler_state_fences_old_epochs_and_preserves_unchanged_rows() {
     };
     assert!(matches!(
         PgPrpaState
+            .mark_dirty(
+                &mut tx,
+                &current_epoch,
+                &[target.clone(), other_target.clone()]
+            )
+            .await,
+        Err(BuildError::Fenced)
+    ));
+    assert!(matches!(
+        PgPrpaState
             .store_if_changed(&mut tx, &current_epoch, &other_target, &update)
             .await,
         Err(BuildError::Fenced)
@@ -166,6 +193,36 @@ async fn scheduler_state_fences_old_epochs_and_preserves_unchanged_rows() {
     tx.rollback()
         .await
         .expect("roll back wrong architecture write");
+
+    let missing = Target {
+        repository_id: target.repository_id + 1,
+        arch: target.arch.clone(),
+    };
+    let mut tx = pool.begin().await.expect("begin dirty notification");
+    let targets = [missing, target.clone(), target.clone()];
+    for expected in [1, 0] {
+        assert_eq!(
+            PgPrpaState
+                .mark_dirty(&mut tx, &current_epoch, &targets)
+                .await
+                .expect("mark dirty"),
+            expected
+        );
+    }
+    assert!(
+        PgPrpaState
+            .load(&mut tx, &targets[0])
+            .await
+            .expect("read missing target")
+            .is_none()
+    );
+    tx.commit().await.expect("persist dirty flag");
+    let dirty = load_state(pool, &target).await;
+    assert!(dirty.updated_at > initial.updated_at);
+    let mut expected = initial;
+    expected.content.dirty = true;
+    expected.updated_at = dirty.updated_at;
+    assert_eq!(dirty, expected);
 
     update
         .packstatus
