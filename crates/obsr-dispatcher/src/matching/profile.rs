@@ -1,0 +1,86 @@
+use std::collections::HashSet;
+
+use obsr_db::build::workers::{WorkerHardware, WorkerHello, WorkerLinux};
+use obsr_model::types::Arch;
+use obsr_proto::worker::v1::Hello;
+
+/// Validates a worker's hello and converts its durable matching capabilities.
+///
+/// The native architecture is first if advertised, followed by the remaining
+/// advertised architectures in order, without duplicates.
+#[must_use]
+pub fn profile(hello: &Hello) -> Option<WorkerHello> {
+    if !valid_worker_id(&hello.worker_id)
+        || hello.buildarch.is_empty()
+        || hello.slots == 0
+        || hello.protocol_revision == 0
+    {
+        return None;
+    }
+    let host_arch: Arch = hello.hostarch.parse().ok()?;
+    let mut build_arches = Vec::new();
+    let mut seen = HashSet::new();
+    for value in &hello.buildarch {
+        if seen.insert(value.as_str()) {
+            build_arches.push(value.parse().ok()?);
+        }
+    }
+    if let Some(native) = build_arches.iter().position(|arch| arch == &host_arch) {
+        build_arches[..=native].rotate_right(1);
+    }
+    // The worker has already accounted for nativeonly when advertising its
+    // build arches; a non-host arch can still run without a personality helper.
+    Some(WorkerHello {
+        worker_id: hello.worker_id.clone(),
+        pool: hello.pool.clone(),
+        host_arch,
+        build_arches,
+        hardware: hello.hardware.as_ref().map(|hardware| WorkerHardware {
+            cpu_flags: hardware.cpu_flags.clone(),
+            processors: hardware.processors,
+            jobs: hardware.jobs,
+            memory: hardware.memory,
+            swap: hardware.swap,
+            disk: hardware.disk,
+            nativeonly: hardware.nativeonly,
+        }),
+        sandbox: hello.sandbox.clone(),
+        host_labels: hello.hostlabels.clone(),
+        linux: hello.linux.as_ref().map(|linux| WorkerLinux {
+            version: linux.version.clone(),
+            flavor: linux.flavor.clone(),
+        }),
+        worker_version: hello.worker_version.clone(),
+        protocol_revision: hello.protocol_revision,
+        slots: hello.slots,
+    })
+}
+
+fn valid_worker_id(id: &str) -> bool {
+    // Same byte-level grammar as the workers_id_check PostgreSQL constraint.
+    let mut bytes = id.bytes();
+    id.len() <= 128
+        && bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"._:/-".contains(&byte))
+}
+
+#[derive(Debug)]
+pub(super) struct WorkerProfile<'worker> {
+    pub labels: &'worker [String],
+    pub sandbox: &'worker str,
+    pub linux: Option<&'worker WorkerLinux>,
+    pub hardware: Option<&'worker WorkerHardware>,
+}
+
+impl<'worker> From<&'worker WorkerHello> for WorkerProfile<'worker> {
+    fn from(worker: &'worker WorkerHello) -> Self {
+        Self {
+            labels: &worker.host_labels,
+            sandbox: &worker.sandbox,
+            linux: worker.linux.as_ref(),
+            hardware: worker.hardware.as_ref(),
+        }
+    }
+}
