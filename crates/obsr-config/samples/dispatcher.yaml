@@ -21,4 +21,15 @@ dispatcher:
   listen: "0.0.0.0:8443"
   keepalive_interval: "30s"
   max_connection_age: "45m"
-  heartbeat_ttl: "45s"
+  heartbeat_ttl: "45s" # Workers send a heartbeat every third of this duration.
+  lease_duration: "300s"
+  capability:
+    signing_kid: dispatcher-2026-12
+    signing_key_file: /run/secrets/obsr/capability/signing-key.pem
+    verification_keys:
+      - kid: dispatcher-2026-12
+        public_key_file: /etc/obsr/capability/dispatcher-2026-12.pub.pem
+  # tls:
+  #   cert_file: /etc/obsr/tls/tls.crt
+  #   key_file: /etc/obsr/tls/tls.key
+  #   client_ca_file: /etc/obsr/tls/ca.crt # Set to require client certificates (mTLS).

@@ -10,7 +10,7 @@
           "type": "string"
         },
         "public_key_file": {
-          "description": "Ed25519 SubjectPublicKeyInfo PEM file read by the storage service.",
+          "description": "Ed25519 SubjectPublicKeyInfo PEM file read by the verifier.",
           "type": "string"
         }
       },

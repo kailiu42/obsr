@@ -11,7 +11,7 @@ mod redis;
 mod service_auth;
 
 pub use crate::duration::Duration;
-pub use capability::CapabilityPublicKeyConfig;
+pub use capability::{CapabilityIssuerConfig, CapabilityPublicKeyConfig};
 pub use database::{DatabaseConfig, DatabaseSslMode};
 pub use log::{LogConfig, LogFormat};
 pub use oidc::{

@@ -2,6 +2,7 @@ use std::{
     io::Write,
     net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
+    path::Path,
     time::Duration,
 };
 
@@ -44,7 +45,16 @@ const WEB_CLIENT: &str = concat!(
     "    client_secret_file: /run/secrets/obsr/test-client-secret\n",
 );
 
-const DISPATCHER: &str = "  roles_claim: roles\ndispatcher:\n  listen: 0.0.0.0:9101\n";
+const DISPATCHER: &str = "  roles_claim: roles
+dispatcher:
+  listen: 0.0.0.0:9101
+  capability:
+    signing_kid: dispatcher-current
+    signing_key_file: /run/secrets/obsr/signing-key.pem
+    verification_keys:
+      - kid: dispatcher-current
+        public_key_file: /etc/obsr/capability/current.pub.pem
+";
 
 const SINGLE: &str = "\
 public:
@@ -84,6 +94,13 @@ fn check_yaml(component: Component, yaml: &str) -> Result<(), ConfigError> {
     let (_file, mut options) = write_config(yaml);
     options.secret_files = SecretFiles::PathOnly;
     check(component, &options)
+}
+
+fn dispatcher_signing_key_env() -> (String, String) {
+    (
+        "OBSR__DISPATCHER__CAPABILITY__SIGNING_KEY".into(),
+        "test-signing-key".into(),
+    )
 }
 
 fn assert_failure(result: Result<(), ConfigError>, path: &str) -> ConfigError {
@@ -218,7 +235,8 @@ fn dispatcher_auth_uses_the_same_issuer_rules_but_its_own_role_settings() {
         "oidc.issuer",
     );
 
-    let (_file, options) = write_config(&format!("{DATABASE}{REDIS}{OIDC}{DISPATCHER}"));
+    let (_file, mut options) = write_config(&format!("{DATABASE}{REDIS}{OIDC}{DISPATCHER}"));
+    options.env = EnvSource::Vars(vec![dispatcher_signing_key_env()]);
     let config = load::<DispatcherConfig>(&options).expect("load dispatcher configuration");
     assert_eq!(config.oidc.worker_role, "obsr-worker");
     assert!(config.oidc.ca_file.is_none());
@@ -234,12 +252,148 @@ fn dispatcher_auth_uses_the_same_issuer_rules_but_its_own_role_settings() {
         config.dispatcher.heartbeat_ttl.as_std(),
         Duration::from_secs(45)
     );
+    assert_eq!(
+        config.dispatcher.heartbeat_interval(),
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        config.dispatcher.lease_duration.as_std(),
+        Duration::from_secs(300)
+    );
+    assert!(config.dispatcher.tls.is_none());
 
     let with_api_claims = format!("{DATABASE}{REDIS}{OIDC}  claims: {{}}\n{DISPATCHER}");
     assert_failure(
         check_yaml(Component::Dispatcher, &with_api_claims),
         "oidc.claims",
     );
+}
+
+#[test]
+fn dispatcher_loads_tls_and_derives_the_heartbeat_interval_from_the_configured_ttl() {
+    let tls = "  heartbeat_ttl: 3s 3ms
+  tls:
+    cert_file: /etc/obsr/tls/server.crt
+    key_file: /etc/obsr/tls/server.key
+    client_ca_file: /etc/obsr/tls/client-ca.crt
+";
+    let (_file, mut options) = write_config(&format!("{DATABASE}{REDIS}{OIDC}{DISPATCHER}{tls}"));
+    options.env = EnvSource::Vars(vec![dispatcher_signing_key_env()]);
+    let settings = load::<DispatcherConfig>(&options)
+        .expect("load the dispatcher with TLS")
+        .dispatcher;
+    assert_eq!(settings.heartbeat_interval(), Duration::from_millis(1001));
+    let tls = settings.tls.expect("configured TLS");
+    assert_eq!(
+        tls.cert_file.as_path(),
+        Path::new("/etc/obsr/tls/server.crt")
+    );
+    assert_eq!(
+        tls.key_file.as_path(),
+        Path::new("/etc/obsr/tls/server.key")
+    );
+    assert_eq!(
+        tls.client_ca_file.as_deref(),
+        Some(Path::new("/etc/obsr/tls/client-ca.crt"))
+    );
+}
+
+#[test]
+fn dispatcher_requires_its_signing_kid_in_a_valid_verification_key_set() {
+    let signing_kid_path = "dispatcher.capability.signing_kid";
+    for (dispatcher, path, reason) in [
+        (
+            DISPATCHER.replacen("signing_kid: dispatcher-current", "signing_kid: missing", 1),
+            signing_kid_path,
+            "must appear in verification_keys",
+        ),
+        (
+            DISPATCHER.replacen(
+                "signing_kid: dispatcher-current",
+                "signing_kid: invalid.kid",
+                1,
+            ),
+            signing_kid_path,
+            "must match [A-Za-z0-9_-]{1,64}",
+        ),
+        (
+            format!(
+                "{DISPATCHER}      - kid: dispatcher-current\n        public_key_file: /etc/obsr/capability/second.pub.pem\n"
+            ),
+            "dispatcher.capability.verification_keys[1].kid",
+            "must be unique",
+        ),
+        (
+            DISPATCHER.replace("/etc/obsr/capability/current.pub.pem", "''"),
+            "dispatcher.capability.verification_keys[0].public_key_file",
+            "must not be empty",
+        ),
+    ] {
+        let yaml = format!("{DATABASE}{REDIS}{OIDC}{dispatcher}");
+        let error = check_yaml(Component::Dispatcher, &yaml)
+            .expect_err("invalid dispatcher capability must be rejected");
+        assert!(
+            error
+                .issues()
+                .iter()
+                .any(|issue| issue.path() == path && issue.reason() == reason),
+            "expected {path}: {reason}, got: {error}"
+        );
+    }
+}
+
+#[test]
+fn dispatcher_rejects_incomplete_tls_and_empty_tls_paths() {
+    let prefix = format!("{DATABASE}{REDIS}{OIDC}{DISPATCHER}  tls:\n");
+    let cert_only = format!("{prefix}    cert_file: /etc/obsr/tls/server.crt\n");
+    let error = check_yaml(Component::Dispatcher, &cert_only)
+        .expect_err("a TLS certificate requires a matching private key");
+    assert_eq!(error.issues()[0].path(), "dispatcher.tls");
+
+    for (cert, key, ca, field) in [
+        ("''", "/tls/server.key", "/tls/client-ca.crt", "cert_file"),
+        ("/tls/server.crt", "''", "/tls/client-ca.crt", "key_file"),
+        ("/tls/server.crt", "/tls/server.key", "''", "client_ca_file"),
+    ] {
+        let yaml = format!(
+            "{prefix}    cert_file: {cert}\n    key_file: {key}\n    client_ca_file: {ca}\n"
+        );
+        let error =
+            check_yaml(Component::Dispatcher, &yaml).expect_err("TLS file paths must be nonempty");
+        assert_eq!(error.issues()[0].path(), format!("dispatcher.tls.{field}"));
+    }
+}
+
+#[test]
+fn dispatcher_enforces_inclusive_lease_and_heartbeat_bounds() {
+    let prefix = format!("{DATABASE}{REDIS}{OIDC}{DISPATCHER}");
+    for input in ["90s", "23h"] {
+        check_yaml(
+            Component::Dispatcher,
+            &format!("{prefix}  lease_duration: {input}\n"),
+        )
+        .unwrap_or_else(|err| panic!("lease {input} is at an inclusive bound: {err}"));
+    }
+    check_yaml(
+        Component::Dispatcher,
+        &format!("{prefix}  heartbeat_ttl: 3s\n"),
+    )
+    .expect("the minimum heartbeat TTL is allowed");
+
+    for (field, input, path) in [
+        ("lease_duration", "89s", "dispatcher.lease_duration"),
+        ("lease_duration", "23h 1s", "dispatcher.lease_duration"),
+        ("heartbeat_ttl", "2s", "dispatcher.heartbeat_ttl"),
+        (
+            "heartbeat_ttl",
+            "18446744073709551615s",
+            "dispatcher.lease_duration",
+        ),
+    ] {
+        let yaml = format!("{prefix}  {field}: {input}\n");
+        let error = check_yaml(Component::Dispatcher, &yaml).expect_err("duration is out of range");
+        assert_eq!(error.issues()[0].path(), path, "{field}: {input}");
+    }
 }
 
 #[test]
@@ -400,13 +554,13 @@ fn both_oidc_roles_accept_a_ca_path_and_default_the_introspection_cache_ttl() {
     let dir = tempdir().expect("temporary directory for the unmounted CA path");
     let ca_file = dir.path().join("idp-ca.pem");
     let oidc = format!("{OIDC}  ca_file: '{}'\n{INTROSPECTION}", ca_file.display());
-    let secret = EnvSource::Vars(vec![(
+    let secret = (
         "OBSR__OIDC__INTROSPECTION__CLIENT_SECRET".into(),
         "test-secret".into(),
-    )]);
+    );
 
     let (_api_file, mut api_options) = write_config(&format!("{DATABASE}{REDIS}{SINGLE}{oidc}"));
-    api_options.env = secret.clone();
+    api_options.env = EnvSource::Vars(vec![secret.clone()]);
     let api = load::<ApiConfig>(&api_options).expect("load API with introspection configured");
     assert_eq!(api.oidc.ca_file.as_deref(), Some(ca_file.as_path()));
     let introspection = api.oidc.introspection.expect("configured introspection");
@@ -414,7 +568,7 @@ fn both_oidc_roles_accept_a_ca_path_and_default_the_introspection_cache_ttl() {
 
     let (_dispatcher_file, mut dispatcher_options) =
         write_config(&format!("{DATABASE}{REDIS}{oidc}{DISPATCHER}"));
-    dispatcher_options.env = secret;
+    dispatcher_options.env = EnvSource::Vars(vec![secret, dispatcher_signing_key_env()]);
     let dispatcher = load::<DispatcherConfig>(&dispatcher_options)
         .expect("load dispatcher with introspection configured");
     assert_eq!(dispatcher.oidc.ca_file.as_deref(), Some(ca_file.as_path()));

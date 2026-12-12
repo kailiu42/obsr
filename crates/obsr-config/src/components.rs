@@ -10,7 +10,7 @@ mod storage;
 
 pub use admin::AdminConfig;
 pub use api::{ApiConfig, ApiSettings, RateLimitConfig, RateLimitQuota};
-pub use dispatcher::{DispatcherConfig, DispatcherSettings};
+pub use dispatcher::{DispatcherConfig, DispatcherSettings, DispatcherTlsConfig};
 pub use publisher::{PublisherConfig, PublisherSettings};
 pub use scheduler::{SchedulerConfig, SchedulerSettings};
 pub use signer::{KeyBackend, SignerConfig, SignerSettings};
