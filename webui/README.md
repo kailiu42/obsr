@@ -42,6 +42,8 @@ pnpm test:e2e
 
 Vitest uses MSW. Playwright starts a production preview on port 4173 with
 `security-headers.json` and intercepts API calls; neither requires an IdP.
+Playwright emulates `prefers-reduced-motion: reduce` so axe scans settled styles.
+For animation tests, override it with `test.use({ reducedMotion: "no-preference" })`.
 Run `pnpm licenses:notice` after building to generate the image notices.
 
 ## Serving

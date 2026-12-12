@@ -76,6 +76,9 @@ for (const [path, name, content] of [
     await expect(editor).toHaveAttribute("aria-readonly", "true");
     await page.getByRole("button", { name: "Edit" }).click();
     await expect(editor).toBeEditable();
+    await editor.hover();
+    await checkA11y(page);
+    await page.getByRole("button", { name: "Cancel" }).hover();
     await checkA11y(page);
   });
 }
