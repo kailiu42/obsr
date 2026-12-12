@@ -11,6 +11,8 @@ mod build_results;
 mod download;
 mod logs;
 pub mod source;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use backend::{Backend, BackendError, BackendErrorKind};
 pub use build_results::BuildResults;
