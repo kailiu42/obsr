@@ -3,6 +3,7 @@
 pub mod apk;
 pub mod arch;
 pub mod deb;
+mod ifs;
 mod text;
 
 use std::{collections::BTreeMap, fmt};

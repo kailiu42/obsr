@@ -341,23 +341,16 @@ impl State {
                 .get(2)
                 .expect("package pattern captures a name")
                 .as_bytes();
-            let prefix = package.get(1).is_none().then(|| {
-                self.info
-                    .name
-                    .as_ref()
-                    .map_or(b"unknown".as_slice(), |name| name.as_slice())
-            });
-            let length = suffix.len() + prefix.map_or(0, |main| main.len() + 1);
-            self.subpackage_bytes = self
-                .subpackage_bytes
-                .checked_sub(length)
-                .ok_or(SpecError::ResourceLimit)?;
-            let mut name = Vec::with_capacity(length);
-            if let Some(main) = prefix {
-                name.extend_from_slice(main);
-                name.push(b'-');
-            }
-            name.extend_from_slice(suffix);
+            let suffix = if package.get(1).is_some() {
+                Subpackage::Explicit(suffix)
+            } else {
+                Subpackage::Relative(suffix)
+            };
+            let name = subpackage_name(
+                self.info.name.as_ref().map(|name| name.as_slice()),
+                suffix,
+                &mut self.subpackage_bytes,
+            )?;
             self.info.subpacks.push(name.into());
             self.preamble = true;
         } else if is_section(trimmed) {
@@ -525,6 +518,31 @@ impl State {
         self.assets.finish(&mut self.info);
         self.info
     }
+}
+
+enum Subpackage<'a> {
+    Explicit(&'a [u8]),
+    Relative(&'a [u8]),
+}
+
+fn subpackage_name(
+    main: Option<&[u8]>,
+    suffix: Subpackage<'_>,
+    budget: &mut usize,
+) -> Result<Vec<u8>, SpecError> {
+    let (prefix, suffix) = match suffix {
+        Subpackage::Explicit(name) => (None, name),
+        Subpackage::Relative(suffix) => (Some(main.unwrap_or(b"unknown")), suffix),
+    };
+    let length = suffix.len() + prefix.map_or(0, |main| main.len() + 1);
+    *budget = budget.checked_sub(length).ok_or(SpecError::ResourceLimit)?;
+    let mut name = Vec::with_capacity(length);
+    if let Some(main) = prefix {
+        name.extend_from_slice(main);
+        name.push(b'-');
+    }
+    name.extend_from_slice(suffix);
+    Ok(name)
 }
 
 fn recipe_stem(name: &[u8]) -> Option<&[u8]> {

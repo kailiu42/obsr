@@ -20,6 +20,7 @@ use regex::bytes::{Captures, Regex, RegexBuilder};
 use self::cond::do_test;
 use super::{
     RecipeError, RecipeInfo, RemoteAsset,
+    ifs::IfStack,
     text::{Budget, check_size, regex, split, truthy},
 };
 use crate::{
@@ -264,7 +265,7 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
         pushback: VecDeque::new(),
         lines_left: MAX_LINES,
     };
-    let mut ifs: Vec<u32> = Vec::new();
+    let mut ifs = IfStack::default();
     let mut preamble = true;
     let mut case: Option<Case> = None;
     let mut active_loop: Option<Loop<'_>> = None;
@@ -342,18 +343,11 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
         line = &line[start..];
 
         if preamble && let Some(captures) = CONDITION.captures(line) {
-            if captures.get(1).is_some() {
-                let last = ifs
-                    .last_mut()
-                    .ok_or(RecipeError::Malformed("elif without if"))?;
-                *last += 1;
-                if *last != 1 {
-                    continue;
-                }
-                ifs.pop();
+            if captures.get(1).is_some() && !ifs.elif()? {
+                continue;
             }
             let args = shell.unquotesplit(group(&captures, 2))?;
-            ifs.push(u32::from(do_test(args)));
+            ifs.push(do_test(args));
             continue;
         }
         if !ifs.is_empty() {
@@ -362,12 +356,10 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
                 continue;
             }
             if ELSE.is_match(line) {
-                if let Some(last) = ifs.last_mut() {
-                    *last += 1;
-                }
+                ifs.otherwise();
                 continue;
             }
-            if ifs.iter().any(|&state| state != 1) {
+            if !ifs.is_active() {
                 continue;
             }
         }
