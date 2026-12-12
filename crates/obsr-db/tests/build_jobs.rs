@@ -1,5 +1,9 @@
 #![cfg(feature = "testing")]
 
+#[path = "common/build_dispatch_claims.rs"]
+mod build_dispatch_claims;
+#[path = "common/build_dispatch_fencing.rs"]
+mod build_dispatch_fencing;
 #[path = "common/build_job_transitions.rs"]
 mod build_job_transitions;
 #[path = "common/transitions.rs"]
@@ -14,7 +18,7 @@ use obsr_db::build::jobs::{
     FailureStage, JobAttempt, JobLease, MatchCursor, NewBuildJob, PgBuildJobQueue, PgBuildJobs,
     ResultFile,
 };
-use obsr_db::build::{BuildError, SchedulerEpoch, Target};
+use obsr_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, Target};
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::leader::{LeaderElector, Leadership};
 use obsr_db::lease::Claim;
@@ -395,7 +399,6 @@ async fn commit_fences_expiry_attempt_and_handover_and_deduplicates_the_result()
     tx.rollback().await.expect("end rejected expiry operations");
     assert_eq!(
         fixture
-            .queue
             .requeue_expired(1)
             .await
             .expect("recover expired attempt"),
@@ -436,7 +439,7 @@ async fn commit_fences_expiry_attempt_and_handover_and_deduplicates_the_result()
         .renew(&mut tx, third, Duration::from_secs(60))
         .await
         .expect("renew new lease without replacing its generation");
-    assert!(renewed > handed_over.lease_expires_at);
+    assert!(renewed.lease_expires_at > handed_over.lease_expires_at);
     assert!(matches!(
         PgBuildJobs
             .commit_result(&mut tx, second, &BuildOutcome::Succeeded, &[])
@@ -709,7 +712,6 @@ async fn expired_leases_requeue_unless_cancelled() {
     }
     assert_eq!(
         fixture
-            .queue
             .requeue_expired(2)
             .await
             .expect("recover expired leases"),
@@ -906,7 +908,15 @@ async fn a_bad_host_result_can_retry_without_losing_idempotency_or_the_fence() {
             .expect("retry badhost logs"),
         CommitStatus::AlreadyCommitted
     );
-    let replacement = fixture.claim_one().await.item.lease;
+    let replacement = fixture
+        .queue
+        .claim(&selector("replacement"), 1, LEASE, "another-worker")
+        .await
+        .expect("retry on a different host")
+        .pop()
+        .expect("retry available")
+        .item
+        .lease;
     assert_eq!(replacement.job.id, id);
     assert_ne!(replacement.job.attempt, lease.job.attempt);
     assert!(matches!(
@@ -971,6 +981,22 @@ impl Fixture {
             leader,
             queue,
         }
+    }
+
+    async fn requeue_expired(&self, limit: u32) -> Result<u64, BuildError> {
+        let leader = LeaderElector::new(self.test.db())
+            .acquire(ReaperEpoch::ELECTION_NAME, "jobs-test")
+            .await
+            .expect("elect reaper")
+            .expect("become reaper");
+        self.queue
+            .requeue_expired(
+                &ReaperEpoch {
+                    epoch: leader.epoch(),
+                },
+                limit,
+            )
+            .await
     }
 
     async fn begin(&self) -> PgTransaction<'_> {

@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH locked AS MATERIALIZED (\n                   SELECT id, lease_expires_at, cancel_mode FROM build_jobs\n                   WHERE id = $1 AND attempt = $2 AND lease_id = $3\n                       AND state IN ('dispatched', 'building') FOR UPDATE\n               ), extended AS (\n                   UPDATE build_jobs j SET lease_expires_at = greatest(l.lease_expires_at,\n                       clock_timestamp() + $4::bigint * interval '1 microsecond'),\n                       updated_at = clock_timestamp()\n                   FROM locked l WHERE j.id = l.id AND l.cancel_mode IS NULL\n                       AND l.lease_expires_at > clock_timestamp()\n                   RETURNING j.lease_expires_at\n               )\n               SELECT lease_expires_at AS \"lease_expires_at!\", NULL::text AS \"cancel_mode?\"\n               FROM extended UNION ALL\n               SELECT lease_expires_at, cancel_mode FROM locked\n               WHERE cancel_mode IS NOT NULL AND lease_expires_at > clock_timestamp()",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "lease_expires_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "cancel_mode?",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "566abdf9cd3f873b92a6522f28f056a95bb0bac20780fcf1316257bfee59a26d"
+}

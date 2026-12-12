@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "WITH picked AS (\n               SELECT id FROM build_jobs WHERE arch = $1 AND state = 'scheduled'\n                   AND ($6::bigint[] IS NULL OR id = ANY($6))\n               ORDER BY dispatch_score DESC, id LIMIT $2 FOR UPDATE SKIP LOCKED\n           ), assigned AS (\n               UPDATE build_jobs j SET state = 'dispatched', attempt = attempt + 1,\n                   lease_id = nextval('build_job_lease_seq'),\n                   lease_expires_at = clock_timestamp() + $3::bigint * interval '1 microsecond',\n                   worker_id = $4, session_id = $5, host_arch = $7,\n                   dispatched_at = clock_timestamp(), started_at = NULL, finished_at = NULL,\n                   manifest = NULL, manifest_digest = NULL, committed_lease_id = NULL, committed_at = NULL,\n                   updated_at = clock_timestamp()\n               FROM picked WHERE j.id = picked.id\n               RETURNING j.id, j.attempt, j.lease_id, j.lease_expires_at, j.job_name, j.buildinfo, j.dispatch_score\n           )\n           SELECT id, attempt, lease_id AS \"lease_id!\", lease_expires_at AS \"lease_expires_at!\",\n               job_name, buildinfo FROM assigned ORDER BY dispatch_score DESC, id",
+  "query": "WITH picked AS (\n               SELECT id FROM build_jobs WHERE arch = $1 AND state = 'scheduled'\n                   AND attempt < max_attempts\n                   AND ((badhosts ->> $4::text)::timestamptz > clock_timestamp()) IS NOT TRUE\n                   AND ($6::bigint[] IS NULL OR id = ANY($6))\n               ORDER BY dispatch_score DESC, id LIMIT $2 FOR UPDATE SKIP LOCKED\n           ), assigned AS (\n               UPDATE build_jobs j SET state = 'dispatched', attempt = attempt + 1,\n                   lease_id = nextval('build_job_lease_seq'),\n                   lease_expires_at = clock_timestamp() + $3::bigint * interval '1 microsecond',\n                   worker_id = $4, session_id = $5, host_arch = $7,\n                   dispatched_at = clock_timestamp(), started_at = NULL, finished_at = NULL,\n                   manifest = NULL, manifest_digest = NULL, committed_lease_id = NULL, committed_at = NULL,\n                   updated_at = clock_timestamp()\n               FROM picked WHERE j.id = picked.id\n               RETURNING j.id, j.attempt, j.lease_id, j.lease_expires_at, j.job_name, j.buildinfo, j.dispatch_score\n           )\n           SELECT id, attempt, lease_id AS \"lease_id!\", lease_expires_at AS \"lease_expires_at!\",\n               job_name, buildinfo FROM assigned ORDER BY dispatch_score DESC, id",
   "describe": {
     "columns": [
       {
@@ -90,5 +90,5 @@
       false
     ]
   },
-  "hash": "377e579a2584c87cb3cbcfbec225270e49bef6e69b5833028220d42949c01adb"
+  "hash": "1891072a665ad4ad6792baa5191ea4a0b8bc2267bbfac31bf0c831d301528ded"
 }

@@ -121,7 +121,7 @@ async fn expiry_fences_and_retries_only_until_the_attempt_limit() {
         Err(TaskError::LeaseLost(_))
     ));
     assert_eq!(
-        DispatchQueue::requeue_expired(&queue, 1)
+        DispatchQueue::requeue_expired(&queue, &(), 1)
             .await
             .expect("reap expired"),
         1

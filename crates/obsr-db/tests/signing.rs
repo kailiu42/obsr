@@ -387,7 +387,13 @@ async fn reaper_backs_off_then_finishes_an_exhausted_signing_job() {
         .await
         .expect("renew live attempt");
     assert!(renewed > first.lease_expires_at);
-    assert_eq!(queue.requeue_expired(1).await.expect("skip live leases"), 0);
+    assert_eq!(
+        queue
+            .requeue_expired(&(), 1)
+            .await
+            .expect("skip live leases"),
+        0
+    );
 
     expire_sign_task_lease(pool, first.id)
         .await
@@ -407,7 +413,7 @@ async fn reaper_backs_off_then_finishes_an_exhausted_signing_job() {
         .await
         .expect("lock signing job");
     assert_eq!(
-        timeout(DEADLINE, queue.requeue_expired(1))
+        timeout(DEADLINE, queue.requeue_expired(&(), 1))
             .await
             .expect("reaper must skip locked job without taking its task lock")
             .expect("run concurrent reaper"),
@@ -415,7 +421,10 @@ async fn reaper_backs_off_then_finishes_an_exhausted_signing_job() {
     );
     lock.rollback().await.expect("unlock signing job");
     assert_eq!(
-        queue.requeue_expired(1).await.expect("retry expired task"),
+        queue
+            .requeue_expired(&(), 1)
+            .await
+            .expect("retry expired task"),
         1
     );
     let stored = settled(pool, first.id).await;
@@ -459,7 +468,7 @@ async fn reaper_backs_off_then_finishes_an_exhausted_signing_job() {
         .expect("subscribe to dispatch");
     assert_eq!(
         queue
-            .requeue_expired(2)
+            .requeue_expired(&(), 2)
             .await
             .expect("settle expired batch"),
         2
@@ -655,7 +664,7 @@ async fn signing_repository_obeys_the_transition_matrix() {
     trace.expect(&[]).await;
     assert_eq!(
         queue
-            .requeue_expired(CASES)
+            .requeue_expired(&(), CASES)
             .await
             .expect("skip live, pending, and terminal tasks"),
         0,
@@ -686,7 +695,7 @@ async fn signing_repository_obeys_the_transition_matrix() {
     trace.expect(&[]).await;
     assert_eq!(
         queue
-            .requeue_expired(CASES)
+            .requeue_expired(&(), CASES)
             .await
             .expect("reap expired tasks"),
         2
@@ -720,7 +729,7 @@ async fn signing_repository_obeys_the_transition_matrix() {
         .expect("expire final signing attempt");
     assert_eq!(
         queue
-            .requeue_expired(CASES)
+            .requeue_expired(&(), CASES)
             .await
             .expect("reap final attempt"),
         1

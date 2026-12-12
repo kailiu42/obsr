@@ -241,6 +241,8 @@ impl PgSignTaskQueue {
 impl DispatchQueue for PgSignTaskQueue {
     type Item = SignTask;
     type Selector = i64;
+    type Renewal = OffsetDateTime;
+    type ReapFence = ();
     type Error = SignTaskError;
 
     async fn claim(
@@ -324,7 +326,7 @@ impl DispatchQueue for PgSignTaskQueue {
         .ok_or_else(|| lost(claim))
     }
 
-    async fn requeue_expired(&self, limit: u32) -> Result<u64, SignTaskError> {
+    async fn requeue_expired(&self, _: &(), limit: u32) -> Result<u64, SignTaskError> {
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query!(
             r#"

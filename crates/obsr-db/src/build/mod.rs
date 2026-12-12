@@ -57,10 +57,34 @@ impl SchedulerEpoch {
         }
         leader::fence(tx, &Self::election_name(arch), self.epoch)
             .await
-            .map_err(|error| match error {
-                FenceError::Fenced => BuildError::Fenced,
-                FenceError::Database(error) => BuildError::Database(error),
-            })
+            .map_err(BuildError::from)
+    }
+}
+
+/// Global dispatcher leadership generation for recovering expired builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReaperEpoch {
+    /// Epoch obtained from the leader elector.
+    pub epoch: i64,
+}
+
+impl ReaperEpoch {
+    /// Election shared by all dispatcher replicas.
+    pub const ELECTION_NAME: &'static str = "dispatcher:reaper";
+
+    async fn fence(&self, tx: &mut PgTransaction<'_>) -> Result<(), BuildError> {
+        leader::fence(tx, Self::ELECTION_NAME, self.epoch)
+            .await
+            .map_err(BuildError::from)
+    }
+}
+
+impl From<FenceError> for BuildError {
+    fn from(error: FenceError) -> Self {
+        match error {
+            FenceError::Fenced => Self::Fenced,
+            FenceError::Database(error) => Self::Database(error),
+        }
     }
 }
 
@@ -71,7 +95,7 @@ pub enum BuildError {
     /// PostgreSQL could not perform the operation.
     #[error(transparent)]
     Database(#[from] sqlx::Error),
-    /// The scheduler epoch or worker lease no longer authorizes the operation.
+    /// The leader epoch or worker lease no longer authorizes the operation.
     #[error("build write fenced")]
     Fenced,
     /// The requested state transition is not allowed.

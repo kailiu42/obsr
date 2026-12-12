@@ -1,0 +1,79 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH expired AS MATERIALIZED (\n                   SELECT id, lease_expires_at FROM build_jobs\n                   WHERE state IN ('dispatched', 'building')\n                       AND lease_expires_at <= clock_timestamp()\n                       AND ($1::bigint IS NOT NULL OR (id, attempt, lease_id) IN (\n                           SELECT * FROM unnest($2::bigint[], $3::integer[], $4::bigint[])\n                       ))\n                   ORDER BY lease_expires_at, id LIMIT $1 FOR UPDATE SKIP LOCKED\n               )\n               UPDATE build_jobs j SET lease_id = NULL, lease_expires_at = NULL, session_id = NULL,\n                   state = CASE WHEN cancel_requested_at IS NULL THEN 'scheduled' ELSE 'cancelled' END,\n                   finished_at = CASE WHEN cancel_requested_at IS NOT NULL THEN clock_timestamp() END,\n                   updated_at = clock_timestamp()\n               FROM expired WHERE j.id = expired.id AND expired.lease_expires_at <= clock_timestamp()\n               RETURNING j.id, j.attempt, j.arch, j.state, j.max_attempts",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "arch"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "max_attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "max_attempts"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8Array",
+        "Int4Array",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "2d9cbe6e527997949960027e5715889802eeccb7a0b1328390af9e3c7a909719"
+}

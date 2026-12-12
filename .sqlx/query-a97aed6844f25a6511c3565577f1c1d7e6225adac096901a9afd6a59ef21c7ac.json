@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT attempt, state, repository_id, arch, package_name, repo_shard_id,\n                    committed_lease_id\n             FROM build_jobs WHERE id = $1",
+  "query": "SELECT attempt, state, repository_id, arch, package_name, repo_shard_id,\n                    committed_lease_id, cancel_mode\n             FROM build_jobs WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -79,6 +79,17 @@
             "name": "committed_lease_id"
           }
         }
+      },
+      {
+        "ordinal": 7,
+        "name": "cancel_mode",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "cancel_mode"
+          }
+        }
       }
     ],
     "parameters": {
@@ -93,8 +104,9 @@
       false,
       false,
       false,
+      true,
       true
     ]
   },
-  "hash": "f45d230ec7691554da2b372ed9a12edd0f6475e61a1c485eaf0de24f72fcf803"
+  "hash": "a97aed6844f25a6511c3565577f1c1d7e6225adac096901a9afd6a59ef21c7ac"
 }

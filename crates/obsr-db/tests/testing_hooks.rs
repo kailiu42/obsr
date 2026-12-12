@@ -5,7 +5,11 @@ use std::time::Duration;
 use obsr_db::advisory;
 use obsr_db::leader::{self, FenceError, LeaderElector};
 use obsr_db::publish::{PgPublishedRepos, PublishedRepoRepository};
-use obsr_db::testing::{TestDb, TransitionRecorder, terminate_advisory_lock_holder};
+use obsr_db::testing::{
+    TestDb, TransitionRecorder, expire_build_job_badhost, terminate_advisory_lock_holder,
+};
+use obsr_model::types::JobId;
+use sqlx::PgPool;
 use tokio::time::timeout;
 
 const DEADLINE: Duration = Duration::from_secs(8);
@@ -135,10 +139,56 @@ async fn termination_notifies_the_leader_and_its_successor_fences_the_old_epoch(
 }
 
 #[tokio::test]
-async fn recorder_retains_only_committed_state_changes_across_installations() {
+async fn badhost_expiry_only_backdates_the_named_worker() {
+    const WORKER: &str = "worker-{a,b}";
+
     let test = TestDb::start().await;
-    let db = test.db();
-    let repo = sqlx::query_scalar!(
+    let pool = test.db().pool();
+    let repo = seed_repository(pool).await;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id, job_name,
+                                 srcmd5, versrel, bcnt, buildinfo, epoch, badhosts)
+         SELECT r.id, 'x86_64', 'pkg', p.repo_shard_id, 'job', repeat('0', 32), '1-1', 1,
+                '<buildinfo/>', 1, jsonb_build_object(
+                    $2::text, 'infinity'::timestamptz, 'other', 'infinity'::timestamptz)
+         FROM repositories AS r JOIN projects AS p ON p.id = r.project_id
+         WHERE r.id = $1 RETURNING build_jobs.id",
+    )
+    .bind(repo)
+    .bind(WORKER)
+    .fetch_one(pool)
+    .await
+    .expect("seed a build job with two badhost penalties");
+    let job = JobId::new(id);
+
+    assert!(
+        !expire_build_job_badhost(pool, job, "unknown")
+            .await
+            .expect("ignore a worker without a penalty")
+    );
+    assert!(
+        expire_build_job_badhost(pool, job, WORKER)
+            .await
+            .expect("backdate the named worker's penalty")
+    );
+    let (expired, other, inserted): (bool, String, bool) = sqlx::query_as(
+        "SELECT (badhosts ->> $2::text)::timestamptz < clock_timestamp(),
+                badhosts ->> 'other', badhosts ? 'unknown'
+         FROM build_jobs WHERE id = $1",
+    )
+    .bind(id)
+    .bind(WORKER)
+    .fetch_one(pool)
+    .await
+    .expect("read stored badhost penalties");
+    assert!(expired, "the named worker's penalty must expire");
+    assert_eq!(other, "infinity", "the other worker's penalty must remain");
+    assert!(!inserted, "an unknown worker must not gain a penalty");
+    test.close().await;
+}
+
+async fn seed_repository(pool: &PgPool) -> i64 {
+    sqlx::query_scalar!(
         r#"WITH shards AS (
                INSERT INTO storage_shards (kind, name, internal_url, external_url)
                VALUES ('src', 'source', 'http://src.test', 'https://src.test'),
@@ -152,9 +202,16 @@ async fn recorder_retains_only_committed_state_changes_across_installations() {
            INSERT INTO repositories (project_id, name)
            SELECT id, 'standard' FROM project RETURNING id AS "id!""#,
     )
-    .fetch_one(db.pool())
+    .fetch_one(pool)
     .await
-    .expect("create a repository");
+    .expect("create a repository")
+}
+
+#[tokio::test]
+async fn recorder_retains_only_committed_state_changes_across_installations() {
+    let test = TestDb::start().await;
+    let db = test.db();
+    let repo = seed_repository(db.pool()).await;
     let original = TransitionRecorder::install(db)
         .await
         .expect("install the recorder");
