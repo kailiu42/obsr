@@ -146,7 +146,6 @@ headers = ["x-opensuse-errorcode"]
 [[steps]]
 kind = "http"
 name = "resolved-buildinfo"
-pending = { refs = ["OBSR-168"], reason = "Stored buildinfo includes extra subpack elements", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-buildinfo/standard/x86_64/resolved/_buildinfo" }
 expect = { status = 200 }
@@ -155,7 +154,6 @@ body = { kind = "xml", unordered = ["/buildinfo"] }
 [[steps]]
 kind = "http"
 name = "submitted-buildinfo"
-pending = { refs = ["OBSR-168"], reason = "Submitted buildinfo includes extra file and specfile elements", only = "diff", http = 200 }
 identity = "alice"
 # The submitted recipe endpoint reports subpack names; GET reports source
 # checksums and release data from the stored revision instead.
@@ -166,7 +164,6 @@ body = { kind = "xml", unordered = ["/buildinfo"] }
 [[steps]]
 kind = "http"
 name = "unresolvable-buildinfo"
-pending = { refs = ["OBSR-168"], reason = "Stored buildinfo includes an extra subpack element", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-buildinfo/standard/x86_64/unresolvable/_buildinfo" }
 expect = { status = 200 }
