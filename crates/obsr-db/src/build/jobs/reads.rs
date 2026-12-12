@@ -100,6 +100,28 @@ impl PgBuildJobQueue {
         })
         .collect()
     }
+
+    /// Checks whether the architecture has a scheduled job with attempts left.
+    ///
+    /// Unlike [`Self::claim_matching`], this unlocked snapshot counts rows
+    /// locked by another transaction (`FOR UPDATE`) and ignores worker-specific
+    /// badhost penalties and `_constraints`, even if no worker matches.
+    /// A `false` result applies only to this snapshot; later commits that
+    /// schedule jobs send dispatch notifications.
+    ///
+    /// # Errors
+    /// Returns an error if the query or decoding fails.
+    pub async fn has_claimable(&self, arch: &Arch) -> Result<bool, BuildError> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                   SELECT 1 FROM build_jobs
+                   WHERE arch = $1 AND state = 'scheduled' AND attempt < max_attempts
+               ) AS "claimable!""#,
+            arch.as_str(),
+        )
+        .fetch_one(self.db.pool())
+        .await?)
+    }
 }
 
 pub(super) async fn dispatch_inputs(
@@ -171,6 +193,29 @@ pub(super) async fn active_jobs(
             state: BuildJobState::parse(&row.state)?,
             dispatched_at: row.dispatched_at,
             started_at: row.started_at,
+        })
+    })
+    .collect()
+}
+
+pub(super) async fn active_leases_for_worker(
+    connection: &mut PgConnection,
+    worker_id: &str,
+) -> Result<Vec<JobLease>, BuildError> {
+    sqlx::query!(
+        r#"SELECT id, attempt, lease_id AS "lease_id!"
+           FROM build_jobs
+           WHERE worker_id = $1 AND state IN ('dispatched', 'building')
+           ORDER BY id"#,
+        worker_id,
+    )
+    .fetch_all(connection)
+    .await?
+    .into_iter()
+    .map(|row| {
+        Ok(JobLease {
+            job: from_db_attempt(row.id, row.attempt)?,
+            lease_id: from_db_lease(row.lease_id)?,
         })
     })
     .collect()

@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, attempt, lease_id AS \"lease_id!\"\n           FROM build_jobs\n           WHERE worker_id = $1 AND state IN ('dispatched', 'building')\n           ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "lease_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "lease_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "1e3ccf6e2f52a155208f3484dd08b969d9709614e2e68c6d9ab19bb4703d110a"
+}

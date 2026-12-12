@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                   SELECT 1 FROM build_jobs\n                   WHERE arch = $1 AND state = 'scheduled' AND attempt < max_attempts\n               ) AS \"claimable!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "claimable!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "35f1e20d8f468d8ed0222edbdfb9211b72cd9783a9cb92271f1ebe32e22439b1"
+}

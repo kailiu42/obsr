@@ -399,6 +399,21 @@ pub trait BuildJobRepository: Sync {
         connection: &mut PgConnection,
     ) -> impl Future<Output = Result<Vec<ActiveJob>, BuildError>> + Send;
 
+    /// Lists a worker's dispatched and building leases in job ID order.
+    /// Unknown workers have no leases.
+    ///
+    /// Use this unlocked snapshot only to prefilter resume requests. A lease
+    /// can change or expire after the read, so writes still require fencing
+    /// under lock, as in [`Self::hand_over`].
+    ///
+    /// # Errors
+    /// Returns an error if the query or decoding fails.
+    fn active_leases_for_worker(
+        &self,
+        connection: &mut PgConnection,
+        worker_id: &str,
+    ) -> impl Future<Output = Result<Vec<JobLease>, BuildError>> + Send;
+
     /// Locates a live log stream without locking the job. The attempt may
     /// change before the caller reads the stream; writes still require fencing.
     ///
@@ -610,6 +625,14 @@ impl BuildJobRepository for PgBuildJobs {
         connection: &mut PgConnection,
     ) -> Result<Vec<ActiveJob>, BuildError> {
         reads::active_jobs(connection).await
+    }
+
+    async fn active_leases_for_worker(
+        &self,
+        connection: &mut PgConnection,
+        worker_id: &str,
+    ) -> Result<Vec<JobLease>, BuildError> {
+        reads::active_leases_for_worker(connection, worker_id).await
     }
 
     async fn active_for_package(
