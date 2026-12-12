@@ -3,7 +3,7 @@
 use obsr_db::build::Target;
 use obsr_db::build::jobs::{BuildJobState, CancelMode, JobAttempt};
 use obsr_db::build::scheduling::{
-    list_scheduled_for_scoring, list_scheduling_targets, list_target_jobs,
+    database_time, list_scheduled_for_scoring, list_scheduling_targets, list_target_jobs,
     load_project_build_inputs, recent_builds,
 };
 use obsr_db::source::meta::{FlagSpec, RepositoryPathKind};
@@ -29,6 +29,27 @@ struct Fixture {
     ports: i64,
     host: i64,
     archived_repo: i64,
+}
+
+#[tokio::test]
+async fn database_time_reads_the_wall_clock_inside_a_transaction() {
+    let db = TestDb::start().await;
+    let mut tx = db.db().pool().begin().await.expect("begin transaction");
+    let before: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("read lower bound");
+    let now = database_time(&mut tx).await.expect("read scheduler time");
+    let after: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("read upper bound");
+    assert!(
+        (before..=after).contains(&now),
+        "{now} outside {before}..={after}"
+    );
+    tx.rollback().await.expect("close transaction");
+    db.close().await;
 }
 
 #[tokio::test]
