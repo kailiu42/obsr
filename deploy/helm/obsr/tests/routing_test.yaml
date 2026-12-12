@@ -154,6 +154,57 @@ tests:
               - name: check-srcstore-primary
                 port: 8080
 
+  - it: leaves storage private without an enabled publisher or explicit storage routes
+    values: [../ci/signer-values.yaml]
+    set:
+      api.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: routes only the public repository prefix to the default repostore shard
+    values: [../ci/storage-values.yaml]
+    set:
+      publisher.enabled: true
+    documentSelector:
+      path: metadata.name
+      value: check-download
+    asserts:
+      - equal:
+          path: spec.hostnames
+          value: [download.ci.example.test]
+      - equal:
+          path: spec.rules
+          value:
+            - backendRefs: [{name: check-repostore-main, port: 8080}]
+              matches: [{path: {type: PathPrefix, value: /repositories/}}]
+
+  - it: uses the configured download hostname and selected repository shard in Ingress
+    values: [../ci/storage-values.yaml, ../ci/ingress-generic-values.yaml]
+    set:
+      publisher.enabled: true
+      routing.hosts.download: packages.example.test
+      routing.routes.download.shard: archive
+      repostore.shards:
+        - {name: main, default: true, persistence: {size: 4Gi}}
+        - {name: archive, persistence: {size: 4Gi}}
+    documentSelector:
+      path: metadata.name
+      value: check-download
+    asserts:
+      - equal:
+          path: spec.rules[0].host
+          value: packages.example.test
+      - equal:
+          path: spec.rules[0].http.paths
+          value:
+            - path: /repositories/
+              pathType: Prefix
+              backend:
+                service:
+                  name: check-repostore-archive
+                  port: {number: 8080}
+
   - it: exposes an explicitly selected non-default shard through Ingress
     values: [../ci/storage-values.yaml, ../ci/ingress-generic-values.yaml]
     documentSelector:

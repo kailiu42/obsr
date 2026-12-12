@@ -5,6 +5,11 @@
 //! Content-addressed objects retain their content mtime. GC measures the
 //! grace period from the later of mtime and inode change time (ctime).
 //!
+//! On a repository volume, [`Volume`] owns the build and upload namespaces.
+//! Only [`PublishArea`] writes `published/`, and it accesses `build/` read-only.
+//! Repostore recovery and GC do not traverse `published/`; downloads use
+//! [`Volume::open_published`] without taking the publisher's locks.
+//!
 //! RFC-0001 §§4–6; OBSR-10.
 
 mod append;
@@ -13,6 +18,7 @@ mod error;
 mod gc;
 pub mod layout;
 mod path;
+mod published;
 mod read;
 mod snapshot;
 pub mod tree;
@@ -23,6 +29,10 @@ pub use append::AppendOutcome;
 pub use error::StoreError;
 pub use gc::{MIN_GC_GRACE, SweepStats};
 pub use path::VolumePath;
+pub use published::{
+    BuildReader, PrpDir, PrpLock, PublishArea, PublishedEntry, PublishedListEntry, SealedSnapshot,
+    SnapshotEntry, SnapshotName, StagedSnapshot,
+};
 pub use read::{ObjectReader, ObjectStream};
 pub use volume::{Volume, VolumeIdentity, VolumeOptions};
 pub use write::{ObjectInfo, ObjectWriter, WriteOutcome};

@@ -44,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJSON(needs.changes.result == 'success' && needs.changes.outputs.images || '["admin","backend","api","webui"]') }}
+        target: ${{ fromJSON(needs.changes.result == 'success' && needs.changes.outputs.images || '["admin","backend","publisher","api","webui"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -126,7 +126,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [admin, backend, api, webui]
+        target: [admin, backend, publisher, api, webui]
         native:
           - arch: amd64
             runner: ubuntu-24.04
@@ -200,10 +200,11 @@ jobs:
       - name: Validate indexes and publish tags
         shell: bash
         run: |
-          targets=(admin backend api webui)
+          targets=(admin backend publisher api webui)
           declare -A descriptions=(
             [admin]='OBSR administration and database migrations'
             [backend]='OBSR backend server'
+            [publisher]='OBSR signed rpm-md repository publisher'
             [api]='OBSR API server'
             [webui]='OBSR Web UI'
           )
@@ -282,6 +283,7 @@ jobs:
               case "$target" in
                 admin) flag="--set-string migrations.image.digest=$digest" ;;
                 backend) flag="--set-string srcstore.image.name=backend --set-string srcstore.image.digest=$digest" ;;
+                publisher) flag="--set-string publisher.image.digest=$digest" ;;
                 api) flag="--set-string api.image.digest=$digest" ;;
                 webui) flag="--set-string webui.image.digest=$digest" ;;
               esac

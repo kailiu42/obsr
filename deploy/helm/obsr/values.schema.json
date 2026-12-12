@@ -173,6 +173,16 @@
           "type": "object",
           "propertyNames": { "pattern": "^(uiApi|[a-z0-9]([a-z0-9-]*[a-z0-9])?)$", "maxLength": 63 },
           "not": { "required": ["uiApi", "ui-api"] },
+          "properties": {
+            "download": {
+              "$ref": "#/$defs/route",
+              "properties": {
+                "component": { "const": "repostore" },
+                "host": { "const": "download" },
+                "paths": { "const": ["/repositories/"] }
+              }
+            }
+          },
           "additionalProperties": { "$ref": "#/$defs/route" }
         }
       }
@@ -388,7 +398,27 @@
         }
       }
     },
-    "publisher": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
+    "publisher": {
+      "allOf": [{ "$ref": "#/$defs/componentBase" }],
+      "unevaluatedProperties": false,
+      "properties": {
+        "replicas": false,
+        "nodeSelector": false,
+        "tolerations": false,
+        "affinity": false,
+        "podAnnotations": false,
+        "config": {
+          "properties": {
+            "publisher": {
+              "type": "object",
+              "properties": {
+                "max_concurrency": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
+              }
+            }
+          }
+        }
+      }
+    },
     "worker": {
       "allOf": [{ "$ref": "#/$defs/componentBase" }],
       "unevaluatedProperties": false,
@@ -485,7 +515,7 @@
     },
     "componentKey": {
       "enum": ["api", "webui", "srcstore", "repostore", "scheduler", "dispatcher",
-               "signer", "publisher", "worker", "serviceRunner"]
+               "signer", "worker", "serviceRunner"]
     },
     "componentBase": {
       "type": "object",
@@ -600,7 +630,7 @@
     },
     "hostKey": { "enum": ["api", "build", "worker", "storage", "download"] },
     "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-    "appPort": { "$ref": "#/$defs/port", "not": { "const": 9464 } },
+    "appPort": { "$ref": "#/$defs/port", "not": { "enum": [9464, 9465] } },
     "parentRefs": {
       "type": "array",
       "minItems": 1,

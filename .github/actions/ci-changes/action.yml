@@ -32,7 +32,7 @@ runs:
       run: |
         set -euo pipefail
         gates='["helm","proto","kani","fuzz"]'
-        targets='["admin","backend","api","webui"]'
+        targets='["admin","backend","publisher","api","webui"]'
         plan=$(git diff --name-only --no-renames -z HEAD^1 HEAD -- | cargo xtask ci-changes \
           | jq -ces --argjson gates "$gates" --argjson targets "$targets" '
               def valid:

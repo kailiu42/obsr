@@ -6,7 +6,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::TryStream;
 use obsr_model::types::{
-    Attempt, FileName, JobId, Md5, MultibuildName, PackageName, ProjectName, Prpa, Sha256, SrcMd5,
+    Attempt, FileName, JobId, Md5, MultibuildName, PackageName, ProjectName, Prp, Prpa, Sha256,
+    SrcMd5,
 };
 use obsr_proto::dataplane::REPR_DIGEST;
 use reqwest::header;
@@ -20,8 +21,8 @@ use crate::routes::{self, RouteError};
 use crate::v1::{
     BuildMetaKind, ByteRange, CommitRequest, CommitResponse, ContentRange, ErrorBody,
     ExpandRequest, ExpandResponse, LogSelect, MAX_PACKAGE_JSON_BYTES, MAX_WIPE_PACKAGES,
-    PackageCommitRequest, PackageCommitResponse, RepositoryChange, RepositoryUploadOptions,
-    SourceTreeMtimes, WipeResponse, repr_digest_header,
+    PackageCommitRequest, PackageCommitResponse, PublishedListEntry, RepositoryChange,
+    RepositoryUploadOptions, SourceTreeMtimes, WipeResponse, repr_digest_header,
 };
 use crate::{
     BlobInfo, RoutingError, ServiceToken, ServiceTokenError, ShardDescription, ShardEndpoint,
@@ -30,6 +31,8 @@ use crate::{
 
 // Error documents, shard descriptions, and blob upload metadata have a smaller limit.
 const MAX_RESPONSE_JSON_BYTES: usize = 8 * 1024;
+// A single architecture directory can contain hundreds of thousands of RPMs.
+const MAX_PUBLISHED_LIST_BYTES: usize = 64 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A storage HTTP request failed before its expected success response.
@@ -60,6 +63,9 @@ pub enum ClientError {
     /// A metadata response exceeded its protocol limit.
     #[error("storage metadata response is too large")]
     MetadataTooLarge,
+    /// A directory was requested as a file or a file as a directory.
+    #[error("unexpected published path type")]
+    PublishedPathKind,
     /// A success response did not contain the expected v1 JSON document.
     #[error("invalid storage metadata response")]
     Metadata(#[source] serde_json::Error),
@@ -413,6 +419,92 @@ impl StorageClient {
         .await
     }
 
+    /// Lists the immediate children of a published directory, or the root for `&[]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the directory cannot be read or decoded.
+    pub async fn list_published(
+        &self,
+        prp: &Prp,
+        path: &[FileName],
+    ) -> Result<Vec<PublishedListEntry>, ClientError> {
+        let (_, response) = self
+            .send_read(
+                ReadTarget::Project(prp.project(), ShardKind::Repository),
+                Method::GET,
+                |base| routes::published_url(base, prp, path),
+                None,
+                None,
+            )
+            .await?;
+        let response = expect_status(response, &[StatusCode::OK]).await?;
+        if !is_directory_listing(&response) {
+            return Err(ClientError::PublishedPathKind);
+        }
+        decode_json(response, MAX_PUBLISHED_LIST_BYTES).await
+    }
+
+    /// Streams a published file, preserving partial and not-modified responses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the file cannot be located or read.
+    pub async fn get_published(
+        &self,
+        prp: &Prp,
+        path: &[FileName],
+        range: Option<ByteRange>,
+        if_none_match: Option<&str>,
+    ) -> Result<Response, ClientError> {
+        self.read_published(Method::GET, prp, path, range, if_none_match)
+            .await
+    }
+
+    /// Reads published file headers without downloading the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the file cannot be located or read.
+    pub async fn head_published(
+        &self,
+        prp: &Prp,
+        path: &[FileName],
+        range: Option<ByteRange>,
+        if_none_match: Option<&str>,
+    ) -> Result<Response, ClientError> {
+        self.read_published(Method::HEAD, prp, path, range, if_none_match)
+            .await
+    }
+
+    async fn read_published(
+        &self,
+        method: Method,
+        prp: &Prp,
+        path: &[FileName],
+        range: Option<ByteRange>,
+        if_none_match: Option<&str>,
+    ) -> Result<Response, ClientError> {
+        let (_, response) = self
+            .send_read(
+                ReadTarget::Project(prp.project(), ShardKind::Repository),
+                method,
+                |base| routes::published_url(base, prp, path),
+                range,
+                if_none_match,
+            )
+            .await?;
+        if if_none_match.is_some() && response.status() == StatusCode::NOT_MODIFIED {
+            return Ok(response);
+        }
+        let response =
+            expect_status(response, &[StatusCode::OK, StatusCode::PARTIAL_CONTENT]).await?;
+        if is_directory_listing(&response) {
+            return Err(ClientError::PublishedPathKind);
+        }
+        Ok(response)
+    }
+
     /// Streams an upload to its repository shard, without replaying a failed request.
     ///
     /// # Errors
@@ -751,6 +843,15 @@ impl StorageClient {
 enum ReadTarget<'a> {
     Project(&'a ProjectName, ShardKind),
     Shard { kind: ShardKind, id: ShardId },
+}
+
+fn is_directory_listing(response: &Response) -> bool {
+    response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
 }
 
 async fn expect_status(

@@ -27,8 +27,8 @@ use tokio::sync::RwLock;
 use tokio_util::io::ReaderStream;
 use tonic::{Code, Status};
 
-use crate::Repostore;
 use crate::upload::{self, ManifestError};
+use crate::{Repostore, RepostoreHandle};
 
 use super::rpm::{self, RpmFile};
 use super::select::{self, Artifact};
@@ -141,6 +141,16 @@ pub async fn reap(queue: &PgSignTaskQueue) -> Result<u64, SignTaskError> {
     queue.requeue_expired(&(), REAP_LIMIT).await
 }
 
+/// Process exactly one available import without running the background drain loop.
+///
+/// # Errors
+///
+/// Returns an error if claiming, settling or installing the result fails.
+#[cfg(feature = "mbt")]
+pub async fn import_one(store: &Repostore) -> anyhow::Result<bool> {
+    crate::importer::import_one(&store.state).await
+}
+
 /// Reopen a crashed executor's volume, cleaning unpublished staging files without touching PG.
 ///
 /// # Errors
@@ -157,8 +167,8 @@ pub async fn recover(
 
 /// A claimed signing attempt's sealed manifest and selected project key.
 #[derive(Debug)]
-pub struct Task<'store> {
-    store: &'store Repostore,
+pub struct Task {
+    store: RepostoreHandle,
     job: SignTask,
     claim_number: i32,
     lock: Arc<RwLock<i32>>,
@@ -168,7 +178,7 @@ pub struct Task<'store> {
     files: Vec<CommitFile>,
 }
 
-impl Task<'_> {
+impl Task {
     /// The manifest's logical result paths, in signing order.
     pub fn files(&self) -> impl Iterator<Item = &str> {
         self.files.iter().map(|file| file.name.as_str())
@@ -190,11 +200,11 @@ impl Task<'_> {
 ///
 /// Returns a permanent error for bad inputs or no key, and a retryable error for unavailable
 /// storage or other signer errors.
-pub async fn load<'store>(
-    store: &'store Repostore,
+pub async fn load(
+    store: &Repostore,
     claimed: &Claim<SignTask>,
     client: &SignClient,
-) -> Result<Option<Task<'store>>, StepError> {
+) -> Result<Option<Task>, StepError> {
     let job = claimed.item;
     let state = &store.state;
     // Retain the fence from before observing the job in signing until settlement.
@@ -238,7 +248,7 @@ pub async fn load<'store>(
         .prepare(project.as_str(), SignatureType::Binary, None)
         .await?;
     Ok(Some(Task {
-        store,
+        store: state.clone(),
         job,
         claim_number: claimed.attempt.number(),
         lock,
@@ -288,7 +298,7 @@ impl Prepared {
     /// signer fails or the selected key has changed.
     pub async fn params(
         &self,
-        task: &Task<'_>,
+        task: &Task,
         client: &SignClient,
     ) -> Result<Detached<SigParams>, StepError> {
         let params = client
@@ -314,7 +324,7 @@ impl Prepared {
 /// Returns a permanent error for missing files, unsupported formats, invalid
 /// RPMs or timestamps too far ahead of the signer, and a retryable error for I/O
 /// failures or a conflicting signing claim.
-pub async fn prepare(task: &Task<'_>, name: &str) -> Result<Preparation, StepError> {
+pub async fn prepare(task: &Task, name: &str) -> Result<Preparation, StepError> {
     let path = RepoLayout::job_file(task.job.job_id, task.job.job_attempt, name)
         .map_err(|error| sealed_error(error, name))?;
     let format = select::classify(name);
@@ -323,7 +333,6 @@ pub async fn prepare(task: &Task<'_>, name: &str) -> Result<Preparation, StepErr
     }
     let reader = task
         .store
-        .state
         .volume
         .open_object(&path)
         .await
@@ -359,7 +368,6 @@ pub async fn prepare(task: &Task<'_>, name: &str) -> Result<Preparation, StepErr
         check_claim(*newest, task.claim_number)?;
         let current = task
             .store
-            .state
             .volume
             .open_object(&path)
             .await
@@ -386,7 +394,7 @@ pub async fn prepare(task: &Task<'_>, name: &str) -> Result<Preparation, StepErr
 /// Returns an error if the signature does not match, another claim changed
 /// the result, or storage cannot write an atomic replacement.
 pub async fn write_back(
-    task: &Task<'_>,
+    task: &Task,
     mut file: Prepared,
     signed: Detached<Signed>,
 ) -> Result<(), StepError> {
@@ -405,13 +413,7 @@ pub async fn write_back(
     }
     let prefix = file.rpm.signed_prefix(packet)?;
     check_claim(*task.lock.read().await, task.claim_number)?;
-    let mut writer = task
-        .store
-        .state
-        .volume
-        .writer()
-        .await
-        .map_err(StepError::retry)?;
+    let mut writer = task.store.volume.writer().await.map_err(StepError::retry)?;
     writer
         .write_bytes(prefix.into())
         .await

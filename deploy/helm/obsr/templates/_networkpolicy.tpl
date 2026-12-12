@@ -25,7 +25,11 @@
 {{- if and (eq .component "repostore") .root.Values.dispatcher.enabled -}}
   {{- $components = append $components "dispatcher" | uniq -}}
 {{- end -}}
-{{- $appIngress := or $components $allow.gateway -}}
+{{- $gateway := $allow.gateway -}}
+{{- if and (eq .component "repostore") (not (hasKey $allow "gateway")) (include "obsr.downloadEnabled" .root) -}}
+  {{- $gateway = true -}}
+{{- end -}}
+{{- $appIngress := or $components $gateway -}}
 {{- $ingress := or $appIngress $allow.metrics -}}
 {{- $egress := list -}}
 {{- if or $signer $policy.egress.enabled -}}
@@ -56,7 +60,7 @@
 {{- if and $appIngress (not $ports) -}}
 {{- fail (printf "networkPolicy.allow.%s.ports must list the destination ports for component or Gateway traffic" .component) -}}
 {{- end }}
-{{- if and $allow.gateway (not $policy.gatewayFrom) -}}
+{{- if and $gateway (not $policy.gatewayFrom) -}}
 {{- fail "networkPolicy.gatewayFrom must select the Gateway data plane" -}}
 {{- end }}
 {{- if and $allow.metrics (not $policy.metricsFrom) -}}
@@ -96,7 +100,7 @@ spec:
             matchLabels:
               {{- include "obsr.selectorLabels" (dict "root" $.root "component" .) | nindent 14 }}
         {{- end }}
-        {{- if $allow.gateway }}
+        {{- if $gateway }}
         - {{ toYaml $policy.gatewayFrom | indent 10 | trim }}
         {{- end }}
       ports:
@@ -111,6 +115,10 @@ spec:
       ports:
         - protocol: TCP
           port: {{ include "obsr.adminPort" . }}
+        {{- if and (eq .component "repostore") .root.Values.publisher.enabled }}
+        - protocol: TCP
+          port: {{ include "obsr.adminPort" (dict "component" "publisher") }}
+        {{- end }}
     {{- end }}
   {{- end }}
   {{- if $egress }}

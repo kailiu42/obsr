@@ -13,6 +13,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use obsr_db::{
+    advisory,
     build::{
         BuildError, SchedulerEpoch,
         binaries::{BinaryRepository, PgBinaries},
@@ -23,11 +24,12 @@ use obsr_db::{
         scheduling::{SchedulingTarget, TargetJob, list_target_jobs},
     },
     events::{self, NewEvent},
+    publish::{PgPublishedRepos, PublishedRepoRepository},
     sign::{PgSigningKeys, SigningKeyRepository},
     source::meta::RepositoryPathKind,
 };
 use obsr_model::{
-    events::{EventPayload, RepoFinishedV1},
+    events::{EventPayload, RepoFinishedV2},
     types::{
         BlockMode, LinkedBuildMode, MultibuildName, PackageCode, PackageName, ProjectName, Prpa,
         RebuildMode, RepoStateCode,
@@ -648,12 +650,25 @@ impl Checker {
             .store_if_changed(&mut tx, epoch, &target.target, &state)
             .await?;
         if publish {
-            let payload = serde_json::to_value(RepoFinishedV1::new(prepared.target))?;
+            // Order the outbox write with Begin and Unpublish, even when there
+            // is no row to lock. Delivery can occur long after a withdrawal.
+            let repository_id = target.target.repository_id;
+            advisory::xact_lock(&mut tx, "publish-order", &repository_id.to_string()).await?;
+            let publication_generation = PgPublishedRepos
+                .get(&mut tx, repository_id)
+                .await?
+                .map(|row| row.generation.try_into())
+                .transpose()?;
+            let payload = serde_json::to_value(RepoFinishedV2::new(
+                prepared.target,
+                repository_id.try_into()?,
+                publication_generation,
+            ))?;
             events::append(
                 &mut tx,
                 &NewEvent {
-                    kind: RepoFinishedV1::TYPE,
-                    version: RepoFinishedV1::VERSION.try_into()?,
+                    kind: RepoFinishedV2::TYPE,
+                    version: RepoFinishedV2::VERSION.try_into()?,
                     payload: &payload,
                 },
             )

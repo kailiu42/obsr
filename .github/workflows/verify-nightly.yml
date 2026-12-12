@@ -298,7 +298,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: ./.github/actions/setup-quint
       - run: printf '%s/spec/node_modules/.bin\n' "$GITHUB_WORKSPACE" >> "$GITHUB_PATH"
-      - name: Replay random dispatch traces
+      - name: Install libsolv build dependencies and metadata generator
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev createrepo-c
+      - name: Replay random dispatch, signing and publishing traces
         env:
           OBSR_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/obsr?sslmode=disable
           OBSR_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.valkey.ports['6379'] }}
@@ -309,3 +311,5 @@ jobs:
           export QUINT_SEED
           printf 'QUINT_SEED=%s\n' "$QUINT_SEED"
           cargo test --locked -p obsr-dispatcher --features mbt --test mbt_dispatch -- --nocapture
+          cargo test --locked -p obsr-repostore --features mbt --test mbt_sign -- --nocapture
+          cargo test --locked -p obsr-publisher --features mbt --test mbt_publish -- --nocapture

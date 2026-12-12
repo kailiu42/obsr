@@ -72,6 +72,23 @@ prints `QUINT_SEED`; set it and `OBSR_MBT_TRACES` to replay a CI run. The
 replay entrypoint uses M1's actions within a bounded schedule that can
 be driven over gRPC and compares durable job state after every step.
 
+### Signing and publishing replay against the implementation
+
+M2 has a driver for each component. Both use PostgreSQL (Docker or
+`OBSR_TEST_DATABASE_URL` as above), a temporary volume and a test signer.
+To reproduce the fixed-seed `mbt` job, install `createrepo_c` and run:
+
+```sh
+export PATH="$PWD/spec/node_modules/.bin:$PATH"
+export QUINT_SEED=0x4f425352 OBSR_MBT_TRACES=50
+cargo test -p obsr-repostore --features mbt --test mbt_sign -- --nocapture
+cargo test -p obsr-publisher --features mbt --test mbt_publish -- --nocapture
+```
+
+For `mbt-random`, use the seed printed by the nightly job and set
+`OBSR_MBT_TRACES=500`. The transition export comparison also runs without
+the `mbt` feature: `cargo test -p obsr-publisher --test transitions_drift`.
+
 ## M1: dispatch
 
 PostgreSQL owns the job state and write fences. The dispatcher replicas
@@ -216,7 +233,7 @@ name, where the generation comes from `Begin`. The nonce prevents name
 reuse after a point-in-time PostgreSQL restore. Only its creator writes
 the directory, and no one mutates a sealed snapshot.
 
-`Flip`, `Recover`, and `GC` take `flock` on `published/<prp>/.lock`.
+`Flip`, `Recover`, and `GC` take `flock` on `published/<repository_id>/.lock`.
 `Flip` and `Recover` re-read the PostgreSQL pointer **while holding that
 lock**, and remove `current` if the pointer is null. Without the lock and
 re-read, a paused publisher could point `current` at a snapshot that GC
@@ -257,24 +274,58 @@ request publication of the resulting inputs.
 
 ### Publisher (OBSR-22)
 
+The persistent `repository_id` identifies a prp, so deleting and
+recreating a repository under the same name cannot reuse its snapshots.
+Only `published/<repository_id>/<g>-<nonce>/tree/` is served; the sibling
+`manifest.json` records inputs and file origins for subsequent rounds.
+
 | Step | Operation for one prp | Durable change |
 | --- | --- | --- |
-| P0 `Acquire` | Take `session_lock("publish", prp)`. | Session-owned PostgreSQL lock; released on session loss. |
+| P0 `Acquire` | Try the `publish` session lock keyed by `repository_id`. | Session-owned PostgreSQL lock; released on session loss. |
 | P1 `Recover` | Reconcile `current` to a fresh read of the PostgreSQL pointer under the volume lock. | Link only. |
-| P2 `Begin` | `PgPublishedRepos::begin` returns a fresh generation `g`. | `publishing(g)` in PostgreSQL. |
-| P3 `Stage` | Create `published/<prp>/.<g>-<nonce>.tmp` and hard-link the imported RPMs for the captured inputs from `build/`. | Unsealed directory. |
+| P2 `Begin` | Check withdrawal and demand under the transaction lock below, then call `PgPublishedRepos::begin` for a fresh generation `g`. | `publishing(g)` in PostgreSQL. |
+| P3 `Stage` | Create `published/<repository_id>/.<g>-<nonce>.tmp/`. Hard-link RPMs for finished architectures from `build/` and carry other configured architectures forward from the last sealed snapshot. | Unsealed directory. |
 | P4 `Meta` | Generate metadata with `createrepo_c`. | Unsealed directory. |
 | P5 `SignMeta` | Sign `repomd.xml` with `SignService`. An error must not allow sealing. | Unsealed directory. |
 | P6 `Seal` | Fsync the tree, rename it to `<g>-<nonce>` and fsync the parent directory. Do not write to the snapshot again. | Sealed snapshot. |
 | P7 `Switch` | Call `switch_snapshot(expected_generation = g)`. On `StaleGeneration`, abandon this round and leave its directory to GC. A failed run can call `mark_failed` with the same fence. | On success, the new pointer and its inputs commit in PostgreSQL. |
 | P8 `Flip` | Under the volume lock, re-read the pointer, rename a temporary symlink over `current` (or remove `current` for a null pointer), then fsync the directory. | Link only. |
-| P9 `Ack` | Acknowledge a persistent publish request only if the snapshot referenced by PostgreSQL contains inputs at least as recent as the request's. | Request acknowledgement. |
+| P9 `Ack` | Complete the task only when no finished architecture has unmet demand or the request was withdrawn. | Request acknowledgement. |
 | P10 `GC` | Apply the deletion rule above under the volume lock. | Eligible directories moved out of the snapshot namespace. |
 
-Publication requests are durable and delivered at least once. The model
-does not choose between an event consumer cursor and a task queue.
-Duplicate delivery is safe; neither an advisory lock nor a cached
-generation is evidence that a request has been satisfied.
+**Request ordering.** The scheduler commits `repo.finished` V2 in the
+same transaction as the `finished` architecture state (`EnvImport`).
+The producer, `Unpublish` and `Begin` take the `publish-order` transaction
+advisory lock keyed by `repository_id` before reading publication state.
+This orders requests even when no publication row exists, without waiting
+for the publisher's long-lived session lock. V2 carries the persistent ID
+and `publication_generation` observed **at production, not consumption**.
+This is the publication row's CAS generation, not the architecture's
+`:full` input generation. A required `null` means no row existed and
+precedes every generation. Discard a V2 event whose repository is gone
+or whose name resolves to a different ID.
+
+While the row is `unpublished`, a request with an older fence is
+withdrawn, including one delivered for the first time after `Unpublish`.
+Legacy V1 has no fence and is always withdrawn while unpublished.
+A V2 request carrying the generation of the unpublish can restart
+publication. `Unpublish` clears the pointer and enqueues `reconcile` in
+one transaction; reconciliation removes `current` under the volume lock.
+
+**Durable demand.** The shard consumer advances its outbox cursor and
+enqueues the `publish` task on `publish:<shard_id>` in one transaction,
+preserving the producer's fence. `Redeliver` corresponds to task retries
+and periodic scans for uncovered, non-withdrawn work. `Ack` uses a fresh
+check: demand remains if any finished architecture's `:full` generation
+exceeds its committed input. A duplicate with no demand needs no `Begin`.
+
+Restricting new inputs to finished architectures only narrows `Stage`'s
+choice of imported inputs. If an architecture leaves `finished`, the
+scheduler takes over its unmet obligation (P-S7): re-entering `finished`
+emits another request even without a `:full` generation change. While
+it stays finished, an advancing generation also emits a request. P-L2
+still assumes imports eventually produce durable publication requests.
+
 On restart, reconciliation may take the volume lock directly, without
 waiting for an advisory holder blocked on a signing RPC. If GC removed
 a superseded staging directory, abandon that round and release the

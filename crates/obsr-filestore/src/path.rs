@@ -5,6 +5,7 @@ use crate::StoreError;
 pub(crate) const STAGING: &str = ".tmp";
 pub(crate) const LOCK: &str = ".lock";
 pub(crate) const IDENTITY: &str = ".obsr-volume";
+pub(crate) const PUBLISHED: &str = "published";
 
 const MAX_COMPONENT_BYTES: usize = 255;
 const MD5_PREFIX_BYTES: usize = 33;
@@ -92,17 +93,16 @@ impl fmt::Display for VolumePath {
 
 fn validate_path(path: &str) -> Result<(), StoreError> {
     let mut components = path.split('/');
-    if components
-        .next()
-        .is_none_or(|first| !valid_component(first) || matches!(first, STAGING | LOCK | IDENTITY))
-        || !components.all(valid_component)
+    if components.next().is_none_or(|first| {
+        !valid_component(first) || matches!(first, STAGING | LOCK | IDENTITY | PUBLISHED)
+    }) || !components.all(valid_component)
     {
         return Err(StoreError::InvalidPath);
     }
     Ok(())
 }
 
-fn valid_component(name: &str) -> bool {
+pub(crate) fn valid_component(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_COMPONENT_BYTES
         && !matches!(name, "." | "..")

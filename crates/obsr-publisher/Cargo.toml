@@ -7,5 +7,57 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+testing = []
+mbt = ["testing"]
+
+[dependencies]
+anyhow.workspace = true
+obsr-config.workspace = true
+obsr-db.workspace = true
+obsr-filestore.workspace = true
+obsr-model.workspace = true
+obsr-storage-client = { workspace = true, features = ["sign"] }
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["fs", "process"] }
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+obsr-db = { workspace = true, features = ["testing"] }
+obsr-storage-client = { workspace = true, features = ["sign-testing"] }
+pgp.workspace = true
+proptest.workspace = true
+quint-connect.workspace = true
+roxmltree.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+time.workspace = true
+
+[[test]]
+name = "crash_consistency"
+required-features = ["testing"]
+
+[[test]]
+name = "lock_loss"
+required-features = ["testing"]
+
+[[test]]
+name = "unpublish"
+required-features = ["testing"]
+
+[[test]]
+name = "requests"
+required-features = ["testing"]
+
+[[test]]
+name = "mbt_publish"
+required-features = ["mbt"]
+
 [lints]
 workspace = true

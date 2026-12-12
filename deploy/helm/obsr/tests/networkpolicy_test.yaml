@@ -5,6 +5,38 @@ release:
   name: check
   namespace: obsr
 tests:
+  - it: allows downloads on the data port and both admin ports only for monitoring
+    values: [../ci/signer-values.yaml]
+    set:
+      publisher.enabled: true
+      networkPolicy.allow.repostore.metrics: true
+      networkPolicy.metricsFrom.podSelector.matchLabels.app: scraper
+    documentSelector:
+      path: metadata.name
+      value: check-repostore
+    asserts:
+      - equal:
+          path: spec.ingress[0].ports
+          value: [{protocol: TCP, port: 8080}]
+      - equal:
+          path: spec.ingress[1]
+          value:
+            from: [{podSelector: {matchLabels: {app: scraper}}}]
+            ports: [{protocol: TCP, port: 9464}, {protocol: TCP, port: 9465}]
+
+  - it: respects an explicit refusal of Gateway access to published repositories
+    values: [../ci/signer-values.yaml]
+    set:
+      publisher.enabled: true
+      networkPolicy.egress.enabled: true
+      networkPolicy.allow.repostore.gateway: false
+    documentSelector:
+      path: metadata.name
+      value: check-repostore
+    asserts:
+      - notExists:
+          path: spec.ingress
+
   - it: allows storage data from callers and the Gateway but admin only from monitoring
     values: [../ci/storage-values.yaml]
     documentSelector:

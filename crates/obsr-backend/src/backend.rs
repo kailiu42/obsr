@@ -6,6 +6,7 @@ use obsr_db::pool::Db;
 use obsr_db::publish::PublishError;
 use obsr_db::redis::Redis;
 use obsr_db::source::projects::ProjectError;
+use obsr_db::tasks::TaskError;
 use obsr_source::placement::PgShardCatalog;
 use obsr_storage_client::v1::ContentRange;
 use obsr_storage_client::{ClientError, RoutingError, ServiceToken, ShardRouter, StorageClient};
@@ -93,6 +94,7 @@ impl BackendError {
     pub fn kind(&self) -> BackendErrorKind {
         match &self.0 {
             Failure::NotFound
+            | Failure::Storage(ClientError::PublishedPathKind)
             | Failure::Storage(ClientError::Routing(RoutingError::UnknownProject)) => {
                 BackendErrorKind::NotFound
             }
@@ -113,7 +115,8 @@ impl BackendError {
                 }
                 _ => BackendErrorKind::Internal,
             },
-            Failure::Storage(ClientError::Misdirected | ClientError::Transport(_)) => {
+            Failure::Publication(PublishError::StaleGeneration)
+            | Failure::Storage(ClientError::Misdirected | ClientError::Transport(_)) => {
                 BackendErrorKind::Unavailable
             }
             _ => BackendErrorKind::Internal,
@@ -164,7 +167,16 @@ impl From<ProjectError> for BackendError {
 
 impl From<PublishError> for BackendError {
     fn from(error: PublishError) -> Self {
-        Self(Failure::Publication(error))
+        match error {
+            PublishError::NotFound => Self::not_found(),
+            _ => Self(Failure::Publication(error)),
+        }
+    }
+}
+
+impl From<TaskError> for BackendError {
+    fn from(error: TaskError) -> Self {
+        Self(Failure::Task(error))
     }
 }
 
@@ -176,8 +188,10 @@ enum Failure {
     Database(#[source] BuildError),
     #[error("project metadata lookup failed")]
     Project(#[source] ProjectError),
-    #[error("repository publication lookup failed")]
+    #[error("repository publication operation failed")]
     Publication(#[source] PublishError),
+    #[error("repository reconciliation enqueue failed")]
+    Task(#[source] TaskError),
     #[error("repository storage client initialization failed")]
     Client(#[source] reqwest::Error),
     #[error("repository storage operation failed")]

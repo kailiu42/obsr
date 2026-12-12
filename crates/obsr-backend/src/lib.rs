@@ -12,6 +12,7 @@ mod build_results;
 mod build_targets;
 mod download;
 mod logs;
+mod published;
 mod repository_binaries;
 mod signing;
 pub mod source;
@@ -24,6 +25,7 @@ pub use build_control::{BuildControl, BuildControlQuery};
 pub use build_results::{BuildResults, ResultQuery};
 pub use download::{ByteRange, ContentRange, Download, DownloadBody, ParseRangeError};
 pub use logs::{LiveLog, LogEntry, LogSelect, LogService};
+pub use published::{PublishedDownload, PublishedListEntry, PublishedRepos};
 pub use repository_binaries::{
     RepositoryBinaries, RepositoryChange, RepositoryUploadOptions, UploadStream,
 };

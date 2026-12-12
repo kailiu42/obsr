@@ -40,14 +40,7 @@ impl Volume {
         blocking(move || {
             let (parent, name) = path.split_parent();
             let parent = volume.open_directory(parent)?;
-            let file = open_regular(&parent, name, volume.0.device)?;
-            let metadata = file.metadata()?;
-            Ok(ObjectReader {
-                file,
-                len: metadata.len(),
-                mtime: metadata.modified()?,
-                ino: metadata.ino(),
-            })
+            ObjectReader::new(open_regular(&parent, name, volume.0.device)?)
         })
         .await
     }
@@ -89,6 +82,16 @@ impl Volume {
 }
 
 impl ObjectReader {
+    pub(crate) fn new(file: File) -> Result<Self, StoreError> {
+        let metadata = file.metadata()?;
+        Ok(Self {
+            file,
+            len: metadata.len(),
+            mtime: metadata.modified()?,
+            ino: metadata.ino(),
+        })
+    }
+
     /// Length at open time, in bytes.
     pub fn len(&self) -> u64 {
         self.len

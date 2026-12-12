@@ -85,22 +85,35 @@ RUN zypper --non-interactive install --no-recommends findutils \
        fi
 COPY --from=licenses /out/ /target/usr/share/licenses/obsr/
 
+FROM rootfs AS publisher-rootfs
+RUN zypper --non-interactive --installroot /target install --no-recommends createrepo_c \
+    && zypper --installroot /target clean --all \
+    && find /target -type f -perm /6000 -exec chmod a-s {} + \
+    && test "$(cat /builder-glibc-version)" = "$(rpm --root /target -q --qf '%{VERSION}\n' glibc)"
+
 FROM scratch AS runtime
 LABEL org.opencontainers.image.source="https://github.com/kailiu42/obsr" \
       org.opencontainers.image.licenses="GPL-3.0-or-later"
-COPY --from=rootfs /target/ /
 ENV HOME=/nonexistent PATH=/usr/bin:/bin
 USER 10001:10001
 
 FROM runtime AS admin
+COPY --from=rootfs /target/ /
 COPY --from=binaries /out/obsr-admin /usr/bin/
 ENTRYPOINT ["/usr/bin/obsr-admin"]
 
 FROM runtime AS backend
+COPY --from=rootfs /target/ /
+COPY --from=binaries /out/obsr-backend /usr/bin/
+ENTRYPOINT ["/usr/bin/obsr-backend"]
+
+FROM runtime AS publisher
+COPY --from=publisher-rootfs /target/ /
 COPY --from=binaries /out/obsr-backend /usr/bin/
 ENTRYPOINT ["/usr/bin/obsr-backend"]
 
 FROM runtime AS api
+COPY --from=rootfs /target/ /
 COPY --from=binaries /out/obsr-api /usr/bin/
 ENTRYPOINT ["/usr/bin/obsr-api"]
 
@@ -150,6 +163,7 @@ USER 0:0
 ENTRYPOINT ["/usr/bin/obsr-worker"]
 
 FROM runtime AS webui
+COPY --from=rootfs /target/ /
 COPY --from=webui-binary /out/obsr-webui /usr/bin/
 COPY --from=webui-assets /src/webui/dist/ /usr/share/obsr/webui/
 COPY --from=webui-assets /src/webui/THIRD-PARTY-NOTICES.txt /usr/share/licenses/obsr/

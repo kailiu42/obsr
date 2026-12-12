@@ -8,7 +8,7 @@ use bytes::Bytes;
 use futures_util::{TryStreamExt as _, stream};
 use obsr_model::types::{
     Attempt, BuildOutcome, FileName, JobId, LeaseId, Md5, MultibuildName, PackageName, ProjectName,
-    Prpa, Rev, Sha256, SrcMd5, VRev,
+    Prp, Prpa, Rev, Sha256, SrcMd5, VRev,
 };
 use obsr_storage_client::v1::{
     BuildMetaKind, ByteRange, CommitEntry, CommitFile, CommitFiles, CommitRequest, CommitResponse,
@@ -78,6 +78,60 @@ async fn commit_can_return_unlisted_staged_files_beyond_the_normal_metadata_limi
         .await
         .expect("commit response");
     assert_eq!(response, CommitResponse::Mismatch { mismatched: names });
+}
+
+#[tokio::test]
+async fn published_reads_preserve_the_route_prefix_and_distinguish_directories_from_files() {
+    let repo = MockServer::start().await;
+    let fixture = Fixture::new([vec![repository_endpoint(&format!("{}/store/", repo.uri()))]]);
+    let prp: Prp = "home:alice/standard".parse().expect("published repository");
+    let file = [
+        "repodata".parse().expect("directory"),
+        "repomd.xml".parse().expect("file"),
+    ];
+    let root = "/store/v1/published/home:alice/standard";
+    Mock::given(method("GET"))
+        .and(path(root))
+        .and(header("authorization", "Bearer first-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"name": "repodata", "directory": true, "size": 0}
+        ])))
+        .mount(&repo)
+        .await;
+    let entries = fixture
+        .client
+        .list_published(&prp, &[])
+        .await
+        .expect("root");
+    assert!(matches!(&entries[..], [entry] if entry.name == "repodata" && entry.directory));
+    assert!(matches!(
+        fixture.client.get_published(&prp, &[], None, None).await,
+        Err(ClientError::PublishedPathKind)
+    ));
+
+    let url = format!("{root}/repodata/repomd.xml");
+    Mock::given(method("HEAD"))
+        .and(path(url.as_str()))
+        .and(header("range", "bytes=2-"))
+        .and(header("if-none-match", "\"previous\""))
+        .respond_with(ResponseTemplate::new(206).insert_header("content-range", "bytes 2-5/6"))
+        .mount(&repo)
+        .await;
+    let response = fixture
+        .client
+        .head_published(&prp, &file, Some(ByteRange::From(2)), Some("\"previous\""))
+        .await
+        .expect("published HEAD");
+    assert_eq!(response.headers()["content-range"], "bytes 2-5/6");
+    Mock::given(method("GET"))
+        .and(path(url))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<xml/>"))
+        .mount(&repo)
+        .await;
+    assert!(matches!(
+        fixture.client.list_published(&prp, &file).await,
+        Err(ClientError::PublishedPathKind)
+    ));
 }
 
 #[tokio::test]

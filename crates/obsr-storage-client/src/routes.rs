@@ -1,7 +1,8 @@
 //! Route templates and safe URL construction for `obsr.storage.v1`.
 
 use obsr_model::types::{
-    Attempt, FileName, JobId, Md5, MultibuildName, PackageName, Producer, ProjectName, Prpa, SrcMd5,
+    Attempt, FileName, JobId, Md5, MultibuildName, PackageName, Producer, ProjectName, Prp, Prpa,
+    SrcMd5,
 };
 use obsr_proto::dataplane::{InvalidResultName, validate_result_name};
 use thiserror::Error;
@@ -31,6 +32,10 @@ pub const WORKER_BINARY_PATH: &str = "/v1/worker/repo/{project}/{repo}/{arch}/{p
 pub const REPO_BINARY_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}/{name}";
 /// Service-facing read of a `:full` selection, or write of a repository upload.
 pub const REPOSITORY_BINARY_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_repository/{name}";
+/// Service-facing root directory of a published repository.
+pub const PUBLISHED_ROOT: &str = "/v1/published/{project}/{repo}";
+/// Service-facing file or subdirectory in a published repository.
+pub const PUBLISHED_PATH: &str = "/v1/published/{project}/{repo}/{*path}";
 /// Service-facing solver cache for a build target.
 pub const FULL_SOLV_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_full.solv";
 /// Service-facing last or successful build metadata for a package.
@@ -299,6 +304,25 @@ pub fn repository_binary_url(
     name: &FileName,
 ) -> Result<Url, RouteError> {
     repo_url(base, target, ["_repository", name.as_str()])
+}
+
+/// Builds a published file or directory URL. An empty path selects the root.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn published_url(base: &Url, prp: &Prp, path: &[FileName]) -> Result<Url, RouteError> {
+    append(
+        base,
+        [
+            "v1",
+            "published",
+            prp.project().as_str(),
+            prp.repository().as_str(),
+        ]
+        .into_iter()
+        .chain(path.iter().map(FileName::as_str)),
+    )
 }
 
 /// Builds the service URL for uploading a repository binary or archive.

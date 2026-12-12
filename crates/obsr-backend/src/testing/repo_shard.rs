@@ -1,17 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use axum::Router;
 use axum::body::Body;
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::{Json, Router};
 use bytes::Bytes;
 use md5::{Digest as _, Md5};
 use obsr_db::build::jobs::JobAttempt;
@@ -20,14 +20,15 @@ use obsr_db::storage::{
     NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
 };
 use obsr_model::types::{
-    Arch, Attempt, FileName, JobId, MultibuildName, ProjectName, Prpa, RepoName,
+    Arch, Attempt, FileName, JobId, MultibuildName, ProjectName, Prp, Prpa, RepoName,
 };
 use obsr_storage_client::routes::{
-    JOB_LOG_PATH, PACKAGE_LOG_PATH, REPO_BINARY_PATH, REPOSITORY_BINARY_PATH,
+    JOB_LOG_PATH, PACKAGE_LOG_PATH, PUBLISHED_PATH, PUBLISHED_ROOT, REPO_BINARY_PATH,
+    REPOSITORY_BINARY_PATH,
 };
 use obsr_storage_client::server::auth::AuthError;
 use obsr_storage_client::server::response::{ApiError, BlobRead, ReadMethod, ReadSelection};
-use obsr_storage_client::v1::LogSelect as StorageLogSelect;
+use obsr_storage_client::v1::{LogSelect as StorageLogSelect, PublishedListEntry};
 use serde::Deserialize;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -41,7 +42,7 @@ const TOKEN_FILE: &str = "token";
 
 type Files = Arc<Mutex<HashMap<Key, Blob>>>;
 
-/// Serves preloaded build logs and binaries over loopback using the storage protocol.
+/// Serves preloaded build logs, binaries and published files over loopback.
 ///
 /// This fixture serves bytes only: it does not check PostgreSQL job state or
 /// simulate misdirected requests (421) or unavailable repository views (503).
@@ -103,6 +104,8 @@ impl TestRepoShard {
         let app = Router::new()
             .route(PACKAGE_LOG_PATH, get(package_log).head(package_log))
             .route(JOB_LOG_PATH, get(job_log).head(job_log))
+            .route(PUBLISHED_ROOT, get(published))
+            .route(PUBLISHED_PATH, get(published))
             .route(REPO_BINARY_PATH, get(package_binary).head(package_binary))
             .route(
                 REPOSITORY_BINARY_PATH,
@@ -198,6 +201,26 @@ impl TestRepoShard {
         );
     }
 
+    /// Adds a published file and makes its parent directories listable.
+    ///
+    /// # Panics
+    ///
+    /// Panics for an empty path or a timestamp outside the HTTP date range.
+    pub fn put_published(
+        &self,
+        prp: &Prp,
+        path: &[FileName],
+        bytes: impl Into<Bytes>,
+        modified: SystemTime,
+    ) {
+        assert!(!path.is_empty(), "a published file needs a name");
+        self.put(
+            Key::Published(prp.clone(), path.to_vec()),
+            bytes.into(),
+            Some(modified),
+        );
+    }
+
     fn put(&self, key: Key, bytes: Bytes, modified: Option<SystemTime>) {
         let digest = u128::from_be_bytes(Md5::digest(&bytes).into());
         let etag =
@@ -237,6 +260,7 @@ enum Key {
     JobLog(JobAttempt),
     PackageBinary(Prpa, MultibuildName, FileName),
     RepositoryBinary(Prpa, FileName),
+    Published(Prp, Vec<FileName>),
 }
 
 impl Key {
@@ -342,6 +366,59 @@ async fn repository_binary(
     read(&files, &key, method, &headers)
 }
 
+#[derive(Deserialize)]
+struct PublishedPath {
+    project: ProjectName,
+    repo: RepoName,
+    #[serde(default)]
+    path: String,
+}
+
+async fn published(
+    State(files): State<Files>,
+    path: CheckedPath<PublishedPath>,
+    method: Method,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let Path(PublishedPath {
+        project,
+        repo,
+        path,
+    }) = path.map_err(invalid_path)?;
+    let path = path
+        .split_terminator('/')
+        .map(str::parse)
+        .collect::<Result<Vec<FileName>, _>>()
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_path", "invalid path"))?;
+    let key = Key::Published(Prp::new(project, repo), path);
+    read(&files, &key, method, &headers)
+}
+
+fn listing(files: &HashMap<Key, Blob>, prp: &Prp, path: &[FileName]) -> Option<Response> {
+    let mut children = BTreeMap::new();
+    for (key, blob) in files {
+        let Key::Published(repo, file) = key else {
+            continue;
+        };
+        if repo != prp {
+            continue;
+        }
+        let Some([name, rest @ ..]) = file.strip_prefix(path) else {
+            continue;
+        };
+        children.entry(name).or_insert_with(|| PublishedListEntry {
+            name: name.to_string(),
+            directory: !rest.is_empty(),
+            size: if rest.is_empty() {
+                blob.bytes.len() as u64
+            } else {
+                0
+            },
+        });
+    }
+    (!children.is_empty()).then(|| Json(children.into_values().collect::<Vec<_>>()).into_response())
+}
+
 fn invalid_path(_: PathRejection) -> ApiError {
     ApiError::new(
         StatusCode::BAD_REQUEST,
@@ -365,13 +442,27 @@ fn read(
         let files = files
             .lock()
             .expect("repository fixture files lock poisoned");
-        let blob = files.get(key).ok_or_else(|| {
-            ApiError::new(
+        let Some(blob) = files.get(key) else {
+            if let Key::Published(prp, path) = key
+                && let Some(response) = listing(&files, prp, path)
+            {
+                return Ok(response);
+            }
+            return Err(ApiError::new(
                 StatusCode::NOT_FOUND,
                 "not_found",
                 "repository download not found",
+            ));
+        };
+        if matches!(key, Key::Published(..))
+            && headers.get(header::IF_NONE_MATCH) == Some(&blob.etag)
+        {
+            return Ok((
+                StatusCode::NOT_MODIFIED,
+                [(header::ETAG, blob.etag.clone())],
             )
-        })?;
+                .into_response());
+        }
         let read = BlobRead::with_etag(
             method,
             headers,

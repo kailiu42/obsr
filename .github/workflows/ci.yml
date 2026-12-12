@@ -81,6 +81,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     env:
+      OBSR_REQUIRE_CREATEREPO_C: '1'
       OBSR_REQUIRE_XMLLINT: '1'
       PROPTEST_RNG_SEED: '1'
     steps:
@@ -89,9 +90,9 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       # obsr-solv-sys builds the vendored libsolv and runs bindgen.
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev libxml2-utils
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev libxml2-utils createrepo-c
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --features obsr-publisher/testing
       - run: cargo run -p obsr-compat-qa --locked -- check-recordings
 
   kani:

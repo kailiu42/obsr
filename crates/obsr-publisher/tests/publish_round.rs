@@ -1,0 +1,157 @@
+pub mod common;
+
+use std::fs;
+use std::os::unix::fs::MetadataExt as _;
+
+use anyhow::Result;
+use obsr_db::publish::PublishState;
+use obsr_db::source::meta::FlagSpec;
+use obsr_db::source::packages::{PackageMetaSpec, PackageRepository as _, PgPackages};
+use obsr_model::types::{FlagKind, FlagState, RepoStateCode};
+use obsr_publisher::Publisher;
+use obsr_storage_client::sign::testing::Fault;
+
+use common::{ARM, FIRST, Fixture, RPM1, RPM2, SECOND, X86, verify_metadata};
+
+#[tokio::test]
+async fn publishes_once_and_carries_over_only_the_last_finished_view() -> Result<()> {
+    let f = Fixture::start().await?;
+    let generation = f.import(X86, 1).await?;
+    f.publisher.publish(f.id, None).await?;
+    let first = f.current()?;
+    let published = f.status().await?;
+    assert_eq!(published.state, PublishState::Published);
+    assert_eq!(published.inputs[&f.target(X86)?.arch], generation);
+    assert_eq!(
+        first,
+        f.root()
+            .join(published.current_snapshot.as_ref().expect("snapshot"))
+    );
+    let rpm = first.join("tree/noarch").join(FIRST);
+    assert_eq!(
+        fs::metadata(&rpm)?.ino(),
+        fs::metadata(f.build(X86).join(FIRST))?.ino()
+    );
+    verify_metadata(&first.join("tree"))?;
+    let repo = fs::read_to_string(first.join("tree/Test:Core.repo"))?;
+    assert!(repo.contains("https://download.test/repositories/Test:/Core/standard"));
+    assert!(repo.contains("/repodata/repomd.xml.key"));
+
+    f.publisher.publish(f.id, None).await?;
+    assert_eq!(f.status().await?, published);
+    assert_eq!(f.snapshots().await?.len(), 1);
+
+    // The x86 build directory and index have advanced, but the scheduler
+    // has not yet declared it finished. Only aarch64 should advance.
+    f.replace(X86, 2, &[(SECOND, RPM2)], RepoStateCode::Building)
+        .await?;
+    let arm = f.import(ARM, 2).await?;
+    f.publisher
+        .publish(f.id, Some(published.generation))
+        .await?;
+    let row = f.status().await?;
+    assert_eq!(row.inputs[&f.target(X86)?.arch], generation);
+    assert_eq!(row.inputs[&f.target(ARM)?.arch], arm);
+    let next = f.current()?.join("tree/noarch");
+    assert_eq!(
+        fs::metadata(next.join(FIRST))?.ino(),
+        fs::metadata(&rpm)?.ino()
+    );
+    assert_eq!(fs::read(next.join(SECOND))?, RPM2);
+    assert_eq!(fs::read(rpm)?, RPM1);
+    assert!(!first.join("tree/noarch").join(SECOND).try_exists()?);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn package_sourceaccess_and_arch_precedence_apply_before_linking() -> Result<()> {
+    let f = Fixture::start().await?;
+    let mut protected = PackageMetaSpec::default();
+    protected.children.flags.push(FlagSpec {
+        kind: FlagKind::SourceAccess,
+        state: FlagState::Disable,
+        repository: None,
+        arch: None,
+    });
+    let mut tx = f.db().pool().begin().await?;
+    PgPackages
+        .replace_meta(&mut tx, f.package_id, &protected)
+        .await?;
+    tx.commit().await?;
+
+    let private = [
+        ("src", "pkg-1-1.src.rpm"),
+        ("nosrc", "pkg-1-1.nosrc.rpm"),
+        (X86, "pkg-debuginfo-1-1.x86_64.rpm"),
+        (X86, "pkg-debugsource-1-1.x86_64.rpm"),
+    ];
+    let mut files = vec![(FIRST, RPM1)];
+    files.extend(private.map(|(_, name)| (name, RPM1)));
+    f.replace(X86, 1, &files, RepoStateCode::Finished).await?;
+    f.replace(ARM, 2, &[(FIRST, RPM2)], RepoStateCode::Finished)
+        .await?;
+    f.publisher.publish(f.id, None).await?;
+    let tree = f.current()?.join("tree");
+    assert_eq!(fs::read(tree.join("noarch").join(FIRST))?, RPM1);
+    for (arch, name) in private {
+        assert!(!tree.join(arch).join(name).try_exists()?, "leaked {name}");
+    }
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failures_never_replace_the_last_good_snapshot_or_seal_partial_output() -> Result<()> {
+    let f = Fixture::start().await?;
+    f.import(X86, 1).await?;
+    f.publisher.publish(f.id, None).await?;
+    let good = f.status().await?;
+    let previous = f.current()?;
+    f.import(X86, 2).await?;
+    let marker = f.build(X86).join(".job");
+    let correct = fs::read(&marker)?;
+    let failed = f.with_tool("/bin/false");
+    for (publisher, fault, job) in [
+        (&f.publisher, Fault::None, b"11/1".as_slice()),
+        (&f.publisher, Fault::None, b"12/2".as_slice()),
+        (&failed, Fault::None, correct.as_slice()),
+        (&f.publisher, Fault::MissingKey, correct.as_slice()),
+        (&f.publisher, Fault::BackendError, correct.as_slice()),
+        (&f.publisher, Fault::BadSignature, correct.as_slice()),
+    ] {
+        fs::write(&marker, job)?;
+        f.signer.set_fault(fault);
+        let before = f.status().await?;
+        assert!(
+            publisher
+                .publish(f.id, Some(good.generation))
+                .await
+                .is_err()
+        );
+        let row = f.status().await?;
+        assert!(row.generation > before.generation);
+        assert_eq!(row.state, PublishState::Failed);
+        assert!(row.last_error.is_some());
+        assert_eq!(row.current_snapshot, good.current_snapshot);
+        assert_eq!(row.inputs, good.inputs);
+        assert_eq!(f.current()?, previous);
+        let sealed = f
+            .snapshots()
+            .await?
+            .into_iter()
+            .filter(|s| !s.staged)
+            .count();
+        assert_eq!(sealed, 1, "a failed round sealed a snapshot");
+    }
+    f.signer.set_fault(Fault::None);
+    f.publisher.publish(f.id, Some(good.generation)).await?;
+    assert_eq!(f.status().await?.state, PublishState::Published);
+    assert_eq!(
+        fs::read(f.current()?.join("tree/noarch").join(SECOND))?,
+        RPM2
+    );
+    verify_metadata(&previous.join("tree"))?;
+    f.close().await;
+    Ok(())
+}

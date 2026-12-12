@@ -6,6 +6,7 @@ use std::{collections::BTreeSet, time::Duration};
 use anyhow::{Context, Result};
 use common::{ARCH, Fixture, NEW_SOURCE, OLD_SOURCE, REPO, binary};
 use obsr_db::{
+    advisory,
     build::{
         BuildError, SchedulerEpoch,
         jobs::{BuildJobRepository, PgBuildJobs},
@@ -14,6 +15,7 @@ use obsr_db::{
         success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository},
     },
     leader::LeaderElector,
+    publish::{PgPublishedRepos, PublishedRepoRepository},
     testing::terminate_advisory_lock_holder,
 };
 use obsr_model::types::{BuildOutcome, MultibuildName, PackageCode, RepoStateCode};
@@ -203,7 +205,7 @@ async fn first_build_pins_inputs_and_import_does_not_loop() -> Result<()> {
     f.import(lease, BuildOutcome::Succeeded).await?;
     assert_eq!(f.check(STARTER).await?.created, 0);
     f.assert_expected(STARTER, "imported").await?;
-    let event = json!({ "project": STARTER, "repository": REPO, "arch": ARCH });
+    let event = f.finished_event(STARTER, None);
     assert_eq!(
         f.events("repo.finished").await?,
         std::slice::from_ref(&event)
@@ -225,6 +227,57 @@ async fn first_build_pins_inputs_and_import_does_not_loop() -> Result<()> {
     assert_eq!(f.check(STARTER).await?.created, 0);
     assert_eq!(f.check(STARTER).await?.created, 0);
     assert_eq!(f.events("repo.finished").await?, [event.clone(), event]);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn completion_waits_for_unpublish_and_records_its_generation() -> Result<()> {
+    let mut f = Fixture::start("first_build").await?;
+    f.check(STARTER).await?;
+    f.import(f.claim(STARTER, APP).await?, BuildOutcome::Succeeded)
+        .await?;
+    let id = f.target(STARTER).target.repository_id;
+    let mut tx = f.pool().begin().await?;
+    advisory::xact_lock(&mut tx, "publish-order", &id.to_string()).await?;
+    let started = PgPublishedRepos.begin(&mut tx, id).await?;
+    let withdrawn = PgPublishedRepos.unpublish(&mut tx, id, started).await?;
+
+    // Wait for actual contention, not a delay that could let the scheduler
+    // start after the commit and miss a read-before-lock regression.
+    let commit = async move {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_locks
+                 WHERE locktype = 'advisory' AND NOT granted
+                   AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+             )",
+        )
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tx.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(f.check(STARTER), commit)
+    })
+    .await
+    .context("scheduler must wait for the publication order lock")??;
+
+    // The completion and the finished state must be the same committed write.
+    let (version, payload): (i16, serde_json::Value) = sqlx::query_as(
+        "SELECT e.version, e.payload FROM events e JOIN prpa_state s ON e.xmin = s.xmin
+         WHERE e.kind = 'repo.finished' AND s.repository_id = $1 AND s.arch = $2",
+    )
+    .bind(id)
+    .bind(ARCH)
+    .fetch_one(f.pool())
+    .await?;
+    assert_eq!(version, 2);
+    assert_eq!(payload, f.finished_event(STARTER, Some(withdrawn)));
     f.close().await;
     Ok(())
 }

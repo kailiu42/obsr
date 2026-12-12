@@ -10,6 +10,7 @@ autotests = false
 
 [features]
 testing = []
+mbt = ["testing"]
 
 [dependencies]
 anyhow.workspace = true
@@ -25,6 +26,7 @@ obsr-proto.workspace = true
 obsr-solv.workspace = true
 obsr-storage-client = { workspace = true, features = ["server", "sign"] }
 md-5.workspace = true
+percent-encoding.workspace = true
 pgp.workspace = true
 rpm.workspace = true
 serde.workspace = true
@@ -44,8 +46,13 @@ base64.workspace = true
 obsr-db = { workspace = true, features = ["testing"] }
 obsr-storage-client = { workspace = true, features = ["sign-testing"] }
 proptest.workspace = true
+quint-connect.workspace = true
 tempfile.workspace = true
 tower.workspace = true
+
+[[test]]
+name = "mbt_sign"
+required-features = ["mbt"]
 
 [lints]
 workspace = true

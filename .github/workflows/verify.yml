@@ -95,7 +95,9 @@ jobs:
                 spec/*|.github/actions/setup-quint/*) spec=true ;;
               esac
               case "$path" in
-                spec/*|crates/obsr-dispatcher/*|crates/obsr-db/*|crates/obsr-proto/*|crates/obsr-config/*|Cargo.toml|Cargo.lock|.github/workflows/verify.yml|.github/verify-tools.env|.github/actions/setup-quint/*) mbt=true ;;
+                spec/*|Cargo.toml|Cargo.lock|.github/workflows/verify.yml|.github/verify-tools.env|.github/actions/setup-quint/*) mbt=true ;;
+                crates/obsr-dispatcher/*|crates/obsr-db/*|crates/obsr-proto/*|crates/obsr-config/*|crates/obsr-model/*) mbt=true ;;
+                crates/obsr-publisher/*|crates/obsr-repostore/*|crates/obsr-filestore/*|crates/obsr-signer/*|crates/obsr-storage-client/*) mbt=true ;;
               esac
             done < "$paths"
           fi
@@ -185,7 +187,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: ./.github/actions/setup-quint
       - run: printf '%s/spec/node_modules/.bin\n' "$GITHUB_WORKSPACE" >> "$GITHUB_PATH"
-      - name: Run dispatcher integration tests and replay fixed dispatch traces
+      - name: Install libsolv build dependencies and metadata generator
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev createrepo-c
+      - name: Run dispatcher integration tests and replay fixed dispatch, signing and publishing traces
         env:
           OBSR_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/obsr?sslmode=disable
           OBSR_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.valkey.ports['6379'] }}
@@ -195,3 +199,5 @@ jobs:
           set -euo pipefail
           cargo test --locked -p obsr-dispatcher --features testing --tests
           cargo test --locked -p obsr-dispatcher --features mbt --test mbt_dispatch -- --nocapture
+          cargo test --locked -p obsr-repostore --features mbt --test mbt_sign -- --nocapture
+          cargo test --locked -p obsr-publisher --features mbt --test mbt_publish -- --nocapture

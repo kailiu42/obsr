@@ -1,4 +1,7 @@
 {{- $root := . -}}
+{{- if and .Values.publisher.enabled (not .Values.repostore.enabled) -}}
+  {{- fail "publisher.enabled requires repostore.enabled" -}}
+{{- end -}}
 {{- range $component := list "srcstore" "repostore" -}}
 {{- $role := get $root.Values $component -}}
 {{- $seen := dict -}}
@@ -10,10 +13,19 @@
 {{- if $role.enabled -}}
 {{- $context := dict "root" $root "component" $component "shard" $shard "imageName" "backend" "dependencies" (list "database") -}}
 {{- $_ := set $context "configData" (include "obsr.storageConfigData" $context) -}}
+{{- if and (eq $component "repostore") $root.Values.publisher.enabled -}}
+  {{- $publisher := dict "root" $root "component" "publisher" "shard" $shard "dependencies" (list "database") "configVolume" "publisher-config" "signerEndpoint" ($context.configData | fromYaml).signer_endpoint -}}
+  {{- $_ := set $publisher "configData" (include "obsr.publisher.configData" $publisher) -}}
+  {{- $_ := set $context "publisher" $publisher -}}
+{{- end -}}
 {{- $name := include "obsr.storageName" $context -}}
 {{- $governing := include "obsr.storageGoverningService" $context }}
 ---
 {{ include "obsr.configMap" $context }}
+{{- with $context.publisher }}
+---
+{{ include "obsr.configMap" . }}
+{{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -99,6 +111,26 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+        {{- with $context.publisher }}
+        - name: publisher
+          image: {{ include "obsr.image" . | quote }}
+          imagePullPolicy: {{ default "IfNotPresent" $root.Values.publisher.image.pullPolicy }}
+          command: [obsr-backend]
+          args: [publisher, --config, /etc/obsr/{{ include "obsr.configFilename" . }}]
+          {{- include "obsr.containerSecurity" . | nindent 10 }}
+          ports:
+            {{- include "obsr.adminContainerPort" . | nindent 12 }}
+          {{- include "obsr.adminProbes" . | nindent 10 }}
+          {{- include "obsr.storageVolumeMounts" . | nindent 10 }}
+          {{- with $root.Values.publisher.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $root.Values.publisher.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        {{- end }}
       {{- include "obsr.storageVolumes" $context | nindent 6 }}
   volumeClaimTemplates:
     - metadata:

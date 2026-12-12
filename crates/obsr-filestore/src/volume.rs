@@ -23,11 +23,11 @@ use crate::{
 };
 
 const LOCK_STRIPES: usize = 64;
-const FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
+pub(crate) const FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
 const DIR_MODE: Mode = FILE_MODE.union(Mode::XUSR);
 const NO_FOLLOW: OFlags = OFlags::CLOEXEC.union(OFlags::NOFOLLOW);
 const DIR_FLAGS: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(NO_FOLLOW);
-const FILE_FLAGS: OFlags = OFlags::NONBLOCK.union(NO_FOLLOW);
+pub(crate) const FILE_FLAGS: OFlags = OFlags::NONBLOCK.union(NO_FOLLOW);
 
 /// Per-volume limits for incoming objects.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -55,21 +55,22 @@ impl VolumeIdentity {
     }
 
     fn marker(&self) -> Result<String, StoreError> {
-        let valid = |value: &str| {
-            !value.is_empty() && value.len() <= 255 && !value.chars().any(char::is_control)
-        };
-        if !valid(&self.kind) || !valid(&self.shard) {
+        if !valid_identity_component(&self.kind) || !valid_identity_component(&self.shard) {
             return Err(StoreError::InvalidIdentity);
         }
         Ok(format!("obsr-volume-v1\n{}\n{}\n", self.kind, self.shard))
     }
 }
 
-/// A handle to an exclusively owned, local POSIX volume.
+pub(crate) fn valid_identity_component(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 255 && !value.chars().any(char::is_control)
+}
+
+/// The exclusive primary handle to a local POSIX volume.
 ///
-/// The Pod must have exclusive control of the volume's contents and mount
-/// topology. The filesystem lock prevents a second cooperating opener; it
-/// does not isolate the volume from other privileged processes.
+/// The Pod must have exclusive control of the volume's contents and mount topology.
+/// The filesystem lock prevents a second primary opener, but a repository volume
+/// can concurrently have a publisher writing its own reserved namespace.
 #[derive(Clone, Debug)]
 pub struct Volume(pub(crate) Arc<Inner>);
 
@@ -238,7 +239,7 @@ fn allocation_unit(stats: &StatVfs) -> u64 {
     }
 }
 
-fn open_root(path: &Path) -> Result<OwnedFd, StoreError> {
+pub(crate) fn open_root(path: &Path) -> Result<OwnedFd, StoreError> {
     if path.as_os_str().is_empty() {
         return Err(StoreError::InvalidPath);
     }
@@ -254,7 +255,7 @@ fn open_root(path: &Path) -> Result<OwnedFd, StoreError> {
     Ok(dir)
 }
 
-fn walk(
+pub(crate) fn walk(
     root: &OwnedFd,
     path: Option<&str>,
     mut next: impl FnMut(std::os::fd::BorrowedFd<'_>, &str) -> Result<OwnedFd, StoreError>,
@@ -328,7 +329,7 @@ pub(crate) fn check_destination(
     }
 }
 
-fn check_regular(fd: impl AsFd, device: Dev) -> Result<(), StoreError> {
+pub(crate) fn check_regular(fd: impl AsFd, device: Dev) -> Result<(), StoreError> {
     let stat = fs::fstat(fd)?;
     check_device(&stat, device)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {

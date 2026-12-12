@@ -2,7 +2,7 @@
 
 This chart supplies the deployment conventions for OBSR and runs the
 OBS-compatible API, browser UI, source and repository storage shards,
-dispatcher, and build workers.
+dispatcher, signer, repository publisher, and build workers.
 Kubernetes 1.34 or newer and Helm 3.18 or newer are required. For a local
 cluster see the [kind guide](../../kind/); for production see the
 [RKE2 example](docs/rke2.md).
@@ -26,7 +26,8 @@ will integrate the schemas exported by `obsr-admin config schema`.
   a writable `/tmp`, mount an explicit `emptyDir` there rather than
   making the root filesystem writable. A privileged build worker must
   opt out explicitly and run in a separately administered namespace.
-- Keep `/livez`, `/readyz` and `/metrics` on internal port `9464`. Point
+- Keep `/livez`, `/readyz` and `/metrics` on internal port `9464` (`9465`
+  for the publisher sharing the repostore Pod). Point
   kubelet probes at the admin listener; never publish it via a public route.
 - Pass the component's `config`, `podAnnotations` and list of `dependencies`
   (`database`, `redis`, `oidc` as appropriate) to `obsr.configMap`,
@@ -58,8 +59,9 @@ will integrate the schemas exported by `obsr-admin config schema`.
   runtime override, and put only the password in the new Secret key.
 - Image names follow the executable, not the workload:
   `<global.image.registry>/obsr-<binary>` (for example, `obsr-api`).
-  Backend role templates (`srcstore`, `repostore`, `scheduler`, `dispatcher`,
-  `signer`, and `publisher`) pass `imageName: backend` to `obsr.image`;
+  Backend roles (`srcstore`, `repostore`, `scheduler`, `dispatcher`, and
+  `signer`) use `obsr-backend`. The publisher uses `obsr-publisher`,
+  which includes the backend executable and `createrepo_c`;
   the migration Job uses `obsr-admin`. The tag defaults to the chart's
   `appVersion`. Set `global.image.registry` and `<role>.image.tag` for your
   deployment, using `migrations.image` for the Job. Set
@@ -146,6 +148,39 @@ networkPolicy:
   `metricsFrom` peer and `<role>.metrics: true`. With default-deny egress
   enabled, explicitly allow DNS, PostgreSQL, the Kubernetes API for
   TokenReview, and any other configured upstream such as the signer.
+
+## Repository publication and downloads
+
+With repostore configured, set `publisher.enabled: true` to publish signed
+rpm-md snapshots. Each repository shard gets one publisher in the repostore
+Pod. Both containers run as UID 10001 and mount the entire `ReadWriteOnce`
+volume at `/var/lib/obsr/data`. Use a local POSIX filesystem supporting hard
+links, atomic rename and file locks. Do not split `build/` and `published/`
+into separate mounts. The publisher reads build results and writes only
+under `published/` on that volume.
+
+The publisher inherits the signer endpoint and projected signer token from
+repostore. Provision a usable signing key before publishing. Configure
+`publisher.image`, `publisher.resources` and `publisher.config` separately;
+Pod scheduling and network policy belong to `repostore`. Enabling repostore
+metrics also allows the metrics peer to reach the publisher on TCP 9465.
+Budget PostgreSQL connections for **each shard's** publisher pool plus one
+direct session per concurrent publication. Set
+`publisher.config.publisher.max_concurrency` (default 4) within the available
+connection budget.
+
+With routing enabled, `routing.routes.download` sends anonymous requests
+under `https://download.<global.domain>/repositories/` to the default
+repostore shard on port 8080. Set `routing.hosts.download` for another
+hostname, and set `download_url` in OBSR `/configuration` to the public
+base URL including `/repositories` without a trailing slash. For example,
+`home:foo` uses `/repositories/home:/foo/<repository>/`. Only one shard can
+serve this route; select it with `routing.routes.download.shard`. The route
+does not change the origin advertised to workers. Configure Gateway DNS and
+TLS for this host. The chart allows the configured Gateway peer on the data
+port by default when this route is active; an explicit
+`networkPolicy.allow.repostore.gateway: false` takes precedence. To publish
+without an external download route, set `routing.routes.download: null`.
 
 ## Build scheduling
 
@@ -277,7 +312,7 @@ hostname. The gRPC worker hostname must remain distinct from HTTP hosts.
 The `ui` and `uiApi` entries render `<release>-ui` and `<release>-ui-api`.
 Set either entry to `null` if you manage that route separately.
 
-Storage routes select `shard` by name, or the role's default shard when
+Worker storage routes select `shard` by name, or the role's default shard when
 omitted. Only HTTP routes on `/<component>/<shard>/` are exposed; routes
 cannot use an alternate prefix, backend port, or Ingress rewrite annotation
 to publish the internal storage API. Omit `paths` and `backend` for storage
