@@ -11,3 +11,6 @@ signer:
     kek_file: /run/secrets/obsr/signer-kek
   max_concurrency: 4
   key_cache_ttl: "5m"
+  service_auth:
+    allowed_service_accounts: ["system:serviceaccount:obsr:obsr-repostore"]
+  key_admin_service_accounts: ["system:serviceaccount:obsr:obsr-api"]

@@ -1,12 +1,18 @@
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
 
 use crate::{
     Component, ComponentConfig, Secret, Validate, ValidationIssues,
-    sections::{DatabaseConfig, Duration, LogConfig, ProbesConfig},
+    sections::{
+        DatabaseConfig, Duration, LogConfig, ProbesConfig, STORAGE_AUDIENCE, TokenReviewConfig,
+        default_cache_ttl, validate_service_accounts, validate_service_auth,
+    },
 };
+
+const SIGNER_AUDIENCE: &str = "obsr-signer";
 
 /// Configuration for a signer service.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -32,6 +38,7 @@ impl ComponentConfig for SignerConfig {
 impl Validate for SignerConfig {
     fn validate(&self, issues: &mut ValidationIssues) {
         self.database.validate(issues);
+        self.signer.validate(issues);
     }
 }
 
@@ -45,12 +52,77 @@ pub struct SignerSettings {
     /// Backend for accessing project signing keys.
     pub key_backend: KeyBackend,
     /// Maximum number of concurrent signing operations.
-    pub max_concurrency: u32,
-    /// Lifetime of cached project signing keys.
+    pub max_concurrency: NonZeroU32,
+    /// Lifetime of cached project signing keys, from 1s through 1h.
     pub key_cache_ttl: Duration,
+    /// Caller authentication and signing permissions.
+    pub service_auth: SignerAuthConfig,
+    /// Accounts allowed to call `CreateKey` and `ExtendKey`, separate from signing callers.
+    /// An empty list denies both RPCs. Both lists share the audience and TokenReview settings.
+    #[serde(default)]
+    pub key_admin_service_accounts: Vec<String>,
+}
+
+impl Validate for SignerSettings {
+    fn validate(&self, issues: &mut ValidationIssues) {
+        let auth = &self.service_auth;
+        validate_service_auth(
+            "signer.service_auth",
+            &auth.audience,
+            &auth.allowed_service_accounts,
+            &auth.token_review,
+            auth.cache_ttl,
+            issues,
+        );
+        if auth.audience == STORAGE_AUDIENCE {
+            issues.add(
+                "signer.service_auth.audience",
+                "must differ from the storage audience",
+            );
+        }
+        let admins = &self.key_admin_service_accounts;
+        validate_service_accounts("signer.key_admin_service_accounts", admins, issues);
+        for (index, account) in admins.iter().enumerate() {
+            if auth.allowed_service_accounts.contains(account) {
+                issues.add(
+                    format!("signer.key_admin_service_accounts[{index}]"),
+                    "must not also appear in signer.service_auth.allowed_service_accounts",
+                );
+            }
+        }
+        if !(Duration::from_secs(1)..=Duration::from_secs(3600)).contains(&self.key_cache_ttl) {
+            issues.add("signer.key_cache_ttl", "must be between 1s and 1h");
+        }
+    }
+}
+
+/// Authenticate callers from either account list, then authorize each RPC separately.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct SignerAuthConfig {
+    /// Audience expected in caller tokens, distinct from the storage audience.
+    #[serde(default = "default_audience")]
+    #[schemars(length(min = 1), extend("not" = {"const": STORAGE_AUDIENCE}))]
+    pub audience: String,
+    /// Accounts allowed to call `PrepareSignature` and `SignDigest`, in
+    /// `system:serviceaccount:<namespace>:<name>` form.
+    #[schemars(length(min = 1))]
+    pub allowed_service_accounts: Vec<String>,
+    /// Kubernetes TokenReview endpoint and credentials.
+    #[serde(default)]
+    pub token_review: TokenReviewConfig,
+    /// How long to cache a token review, up to 10m; 0s disables caching.
+    #[serde(default = "default_cache_ttl")]
+    pub cache_ttl: Duration,
+}
+
+fn default_audience() -> String {
+    SIGNER_AUDIENCE.to_owned()
 }
 
 /// Backend for unwrapping or using project signing keys.
+/// Only `envelope` is supported; plaintext private key files are not accepted.
 #[derive(Debug, JsonSchema)]
 #[schemars(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]

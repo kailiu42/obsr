@@ -13,5 +13,5 @@ pub use api::{ApiConfig, ApiSettings, RateLimitConfig, RateLimitQuota};
 pub use dispatcher::{DispatcherConfig, DispatcherSettings, DispatcherTlsConfig};
 pub use publisher::{PublisherConfig, PublisherSettings};
 pub use scheduler::{SchedulerConfig, SchedulerSettings};
-pub use signer::{KeyBackend, SignerConfig, SignerSettings};
+pub use signer::{KeyBackend, SignerAuthConfig, SignerConfig, SignerSettings};
 pub use storage::{RepostoreConfig, SrcstoreConfig, StorageConfig};
