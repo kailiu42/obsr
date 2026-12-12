@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use obsr_db::build::jobs::{
-    BuildJobRepository, BuildJobState, CancelMode, FailureStage, JobAttempt, JobLease, MatchCursor,
-    NewBuildJob, PgBuildJobs,
+    BuildJobRepository, BuildJobState, CancelMode, CommitStatus, FailureStage, JobAttempt,
+    JobLease, MatchCursor, NewBuildJob, PgBuildJobs,
 };
 use obsr_db::build::{ReaperEpoch, Target};
 use obsr_db::dispatch::DispatchQueue;
@@ -11,8 +11,9 @@ use obsr_model::types::{BuildOutcome, JobId, MultibuildName, Prpa};
 use sqlx::PgConnection;
 use sqlx::postgres::PgTransaction;
 use time::OffsetDateTime;
+use tokio::time::timeout;
 
-use super::{Fixture, SRCMD5, selector, undispatched};
+use super::{DEADLINE, Fixture, SRCMD5, selector, undispatched};
 
 const LIVE_LEASE: Duration = Duration::from_secs(300);
 const BUILDINFO: &str = "<buildinfo>\r\n  <project>Test</project><!-- café -->\r\n</buildinfo>\n";
@@ -339,6 +340,96 @@ async fn active_jobs_return_assignment_details_sorted_by_worker_and_id() {
 }
 
 #[tokio::test]
+async fn active_leases_for_worker_return_only_current_leases_in_job_id_order() {
+    let fixture = Fixture::start().await;
+    let a_dispatched = fixture.schedule("a-dispatched", false).await;
+    let b_dispatched = fixture.schedule("b-dispatched", false).await;
+    let a_handed_over = fixture.schedule("a-handed-over", false).await;
+    let b_building = fixture.schedule("b-building", false).await;
+    let a_building = fixture.schedule("a-building", false).await;
+
+    // Claim in a different order so lease IDs cannot stand in for job IDs.
+    let a_building = claim_job(&fixture, a_building, "worker-a").await;
+    let b_building = claim_job(&fixture, b_building, "worker-b").await;
+    let original = claim_job(&fixture, a_handed_over, "worker-a").await;
+    let b_dispatched = claim_job(&fixture, b_dispatched, "worker-b").await;
+    let a_dispatched = claim_job(&fixture, a_dispatched, "worker-a").await;
+
+    let released = fixture.schedule("released", false).await;
+    let released = claim_job(&fixture, released, "worker-a").await;
+    let finished = fixture.schedule("finished", false).await;
+    let finished = claim_job(&fixture, finished, "worker-a").await;
+    let cancelled = fixture.schedule("cancelled", false).await;
+    let cancelled = claim_job(&fixture, cancelled, "worker-a").await;
+    fixture.schedule("fresh", false).await;
+
+    let mut tx = fixture.begin().await;
+    for lease in [a_building, b_building] {
+        PgBuildJobs
+            .mark_started(&mut tx, lease)
+            .await
+            .expect("start the claimed job");
+    }
+    let replacement = PgBuildJobs
+        .hand_over(&mut tx, original, "replacement-session", LIVE_LEASE)
+        .await
+        .expect("hand over worker A's job")
+        .lease;
+    assert_ne!(replacement.lease_id, original.lease_id);
+    PgBuildJobs
+        .release(&mut tx, released)
+        .await
+        .expect("release the job back to the queue");
+    assert_eq!(
+        PgBuildJobs
+            .commit_result(&mut tx, finished, &BuildOutcome::Succeeded, &[])
+            .await
+            .expect("finish the job"),
+        CommitStatus::Accepted
+    );
+    PgBuildJobs
+        .cancel(&mut tx, &fixture.epoch, cancelled.job, CancelMode::Discard)
+        .await
+        .expect("discard the live job");
+    PgBuildJobs
+        .release(&mut tx, cancelled)
+        .await
+        .expect("release the discarded job");
+    tx.commit().await.expect("commit job changes");
+    assert_eq!(fixture.state(released.job.id).await, "scheduled");
+    assert_eq!(fixture.state(finished.job.id).await, "finished");
+    assert_eq!(fixture.state(cancelled.job.id).await, "cancelled");
+
+    let mut conn = fixture.test.db().pool().acquire().await.expect("read jobs");
+    assert_eq!(
+        PgBuildJobs
+            .active_leases_for_worker(&mut conn, "worker-a")
+            .await
+            .expect("list worker A's active leases"),
+        [a_dispatched, replacement, a_building]
+    );
+    assert_eq!(
+        PgBuildJobs
+            .active_leases_for_worker(&mut conn, "worker-b")
+            .await
+            .expect("list worker B's active leases"),
+        [b_dispatched, b_building]
+    );
+    for worker in ["unknown-worker", ""] {
+        assert!(
+            PgBuildJobs
+                .active_leases_for_worker(&mut conn, worker)
+                .await
+                .expect("look up leases for an unmatched worker")
+                .is_empty(),
+            "unexpected active leases for {worker:?}"
+        );
+    }
+    drop(conn);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn active_for_package_requires_the_exact_target_and_an_active_attempt() {
     let fixture = Fixture::start().await;
     let package: MultibuildName = "pkg:flavor".parse().expect("valid package");
@@ -488,6 +579,140 @@ async fn scheduled_counts_include_only_eligible_jobs_per_architecture() {
         [(arm, 1), (fixture.target.arch.clone(), 2)]
     );
     tx.commit().await.expect("commit scheduled job fixtures");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn has_claimable_requires_a_scheduled_job_with_attempts_left_for_the_arch() {
+    let fixture = Fixture::start().await;
+    let queue = &fixture.queue;
+    let arch = &fixture.target.arch;
+    assert!(
+        !queue.has_claimable(arch).await.expect("check empty queue"),
+        "an empty queue has no claimable jobs"
+    );
+
+    let pool = fixture.test.db().pool();
+    let other_arch = fixture.schedule("other-arch", false).await;
+    sqlx::query("UPDATE build_jobs SET arch = 'aarch64' WHERE id = $1")
+        .bind(other_arch.get())
+        .execute(pool)
+        .await
+        .expect("schedule for a second architecture");
+    let arm = "aarch64".parse().expect("valid second architecture");
+    assert!(
+        !queue.has_claimable(arch).await.expect("check target arch"),
+        "a job on another architecture does not count"
+    );
+    assert!(
+        queue.has_claimable(&arm).await.expect("check second arch"),
+        "the job counts for its own architecture"
+    );
+
+    let exhausted = fixture.schedule("exhausted", false).await;
+    sqlx::query("UPDATE build_jobs SET attempt = max_attempts WHERE id = $1")
+        .bind(exhausted.get())
+        .execute(pool)
+        .await
+        .expect("exhaust the scheduled job");
+    assert!(
+        !queue
+            .has_claimable(arch)
+            .await
+            .expect("check exhausted job"),
+        "a scheduled job at its attempt cap does not count"
+    );
+
+    let dispatched = fixture.schedule("dispatched", false).await;
+    claim_job(&fixture, dispatched, "worker").await;
+    assert!(
+        !queue
+            .has_claimable(arch)
+            .await
+            .expect("check dispatched job"),
+        "a dispatched job does not count"
+    );
+
+    fixture.schedule("fresh", false).await;
+    assert!(
+        queue.has_claimable(arch).await.expect("check fresh job"),
+        "a fresh scheduled job on the target architecture counts"
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn has_claimable_ignores_worker_badhost_penalties() {
+    let fixture = Fixture::start().await;
+    let id = fixture.schedule("badhost", false).await;
+    let lease = claim_job(&fixture, id, "worker-a").await;
+    assert_eq!(
+        fixture
+            .commit(lease, &BuildOutcome::BadHost, &[])
+            .await
+            .expect("commit worker A's badhost result"),
+        CommitStatus::Accepted
+    );
+    let claimed = fixture
+        .queue
+        .claim_matching(
+            &selector("read-session"),
+            1,
+            LIVE_LEASE,
+            "worker-a",
+            &mut MatchCursor::default(),
+            |_| true,
+        )
+        .await
+        .expect("try to claim from the penalized worker");
+    assert!(claimed.is_empty(), "the penalized worker cannot claim");
+    assert!(
+        fixture
+            .queue
+            .has_claimable(&fixture.target.arch)
+            .await
+            .expect("check claimability after badhost"),
+        "the job can still be claimed by another worker"
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn has_claimable_counts_a_locked_scheduled_job_without_waiting() {
+    let fixture = Fixture::start().await;
+    let id = fixture.schedule("locked", false).await;
+    let mut lock = fixture.begin().await;
+    sqlx::query("SELECT id FROM build_jobs WHERE id = $1 FOR UPDATE")
+        .bind(id.get())
+        .fetch_one(&mut *lock)
+        .await
+        .expect("lock the sole scheduled job");
+
+    let arch = &fixture.target.arch;
+    let queue = &fixture.queue;
+    assert!(
+        timeout(DEADLINE, queue.has_claimable(arch))
+            .await
+            .expect("claimability check must not wait for the row lock")
+            .expect("check the locked scheduled job"),
+        "a row lock does not hide the scheduled job from the probe"
+    );
+    let claimed = timeout(
+        DEADLINE,
+        queue.claim_matching(
+            &selector("read-session"),
+            1,
+            LIVE_LEASE,
+            "worker",
+            &mut MatchCursor::default(),
+            |_| true,
+        ),
+    )
+    .await
+    .expect("matching claim must not wait for the row lock")
+    .expect("try to claim the locked job");
+    assert!(claimed.is_empty(), "matching claims skip the locked job");
+    lock.rollback().await.expect("release the row lock");
     fixture.close().await;
 }
 
