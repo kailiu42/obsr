@@ -348,7 +348,7 @@ printf '<repomd>%s</repomd>\n' "$tree" >repodata/repomd.xml
 
     pub async fn unpublish(&self, enqueue: bool) -> Result<i64> {
         let mut tx = self.db().pool().begin().await?;
-        advisory::xact_lock(&mut tx, "publish-order", &self.id.to_string()).await?;
+        advisory::xact_lock(&mut tx, "publish-request", &self.id.to_string()).await?;
         let row = PgPublishedRepos
             .get(&mut tx, self.id)
             .await?

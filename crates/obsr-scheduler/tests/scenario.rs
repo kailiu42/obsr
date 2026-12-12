@@ -239,7 +239,7 @@ async fn completion_waits_for_unpublish_and_records_its_generation() -> Result<(
         .await?;
     let id = f.target(STARTER).target.repository_id;
     let mut tx = f.pool().begin().await?;
-    advisory::xact_lock(&mut tx, "publish-order", &id.to_string()).await?;
+    advisory::xact_lock(&mut tx, "publish-request", &id.to_string()).await?;
     let started = PgPublishedRepos.begin(&mut tx, id).await?;
     let withdrawn = PgPublishedRepos.unpublish(&mut tx, id, started).await?;
 

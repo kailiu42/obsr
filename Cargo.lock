@@ -4274,6 +4274,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hex",
+ "metrics",
  "obsr-config",
  "obsr-db",
  "obsr-filestore",
