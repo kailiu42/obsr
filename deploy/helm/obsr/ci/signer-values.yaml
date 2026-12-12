@@ -1,0 +1,49 @@
+global:
+  domain: ci.example.test
+database:
+  url: postgresql://obsr@ci-postgres.obsr.svc/obsr
+  existingSecret: ci-database
+api:
+  enabled: true
+repostore:
+  enabled: true
+  shards:
+    - name: main
+      default: true
+      persistence:
+        size: 4Gi
+  serviceAuth:
+    allowedServiceAccounts:
+      - system:serviceaccount:obsr:ci-repostore-caller
+signer:
+  enabled: true
+  kek:
+    existingSecret: ci-signer-kek
+    key: encoded-key
+  serviceAuth:
+    audience: ci-signing
+networkPolicy:
+  allow:
+    signer:
+      egress:
+        - to:
+            - podSelector:
+                matchLabels:
+                  app: postgres
+          ports:
+            - {protocol: TCP, port: 5432}
+        - to:
+            - ipBlock:
+                cidr: 192.0.2.1/32
+          ports:
+            - {protocol: TCP, port: 443}
+        - to:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: kube-system
+              podSelector:
+                matchLabels:
+                  k8s-app: kube-dns
+          ports:
+            - {protocol: UDP, port: 53}
+            - {protocol: TCP, port: 53}

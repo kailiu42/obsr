@@ -1,0 +1,198 @@
+suite: artifact signing
+templates:
+  - templates/signer/configmap.yaml
+  - templates/signer/deployment.yaml
+  - templates/signer/global-key-job.yaml
+  - templates/signer/pdb.yaml
+  - templates/signer/service.yaml
+  - templates/signer/serviceaccount.yaml
+  - templates/storage/auth.yaml
+  - templates/storage/shards.yaml
+release:
+  name: check
+  namespace: obsr
+tests:
+  - it: does not deploy signer workloads until enabled
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: separates signing from key administration and gives neither RPC to the reviewer identity
+    templates: [templates/signer/configmap.yaml]
+    values: [../ci/signer-values.yaml]
+    asserts:
+      - equal:
+          path: data["signer.yaml"]
+          parse: yaml
+          innerPath: signer.service_auth
+          value:
+            audience: ci-signing
+            allowed_service_accounts: [system:serviceaccount:obsr:check-repostore]
+            token_review:
+              api_server: https://kubernetes.default.svc/
+              ca_file: /var/run/secrets/obsr/kubernetes/ca.crt
+              token_file: /var/run/secrets/obsr/kubernetes/token
+      - equal:
+          path: data["signer.yaml"]
+          parse: yaml
+          innerPath: signer.key_admin_service_accounts
+          value: [system:serviceaccount:obsr:check-api]
+
+  - it: rejects key administration accounts which can also sign
+    templates: [templates/signer/deployment.yaml]
+    values: [../ci/signer-values.yaml]
+    set:
+      signer.keyAdminServiceAccounts: [system:serviceaccount:obsr:check-repostore]
+    asserts:
+      - failedTemplate:
+          errorPattern: ServiceAccount allowlists must not overlap
+
+  - it: mounts the KEK only through its restricted Secret file and reviews tokens with a separate credential
+    templates: [templates/signer/deployment.yaml, templates/signer/configmap.yaml]
+    values: [../ci/signer-values.yaml]
+    asserts:
+      - equal:
+          path: data["signer.yaml"]
+          parse: yaml
+          innerPath: signer.key_backend
+          value:
+            type: envelope
+            kek_file: /etc/obsr/secrets/signer/kek
+        template: templates/signer/configmap.yaml
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+        template: templates/signer/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: signer-kek
+            mountPath: /etc/obsr/secrets/signer
+            readOnly: true
+        template: templates/signer/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: signer-kek
+            secret:
+              secretName: ci-signer-kek
+              defaultMode: 256
+              items:
+                - key: encoded-key
+                  path: kek
+        template: templates/signer/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: reviewer
+            projected:
+              defaultMode: 288
+              sources:
+                - serviceAccountToken:
+                    path: token
+                    expirationSeconds: 3600
+                - configMap:
+                    name: kube-root-ca.crt
+                    items:
+                      - key: ca.crt
+                        path: ca.crt
+        template: templates/signer/deployment.yaml
+
+  - it: does not expose the admin port on the internal h2c Service
+    templates: [templates/signer/service.yaml]
+    values: [../ci/signer-values.yaml]
+    asserts:
+      - equal:
+          path: spec.type
+          value: ClusterIP
+      - equal:
+          path: spec.ports
+          value:
+            - name: grpc
+              port: 9443
+              targetPort: grpc
+              appProtocol: kubernetes.io/h2c
+
+  - it: points repostore at the local Service when no endpoint is configured
+    templates: [templates/storage/shards.yaml]
+    values: [../ci/signer-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-repostore-main-config
+    asserts:
+      - equal:
+          path: data["repostore.yaml"]
+          parse: yaml
+          innerPath: signer_endpoint
+          value: http://check-signer.obsr.svc:9443/
+
+  - it: projects a caller token matching the signer audience without mounting the KEK in repostore
+    templates: [templates/storage/shards.yaml]
+    values: [../ci/signer-values.yaml]
+    documentSelector:
+      path: spec.template.metadata.labels["app.kubernetes.io/component"]
+      value: repostore
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: signer-client-token
+            projected:
+              defaultMode: 288
+              sources:
+                - serviceAccountToken:
+                    audience: ci-signing
+                    path: token
+                    expirationSeconds: 3600
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: signer-client-token
+            mountPath: /var/run/secrets/obsr/signer
+            readOnly: true
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: signer-kek
+          any: true
+
+  - it: grants TokenReview to signer and repostore, not signing callers or key administrators
+    templates: [templates/storage/auth.yaml]
+    values: [../ci/signer-values.yaml]
+    documentSelector:
+      path: kind
+      value: ClusterRoleBinding
+    asserts:
+      - equal:
+          path: subjects
+          value:
+            - {kind: ServiceAccount, name: check-repostore, namespace: obsr}
+            - {kind: ServiceAccount, name: check-signer, namespace: obsr}
+
+  - it: does not generate any global key by default even with the signer enabled
+    templates: [templates/signer/global-key-job.yaml]
+    values: [../ci/signer-values.yaml]
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: runs kind's explicit bootstrap after migration with no reviewer token or signing listener
+    templates: [templates/signer/global-key-job.yaml]
+    values: [../../../kind/values-dev.yaml]
+    asserts:
+      - equal:
+          path: metadata.annotations["helm.sh/hook"]
+          value: post-install,post-upgrade
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/component"]
+          value: signer-key
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: [signer, key, generate, --config, /etc/obsr/signer.yaml, --global, --user-id, 'OBSR kind development <signer@obsr.localhost>', --if-missing]
+      - notExists:
+          path: spec.template.spec.containers[0].ports
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: reviewer
+          any: true

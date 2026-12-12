@@ -38,6 +38,37 @@ readinessProbe:
     port: admin
 {{- end -}}
 
+{{- define "obsr.tokenReviewDirectory" -}}/var/run/secrets/obsr/kubernetes{{- end -}}
+
+{{- define "obsr.tokenReviewConfig" -}}
+{{- $directory := include "obsr.tokenReviewDirectory" . -}}
+api_server: https://kubernetes.default.svc/
+ca_file: {{ $directory }}/ca.crt
+token_file: {{ $directory }}/token
+{{- end -}}
+
+{{- define "obsr.tokenReviewVolume" -}}
+- name: reviewer
+  projected:
+    defaultMode: 288 # 0440
+    sources:
+      # Omit audience: the reviewer credential must be for the Kubernetes API.
+      - serviceAccountToken:
+          path: token
+          expirationSeconds: 3600
+      - configMap:
+          name: kube-root-ca.crt
+          items:
+            - key: ca.crt
+              path: ca.crt
+{{- end -}}
+
+{{- define "obsr.tokenReviewMount" -}}
+- name: reviewer
+  mountPath: {{ include "obsr.tokenReviewDirectory" . }}
+  readOnly: true
+{{- end -}}
+
 {{- define "obsr.configFilename" -}}
 {{- if eq .component "migrate" -}}admin.yaml
 {{- else -}}{{ include "obsr.componentName" . }}.yaml

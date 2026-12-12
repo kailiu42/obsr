@@ -46,6 +46,84 @@ tests:
       - failedTemplate:
           errorPattern: may only list storage port 8080
 
+  - it: allows signer ingress only from release repostore and API on 9443
+    values: [../ci/signer-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-signer
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/component: repostore
+                      app.kubernetes.io/instance: check
+                      app.kubernetes.io/part-of: obsr
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/component: api
+                      app.kubernetes.io/instance: check
+                      app.kubernetes.io/part-of: obsr
+              ports:
+                - protocol: TCP
+                  port: 9443
+      - equal:
+          path: spec.policyTypes
+          value: [Ingress, Egress]
+      - equal:
+          path: spec.podSelector.matchExpressions
+          value:
+            - key: app.kubernetes.io/component
+              operator: In
+              values: [signer, signer-key]
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - podSelector:
+                    matchLabels:
+                      app: postgres
+              ports:
+                - {protocol: TCP, port: 5432}
+            - to:
+                - ipBlock:
+                    cidr: 192.0.2.1/32
+              ports:
+                - {protocol: TCP, port: 443}
+            - to:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: kube-system
+                  podSelector:
+                    matchLabels:
+                      k8s-app: kube-dns
+              ports:
+                - {protocol: UDP, port: 53}
+                - {protocol: TCP, port: 53}
+
+  - it: adds only the signer Service's destination port for repostore egress
+    values: [../ci/signer-values.yaml]
+    set:
+      networkPolicy.egress.enabled: true
+    documentSelector:
+      path: metadata.name
+      value: check-repostore
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/component: signer
+                      app.kubernetes.io/instance: check
+                      app.kubernetes.io/part-of: obsr
+              ports:
+                - protocol: TCP
+                  port: 9443
+
   - it: denies unapproved ingress for release pods without cutting off their egress
     documentSelector:
       path: metadata.name

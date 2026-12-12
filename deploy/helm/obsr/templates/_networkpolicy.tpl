@@ -3,6 +3,14 @@
 {{- $allow := get $policy.allow .component | default dict -}}
 {{- $components := $allow.components | default list -}}
 {{- $ports := $allow.ports -}}
+{{- $signer := eq .component "signer" -}}
+{{- if $signer -}}
+  {{- $components = list "repostore" "api" -}}
+  {{- $ports = list (include "obsr.signer.port" .) -}}
+  {{- if not $allow.egress -}}
+    {{- fail "networkPolicy.allow.signer.egress must allow PostgreSQL, the Kubernetes API and DNS" -}}
+  {{- end -}}
+{{- end -}}
 {{- if include "obsr.isStorage" .component -}}
   {{- $ports = list (include "obsr.storagePort" .) -}}
   {{- if .root.Values.scheduler.enabled -}}
@@ -20,7 +28,7 @@
 {{- $appIngress := or $components $allow.gateway -}}
 {{- $ingress := or $appIngress $allow.metrics -}}
 {{- $egress := list -}}
-{{- if $policy.egress.enabled -}}
+{{- if or $signer $policy.egress.enabled -}}
   {{- $egress = $allow.egress | default list -}}
   {{- if eq .component "scheduler" -}}
     {{- if not $egress -}}
@@ -38,6 +46,11 @@
       {{- $egress = append $egress (dict "to" $stores "ports" (list (dict "protocol" "TCP" "port" $port))) -}}
     {{- end -}}
   {{- end -}}
+{{- end -}}
+{{- if and $policy.egress.enabled (eq .component "repostore") .root.Values.signer.enabled -}}
+  {{- $peer := include "obsr.selectorLabels" (dict "root" .root "component" "signer") | fromYaml -}}
+  {{- $rule := dict "to" (list (dict "podSelector" (dict "matchLabels" $peer))) "ports" (list (dict "protocol" "TCP" "port" (int (include "obsr.signer.port" .)))) -}}
+  {{- $egress = append ($egress | default list) $rule -}}
 {{- end -}}
 {{- if or $ingress $egress }}
 {{- if and $appIngress (not $ports) -}}
@@ -58,7 +71,15 @@ metadata:
 spec:
   podSelector:
     matchLabels:
+      {{- if $signer }}
+      {{- include "obsr.releaseSelectorLabels" .root | nindent 6 }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values: [signer, signer-key]
+      {{- else }}
       {{- include "obsr.selectorLabels" . | nindent 6 }}
+      {{- end }}
   policyTypes:
     {{- if $ingress }}
     - Ingress

@@ -164,6 +164,10 @@ up() {
         openssl rand -base64 32 >"$state/api-session.keys.next"
         mv "$state/api-session.keys.next" "$state/api-session.keys"
     fi
+    if [[ ! -s $state/signer.kek ]]; then
+        openssl rand -base64 32 >"$state/signer.kek.next"
+        mv "$state/signer.kek.next" "$state/signer.kek"
+    fi
     credentials
 
     stage 'Create the kind cluster and development namespaces'
@@ -213,6 +217,8 @@ up() {
            data: {"client-secret": ($creds.OBSR_WEBUI_SECRET | @base64)}}
     ' | secret_stream
     k -n obsr create secret generic obsr-api-session --from-file="keys=$state/api-session.keys" \
+        --dry-run=client -o yaml | secret_stream
+    k -n obsr create secret generic obsr-signer-kek --from-file="kek=$state/signer.kek" \
         --dry-run=client -o yaml | secret_stream
     if [[ ! -s $state/dispatcher-private.pem ]]; then
         openssl genpkey -algorithm Ed25519 -out "$state/dispatcher-private.pem.next"
@@ -267,7 +273,8 @@ deploy() {
     h upgrade --install obsr "$here/../helm/obsr" --namespace obsr \
         -f "$here/values-dev.yaml" --set-string "global.domain=$domain" \
         --set-string "api.config.oidc.issuer=$issuer" \
-        --set-string "dispatcher.config.oidc.issuer=$issuer" "$@"
+        --set-string "dispatcher.config.oidc.issuer=$issuer" \
+        --set-string "signer.globalKey.userId=OBSR kind development <signer@$domain>" "$@"
 }
 deploy_worker() {
     require_cluster

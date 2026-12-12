@@ -1,0 +1,47 @@
+{{- if .Values.signer.enabled -}}
+{{- $context := dict "root" . "component" "signer" "imageName" "backend" "dependencies" (list "database") -}}
+{{- $_ := set $context "configData" (include "obsr.signer.configData" $context) -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "obsr.componentFullname" $context }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+spec:
+  replicas: {{ .Values.signer.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "obsr.selectorLabels" $context | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "obsr.labels" $context | nindent 8 }}
+      annotations:
+        {{- include "obsr.podAnnotations" $context | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "obsr.componentFullname" $context }}
+      {{- include "obsr.podSecurity" $context | nindent 6 }}
+      {{- with include "obsr.signer.scheduling" .Values.signer | trim }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      containers:
+        - name: signer
+          {{- include "obsr.signer.container" $context | nindent 10 }}
+          args: [signer, serve, --config, /etc/obsr/signer.yaml]
+          ports:
+            - name: grpc
+              containerPort: {{ include "obsr.signer.port" $context }}
+            {{- include "obsr.adminContainerPort" $context | nindent 12 }}
+          {{- include "obsr.adminProbes" $context | nindent 10 }}
+          {{- include "obsr.volumeMounts" $context | nindent 10 }}
+          {{- include "obsr.signer.kekMount" $context | nindent 12 }}
+          {{- include "obsr.tokenReviewMount" $context | nindent 12 }}
+      {{- include "obsr.volumes" $context | nindent 6 }}
+      {{- include "obsr.signer.kekVolume" $context | nindent 8 }}
+      {{- include "obsr.tokenReviewVolume" $context | nindent 8 }}
+{{- end -}}

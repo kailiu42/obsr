@@ -34,11 +34,15 @@ spec:
 {{- /* The Web UI renders its policy in templates/webui/networkpolicy.yaml. */}}
 {{- range $name, $_ := .Values.networkPolicy.allow }}
   {{- $component := get $.Values $name }}
-  {{- if and (ne $name "webui") $component.enabled }}
+  {{- if and (not (has $name (list "webui" "signer"))) $component.enabled }}
     {{- with include "obsr.networkPolicy" (dict "root" $ "component" $name) | trim }}
 ---
 {{ . }}
     {{- end }}
   {{- end }}
+{{- end }}
+{{- if .Values.signer.enabled }}
+---
+{{ include "obsr.networkPolicy" (dict "root" . "component" "signer") | trim }}
 {{- end }}
 {{- end }}
