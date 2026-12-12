@@ -1,0 +1,161 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "OBSR UI API",
+    "version": "1.0.0",
+    "description": "Bootstrap contract for browser sessions and top-level authentication navigation."
+  },
+  "paths": {
+    "/ui-api/v1/session": {
+      "get": {
+        "operationId": "getSession",
+        "summary": "Read the current browser session or the anonymous session state",
+        "security": [{}, { "sessionCookie": [] }],
+        "responses": {
+          "200": {
+            "description": "Current session state",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Session" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
+        }
+      }
+    },
+    "/ui-api/v1/auth/login": {
+      "get": {
+        "operationId": "beginLogin",
+        "summary": "Begin login through a top-level browser navigation",
+        "parameters": [
+          {
+            "name": "return_to",
+            "in": "query",
+            "description": "Root-relative destination after login. It must not start with two slashes or a slash followed by a backslash, contain control characters, or exceed 2048 UTF-8 bytes. Invalid or omitted values are replaced by `/`.",
+            "schema": { "type": "string", "maxLength": 2048 }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "Navigate to the identity provider",
+            "headers": {
+              "Location": {
+                "required": true,
+                "schema": { "type": "string", "format": "uri" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
+        }
+      }
+    },
+    "/ui-api/v1/auth/logout": {
+      "post": {
+        "operationId": "logout",
+        "summary": "End the current browser session",
+        "security": [{}, { "sessionCookie": [] }],
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "description": "Required when a live session exists. Read the token from the current session.",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Local session ended; navigate to the logout URL",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Logout" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/Problem" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "sessionCookie": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-obsr_session"
+      }
+    },
+    "responses": {
+      "Problem": {
+        "description": "The request could not be completed",
+        "content": {
+          "application/problem+json": {
+            "schema": { "$ref": "#/components/schemas/Problem" }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Session": {
+        "type": "object",
+        "required": ["user", "csrf_token", "expires_at", "login_url"],
+        "properties": {
+          "user": {
+            "oneOf": [
+              { "$ref": "#/components/schemas/SessionUser" },
+              { "type": "null" }
+            ]
+          },
+          "csrf_token": { "type": ["string", "null"] },
+          "expires_at": { "type": ["string", "null"], "format": "date-time" },
+          "login_url": {
+            "type": ["string", "null"],
+            "format": "uri-reference",
+            "description": "Login path when login is available and the browser is anonymous."
+          }
+        }
+      },
+      "SessionUser": {
+        "type": "object",
+        "required": ["login", "realname", "email", "global_roles"],
+        "properties": {
+          "login": { "type": "string" },
+          "realname": { "type": ["string", "null"] },
+          "email": { "type": ["string", "null"] },
+          "global_roles": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "Logout": {
+        "type": "object",
+        "required": ["logout_url"],
+        "properties": {
+          "logout_url": {
+            "type": "string",
+            "format": "uri-reference",
+            "description": "Top-level navigation destination, which may be a relative logout handoff path or an HTTPS identity provider URL."
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "required": ["type", "title", "status", "code"],
+        "properties": {
+          "type": { "type": "string", "format": "uri-reference" },
+          "title": { "type": "string" },
+          "status": { "type": "integer", "minimum": 400, "maximum": 599 },
+          "code": {
+            "type": "string",
+            "examples": [
+              "authentication_required",
+              "session_expired",
+              "csrf_failed",
+              "inactive_user",
+              "idp_unavailable",
+              "identity_provider_unavailable"
+            ]
+          }
+        }
+      }
+    }
+  }
+}
