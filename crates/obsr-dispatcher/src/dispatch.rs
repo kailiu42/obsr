@@ -5,6 +5,7 @@ use std::future;
 #[cfg(feature = "testing")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use obsr_db::build::BuildError;
 use obsr_db::build::jobs::{BuildAssignment, BuildJobSelector, MatchCursor, PgBuildJobQueue};
@@ -15,7 +16,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
-use crate::{Gateway, matching};
+use crate::{Gateway, lease, matching};
+
+const DB_BACKOFF_BASE_MS: u64 = 1_000;
+const DB_BACKOFF_LIMIT_MS: u64 = 30_000;
 
 /// Routes claims to the single local coordinator for their build architecture.
 #[derive(Clone, Debug, Default)]
@@ -23,6 +27,8 @@ pub(crate) struct Coordinator {
     lanes: Arc<Mutex<HashMap<Arch, Weak<Lane>>>>,
     #[cfg(feature = "testing")]
     suppress_cancel_hints: Arc<AtomicBool>,
+    #[cfg(feature = "testing")]
+    pub(crate) test_hooks: Arc<crate::testing::LaneHooks>,
 }
 
 #[derive(Debug)]
@@ -38,13 +44,18 @@ struct Request {
     reply: oneshot::Sender<Answer>,
 }
 
-type Claimed = Result<Option<Claim<BuildAssignment>>, BuildError>;
+/// Whether the lane attempted database work for this request.
+pub(crate) enum ClaimResult {
+    Completed(Result<Option<Claim<BuildAssignment>>, BuildError>),
+    /// A preceding request in the batch failed. Retry through session backoff.
+    Deferred,
+    /// No work was attempted and this request does not need backoff.
+    Skipped,
+}
 
 struct Answer {
     cursor: MatchCursor,
-    // A request skipped after an empty scan keeps its place in the idle order.
-    probed: bool,
-    claim: Claimed,
+    result: ClaimResult,
 }
 
 impl Coordinator {
@@ -66,6 +77,8 @@ impl Coordinator {
             gateway.0.shutdown.clone(),
             registered,
             receive,
+            #[cfg(feature = "testing")]
+            self.test_hooks.clone(),
         ));
         lane
     }
@@ -92,6 +105,7 @@ async fn run_lane(
     shutdown: CancellationToken,
     lane: Weak<Lane>,
     mut receive: mpsc::UnboundedReceiver<Request>,
+    #[cfg(feature = "testing")] test_hooks: Arc<crate::testing::LaneHooks>,
 ) {
     let mut batch = Vec::new();
     loop {
@@ -106,6 +120,12 @@ async fn run_lane(
         let Some(_live_lane) = lane.upgrade() else {
             return;
         };
+        #[cfg(feature = "testing")]
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            () = test_hooks.before_batch() => {}
+        }
         batch.push(first);
         // Do not let a stream of fresh requests delay an already waiting batch.
         for _ in 0..receive.len() {
@@ -115,15 +135,22 @@ async fn run_lane(
         batch.sort_by_key(|request| request.idle_since);
 
         let mut exhausted = false;
+        let mut deferred = false;
         for mut request in batch.drain(..) {
             if request.reply.is_closed() {
                 continue;
             }
-            if exhausted || Instant::now() >= request.claim_until {
+            let skipped = if deferred {
+                Some(ClaimResult::Deferred)
+            } else if exhausted || Instant::now() >= request.claim_until {
+                Some(ClaimResult::Skipped)
+            } else {
+                None
+            };
+            if let Some(result) = skipped {
                 let _ = request.reply.send(Answer {
                     cursor: request.cursor,
-                    probed: false,
-                    claim: Ok(None),
+                    result,
                 });
                 continue;
             }
@@ -134,55 +161,64 @@ async fn run_lane(
                 &request.selector.arch,
                 &settings.secure_sandboxes,
             );
-            let mut visited = false;
-            let claim = tokio::select! {
+            // Cutoff only prevents starting a scan. Cancelling an in-flight
+            // scan could lose a claim whose transaction has already committed.
+            let completed = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return,
                 () = request.reply.closed() => continue,
-                () = time::sleep_until(request.claim_until) => {
-                    let _ = request.reply.send(Answer {
-                        cursor: request.cursor,
-                        probed: false,
-                        claim: Ok(None),
-                    });
-                    continue;
-                }
                 result = async {
-                    // SKIP LOCKED can hide a whole page while another replica
-                    // takes one job. Retry a completely empty scan briefly,
-                    // outside the transaction, then return to NOTIFY-driven idle.
                     let mut retry = 0;
                     loop {
+                        #[cfg(feature = "testing")]
+                        test_hooks.record_scan();
                         let mut claims = queue.claim_matching(
                             &request.selector,
                             1,
                             settings.lease_duration.as_std(),
                             &request.profile.worker_id,
                             &mut request.cursor,
-                            |candidate| {
-                                visited = true;
-                                matcher.matches(candidate)
-                            },
+                            |candidate| matcher.matches(candidate),
                         ).await?;
-                        if visited || retry == 2 {
-                            break Ok(claims.pop());
+                        if let Some(claim) = claims.pop() {
+                            #[cfg(feature = "testing")]
+                            test_hooks.after_claim().await;
+                            break Ok(Some(claim));
                         }
+                        if retry == 0 {
+                            // A worker-specific miss or SKIP LOCKED does not
+                            // establish that the next worker will find nothing.
+                            #[cfg(feature = "testing")]
+                            test_hooks.record_has_claimable();
+                            if !queue.has_claimable(&request.selector.arch).await? {
+                                exhausted = true;
+                                break Ok(None);
+                            }
+                        }
+                        if retry == 2 {
+                            break Ok(None);
+                        }
+                        // Give contended rows a chance to unlock outside the transaction.
                         let jitter = uuid::Uuid::new_v4().as_bytes()[0];
-                        let delay = crate::lease::backoff(25, 50, retry, jitter);
+                        let delay = lease::backoff(25, 50, retry, jitter);
                         retry += 1;
-                        time::sleep(std::time::Duration::from_millis(delay)).await;
+                        time::sleep(Duration::from_millis(delay)).await;
+                        if Instant::now() >= request.claim_until {
+                            break Ok(None);
+                        }
                     }
                 } => result,
             };
-            // A profile mismatch does not imply that the next worker cannot build it.
-            exhausted = !visited && claim.as_ref().is_ok_and(Option::is_none);
+            // Avoid making each waiting session incur the same pool timeout.
+            deferred = completed.is_err();
             // If the session disappeared after commit, the reaper owns recovery.
             let _ = request.reply.send(Answer {
                 cursor: request.cursor,
-                probed: true,
-                claim,
+                result: ClaimResult::Completed(completed),
             });
         }
+        #[cfg(feature = "testing")]
+        test_hooks.record_batch();
     }
 }
 
@@ -198,6 +234,29 @@ struct InFlight {
     reply: oneshot::Receiver<Answer>,
 }
 
+#[derive(Default)]
+struct DbBackoff {
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+impl DbBackoff {
+    fn defer(&mut self) {
+        if self.retry_at.is_some() {
+            return;
+        }
+        let jitter = uuid::Uuid::new_v4().as_bytes()[0];
+        let delay = lease::backoff(
+            DB_BACKOFF_BASE_MS,
+            DB_BACKOFF_LIMIT_MS,
+            self.failures,
+            jitter,
+        );
+        self.retry_at = Some(Instant::now() + Duration::from_millis(delay));
+        self.failures = self.failures.saturating_add(1);
+    }
+}
+
 /// A session can have at most one claim in flight, even with several eligible architectures.
 pub(crate) struct SessionClaims {
     profile: Arc<WorkerHello>,
@@ -206,6 +265,7 @@ pub(crate) struct SessionClaims {
     wake: bool,
     in_flight: Option<InFlight>,
     claim_until: Instant,
+    db_backoff: DbBackoff,
 }
 
 impl SessionClaims {
@@ -241,6 +301,7 @@ impl SessionClaims {
             wake: false,
             in_flight: None,
             claim_until,
+            db_backoff: DbBackoff::default(),
         }
     }
 
@@ -259,13 +320,31 @@ impl SessionClaims {
     }
 
     pub(crate) fn pause(&mut self) {
-        self.in_flight = None;
         self.order.stop();
         self.wake = false;
     }
 
+    pub(crate) fn defer(&mut self) {
+        self.db_backoff.defer();
+        self.wake();
+    }
+
+    pub(crate) fn db_succeeded(&mut self) {
+        self.db_backoff = DbBackoff::default();
+    }
+
+    pub(crate) fn retry_at(&self) -> Option<Instant> {
+        self.db_backoff.retry_at
+    }
+
+    /// Allow another attempt without resetting the consecutive failure count.
+    pub(crate) fn retry_ready(&mut self) {
+        self.db_backoff.retry_at = None;
+    }
+
     pub(crate) fn schedule(&mut self, gateway: &Gateway) {
         if self.in_flight.is_some()
+            || self.retry_at().is_some()
             || Instant::now() >= self.claim_until
             || gateway.0.shutdown.is_cancelled()
         {
@@ -296,26 +375,31 @@ impl SessionClaims {
                 arch: index,
                 reply: receive,
             });
+            #[cfg(feature = "testing")]
+            gateway.0.claims.test_hooks.record_request();
         }
     }
 
-    pub(crate) async fn result(&mut self) -> Claimed {
+    pub(crate) async fn result(&mut self) -> ClaimResult {
         let Some(in_flight) = &mut self.in_flight else {
             return future::pending().await;
         };
         let result = (&mut in_flight.reply).await;
         let slot = &mut self.slots[in_flight.arch];
         self.in_flight = None;
-        let Ok(answer) = result else { return Ok(None) };
+        let Ok(answer) = result else {
+            return ClaimResult::Skipped;
+        };
         slot.cursor = answer.cursor;
-        if answer.probed {
+        // A request skipped by the lane keeps its place in the idle order.
+        if let ClaimResult::Completed(result) = &answer.result {
             slot.idle_since = Instant::now();
+            if result.as_ref().is_ok_and(Option::is_some) {
+                self.order.stop();
+                self.wake();
+            }
         }
-        if answer.claim.as_ref().is_ok_and(Option::is_some) {
-            self.order.stop();
-            self.wake();
-        }
-        answer.claim
+        answer.result
     }
 }
 
