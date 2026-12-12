@@ -1,4 +1,4 @@
-//! Batched database reads for target discovery, scheduling, and dispatch scoring.
+//! Database reads for target discovery, scheduling, and dispatch scoring.
 
 use obsr_model::types::{
     Arch, BlockMode, BuildOutcome, JobId, LinkedBuildMode, MultibuildName, PackageName,
@@ -14,6 +14,16 @@ use crate::source::prjconf::{
     PgProjectConfigs, ProjectConfigError, ProjectConfigRepository, ProjectConfigRevision,
 };
 use crate::source::projects::LinkRevisionMode;
+
+/// Reads the PostgreSQL wall clock used for `build_meta.updated_at`, even inside a transaction.
+///
+/// # Errors
+/// Returns a [`BuildError`] if the clock query fails.
+pub async fn database_time(conn: &mut PgConnection) -> Result<OffsetDateTime, BuildError> {
+    Ok(sqlx::query_scalar!(r#"SELECT clock_timestamp() AS "now!""#)
+        .fetch_one(conn)
+        .await?)
+}
 
 /// One live repository configured for the scheduler's architecture.
 #[derive(Debug, Clone, PartialEq, Eq)]
