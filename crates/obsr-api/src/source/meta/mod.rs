@@ -28,6 +28,7 @@ use obsr_model::{
     xml::{self, PackageMeta, ProjectMeta, project::ProjectChild},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use sqlx::PgTransaction;
 
 use crate::{
@@ -40,6 +41,7 @@ use crate::{
     error::{ApiError, XML_CONTENT_TYPE},
     routes::files::{byte_range, download_response, read_options},
     source::{invalid, ok, unsupported},
+    ui::events::results_changed,
 };
 
 const PROJECT_META: &str = "/source/{project}/_meta";
@@ -49,6 +51,32 @@ const PROJECT_PACKAGE: &str = "_project";
 #[derive(Deserialize)]
 struct WriteQuery {
     comment: Option<String>,
+}
+
+/// XML allows unconditional creation or replacement. UI edits must match a
+/// representation the caller has read, and can never create a missing target.
+pub(crate) struct Edit<'a> {
+    pub(crate) body: &'a [u8],
+    pub(crate) comment: Option<&'a str>,
+    pub(crate) if_match: Option<&'a HeaderValue>,
+}
+
+pub(crate) fn etag(content: &str) -> String {
+    use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
+    let digest = BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(content.as_bytes()));
+    format!("\"{digest}\"")
+}
+
+/// Compare the strong tag while holding the project's metadata write lock.
+pub(crate) fn check_match(expected: &HeaderValue, content: &str) -> Result<(), ApiError> {
+    if expected.as_bytes() != etag(content).as_bytes() {
+        return Err(ApiError::new(
+            StatusCode::PRECONDITION_FAILED,
+            "precondition_failed",
+            "Content has changed; reload before saving",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -74,9 +102,19 @@ async fn get_project(
         .parse::<ProjectName>()
         .map_err(|_| invalid("project"))?;
     let Extension(subject) = subject.map_err(ApiError::internal)?;
-    state.authz.project(&subject, &project).await?;
-    let spec = state.sources.project_meta(&project).await?;
-    Ok(xml_response(render::project(&project, &spec)?))
+    Ok(xml_response(
+        read_project_meta(&state, &subject, &project).await?,
+    ))
+}
+
+pub(crate) async fn read_project_meta(
+    state: &AppState,
+    subject: &Subject,
+    project: &ProjectName,
+) -> Result<String, ApiError> {
+    state.authz.project(subject, project).await?;
+    let spec = state.sources.project_meta(project).await?;
+    render::project(project, &spec)
 }
 
 async fn get_package(
@@ -118,8 +156,19 @@ async fn get_package(
         );
         return Ok(response);
     }
-    let spec = state.sources.package_meta(&project, &package).await?;
-    Ok(xml_response(render::package(&project, &package, &spec)?))
+    Ok(xml_response(
+        read_package_meta(&state, &project, &package).await?,
+    ))
+}
+
+/// Render current metadata after checking package visibility, not source access.
+pub(crate) async fn read_package_meta(
+    state: &AppState,
+    project: &ProjectName,
+    package: &PackageName,
+) -> Result<String, ApiError> {
+    let spec = state.sources.package_meta(project, package).await?;
+    render::package(project, package, &spec)
 }
 
 async fn put_project(
@@ -134,19 +183,40 @@ async fn put_project(
         .parse::<ProjectName>()
         .map_err(|_| invalid("project"))?;
     let Extension(principal) = principal.map_err(ApiError::internal)?;
-    let login = login(&principal)?;
     let Query(query) = query.map_err(|_| invalid("query"))?;
-    let meta: ProjectMeta = parse_request(request, &state).await?;
-    check_name(meta.name.as_ref(), &project, "project_name_mismatch")?;
+    let body = request_body(request, &state).await?;
+    write_project_meta(
+        &state,
+        &principal,
+        &project,
+        Edit {
+            body: &body,
+            comment: query.comment.as_deref(),
+            if_match: None,
+        },
+    )
+    .await?;
+    Ok(ok())
+}
+
+pub(crate) async fn write_project_meta(
+    state: &AppState,
+    principal: &Principal,
+    project: &ProjectName,
+    edit: Edit<'_>,
+) -> Result<String, ApiError> {
+    let login = login(principal)?;
+    let meta: ProjectMeta = parse_xml(edit.body)?;
+    check_name(meta.name.as_ref(), project, "project_name_mismatch")?;
     let explicit_access = meta
         .children
         .iter()
         .any(|child| matches!(child, ProjectChild::Access(_)));
     let mut spec = spec::project(meta)?;
 
-    let tx = write_lock(&state, &project).await?;
-    let actor = state.authz.subject_uncached(&principal).await?;
-    let previous = match state.authz.project(&actor, &project).await {
+    let tx = write_lock(state, project).await?;
+    let actor = state.authz.subject_uncached(principal).await?;
+    let previous = match state.authz.project(&actor, project).await {
         Ok(scope) => {
             let authorized = scope.modify(LockMode::Enforce).map_err(|denial| {
                 operation_denial(
@@ -155,17 +225,19 @@ async fn put_project(
                     "No permission to change project",
                 )
             })?;
-            Some(
-                state
-                    .sources
-                    .project_meta(&authorized.target().name)
-                    .await?,
-            )
+            let previous = state
+                .sources
+                .project_meta(&authorized.target().name)
+                .await?;
+            if let Some(expected) = edit.if_match {
+                check_match(expected, &render::project(project, &previous)?)?;
+            }
+            Some(previous)
         }
-        Err(Denial::UnknownProject(_)) => {
+        Err(Denial::UnknownProject(_)) if edit.if_match.is_none() => {
             let _authorized = state
                 .authz
-                .create_project(&actor, &project)
+                .create_project(&actor, project)
                 .await
                 .map_err(create_project_denial)?;
             None
@@ -197,15 +269,15 @@ async fn put_project(
         &spec.children.flags,
         &settings,
     )?;
-    spec::validate_project(&state, &actor, &project, &mut spec).await?;
-    let xml = render::project(&project, &spec)?;
-    let update = metadata_update(&spec, &xml, login, query.comment.as_deref());
+    spec::validate_project(state, &actor, project, &mut spec).await?;
+    let xml = render::project(project, &spec)?;
+    let update = metadata_update(&spec, &xml, login, edit.comment);
     if previous.is_some() {
-        state.sources.put_project_meta(&project, update).await?;
+        state.sources.put_project_meta(project, update).await?;
     } else {
         state
             .sources
-            .create_project(&project, update)
+            .create_project(project, update)
             .await
             .map_err(|error| {
                 // A hidden project and a concurrent creation must not expose an existing object.
@@ -216,7 +288,8 @@ async fn put_project(
                 }
             })?;
     }
-    finish_write(&state, tx).await
+    finish_write(state, project, tx).await?;
+    Ok(xml)
 }
 
 async fn put_package(
@@ -228,39 +301,62 @@ async fn put_package(
 ) -> Result<Response, ApiError> {
     let (project, package) = package_path(path)?;
     let Extension(principal) = principal.map_err(ApiError::internal)?;
-    let login = login(&principal)?;
     let Query(query) = query.map_err(|_| invalid("query"))?;
-    let meta: PackageMeta = parse_request(request, &state).await?;
-    check_name(meta.project.as_ref(), &project, "project_name_mismatch")?;
-    check_name(meta.name.as_ref(), &package, "package_name_mismatch")?;
-    let mut spec = spec::package(&project, &package, meta)?;
+    let body = request_body(request, &state).await?;
+    write_package_meta(
+        &state,
+        &principal,
+        &project,
+        &package,
+        Edit {
+            body: &body,
+            comment: query.comment.as_deref(),
+            if_match: None,
+        },
+    )
+    .await?;
+    Ok(ok())
+}
 
-    let tx = write_lock(&state, &project).await?;
-    let actor = state.authz.subject_uncached(&principal).await?;
-    let previous = match state.authz.package(&actor, &project, &package).await {
+pub(crate) async fn write_package_meta(
+    state: &AppState,
+    principal: &Principal,
+    project: &ProjectName,
+    package: &PackageName,
+    edit: Edit<'_>,
+) -> Result<String, ApiError> {
+    let login = login(principal)?;
+    let meta: PackageMeta = parse_xml(edit.body)?;
+    check_name(meta.project.as_ref(), project, "project_name_mismatch")?;
+    check_name(meta.name.as_ref(), package, "package_name_mismatch")?;
+    let mut spec = spec::package(project, package, meta)?;
+
+    let tx = write_lock(state, project).await?;
+    let actor = state.authz.subject_uncached(principal).await?;
+    let previous = match state.authz.package(&actor, project, package).await {
         Ok(scope) => {
             let authorized = scope
                 .modify(LockMode::Enforce)
                 .map_err(package_meta_denial)?;
             let target = authorized.target();
-            Some(
-                state
-                    .sources
-                    .package_meta(&target.project, &target.package)
-                    .await?,
-            )
+            let previous = state
+                .sources
+                .package_meta(&target.project, &target.package)
+                .await?;
+            if let Some(expected) = edit.if_match {
+                check_match(expected, &render::package(project, package, &previous)?)?;
+            }
+            Some(previous)
         }
-        Err(Denial::UnknownPackage(_)) => {
-            let scope = state.authz.project(&actor, &project).await?;
-            let _authorized = scope
-                .create_package(&package)
-                .map_err(package_meta_denial)?;
+        Err(Denial::UnknownPackage(_)) if edit.if_match.is_none() => {
+            let scope = state.authz.project(&actor, project).await?;
+            let _authorized = scope.create_package(package).map_err(package_meta_denial)?;
             None
         }
         Err(denial) => return Err(denial.into()),
     };
     let project_spec = if previous.is_some() {
-        Some(state.sources.project_meta(&project).await?)
+        Some(state.sources.project_meta(project).await?)
     } else {
         None
     };
@@ -273,21 +369,22 @@ async fn put_package(
         });
     protection::check_package_meta(&actor, current, &spec.children.flags)
         .map_err(package_meta_denial)?;
-    spec::validate_package(&state, &actor, &project, &package, &mut spec).await?;
-    let xml = render::package(&project, &package, &spec)?;
-    let update = metadata_update(&spec, &xml, login, query.comment.as_deref());
+    spec::validate_package(state, &actor, project, package, &mut spec).await?;
+    let xml = render::package(project, package, &spec)?;
+    let update = metadata_update(&spec, &xml, login, edit.comment);
     if previous.is_some() {
         state
             .sources
-            .put_package_meta(&project, &package, update)
+            .put_package_meta(project, package, update)
             .await?;
     } else {
         state
             .sources
-            .create_package(&project, &package, update)
+            .create_package(project, package, update)
             .await?;
     }
-    finish_write(&state, tx).await
+    finish_write(state, project, tx).await?;
+    Ok(xml)
 }
 
 /// The metadata flag change requested by a project or package source command.
@@ -355,7 +452,8 @@ pub(crate) async fn set_lock(
             .put_project_meta(project, metadata_update(&spec, &xml, login, comment))
             .await?;
     }
-    finish_write(state, tx).await
+    finish_write(state, project, tx).await?;
+    Ok(ok())
 }
 
 fn change_lock(flags: &mut Vec<FlagSpec>, action: LockAction) -> Result<(), ApiError> {
@@ -416,7 +514,7 @@ fn metadata_update<'a, T>(
     }
 }
 
-async fn write_lock(
+pub(crate) async fn write_lock(
     state: &AppState,
     project: &ProjectName,
 ) -> Result<PgTransaction<'static>, ApiError> {
@@ -443,12 +541,17 @@ fn lock_error(error: sqlx::Error) -> ApiError {
     .header(header::RETRY_AFTER, HeaderValue::from_static("5"))
 }
 
-async fn finish_write(state: &AppState, tx: PgTransaction<'_>) -> Result<Response, ApiError> {
+async fn finish_write(
+    state: &AppState,
+    project: &ProjectName,
+    tx: PgTransaction<'_>,
+) -> Result<(), ApiError> {
     // The facade already committed the change. Publish the new generation before
     // releasing the advisory lock so the next writer cannot inherit old facts.
     state.authz.invalidate().await;
     tx.commit().await.map_err(ApiError::internal)?;
-    Ok(ok())
+    results_changed(state, project.as_str()).await;
+    Ok(())
 }
 
 fn xml_response(xml: String) -> Response {
@@ -465,18 +568,14 @@ fn package_path(
     ))
 }
 
-async fn parse_request<T: DeserializeOwned + Serialize>(
-    request: Request,
-    state: &AppState,
-) -> Result<T, ApiError> {
-    let body = Bytes::from_request(request, state).await.map_err(|error| {
+async fn request_body(request: Request, state: &AppState) -> Result<Bytes, ApiError> {
+    Bytes::from_request(request, state).await.map_err(|error| {
         if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
             ApiError::body_too_large()
         } else {
             validation_failed("Could not read metadata body")
         }
-    })?;
-    parse_xml(&body)
+    })
 }
 
 fn parse_xml<T: DeserializeOwned + Serialize>(body: &[u8]) -> Result<T, ApiError> {
@@ -517,7 +616,11 @@ fn package_meta_denial(denial: Denial) -> ApiError {
     )
 }
 
-fn operation_denial(denial: Denial, code: &'static str, summary: &'static str) -> ApiError {
+pub(crate) fn operation_denial(
+    denial: Denial,
+    code: &'static str,
+    summary: &'static str,
+) -> ApiError {
     let remap = matches!(
         denial,
         Denial::Locked | Denial::Forbidden | Denial::PackageProtection

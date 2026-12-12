@@ -1,0 +1,279 @@
+#[path = "support/source.rs"]
+pub mod support;
+
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+};
+use serde_json::{Value, json};
+use support::{ADMIN, SourceApi};
+
+const PROJECTS: &str = "/ui-api/v1/projects";
+const PROJECT: &str = "/ui-api/v1/projects/Demo";
+const PACKAGE: &str = "/ui-api/v1/projects/Demo/packages/app";
+const LINK: &str = "/ui-api/v1/projects/Demo/packages/linked";
+
+async fn put(api: &SourceApi, path: &str, content: &'static str) {
+    api.call(Method::PUT, path, Some(ADMIN), content)
+        .await
+        .assert_ok();
+}
+
+async fn commit(api: &SourceApi, path: &str, content: &'static str) {
+    api.call(Method::PUT, path, Some(ADMIN), content)
+        .await
+        .assert_status(StatusCode::OK);
+}
+
+async fn get(api: &SourceApi, path: &str) -> Value {
+    let reply = api.call(Method::GET, path, None, "").await;
+    reply.assert_status(StatusCode::OK);
+    assert_eq!(reply.headers[header::CONTENT_TYPE], "application/json");
+    serde_json::from_slice(&reply.body).expect("UI source JSON")
+}
+
+async fn problem(api: &SourceApi, path: &str, status: StatusCode) {
+    let reply = api.call(Method::GET, path, None, "").await;
+    reply.assert_status(status);
+    assert_eq!(
+        reply.headers[header::CONTENT_TYPE],
+        "application/problem+json"
+    );
+    let body: Value = serde_json::from_slice(&reply.body).expect("Problem JSON");
+    assert_eq!(body["status"], status.as_u16());
+}
+
+#[tokio::test]
+async fn browse_visible_projects_and_packages_and_report_edit_permissions() {
+    let api = SourceApi::start().await;
+    put(
+        &api,
+        "/source/Base/_meta",
+        r#"<project><repository name="standard"><arch>x86_64</arch></repository></project>"#,
+    )
+    .await;
+    put(&api, "/source/Demo/_meta", r#"<project>
+        <title>Demo title</title><description>Demo description</description>
+        <url>https://example.org</url>
+        <repository name="testing"><path project="Base" repository="standard"/><arch>x86_64</arch></repository>
+    </project>"#).await;
+    put(&api, "/source/Demo/app/_meta", r#"<package>
+        <title>Application</title><description>Test package</description><url>https://example.org/app</url>
+    </package>"#).await;
+    put(
+        &api,
+        "/source/DemoHidden/_meta",
+        "<project><access><disable/></access></project>",
+    )
+    .await;
+    put(&api, "/source/DemoHidden/app/_meta", "<package/>").await;
+    put(
+        &api,
+        "/source/DemoTools/_meta",
+        "<project><lock><enable/></lock></project>",
+    )
+    .await;
+
+    let page = get(&api, &format!("{PROJECTS}?q=dEmO&limit=1")).await;
+    assert_eq!(page["items"].as_array().expect("page").len(), 1);
+    assert_eq!(page["items"][0]["name"], "Demo");
+    let cursor = page["next_cursor"].as_str().expect("second page cursor");
+    let last = get(&api, &format!("{PROJECTS}?q=dEmO&cursor={cursor}&limit=1")).await;
+    assert_eq!(last["items"][0]["name"], "DemoTools");
+    assert_eq!(last.get("next_cursor"), Some(&Value::Null));
+    for suffix in [
+        "",
+        "/packages",
+        "/packages/app",
+        "/packages/app/files",
+        "/packages/app/revisions",
+    ] {
+        problem(
+            &api,
+            &format!("{PROJECTS}/DemoHidden{suffix}"),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+    }
+    for query in ["limit=0", "limit=501", "limit=bad", "all=maybe", "q=%00"] {
+        problem(
+            &api,
+            &format!("{PROJECTS}?{query}"),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    assert_eq!(
+        get(&api, PROJECT).await,
+        json!({
+            "name":"Demo", "title":"Demo title", "description":"Demo description", "url":"https://example.org",
+            "locked":false, "repositories":[{"name":"testing", "archs":["x86_64"], "paths":[{"project":"Base","repository":"standard"}]}],
+            "permissions":{"edit_meta":false,"edit_prjconf":false}
+        })
+    );
+    let list = get(&api, &format!("{PROJECT}/packages")).await;
+    assert_eq!(list["items"][0]["name"], "app");
+    assert_eq!(
+        get(&api, PACKAGE).await,
+        json!({
+            "name":"app", "title":"Application", "description":"Test package", "url":"https://example.org/app",
+            "current":null, "linkinfo":null, "permissions":{"edit_meta":false,"source_access":true}
+        })
+    );
+
+    let cookie = api.session(ADMIN).await;
+    for (path, locked) in [(PROJECT, false), ("/ui-api/v1/projects/DemoTools", true)] {
+        let request = Request::get(path)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .expect("authenticated request");
+        let reply = api.send(request).await;
+        reply.assert_status(StatusCode::OK);
+        let body: Value = serde_json::from_slice(&reply.body).expect("project");
+        assert_eq!(body["locked"], locked);
+        assert_eq!(
+            body["permissions"],
+            json!({"edit_meta":!locked,"edit_prjconf":!locked})
+        );
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn committed_revisions_files_and_links_respect_source_protection() {
+    let api = SourceApi::start().await;
+    put(&api, "/source/Demo/_meta", "<project/>").await;
+    put(&api, "/source/Demo/app/_meta", "<package/>").await;
+    put(&api, "/source/Demo/linked/_meta", "<package/>").await;
+    commit(&api, "/source/Demo/app/foo?comment=first", "abc").await;
+    commit(&api, "/source/Demo/app/foo?comment=second", "abcd").await;
+    commit(&api, "/source/Demo/app/bar?comment=third", "xyz").await;
+    commit(
+        &api,
+        "/source/Demo/linked/_link",
+        r#"<link package="app"/>"#,
+    )
+    .await;
+    let detail = get(&api, PACKAGE).await;
+    let head = &detail["current"];
+    assert_eq!(head["rev"], 3);
+    assert_eq!(head["comment"], "third");
+    assert_eq!(head["user"], "admin");
+    assert!(head["time"].as_i64().is_some_and(|time| time > 0));
+    let first = get(&api, &format!("{PACKAGE}/revisions?limit=2")).await;
+    assert_eq!(&first["items"][0], head);
+    assert_eq!(first["items"][1]["rev"], 2);
+    assert_eq!(first["next_before"], 2);
+    let last = get(&api, &format!("{PACKAGE}/revisions?before=2&limit=2")).await;
+    assert_eq!(last["items"].as_array().expect("last page").len(), 1);
+    assert_eq!(last["items"][0]["comment"], "first");
+    assert_eq!(last.get("next_before"), Some(&Value::Null));
+    assert_eq!(
+        get(&api, &format!("{PACKAGE}/revisions?before=1")).await,
+        json!({"items":[],"next_before":null})
+    );
+    problem(
+        &api,
+        &format!("{PACKAGE}/revisions?limit=0"),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let earlier = get(&api, &format!("{PACKAGE}/files?rev=1")).await;
+    assert_eq!(earlier["rev"], "1");
+    assert_eq!(earlier["srcmd5"], last["items"][0]["srcmd5"]);
+    let file = &earlier["files"][0];
+    assert_eq!(file["name"], "foo");
+    assert_eq!(file["md5"], "900150983cd24fb0d6963f7d28e17f72");
+    assert_eq!(file["size"], 3);
+    assert!(file["mtime"].is_u64());
+    let listing = get(&api, &format!("{PACKAGE}/files")).await;
+    assert_eq!(listing["srcmd5"], head["srcmd5"]);
+    assert_eq!(listing["vrev"], head["vrev"]);
+    let link = get(&api, LINK).await;
+    assert_eq!(link["linkinfo"]["package"], "app");
+    let expanded = get(&api, &format!("{LINK}/files?rev=latest&expand=true")).await;
+    assert_eq!(expanded["files"][0]["name"], "bar");
+    assert_eq!(expanded["files"][1]["name"], "foo");
+    assert_eq!(expanded["files"][1]["md5"], listing["files"][1]["md5"]);
+    assert_eq!(expanded["linkinfo"]["srcmd5"], head["srcmd5"]);
+    assert_eq!(expanded["srcmd5"], link["linkinfo"]["xsrcmd5"]);
+
+    put(
+        &api,
+        "/source/Demo/app/_meta",
+        "<package><sourceaccess><disable/></sourceaccess></package>",
+    )
+    .await;
+    let protected = get(&api, PACKAGE).await;
+    assert_eq!(protected["permissions"]["source_access"], false);
+    assert_eq!(protected.get("current"), Some(&Value::Null));
+    assert_eq!(get(&api, LINK).await.get("linkinfo"), Some(&Value::Null));
+    for path in [
+        format!("{PACKAGE}/files"),
+        format!("{PACKAGE}/revisions"),
+        format!("{LINK}/files?expand=true"),
+        format!(
+            "{LINK}/files?rev={}",
+            expanded["srcmd5"].as_str().expect("expanded digest")
+        ),
+    ] {
+        problem(&api, &path, StatusCode::FORBIDDEN).await;
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn lists_projects_with_titles() {
+    let api = SourceApi::start().await;
+    for name in ["One", "Two", "home:admin"] {
+        put(
+            &api,
+            &format!("/source/{name}/_meta"),
+            "<project><title>Library</title></project>",
+        )
+        .await;
+    }
+    put(
+        &api,
+        "/source/Secret/_meta",
+        "<project><title>Library</title><access><disable/></access></project>",
+    )
+    .await;
+    let first = get(&api, &format!("{PROJECTS}?q=ibR&limit=1")).await;
+    assert_eq!(first["items"], json!([{"name":"One","title":"Library"}]));
+    let cursor = first["next_cursor"].as_str().expect("project cursor");
+    put(
+        &api,
+        "/source/Before/_meta",
+        "<project><title>Library</title></project>",
+    )
+    .await;
+    let last = get(&api, &format!("{PROJECTS}?q=ibR&cursor={cursor}")).await;
+    assert_eq!(
+        last,
+        json!({"items":[{"name":"Two","title":"Library"}],"next_cursor":null})
+    );
+    let all = get(&api, &format!("{PROJECTS}?q=ibR&cursor={cursor}&all=true")).await;
+    assert_eq!(
+        all["items"],
+        json!([{"name":"Two","title":"Library"},{"name":"home:admin","title":"Library"}])
+    );
+    api.close().await;
+}
+
+#[tokio::test]
+async fn lists_packages_with_titles() {
+    let api = SourceApi::start().await;
+    put(&api, "/source/Demo/_meta", "<project/>").await;
+    put(
+        &api,
+        "/source/Demo/app/_meta",
+        "<package><title>Application</title></package>",
+    )
+    .await;
+    assert_eq!(
+        get(&api, &format!("{PROJECT}/packages")).await,
+        json!({"items":[{"name":"app","title":"Application"}]})
+    );
+    api.close().await;
+}

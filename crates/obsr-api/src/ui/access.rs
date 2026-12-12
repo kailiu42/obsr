@@ -16,6 +16,7 @@ use super::{
     Bff, CALLBACK_PATH, LOGIN_PATH, LOGOUT_PATH, LOGOUT_REDIRECT_PATH, SESSION_PATH, cookie, csrf,
     seal,
     session::{self, Account, LiveSession},
+    sse,
 };
 use crate::{
     app::AppState,
@@ -42,6 +43,15 @@ pub(crate) async fn authenticate(
     let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
     let current = path == SESSION_PATH && matches!(*method, Method::GET | Method::HEAD);
     let logout = path == LOGOUT_PATH && *method == Method::POST;
+    let project_read =
+        safe && (path == "/ui-api/v1/projects" || path.starts_with("/ui-api/v1/projects/"));
+    let activity = if logout {
+        Activity::Logout
+    } else if project_read && sse::passive(path) {
+        Activity::Stream
+    } else {
+        Activity::Active
+    };
     let policy = request
         .extensions()
         .get::<AuthPolicy>()
@@ -50,6 +60,7 @@ pub(crate) async fn authenticate(
             LOGIN_PATH | CALLBACK_PATH | LOGOUT_REDIRECT_PATH | SESSION_PATH | LOGOUT_PATH => {
                 AuthPolicy::Public
             }
+            _ if project_read => AuthPolicy::AnonymousIfAllowed,
             _ => AuthPolicy::Authenticated,
         });
     let ip = request.extensions().get::<ClientIp>().and_then(|ip| ip.0);
@@ -74,15 +85,17 @@ pub(crate) async fn authenticate(
 
     let mut clear = false;
     let context = if let Some(bff) = bff {
-        load(&state, bff, request.headers(), safe, logout, &mut clear).await
+        load(&state, bff, request.headers(), safe, activity, &mut clear).await
     } else {
         Ok(None)
     };
-    let principal = context
-        .as_ref()
-        .ok()
-        .and_then(|value| value.as_ref())
-        .map(|(_, account)| account.principal());
+    let session = context.as_ref().ok().and_then(Option::as_ref);
+    if activity == Activity::Stream {
+        request
+            .extensions_mut()
+            .insert(sse::Client::new(&state, ip, session));
+    }
+    let principal = session.map(|(_, account)| account.principal());
     let result = match state.limits.check(principal.as_ref(), ip) {
         Err(error) => error.into_problem(),
         Ok(()) => match context {
@@ -129,12 +142,19 @@ pub(crate) async fn authenticate(
     response
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Activity {
+    Active,
+    Stream,
+    Logout,
+}
+
 async fn load(
     state: &AppState,
     bff: &Bff,
     headers: &HeaderMap,
     safe: bool,
-    logout: bool,
+    activity: Activity,
     clear: &mut bool,
 ) -> Result<Option<(LiveSession, Arc<Account>)>, ApiError> {
     let hash = match cookie_hash(headers) {
@@ -165,7 +185,7 @@ async fn load(
     if !safe && !csrf::verify(headers, &row.csrf_secret, &hash.0) {
         return Err(csrf_error());
     }
-    if !logout && session::needs_refresh(&row, now) {
+    if activity != Activity::Logout && session::needs_refresh(&row, now) {
         row = session::refresh(state.clone(), hash, row.access_expires_at)
             .await
             .inspect_err(|error| {
@@ -184,7 +204,7 @@ async fn load(
         }
         Err(error) => return Err(error),
     };
-    if !logout && now - row.last_seen_at >= session::TOUCH_INTERVAL {
+    if activity == Activity::Active && now - row.last_seen_at >= session::TOUCH_INTERVAL {
         let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
         PgSessions
             .touch(&mut tx, hash, session::TOUCH_INTERVAL)
@@ -217,22 +237,40 @@ fn authentication_required() -> ApiError {
     )
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = Session)]
 struct SessionStatus<'a> {
+    #[schema(required)]
     user: Option<SessionUser<'a>>,
+    #[schema(required)]
     csrf_token: Option<String>,
+    #[schema(required, format = DateTime)]
     expires_at: Option<String>,
+    /// Login path when login is available and the browser is anonymous.
+    #[schema(required, format = "uri-reference")]
     login_url: Option<&'static str>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 struct SessionUser<'a> {
+    #[schema(value_type = String)]
     login: &'a Login,
+    #[schema(required)]
     realname: Option<&'a str>,
+    #[schema(required)]
     email: Option<&'a str>,
+    #[schema(value_type = Vec<String>)]
     global_roles: &'a [GlobalRole],
 }
 
+/// Read the current browser session or the anonymous session state.
+#[utoipa::path(
+    get,
+    path = SESSION_PATH,
+    operation_id = "getSession",
+    security((), ("sessionCookie" = [])),
+    responses((status = 200, description = "Current session state", body = SessionStatus<'_>))
+)]
 pub(super) async fn current(
     State(state): State<AppState>,
     live: Option<Extension<LiveSession>>,

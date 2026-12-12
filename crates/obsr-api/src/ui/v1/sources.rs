@@ -1,0 +1,545 @@
+//! Browser views of visible projects, packages and checked-in sources.
+
+use axum::{
+    Extension, Json,
+    extract::{Path, Query, State},
+    http::StatusCode,
+};
+use obsr_backend::source::{ReadOptions, SourceServiceError};
+use obsr_db::source::{
+    meta::{RepositoryPathKind, RepositorySpec},
+    packages::{PackageRepository, PgPackages},
+    projects::{PageLimit, PgProjects, ProjectError, ProjectListQuery, ProjectRepository as _},
+    revisions::{PgSources, RevisionSelector, SourceRepository, SourceRevision},
+};
+use obsr_model::{
+    types::{Arch, PackageName, ProjectName, RevSpec},
+    xml::directory::{DirectoryItem, DirectoryRevision, DirectorySource, LinkInfo},
+};
+use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use crate::{
+    app::AppState,
+    auth::Principal,
+    authz::{LockMode, Subject},
+    error::ApiError,
+    routes::files::read_directory,
+    source::{self, invalid},
+    ui::UiError,
+};
+
+pub(crate) fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(projects))
+        .routes(routes!(project))
+        .routes(routes!(packages))
+        .routes(routes!(package))
+        .routes(routes!(files))
+        .routes(routes!(revisions))
+}
+
+#[derive(Deserialize, IntoParams)]
+struct ProjectQuery {
+    /// Case-insensitive literal substring of the project name or title.
+    q: Option<String>,
+    /// Include unlisted projects without changing access permissions.
+    all: Option<bool>,
+    /// The previous page's next_cursor.
+    #[param(value_type = Option<String>)]
+    cursor: Option<ProjectName>,
+    #[param(minimum = 1, maximum = 500, default = 50)]
+    limit: Option<u16>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct SourceSummary {
+    name: String,
+    title: String,
+}
+
+#[derive(Serialize, ToSchema)]
+struct ProjectPage {
+    items: Vec<SourceSummary>,
+    #[schema(required)]
+    next_cursor: Option<String>,
+}
+
+/// List visible projects in name order.
+#[utoipa::path(
+    get, path = "/ui-api/v1/projects", operation_id = "listProjects",
+    params(ProjectQuery),
+    security((), ("sessionCookie" = [])),
+    responses((status = 200, body = ProjectPage))
+)]
+async fn projects(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<ProjectQuery>,
+) -> Result<Json<ProjectPage>, UiError> {
+    let limit = PageLimit::new(query.limit.unwrap_or(50)).ok_or_else(|| invalid("limit"))?;
+    let subject = state.authz.subject(&principal).await?;
+    let settings = if query.all.unwrap_or_default() {
+        None
+    } else {
+        Some(state.authz.settings().await?)
+    };
+    let filters = ProjectListQuery {
+        search: query.q.as_deref(),
+        exclude_pattern: settings
+            .as_ref()
+            .and_then(|s| s.unlisted_projects_filter.as_deref()),
+        after: query.cursor.as_ref(),
+        limit,
+    };
+    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
+    let page = PgProjects
+        .list_visible_page(&mut conn, source::project_viewer(&subject), &filters)
+        .await
+        .map_err(|error| match error {
+            ProjectError::InvalidSearch => invalid("q"),
+            _ => ApiError::internal(error),
+        })?;
+    Ok(Json(ProjectPage {
+        items: page
+            .items
+            .into_iter()
+            .map(|row| SourceSummary {
+                name: row.name.into(),
+                title: row.title,
+            })
+            .collect(),
+        next_cursor: page.next_after.map(Into::into),
+    }))
+}
+
+#[derive(Serialize, ToSchema)]
+struct ProjectDetail {
+    name: String,
+    title: String,
+    description: String,
+    #[schema(required)]
+    url: Option<String>,
+    locked: bool,
+    repositories: Vec<ProjectRepository>,
+    permissions: ProjectPermissions,
+}
+
+#[derive(Serialize, ToSchema)]
+struct ProjectPermissions {
+    edit_meta: bool,
+    edit_prjconf: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+struct ProjectRepository {
+    name: String,
+    #[schema(value_type = Vec<String>)]
+    archs: Vec<Arch>,
+    paths: Vec<RepositoryPath>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct RepositoryPath {
+    project: String,
+    repository: String,
+}
+
+impl From<RepositorySpec> for ProjectRepository {
+    fn from(repo: RepositorySpec) -> Self {
+        Self {
+            name: repo.name.into(),
+            archs: repo.architectures,
+            paths: repo
+                .paths
+                .into_iter()
+                .filter(|path| path.kind == RepositoryPathKind::Path)
+                .map(|path| {
+                    let (project, repository) = path.target.into_parts();
+                    RepositoryPath {
+                        project: project.into(),
+                        repository: repository.into(),
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Show a project's metadata, build repositories and available edits.
+#[utoipa::path(
+    get, path = "/ui-api/v1/projects/{project}", operation_id = "getProject",
+    params(("project" = String, Path)),
+    security((), ("sessionCookie" = [])),
+    responses((status = 200, body = ProjectDetail))
+)]
+async fn project(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(project): Path<ProjectName>,
+) -> Result<Json<ProjectDetail>, UiError> {
+    let subject = state.authz.subject(&principal).await?;
+    let scope = state.authz.project(&subject, &project).await?;
+    let editable = scope.modify(LockMode::Enforce).is_ok();
+    let meta = state.sources.project_meta(&project).await?;
+    Ok(Json(ProjectDetail {
+        name: project.into(),
+        title: meta.fields.title,
+        description: meta.fields.description,
+        url: meta.fields.url,
+        locked: scope.locked(),
+        repositories: meta
+            .children
+            .repositories
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        permissions: ProjectPermissions {
+            edit_meta: editable,
+            edit_prjconf: editable,
+        },
+    }))
+}
+
+#[derive(Serialize, ToSchema)]
+struct PackageList {
+    items: Vec<SourceSummary>,
+}
+
+/// List live packages in a visible project.
+#[utoipa::path(
+    get, path = "/ui-api/v1/projects/{project}/packages", operation_id = "listPackages",
+    params(("project" = String, Path)),
+    security((), ("sessionCookie" = [])),
+    responses((status = 200, body = PackageList))
+)]
+async fn packages(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(project): Path<ProjectName>,
+) -> Result<Json<PackageList>, UiError> {
+    let subject = state.authz.subject(&principal).await?;
+    let scope = state.authz.project(&subject, &project).await?;
+    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
+    let rows = PgPackages
+        .list_summaries(&mut conn, scope.id())
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(PackageList {
+        items: rows
+            .into_iter()
+            .map(|row| SourceSummary {
+                name: row.name.into(),
+                title: row.title,
+            })
+            .collect(),
+    }))
+}
+
+#[derive(Serialize, ToSchema)]
+struct PackageDetail {
+    name: String,
+    title: String,
+    description: String,
+    #[schema(required)]
+    url: Option<String>,
+    #[schema(required)]
+    current: Option<Revision>,
+    #[schema(required)]
+    linkinfo: Option<SourceLink>,
+    permissions: PackagePermissions,
+}
+
+#[derive(Serialize, ToSchema)]
+struct PackagePermissions {
+    edit_meta: bool,
+    source_access: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+struct Revision {
+    rev: u64,
+    #[schema(required)]
+    vrev: Option<String>,
+    srcmd5: String,
+    #[schema(required)]
+    version: Option<String>,
+    /// Commit time in Unix seconds.
+    time: i64,
+    user: String,
+    #[schema(required)]
+    comment: Option<String>,
+}
+
+impl From<SourceRevision> for Revision {
+    fn from(row: SourceRevision) -> Self {
+        Self {
+            rev: row.rev.get(),
+            vrev: row.vrev.map(Into::into),
+            srcmd5: row.srcmd5.into(),
+            version: row.version,
+            time: row.time.unix_timestamp(),
+            user: row.user_login.into(),
+            comment: row.comment,
+        }
+    }
+}
+
+#[derive(Serialize, ToSchema)]
+struct SourceLink {
+    project: Option<String>,
+    package: Option<String>,
+    rev: Option<String>,
+    #[schema(value_type = Option<String>)]
+    srcmd5: Option<DirectorySource>,
+    baserev: Option<String>,
+    missingok: Option<bool>,
+    xsrcmd5: Option<String>,
+    lsrcmd5: Option<String>,
+    error: Option<String>,
+}
+
+impl From<LinkInfo> for SourceLink {
+    fn from(info: LinkInfo) -> Self {
+        Self {
+            project: info.project.map(Into::into),
+            package: info.package.map(Into::into),
+            rev: info.rev.map(Into::into),
+            srcmd5: info.srcmd5,
+            baserev: info.baserev.map(Into::into),
+            missingok: info.missingok,
+            xsrcmd5: info.xsrcmd5.map(Into::into),
+            lsrcmd5: info.lsrcmd5.map(Into::into),
+            error: info.error,
+        }
+    }
+}
+
+/// Show package metadata and, if readable, the latest committed revision.
+#[utoipa::path(
+    get, path = "/ui-api/v1/projects/{project}/packages/{package}", operation_id = "getPackage",
+    params(("project" = String, Path), ("package" = String, Path)),
+    security((), ("sessionCookie" = [])),
+    responses((status = 200, body = PackageDetail))
+)]
+async fn package(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path((project, package)): Path<(ProjectName, PackageName)>,
+) -> Result<Json<PackageDetail>, UiError> {
+    let subject = state.authz.subject(&principal).await?;
+    let scope = state.authz.package(&subject, &project, &package).await?;
+    let meta = state.sources.package_meta(&project, &package).await?;
+    let source_access = scope.source_access().is_ok();
+    let (current, linkinfo) = if source_access {
+        current_source(&state, &subject, &project, &package, scope.id()).await?
+    } else {
+        (None, None)
+    };
+    Ok(Json(PackageDetail {
+        name: package.into(),
+        title: meta.fields.title,
+        description: meta.fields.description,
+        url: meta.fields.url,
+        current,
+        linkinfo,
+        permissions: PackagePermissions {
+            edit_meta: scope.modify(LockMode::Enforce).is_ok(),
+            source_access,
+        },
+    }))
+}
+
+async fn current_source(
+    state: &AppState,
+    subject: &Subject,
+    project: &ProjectName,
+    package: &PackageName,
+    package_id: i64,
+) -> Result<(Option<Revision>, Option<SourceLink>), ApiError> {
+    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
+    let Some(head) = PgSources
+        .get_revision(&mut conn, package_id, RevisionSelector::Latest)
+        .await
+        .map_err(SourceServiceError::from)?
+    else {
+        return Ok((None, None));
+    };
+    // An ordinary package needs no srcstore round trip for a metadata view.
+    let linked = PgSources
+        .get_tree(&mut conn, package_id, &head.srcmd5)
+        .await
+        .map_err(SourceServiceError::from)?
+        .is_some_and(|tree| tree.iter().any(|entry| entry.name() == "_link"));
+    drop(conn);
+    if !linked {
+        return Ok((Some(head.into()), None));
+    }
+    // Pin the link to this commit even if there is a staged upload or a new head.
+    let options = ReadOptions {
+        rev: Some(head.rev.to_string().parse().map_err(ApiError::internal)?),
+        ..ReadOptions::default()
+    };
+    let linkinfo = match read_directory(state, subject, project, package, &options).await {
+        Ok(directory) => directory.items.into_iter().find_map(|item| match item {
+            DirectoryItem::LinkInfo(info) => Some(info.into()),
+            _ => None,
+        }),
+        // A protected link target must not hide the referring package's own metadata.
+        Err(error)
+            if matches!(
+                error.status(),
+                StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+            ) =>
+        {
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    Ok((Some(head.into()), linkinfo))
+}
+
+#[derive(Deserialize, IntoParams)]
+struct FileQuery {
+    /// A revision number, digest or named source tree.
+    #[param(value_type = Option<String>)]
+    rev: Option<RevSpec>,
+    /// Resolve source links.
+    expand: Option<bool>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct SourceFiles {
+    #[schema(value_type = Option<String>, required)]
+    rev: Option<DirectoryRevision>,
+    #[schema(required)]
+    vrev: Option<String>,
+    #[schema(value_type = String)]
+    srcmd5: DirectorySource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    linkinfo: Option<SourceLink>,
+    files: Vec<SourceFile>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct SourceFile {
+    name: String,
+    md5: String,
+    size: u64,
+    /// Modification time in Unix seconds.
+    mtime: u64,
+}
+
+/// List files in the selected source tree.
+#[utoipa::path(
+    get, path = "/ui-api/v1/projects/{project}/packages/{package}/files", operation_id = "listFiles",
+    params(("project" = String, Path), ("package" = String, Path), FileQuery),
+    security((), ("sessionCookie" = [])),
+    responses((status = 200, body = SourceFiles))
+)]
+async fn files(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path((project, package)): Path<(ProjectName, PackageName)>,
+    Query(query): Query<FileQuery>,
+) -> Result<Json<SourceFiles>, UiError> {
+    let subject = state.authz.subject(&principal).await?;
+    state
+        .authz
+        .package(&subject, &project, &package)
+        .await?
+        .source_access()?;
+    let options = ReadOptions {
+        rev: query.rev,
+        expand: query.expand.unwrap_or_default(),
+        ..ReadOptions::default()
+    };
+    let directory = read_directory(&state, &subject, &project, &package, &options).await?;
+    let mut files = Vec::with_capacity(directory.items.len());
+    let mut linkinfo = None;
+    for item in directory.items {
+        match item {
+            DirectoryItem::Entry(entry) => {
+                let (Some(name), Some(md5), Some(size), Some(mtime)) =
+                    (entry.name, entry.md5, entry.size, entry.mtime)
+                else {
+                    return Err(ApiError::internal("incomplete source file entry").into());
+                };
+                files.push(SourceFile {
+                    name,
+                    md5: md5.into(),
+                    size,
+                    mtime,
+                });
+            }
+            DirectoryItem::LinkInfo(info) => linkinfo = Some(info.into()),
+            _ => {}
+        }
+    }
+    Ok(Json(SourceFiles {
+        rev: directory.rev,
+        vrev: directory.vrev.map(Into::into),
+        srcmd5: directory
+            .srcmd5
+            .ok_or_else(|| ApiError::internal("source listing without identity"))?,
+        linkinfo,
+        files,
+    }))
+}
+
+#[derive(Deserialize, IntoParams)]
+struct RevisionQuery {
+    /// Return only revisions strictly older than this revision number.
+    before: Option<u64>,
+    #[param(minimum = 1, maximum = 500, default = 50)]
+    limit: Option<usize>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct RevisionPage {
+    items: Vec<Revision>,
+    #[schema(required)]
+    next_before: Option<u64>,
+}
+
+/// List committed source revisions, newest first.
+#[utoipa::path(
+    get, path = "/ui-api/v1/projects/{project}/packages/{package}/revisions", operation_id = "listRevisions",
+    params(("project" = String, Path), ("package" = String, Path), RevisionQuery),
+    security((), ("sessionCookie" = [])),
+    responses((status = 200, body = RevisionPage))
+)]
+async fn revisions(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path((project, package)): Path<(ProjectName, PackageName)>,
+    Query(query): Query<RevisionQuery>,
+) -> Result<Json<RevisionPage>, UiError> {
+    let limit = match query.limit.unwrap_or(50) {
+        size @ 1..=500 => size,
+        _ => return Err(invalid("limit").into()),
+    };
+    let subject = state.authz.subject(&principal).await?;
+    let scope = state.authz.package(&subject, &project, &package).await?;
+    scope.source_access()?;
+    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
+    let rows = PgSources
+        .history(&mut conn, scope.id())
+        .await
+        .map_err(SourceServiceError::from)?;
+    drop(conn);
+    let end = query.before.map_or(rows.len(), |before| {
+        rows.partition_point(|row| row.rev.get() < before)
+    });
+    let start = end.saturating_sub(limit);
+    let next_before = (start > 0).then(|| rows[start].rev.get());
+    let items = rows
+        .into_iter()
+        .take(end)
+        .skip(start)
+        .rev()
+        .map(Into::into)
+        .collect();
+    Ok(Json(RevisionPage { items, next_before }))
+}

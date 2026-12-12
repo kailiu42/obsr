@@ -1,0 +1,634 @@
+//! Build log snapshots, resumable live output, and raw archived logs.
+
+use std::{collections::VecDeque, time::Duration};
+
+use axum::{
+    Extension, Json,
+    body::{Body, to_bytes},
+    extract::{Path, Query, State},
+    http::{HeaderMap, HeaderValue, header},
+    response::{Response, sse::Event},
+};
+use futures_util::stream;
+use obsr_backend::{BackendErrorKind, ByteRange, LogSelect, ResultQuery};
+use obsr_db::build::jobs::JobAttempt;
+use obsr_model::types::{Arch, MultibuildName, ProjectName, Prpa, RepoName};
+use serde::{Deserialize, Serialize};
+use tokio::time::{Instant, sleep_until};
+use utoipa::{IntoParams, ToSchema};
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use crate::{
+    app::AppState,
+    auth::Principal,
+    build::{self, LiveChunk},
+    error::ApiError,
+    source::invalid,
+    ui::{
+        UiError,
+        sse::{
+            Client,
+            delta::{PackageCode, Snapshot},
+            hub::Subscription,
+            utf8,
+        },
+    },
+};
+
+const PAGE_BYTES: usize = 64 * 1024;
+// Leave room for the event name, retry, ID, JSON envelope and decimal offsets.
+const EVENT_TEXT_BYTES: usize = PAGE_BYTES - 256;
+const MAX_TAIL_BYTES: u64 = 1024 * 1024;
+
+pub(crate) fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(log))
+        .routes(routes!(events))
+        .routes(routes!(download))
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Path)]
+struct LogPath {
+    #[param(value_type = String)]
+    project: ProjectName,
+    #[param(value_type = String)]
+    package: MultibuildName,
+    #[param(value_type = String)]
+    repository: RepoName,
+    #[param(value_type = String)]
+    arch: Arch,
+}
+
+struct Target {
+    prpa: Prpa,
+    package: MultibuildName,
+}
+
+impl Target {
+    async fn authorize(
+        path: LogPath,
+        state: &AppState,
+        principal: &Principal,
+    ) -> Result<Self, ApiError> {
+        let target = Self {
+            prpa: Prpa::new(path.project, path.repository, path.arch),
+            package: path.package,
+        };
+        target.check(state, principal).await?;
+        Ok(target)
+    }
+
+    async fn check(&self, state: &AppState, principal: &Principal) -> Result<(), ApiError> {
+        build::access::log(state, principal, &self.prpa, &self.package).await
+    }
+
+    fn status(&self, snapshot: &Snapshot) -> Option<LogStatus> {
+        let cell = snapshot.cell(
+            self.prpa.repository().as_str(),
+            self.prpa.arch().as_str(),
+            self.package.as_str(),
+        )?;
+        Some(LogStatus {
+            code: Some(cell.code),
+            details: cell.details,
+            worker: cell.worker,
+            started_at: cell.started_at,
+        })
+    }
+
+    async fn live(
+        &self,
+        state: &AppState,
+        offset: u64,
+        limit: usize,
+    ) -> Result<Option<LiveChunk>, ApiError> {
+        let _permit = state.sse.log_permit().await;
+        Ok(build::reads(state)?
+            .live_log(&self.prpa, &self.package, offset, limit)
+            .await?)
+    }
+}
+
+#[derive(Default, Eq, PartialEq, Serialize, ToSchema)]
+pub(crate) struct LogStatus {
+    #[schema(required)]
+    code: Option<PackageCode>,
+    #[schema(required)]
+    details: Option<String>,
+    #[schema(required)]
+    worker: Option<String>,
+    /// Unix time in seconds, when the worker reported a start.
+    #[schema(required)]
+    started_at: Option<u64>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum LogState {
+    Live,
+    Archived,
+    None,
+}
+
+#[derive(Serialize, ToSchema)]
+struct BuildLog {
+    state: LogState,
+    /// Only live logs have an active attempt.
+    #[schema(required)]
+    attempt: Option<u32>,
+    start_offset: u64,
+    /// Exclusive byte cursor to use for the next poll, before lossy decoding.
+    end_offset: u64,
+    text: String,
+    truncated_before: bool,
+    job: LogStatus,
+}
+
+impl BuildLog {
+    fn page(
+        state: LogState,
+        attempt: Option<u32>,
+        start: u64,
+        bytes: &[u8],
+        job: LogStatus,
+    ) -> Self {
+        Self {
+            state,
+            attempt,
+            start_offset: start,
+            end_offset: start + bytes.len() as u64,
+            text: String::from_utf8_lossy(bytes).into_owned(),
+            truncated_before: start != 0,
+            job,
+        }
+    }
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct LogQuery {
+    /// First byte to return. Defaults to zero. Mutually exclusive with tail_bytes.
+    offset: Option<u64>,
+    /// Read this many bytes from the end instead of the next 64 KiB page.
+    #[param(maximum = 1048576)]
+    tail_bytes: Option<u64>,
+}
+
+impl LogQuery {
+    fn start(&self, end: u64) -> u64 {
+        match self.tail_bytes {
+            Some(tail) => end.saturating_sub(tail),
+            None => self.offset.filter(|offset| *offset <= end).unwrap_or(0),
+        }
+    }
+}
+
+/// Read live output while an attempt is active, otherwise read the last archive.
+#[utoipa::path(
+    get, operation_id = "getBuildLog",
+    path = "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log",
+    params(LogPath, LogQuery),
+    responses((status = 200, body = BuildLog)),
+    security((), ("sessionCookie" = []))
+)]
+async fn log(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(path): Path<LogPath>,
+    Query(query): Query<LogQuery>,
+) -> Result<Json<BuildLog>, UiError> {
+    let target = Target::authorize(path, &state, &principal).await?;
+    if query.offset.is_some() && query.tail_bytes.is_some() {
+        return Err(invalid("offset and tail_bytes are mutually exclusive").into());
+    }
+    if query.tail_bytes.is_some_and(|tail| tail > MAX_TAIL_BYTES) {
+        return Err(invalid("tail_bytes must not exceed 1048576").into());
+    }
+    let mut scope = ResultQuery::new(target.prpa.project().clone());
+    scope.repository = Some(target.prpa.repository().clone());
+    scope.arch = Some(target.prpa.arch().clone());
+    scope.packages.push(target.package.clone());
+    let results = build::reads(&state)?.status(&scope).await?;
+    let job = target.status(&Snapshot::new(results)).unwrap_or_default();
+    let limit = query.tail_bytes.map_or(PAGE_BYTES, |tail| tail as usize);
+    let mut live = if query.tail_bytes.is_some() {
+        // Probe without downloading the head. A new attempt may replace this
+        // one between the probe and the actual read, invalidating the offset.
+        match target.live(&state, 0, 0).await? {
+            Some(probe) if limit != 0 => {
+                let start = query.start(probe.end.unwrap_or(0));
+                let page = target.live(&state, start, limit).await?;
+                if start != 0 && page.as_ref().is_some_and(|log| log.job != probe.job) {
+                    target.live(&state, 0, limit).await?
+                } else {
+                    page
+                }
+            }
+            Some(mut probe) => {
+                probe.offset = probe.end.unwrap_or(0);
+                Some(probe)
+            }
+            None => None,
+        }
+    } else {
+        target
+            .live(&state, query.offset.unwrap_or(0), limit)
+            .await?
+    };
+    if live
+        .as_ref()
+        .is_some_and(|log| log.end.is_some_and(|end| end < log.offset))
+    {
+        live = target.live(&state, 0, limit).await?;
+    }
+    if let Some(log) = live {
+        // A short contiguous read with more bytes beyond it ends at a gap.
+        // An incomplete scalar there cannot be completed; do not stall polling.
+        let before_gap = log.data.len() < limit
+            && log
+                .end
+                .is_some_and(|end| end > log.offset + log.data.len() as u64);
+        let bytes = if before_gap {
+            &log.data[..]
+        } else {
+            utf8::complete(&log.data)
+        };
+        return Ok(Json(BuildLog::page(
+            LogState::Live,
+            Some(log.job.attempt.get()),
+            log.offset,
+            bytes,
+            job,
+        )));
+    }
+    Ok(Json(archive(&state, &target, query, limit, job).await?))
+}
+
+async fn archive(
+    state: &AppState,
+    target: &Target,
+    query: LogQuery,
+    limit: usize,
+    job: LogStatus,
+) -> Result<BuildLog, ApiError> {
+    let reads = build::reads(state)?;
+    let entry = match reads
+        .archived_log_entry(&target.prpa, &target.package, LogSelect::Last)
+        .await
+    {
+        Ok(entry) => entry,
+        Err(error) if matches!(error.kind(), BackendErrorKind::NotFound) => {
+            return Ok(BuildLog::page(LogState::None, None, 0, &[], job));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let start = query.start(entry.len);
+    let len = (entry.len - start).min(limit as u64);
+    if len == 0 {
+        return Ok(BuildLog::page(LogState::Archived, None, start, &[], job));
+    }
+    let range = ByteRange::Inclusive {
+        start,
+        end: start + len - 1,
+    };
+    let log = reads
+        .archived_log(&target.prpa, &target.package, LogSelect::Last, Some(range))
+        .await?;
+    let source_len = log
+        .content_range
+        .map_or(log.len, |range| range.complete_length);
+    let bytes = to_bytes(Body::from_stream(log.body), len as usize)
+        .await
+        .map_err(ApiError::internal)?;
+    // A partial trailing sequence at EOF cannot be completed by a later page.
+    let text = if start + (bytes.len() as u64) < source_len {
+        utf8::complete(&bytes)
+    } else {
+        &bytes
+    };
+    Ok(BuildLog::page(LogState::Archived, None, start, text, job))
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum Archive {
+    Last,
+    LastSucceeded,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct DownloadQuery {
+    /// Defaults to the most recent completed build.
+    #[param(inline)]
+    which: Option<Archive>,
+}
+
+/// Stream the original archive bytes, without UTF-8 replacement.
+#[utoipa::path(
+    get, operation_id = "downloadBuildLog",
+    path = "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log/download",
+    params(LogPath, DownloadQuery),
+    responses((status = 200, body = String, content_type = "text/plain; charset=utf-8")),
+    security((), ("sessionCookie" = []))
+)]
+async fn download(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(path): Path<LogPath>,
+    Query(query): Query<DownloadQuery>,
+) -> Result<Response, UiError> {
+    let target = Target::authorize(path, &state, &principal).await?;
+    let which = match query.which.unwrap_or(Archive::Last) {
+        Archive::Last => LogSelect::Last,
+        Archive::LastSucceeded => LogSelect::LastSucceeded,
+    };
+    let log = build::reads(&state)?
+        .archived_log(&target.prpa, &target.package, which, None)
+        .await?;
+    let mut response = Response::new(Body::from_stream(log.body));
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(log.len));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox"),
+    );
+    Ok(response)
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct LogChunk<'a> {
+    attempt: u32,
+    /// First source byte. A forward jump means earlier output was trimmed.
+    offset: u64,
+    text: &'a str,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct LogRestart {
+    attempt: u32,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct LogEnd {
+    #[schema(required)]
+    attempt: Option<u32>,
+    /// Fetch the remainder from the archive starting at this byte.
+    offset: u64,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct EventsQuery {
+    /// First byte to follow when there is no Last-Event-ID.
+    offset: Option<u64>,
+}
+
+/// The attempt counter is local to a job. Keep both in the opaque SSE ID so
+/// two consecutive builds at attempt 1 cannot share a cursor.
+#[derive(Debug, Eq, PartialEq)]
+struct Cursor {
+    job: Option<JobAttempt>,
+    offset: u64,
+}
+
+impl Cursor {
+    fn resume(headers: &HeaderMap, query: EventsQuery) -> Result<Self, ApiError> {
+        let Some(value) = headers.get("last-event-id") else {
+            return Ok(Self {
+                job: None,
+                offset: query.offset.unwrap_or(0),
+            });
+        };
+        let bad_id = || invalid("Last-Event-ID");
+        let id = value.to_str().map_err(|_| bad_id())?;
+        let (job, rest) = id.split_once(':').ok_or_else(bad_id)?;
+        let (attempt, offset) = rest.split_once(':').ok_or_else(bad_id)?;
+        Ok(Self {
+            job: Some(JobAttempt {
+                id: job.parse::<i64>().map_err(|_| bad_id())?.into(),
+                attempt: attempt.parse::<u32>().map_err(|_| bad_id())?.into(),
+            }),
+            offset: offset.parse().map_err(|_| bad_id())?,
+        })
+    }
+
+    fn event(&self, name: &str, data: impl Serialize) -> Result<Event, ApiError> {
+        let mut event = Event::default().event(name);
+        if let Some(job) = self.job {
+            event = event.id(format!("{}:{}:{}", job.id, job.attempt, self.offset));
+        }
+        event.json_data(data).map_err(ApiError::internal)
+    }
+}
+
+/// Follow a build. Events are status (LogStatus), chunk (LogChunk), restart
+/// (LogRestart, discard prior output), and end (LogEnd, switch to the archive).
+#[utoipa::path(
+    get, operation_id = "streamBuildLog",
+    path = "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log/events",
+    params(LogPath, EventsQuery, ("Last-Event-ID" = Option<String>, Header, description = "Resume from the last received event; overrides offset")),
+    responses((status = 200, body = String, content_type = "text/event-stream")),
+    security((), ("sessionCookie" = []))
+)]
+async fn events(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Extension(client): Extension<Client>,
+    Path(path): Path<LogPath>,
+    Query(query): Query<EventsQuery>,
+    headers: HeaderMap,
+) -> Result<Response, UiError> {
+    let target = Target::authorize(path, &state, &principal).await?;
+    let cursor = Cursor::resume(&headers, query)?;
+    let permit = state.sse.acquire(client)?;
+    let results = state
+        .hub
+        .subscribe(&state, target.prpa.project().as_str())
+        .await?;
+    let feed = Feed {
+        delay: state.sse.options().log_poll_interval,
+        due: Instant::now(),
+        state,
+        principal,
+        target,
+        results,
+        cursor,
+        status: None,
+        pending: VecDeque::new(),
+        suffix: Vec::new(),
+        ended: false,
+    };
+    Ok(permit.response(stream::unfold(feed, |mut feed| async move {
+        let event = feed.next().await.ok()??;
+        Some((event, feed))
+    })))
+}
+
+struct Feed {
+    state: AppState,
+    principal: Principal,
+    target: Target,
+    results: Subscription,
+    cursor: Cursor,
+    status: Option<LogStatus>,
+    pending: VecDeque<Event>,
+    // A partial UTF-8 scalar is read but not yet acknowledged by an event ID.
+    suffix: Vec<u8>,
+    due: Instant,
+    delay: Duration,
+    ended: bool,
+}
+
+impl Feed {
+    async fn next(&mut self) -> Result<Option<Event>, ApiError> {
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                self.target.check(&self.state, &self.principal).await?;
+                return Ok(Some(event));
+            }
+            if self.ended {
+                return Ok(None);
+            }
+            if self.due > Instant::now() {
+                tokio::select! {
+                    snapshot = self.results.changed() => {
+                        let Some(snapshot) = snapshot else { return Ok(None) };
+                        self.update_status(&snapshot)?;
+                        continue;
+                    }
+                    () = sleep_until(self.due) => {}
+                }
+            }
+            let offset = self.cursor.offset + self.suffix.len() as u64;
+            match self
+                .target
+                .live(&self.state, offset, EVENT_TEXT_BYTES)
+                .await?
+            {
+                None => {
+                    self.ended = true;
+                    self.pending.push_back(self.cursor.event(
+                        "end",
+                        LogEnd {
+                            attempt: self.cursor.job.map(|job| job.attempt.get()),
+                            offset: self.cursor.offset,
+                        },
+                    )?);
+                }
+                Some(log) => self.consume(log, offset)?,
+            }
+        }
+    }
+
+    fn update_status(&mut self, snapshot: &Snapshot) -> Result<(), ApiError> {
+        let status = self.target.status(snapshot);
+        if status != self.status {
+            self.pending.push_back(
+                self.cursor
+                    .event("status", status.as_ref().unwrap_or(&LogStatus::default()))?,
+            );
+            self.status = status;
+        }
+        Ok(())
+    }
+
+    fn consume(&mut self, mut log: LiveChunk, requested: u64) -> Result<(), ApiError> {
+        let attempt = log.job.attempt.get();
+        let previous = self.cursor.job.replace(log.job);
+        let base = self.state.sse.options().log_poll_interval;
+        if previous.is_some_and(|job| job != log.job) || log.end.is_some_and(|end| end < requested)
+        {
+            self.cursor.offset = 0;
+            self.suffix.clear();
+            self.delay = base;
+            self.pending
+                .push_back(self.cursor.event("restart", LogRestart { attempt })?);
+            // This read was positioned in a different attempt.
+            return Ok(());
+        }
+        if self.status.is_none() {
+            self.update_status(&self.results.current())?;
+        }
+        self.delay = if log.data.is_empty() {
+            (self.delay * 2).min(Duration::from_secs(2))
+        } else {
+            base
+        };
+        self.due = Instant::now() + self.delay;
+        if log.data.is_empty() {
+            return Ok(());
+        }
+        if log.offset != requested {
+            // Never join bytes across a gap in the retained Valkey stream.
+            self.suffix.clear();
+            self.cursor.offset = log.offset;
+        }
+        if !self.suffix.is_empty() {
+            log.data.splice(..0, self.suffix.drain(..));
+        }
+        let bytes = utf8::event_prefix(&log.data, EVENT_TEXT_BYTES);
+        let remainder = &log.data[bytes.len()..];
+        if remainder.len() <= 3 && utf8::complete(remainder).is_empty() {
+            self.suffix.extend_from_slice(remainder);
+        }
+        if !bytes.is_empty() {
+            let offset = self.cursor.offset;
+            self.cursor.offset += bytes.len() as u64;
+            self.pending.push_back(self.cursor.event(
+                "chunk",
+                LogChunk {
+                    attempt,
+                    offset,
+                    text: &String::from_utf8_lossy(bytes),
+                },
+            )?);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+
+    use super::*;
+
+    #[test]
+    fn resume_distinguishes_jobs_even_when_attempt_numbers_repeat() {
+        let mut headers = HeaderMap::new();
+        let mut resume = |id| {
+            headers.insert("last-event-id", HeaderValue::from_static(id));
+            Cursor::resume(&headers, EventsQuery { offset: Some(0) }).expect("valid cursor")
+        };
+        let first = resume("12:1:123");
+        assert_eq!(first.offset, 123);
+        assert_ne!(first, resume("13:1:123"));
+    }
+
+    #[test]
+    fn invalid_resume_never_silently_replays_from_the_query_offset() {
+        let mut headers = HeaderMap::new();
+        for id in [
+            "bad",
+            "1:2:",
+            "1:2:3:4",
+            "1:4294967296:0",
+            "1:1:18446744073709551616",
+        ] {
+            headers.insert("last-event-id", HeaderValue::from_static(id));
+            let error = Cursor::resume(&headers, EventsQuery { offset: Some(42) })
+                .expect_err("invalid cursor");
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+}

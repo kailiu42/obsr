@@ -27,8 +27,10 @@ use url::Url;
 use crate::{
     auth::{Bearer, well_known},
     authz::Authz,
+    build::BuildReads,
     error::ApiError,
     middleware as api_middleware, routes, ui,
+    ui::sse::{Sse, SseOptions, hub::ResultsHub},
 };
 
 pub(crate) const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
@@ -50,9 +52,15 @@ fn meta_lock_pool(pool: &PgPool) -> PgPool {
 }
 
 #[derive(Clone)]
-pub(crate) struct AppState(Arc<StateInner>);
+pub(crate) struct AppState {
+    inner: Arc<StateInner>,
+    pub(crate) builds: Option<Arc<dyn BuildReads>>,
+    pub(crate) sse: Sse,
+}
 
 pub(crate) struct StateInner {
+    pub(crate) redis: Option<Redis>,
+    pub(crate) hub: ResultsHub,
     pub(crate) pool: PgPool,
     pub(crate) sources: Arc<dyn SourceService>,
     pub(crate) meta_locks: PgPool,
@@ -71,7 +79,7 @@ impl Deref for AppState {
     type Target = StateInner;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.inner
     }
 }
 
@@ -103,24 +111,53 @@ impl Api {
             !metadata_url.path().contains(['{', '}']),
             "public.api_url must percent-encode braces in the path"
         );
-        let authz = Authz::new(pool.clone(), cache);
+        let authz = Authz::new(pool.clone(), cache.clone());
         let bearer = Bearer::new(&config.oidc, pool.clone(), &authz, &metadata_url)?;
         let ui = ui::Bff::new(config, &bearer)?;
         let meta_locks = meta_lock_pool(&pool);
-        Ok(Self(AppState(Arc::new(StateInner {
-            pool,
-            sources,
-            meta_locks,
-            bearer,
-            authz,
-            ui,
-            resource,
-            configured_issuer: config.oidc.issuer.clone(),
-            metadata_path: metadata_url.path().into(),
-            trusted_proxies: config.api.trusted_proxies.clone(),
-            limits: api_middleware::RateLimits::new(&config.api.rate_limit),
-            max_body_size: config.api.max_body_size.get(),
-        }))))
+        Ok(Self(AppState {
+            builds: None,
+            sse: Sse::default(),
+            inner: Arc::new(StateInner {
+                redis: cache,
+                hub: ResultsHub::new(),
+                pool,
+                sources,
+                meta_locks,
+                bearer,
+                authz,
+                ui,
+                resource,
+                configured_issuer: config.oidc.issuer.clone(),
+                metadata_path: metadata_url.path().into(),
+                trusted_proxies: config.api.trusted_proxies.clone(),
+                limits: api_middleware::RateLimits::new(&config.api.rate_limit),
+                max_body_size: config.api.max_body_size.get(),
+            }),
+        }))
+    }
+
+    /// Configures build and log reads before constructing the router.
+    #[must_use]
+    pub fn with_build_reads(mut self, reads: Arc<dyn BuildReads>) -> Self {
+        self.0.builds = Some(reads);
+        self
+    }
+
+    /// Sets streaming quotas and timing before constructing the router.
+    #[must_use]
+    pub fn with_sse_options(mut self, options: SseOptions) -> Self {
+        self.0.sse = Sse::new(options);
+        self
+    }
+
+    /// Runs the replica's result subscription and closes streams on shutdown.
+    pub async fn ui_events(&self, shutdown: CancellationToken) {
+        tokio::select! {
+            () = shutdown.cancelled() => {},
+            () = self.0.hub.run(&self.0) => {},
+        }
+        self.0.sse.shutdown();
     }
 
     #[cfg(test)]
@@ -148,7 +185,7 @@ impl Api {
             .fallback(|| async { ApiError::missing() })
             .method_not_allowed_fallback(routes::method_not_allowed)
             .layer(access)
-            .nest("/ui-api", ui::router(state))
+            .merge(ui::router(state))
             .layer(DefaultBodyLimit::disable())
             // Rebox the limited body at the router boundary so the auth middleware
             // receives Axum's request type without buffering the request stream.

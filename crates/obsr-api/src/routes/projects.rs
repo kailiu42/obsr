@@ -31,6 +31,7 @@ use crate::{
         meta::{self, LockAction},
         ok, unsupported, xml,
     },
+    ui::events::results_changed,
 };
 
 pub(crate) fn router() -> Router<AppState> {
@@ -186,13 +187,23 @@ async fn get_config(
     query: Result<Query<ConfigRead>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let project = project_name(path)?;
+    let query = query_params(query)?;
+    let content = read_config(&state, &subject, &project, query.rev.as_deref()).await?;
+    Ok(([(header::CONTENT_TYPE, "text/plain")], content).into_response())
+}
+
+pub(crate) async fn read_config(
+    state: &AppState,
+    subject: &Subject,
+    project: &ProjectName,
+    rev: Option<&str>,
+) -> Result<String, ApiError> {
     state
         .authz
-        .project(&subject, &project)
+        .project(subject, project)
         .await
         .map_err(config_visibility)?;
-    let query = query_params(query)?;
-    let revision = match query.rev.as_deref() {
+    let revision = match rev {
         None | Some("latest" | "build") => None,
         Some(value) if value.bytes().all(|byte| byte.is_ascii_digit()) => Some(Rev::new(
             value
@@ -201,62 +212,96 @@ async fn get_config(
         )),
         Some(_) => return Err(invalid("Invalid config revision")),
     };
-    let content = state
+    config_content(state, project, revision).await
+}
+
+async fn config_content(
+    state: &AppState,
+    project: &ProjectName,
+    revision: Option<Rev>,
+) -> Result<String, ApiError> {
+    Ok(state
         .sources
-        .project_config(&project, revision)
+        .project_config(project, revision)
         .await
         .map_err(config_error)?
         .map(|revision| revision.content)
-        .unwrap_or_default();
-    Ok(([(header::CONTENT_TYPE, "text/plain")], content).into_response())
+        .unwrap_or_default())
 }
 
 async fn put_config(
     State(state): State<AppState>,
-    Extension(subject): Extension<Subject>,
     Extension(actor): Extension<Principal>,
     path: Result<Path<ProjectName>, PathRejection>,
     query: Result<Query<ConfigWrite>, QueryRejection>,
     request: Request,
 ) -> Result<Response, ApiError> {
     let project = project_name(path)?;
-    let scope = state
-        .authz
-        .project(&subject, &project)
-        .await
-        .map_err(config_visibility)?;
-    let authorized = match scope.modify(LockMode::Enforce) {
-        Ok(target) => target,
-        Err(denial) => {
-            return Ok(denial.operation_response(
-                "update_project_not_authorized",
-                "No permission to update this project's configuration",
-            ));
-        }
-    };
     let query = query_params(query)?;
+    let body = read_body(&state, request).await?;
+    write_config(
+        &state,
+        &actor,
+        &project,
+        meta::Edit {
+            body: &body,
+            comment: query.comment.as_deref(),
+            if_match: None,
+        },
+    )
+    .await?;
+    Ok(ok())
+}
+
+pub(crate) async fn write_config(
+    state: &AppState,
+    actor: &Principal,
+    project: &ProjectName,
+    edit: meta::Edit<'_>,
+) -> Result<(), ApiError> {
     let Principal::User { login, .. } = actor else {
         return Err(Denial::Forbidden.into());
     };
-    let body = read_body(&state, request).await?;
-    let content = str::from_utf8(&body)
+    // XML writers take the same lock: they cannot race a conditional UI edit
+    // between its comparison and the source service's commit.
+    let tx = meta::write_lock(state, project).await?;
+    let subject = state.authz.subject_uncached(actor).await?;
+    let scope = state
+        .authz
+        .project(&subject, project)
+        .await
+        .map_err(config_visibility)?;
+    let authorized = scope.modify(LockMode::Enforce).map_err(|denial| {
+        meta::operation_denial(
+            denial,
+            "update_project_not_authorized",
+            "No permission to update this project's configuration",
+        )
+    })?;
+    let project = &authorized.target().name;
+    if let Some(expected) = edit.if_match {
+        meta::check_match(expected, &config_content(state, project, None).await?)?;
+    }
+    let content = str::from_utf8(edit.body)
         .ok()
         .filter(|content| !content.contains('\0'))
         .ok_or_else(|| invalid("Invalid project configuration text"))?;
     state
         .sources
         .put_project_config(
-            &authorized.target().name,
+            project,
             NewProjectConfig {
                 content,
-                user_login: &login,
-                comment: query.comment.as_deref(),
+                user_login: login,
+                comment: edit.comment,
                 request_id: None,
             },
         )
         .await
         .map_err(config_error)?;
-    Ok(ok())
+    tx.commit().await.map_err(ApiError::internal)?;
+    results_changed(state, project.as_str()).await;
+    Ok(())
 }
 
 fn config_visibility(denial: Denial) -> ApiError {

@@ -17,6 +17,8 @@ use wiremock::{
     matchers::{body_string_contains, method, path},
 };
 
+#[path = "ui_session.rs"]
+pub mod ui_session;
 #[path = "xml.rs"]
 pub mod xml;
 
@@ -85,6 +87,17 @@ impl SourceApi {
 
     pub fn db(&self) -> &Db {
         self.db.db()
+    }
+
+    /// Resolve the same account through the XML API before opening a browser session.
+    pub async fn session(&self, token: &str) -> String {
+        self.call(Method::GET, "/source", Some(token), "")
+            .await
+            .assert_status(StatusCode::OK);
+        let login = token
+            .strip_prefix("source-")
+            .expect("source fixture bearer");
+        ui_session::cookie(self.db().pool(), login).await
     }
 
     pub async fn call(
@@ -200,6 +213,9 @@ fn config(issuer: &str) -> ApiConfig {
     let dir = tempfile::tempdir().expect("isolated API config directory");
     let secret = dir.path().join("introspection-secret");
     fs::write(&secret, "local-test-credential").expect("write fixture introspection secret");
+    let keys = dir.path().join("session-keys");
+    fs::write(&keys, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+        .expect("write fixture session key ring");
     let config_file = dir.path().join("api.yaml");
     fs::write(
         &config_file,
@@ -224,8 +240,15 @@ oidc:
   introspection:
     client_id: local-test
     client_secret_file: '{}'
+  web_client:
+    client_id: source-ui
+    client_secret_file: '{}'
+    scopes: [openid]
+    session_keys_file: '{}'
 ",
-            secret.display()
+            secret.display(),
+            secret.display(),
+            keys.display()
         ),
     )
     .expect("write source test config");

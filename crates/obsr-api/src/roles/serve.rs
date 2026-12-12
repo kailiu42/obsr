@@ -51,7 +51,12 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         }
     };
     let sources = BackendSourceService::connect(db.clone(), STORAGE_CLIENT_TOKEN)?;
-    let api = obsr_api::Api::new(&config, db.pool().clone(), cache, Arc::new(sources))?;
+    let mut builds = obsr_backend::Backend::connect(db.clone(), STORAGE_CLIENT_TOKEN)?;
+    if let Some(redis) = &cache {
+        builds = builds.with_redis(redis.clone());
+    }
+    let api = obsr_api::Api::new(&config, db.pool().clone(), cache, Arc::new(sources))?
+        .with_build_reads(Arc::new(builds));
     let (listener, admin_listener) = tokio::try_join!(
         TcpListener::bind(config.api.listen),
         TcpListener::bind(config.probes.listen),
@@ -86,6 +91,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         async move {
             tokio::join!(
                 api.rate_limit_cleanup(shutdown.clone()),
+                api.ui_events(shutdown.clone()),
                 api.session_cleanup(shutdown)
             );
         }
