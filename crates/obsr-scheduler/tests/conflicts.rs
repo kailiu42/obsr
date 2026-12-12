@@ -218,6 +218,45 @@ async fn new_job_using_replaced_binary_retries() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn uploaded_dependency_in_search_path_retries_and_uses_header_without_source() -> Result<()> {
+    let mut f = Fixture::start("first_build").await?;
+    let project = "Starter";
+    let upload_hdr = "11223344556677889900aabbccddeeff";
+    f.race_upload("Inputs", binary("dep", "dep-source", upload_hdr));
+    assert_producer_conflict(&mut f, project).await?;
+    assert_eq!(f.job_count(project).await?, 0);
+
+    let clean = f.check(project).await?;
+    assert!(clean.stale.is_empty());
+    assert_eq!(clean.created, 1);
+    let buildinfo: String = sqlx::query_scalar(
+        "SELECT buildinfo FROM build_jobs
+         WHERE repository_id = $1 AND arch = $2 AND package_name = 'app' AND state = 'scheduled'",
+    )
+    .bind(f.target(project).target.repository_id)
+    .bind(ARCH)
+    .fetch_one(f.pool())
+    .await?;
+    let info: BuildInfo = xml::from_str(&buildinfo)?;
+    let dep = info
+        .build_dependencies
+        .iter()
+        .find(|dep| dep.name.as_deref() == Some("dep"))
+        .context("scheduled job must pin the uploaded dependency")?;
+    assert_eq!(
+        dep.project.as_ref().map(|project| project.as_str()),
+        Some("Inputs")
+    );
+    assert_eq!(dep.package, None);
+    assert_eq!(
+        dep.hdrmd5.as_ref().map(|md5| md5.as_str()),
+        Some(upload_hdr)
+    );
+    f.close().await;
+    Ok(())
+}
+
 async fn assert_producer_conflict(f: &mut Fixture, project: &str) -> Result<()> {
     let err = f
         .check(project)

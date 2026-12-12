@@ -1,0 +1,700 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::{fs, io};
+
+use obsr_db::build::binaries::{Binary, BinaryOrigin, FullBinary};
+use obsr_model::events::RepoScanV1;
+use obsr_model::types::Producer;
+use obsr_storage_client::v1::{ErrorBody, RepositoryChange};
+
+use super::*;
+use crate::repository::interrupt_upload;
+
+const PAYLOAD: &str = "payload.rpm";
+const META: &str = "payload.meta";
+const ISO: &str = "image.iso";
+const META_BYTES: &[u8] = b"fixture metadata\n";
+const ISO_BYTES: &[u8] = b"fixture image";
+const ARCHIVE: &str = "batch.cpio";
+const NEWC_REGULAR_MODE: usize = 0o100644;
+
+#[tokio::test]
+async fn put_rpm_selects_publishes_and_requests_a_scan() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    let generation = upload(&fixture, PAYLOAD, RPM_1).await?;
+    assert_uploads(&fixture, &[(PAYLOAD, RPM_1)]).await?;
+    assert_selected(&fixture, &Producer::Volatile, RPM_1).await?;
+    assert_eq!(fs::read(producer_path(&fixture)?.join(PAYLOAD))?, RPM_1);
+    assert_eq!(fs::read(full_path(&fixture)?)?, RPM_1);
+
+    let response = fixture.download(&format!("{REPO_URL}/_full.solv")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[OBSR_FULL_GENERATION],
+        generation.to_string()
+    );
+    let mut pool = Pool::new();
+    let solv = pool.repo_from_solv("uploaded", &bytes(response).await)?;
+    let mut packages = pool.packages(solv);
+    let rpm = pool
+        .pkg(packages.next().context("uploaded RPM in solv")?)
+        .context("valid package in published solv")?;
+    assert_eq!(rpm.name(), RPM_NAME);
+    assert!(
+        rpm.data()
+            .provides
+            .iter()
+            .any(|provide| provide.starts_with("obsr-fixture-virtual")),
+        "the uploaded RPM's virtual provide is in the published solv"
+    );
+    assert!(
+        packages.next().is_none(),
+        "only the uploaded RPM is published"
+    );
+    assert_scans(&fixture, 1).await?;
+    assert_eq!(fixture.generation().await?, generation);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cpio_stores_all_members_but_selects_only_packages() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    let generation = upload(&fixture, ARCHIVE, bundle(RPM_1)).await?;
+    assert_uploads(
+        &fixture,
+        &[(ISO, ISO_BYTES), (META, META_BYTES), (PAYLOAD, RPM_1)],
+    )
+    .await?;
+    assert_selected(&fixture, &Producer::Volatile, RPM_1).await?;
+    assert_full_solv(
+        fixture.download(&format!("{REPO_URL}/_full.solv")).await,
+        generation,
+        "1",
+    )
+    .await?;
+    for name in [META, ISO] {
+        assert_eq!(
+            fixture.download(&repository_path(name)).await.status(),
+            StatusCode::NOT_FOUND,
+            "{name} must not be a :full entry"
+        );
+    }
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacing_an_upload_drops_old_meta_and_identical_put_is_a_noop() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    upload(&fixture, ARCHIVE, bundle(RPM_1)).await?;
+    assert_selected(&fixture, &Producer::Volatile, RPM_1).await?;
+    assert_scans(&fixture, 1).await?;
+    let generation = upload(&fixture, PAYLOAD, RPM_2).await?;
+    assert_selected(&fixture, &Producer::Volatile, RPM_2).await?;
+    assert_uploads(&fixture, &[(ISO, ISO_BYTES), (PAYLOAD, RPM_2)]).await?;
+    assert!(!producer_path(&fixture)?.join(META).try_exists()?);
+
+    assert_noop(&fixture, generation, put(&fixture, PAYLOAD, RPM_2).await).await?;
+    assert_scans(&fixture, 2).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ignoreolder_skips_a_downgrade_but_accepts_an_upgrade() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    let generation = upload(&fixture, PAYLOAD, RPM_2).await?;
+
+    let checked = format!("{PAYLOAD}?ignoreolder=1");
+    assert_noop(&fixture, generation, put(&fixture, &checked, RPM_1).await).await?;
+    assert_selected(&fixture, &Producer::Volatile, RPM_2).await?;
+    assert_scans(&fixture, 1).await?;
+
+    upload(&fixture, PAYLOAD, RPM_1).await?;
+    assert_selected(&fixture, &Producer::Volatile, RPM_1).await?;
+    upload(&fixture, &checked, RPM_2).await?;
+    assert_selected(&fixture, &Producer::Volatile, RPM_2).await?;
+    assert_scans(&fixture, 3).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn put_wipe_clears_uploads_before_ignoreolder_and_keeps_builds() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    fixture.commit_rpm(RPM_2, FIRST_LOG).await?;
+    assert!(importer::import_one(&fixture.store.state).await?);
+    upload(&fixture, ARCHIVE, bundle(RPM_2)).await?;
+
+    upload(&fixture, &format!("{PAYLOAD}?wipe=1&ignoreolder=1"), RPM_1).await?;
+    assert_uploads(&fixture, &[(PAYLOAD, RPM_1)]).await?;
+    let built = Producer::Package(fixture.package.clone());
+    assert_selected(&fixture, &built, RPM_2).await?;
+
+    upload(&fixture, &format!("{ARCHIVE}?wipe=1"), cpio(&[])).await?;
+    assert_uploads(&fixture, &[]).await?;
+    assert_selected(&fixture, &built, RPM_2).await?;
+    assert_scans(&fixture, 3).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_removes_upload_and_companion_but_not_build_results() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    let generation = upload(&fixture, ARCHIVE, bundle(RPM_1)).await?;
+    assert_missing(delete(&fixture, FULL_NAME).await, FULL_NAME).await?;
+    assert_eq!(fixture.generation().await?, generation);
+
+    let generation = assert_advanced(&fixture, generation, delete(&fixture, PAYLOAD).await).await?;
+    assert_uploads(&fixture, &[(ISO, ISO_BYTES)]).await?;
+    assert!(selected(&fixture).await?.is_empty());
+    for name in [META, PAYLOAD] {
+        assert!(!producer_path(&fixture)?.join(name).try_exists()?);
+    }
+    assert!(!full_path(&fixture)?.try_exists()?);
+    assert_missing(delete(&fixture, PAYLOAD).await, PAYLOAD).await?;
+    assert_eq!(fixture.generation().await?, generation);
+    assert_scans(&fixture, 2).await?;
+
+    fixture.commit_rpm(RPM_2, FIRST_LOG).await?;
+    assert!(importer::import_one(&fixture.store.state).await?);
+    let generation = fixture.generation().await?;
+    for name in [FULL_NAME, PAYLOAD] {
+        assert_missing(delete(&fixture, name).await, name).await?;
+    }
+    assert_eq!(fixture.generation().await?, generation);
+    assert_selected(&fixture, &Producer::Package(fixture.package.clone()), RPM_2).await?;
+    assert_scans(&fixture, 2).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_build_outranks_an_upload_until_the_build_is_wiped() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    upload(&fixture, PAYLOAD, RPM_2).await?;
+    assert_selected(&fixture, &Producer::Volatile, RPM_2).await?;
+
+    fixture.commit_rpm(RPM_1, FIRST_LOG).await?;
+    assert!(importer::import_one(&fixture.store.state).await?);
+    assert_selected(&fixture, &Producer::Package(fixture.package.clone()), RPM_1).await?;
+
+    let response = send(
+        &fixture.app,
+        Method::POST,
+        &format!("{REPO_URL}/_wipe"),
+        SERVICE,
+        &[("content-type", "application/json")],
+        serde_json::to_vec(&serde_json::json!({ "packages": [PACKAGE] }))?,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK, "wipe the built package");
+    assert_selected(&fixture, &Producer::Volatile, RPM_2).await?;
+    assert_full_solv(
+        fixture.download(&format!("{REPO_URL}/_full.solv")).await,
+        fixture.generation().await?,
+        "2",
+    )
+    .await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_uploads_leave_the_catalog_and_volume_untouched() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    let generation = upload(&fixture, PAYLOAD, RPM_1).await?;
+    let before_full = selected(&fixture).await?;
+    let before_volume = volume_contents(&fixture)?;
+    let mut truncated = cpio(&[(PAYLOAD, RPM_2)]);
+    truncated.truncate(truncated.len() - 20);
+    for (name, body, detail) in [
+        (
+            "unsupported.txt",
+            Body::from(RPM_2),
+            Some("file name must end in .deb, .rpm, or .cpio"),
+        ),
+        (".hidden.rpm", Body::from(RPM_2), None),
+        (
+            "broken.rpm",
+            Body::from(&RPM_2[..32]),
+            Some("cannot parse package header: broken.rpm"),
+        ),
+        (
+            ARCHIVE,
+            Body::from(cpio(&[(PAYLOAD, RPM_2), (".hidden.iso", ISO_BYTES)])),
+            Some("illegal file in cpio archive: .hidden.iso"),
+        ),
+        (ARCHIVE, Body::from(truncated), None),
+    ] {
+        let response = put(&fixture, &format!("{name}?wipe=1"), body).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
+        if let Some(detail) = detail {
+            let body: ErrorBody = serde_json::from_slice(&bytes(response).await)?;
+            assert_eq!(body.message, detail);
+        }
+        assert_eq!(fixture.generation().await?, generation, "{name}");
+        assert_eq!(selected(&fixture).await?, before_full, "{name}");
+        assert_uploads(&fixture, &[(PAYLOAD, RPM_1)]).await?;
+        assert_eq!(volume_contents(&fixture)?, before_volume, "{name}");
+    }
+    assert_scans(&fixture, 1).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn body_disconnect_discards_even_completed_archive_members() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    let generation = upload(&fixture, PAYLOAD, RPM_1).await?;
+    let before_full = selected(&fixture).await?;
+    let before_volume = volume_contents(&fixture)?;
+    let mut archive = Vec::new();
+    cpio_member(&mut archive, PAYLOAD, NEWC_REGULAR_MODE, RPM_2);
+    let interrupted = Body::from_stream(futures_util::stream::iter([
+        Ok(Bytes::from(archive)),
+        Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "test upload disconnected",
+        )),
+    ]));
+    let response = put(&fixture, ARCHIVE, interrupted).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(fixture.generation().await?, generation);
+    assert_eq!(selected(&fixture).await?, before_full);
+    assert_uploads(&fixture, &[(PAYLOAD, RPM_1)]).await?;
+    assert_eq!(volume_contents(&fixture)?, before_volume);
+    assert_scans(&fixture, 1).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_limit_applies_across_body_chunks() -> anyhow::Result<()> {
+    let fixture = Fixture::start_with_max_object_bytes(u64::try_from(RPM_1.len())?).await?;
+    let generation = fixture.generation().await?;
+    let before_volume = volume_contents(&fixture)?;
+    let oversized = Body::from_stream(futures_util::stream::iter([
+        Ok::<_, io::Error>(Bytes::from_static(RPM_1)),
+        Ok(Bytes::from_static(b"one chunk too many")),
+    ]));
+    let response = put(&fixture, PAYLOAD, oversized).await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(fixture.generation().await?, generation);
+    assert_uploads(&fixture, &[]).await?;
+    assert_eq!(volume_contents(&fixture)?, before_volume);
+    assert_scans(&fixture, 0).await?;
+    upload(&fixture, PAYLOAD, RPM_1).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_uploads_and_import_preserve_every_result() -> anyhow::Result<()> {
+    const OTHER: &str = "other.rpm";
+    const LATER: &str = "later.rpm";
+
+    let fixture = Fixture::start().await?;
+    let generation = fixture.generation().await?;
+    let (first, second) = tokio::join!(put(&fixture, PAYLOAD, RPM_1), put(&fixture, OTHER, RPM_2));
+    let first = change(first).await?;
+    let second = change(second).await?;
+    assert!(first.changed && second.changed);
+    let mut generations = [
+        i64::try_from(first.generation)?,
+        i64::try_from(second.generation)?,
+    ];
+    generations.sort_unstable();
+    let [first, second] = generations;
+    assert!(
+        generation < first && first < second,
+        "both uploads advance the generation"
+    );
+    assert_eq!(fixture.generation().await?, second);
+    assert_uploads(&fixture, &[(OTHER, RPM_2), (PAYLOAD, RPM_1)]).await?;
+
+    let lease = fixture.commit_rpm(RPM_1, FIRST_LOG).await?;
+    let (upload, import) = tokio::join!(
+        put(&fixture, LATER, RPM_2),
+        importer::import_one(&fixture.store.state)
+    );
+    let upload = change(upload).await?;
+    assert!(upload.changed);
+    let upload_generation = i64::try_from(upload.generation)?;
+    assert!(import?);
+    assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
+    let final_generation = fixture.generation().await?;
+    assert!((second + 1..=final_generation).contains(&upload_generation));
+    assert_uploads(
+        &fixture,
+        &[(LATER, RPM_2), (OTHER, RPM_2), (PAYLOAD, RPM_1)],
+    )
+    .await?;
+    assert_selected(&fixture, &Producer::Package(fixture.package.clone()), RPM_1).await?;
+    assert_scans(&fixture, 3).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_replays_only_the_committed_upload() -> anyhow::Result<()> {
+    use importer::CrashPoint::{PackageExchanged, PgCommitted, Prepared};
+
+    let fixture = Fixture::start().await?;
+    let state = &fixture.store.state;
+    let prpa = prpa()?;
+    upload(&fixture, PAYLOAD, RPM_1).await?;
+    let volatile = producer_path(&fixture)?.join(PAYLOAD);
+    let full = full_path(&fixture)?;
+    let journal =
+        RepoLayout::tmp(fixture.target.repository_id, &fixture.target.arch)?.join("_repository")?;
+    let journal = fixture.dir.path().join(journal.as_str());
+
+    let mut previous = RPM_1;
+    for (point, attempted, expected, version, scans) in [
+        (Prepared, RPM_2, RPM_1, "1", 1),
+        (PgCommitted, RPM_2, RPM_2, "2", 2),
+        (PackageExchanged, RPM_1, RPM_1, "1", 3),
+    ] {
+        let before = fixture.generation().await?;
+        interrupt_upload(
+            state,
+            &fixture.target,
+            &prpa,
+            PAYLOAD.parse()?,
+            Body::from(attempted),
+            point,
+        )
+        .await?;
+        assert!(
+            journal.join("prepared.json").is_file(),
+            "intent must be durable"
+        );
+        let on_disk = if matches!(point, PackageExchanged) {
+            expected
+        } else {
+            previous
+        };
+        assert_eq!(fs::read(&volatile)?, on_disk);
+        assert_eq!(fs::read(&full)?, previous);
+        let generation = fixture.generation().await?;
+        if matches!(point, Prepared) {
+            assert_eq!(generation, before);
+        } else {
+            assert!(
+                generation > before,
+                "committed upload advances generation before publication"
+            );
+        }
+        assert_scans(&fixture, scans).await?;
+
+        // On a fresh process the durable intent, not the memory fence, drives recovery.
+        state.mark_settled(&fixture.target);
+        importer::recover(state).await?;
+        assert!(!journal.try_exists()?, "replayed intent must be retired");
+        assert_eq!(fs::read(&volatile)?, expected);
+        assert_eq!(fs::read(&full)?, expected);
+        assert_uploads(&fixture, &[(PAYLOAD, expected)]).await?;
+        assert_selected(&fixture, &Producer::Volatile, expected).await?;
+        assert_full_solv(
+            fixture.download(&format!("{REPO_URL}/_full.solv")).await,
+            generation,
+            version,
+        )
+        .await?;
+        assert_eq!(fixture.generation().await?, generation);
+        assert_scans(&fixture, scans).await?;
+        previous = expected;
+    }
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_binary_capability_can_download_volatile_by_uploaded_filename() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    upload(&fixture, PAYLOAD, RPM_1).await?;
+    let token = capability(fixture.schedule().await?, 0, 0);
+    let path = format!("/repos/main/v1/worker/repo/{PROJECT}/{REPO}/{ARCH}/_volatile/{PAYLOAD}");
+    let response = send(
+        &fixture.app,
+        Method::GET,
+        &path,
+        token.as_str(),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(bytes(response).await, RPM_1);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn repository_writes_require_service_credentials() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    let generation = upload(&fixture, PAYLOAD, RPM_1).await?;
+    let token = capability(fixture.schedule().await?, 0, 0);
+    let path = repository_path(PAYLOAD);
+    for method in [Method::PUT, Method::DELETE] {
+        let denied = send(
+            &fixture.app,
+            method.clone(),
+            &path,
+            token.as_str(),
+            &[],
+            RPM_2,
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{method}");
+        let request = Request::builder()
+            .method(method.clone())
+            .uri(path.as_str())
+            .body(Body::from(RPM_2))?;
+        let denied = fixture.app.clone().oneshot(request).await?;
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED, "{method}");
+    }
+    assert_eq!(fixture.generation().await?, generation);
+    assert_selected(&fixture, &Producer::Volatile, RPM_1).await?;
+    assert_scans(&fixture, 1).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+fn prpa() -> anyhow::Result<Prpa> {
+    Ok(Prpa::new(PROJECT.parse()?, REPO.parse()?, ARCH.parse()?))
+}
+
+fn repository_path(name: &str) -> String {
+    format!("{REPO_URL}/_repository/{name}")
+}
+
+async fn put(fixture: &Fixture, name: &str, body: impl Into<Body>) -> Response {
+    send(
+        &fixture.app,
+        Method::PUT,
+        &repository_path(name),
+        SERVICE,
+        &[],
+        body,
+    )
+    .await
+}
+
+async fn upload(fixture: &Fixture, name: &str, body: impl Into<Body>) -> anyhow::Result<i64> {
+    let before = fixture.generation().await?;
+    assert_advanced(fixture, before, put(fixture, name, body).await).await
+}
+
+async fn delete(fixture: &Fixture, name: &str) -> Response {
+    send(
+        &fixture.app,
+        Method::DELETE,
+        &repository_path(name),
+        SERVICE,
+        &[],
+        Body::empty(),
+    )
+    .await
+}
+
+async fn change(response: Response) -> anyhow::Result<RepositoryChange> {
+    let status = response.status();
+    let body = bytes(response).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    Ok(serde_json::from_slice(&body)?)
+}
+
+async fn assert_advanced(
+    fixture: &Fixture,
+    before: i64,
+    response: Response,
+) -> anyhow::Result<i64> {
+    let response = change(response).await?;
+    let generation = fixture.generation().await?;
+    assert!(generation > before, "catalog generation must advance");
+    assert_eq!(response.generation, u64::try_from(generation)?);
+    assert!(response.changed, "mutated upload set must report a change");
+    Ok(generation)
+}
+
+async fn assert_noop(fixture: &Fixture, generation: i64, response: Response) -> anyhow::Result<()> {
+    let response = change(response).await?;
+    assert_eq!(response.generation, u64::try_from(generation)?);
+    assert!(
+        !response.changed,
+        "unchanged upload set must not report a change"
+    );
+    assert_eq!(fixture.generation().await?, generation);
+    Ok(())
+}
+
+async fn assert_missing(response: Response, name: &str) -> anyhow::Result<()> {
+    assert_eq!(response.status(), StatusCode::NOT_FOUND, "DELETE {name}");
+    let body: ErrorBody = serde_json::from_slice(&bytes(response).await)?;
+    assert_eq!(
+        body.message,
+        format!("{PROJECT}/{REPO}/{ARCH}/{name}: No such file or directory")
+    );
+    Ok(())
+}
+
+async fn assert_uploads(fixture: &Fixture, expected: &[(&str, &[u8])]) -> anyhow::Result<()> {
+    let uploads = {
+        let mut conn = fixture.db().pool().acquire().await?;
+        PgBinaries
+            .list_package(&mut conn, &fixture.target, &Producer::Volatile)
+            .await?
+    };
+    let names: Vec<_> = uploads
+        .iter()
+        .map(|binary| binary.file.filename.as_str())
+        .collect();
+    let expected_names: Vec<_> = expected.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, expected_names, "catalogued upload filenames");
+    for (
+        Binary {
+            package,
+            file: stored,
+            ..
+        },
+        &(name, data),
+    ) in uploads.iter().zip(expected)
+    {
+        assert_eq!(*package, Producer::Volatile, "{name}");
+        assert_eq!(stored.origin, BinaryOrigin::Upload, "{name}");
+        assert_eq!(stored.sha256, file(name, data).sha256, "{name}");
+        if name.ends_with(".rpm") {
+            assert!(matches!(stored.kind, BinaryKind::Package(_)), "{name}");
+        } else {
+            assert_eq!(stored.kind, BinaryKind::Other, "{name}");
+        }
+    }
+    Ok(())
+}
+
+async fn selected(fixture: &Fixture) -> anyhow::Result<Vec<FullBinary>> {
+    let mut conn = fixture.db().pool().acquire().await?;
+    Ok(PgBinaries.list_full(&mut conn, &fixture.target).await?)
+}
+
+async fn assert_selected(fixture: &Fixture, producer: &Producer, rpm: &[u8]) -> anyhow::Result<()> {
+    let full = selected(fixture).await?;
+    let [selected] = full.as_slice() else {
+        panic!("expected a single :full entry, got {full:?}");
+    };
+    assert_eq!(selected.name.as_str(), FULL_NAME);
+    assert_eq!(&selected.binary.package, producer);
+    assert_eq!(selected.binary.file.sha256, file(FULL_NAME, rpm).sha256);
+    let response = fixture.download(&repository_path(FULL_NAME)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(bytes(response).await, rpm);
+    Ok(())
+}
+
+async fn assert_scans(fixture: &Fixture, expected: usize) -> anyhow::Result<()> {
+    let events: Vec<(i16, serde_json::Value)> =
+        sqlx::query_as("SELECT version, payload FROM events WHERE kind = 'repo.scan'")
+            .fetch_all(fixture.db().pool())
+            .await?;
+    assert_eq!(events.len(), expected, "repo.scan outbox rows: {events:?}");
+    let payload = serde_json::to_value(RepoScanV1::new(prpa()?))?;
+    for (version, recorded) in events {
+        assert_eq!(u16::try_from(version)?, RepoScanV1::VERSION);
+        assert_eq!(recorded, payload);
+    }
+    Ok(())
+}
+
+fn producer_path(fixture: &Fixture) -> anyhow::Result<PathBuf> {
+    let path = RepoLayout::producer(
+        fixture.target.repository_id,
+        &fixture.target.arch,
+        &Producer::Volatile,
+    )?;
+    Ok(fixture.dir.path().join(path.as_str()))
+}
+
+fn full_path(fixture: &Fixture) -> anyhow::Result<PathBuf> {
+    let path =
+        RepoLayout::full(fixture.target.repository_id, &fixture.target.arch)?.join(FULL_NAME)?;
+    Ok(fixture.dir.path().join(path.as_str()))
+}
+
+fn volume_contents(fixture: &Fixture) -> anyhow::Result<BTreeMap<PathBuf, Option<[u8; 32]>>> {
+    fn read_tree(
+        root: &Path,
+        dir: &Path,
+        staging: &Path,
+        contents: &mut BTreeMap<PathBuf, Option<[u8; 32]>>,
+    ) -> anyhow::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path == staging {
+                assert!(
+                    fs::read_dir(&path)?.next().is_none(),
+                    "upload staging leaked"
+                );
+                continue;
+            }
+            let digest = if entry.file_type()?.is_dir() {
+                read_tree(root, &path, staging, contents)?;
+                None
+            } else {
+                Some(Sha256::digest(fs::read(&path)?).into())
+            };
+            contents.insert(path.strip_prefix(root)?.to_owned(), digest);
+        }
+        Ok(())
+    }
+    let root = fixture.dir.path();
+    let staging = root.join(RepoLayout::repository_staging()?.as_str());
+    let mut contents = BTreeMap::new();
+    read_tree(root, root, &staging, &mut contents)?;
+    Ok(contents)
+}
+
+fn bundle(rpm: &[u8]) -> Vec<u8> {
+    cpio(&[(PAYLOAD, rpm), (META, META_BYTES), (ISO, ISO_BYTES)])
+}
+
+fn cpio(members: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut archive = Vec::new();
+    for &(name, bytes) in members {
+        cpio_member(&mut archive, name, NEWC_REGULAR_MODE, bytes);
+    }
+    cpio_member(&mut archive, "TRAILER!!!", 0, b"");
+    archive
+}
+
+fn cpio_member(archive: &mut Vec<u8>, name: &str, mode: usize, data: &[u8]) {
+    use std::io::Write as _;
+
+    archive.extend_from_slice(b"070701");
+    for field in [
+        0,
+        mode,
+        0,
+        0,
+        1,
+        0,
+        data.len(),
+        0,
+        0,
+        0,
+        0,
+        name.len() + 1,
+        0,
+    ] {
+        write!(archive, "{field:08x}").expect("write newc field");
+    }
+    archive.extend_from_slice(name.as_bytes());
+    archive.push(0);
+    archive.resize(archive.len().next_multiple_of(4), 0);
+    archive.extend_from_slice(data);
+    archive.resize(archive.len().next_multiple_of(4), 0);
+}

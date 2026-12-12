@@ -4,7 +4,9 @@ use anyhow::Result;
 use obsr_db::build::TargetInfo;
 use obsr_db::source::meta::FlagSpec;
 use obsr_db::source::packages::{PackageRepository, PgPackages};
-use obsr_model::types::{Arch, FlagKind, FlagState, MultibuildName, PackageName, RepoName};
+use obsr_model::types::{
+    Arch, FlagKind, FlagState, MultibuildName, PackageName, Producer, RepoName,
+};
 use sqlx::PgConnection;
 
 use super::select::Candidate;
@@ -20,7 +22,7 @@ pub(super) async fn enabled_producers<'a>(
     let project_default = enabled(project_flags, repo, arch, true);
     let producers: BTreeSet<_> = candidates
         .iter()
-        .map(|candidate| base_package(candidate.producer))
+        .filter_map(|candidate| candidate.producer.as_package().map(base_package))
         .collect();
     let mut selected = BTreeSet::new();
     for producer in producers {
@@ -39,7 +41,13 @@ pub(super) async fn enabled_producers<'a>(
     Ok(selected)
 }
 
-pub(super) fn base_package(package: &MultibuildName) -> &str {
+pub(super) fn use_for_build(producer: &Producer, enabled: &BTreeSet<&str>) -> bool {
+    producer
+        .as_package()
+        .is_none_or(|package| enabled.contains(base_package(package)))
+}
+
+fn base_package(package: &MultibuildName) -> &str {
     let name = package.as_str();
     match name.split_once(':') {
         Some((base, _)) if !matches!(base, "_product" | "_patchinfo") => base,
@@ -121,5 +129,13 @@ mod tests {
             base_package(&"_patchinfo:patch".parse().expect("valid patchinfo")),
             "_patchinfo:patch"
         );
+    }
+
+    #[test]
+    fn uploaded_binaries_remain_eligible_when_build_producers_are_disabled() {
+        let disabled = "pkg".parse().expect("valid build producer");
+        let enabled = BTreeSet::new();
+        assert!(!use_for_build(&disabled, &enabled));
+        assert!(use_for_build(&Producer::Volatile, &enabled));
     }
 }

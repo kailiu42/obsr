@@ -114,7 +114,8 @@ pub(crate) async fn commit(
     target: &Target,
     packages: &[MultibuildName],
 ) -> Result<Option<full::Delta>> {
-    let replacements: Vec<_> = packages.iter().map(|package| (package, None)).collect();
+    let producers: Vec<_> = packages.iter().cloned().map(Producer::from).collect();
+    let replacements: Vec<_> = producers.iter().map(|producer| (producer, None)).collect();
     let mut attempt = 1;
     loop {
         let mut tx = state.db.pool().begin().await?;

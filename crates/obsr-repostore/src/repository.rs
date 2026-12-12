@@ -1,0 +1,432 @@
+//! Service-only direct uploads into the reserved `_volatile` producer.
+
+mod cpio;
+mod journal;
+mod receive;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
+
+use anyhow::{Context, Result};
+use axum::body::Body;
+use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::put;
+use axum::{Json, Router};
+use obsr_db::build::binaries::{
+    BinaryFile, BinaryKind, BinaryPackage, BinaryRepository, PgBinaries,
+};
+use obsr_db::build::{BuildError, Target};
+use obsr_db::events::{self, NewEvent};
+use obsr_filestore::{StoreError, VolumePath, layout::RepoLayout};
+use obsr_model::events::{EventPayload, RepoScanV1};
+use obsr_model::types::{Arch, FileName, Producer, ProjectName, Prpa, RepoName};
+use obsr_solv::Pool;
+use obsr_storage_client::routes::REPOSITORY_BINARY_PATH;
+use obsr_storage_client::server::auth::ServiceCaller;
+use obsr_storage_client::server::response::ApiError;
+use obsr_storage_client::v1::RepositoryChange;
+use serde::Deserialize;
+
+use crate::importer::{MAX_SETTLEMENT_TRIES, recovery};
+use crate::{RepostoreHandle, RepostoreState, download, full};
+
+pub(crate) use journal::{DIRECTORY, replay};
+
+type Route<T> = Result<Path<(ProjectName, RepoName, Arch, T)>, PathRejection>;
+type Response = axum::response::Result<Json<RepositoryChange>>;
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Options {
+    wipe: u8,
+    ignoreolder: u8,
+}
+
+pub(crate) fn routes() -> Router<RepostoreHandle> {
+    Router::new().route(REPOSITORY_BINARY_PATH, put(upload).delete(delete))
+}
+
+async fn upload(
+    _caller: ServiceCaller,
+    State(state): State<RepostoreHandle>,
+    path: Route<String>,
+    query: Result<Query<Options>, QueryRejection>,
+    body: Body,
+) -> Response {
+    let Path((project, repository, arch, name)) = path.map_err(download::invalid_path)?;
+    let name = receive::upload_name(&name)?;
+    let Query(options) = query
+        .ok()
+        .filter(|Query(opts)| opts.wipe <= 1 && opts.ignoreolder <= 1)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_query",
+                "expected wipe and ignoreolder to be 0 or 1",
+            )
+        })?;
+    let prpa = Prpa::new(project, repository, arch);
+    let target = download::local_target(&state, &prpa).await?;
+    let id = state.staging_id.fetch_add(1, Ordering::Relaxed);
+    let guard = state.staging_lock(id).lock_owned().await;
+    let stage = RepoLayout::repository_staging()
+        .and_then(|root| root.join(&id.to_string()))
+        .map_err(internal)?;
+    state.volume.ensure_tree(&stage).await.map_err(internal)?;
+    let files = match receive::receive(&state, &stage, name, body).await {
+        Ok(files) => files,
+        Err(error) => {
+            cleanup(&state, &stage).await;
+            return Err(error.into());
+        }
+    };
+    // Only a fully received body may enter the uncancellable publication phase.
+    tokio::spawn(async move {
+        let _guard = guard;
+        let result = change(
+            &state,
+            &target,
+            &prpa,
+            Edit::Upload {
+                options,
+                files,
+                stage: &stage,
+            },
+        )
+        .await;
+        cleanup(&state, &stage).await;
+        result
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)?
+    .context("upload returned no result")
+    .map(Json)
+    .map_err(|error| internal(error).into())
+}
+
+async fn cleanup(state: &RepostoreState, stage: &VolumePath) {
+    if let Err(error) = state.volume.remove_tree(stage).await {
+        tracing::warn!(%error, %stage, "leaving repository staging for GC");
+    }
+}
+
+async fn delete(
+    _caller: ServiceCaller,
+    State(state): State<RepostoreHandle>,
+    path: Route<FileName>,
+) -> Response {
+    let Path((project, repository, arch, name)) = path.map_err(download::invalid_path)?;
+    let prpa = Prpa::new(project, repository, arch);
+    let target = download::local_target(&state, &prpa).await?;
+    tokio::spawn(async move {
+        change(&state, &target, &prpa, Edit::Delete(&name))
+            .await
+            .map_err(internal)?
+            .map(Json)
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    format!("{prpa}/{name}: No such file or directory"),
+                )
+            })
+    })
+    .await
+    .map_err(internal)?
+    .map_err(Into::into)
+}
+
+fn internal(error: impl Into<anyhow::Error>) -> ApiError {
+    let error = error.into();
+    if matches!(
+        error.downcast_ref::<StoreError>(),
+        Some(StoreError::InsufficientSpace)
+    ) {
+        return ApiError::new(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "insufficient_storage",
+            "repository volume has insufficient space",
+        );
+    }
+    tracing::error!(?error, "repository change failed");
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "repository_change_failed",
+        "repository change failed",
+    )
+}
+
+enum Edit<'a> {
+    Upload {
+        options: Options,
+        files: Vec<BinaryFile>,
+        stage: &'a VolumePath,
+    },
+    Delete(&'a FileName),
+}
+
+type Files = BTreeMap<FileName, BinaryFile>;
+
+async fn current(state: &RepostoreState, target: &Target) -> Result<Files> {
+    let mut conn = state.db.pool().acquire().await?;
+    let rows = PgBinaries
+        .list_package(&mut conn, target, &Producer::Volatile)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.file.filename.clone(), row.file))
+        .collect())
+}
+
+fn companion(name: &FileName) -> Option<FileName> {
+    let stem = receive::binary_stem(name.as_str())?;
+    format!("{stem}.meta").parse().ok()
+}
+
+fn older(pool: &mut Option<Pool>, new: &BinaryFile, old: &BinaryFile) -> Result<bool> {
+    let (BinaryKind::Package(new), BinaryKind::Package(old)) = (&new.kind, &old.kind) else {
+        return Ok(false);
+    };
+    let evr = |p: &BinaryPackage| format!("{}:{}-{}", p.epoch, p.version, p.release);
+    Ok(pool
+        .get_or_insert_with(Pool::new)
+        .evrcmp(&evr(new), &evr(old))?
+        .is_lt())
+}
+
+/// Merge by upload name, not the canonical name chosen for `:full`. Retaining
+/// unchanged rows preserves their mtime and immutable IDs in a mixed batch.
+fn merge(
+    current: &mut Files,
+    files: Vec<BinaryFile>,
+    options: Options,
+) -> Result<BTreeSet<FileName>> {
+    let mut staged = BTreeSet::new();
+    let mut pool = None;
+    let mut stale = Vec::new();
+    for file in files {
+        let name = &file.filename;
+        if options.wipe == 0
+            && options.ignoreolder == 1
+            && name.as_str().ends_with(".rpm")
+            && let Some(old) = current.get(name)
+            && older(&mut pool, &file, old)?
+        {
+            continue;
+        }
+        if options.wipe == 0
+            && let Some(meta) = companion(name)
+        {
+            stale.push(meta);
+        }
+        staged.insert(name.clone());
+        if current
+            .get(name)
+            .is_none_or(|old| old.sha256 != file.sha256)
+        {
+            current.insert(name.clone(), file);
+        }
+    }
+    if options.wipe == 1 {
+        current.retain(|name, _| staged.contains(name));
+    } else {
+        for meta in stale {
+            if !staged.contains(&meta) {
+                current.remove(&meta);
+            }
+        }
+    }
+    Ok(staged)
+}
+
+async fn change(
+    state: &RepostoreState,
+    target: &Target,
+    prpa: &Prpa,
+    edit: Edit<'_>,
+) -> Result<Option<RepositoryChange>> {
+    let _import = state.import_lock(target).lock_owned().await;
+    recovery::repair_target(state, target).await?;
+    let mut files = current(state, target).await?;
+    let before = journal::fingerprint(files.values());
+    let source = match edit {
+        Edit::Delete(name) => {
+            if files.remove(name).is_none() {
+                return Ok(None);
+            }
+            if let Some(meta) = companion(name) {
+                files.remove(&meta);
+            }
+            None
+        }
+        Edit::Upload {
+            options,
+            files: incoming,
+            stage,
+        } => Some((stage, merge(&mut files, incoming, options)?)),
+    };
+    let after = journal::fingerprint(files.values());
+    if before == after {
+        let mut conn = state.db.pool().acquire().await?;
+        let generation = PgBinaries
+            .full_generation(&mut conn, target)
+            .await?
+            .try_into()?;
+        return Ok(Some(RepositoryChange {
+            generation,
+            changed: false,
+        }));
+    }
+    let files: Vec<_> = files.into_values().collect();
+    let intent = journal::prepare(state, target, &files, source, after).await?;
+    let _view = state.view_lock(target).write_owned().await;
+    let delta = commit(state, target, prpa, &files).await?;
+    intent.install(state, target).await?;
+    let generation = full::apply(state, target, delta).await?;
+    intent.retire(state).await?;
+    state.mark_settled(target);
+    Ok(Some(RepositoryChange {
+        generation,
+        changed: true,
+    }))
+}
+
+async fn commit(
+    state: &RepostoreState,
+    target: &Target,
+    prpa: &Prpa,
+    files: &[BinaryFile],
+) -> Result<full::Delta> {
+    let payload = serde_json::to_value(RepoScanV1::new(prpa.clone()))?;
+    let mut attempt = 1;
+    loop {
+        let mut tx = state.db.pool().begin().await?;
+        let delta = match full::replace_many(&mut tx, target, &[(&Producer::Volatile, Some(files))])
+            .await
+        {
+            Err(error)
+                if attempt < MAX_SETTLEMENT_TRIES
+                    && matches!(
+                        error.downcast_ref::<BuildError>(),
+                        Some(BuildError::Conflict)
+                    ) =>
+            {
+                tx.rollback().await?;
+                attempt += 1;
+                continue;
+            }
+            result => result?.context("missing upload delta")?,
+        };
+        events::append(
+            &mut tx,
+            &NewEvent {
+                kind: RepoScanV1::TYPE,
+                version: RepoScanV1::VERSION.try_into()?,
+                payload: &payload,
+            },
+        )
+        .await?;
+        state.mark_unsettled(target);
+        tx.commit().await?;
+        return Ok(delta);
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn interrupt_upload(
+    state: &RepostoreState,
+    target: &Target,
+    prpa: &Prpa,
+    file: FileName,
+    body: Body,
+    point: crate::importer::CrashPoint,
+) -> Result<()> {
+    use crate::importer::CrashPoint;
+    let stage = RepoLayout::repository_staging()?.join("0")?;
+    state.volume.ensure_tree(&stage).await?;
+    let incoming = receive::receive(state, &stage, file, body)
+        .await
+        .map_err(|_| anyhow::anyhow!("fixture upload failed"))?;
+    let _import = state.import_lock(target).lock_owned().await;
+    let mut files = current(state, target).await?;
+    let staged = merge(&mut files, incoming, Options::default())?;
+    let files: Vec<_> = files.into_values().collect();
+    let intent = journal::prepare(
+        state,
+        target,
+        &files,
+        Some((&stage, staged)),
+        journal::fingerprint(&files),
+    )
+    .await?;
+    cleanup(state, &stage).await;
+    if !matches!(point, CrashPoint::Prepared) {
+        let _view = state.view_lock(target).write_owned().await;
+        commit(state, target, prpa, &files).await?;
+        if matches!(point, CrashPoint::PackageExchanged) {
+            intent.install(state, target).await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use obsr_db::build::binaries::{BinaryDeps, BinaryOrigin};
+    use time::OffsetDateTime;
+
+    fn rpm(epoch: u32, version: &str, release: &str) -> BinaryFile {
+        BinaryFile {
+            filename: "tool.rpm".parse().expect("filename"),
+            kind: BinaryKind::Package(Box::new(BinaryPackage {
+                name: "tool".into(),
+                epoch,
+                version: version.into(),
+                release: release.into(),
+                arch: "noarch".parse().expect("arch"),
+                hdrmd5: "a".repeat(32).parse().expect("md5"),
+                deps: BinaryDeps::default(),
+            })),
+            sha256: "a".repeat(64).parse().expect("sha256"),
+            size: 1,
+            mtime: OffsetDateTime::UNIX_EPOCH,
+            origin: BinaryOrigin::Upload,
+        }
+    }
+
+    #[test]
+    fn ignoreolder_compares_numeric_epoch_version_and_release() -> Result<()> {
+        let mut pool = None;
+        let old = rpm(2, "10", "12");
+        for new in [rpm(1, "20", "99"), rpm(2, "9", "20"), rpm(2, "10", "9")] {
+            assert!(older(&mut pool, &new, &old)?);
+            assert!(!older(&mut pool, &old, &new)?);
+        }
+        assert!(!older(&mut pool, &old, &old)?);
+        Ok(())
+    }
+
+    #[test]
+    fn preserve_batch_meta_in_either_order_and_remove_stale_companion() -> Result<()> {
+        let mut package = rpm(1, "2", "3");
+        package.filename = "tool.pkg.tar.zst".parse()?;
+        let mut meta = package.clone();
+        meta.filename = "tool.meta".parse()?;
+        meta.kind = BinaryKind::Other;
+        for batch in [
+            vec![meta.clone(), package.clone()],
+            vec![package.clone(), meta.clone()],
+        ] {
+            let mut files = Files::new();
+            merge(&mut files, batch, Options::default())?;
+            assert_eq!(files.get(&meta.filename), Some(&meta));
+            merge(&mut files, vec![package.clone()], Options::default())?;
+            assert!(!files.contains_key(&meta.filename));
+        }
+        Ok(())
+    }
+}

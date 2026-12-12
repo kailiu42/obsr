@@ -70,8 +70,12 @@ pub struct BackendError(Failure);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BackendErrorKind {
+    /// The repository binary request was invalid.
+    InvalidInput,
     /// The requested build target or file does not exist.
     NotFound,
+    /// The upload exceeded the repository's request size limit.
+    PayloadTooLarge,
     /// The requested byte range did not select any bytes.
     RangeNotSatisfiable {
         /// The representation length, if provided by the shard.
@@ -93,7 +97,9 @@ impl BackendError {
                 BackendErrorKind::NotFound
             }
             Failure::Storage(ClientError::Http(error)) => match error.status() {
+                StatusCode::BAD_REQUEST => BackendErrorKind::InvalidInput,
                 StatusCode::NOT_FOUND => BackendErrorKind::NotFound,
+                StatusCode::PAYLOAD_TOO_LARGE => BackendErrorKind::PayloadTooLarge,
                 StatusCode::RANGE_NOT_SATISFIABLE => BackendErrorKind::RangeNotSatisfiable {
                     complete_length: match error.content_range() {
                         Some(ContentRange::Unsatisfied { complete_length }) => {
@@ -102,13 +108,29 @@ impl BackendError {
                         _ => None,
                     },
                 },
-                StatusCode::SERVICE_UNAVAILABLE => BackendErrorKind::Unavailable,
+                StatusCode::SERVICE_UNAVAILABLE | StatusCode::INSUFFICIENT_STORAGE => {
+                    BackendErrorKind::Unavailable
+                }
                 _ => BackendErrorKind::Internal,
             },
             Failure::Storage(ClientError::Misdirected | ClientError::Transport(_)) => {
                 BackendErrorKind::Unavailable
             }
             _ => BackendErrorKind::Internal,
+        }
+    }
+
+    /// Returns a public request error description when the shard supplied one.
+    #[must_use]
+    pub fn detail(&self) -> Option<&str> {
+        let Failure::Storage(ClientError::Http(error)) = &self.0 else {
+            return None;
+        };
+        match error.status() {
+            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::PAYLOAD_TOO_LARGE => {
+                error.body().map(|body| body.message.as_str())
+            }
+            _ => None,
         }
     }
 

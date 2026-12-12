@@ -3,11 +3,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use obsr_model::types::{Attempt, FileName, JobId, PackageName, ProjectName, SrcMd5};
+use obsr_model::types::{Attempt, FileName, JobId, PackageName, Producer, ProjectName, SrcMd5};
 use obsr_storage_client::routes::{
-    commit_url, source_put_url, source_tree_mtimes_url, worker_binary_url, worker_result_url,
-    worker_source_url, worker_upload_url,
+    commit_url, repository_binary_put_url, repository_binary_url, source_put_url,
+    source_tree_mtimes_url, worker_binary_url, worker_result_url, worker_source_url,
+    worker_upload_url,
 };
+use obsr_storage_client::v1::RepositoryUploadOptions;
 use obsr_storage_client::{
     CatalogFuture, ProjectPlacement, RoutingError, RoutingOptions, ShardCatalog, ShardEndpoint,
     ShardId, ShardKind, ShardRouter,
@@ -303,12 +305,45 @@ fn worker_upload_routes_preserve_nested_names_without_resolving_url_references()
 fn worker_binary_url_uses_the_dependency_target_and_keeps_the_filename_literal() {
     let gateway = Url::parse("https://gateway.example/repo/other/").expect("gateway");
     let target = "home:source/standard/x86_64".parse().expect("target");
-    let package = "pkg:flavor".parse().expect("package");
+    let producer: Producer = "pkg:flavor".parse().expect("package producer");
     let name = "example#1.rpm".parse().expect("filename");
     assert_eq!(
-        worker_binary_url(&gateway, &target, &package, &name)
+        worker_binary_url(&gateway, &target, &producer, &name)
             .expect("dependency URL")
             .as_str(),
         "https://gateway.example/repo/other/v1/worker/repo/home:source/standard/x86_64/pkg:flavor/example%231.rpm"
     );
+    assert_eq!(
+        worker_binary_url(&gateway, &target, &Producer::Volatile, &name)
+            .expect("upload dependency URL")
+            .as_str(),
+        "https://gateway.example/repo/other/v1/worker/repo/home:source/standard/x86_64/_volatile/example%231.rpm"
+    );
+}
+
+#[test]
+fn repository_binary_write_urls_keep_the_filename_literal_and_omit_disabled_flags() {
+    let base = Url::parse("http://repository.example:8080/test%20store").expect("base URL");
+    let target = "home:alice/standard/x86_64".parse().expect("target");
+    let name = "example#1.rpm".parse().expect("filename");
+    let expected = "http://repository.example:8080/test%20store/v1/repo/home:alice/standard/x86_64/_repository/example%231.rpm";
+
+    let delete = repository_binary_url(&base, &target, &name).expect("delete URL");
+    assert_eq!(delete.as_str(), expected);
+
+    for (wipe, ignore_older, suffix) in [
+        (false, false, ""),
+        (true, false, "?wipe=1"),
+        (false, true, "?ignoreolder=1"),
+        (true, true, "?wipe=1&ignoreolder=1"),
+    ] {
+        let put = repository_binary_put_url(
+            &base,
+            &target,
+            &name,
+            RepositoryUploadOptions { wipe, ignore_older },
+        )
+        .expect("upload URL");
+        assert_eq!(put.as_str(), format!("{expected}{suffix}"));
+    }
 }

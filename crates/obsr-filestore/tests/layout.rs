@@ -1,7 +1,7 @@
 use std::{error::Error, fs, os::unix::fs::symlink};
 
 use obsr_filestore::{StoreError, Volume, VolumeIdentity, VolumeOptions, layout::RepoLayout};
-use obsr_model::types::{Arch, Attempt, JobId, MultibuildName};
+use obsr_model::types::{Arch, Attempt, JobId, MultibuildName, Producer};
 use tempfile::TempDir;
 
 #[test]
@@ -109,6 +109,27 @@ fn build_view_keeps_flavored_packages_and_reserved_siblings_distinct() -> Result
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn upload_view_has_a_reserved_producer_and_separate_staging() -> Result<(), Box<dyn Error>> {
+    let repository_id = 721;
+    let arch: Arch = "aarch64".parse()?;
+    let package: MultibuildName = "pkg:debug".parse()?;
+    assert_eq!(
+        RepoLayout::producer(repository_id, &arch, &Producer::from(package.clone()))?,
+        RepoLayout::package(repository_id, &arch, &package)?
+    );
+    assert_eq!(
+        RepoLayout::producer(repository_id, &arch, &Producer::Volatile)?.as_str(),
+        "build/721/aarch64/_volatile"
+    );
+    assert_eq!(
+        RepoLayout::repository_staging()?.as_str(),
+        "repository-staging"
+    );
+    assert!("_volatile".parse::<MultibuildName>().is_err());
     Ok(())
 }
 

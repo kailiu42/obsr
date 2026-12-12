@@ -4,8 +4,8 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
 use obsr_db::build::binaries::{
-    BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository, FullEntry,
-    PgBinaries,
+    BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository, FullChange,
+    FullEntry, PgBinaries,
 };
 use obsr_db::build::jobs::{BuildJobRepository, NewBuildJob, PgBuildJobs};
 use obsr_db::build::{Target, resolve_target};
@@ -86,6 +86,11 @@ async fn resolves_pinned_and_current_inputs_through_their_external_shards() -> a
         false,
     )
     .await?;
+    let upload = BinaryFile {
+        origin: BinaryOrigin::Upload,
+        ..file("uploaded", "upload#1.rpm", PIN, PIN_SHA)?
+    };
+    index(db.db(), &near, "_volatile", &[upload], true).await?;
     let job_id = enqueue(db.db(), &jobs).await?;
 
     let now = OffsetDateTime::now_utc();
@@ -141,7 +146,7 @@ async fn resolves_pinned_and_current_inputs_through_their_external_shards() -> a
             ),
         }]
     );
-    let [pinned, stale, explicit] = resolved.binaries.as_slice() else {
+    let [pinned, stale, explicit, uploaded] = resolved.binaries.as_slice() else {
         anyhow::bail!("expected one input per supported build dependency");
     };
     assert_eq!(
@@ -177,6 +182,13 @@ async fn resolves_pinned_and_current_inputs_through_their_external_shards() -> a
     assert_eq!(explicit.arch, "x86_64");
     assert_eq!(explicit.package, "producer:flavor");
     assert_eq!(explicit.filename, "explicit-far.rpm");
+
+    assert_eq!(uploaded.name, "uploaded");
+    assert_eq!(uploaded.package, "_volatile");
+    assert_eq!(
+        uploaded.url,
+        "https://near.test/cache/near/v1/worker/repo/Repo:Near/standard/x86_64/_volatile/upload%231.rpm"
+    );
 
     // Upload always targets the scheduled job's shard, never an input shard.
     let upload = client
@@ -344,7 +356,7 @@ async fn index(
     select: bool,
 ) -> anyhow::Result<()> {
     let mut tx = db.pool().begin().await?;
-    let package = Producer::Package(package.parse()?);
+    let package: Producer = package.parse()?;
     let generation = PgBinaries
         .replace_package_results(&mut tx, target, &package, files, None)
         .await?;
@@ -354,13 +366,13 @@ async fn index(
             let BinaryKind::Package(header) = binary.file.kind else {
                 anyhow::bail!("fixture only indexes installable package files");
             };
-            entries.push(FullEntry {
+            entries.push(FullChange::Select(FullEntry {
                 name: format!("{}.rpm", header.name).parse()?,
                 binary_id: binary.id,
-            });
+            }));
         }
         PgBinaries
-            .set_full_entries(&mut tx, target, &entries, generation)
+            .update_full_entries(&mut tx, target, &entries, generation)
             .await?;
     }
     tx.commit().await?;
@@ -378,6 +390,7 @@ async fn enqueue(db: &Db, jobs: &JobFixture) -> anyhow::Result<JobId> {
             <bdep name="pinned" hdrmd5="{PIN}"/>
             <bdep name="stale" hdrmd5="{PIN}"/>
             <bdep name="explicit" project="Repo:Far" repository="standard" hdrmd5="{PIN}"/>
+            <bdep name="uploaded" hdrmd5="{PIN}"/>
             <bdep name="additional-source" repoarch="src"/>
             <bdep name="container:image"/>
         </buildinfo>"#

@@ -20,8 +20,8 @@ use crate::routes::{self, RouteError};
 use crate::v1::{
     BuildMetaKind, ByteRange, CommitRequest, CommitResponse, ContentRange, ErrorBody,
     ExpandRequest, ExpandResponse, LogSelect, MAX_PACKAGE_JSON_BYTES, MAX_WIPE_PACKAGES,
-    PackageCommitRequest, PackageCommitResponse, SourceTreeMtimes, WipeResponse,
-    repr_digest_header,
+    PackageCommitRequest, PackageCommitResponse, RepositoryChange, RepositoryUploadOptions,
+    SourceTreeMtimes, WipeResponse, repr_digest_header,
 };
 use crate::{
     BlobInfo, RoutingError, ServiceToken, ServiceTokenError, ShardDescription, ShardEndpoint,
@@ -411,6 +411,62 @@ impl StorageClient {
             range,
         )
         .await
+    }
+
+    /// Streams an upload to its repository shard, without replaying a failed request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if routing, upload or response decoding fails.
+    pub async fn put_repository_binary<S>(
+        &self,
+        target: &Prpa,
+        name: &FileName,
+        stream: S,
+        options: RepositoryUploadOptions,
+    ) -> Result<RepositoryChange, ClientError>
+    where
+        S: TryStream<Ok = Bytes> + Send + 'static,
+        S::Error: Into<Box<dyn StdError + Send + Sync>>,
+    {
+        let project = target.project();
+        let endpoint = self.router.route(project, ShardKind::Repository).await?;
+        let url = routes::repository_binary_put_url(&endpoint.internal_url, target, name, options)?;
+        let response = self
+            .request(Method::PUT, url)
+            .await?
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::wrap_stream(stream))
+            .send()
+            .await?;
+        self.decode_repository_change(project, response).await
+    }
+
+    /// Deletes a repository upload by its original filename.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the upload does not exist or the request fails.
+    pub async fn delete_repository_binary(
+        &self,
+        target: &Prpa,
+        name: &FileName,
+    ) -> Result<RepositoryChange, ClientError> {
+        let project = target.project();
+        let endpoint = self.router.route(project, ShardKind::Repository).await?;
+        let url = routes::repository_binary_url(&endpoint.internal_url, target, name)?;
+        let response = self.request(Method::DELETE, url).await?.send().await?;
+        self.decode_repository_change(project, response).await
+    }
+
+    async fn decode_repository_change(
+        &self,
+        project: &ProjectName,
+        response: Response,
+    ) -> Result<RepositoryChange, ClientError> {
+        let response = self.check_misdirected(Some(project), response).await?;
+        let response = expect_status(response, &[StatusCode::OK]).await?;
+        decode_json(response, MAX_RESPONSE_JSON_BYTES).await
     }
 
     /// Opens the solver cache, accepting `304` if the caller already has the given generation.

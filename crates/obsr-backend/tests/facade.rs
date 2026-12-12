@@ -37,6 +37,8 @@ mod build_control;
 #[cfg(feature = "testing")]
 #[path = "facade/repo_shard.rs"]
 mod repo_shard;
+#[path = "facade/repository_binaries.rs"]
+mod repository_binaries;
 
 const TARGET: &str = "Factory/standard/x86_64";
 const PACKAGE: &str = "sample:flavor";

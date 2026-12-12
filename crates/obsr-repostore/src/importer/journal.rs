@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgTransaction;
 use time::OffsetDateTime;
 
+use crate::headers::lower_hex;
 use crate::state::RepostoreState;
 
 use super::extract::{self, GENERATED, InvalidResult, LOG, META};
@@ -465,7 +466,7 @@ pub(crate) async fn write(volume: &Volume, path: &VolumePath, data: &[u8]) -> Re
     Ok(())
 }
 
-async fn read_small(volume: &Volume, path: &VolumePath) -> Result<Option<Vec<u8>>> {
+pub(crate) async fn read_small(volume: &Volume, path: &VolumePath) -> Result<Option<Vec<u8>>> {
     let reader = match volume.open_object(path).await {
         Ok(reader) => reader,
         Err(StoreError::NotFound) => return Ok(None),
@@ -508,7 +509,7 @@ async fn meta_md5_object(reader: ObjectReader) -> Result<Md5> {
         digest.update(bytes);
     }
     ensure!(remaining == 0, "short read of immutable build result");
-    Ok(extract::lower_hex(&digest.finalize()).try_into()?)
+    Ok(lower_hex(&digest.finalize()).try_into()?)
 }
 
 async fn retry_log(
