@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use axum::{
     Extension,
     body::Body,
@@ -6,9 +8,9 @@ use axum::{
     response::Response,
 };
 use obsr_backend::{ByteRange, Download, source};
-use obsr_db::build::binaries::BinaryFile;
+use obsr_db::build::binaries::{BinaryFile, BinaryKind, FullBinary};
 use obsr_model::{
-    types::{Arch, MultibuildName, ProjectName, Prpa, RepoName},
+    types::{Arch, FileName, MultibuildName, Producer, ProjectName, Prpa, RepoName},
     xml::{
         WireValue,
         binary::{Binary, BinaryList},
@@ -92,16 +94,7 @@ pub(crate) async fn list(
             .map(|binary| binary_file(binary.file))
             .collect()
     } else {
-        backend
-            .list_repository(&target)
-            .await?
-            .into_iter()
-            .map(|selected| {
-                let mut file = selected.binary.file;
-                file.filename = selected.name;
-                binary_file(file)
-            })
-            .collect()
+        repository_files(backend.list_repository(&target).await?)
     };
     backend_response(&BinaryList {
         package: None,
@@ -109,12 +102,44 @@ pub(crate) async fn list(
     })
 }
 
+fn repository_files(mut entries: Vec<FullBinary>) -> Vec<Binary> {
+    fn package_name(entry: &FullBinary) -> &str {
+        match &entry.binary.file.kind {
+            BinaryKind::Package(header) => &header.name,
+            BinaryKind::Other => entry.name.as_str(),
+        }
+    }
+
+    // bs_repserver uses `sort keys %names`, not the suffixed :full names.
+    entries.sort_by(|a, b| package_name(a).cmp(package_name(b)));
+    // Downloads prefer a build result over an upload at the same path.
+    let built: HashSet<_> = entries
+        .iter()
+        .filter(|entry| matches!(entry.binary.package, Producer::Package(_)))
+        .map(FullBinary::listed_name)
+        .collect();
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.binary.package != Producer::Volatile || !built.contains(entry.listed_name())
+        })
+        .map(|entry| {
+            let file = &entry.binary.file;
+            binary_metadata(entry.listed_name().clone(), file.size, file.mtime)
+        })
+        .collect()
+}
+
 pub(super) fn binary_file(file: BinaryFile) -> Binary {
+    binary_metadata(file.filename, file.size, file.mtime)
+}
+
+fn binary_metadata(filename: FileName, size: u64, mtime: OffsetDateTime) -> Binary {
     Binary {
-        filename: file.filename,
+        filename,
         md5: None,
-        size: Some(WireValue::Value(file.size)),
-        mtime: Some(WireValue::Value(file.mtime.unix_timestamp().max(0) as u64)),
+        size: Some(WireValue::Value(size)),
+        mtime: Some(WireValue::Value(mtime.unix_timestamp().max(0) as u64)),
     }
 }
 
