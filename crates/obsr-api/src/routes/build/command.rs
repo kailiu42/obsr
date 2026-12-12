@@ -22,7 +22,7 @@ use crate::{
     authz::{Denial, LockMode, Subject},
     build::{BuildCommands, BuildReadError, access::source_package},
     error::ApiError,
-    routes::build::query::{Query, unsupported},
+    routes::build::query::{Query, check_combinations, unsupported},
     source::{invalid, ok},
     ui::events,
 };
@@ -116,6 +116,10 @@ pub(crate) async fn post(
             let arches = typed_values(&query, "arch")?;
             let packages = typed_values(&query, "package")?;
             let codes: Vec<_> = unique(query.many("code")).map(PackageCode::from).collect();
+            check_combinations(
+                "repository/arch/code",
+                &[repositories.len(), arches.len(), codes.len()],
+            )?;
             check_packages(&state, target.id, &packages).await?;
 
             let commands = commands(&state)?;

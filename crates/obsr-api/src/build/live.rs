@@ -222,10 +222,9 @@ impl Active {
             };
             self.wake = None;
             let Some(mut chunk) = next else {
-                return Ok(match &self.snapshot {
-                    Some(snapshot) if snapshot.bound.is_none() => Page::End,
-                    _ => Page::Archive,
-                });
+                // Even a caught-up nostream reader may be missing the final
+                // bytes: the attempt can settle before the next live poll.
+                return Ok(Page::Archive);
             };
             if chunk.job != self.job {
                 return Ok(Page::End);

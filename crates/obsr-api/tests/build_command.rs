@@ -237,6 +237,29 @@ async fn dispatches_distinct_filter_combinations_and_unpublishes_whole_repositor
 }
 
 #[tokio::test]
+async fn bounds_distinct_command_combinations_before_any_dispatch() {
+    let (api, control, _) = fixture().await;
+    let mut path = String::from(
+        "/build/Example?cmd=rebuild&repository=standard&repository=extra&repository=standard",
+    );
+    for n in 0..128 {
+        path.push_str(&format!("&code=c{n}"));
+    }
+    api.call(Method::POST, &path, Some(ALICE), "")
+        .await
+        .assert_ok();
+    assert_eq!(control.take_calls().len(), 256);
+
+    for extra in ["&code=failed", "&arch=x86_64&arch=aarch64"] {
+        api.call(Method::POST, &format!("{path}{extra}"), Some(ALICE), "")
+            .await
+            .assert_error(StatusCode::BAD_REQUEST, "invalid_parameter");
+        assert!(control.take_calls().is_empty());
+    }
+    api.close().await;
+}
+
+#[tokio::test]
 async fn rejects_invalid_parameters_and_missing_resources_before_dispatch() {
     let (api, control, _) = fixture().await;
     for (query, status, code) in [

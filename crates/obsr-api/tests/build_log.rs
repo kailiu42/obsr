@@ -323,15 +323,25 @@ async fn nostream_at_the_tail_waits_for_bytes_finishes_or_times_out() {
         .reads
         .set_archive(LogSelect::Last, b"head\nnew data\narchived");
     fixture.reads.end_live();
+    assert_eq!(next_bytes(&mut stream).await, b"\narchived");
+    assert!(stream.next().await.is_none());
+    resume();
+
+    fixture.reads.set_live(2, 0, b"head");
+    let mut stream = fixture.stream("?nostream=1&start=4").await;
+    pause();
+    assert!(poll!(stream.next()).is_pending());
+    fixture.reads.set_archive(LogSelect::Last, b"head");
+    fixture.reads.end_live();
     assert!(
         timeout(Duration::from_secs(3), stream.next())
             .await
-            .expect("nostream closes promptly when the attempt ends")
+            .expect("nostream closes promptly at archive EOF")
             .is_none()
     );
     resume();
 
-    fixture.reads.set_live(2, 0, b"head");
+    fixture.reads.set_live(3, 0, b"head");
     let mut stream = fixture.stream("?nostream=1&start=4").await;
     pause();
     assert!(
