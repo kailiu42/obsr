@@ -36,11 +36,25 @@ const HANDOFF_LIFETIME: Duration = Duration::from_secs(60);
 // Leave room for the cookie name and attributes within browsers' 4096-byte limit.
 const HANDOFF_LIMIT: usize = 3800;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub(super) struct LoginQuery {
+    /// Root-relative destination after login, up to 2048 UTF-8 bytes.
+    /// Control characters and paths starting with `//` or `/\` are invalid.
+    /// Invalid or omitted values are replaced by `/`.
+    #[param(max_length = 2048)]
     return_to: Option<String>,
 }
 
+/// Begin login through a top-level browser navigation.
+#[utoipa::path(
+    get,
+    path = super::LOGIN_PATH,
+    operation_id = "beginLogin",
+    params(LoginQuery),
+    responses((status = 303, description = "Navigate to the identity provider",
+        headers(("Location" = String, description = "Identity provider authorization URL"))))
+)]
 pub(super) async fn login(
     State(state): State<AppState>,
     query: Result<Query<LoginQuery>, QueryRejection>,
@@ -273,11 +287,23 @@ fn login_identity(error: ApiError) -> &'static str {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 struct Logout {
+    /// Top-level navigation destination: a local handoff, the UI or the identity provider.
+    #[schema(format = "uri-reference")]
     logout_url: String,
 }
 
+/// End the current browser session.
+#[utoipa::path(
+    post,
+    path = super::LOGOUT_PATH,
+    operation_id = "logout",
+    security((), ("sessionCookie" = [])),
+    params(("X-CSRF-Token" = Option<String>, Header,
+        description = "Required when a live session exists. Read the token from the current session.")),
+    responses((status = 200, description = "Local session ended; navigate to the logout URL", body = Logout))
+)]
 pub(super) async fn logout(
     State(state): State<AppState>,
     live: Option<Extension<LiveSession>>,

@@ -2,38 +2,28 @@
   "openapi": "3.1.0",
   "info": {
     "title": "OBSR UI API",
-    "version": "1.0.0",
-    "description": "Bootstrap contract for browser sessions and top-level authentication navigation."
+    "description": "Browser sessions, projects, sources, build results and logs.",
+    "license": {
+      "name": "GPL-2.0-or-later",
+      "identifier": "GPL-2.0-or-later"
+    },
+    "version": "1.0.0"
   },
   "paths": {
-    "/ui-api/v1/session": {
-      "get": {
-        "operationId": "getSession",
-        "summary": "Read the current browser session or the anonymous session state",
-        "security": [{}, { "sessionCookie": [] }],
-        "responses": {
-          "200": {
-            "description": "Current session state",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Session" }
-              }
-            }
-          },
-          "default": { "$ref": "#/components/responses/Problem" }
-        }
-      }
-    },
     "/ui-api/v1/auth/login": {
       "get": {
+        "summary": "Begin login through a top-level browser navigation.",
         "operationId": "beginLogin",
-        "summary": "Begin login through a top-level browser navigation",
         "parameters": [
           {
             "name": "return_to",
             "in": "query",
-            "description": "Root-relative destination after login. It must not start with two slashes or a slash followed by a backslash, contain control characters, or exceed 2048 UTF-8 bytes. Invalid or omitted values are replaced by `/`.",
-            "schema": { "type": "string", "maxLength": 2048 }
+            "description": "Root-relative destination after login, up to 2048 UTF-8 bytes.\nControl characters and paths starting with `//` or `/\\` are invalid.\nInvalid or omitted values are replaced by `/`.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 2048
+            }
           }
         ],
         "responses": {
@@ -41,26 +31,32 @@
             "description": "Navigate to the identity provider",
             "headers": {
               "Location": {
-                "required": true,
-                "schema": { "type": "string", "format": "uri" }
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Identity provider authorization URL"
               }
             }
           },
-          "default": { "$ref": "#/components/responses/Problem" }
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
         }
       }
     },
     "/ui-api/v1/auth/logout": {
       "post": {
+        "summary": "End the current browser session.",
         "operationId": "logout",
-        "summary": "End the current browser session",
-        "security": [{}, { "sessionCookie": [] }],
         "parameters": [
           {
             "name": "X-CSRF-Token",
             "in": "header",
             "description": "Required when a live session exists. Read the token from the current session.",
-            "schema": { "type": "string" }
+            "required": false,
+            "schema": {
+              "type": ["string", "null"]
+            }
           }
         ],
         "responses": {
@@ -68,61 +64,1331 @@
             "description": "Local session ended; navigate to the logout URL",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/Logout" }
+                "schema": {
+                  "$ref": "#/components/schemas/Logout"
+                }
               }
             }
           },
-          "default": { "$ref": "#/components/responses/Problem" }
-        }
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects": {
+      "get": {
+        "summary": "List visible projects in name order.",
+        "operationId": "listProjects",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Case-insensitive literal substring of the project name or title.",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"]
+            }
+          },
+          {
+            "name": "all",
+            "in": "query",
+            "description": "Include unlisted projects without changing access permissions.",
+            "required": false,
+            "schema": {
+              "type": ["boolean", "null"]
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "The previous page's next_cursor.",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": ["integer", "null"],
+              "format": "int32",
+              "default": 50,
+              "maximum": 500,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}": {
+      "get": {
+        "summary": "Show a project's metadata, build repositories and available edits.",
+        "operationId": "getProject",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectDetail"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/meta": {
+      "get": {
+        "summary": "Read the current project metadata XML.",
+        "operationId": "getProjectMeta",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetaDocument"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "Replace project metadata and return its canonical XML.",
+        "operationId": "putProjectMeta",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "The strong ETag from the last read",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MetaEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetaDocument"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid metadata",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Stale ETag",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Missing If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages": {
+      "get": {
+        "summary": "List live packages in a visible project.",
+        "operationId": "listPackages",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PackageList"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}": {
+      "get": {
+        "summary": "Show package metadata and, if readable, the latest committed revision.",
+        "operationId": "getPackage",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PackageDetail"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/files": {
+      "get": {
+        "summary": "List files in the selected source tree.",
+        "operationId": "listFiles",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rev",
+            "in": "query",
+            "description": "A revision number, digest or named source tree.",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"]
+            }
+          },
+          {
+            "name": "expand",
+            "in": "query",
+            "description": "Resolve source links.",
+            "required": false,
+            "schema": {
+              "type": ["boolean", "null"]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceFiles"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/meta": {
+      "get": {
+        "summary": "Read the current package metadata XML.",
+        "operationId": "getPackageMeta",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetaDocument"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "Replace package metadata and return its canonical XML.",
+        "operationId": "putPackageMeta",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "The strong ETag from the last read",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MetaEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetaDocument"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid metadata",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Stale ETag",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Missing If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log": {
+      "get": {
+        "summary": "Read live output while an attempt is active, otherwise read the last archive.",
+        "operationId": "getBuildLog",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repository",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "First byte to return. Defaults to zero. Mutually exclusive with tail_bytes.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "tail_bytes",
+            "in": "query",
+            "description": "Read this many bytes from the end instead of the next 64 KiB page.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "maximum": 1048576,
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildLog"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log/download": {
+      "get": {
+        "summary": "Stream the original archive bytes, without UTF-8 replacement.",
+        "operationId": "downloadBuildLog",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repository",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "which",
+            "in": "query",
+            "description": "Defaults to the most recent completed build.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": ["last", "last_succeeded"]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log/events": {
+      "get": {
+        "summary": "Follow a build. Events are status (LogStatus), chunk (LogChunk), restart\n(LogRestart, discard prior output), and end (LogEnd, switch to the archive).",
+        "operationId": "streamBuildLog",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repository",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "First byte to follow when there is no Last-Event-ID.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "description": "Resume from the last received event; overrides offset",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/revisions": {
+      "get": {
+        "summary": "List committed source revisions, newest first.",
+        "operationId": "listRevisions",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Return only revisions strictly older than this revision number.",
+            "required": false,
+            "schema": {
+              "type": ["integer", "null"],
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": ["integer", "null"],
+              "default": 50,
+              "maximum": 500,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevisionPage"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/prjconf": {
+      "get": {
+        "summary": "Read the current project configuration text.",
+        "operationId": "getPrjconf",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetaDocument"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "Replace project configuration text.",
+        "operationId": "putPrjconf",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "The strong ETag from the last read",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MetaEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MetaDocument"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid configuration",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Stale ETag",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Missing If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/results": {
+      "get": {
+        "summary": "Read project build results.",
+        "operationId": "getProjectResults",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repository",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/PackageCode"
+            }
+          },
+          {
+            "name": "lastbuild",
+            "in": "query",
+            "description": "Show the last build with a log instead of the current status.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "description": "Defaults to matrix.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": ["matrix", "summary"]
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Build matrix or per-target summary",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectResults"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Results have not changed",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/results/events": {
+      "get": {
+        "summary": "Subscribe to result, target and reset events.",
+        "description": "Without a known cursor, reset requests a fresh matrix. Only the last event\nin a batch advances the cursor, so reconnecting can replay a partial batch.",
+        "operationId": "projectResultEvents",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Cursor from a previous matrix. Last-Event-ID takes precedence on reconnect.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ResultEvent, TargetEvent or ResetEvent",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/session": {
+      "get": {
+        "summary": "Read the current browser session or the anonymous session state.",
+        "operationId": "getSession",
+        "responses": {
+          "200": {
+            "description": "Current session state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
       }
     }
   },
   "components": {
-    "securitySchemes": {
-      "sessionCookie": {
-        "type": "apiKey",
-        "in": "cookie",
-        "name": "__Host-obsr_session"
-      }
-    },
-    "responses": {
-      "Problem": {
-        "description": "The request could not be completed",
-        "content": {
-          "application/problem+json": {
-            "schema": { "$ref": "#/components/schemas/Problem" }
-          }
-        }
-      }
-    },
     "schemas": {
-      "Session": {
+      "BuildLog": {
         "type": "object",
-        "required": ["user", "csrf_token", "expires_at", "login_url"],
+        "required": [
+          "state",
+          "attempt",
+          "start_offset",
+          "end_offset",
+          "text",
+          "truncated_before",
+          "job"
+        ],
         "properties": {
-          "user": {
-            "oneOf": [
-              { "$ref": "#/components/schemas/SessionUser" },
-              { "type": "null" }
-            ]
+          "attempt": {
+            "type": ["integer", "null"],
+            "format": "int32",
+            "description": "Only live logs have an active attempt.",
+            "minimum": 0
           },
-          "csrf_token": { "type": ["string", "null"] },
-          "expires_at": { "type": ["string", "null"], "format": "date-time" },
-          "login_url": {
-            "type": ["string", "null"],
-            "format": "uri-reference",
-            "description": "Login path when login is available and the browser is anonymous."
+          "end_offset": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Exclusive byte cursor to use for the next poll, before lossy decoding.",
+            "minimum": 0
+          },
+          "job": {
+            "$ref": "#/components/schemas/LogStatus"
+          },
+          "start_offset": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "state": {
+            "$ref": "#/components/schemas/LogState"
+          },
+          "text": {
+            "type": "string"
+          },
+          "truncated_before": {
+            "type": "boolean"
           }
         }
       },
-      "SessionUser": {
+      "LogChunk": {
         "type": "object",
-        "required": ["login", "realname", "email", "global_roles"],
+        "required": ["attempt", "offset", "text"],
         "properties": {
-          "login": { "type": "string" },
-          "realname": { "type": ["string", "null"] },
-          "email": { "type": ["string", "null"] },
-          "global_roles": { "type": "array", "items": { "type": "string" } }
+          "attempt": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int64",
+            "description": "First source byte. A forward jump means earlier output was trimmed.",
+            "minimum": 0
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "LogEnd": {
+        "type": "object",
+        "required": ["attempt", "offset"],
+        "properties": {
+          "attempt": {
+            "type": ["integer", "null"],
+            "format": "int32",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Fetch the remainder from the archive starting at this byte.",
+            "minimum": 0
+          }
+        }
+      },
+      "LogRestart": {
+        "type": "object",
+        "required": ["attempt"],
+        "properties": {
+          "attempt": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "LogState": {
+        "type": "string",
+        "enum": ["live", "archived", "none"]
+      },
+      "LogStatus": {
+        "type": "object",
+        "required": ["code", "details", "worker", "started_at"],
+        "properties": {
+          "code": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PackageCode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "details": {
+            "type": ["string", "null"]
+          },
+          "started_at": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "description": "Unix time in seconds, when the worker reported a start.",
+            "minimum": 0
+          },
+          "worker": {
+            "type": ["string", "null"]
+          }
         }
       },
       "Logout": {
@@ -132,7 +1398,121 @@
           "logout_url": {
             "type": "string",
             "format": "uri-reference",
-            "description": "Top-level navigation destination, which may be a relative logout handoff path or an HTTPS identity provider URL."
+            "description": "Top-level navigation destination: a local handoff, the UI or the identity provider."
+          }
+        }
+      },
+      "MetaDocument": {
+        "type": "object",
+        "required": ["content"],
+        "properties": {
+          "content": {
+            "type": "string"
+          }
+        }
+      },
+      "MetaEdit": {
+        "type": "object",
+        "required": ["content"],
+        "properties": {
+          "comment": {
+            "type": ["string", "null"]
+          },
+          "content": {
+            "type": "string"
+          }
+        }
+      },
+      "PackageCode": {
+        "type": "string",
+        "enum": [
+          "unresolvable",
+          "succeeded",
+          "failed",
+          "broken",
+          "disabled",
+          "excluded",
+          "blocked",
+          "locked",
+          "unknown",
+          "scheduled",
+          "dispatching",
+          "building",
+          "signing",
+          "finished",
+          "deleting"
+        ]
+      },
+      "PackageDetail": {
+        "type": "object",
+        "required": [
+          "name",
+          "title",
+          "description",
+          "url",
+          "current",
+          "linkinfo",
+          "permissions"
+        ],
+        "properties": {
+          "current": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Revision"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "linkinfo": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SourceLink"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "permissions": {
+            "$ref": "#/components/schemas/PackagePermissions"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "PackageList": {
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceSummary"
+            }
+          }
+        }
+      },
+      "PackagePermissions": {
+        "type": "object",
+        "required": ["edit_meta", "source_access"],
+        "properties": {
+          "edit_meta": {
+            "type": "boolean"
+          },
+          "source_access": {
+            "type": "boolean"
           }
         }
       },
@@ -140,21 +1520,539 @@
         "type": "object",
         "required": ["type", "title", "status", "code"],
         "properties": {
-          "type": { "type": "string", "format": "uri-reference" },
-          "title": { "type": "string" },
-          "status": { "type": "integer", "minimum": 400, "maximum": 599 },
           "code": {
-            "type": "string",
-            "examples": [
-              "authentication_required",
-              "session_expired",
-              "csrf_failed",
-              "inactive_user",
-              "idp_unavailable",
-              "identity_provider_unavailable"
+            "type": "string"
+          },
+          "detail": {
+            "type": ["string", "null"]
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        }
+      },
+      "ProjectDetail": {
+        "type": "object",
+        "required": [
+          "name",
+          "title",
+          "description",
+          "url",
+          "locked",
+          "repositories",
+          "permissions"
+        ],
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "locked": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "permissions": {
+            "$ref": "#/components/schemas/ProjectPermissions"
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectRepository"
+            }
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "ProjectPage": {
+        "type": "object",
+        "required": ["items", "next_cursor"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceSummary"
+            }
+          },
+          "next_cursor": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "ProjectPermissions": {
+        "type": "object",
+        "required": ["edit_meta", "edit_prjconf"],
+        "properties": {
+          "edit_meta": {
+            "type": "boolean"
+          },
+          "edit_prjconf": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ProjectRepository": {
+        "type": "object",
+        "required": ["name", "archs", "paths"],
+        "properties": {
+          "archs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RepositoryPath"
+            }
+          }
+        }
+      },
+      "ProjectResults": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ResultMatrix"
+          },
+          {
+            "$ref": "#/components/schemas/ResultSummary"
+          }
+        ]
+      },
+      "RepoStateCode": {
+        "type": "string",
+        "enum": [
+          "unknown",
+          "broken",
+          "scheduling",
+          "blocked",
+          "building",
+          "finished",
+          "publishing",
+          "published",
+          "unpublished",
+          "publishfailed"
+        ]
+      },
+      "RepositoryPath": {
+        "type": "object",
+        "required": ["project", "repository"],
+        "properties": {
+          "project": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          }
+        }
+      },
+      "ResetEvent": {
+        "type": "object",
+        "description": "Fetch a new matrix, then subscribe from its cursor.",
+        "required": ["cursor"],
+        "properties": {
+          "cursor": {
+            "type": "string"
+          }
+        }
+      },
+      "ResultEvent": {
+        "type": "object",
+        "required": ["repository", "arch", "package", "code", "details"],
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "code": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PackageCode",
+                "description": "Null clears a cell whose package no longer builds on this target."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "details": {
+            "type": ["string", "null"]
+          },
+          "package": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          }
+        }
+      },
+      "ResultMatrix": {
+        "type": "object",
+        "required": ["cursor", "targets", "rows"],
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResultRow"
+            }
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TargetEvent"
+            }
+          }
+        }
+      },
+      "ResultRow": {
+        "type": "object",
+        "required": ["package", "codes", "details"],
+        "properties": {
+          "codes": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/PackageCode"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "description": "One cell per target, in targets order; null means no status."
+          },
+          "details": {
+            "type": "object",
+            "description": "Sparse status explanations keyed by zero-based target index.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "package": {
+            "type": "string"
+          }
+        }
+      },
+      "ResultSummary": {
+        "type": "object",
+        "required": ["cursor", "targets"],
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TargetSummary"
+            }
+          }
+        }
+      },
+      "Revision": {
+        "type": "object",
+        "required": [
+          "rev",
+          "vrev",
+          "srcmd5",
+          "version",
+          "time",
+          "user",
+          "comment"
+        ],
+        "properties": {
+          "comment": {
+            "type": ["string", "null"]
+          },
+          "rev": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "srcmd5": {
+            "type": "string"
+          },
+          "time": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Commit time in Unix seconds."
+          },
+          "user": {
+            "type": "string"
+          },
+          "version": {
+            "type": ["string", "null"]
+          },
+          "vrev": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "RevisionPage": {
+        "type": "object",
+        "required": ["items", "next_before"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Revision"
+            }
+          },
+          "next_before": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "Session": {
+        "type": "object",
+        "required": ["user", "csrf_token", "expires_at", "login_url"],
+        "properties": {
+          "csrf_token": {
+            "type": ["string", "null"]
+          },
+          "expires_at": {
+            "type": ["string", "null"],
+            "format": "date-time"
+          },
+          "login_url": {
+            "type": ["string", "null"],
+            "format": "uri-reference",
+            "description": "Login path when login is available and the browser is anonymous."
+          },
+          "user": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SessionUser"
+              },
+              {
+                "type": "null"
+              }
             ]
           }
         }
+      },
+      "SessionUser": {
+        "type": "object",
+        "required": ["login", "realname", "email", "global_roles"],
+        "properties": {
+          "email": {
+            "type": ["string", "null"]
+          },
+          "global_roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "login": {
+            "type": "string"
+          },
+          "realname": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "SourceFile": {
+        "type": "object",
+        "required": ["name", "md5", "size", "mtime"],
+        "properties": {
+          "md5": {
+            "type": "string"
+          },
+          "mtime": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Modification time in Unix seconds.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "SourceFiles": {
+        "type": "object",
+        "required": ["rev", "vrev", "srcmd5", "files"],
+        "properties": {
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceFile"
+            }
+          },
+          "linkinfo": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SourceLink"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rev": {
+            "type": ["string", "null"]
+          },
+          "srcmd5": {
+            "type": "string"
+          },
+          "vrev": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "SourceLink": {
+        "type": "object",
+        "properties": {
+          "baserev": {
+            "type": ["string", "null"]
+          },
+          "error": {
+            "type": ["string", "null"]
+          },
+          "lsrcmd5": {
+            "type": ["string", "null"]
+          },
+          "missingok": {
+            "type": ["boolean", "null"]
+          },
+          "package": {
+            "type": ["string", "null"]
+          },
+          "project": {
+            "type": ["string", "null"]
+          },
+          "rev": {
+            "type": ["string", "null"]
+          },
+          "srcmd5": {
+            "type": ["string", "null"]
+          },
+          "xsrcmd5": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "SourceSummary": {
+        "type": "object",
+        "required": ["name", "title"],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "TargetEvent": {
+        "type": "object",
+        "required": ["repository", "arch", "state", "details", "dirty"],
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "details": {
+            "type": ["string", "null"]
+          },
+          "dirty": {
+            "type": "boolean"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/RepoStateCode"
+          }
+        }
+      },
+      "TargetSummary": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/TargetEvent"
+          },
+          {
+            "type": "object",
+            "required": ["counts"],
+            "properties": {
+              "counts": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "propertyNames": {
+                  "type": "string",
+                  "enum": [
+                    "unresolvable",
+                    "succeeded",
+                    "failed",
+                    "broken",
+                    "disabled",
+                    "excluded",
+                    "blocked",
+                    "locked",
+                    "unknown",
+                    "scheduled",
+                    "dispatching",
+                    "building",
+                    "signing",
+                    "finished",
+                    "deleting"
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "responses": {
+      "Problem": {
+        "description": "The request could not be completed",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "sessionCookie": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-obsr_session"
       }
     }
   }

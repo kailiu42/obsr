@@ -2,7 +2,7 @@ pub(crate) mod files;
 mod group;
 mod instance;
 mod person;
-mod projects;
+pub(crate) mod projects;
 
 use axum::Router;
 use axum::http::StatusCode;

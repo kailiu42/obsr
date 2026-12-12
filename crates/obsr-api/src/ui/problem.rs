@@ -9,13 +9,15 @@ use serde::Serialize;
 
 use crate::error::ErrorCode;
 
-#[derive(Serialize)]
-struct Problem<'title> {
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct Problem<'title> {
     #[serde(rename = "type")]
     kind: &'static str,
     title: &'title str,
     status: u16,
     code: &'title str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<&'title str>,
 }
 
 pub(crate) fn response(
@@ -29,7 +31,12 @@ pub(crate) fn response(
         [(header::CONTENT_TYPE, "application/problem+json")],
         Json(Problem {
             kind: "about:blank",
-            title,
+            title: if status == StatusCode::BAD_REQUEST {
+                "Bad Request"
+            } else {
+                title
+            },
+            detail: (status == StatusCode::BAD_REQUEST).then_some(title),
             status: status.as_u16(),
             code: &code,
         }),

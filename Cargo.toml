@@ -118,6 +118,8 @@ tower-http = { version = "0.6", features = ["limit", "request-id", "sensitive-he
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 url = { version = "2.5", features = ["serde"] }
+utoipa = { version = "6", features = ["axum_extras"] }
+utoipa-axum = "0.3"
 uuid = { version = "1.29", features = ["v4"] }
 windows-native-keyring-store = "1"
 wiremock = "0.6"

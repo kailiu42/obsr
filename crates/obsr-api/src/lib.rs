@@ -8,6 +8,7 @@
 mod app;
 pub mod auth;
 pub mod authz;
+pub mod build;
 mod client_ip;
 mod cmd;
 mod error;
@@ -18,3 +19,5 @@ mod ui;
 mod xml;
 
 pub use app::Api;
+pub use build::BuildReads;
+pub use ui::{openapi::ui_openapi, sse::SseOptions};

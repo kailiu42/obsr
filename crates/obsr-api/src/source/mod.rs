@@ -33,18 +33,21 @@ pub(crate) async fn projects(
         }
         return Ok(state.sources.list_projects(visibility).await?);
     }
-    let viewer = if subject.is_admin() {
+    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
+    PgProjects
+        .list_visible(&mut conn, project_viewer(subject))
+        .await
+        .map_err(ApiError::internal)
+}
+
+pub(crate) fn project_viewer(subject: &Subject) -> ProjectViewer {
+    if subject.is_admin() {
         ProjectViewer::Admin
     } else if let Some(user_id) = subject.user_id() {
         ProjectViewer::User { user_id }
     } else {
         ProjectViewer::Anonymous
-    };
-    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-    PgProjects
-        .list_visible(&mut conn, viewer)
-        .await
-        .map_err(ApiError::internal)
+    }
 }
 
 pub(crate) async fn packages(

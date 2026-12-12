@@ -74,14 +74,27 @@ async fn package(
             return Err(unsupported(option));
         }
     }
-    let options = query.read();
-    let directory = state
+    let directory = read_directory(&state, &subject, &project, &package, &query.read()).await?;
+    directory_response(directory)
+}
+
+/// Read a source-authorized package and check every link target before
+/// returning file names, checksums or expansion metadata to either API.
+pub(crate) async fn read_directory(
+    state: &AppState,
+    subject: &Subject,
+    project: &ProjectName,
+    package: &PackageName,
+    options: &ReadOptions,
+) -> Result<Directory, ApiError> {
+    let mut directory = state
         .sources
-        .list_files(&project, &package, &options)
+        .list_files(project, package, options)
         .await
         .map_err(read_error)?;
-    links::authorize(&state, &subject, &directory, &options).await?;
-    directory_response(directory)
+    links::authorize(state, subject, &directory, options).await?;
+    sanitize_link_errors(&mut directory);
+    Ok(directory)
 }
 
 async fn history(
@@ -393,6 +406,7 @@ pub(crate) async fn package_command(
                 // response without disclosing unauthorized target details.
                 directory.items.retain(|item| !is_link_info(item));
             }
+            sanitize_link_errors(&mut directory);
             directory_response(directory)
         }
         PackageWriteCommand::DeleteUploadRev => {
@@ -426,6 +440,10 @@ fn directory_response(mut directory: Directory) -> Result<Response, ApiError> {
     if matches!(directory.items.first(), Some(DirectoryItem::LinkInfo(_))) {
         directory.items.rotate_left(1);
     }
+    xml(&directory)
+}
+
+fn sanitize_link_errors(directory: &mut Directory) {
     for item in &mut directory.items {
         if let DirectoryItem::LinkInfo(info) = item
             && info.error.is_some()
@@ -435,7 +453,6 @@ fn directory_response(mut directory: Directory) -> Result<Response, ApiError> {
             info.xsrcmd5 = None;
         }
     }
-    xml(&directory)
 }
 
 fn names(project: String, package: String) -> Result<(ProjectName, PackageName), ApiError> {

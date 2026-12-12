@@ -1,23 +1,27 @@
-//! Browser authentication, independent of the OBS XML bearer routes.
+//! Browser session, JSON and event endpoints, separate from bearer routes.
 
 mod access;
 mod auth;
 mod cookie;
 mod csrf;
+pub(crate) mod events;
+pub(crate) mod openapi;
 pub(crate) mod problem;
 mod return_to;
 mod seal;
 mod session;
+pub(crate) mod sse;
+mod v1;
 
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
 use axum::{
     Router,
-    http::{HeaderValue, header},
+    http::{HeaderValue, StatusCode, header},
     middleware,
-    response::Response,
-    routing::{get, post},
+    response::{IntoResponse, Response},
+    routing::get,
 };
 use moka::future::Cache;
 use obsr_config::{components::ApiConfig, sections::DomainMode};
@@ -25,6 +29,7 @@ use obsr_db::auth::sessions::SessionHash;
 use obsr_oidc::{RelyingParty, RelyingPartyConfig};
 use tokio::sync::{Mutex, Semaphore};
 use url::{Host, Url};
+use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{app::AppState, auth::Bearer, error::ApiError};
 
@@ -125,22 +130,73 @@ pub(crate) fn no_store(mut response: Response) -> Response {
     response
 }
 
+#[derive(Debug)]
+pub(crate) struct UiError(pub(crate) ApiError);
+
+impl<T> From<T> for UiError
+where
+    ApiError: From<T>,
+{
+    fn from(error: T) -> Self {
+        Self(ApiError::from(error))
+    }
+}
+
+impl IntoResponse for UiError {
+    fn into_response(self) -> Response {
+        self.0.into_problem()
+    }
+}
+
+fn documented() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(access::current))
+        .routes(routes!(auth::login))
+        .routes(routes!(auth::logout))
+        .merge(v1::sources::router())
+        .merge(v1::meta::router())
+        .merge(v1::results::router())
+        .merge(v1::logs::router())
+}
+
 pub(crate) fn router(state: &AppState) -> Router<AppState> {
-    let mut router = Router::new().route("/v1/session", get(access::current));
+    let (mut router, _) = documented().split_for_parts();
     if state.ui.is_some() {
         router = router
-            .route("/v1/auth/login", get(auth::login))
-            .route("/v1/auth/callback", get(auth::callback))
-            .route("/v1/auth/logout", post(auth::logout))
-            .route("/v1/auth/logout/redirect", get(auth::logout_redirect));
+            .route(CALLBACK_PATH, get(auth::callback))
+            .route(LOGOUT_REDIRECT_PATH, get(auth::logout_redirect));
     }
     router
         .method_not_allowed_fallback(|| async {
             crate::routes::method_not_allowed().await.into_problem()
         })
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate))
-        .fallback(|| async { ApiError::missing().into_problem() })
-        .layer(middleware::map_response(|response| async {
-            no_store(response)
+        .nest(
+            "/ui-api",
+            Router::new().fallback(|| async { ApiError::missing().into_problem() }),
+        )
+        .layer(middleware::map_response(|response: Response| async {
+            // Extractor rejections are plain text and may echo request data.
+            if matches!(
+                response.status(),
+                StatusCode::BAD_REQUEST
+                    | StatusCode::UNPROCESSABLE_ENTITY
+                    | StatusCode::UNSUPPORTED_MEDIA_TYPE
+            ) && response
+                .extensions()
+                .get::<crate::error::ErrorCode>()
+                .is_none()
+            {
+                no_store(
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "Invalid path, query or JSON body",
+                    )
+                    .into_problem(),
+                )
+            } else {
+                no_store(response)
+            }
         }))
 }

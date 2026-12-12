@@ -102,12 +102,22 @@ impl<'subject> ProjectScope<'subject> {
         &self.chain[0]
     }
 
+    /// Stable identity of the visible project for scoped repository queries.
+    pub(crate) fn id(&self) -> i64 {
+        self.project().id
+    }
+
     fn rules(&self) -> FlagRules<'_> {
         FlagRules(&self.project().flags)
     }
 
+    /// Whether the project's rules block edits regardless of the caller's roles.
+    pub(crate) fn locked(&self) -> bool {
+        self.rules().locked()
+    }
+
     fn check_lock(&self, lock: LockMode) -> Result<(), Denial> {
-        if lock == LockMode::Enforce && self.rules().locked() {
+        if lock == LockMode::Enforce && self.locked() {
             return Err(Denial::Locked);
         }
         Ok(())
@@ -139,6 +149,16 @@ impl<'subject> PackageScope<'subject> {
             project: ProjectScope::new(subject, chain),
             package,
         }
+    }
+
+    /// Reuse the owning project's policy facts for project-only checks.
+    pub(crate) fn project(&self) -> &ProjectScope<'subject> {
+        &self.project
+    }
+
+    /// Stable identity of the package whose policy was checked.
+    pub(crate) fn id(&self) -> i64 {
+        self.package.id
     }
 
     /// Authorizes reading this package's sources.

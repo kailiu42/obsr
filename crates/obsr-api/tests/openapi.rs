@@ -1,0 +1,104 @@
+use serde_json::{Value, json};
+
+fn contract() -> Value {
+    serde_json::to_value(obsr_api::ui_openapi()).expect("serialize UI API contract")
+}
+
+#[test]
+fn webui_contract_matches_the_server() {
+    let committed: Value =
+        serde_json::from_str(include_str!("../../../webui/openapi/ui-api-v1.json"))
+            .expect("parse committed UI API contract");
+    assert!(
+        contract() == committed,
+        "Regenerate from the workspace root:\n\
+         cargo run -p obsr-api -- openapi --output webui/openapi/ui-api-v1.json && \
+         (cd webui && pnpm exec prettier --write openapi/ui-api-v1.json)"
+    );
+}
+
+#[test]
+fn browser_session_client_names_and_cookie_remain_compatible() {
+    let api = contract();
+    let paths = &api["paths"];
+    for (path, method, id) in [
+        ("/ui-api/v1/session", "get", "getSession"),
+        ("/ui-api/v1/auth/login", "get", "beginLogin"),
+        ("/ui-api/v1/auth/logout", "post", "logout"),
+    ] {
+        assert_eq!(paths[path][method]["operationId"], id, "{method} {path}");
+    }
+    let components = &api["components"];
+    for name in ["Session", "SessionUser", "Logout", "Problem"] {
+        assert!(components["schemas"][name].is_object(), "missing {name}");
+    }
+    assert_eq!(
+        components["securitySchemes"]["sessionCookie"],
+        json!({"type": "apiKey", "in": "cookie", "name": "__Host-obsr_session"})
+    );
+    assert_eq!(
+        components["responses"]["Problem"]["content"]["application/problem+json"]["schema"]["$ref"],
+        "#/components/schemas/Problem"
+    );
+}
+
+#[test]
+fn public_operations_and_stream_payloads_are_documented() {
+    let api = contract();
+    let paths = &api["paths"];
+    for (method, suffix) in [
+        ("get", ""),
+        ("get", "/{project}"),
+        ("get", "/{project}/meta"),
+        ("put", "/{project}/meta"),
+        ("get", "/{project}/prjconf"),
+        ("put", "/{project}/prjconf"),
+        ("get", "/{project}/packages"),
+        ("get", "/{project}/packages/{package}"),
+        ("get", "/{project}/packages/{package}/files"),
+        ("get", "/{project}/packages/{package}/revisions"),
+        ("get", "/{project}/packages/{package}/meta"),
+        ("put", "/{project}/packages/{package}/meta"),
+        ("get", "/{project}/results"),
+        ("get", "/{project}/results/events"),
+        (
+            "get",
+            "/{project}/packages/{package}/repositories/{repository}/{arch}/log",
+        ),
+        (
+            "get",
+            "/{project}/packages/{package}/repositories/{repository}/{arch}/log/events",
+        ),
+        (
+            "get",
+            "/{project}/packages/{package}/repositories/{repository}/{arch}/log/download",
+        ),
+    ] {
+        let path = format!("/ui-api/v1/projects{suffix}");
+        let operation = &paths[&path][method];
+        assert!(
+            operation["operationId"].is_string(),
+            "missing {method} {path}"
+        );
+        assert_eq!(
+            operation["responses"]["default"]["$ref"], "#/components/responses/Problem",
+            "{method} {path}"
+        );
+    }
+    assert!(paths.get("/ui-api/v1/auth/callback").is_none());
+    assert!(paths.get("/ui-api/v1/auth/logout/redirect").is_none());
+    for name in [
+        "ResultEvent",
+        "TargetEvent",
+        "ResetEvent",
+        "LogChunk",
+        "LogRestart",
+        "LogStatus",
+        "LogEnd",
+    ] {
+        assert!(
+            api["components"]["schemas"][name].is_object(),
+            "missing {name}"
+        );
+    }
+}
