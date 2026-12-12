@@ -93,8 +93,8 @@ pub(crate) async fn read_directory(
         .list_files(project, package, options)
         .await
         .map_err(read_error)?;
-    links::authorize(state, subject, &directory, options).await?;
-    sanitize_link_errors(&mut directory);
+    let target = links::authorize(state, subject, &directory, options).await?;
+    sanitize_link_errors(&mut directory, target);
     Ok(directory)
 }
 
@@ -399,16 +399,13 @@ pub(crate) async fn package_command(
                 .sources
                 .commit_filelist(project, package, request)
                 .await?;
-            if directory.items.iter().any(is_link_info)
-                && links::authorize(state, subject, &directory, &ReadOptions::default())
-                    .await
-                    .is_err()
-            {
-                // The write is already committed. Keep the successful
-                // response without disclosing unauthorized target details.
-                directory.items.retain(|item| !is_link_info(item));
+            if directory.items.iter().any(is_link_info) {
+                match links::authorize(state, subject, &directory, &ReadOptions::default()).await {
+                    Ok(target) => sanitize_link_errors(&mut directory, target),
+                    // The write succeeded, but its target details are not readable.
+                    Err(_) => directory.items.retain(|item| !is_link_info(item)),
+                }
             }
-            sanitize_link_errors(&mut directory);
             directory_response(directory)
         }
         PackageWriteCommand::DeleteUploadRev => {
@@ -446,14 +443,21 @@ fn directory_response(mut directory: Directory) -> Result<Response, ApiError> {
     xml::backend_list_response(&directory, directory.items.is_empty())
 }
 
-fn sanitize_link_errors(directory: &mut Directory) {
+fn sanitize_link_errors(directory: &mut Directory, target: links::LinkTarget) {
     for item in &mut directory.items {
         if let DirectoryItem::LinkInfo(info) = item
-            && info.error.is_some()
+            && let Some(error) = &mut info.error
         {
-            // Expansion failures may refer to targets beyond the LinkInfo hop.
-            info.error = Some("Could not expand source link".into());
             info.xsrcmd5 = None;
+            // Only preserve the exact fact confirmed for this hop. Other
+            // expansion errors can name inaccessible targets further down.
+            if target == links::LinkTarget::Missing
+                && let (Some(project), Some(package)) = (&info.project, &info.package)
+                && *error == format!("{project}/{package}: package '{package}' does not exist")
+            {
+                continue;
+            }
+            "Could not expand source link".clone_into(error);
         }
     }
 }
@@ -529,4 +533,48 @@ where
 
 fn validation_failed(summary: &'static str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "validation_failed", summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use links::LinkTarget;
+    use obsr_model::xml::directory::LinkInfo;
+
+    #[test]
+    fn only_confirmed_immediate_target_errors_are_public() {
+        let missing = "P/K: package 'K' does not exist";
+        let generic = "Could not expand source link";
+        for (target, error, expected) in [
+            (LinkTarget::Missing, missing, missing),
+            (LinkTarget::Authorized, missing, generic),
+            (
+                LinkTarget::Missing,
+                "Other/K: package 'K' does not exist",
+                generic,
+            ),
+            (
+                LinkTarget::Missing,
+                "P/J: package 'J' does not exist",
+                generic,
+            ),
+        ] {
+            let mut directory = Directory {
+                items: vec![DirectoryItem::LinkInfo(LinkInfo {
+                    project: Some("P".parse().expect("project")),
+                    package: Some("K".parse().expect("package")),
+                    error: Some(error.into()),
+                    xsrcmd5: Some(revision::EMPTY_SRCMD5.parse().expect("empty digest")),
+                    ..LinkInfo::default()
+                })],
+                ..Directory::default()
+            };
+            sanitize_link_errors(&mut directory, target);
+            let DirectoryItem::LinkInfo(info) = &directory.items[0] else {
+                unreachable!()
+            };
+            assert_eq!(info.error.as_deref(), Some(expected));
+            assert_eq!(info.xsrcmd5, None);
+        }
+    }
 }

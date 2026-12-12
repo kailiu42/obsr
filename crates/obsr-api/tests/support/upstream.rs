@@ -96,7 +96,13 @@ pub(super) fn revision_srcmd5(body: &[u8], context: &str) -> String {
         .to_owned()
 }
 
-pub(super) fn assert_xml_eq(actual: &[u8], recorded: &[u8], masks: &[&str], context: &str) {
+pub(super) fn assert_xml_eq(
+    actual: &[u8],
+    recorded: &[u8],
+    masks: &[&str],
+    unordered: &[&str],
+    context: &str,
+) {
     // Use absolute paths and only allow the known volatile values and OBSR-88 exception.
     // In particular, no mask can touch srcmd5, md5, xsrcmd5, lsrcmd5 or baserev.
     for &mask in masks {
@@ -112,13 +118,19 @@ pub(super) fn assert_xml_eq(actual: &[u8], recorded: &[u8], masks: &[&str], cont
             "{context}: unsupported XML mask {mask:?}; checksums must remain strict"
         );
     }
+    for &path in unordered {
+        assert_eq!(
+            path, "/directory",
+            "{context}: unsupported unordered XML path"
+        );
+    }
 
     let recorded = parse_xml(recorded, &format!("{context} recording"));
     let actual = parse_xml(actual, &format!("{context} response"));
     assert!(
-        normalize(actual.root_element(), masks, false)
-            == normalize(recorded.root_element(), masks, false),
-        "{context}: XML differs after applying masks {masks:?}\nrecorded:\n{}\nresponse:\n{}",
+        normalize(actual.root_element(), masks, unordered, false)
+            == normalize(recorded.root_element(), masks, unordered, false),
+        "{context}: XML differs after applying masks {masks:?} and unordered paths {unordered:?}\nrecorded:\n{}\nresponse:\n{}",
         recorded.input_text(),
         actual.input_text()
     );
@@ -144,7 +156,25 @@ enum Content<'a> {
     Text(Cow<'a, str>),
 }
 
-fn normalize<'a>(node: Node<'a, '_>, masks: &[&str], preserve_space: bool) -> Element<'a> {
+impl<'a> Content<'a> {
+    fn element_order(&self) -> Option<(Name<'a>, Option<&'a str>)> {
+        let Self::Element(element) = self else {
+            return None;
+        };
+        let name = element
+            .attributes
+            .iter()
+            .find_map(|&(key, value)| (key == (None, "name")).then_some(value));
+        Some((element.name, name))
+    }
+}
+
+fn normalize<'a>(
+    node: Node<'a, '_>,
+    masks: &[&str],
+    unordered: &[&str],
+    preserve_space: bool,
+) -> Element<'a> {
     let tag = node.tag_name();
     let mut attributes: Vec<_> = node
         .attributes()
@@ -177,7 +207,12 @@ fn normalize<'a>(node: Node<'a, '_>, masks: &[&str], preserve_space: bool) -> El
     let mut children = Vec::new();
     for child in node.children() {
         if child.is_element() {
-            children.push(Content::Element(normalize(child, masks, preserve_space)));
+            children.push(Content::Element(normalize(
+                child,
+                masks,
+                unordered,
+                preserve_space,
+            )));
         } else if !strip && let Some(value) = text(child) {
             if let Some(Content::Text(previous)) = children.last_mut() {
                 if !mask_text {
@@ -193,6 +228,17 @@ fn normalize<'a>(node: Node<'a, '_>, masks: &[&str], preserve_space: bool) -> El
         }
     }
 
+    // Do not reorder mixed content or children with the same tag and name.
+    if unordered
+        .iter()
+        .any(|path| matches_path(node, path[1..].rsplit('/')))
+        && children
+            .iter()
+            .all(|child| matches!(child, Content::Element(_)))
+    {
+        children.sort_by_key(Content::element_order);
+    }
+
     Element {
         name: (tag.namespace(), tag.name()),
         attributes,
@@ -206,19 +252,23 @@ fn text<'a>(node: Node<'a, '_>) -> Option<&'a str> {
 
 fn masked(node: Node<'_, '_>, attribute: Option<&str>, masks: &[&str]) -> bool {
     masks.iter().any(|mask| {
-        // All allowed masks are absolute, namespace-free paths.
         let mut path = mask[1..].rsplit('/');
         if let Some(attribute) = attribute
             && path.next().and_then(|segment| segment.strip_prefix('@')) != Some(attribute)
         {
             return false;
         }
-        node.ancestors()
-            .filter(Node::is_element)
-            .map(|ancestor| {
-                let tag = ancestor.tag_name();
-                tag.namespace().is_none().then_some(tag.name())
-            })
-            .eq(path.map(Some))
+        matches_path(node, path)
     })
+}
+
+fn matches_path<'a>(node: Node<'a, '_>, path: impl Iterator<Item = &'a str>) -> bool {
+    // Allowed selectors are absolute, namespace-free paths.
+    node.ancestors()
+        .filter(Node::is_element)
+        .map(|ancestor| {
+            let tag = ancestor.tag_name();
+            tag.namespace().is_none().then_some(tag.name())
+        })
+        .eq(path.map(Some))
 }

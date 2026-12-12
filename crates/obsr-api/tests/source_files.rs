@@ -773,6 +773,82 @@ async fn expanded_link_can_be_downloaded_by_digest_but_not_through_source_protec
     api.close().await;
 }
 
+#[tokio::test]
+async fn deleted_link_target_keeps_the_local_directory() {
+    let api = fixture().await;
+    let target = "/source/home:alice/target";
+    api.call(
+        Method::PUT,
+        "/source/home:alice/target/_meta",
+        Some(ALICE),
+        "<package/>",
+    )
+    .await
+    .assert_ok();
+    let put = api
+        .call(
+            Method::PUT,
+            "/source/home:alice/target/upstream",
+            Some(ALICE),
+            "upstream content",
+        )
+        .await;
+    revision(&put, "1");
+    let put = api
+        .call(
+            Method::PUT,
+            "/source/home:alice/simple/_link",
+            Some(ALICE),
+            r#"<link package="target"/>"#,
+        )
+        .await;
+    revision(&put, "1");
+    let put = api
+        .call(Method::PUT, FILE, Some(ALICE), "local content")
+        .await;
+    let local = revision(&put, "2");
+
+    api.call(Method::DELETE, target, Some(ALICE), "")
+        .await
+        .assert_ok();
+
+    let listed = api.call(Method::GET, PACKAGE, Some(BOB), "").await;
+    let listed = directory(&listed);
+    assert_digest(&listed, &local.srcmd5);
+    assert_eq!(entry_names(&listed), ["_link", "foo"]);
+    let info = link_info(&listed);
+    assert_eq!(
+        info.project.as_ref().map(|name| name.as_str()),
+        Some("home:alice")
+    );
+    assert_eq!(
+        info.package.as_ref().map(|name| name.as_str()),
+        Some("target")
+    );
+    assert_eq!(
+        info.error.as_deref(),
+        Some("home:alice/target: package 'target' does not exist")
+    );
+    assert!(info.srcmd5.is_none(), "{info:?}");
+    assert!(info.xsrcmd5.is_none(), "{info:?}");
+    assert!(info.lsrcmd5.is_none(), "{info:?}");
+
+    api.call(
+        Method::GET,
+        "/source/home:alice/simple?expand=1",
+        Some(BOB),
+        "",
+    )
+    .await
+    .assert_error(StatusCode::BAD_REQUEST, "broken_link");
+
+    let pinned = format!("{FILE}?rev={}", local.srcmd5);
+    let downloaded = api.call(Method::GET, &pinned, Some(BOB), "").await;
+    downloaded.assert_status(StatusCode::OK);
+    assert_eq!(downloaded.text(), "local content");
+    api.close().await;
+}
+
 async fn create_hidden_target(api: &SourceApi) {
     for (path, body) in [
         (
@@ -785,6 +861,112 @@ async fn create_hidden_target(api: &SourceApi) {
             .await
             .assert_ok();
     }
+}
+
+#[tokio::test]
+async fn hidden_link_targets_are_indistinguishable_from_missing_projects() {
+    let api = fixture().await;
+    create_hidden_target(&api).await;
+    let project = "/source/Hidden";
+    let target = "/source/Hidden/target";
+    let put = api
+        .call(
+            Method::PUT,
+            "/source/Hidden/target/private",
+            Some(ADMIN),
+            "private content",
+        )
+        .await;
+    revision(&put, "1");
+
+    let tolerant = "/source/home:alice/tolerant";
+    api.call(
+        Method::PUT,
+        "/source/home:alice/tolerant/_meta",
+        Some(ADMIN),
+        "<package/>",
+    )
+    .await
+    .assert_ok();
+    for (path, body) in [
+        ("/source/home:alice/simple/_link", HIDDEN_LINK),
+        (
+            "/source/home:alice/tolerant/_link",
+            r#"<link project="Hidden" package="target" missingok="true"/>"#,
+        ),
+    ] {
+        let put = api.call(Method::PUT, path, Some(ADMIN), body).await;
+        revision(&put, "1");
+    }
+
+    let expected = api.call(Method::GET, project, Some(BOB), "").await;
+    expected.assert_error(StatusCode::NOT_FOUND, "unknown_project");
+    for deleted in [None, Some(target), Some(project)] {
+        if let Some(path) = deleted {
+            api.call(Method::DELETE, path, Some(ADMIN), "")
+                .await
+                .assert_ok();
+        }
+        for path in [PACKAGE, tolerant] {
+            let listed = api.call(Method::GET, path, Some(BOB), "").await;
+            listed.assert_error(StatusCode::NOT_FOUND, "unknown_project");
+            assert_eq!(listed.body, expected.body, "{path} after {deleted:?}");
+            assert!(!listed.text().contains("srcmd5"), "{}", listed.text());
+        }
+        if deleted == Some(target) {
+            let listed = api.call(Method::GET, PACKAGE, Some(ADMIN), "").await;
+            let listed = directory(&listed);
+            assert_eq!(
+                link_info(&listed).error.as_deref(),
+                Some("Hidden/target: package 'target' does not exist")
+            );
+        }
+    }
+    let missing = api.call(Method::GET, project, Some(BOB), "").await;
+    missing.assert_error(StatusCode::NOT_FOUND, "unknown_project");
+    assert_eq!(missing.body, expected.body);
+    api.close().await;
+}
+
+#[tokio::test]
+async fn missingok_link_to_absent_package_expands_empty() {
+    let api = fixture().await;
+    let put = api
+        .call(
+            Method::PUT,
+            "/source/home:alice/simple/_link",
+            Some(ALICE),
+            r#"<link package="absent" missingok="true"/>"#,
+        )
+        .await;
+    let local = revision(&put, "1");
+
+    let expanded = api
+        .call(
+            Method::GET,
+            "/source/home:alice/simple?expand=1",
+            Some(BOB),
+            "",
+        )
+        .await;
+    // OBS emits linkinfo@missingok even though directory.xsd omits it.
+    expanded.assert_backend_wire_xml(StatusCode::OK);
+    let expanded = parse_directory(&expanded);
+    assert!(entry_names(&expanded).is_empty());
+    let info = link_info(&expanded);
+    assert_eq!(info.missingok, Some(true));
+    assert_eq!(info.error, None);
+    assert_eq!(
+        info.srcmd5,
+        Some(DirectorySource::Digest(
+            EMPTY_TREE.parse().expect("empty target digest")
+        ))
+    );
+    assert_eq!(
+        info.lsrcmd5.as_ref().map(|digest| digest.as_str()),
+        Some(local.srcmd5.as_str())
+    );
+    api.close().await;
 }
 
 async fn assert_no_source_revisions(api: &SourceApi) {

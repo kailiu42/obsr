@@ -3,7 +3,7 @@ use obsr_backend::source::{BlobRead, ReadOptions};
 use obsr_model::types::{FileName, Md5, PackageName, ProjectName};
 use obsr_model::xml::{
     Directory, Link,
-    directory::{DirectoryItem, DirectorySource},
+    directory::{DirectoryItem, DirectorySource, LinkInfo},
     link::LinkPatch,
 };
 
@@ -30,12 +30,36 @@ fn pinned(options: &ReadOptions) -> bool {
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LinkTarget {
+    Authorized,
+    Missing,
+}
+
+enum TargetAccess {
+    Readable,
+    Absent(Denial),
+}
+
+fn absent_target(info: &LinkInfo, root: bool) -> Option<LinkTarget> {
+    if info.missingok == Some(true)
+        && (info.srcmd5.is_none()
+            || matches!(&info.srcmd5, Some(DirectorySource::Digest(d)) if d.as_str() == EMPTY_SRCMD5))
+    {
+        return Some(LinkTarget::Authorized);
+    }
+    // Only a failed local listing is safe. A pinned hop or a successful
+    // expansion may still describe the target as it was before deletion.
+    (root && info.error.is_some() && info.srcmd5.is_none() && info.lsrcmd5.is_none())
+        .then_some(LinkTarget::Missing)
+}
+
 pub(super) async fn authorize(
     state: &AppState,
     subject: &Subject,
     directory: &Directory,
     options: &ReadOptions,
-) -> Result<(), ApiError> {
+) -> Result<LinkTarget, ApiError> {
     let mut target_listing = None;
     let mut pinned_tree = pinned(options);
     for _ in 0..=MAX_LINK_DEPTH {
@@ -54,40 +78,30 @@ pub(super) async fn authorize(
             {
                 return Err(Denial::SourceAccess.into());
             }
-            return Ok(());
+            return Ok(LinkTarget::Authorized);
         };
         let Some((project, package)) = info.project.as_ref().zip(info.package.as_ref()) else {
             return if info.lsrcmd5.is_some() || info.srcmd5.is_some() {
                 Err(Denial::SourceAccess.into())
             } else {
-                Ok(())
+                Ok(LinkTarget::Authorized)
             };
         };
         let package = PackageName::try_from(package.as_str())
             .map_err(|_| validation_failed("Invalid source link target package"))?;
-        let target = match &info.srcmd5 {
-            Some(DirectorySource::Digest(digest)) => Some(digest.as_str()),
-            _ => None,
-        };
-        if !authorize_target(
-            state,
-            subject,
-            project,
-            &package,
-            info.missingok == Some(true) && matches!(target, None | Some(EMPTY_SRCMD5)),
-        )
-        .await?
+        if let TargetAccess::Absent(denial) =
+            target_access(state, subject, project, &package).await?
         {
-            return Ok(());
+            return absent_target(info, target_listing.is_none()).ok_or_else(|| denial.into());
         }
-        let Some(digest) = target else {
-            return Ok(());
+        let Some(DirectorySource::Digest(digest)) = &info.srcmd5 else {
+            return Ok(LinkTarget::Authorized);
         };
-        if digest == EMPTY_SRCMD5 {
-            return Ok(());
+        if digest.as_str() == EMPTY_SRCMD5 {
+            return Ok(LinkTarget::Authorized);
         }
         let options = ReadOptions {
-            rev: Some(digest.parse().map_err(ApiError::internal)?),
+            rev: Some(digest.as_str().parse().map_err(ApiError::internal)?),
             ..ReadOptions::default()
         };
         target_listing = Some(
@@ -192,30 +206,74 @@ pub(super) async fn authorize_link_xml(
         .map(|name| PackageName::try_from(name.as_str()))
         .transpose()
         .map_err(|_| validation_failed("Invalid source link target package"))?;
-    authorize_target(
+    let access = target_access(
         state,
         subject,
         target_project,
         target.as_ref().unwrap_or(&source.package),
-        link.missingok.is_some(),
     )
     .await?;
+    if let TargetAccess::Absent(denial) = access
+        && link.missingok.is_none()
+    {
+        return Err(denial.into());
+    }
     Ok(())
 }
 
-async fn authorize_target(
+async fn target_access(
     state: &AppState,
     subject: &Subject,
     project: &ProjectName,
     package: &PackageName,
-    missingok: bool,
-) -> Result<bool, ApiError> {
+) -> Result<TargetAccess, ApiError> {
     match state.authz.package(subject, project, package).await {
         Ok(scope) => {
             scope.source_access()?;
-            Ok(true)
+            Ok(TargetAccess::Readable)
         }
-        Err(Denial::UnknownPackage(_)) if missingok => Ok(false),
+        Err(denial @ Denial::UnknownPackage(_)) => Ok(TargetAccess::Absent(denial)),
         Err(denial) => Err(denial.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_failed_root_listing_can_report_a_missing_target() {
+        let mut info = LinkInfo::default();
+        assert_eq!(absent_target(&info, true), None);
+        info.error = Some("missing".into());
+        assert_eq!(absent_target(&info, true), Some(LinkTarget::Missing));
+        assert_eq!(absent_target(&info, false), None);
+
+        info.srcmd5 = Some(DirectorySource::Digest(
+            EMPTY_SRCMD5.parse().expect("empty digest"),
+        ));
+        assert_eq!(absent_target(&info, true), None);
+        info.srcmd5 = None;
+        info.lsrcmd5 = Some(EMPTY_SRCMD5.parse().expect("empty digest"));
+        assert_eq!(absent_target(&info, true), None);
+    }
+
+    #[test]
+    fn missingok_only_accepts_an_empty_target() {
+        let mut info = LinkInfo {
+            missingok: Some(true),
+            ..LinkInfo::default()
+        };
+        assert_eq!(absent_target(&info, false), Some(LinkTarget::Authorized));
+        info.srcmd5 = Some(DirectorySource::Digest(
+            EMPTY_SRCMD5.parse().expect("empty digest"),
+        ));
+        assert_eq!(absent_target(&info, false), Some(LinkTarget::Authorized));
+        info.srcmd5 = Some(DirectorySource::Digest(
+            "126dc33482dfd74890a58ecee86aefb3"
+                .parse()
+                .expect("target digest"),
+        ));
+        assert_eq!(absent_target(&info, true), None);
     }
 }
