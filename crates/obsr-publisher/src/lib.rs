@@ -17,6 +17,6 @@ mod sign;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use requests::Publisher;
+pub use requests::{PreparedPublisher, Publisher};
 
 const PUBLISH_REQUEST: &str = "publish-request";

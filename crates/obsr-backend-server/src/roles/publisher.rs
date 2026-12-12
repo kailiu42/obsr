@@ -105,43 +105,48 @@ async fn serve(
     ready: &Readiness,
     shutdown: &CancellationToken,
 ) -> Result<()> {
-    let mut delay = INITIAL_BACKOFF;
-    loop {
-        let initialize = async {
-            let db = Db::connect(database).await?;
-            let publisher = Publisher::open(db.clone(), settings).await?;
-            Ok::<_, anyhow::Error>((db, publisher))
-        };
-        let opened = tokio::select! {
-            biased;
-            () = shutdown.cancelled() => return Ok(()),
-            result = initialize => result,
-        };
-        let error = match opened {
-            Ok((db, publisher)) => {
-                delay = INITIAL_BACKOFF;
-                let run = publisher.run(settings.max_concurrency, DRAIN, shutdown.clone());
-                tokio::pin!(run);
-                let result = tokio::select! {
-                    biased;
-                    result = &mut run => result,
-                    () = monitor_database(&db, ready, shutdown) => run.await,
-                };
-                ready.set(false);
-                match result {
-                    Err(error) if !shutdown.is_cancelled() => error,
-                    _ => return result,
-                }
-            }
-            Err(error) => error,
-        };
-        tracing::error!(%error, ?delay, "publisher initialization failed; retrying");
-        metrics::counter!("obsr_publisher_init_failures_total").increment(1);
-        tokio::select! {
-            () = shutdown.cancelled() => return Ok(()),
-            () = time::sleep(delay) => {},
+    let Some((db, prepared)) = initialize(shutdown, async || {
+        let db = Db::connect(database).await?;
+        let publisher = Publisher::open(db.clone(), settings).await?;
+        Ok((db, publisher.prepare(settings.max_concurrency).await?))
+    })
+    .await
+    else {
+        return Ok(());
+    };
+
+    let run = prepared.run(DRAIN, shutdown.clone());
+    tokio::pin!(run);
+    tokio::select! {
+        biased;
+        () = &mut run => {},
+        () = monitor_database(&db, ready, shutdown) => run.await,
+    }
+    ready.set(false);
+    Ok(())
+}
+
+async fn initialize<T>(
+    shutdown: &CancellationToken,
+    mut attempt: impl AsyncFnMut() -> Result<T>,
+) -> Option<T> {
+    let retry = async {
+        let mut delay = INITIAL_BACKOFF;
+        loop {
+            let error = match attempt().await {
+                Ok(prepared) => return prepared,
+                Err(error) => error,
+            };
+            tracing::error!(%error, ?delay, "publisher initialization failed; retrying");
+            metrics::counter!("obsr_publisher_init_failures_total").increment(1);
+            time::sleep(delay).await;
+            delay = (delay * 2).min(MAX_BACKOFF);
         }
-        delay = (delay * 2).min(MAX_BACKOFF);
+    };
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => None,
+        prepared = retry => Some(prepared),
     }
 }
 
@@ -160,5 +165,77 @@ async fn monitor_database(db: &Db, ready: &Readiness, shutdown: &CancellationTok
             () = shutdown.cancelled() => return,
             connected = check => ready.set(connected),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn initialization_backoff_doubles_until_cap() {
+        let mut attempts = Vec::new();
+        let result = initialize(&CancellationToken::new(), async || {
+            attempts.push(Instant::now());
+            anyhow::ensure!(attempts.len() >= 10, "consumer unavailable");
+            Ok(())
+        })
+        .await;
+        assert_eq!(result, Some(()));
+        let delays = attempts.windows(2).map(|pair| pair[1] - pair[0]);
+        assert!(delays.eq([1, 2, 4, 8, 16, 32, 60, 60, 60].map(Duration::from_secs)));
+
+        // A new startup must not inherit the previous sequence's capped delay.
+        let start = Instant::now();
+        let mut retries = 0;
+        let result = initialize(&CancellationToken::new(), async || {
+            retries += 1;
+            anyhow::ensure!(retries > 1, "consumer unavailable");
+            Ok(())
+        })
+        .await;
+        assert_eq!(result, Some(()));
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_first_attempt_does_not_sleep() {
+        let start = Instant::now();
+        let result = initialize(&CancellationToken::new(), async || Ok(())).await;
+        assert_eq!(result, Some(()));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_interrupts_backoff_sleep() {
+        let shutdown = CancellationToken::new();
+        let mut attempts = 0;
+        let start = Instant::now();
+        let retry = initialize::<()>(&shutdown, async || {
+            attempts += 1;
+            anyhow::bail!("consumer unavailable")
+        });
+        let (result, ()) = tokio::join!(retry, async {
+            time::sleep(Duration::from_secs(4)).await;
+            shutdown.cancel();
+        });
+        assert_eq!(result, None);
+        assert_eq!(attempts, 3);
+        assert_eq!(start.elapsed(), Duration::from_secs(4));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_interrupts_pending_attempt() {
+        let shutdown = CancellationToken::new();
+        let mut started = false;
+        let retry = initialize::<()>(&shutdown, async || {
+            started = true;
+            std::future::pending().await
+        });
+        let bounded = time::timeout(Duration::from_secs(1), retry);
+        let (result, ()) = tokio::join!(biased; bounded, async { shutdown.cancel() });
+        assert!(started);
+        assert_eq!(result.expect("shutdown should cancel initialization"), None);
     }
 }

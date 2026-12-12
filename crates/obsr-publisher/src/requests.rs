@@ -17,7 +17,7 @@ use obsr_db::storage::{PgStorageShards, ShardKind, StorageShardRepository};
 use obsr_db::tasks::{
     self, NewTask, PgTaskQueue, Task, TaskFailure, TaskHandler, TaskRunner, TaskRunnerOptions,
 };
-use obsr_db::wakeup::{PgWakeupBus, Subscription, Topic, WakeupBus};
+use obsr_db::wakeup::{PgSubscription, PgWakeupBus, Subscription, Topic, WakeupBus};
 use obsr_filestore::PublishArea;
 use obsr_model::events::{EventPayload, RepoFinishedV1, RepoFinishedV2};
 use obsr_model::types::Prpa;
@@ -72,6 +72,16 @@ pub struct Publisher {
     pub(crate) shard_id: i64,
 }
 
+/// A publisher with its wakeup subscription, durable consumer and task runner initialized.
+#[derive(Debug)]
+pub struct PreparedPublisher {
+    publisher: Publisher,
+    bus: PgWakeupBus,
+    events: PgSubscription,
+    consumer: EventConsumer,
+    runner: TaskRunner,
+}
+
 impl Publisher {
     /// Constructs a publisher for an already resolved shard.
     #[must_use]
@@ -118,86 +128,56 @@ impl Publisher {
         ))
     }
 
-    /// Runs the outbox, bounded task runner and independent link recovery loop.
-    /// On shutdown, allow `drain` for in-flight rounds before returning them for retry.
+    /// Initializes the publisher without processing events or tasks.
+    ///
+    /// Call [`PreparedPublisher::run`] to start processing after initialization succeeds.
     ///
     /// # Errors
-    /// Returns an error if the durable consumer or wakeup subscription cannot be initialized.
+    /// Returns an error if the wakeup listener, durable consumer or task runner cannot be initialized.
+    pub async fn prepare(self, concurrency: NonZeroU32) -> Result<PreparedPublisher> {
+        let bus = PgWakeupBus::connect(&self.db).await?;
+        let events = bus.subscribe(&[Topic::Events]).await?;
+        let consumer = EventConsumer::register(
+            self.db.pool(),
+            &format!("publisher-{}", self.shard_id),
+            Some(&[RepoFinishedV2::TYPE.to_owned()]),
+        )
+        .await?;
+        let mut options = TaskRunnerOptions::new(
+            format!("publish:{}", self.shard_id),
+            Uuid::new_v4().to_string(),
+        );
+        options.concurrency = concurrency;
+        options.lease = Duration::from_secs(120);
+        options.poll_interval = Duration::from_secs(5);
+        let runner = TaskRunner::new(PgTaskQueue::new(&self.db), options)?;
+        Ok(PreparedPublisher {
+            publisher: self,
+            bus,
+            events,
+            consumer,
+            runner,
+        })
+    }
+
+    /// Initializes and runs the publisher, returning early if shutdown interrupts initialization.
+    ///
+    /// Once initialized, shutdown follows the drain behavior of [`PreparedPublisher::run`].
+    ///
+    /// # Errors
+    /// Returns an error if [`Self::prepare`] fails before shutdown.
     pub async fn run(
         self,
         concurrency: NonZeroU32,
         drain: Duration,
         shutdown: CancellationToken,
     ) -> Result<()> {
-        let initialize = async {
-            let bus = PgWakeupBus::connect(&self.db).await?;
-            let events = bus.subscribe(&[Topic::Events]).await?;
-            let consumer = EventConsumer::register(
-                self.db.pool(),
-                &format!("publisher-{}", self.shard_id),
-                Some(&[RepoFinishedV2::TYPE.to_owned()]),
-            )
-            .await?;
-            let mut options = TaskRunnerOptions::new(
-                format!("publish:{}", self.shard_id),
-                Uuid::new_v4().to_string(),
-            );
-            options.concurrency = concurrency;
-            options.lease = Duration::from_secs(120);
-            options.poll_interval = Duration::from_secs(5);
-            let runner = TaskRunner::new(PgTaskQueue::new(&self.db), options)?;
-            Ok::<_, anyhow::Error>((bus, events, consumer, runner))
-        };
-        let (bus, mut events, consumer, runner) = tokio::select! {
+        let prepared = tokio::select! {
             biased;
             () = shutdown.cancelled() => return Ok(()),
-            result = initialize => result?,
+            result = self.prepare(concurrency) => result?,
         };
-        let maintenance = async {
-            let mut scan = time::interval(SCAN_INTERVAL);
-            scan.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            loop {
-                scan.tick().await;
-                if let Err(error) = self.sweep().await {
-                    tracing::error!(%error, "cannot scan publication volume");
-                }
-            }
-        };
-        let outbox = async {
-            loop {
-                match self.consume(&consumer).await {
-                    Ok(n) if n == BATCH.get() as usize => continue,
-                    Ok(_) => tokio::select! {
-                        Some(_) = events.recv() => {},
-                        () = time::sleep(Duration::from_secs(2)) => {},
-                    },
-                    Err(error) => {
-                        tracing::error!(%error, "could not advance publisher outbox");
-                        time::sleep(Duration::from_secs(2)).await;
-                    }
-                }
-            }
-        };
-        let abort = CancellationToken::new();
-        let handler = Interruptible {
-            publisher: self.clone(),
-            abort: abort.clone(),
-        };
-        // Stop background work immediately, but keep polling the same runner
-        // through claim, renewal and settlement, even after interrupting handlers.
-        let jobs = runner.run(&bus, handler, shutdown.clone());
-        tokio::pin!(jobs);
-        tokio::select! {
-            biased;
-            () = shutdown.cancelled() => {},
-            () = &mut jobs => return Ok(()),
-            () = maintenance => {},
-            () = outbox => {},
-        }
-        if time::timeout(drain, &mut jobs).await.is_err() {
-            abort.cancel();
-            jobs.await;
-        }
+        prepared.run(drain, shutdown).await;
         Ok(())
     }
 
@@ -379,6 +359,66 @@ impl Publisher {
             .await?;
         }
         Ok(())
+    }
+}
+
+impl PreparedPublisher {
+    /// Runs the outbox, bounded task runner and independent link recovery loop.
+    ///
+    /// On shutdown, allow `drain` for in-flight rounds before returning them for retry.
+    pub async fn run(self, drain: Duration, shutdown: CancellationToken) {
+        let Self {
+            publisher,
+            bus,
+            mut events,
+            consumer,
+            runner,
+        } = self;
+        let maintenance = async {
+            let mut scan = time::interval(SCAN_INTERVAL);
+            scan.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                scan.tick().await;
+                if let Err(error) = publisher.sweep().await {
+                    tracing::error!(%error, "cannot scan publication volume");
+                }
+            }
+        };
+        let outbox = async {
+            loop {
+                match publisher.consume(&consumer).await {
+                    Ok(n) if n == BATCH.get() as usize => continue,
+                    Ok(_) => tokio::select! {
+                        Some(_) = events.recv() => {},
+                        () = time::sleep(Duration::from_secs(2)) => {},
+                    },
+                    Err(error) => {
+                        tracing::error!(%error, "could not advance publisher outbox");
+                        time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            }
+        };
+        let abort = CancellationToken::new();
+        let handler = Interruptible {
+            publisher: publisher.clone(),
+            abort: abort.clone(),
+        };
+        // Stop background work immediately, but keep polling the same runner
+        // through claim, renewal and settlement, even after interrupting handlers.
+        let jobs = runner.run(&bus, handler, shutdown.clone());
+        tokio::pin!(jobs);
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {},
+            () = &mut jobs => return,
+            () = maintenance => {},
+            () = outbox => {},
+        }
+        if time::timeout(drain, &mut jobs).await.is_err() {
+            abort.cancel();
+            jobs.await;
+        }
     }
 }
 
