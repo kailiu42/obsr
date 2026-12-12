@@ -30,7 +30,9 @@ use serde_json::Value;
 
 pub use self::build::{BuildCancelledV1, BuildFinishedV1};
 pub use self::project::{ProjectChange, ProjectChangedV1};
-pub use self::repo::{RepoAbortV1, RepoFinishedV1, RepoRebuildV1, RepoScanV1, RepoWipeV1};
+pub use self::repo::{
+    RepoAbortV1, RepoFinishedV1, RepoFinishedV2, RepoRebuildV1, RepoScanV1, RepoWipeV1,
+};
 pub use self::source::{SourceChange, SourceChangedV1};
 
 /// A typed payload stored with its permanent event name and encoding version.
@@ -63,6 +65,8 @@ pub enum Event {
     BuildCancelledV1(BuildCancelledV1),
     /// Repository completion sent by the scheduler to the publisher.
     RepoFinishedV1(RepoFinishedV1),
+    /// Repository completion with a production-time publication fence.
+    RepoFinishedV2(RepoFinishedV2),
     /// Unknown type or version. Consumers should log and skip this event.
     Unknown {
         /// Type string received from the outbox.
@@ -111,6 +115,9 @@ impl Event {
             }
             (RepoFinishedV1::TYPE, RepoFinishedV1::VERSION) => {
                 decode_payload(payload).map(Self::RepoFinishedV1)
+            }
+            (RepoFinishedV2::TYPE, RepoFinishedV2::VERSION) => {
+                decode_payload(payload).map(Self::RepoFinishedV2)
             }
             _ => Ok(Self::Unknown {
                 event_type: event_type.to_owned(),

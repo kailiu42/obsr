@@ -18,4 +18,7 @@ pub use name::{
 };
 pub use producer::Producer;
 pub use prpa::{Prp, Prpa};
-pub use rev::{Attempt, JobId, LeaseId, LinkRev, Rev, RevSpec, VRev};
+pub use rev::{
+    Attempt, InvalidId, JobId, LeaseId, LinkRev, PublicationGeneration, RepositoryId, Rev, RevSpec,
+    VRev,
+};
