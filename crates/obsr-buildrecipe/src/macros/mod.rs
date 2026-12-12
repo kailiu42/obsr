@@ -89,7 +89,8 @@ impl MacroTable {
         input: &[u8],
         budget: &mut ExpansionBudget,
     ) -> Result<BString, MacroError> {
-        let result = self.expand_recovering(input, None, budget, first_diagnostic());
+        let result =
+            self.expand_recovering(input, None, BareArgs::FirstLine, budget, first_diagnostic());
         result
             .diagnostics
             .into_iter()
@@ -103,6 +104,7 @@ impl MacroTable {
         &mut self,
         input: &[u8],
         resolver: Option<&dyn IncludeResolver>,
+        bare_args: BareArgs,
         budget: &mut ExpansionBudget,
         mut retain_diagnostic: impl FnMut(&MacroError) -> bool,
     ) -> ExpansionResult {
@@ -111,6 +113,7 @@ impl MacroTable {
         let mut expander = Expansion {
             table: self,
             resolver,
+            bare_args,
             scopes: Vec::new(),
             diagnostics: Vec::new(),
             retain_diagnostic: &mut retain_diagnostic,
@@ -144,6 +147,7 @@ struct Settings {
 struct Expansion<'a, 'work> {
     table: &'a mut MacroTable,
     resolver: Option<&'a dyn IncludeResolver>,
+    bare_args: BareArgs,
     scopes: Vec<Scope>,
     diagnostics: Vec<MacroError>,
     retain_diagnostic: &'work mut dyn FnMut(&MacroError) -> bool,
@@ -189,6 +193,25 @@ enum Arguments<'a> {
     Alternate(&'a [u8]),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum BareArgs {
+    FirstLine,
+    Spec,
+}
+
+impl BareArgs {
+    fn extract<'a>(self, rest: &'a [u8], prefix: &'a [u8]) -> &'a [u8] {
+        let rest = trim_start(rest);
+        match rest.iter().position(|&b| b == b'\n') {
+            // Build/Rpm.pm's anchored match does not span an interior newline.
+            // On failure, Perl's $1 still holds the text before the macro.
+            Some(end) if matches!(self, Self::Spec) && end + 1 < rest.len() => prefix,
+            Some(end) => &rest[..end],
+            None => rest,
+        }
+    }
+}
+
 impl Arguments<'_> {
     fn alternate(&self) -> Option<&[u8]> {
         match self {
@@ -230,7 +253,21 @@ impl Expansion<'_, '_> {
         let mut out = Vec::new();
         while let Some(frame) = frames.last_mut() {
             let input = frame.input.bytes();
-            let Some(percent) = input[frame.offset..].iter().position(|&b| b == b'%') else {
+            let mut scan = frame.offset;
+            let next = loop {
+                let Some(percent) = input[scan..].iter().position(|&b| b == b'%') else {
+                    break None;
+                };
+                let start = scan + percent;
+                let token = &input[start..];
+                if let Some(parts) =
+                    token_parts(token, frame.last_brace.is_some_and(|end| end > start))
+                {
+                    break Some((start, token, parts));
+                }
+                scan = start + 1;
+            };
+            let Some((start, token, (length, spelling, args))) = next else {
                 self.append(&mut out, &input[frame.offset..])?;
                 if frame.scoped {
                     self.scopes.pop();
@@ -238,16 +275,8 @@ impl Expansion<'_, '_> {
                 frames.pop();
                 continue;
             };
-            let start = frame.offset + percent;
-            self.append(&mut out, &input[frame.offset..start])?;
-            frame.offset = start + 1;
-            let token = &input[start..];
-            let Some((length, name, args)) =
-                token_parts(token, frame.last_brace.is_some_and(|end| end > start))
-            else {
-                self.append(&mut out, b"%")?;
-                continue;
-            };
+            let prefix = &input[frame.offset..start];
+            self.append(&mut out, prefix)?;
 
             self.work.steps = self
                 .work
@@ -269,7 +298,7 @@ impl Expansion<'_, '_> {
             frame.offset = start + length;
             let rest = &input[frame.offset..];
 
-            let (name, test) = test_prefix(name);
+            let (name, test) = test_prefix(spelling);
             let mut replacement = None;
             let mut scope = None;
             match name {
@@ -331,13 +360,13 @@ impl Expansion<'_, '_> {
                             let args = match args {
                                 Arguments::Rest => {
                                     frame.offset = input.len();
-                                    self.words(
-                                        trim_start(rest)
-                                            .split(|&b| b == b'\n')
-                                            .next()
-                                            .unwrap_or_default(),
-                                        inner,
-                                    )?
+                                    // Removing test modifiers clears the prior capture.
+                                    let prefix = if name.len() == spelling.len() {
+                                        prefix
+                                    } else {
+                                        b""
+                                    };
+                                    self.words(self.bare_args.extract(rest, prefix), inner)?
                                 }
                                 Arguments::Words(words) => self.words(words, inner)?,
                                 Arguments::Alternate(alt) => vec![self.fragment(alt, inner)?],
