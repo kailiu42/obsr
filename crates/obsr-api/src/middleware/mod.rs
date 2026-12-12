@@ -66,7 +66,7 @@ pub(crate) async fn access(
 fn policy(state: &AppState, request: &Request) -> AuthPolicy {
     let path = request.uri().path();
     if ((request.method() == Method::GET || request.method() == Method::HEAD)
-        && (path == well_known::PATH || path == state.metadata_path))
+        && (path == "/about" || path == well_known::PATH || path == state.metadata_path))
         || cmd::is_public_registration(request.method(), path, request.uri().query())
     {
         AuthPolicy::Public

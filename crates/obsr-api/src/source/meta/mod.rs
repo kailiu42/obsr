@@ -1,0 +1,515 @@
+//! Project and package metadata, including atomic authorization of metadata changes.
+
+mod render;
+mod spec;
+#[cfg(test)]
+mod tests;
+
+use std::{borrow::Cow, str};
+
+use axum::{
+    Extension, Router,
+    body::Bytes,
+    extract::{
+        FromRequest, Path, Query, Request, State,
+        rejection::{ExtensionRejection, PathRejection, QueryRejection},
+    },
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use obsr_backend::source::MetaUpdate;
+use obsr_db::{
+    advisory,
+    source::meta::{FlagSpec, PersonSpec},
+};
+use obsr_model::{
+    types::{FileName, FlagKind, FlagState, LocalRole, Login, PackageName, ProjectName},
+    xml::{self, PackageMeta, ProjectMeta, project::ProjectChild},
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sqlx::PgTransaction;
+
+use crate::{
+    app::AppState,
+    auth::Principal,
+    authz::{
+        Denial, LockMode, Subject,
+        protection::{self, ExistingPackage},
+    },
+    error::{ApiError, XML_CONTENT_TYPE},
+    routes::files::{byte_range, download_response, read_options},
+    source::{invalid, ok, unsupported},
+};
+
+const PROJECT_META: &str = "/source/{project}/_meta";
+const PACKAGE_META: &str = "/source/{project}/{package}/_meta";
+const PROJECT_PACKAGE: &str = "_project";
+
+#[derive(Deserialize)]
+struct WriteQuery {
+    comment: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    meta: Option<String>,
+    deleted: Option<String>,
+    view: Option<String>,
+}
+
+pub(crate) fn router() -> Router<AppState> {
+    Router::new()
+        .route(PROJECT_META, get(get_project).put(put_project))
+        .route(PACKAGE_META, get(get_package).put(put_package))
+}
+
+async fn get_project(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    subject: Result<Extension<Subject>, ExtensionRejection>,
+) -> Result<Response, ApiError> {
+    let Path(project) = path.map_err(|_| invalid("project"))?;
+    let project = project
+        .parse::<ProjectName>()
+        .map_err(|_| invalid("project"))?;
+    let Extension(subject) = subject.map_err(ApiError::internal)?;
+    state.authz.project(&subject, &project).await?;
+    let spec = state.sources.project_meta(&project).await?;
+    Ok(xml_response(render::project(&project, &spec)?))
+}
+
+async fn get_package(
+    State(state): State<AppState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    subject: Result<Extension<Subject>, ExtensionRejection>,
+    query: Result<Query<HistoryQuery>, QueryRejection>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let (project, package) = package_path(path)?;
+    let Extension(subject) = subject.map_err(ApiError::internal)?;
+    let pseudo_package = package.as_str() == PROJECT_PACKAGE;
+    if pseudo_package {
+        state.authz.project(&subject, &project).await?;
+    } else {
+        // Unlike package files, metadata only requires package visibility.
+        state.authz.package(&subject, &project, &package).await?;
+    }
+    let Query(query) = query.map_err(|_| invalid("query"))?;
+    let mut options = read_options(&uri)?;
+    if query.deleted.is_some() {
+        return Err(unsupported("deleted"));
+    }
+    if query.view.is_some() {
+        return Err(unsupported("view"));
+    }
+    options.meta = pseudo_package || query.meta.is_some() || options.rev.is_some();
+    if options.meta {
+        let file = "_meta".parse::<FileName>().map_err(ApiError::internal)?;
+        let download = state
+            .sources
+            .open_file(&project, &package, &file, &options, byte_range(&headers))
+            .await?;
+        let mut response = download_response(download)?;
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(XML_CONTENT_TYPE),
+        );
+        return Ok(response);
+    }
+    let spec = state.sources.package_meta(&project, &package).await?;
+    Ok(xml_response(render::package(&project, &package, &spec)?))
+}
+
+async fn put_project(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    principal: Result<Extension<Principal>, ExtensionRejection>,
+    query: Result<Query<WriteQuery>, QueryRejection>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let Path(project) = path.map_err(|_| invalid("project"))?;
+    let project = project
+        .parse::<ProjectName>()
+        .map_err(|_| invalid("project"))?;
+    let Extension(principal) = principal.map_err(ApiError::internal)?;
+    let login = login(&principal)?;
+    let Query(query) = query.map_err(|_| invalid("query"))?;
+    let meta: ProjectMeta = parse_request(request, &state).await?;
+    check_name(meta.name.as_ref(), &project, "project_name_mismatch")?;
+    let explicit_access = meta
+        .children
+        .iter()
+        .any(|child| matches!(child, ProjectChild::Access(_)));
+    let mut spec = spec::project(meta)?;
+
+    let tx = write_lock(&state, &project).await?;
+    let actor = state.authz.subject_uncached(&principal).await?;
+    let previous = match state.authz.project(&actor, &project).await {
+        Ok(scope) => {
+            let authorized = scope.modify(LockMode::Enforce).map_err(|denial| {
+                operation_denial(
+                    denial,
+                    "change_project_no_permission",
+                    "No permission to change project",
+                )
+            })?;
+            Some(
+                state
+                    .sources
+                    .project_meta(&authorized.target().name)
+                    .await?,
+            )
+        }
+        Err(Denial::UnknownProject(_)) => {
+            let _authorized = state
+                .authz
+                .create_project(&actor, &project)
+                .await
+                .map_err(create_project_denial)?;
+            None
+        }
+        Err(denial) => return Err(denial.into()),
+    };
+    let settings = state.authz.settings().await?;
+    if previous.is_none() {
+        if settings.default_access_disabled && !explicit_access {
+            spec.children
+                .flags
+                .push(unscoped(FlagKind::Access, FlagState::Disable));
+        }
+        if !spec
+            .children
+            .people
+            .iter()
+            .any(|person| &person.login == login && person.role == LocalRole::Maintainer)
+        {
+            spec.children.people.push(PersonSpec {
+                login: login.clone(),
+                role: LocalRole::Maintainer,
+            });
+        }
+    }
+    protection::check_project_meta(
+        &actor,
+        previous.as_ref().map(|meta| meta.children.flags.as_slice()),
+        &spec.children.flags,
+        &settings,
+    )?;
+    spec::validate_project(&state, &actor, &project, &mut spec).await?;
+    let xml = render::project(&project, &spec)?;
+    let update = metadata_update(&spec, &xml, login, query.comment.as_deref());
+    if previous.is_some() {
+        state.sources.put_project_meta(&project, update).await?;
+    } else {
+        state
+            .sources
+            .create_project(&project, update)
+            .await
+            .map_err(|error| {
+                // A hidden project and a concurrent creation must not expose an existing object.
+                if error.code == "project_exists" {
+                    create_project_denial(Denial::Forbidden)
+                } else {
+                    error.into()
+                }
+            })?;
+    }
+    finish_write(&state, tx).await
+}
+
+async fn put_package(
+    State(state): State<AppState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    principal: Result<Extension<Principal>, ExtensionRejection>,
+    query: Result<Query<WriteQuery>, QueryRejection>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let (project, package) = package_path(path)?;
+    let Extension(principal) = principal.map_err(ApiError::internal)?;
+    let login = login(&principal)?;
+    let Query(query) = query.map_err(|_| invalid("query"))?;
+    let meta: PackageMeta = parse_request(request, &state).await?;
+    check_name(meta.project.as_ref(), &project, "project_name_mismatch")?;
+    check_name(meta.name.as_ref(), &package, "package_name_mismatch")?;
+    let mut spec = spec::package(&project, &package, meta)?;
+
+    let tx = write_lock(&state, &project).await?;
+    let actor = state.authz.subject_uncached(&principal).await?;
+    let previous = match state.authz.package(&actor, &project, &package).await {
+        Ok(scope) => {
+            let authorized = scope
+                .modify(LockMode::Enforce)
+                .map_err(package_meta_denial)?;
+            let target = authorized.target();
+            Some(
+                state
+                    .sources
+                    .package_meta(&target.project, &target.package)
+                    .await?,
+            )
+        }
+        Err(Denial::UnknownPackage(_)) => {
+            let scope = state.authz.project(&actor, &project).await?;
+            let _authorized = scope
+                .create_package(&package)
+                .map_err(package_meta_denial)?;
+            None
+        }
+        Err(denial) => return Err(denial.into()),
+    };
+    let project_spec = if previous.is_some() {
+        Some(state.sources.project_meta(&project).await?)
+    } else {
+        None
+    };
+    let current = previous
+        .as_ref()
+        .zip(project_spec.as_ref())
+        .map(|(package, project)| ExistingPackage {
+            flags: &package.children.flags,
+            project_flags: &project.children.flags,
+        });
+    protection::check_package_meta(&actor, current, &spec.children.flags)
+        .map_err(package_meta_denial)?;
+    spec::validate_package(&state, &actor, &project, &package, &mut spec).await?;
+    let xml = render::package(&project, &package, &spec)?;
+    let update = metadata_update(&spec, &xml, login, query.comment.as_deref());
+    if previous.is_some() {
+        state
+            .sources
+            .put_package_meta(&project, &package, update)
+            .await?;
+    } else {
+        state
+            .sources
+            .create_package(&project, &package, update)
+            .await?;
+    }
+    finish_write(&state, tx).await
+}
+
+/// The metadata flag change requested by a project or package source command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LockAction {
+    Lock,
+    Unlock,
+}
+
+/// Applies a lock command under the same advisory lock used by metadata replacements.
+pub(crate) async fn set_lock(
+    state: &AppState,
+    principal: &Principal,
+    project: &ProjectName,
+    package: Option<&PackageName>,
+    action: LockAction,
+    comment: Option<&str>,
+) -> Result<Response, ApiError> {
+    let login = login(principal)?;
+    let tx = write_lock(state, project).await?;
+    let actor = state.authz.subject_uncached(principal).await?;
+    let mode = match action {
+        LockAction::Lock => LockMode::Enforce,
+        LockAction::Unlock => LockMode::Ignore,
+    };
+    if let Some(package) = package {
+        let scope = state.authz.package(&actor, project, package).await?;
+        let authorized = scope.modify(mode).map_err(|denial| {
+            operation_denial(
+                denial,
+                "update_package_not_authorized",
+                "You are not authorized to update this package",
+            )
+        })?;
+        let target = authorized.target();
+        let mut spec = state
+            .sources
+            .package_meta(&target.project, &target.package)
+            .await?;
+        change_lock(&mut spec.children.flags, action)?;
+        let xml = render::package(&target.project, &target.package, &spec)?;
+        state
+            .sources
+            .put_package_meta(
+                &target.project,
+                &target.package,
+                metadata_update(&spec, &xml, login, comment),
+            )
+            .await?;
+    } else {
+        let scope = state.authz.project(&actor, project).await?;
+        let authorized = scope.modify(mode).map_err(|denial| {
+            operation_denial(
+                denial,
+                "cmd_execution_no_permission",
+                "No permission to execute command",
+            )
+        })?;
+        let project = &authorized.target().name;
+        let mut spec = state.sources.project_meta(project).await?;
+        change_lock(&mut spec.children.flags, action)?;
+        let xml = render::project(project, &spec)?;
+        state
+            .sources
+            .put_project_meta(project, metadata_update(&spec, &xml, login, comment))
+            .await?;
+    }
+    finish_write(state, tx).await
+}
+
+fn change_lock(flags: &mut Vec<FlagSpec>, action: LockAction) -> Result<(), ApiError> {
+    match action {
+        LockAction::Lock => {
+            flags.retain(|flag| {
+                flag.kind != FlagKind::Lock || flag.repository.is_some() || flag.arch.is_some()
+            });
+            flags.push(unscoped(FlagKind::Lock, FlagState::Enable));
+        }
+        LockAction::Unlock => {
+            let had_lock = flags.iter().any(is_lock);
+            if !had_lock {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "not_locked",
+                    "The target is not locked",
+                ));
+            }
+            flags.retain(|flag| !is_lock(flag));
+        }
+    }
+    Ok(())
+}
+
+fn is_lock(flag: &FlagSpec) -> bool {
+    flag.kind == FlagKind::Lock && flag.state == FlagState::Enable
+}
+
+fn unscoped(kind: FlagKind, state: FlagState) -> FlagSpec {
+    FlagSpec {
+        kind,
+        state,
+        repository: None,
+        arch: None,
+    }
+}
+
+fn login(principal: &Principal) -> Result<&Login, ApiError> {
+    match principal {
+        Principal::User { login, .. } => Ok(login),
+        Principal::Anonymous => Err(Denial::Forbidden.into()),
+    }
+}
+
+fn metadata_update<'a, T>(
+    spec: &'a T,
+    xml: &'a str,
+    login: &'a Login,
+    comment: Option<&'a str>,
+) -> MetaUpdate<'a, T> {
+    MetaUpdate {
+        spec,
+        xml: xml.as_bytes(),
+        user: login,
+        comment,
+        request_id: None,
+    }
+}
+
+async fn write_lock(
+    state: &AppState,
+    project: &ProjectName,
+) -> Result<PgTransaction<'static>, ApiError> {
+    let mut tx = state.meta_locks.begin().await.map_err(ApiError::internal)?;
+    advisory::xact_lock(&mut tx, "source-meta", project.as_str())
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(tx)
+}
+
+async fn finish_write(state: &AppState, tx: PgTransaction<'_>) -> Result<Response, ApiError> {
+    // The facade already committed the change. Publish the new generation before
+    // releasing the advisory lock so the next writer cannot inherit old facts.
+    state.authz.invalidate().await;
+    tx.commit().await.map_err(ApiError::internal)?;
+    Ok(ok())
+}
+
+fn xml_response(xml: String) -> Response {
+    ([(header::CONTENT_TYPE, XML_CONTENT_TYPE)], xml).into_response()
+}
+
+fn package_path(
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> Result<(ProjectName, PackageName), ApiError> {
+    let Path((project, package)) = path.map_err(|_| invalid("project/package"))?;
+    Ok((
+        ProjectName::try_from(project).map_err(|_| invalid("project"))?,
+        PackageName::try_from(package).map_err(|_| invalid("package"))?,
+    ))
+}
+
+async fn parse_request<T: DeserializeOwned + Serialize>(
+    request: Request,
+    state: &AppState,
+) -> Result<T, ApiError> {
+    let body = Bytes::from_request(request, state).await.map_err(|error| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::body_too_large()
+        } else {
+            validation_failed("Could not read metadata body")
+        }
+    })?;
+    parse_xml(&body)
+}
+
+fn parse_xml<T: DeserializeOwned + Serialize>(body: &[u8]) -> Result<T, ApiError> {
+    let xml = str::from_utf8(body).map_err(|_| validation_failed("Metadata must be UTF-8"))?;
+    xml::from_str_strict(xml)
+        .map_err(|_| validation_failed("Malformed or unrecognized metadata XML"))
+}
+
+fn check_name<T: Eq>(name: Option<&T>, expected: &T, code: &'static str) -> Result<(), ApiError> {
+    if name.is_some_and(|name| name != expected) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            code,
+            "Metadata name does not match the request path",
+        ));
+    }
+    Ok(())
+}
+
+fn validation_failed(summary: impl Into<Cow<'static, str>>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "validation_failed", summary)
+}
+
+fn create_project_denial(denial: Denial) -> ApiError {
+    operation_denial(
+        denial,
+        "create_project_no_permission",
+        "No permission to create project",
+    )
+}
+
+fn package_meta_denial(denial: Denial) -> ApiError {
+    // The OBS package metadata endpoint uses the project update error code.
+    operation_denial(
+        denial,
+        "update_project_not_authorized",
+        "You are not authorized to update this package",
+    )
+}
+
+fn operation_denial(denial: Denial, code: &'static str, summary: &'static str) -> ApiError {
+    let remap = matches!(
+        denial,
+        Denial::Locked | Denial::Forbidden | Denial::PackageProtection
+    );
+    let error = ApiError::from(denial);
+    if remap {
+        ApiError::new(StatusCode::FORBIDDEN, code, summary)
+    } else {
+        error
+    }
+}

@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use url::{Url, form_urlencoded};
 
+use support::backend::sources;
 use support::fake_idp::{
     CALLBACK, CLIENT_ID, CLIENT_SECRET, CodeReply, END_SESSION, FakeIdp, INITIAL_SID, ROTATED_SID,
     RefreshReply,
@@ -117,7 +118,8 @@ impl Fixture {
     }
 
     fn api(&self) -> Api {
-        Api::new(&self.config, self.pool().clone(), None).expect("assemble configured API")
+        Api::new(&self.config, self.pool().clone(), None, sources(&self.db))
+            .expect("assemble configured API")
     }
 }
 
@@ -1121,7 +1123,13 @@ async fn disabled_bff_and_ui_routing_fail_with_problem_json() {
         ("https://build.example.test/prefix", Some(TEST_KEY)),
     ] {
         assert!(
-            Api::new(&config(issuer, base, keys), pool.clone(), None).is_err(),
+            Api::new(
+                &config(issuer, base, keys),
+                pool.clone(),
+                None,
+                sources(&db)
+            )
+            .is_err(),
             "{base}, keys={keys:?}"
         );
     }
@@ -1130,13 +1138,14 @@ async fn disabled_bff_and_ui_routing_fail_with_problem_json() {
             &config(issuer, "http://localhost:8080", Some(TEST_KEY)),
             pool.clone(),
             None,
+            sources(&db),
         )
         .is_ok()
     );
     let mut disabled = config(issuer, UI_BASE, Some(TEST_KEY));
     disabled.oidc.web_client = None;
     disabled.api.max_body_size = NonZeroUsize::new(8).expect("fixture body limit");
-    let router = Api::new(&disabled, pool.clone(), None)
+    let router = Api::new(&disabled, pool.clone(), None, sources(&db))
         .expect("start with BFF disabled")
         .router();
     for request in [
@@ -1173,7 +1182,7 @@ async fn disabled_bff_and_ui_routing_fail_with_problem_json() {
     disabled.api.rate_limit.enabled = true;
     disabled.api.rate_limit.anonymous.per_second = NonZeroU32::MIN;
     disabled.api.rate_limit.anonymous.burst = NonZeroU32::MIN;
-    let router = Api::new(&disabled, pool.clone(), None)
+    let router = Api::new(&disabled, pool.clone(), None, sources(&db))
         .expect("rate-limited API")
         .router();
     let peer = "192.0.2.20:1234"

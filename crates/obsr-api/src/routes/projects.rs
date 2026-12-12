@@ -1,0 +1,668 @@
+use axum::{
+    Extension, Router,
+    body::Bytes,
+    extract::{
+        FromRequest, Path, Query, Request, State,
+        rejection::{PathRejection, QueryRejection},
+    },
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use obsr_backend::source::{SourceErrorKind, SourceServiceError};
+use obsr_db::source::{Visibility, prjconf::NewProjectConfig};
+use obsr_model::{
+    types::{PackageName, ProjectName, Rev},
+    xml::{
+        Directory,
+        directory::{DirectoryEntry, DirectoryItem},
+    },
+};
+use serde::{Deserialize, Serialize};
+
+use super::files::{self, PackageWriteCommand};
+use crate::{
+    app::AppState,
+    auth::Principal,
+    authz::{Denial, LockMode, Subject},
+    error::ApiError,
+    source::{
+        self, invalid,
+        meta::{self, LockAction},
+        ok, unsupported, xml,
+    },
+};
+
+pub(crate) fn router() -> Router<AppState> {
+    Router::new()
+        .route("/source", get(list_projects))
+        .route(
+            "/source/{project}",
+            get(list_packages)
+                .delete(delete_project)
+                .post(project_command),
+        )
+        .route("/source/{project}/_config", get(get_config).put(put_config))
+        .route(
+            "/source/{project}/{package}",
+            post(package_command).delete(delete_package),
+        )
+}
+
+#[derive(Deserialize)]
+struct ProjectListQuery {
+    deleted: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PackageListQuery {
+    deleted: Option<String>,
+    expand: Option<String>,
+    view: Option<String>,
+}
+
+async fn list_projects(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    query: Result<Query<ProjectListQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let query = query_params(query)?;
+    let deleted = flag(query.deleted.as_deref(), "deleted")?;
+    let visibility = if deleted.is_some() {
+        Visibility::IncludeDeleted
+    } else {
+        Visibility::Live
+    };
+    let projects = source::projects(&state, &subject, visibility).await?;
+    let names = projects
+        .into_iter()
+        .map(|row| (row.name, row.deleted_at.is_some()));
+    let items = visible_names(names, deleted == Some(true))
+        .map(|name| entry(name.into(), None))
+        .collect();
+    directory(items, false)
+}
+
+async fn list_packages(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    path: Result<Path<ProjectName>, PathRejection>,
+    query: Result<Query<PackageListQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let project = project_name(path)?;
+    let query = query_params(query)?;
+    let deleted = flag(query.deleted.as_deref(), "deleted")?;
+    let expand = flag(query.expand.as_deref(), "expand")? == Some(true);
+    if let Some(view) = query.view.as_deref() {
+        return Err(match view {
+            "verboseproductlist" | "productlist" | "issues" | "info" | "versions" => {
+                unsupported(view)
+            }
+            _ => invalid("Unknown project view"),
+        });
+    }
+    let archived = deleted == Some(true);
+    let visibility = if archived {
+        Visibility::IncludeDeleted
+    } else {
+        Visibility::Live
+    };
+    let packages = source::packages(&state, &subject, &project, visibility, expand).await?;
+    let names = packages
+        .into_iter()
+        .map(|row| (row.name, row.deleted_at.is_some()));
+    let items = visible_names(names, archived)
+        .map(|name| {
+            entry(
+                name.into(),
+                (expand && deleted.is_none()).then(|| project.clone()),
+            )
+        })
+        .collect();
+    directory(items, deleted.is_none())
+}
+
+fn visible_names<N: Eq>(
+    rows: impl Iterator<Item = (N, bool)>,
+    archived: bool,
+) -> impl Iterator<Item = N> {
+    let mut rows = rows.peekable();
+    std::iter::from_fn(move || {
+        while let Some((name, deleted)) = rows.next() {
+            if !archived {
+                if !deleted {
+                    return Some(name);
+                }
+                continue;
+            }
+            // Listings are ordered by name. A live incarnation takes precedence
+            // over every archived incarnation of the same name.
+            let mut all_deleted = deleted;
+            while let Some((_, deleted)) = rows.next_if(|(next, _)| *next == name) {
+                all_deleted &= deleted;
+            }
+            if all_deleted {
+                return Some(name);
+            }
+        }
+        None
+    })
+}
+
+fn entry(name: String, originproject: Option<ProjectName>) -> DirectoryItem {
+    DirectoryItem::Entry(DirectoryEntry {
+        name: Some(name),
+        originproject,
+        ..DirectoryEntry::default()
+    })
+}
+
+fn directory(items: Vec<DirectoryItem>, counted: bool) -> Result<Response, ApiError> {
+    let count = counted
+        .then(|| u32::try_from(items.len()))
+        .transpose()
+        .map_err(ApiError::internal)?;
+    xml(&Directory {
+        items,
+        count,
+        ..Directory::default()
+    })
+}
+
+#[derive(Deserialize)]
+struct ConfigRead {
+    rev: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ConfigWrite {
+    comment: Option<String>,
+}
+
+async fn get_config(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    path: Result<Path<ProjectName>, PathRejection>,
+    query: Result<Query<ConfigRead>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let project = project_name(path)?;
+    state
+        .authz
+        .project(&subject, &project)
+        .await
+        .map_err(config_visibility)?;
+    let query = query_params(query)?;
+    let revision = match query.rev.as_deref() {
+        None | Some("latest" | "build") => None,
+        Some(value) if value.bytes().all(|byte| byte.is_ascii_digit()) => Some(Rev::new(
+            value
+                .parse()
+                .map_err(|_| invalid("Invalid config revision"))?,
+        )),
+        Some(_) => return Err(invalid("Invalid config revision")),
+    };
+    let content = state
+        .sources
+        .project_config(&project, revision)
+        .await
+        .map_err(config_error)?
+        .map(|revision| revision.content)
+        .unwrap_or_default();
+    Ok(([(header::CONTENT_TYPE, "text/plain")], content).into_response())
+}
+
+async fn put_config(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    Extension(actor): Extension<Principal>,
+    path: Result<Path<ProjectName>, PathRejection>,
+    query: Result<Query<ConfigWrite>, QueryRejection>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let project = project_name(path)?;
+    let scope = state
+        .authz
+        .project(&subject, &project)
+        .await
+        .map_err(config_visibility)?;
+    let authorized = match scope.modify(LockMode::Enforce) {
+        Ok(target) => target,
+        Err(denial) => {
+            return Ok(denial.operation_response(
+                "update_project_not_authorized",
+                "No permission to update this project's configuration",
+            ));
+        }
+    };
+    let query = query_params(query)?;
+    let Principal::User { login, .. } = actor else {
+        return Err(Denial::Forbidden.into());
+    };
+    let body = read_body(&state, request).await?;
+    let content = str::from_utf8(&body)
+        .ok()
+        .filter(|content| !content.contains('\0'))
+        .ok_or_else(|| invalid("Invalid project configuration text"))?;
+    state
+        .sources
+        .put_project_config(
+            &authorized.target().name,
+            NewProjectConfig {
+                content,
+                user_login: &login,
+                comment: query.comment.as_deref(),
+                request_id: None,
+            },
+        )
+        .await
+        .map_err(config_error)?;
+    Ok(ok())
+}
+
+fn config_visibility(denial: Denial) -> ApiError {
+    if matches!(denial, Denial::UnknownProject(_)) {
+        ApiError::missing()
+    } else {
+        denial.into()
+    }
+}
+
+fn config_error(error: SourceServiceError) -> ApiError {
+    if error.kind == SourceErrorKind::NotFound {
+        ApiError::missing()
+    } else {
+        error.into()
+    }
+}
+
+async fn delete_project(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    path: Result<Path<ProjectName>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let project = project_name(path)?;
+    let scope = state.authz.project(&subject, &project).await?;
+    let authorized = match scope.modify(LockMode::Enforce) {
+        Ok(target) => target,
+        Err(denial) => {
+            return Ok(denial.operation_response(
+                "delete_project_no_permission",
+                "No permission to delete this project",
+            ));
+        }
+    };
+    state
+        .sources
+        .delete_project(&authorized.target().name)
+        .await?;
+    state.authz.invalidate().await;
+    Ok(ok())
+}
+
+async fn delete_package(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    path: Result<Path<(ProjectName, PackageName)>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let (project, package) = package_names(path)?;
+    remove_package(&state, &subject, &project, &package).await
+}
+
+async fn remove_package(
+    state: &AppState,
+    subject: &Subject,
+    project: &ProjectName,
+    package: &PackageName,
+) -> Result<Response, ApiError> {
+    if package.as_str() == "_project" {
+        state.authz.project(subject, project).await?;
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "delete_package_no_permission",
+            "The _project package cannot be deleted",
+        ));
+    }
+    let scope = state.authz.package(subject, project, package).await?;
+    let authorized = match scope.modify(LockMode::Enforce) {
+        Ok(target) => target,
+        Err(denial) => {
+            return Ok(denial.operation_response(
+                "delete_package_no_permission",
+                "No permission to delete this package",
+            ));
+        }
+    };
+    let target = authorized.target();
+    state
+        .sources
+        .delete_package(&target.project, &target.package)
+        .await?;
+    state.authz.invalidate().await;
+    Ok(ok())
+}
+
+#[derive(Deserialize)]
+struct CommandQuery {
+    cmd: Option<String>,
+    package: Option<String>,
+    comment: Option<String>,
+    time: Option<String>,
+}
+
+async fn project_command(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    Extension(actor): Extension<Principal>,
+    path: Result<Path<ProjectName>, PathRejection>,
+    query: Result<Query<CommandQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let project = project_name(path)?;
+    let query = query_params(query)?;
+    let command = required(query.cmd.as_deref(), "cmd")?;
+    match command {
+        "undelete" => restore_project(&state, &subject, &project, &query).await,
+        "deletepac" => {
+            let package = required(query.package.as_deref(), "package")?
+                .parse()
+                .map_err(|_| invalid("Invalid package name"))?;
+            remove_package(&state, &subject, &project, &package).await
+        }
+        "lock" => command_lock(&state, &actor, &project, None, &query, LockAction::Lock).await,
+        "unlock" => command_lock(&state, &actor, &project, None, &query, LockAction::Unlock).await,
+        "showlinked"
+        | "remove_flag"
+        | "set_flag"
+        | "createpatchinfo"
+        | "createkey"
+        | "extendkey"
+        | "copy"
+        | "createmaintenanceincident"
+        | "release"
+        | "addchannels"
+        | "modifychannels"
+        | "move"
+        | "freezelink" => Err(unsupported(command)),
+        _ => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "illegal_request",
+            "Unknown project command",
+        )),
+    }
+}
+
+async fn restore_project(
+    state: &AppState,
+    subject: &Subject,
+    project: &ProjectName,
+    query: &CommandQuery,
+) -> Result<Response, ApiError> {
+    let authorized = match state.authz.create_project(subject, project).await {
+        Ok(target) => target,
+        Err(denial) => {
+            return Ok(denial.operation_response(
+                "cmd_execution_no_permission",
+                "No permission to restore this project",
+            ));
+        }
+    };
+    if query.time.is_some() {
+        return Err(unsupported("time"));
+    }
+    let name = &authorized.target().name;
+    match state.authz.project(subject, name).await {
+        Ok(_) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "project_exists",
+                "The project already exists",
+            ));
+        }
+        Err(Denial::UnknownProject(_)) => {}
+        Err(denial) => return Err(denial.into()),
+    }
+    if let Err(error) = state.sources.undelete_project(name).await {
+        if error.code == "project_exists" {
+            // A live incarnation may conflict with a restore without being visible.
+            state.authz.project(subject, name).await?;
+        }
+        return Err(error.into());
+    }
+    state.authz.invalidate().await;
+    Ok(ok())
+}
+
+async fn package_command(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    Extension(actor): Extension<Principal>,
+    path: Result<Path<(ProjectName, PackageName)>, PathRejection>,
+    query: Result<Query<CommandQuery>, QueryRejection>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let (project, package) = package_names(path)?;
+    let query = query_params(query)?;
+    let command = query.cmd.as_deref().ok_or_else(ApiError::missing)?;
+    let file_command = match command {
+        "commit" => Some(PackageWriteCommand::Commit),
+        "commitfilelist" => Some(PackageWriteCommand::CommitFileList),
+        "deleteuploadrev" => Some(PackageWriteCommand::DeleteUploadRev),
+        _ => None,
+    };
+    if let Some(command) = file_command {
+        let scope = state.authz.package(&subject, &project, &package).await?;
+        let authorized = match scope.modify(LockMode::Enforce) {
+            Ok(target) => target,
+            Err(denial) => {
+                return Ok(denial.operation_response(
+                    "update_package_not_authorized",
+                    "No permission to update this package",
+                ));
+            }
+        };
+        let target = authorized.target();
+        let (uri, body) = if matches!(command, PackageWriteCommand::CommitFileList) {
+            let uri = request.uri().clone();
+            (uri, read_body(&state, request).await?)
+        } else {
+            (request.into_parts().0.uri, Bytes::new())
+        };
+        return files::package_command(&state, &actor, &subject, target, command, &uri, &body)
+            .await;
+    }
+    match command {
+        "undelete" => restore_package(&state, &subject, &project, &package, &query).await,
+        "deletepac" => remove_package(&state, &subject, &project, &package).await,
+        "lock" => {
+            command_lock(
+                &state,
+                &actor,
+                &project,
+                Some(&package),
+                &query,
+                LockAction::Lock,
+            )
+            .await
+        }
+        "unlock" => {
+            command_lock(
+                &state,
+                &actor,
+                &project,
+                Some(&package),
+                &query,
+                LockAction::Unlock,
+            )
+            .await
+        }
+        "getprojectservices" => {
+            if package.as_str() == "_project" {
+                state.authz.project(&subject, &project).await?;
+            } else {
+                state.authz.package(&subject, &project, &package).await?;
+            }
+            xml(&Services {})
+        }
+        "updatepatchinfo"
+        | "importchannel"
+        | "addchannels"
+        | "addcontainers"
+        | "enablechannel"
+        | "showlinked"
+        | "collectbuildenv"
+        | "instantiate"
+        | "createSpecFileTemplate"
+        | "rebuild"
+        | "diff"
+        | "linkdiff"
+        | "servicediff"
+        | "copy"
+        | "release"
+        | "waitservice"
+        | "mergeservice"
+        | "runservice"
+        | "linktobranch"
+        | "branch"
+        | "fork"
+        | "set_flag"
+        | "remove_flag" => Err(unsupported(command)),
+        _ => Err(ApiError::missing()),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename = "services")]
+struct Services {}
+
+async fn restore_package(
+    state: &AppState,
+    subject: &Subject,
+    project: &ProjectName,
+    package: &PackageName,
+    query: &CommandQuery,
+) -> Result<Response, ApiError> {
+    let scope = state.authz.project(subject, project).await?;
+    let authorized = match scope.create_package(package) {
+        Ok(target) => target,
+        Err(denial) => {
+            return Ok(denial.operation_response(
+                "create_package_not_authorized",
+                "No permission to restore this package",
+            ));
+        }
+    };
+    if query.time.is_some() {
+        return Err(unsupported("time"));
+    }
+    let target = authorized.target();
+    match state
+        .authz
+        .package(subject, &target.project, &target.package)
+        .await
+    {
+        Ok(_) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "package_exists",
+                "The package already exists",
+            ));
+        }
+        Err(Denial::UnknownPackage(_)) => {}
+        Err(denial) => return Err(denial.into()),
+    }
+    state
+        .sources
+        .undelete_package(&target.project, &target.package)
+        .await?;
+    state.authz.invalidate().await;
+    Ok(ok())
+}
+
+async fn command_lock(
+    state: &AppState,
+    actor: &Principal,
+    project: &ProjectName,
+    package: Option<&PackageName>,
+    query: &CommandQuery,
+    action: LockAction,
+) -> Result<Response, ApiError> {
+    let comment = query.comment.as_deref();
+    let comment = match action {
+        LockAction::Lock => comment,
+        LockAction::Unlock => Some(required(comment, "comment")?),
+    };
+    meta::set_lock(state, actor, project, package, action, comment).await
+}
+
+fn project_name(path: Result<Path<ProjectName>, PathRejection>) -> Result<ProjectName, ApiError> {
+    path.map(|Path(project)| project)
+        .map_err(|_| invalid("Invalid project name"))
+}
+
+fn package_names(
+    path: Result<Path<(ProjectName, PackageName)>, PathRejection>,
+) -> Result<(ProjectName, PackageName), ApiError> {
+    path.map(|Path(names)| names)
+        .map_err(|_| invalid("Invalid project or package name"))
+}
+
+fn query_params<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, ApiError> {
+    query
+        .map(|Query(query)| query)
+        .map_err(|_| invalid("Invalid query parameters"))
+}
+
+fn flag(value: Option<&str>, name: &str) -> Result<Option<bool>, ApiError> {
+    match value {
+        None => Ok(None),
+        Some("0") => Ok(Some(false)),
+        Some("1") => Ok(Some(true)),
+        Some(_) => Err(invalid(&format!("{name} must be 0 or 1"))),
+    }
+}
+
+fn required<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str, ApiError> {
+    value
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "missing_parameter",
+                format!("Missing parameter: {name}"),
+            )
+        })
+}
+
+async fn read_body(state: &AppState, request: Request) -> Result<Bytes, ApiError> {
+    Bytes::from_request(request, state).await.map_err(|error| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::body_too_large()
+        } else {
+            invalid("Could not read request body")
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible_names;
+
+    #[test]
+    fn archived_listing_collapses_incarnations_and_omits_recreated_names() {
+        let rows = [
+            ("archived", true),
+            ("archived", true),
+            ("live", false),
+            ("recreated", true),
+            ("recreated", false),
+            ("recreated", true),
+        ];
+        assert_eq!(
+            visible_names(rows.into_iter(), true).collect::<Vec<_>>(),
+            ["archived"]
+        );
+        assert_eq!(
+            visible_names(rows.into_iter(), false).collect::<Vec<_>>(),
+            ["live", "recreated"]
+        );
+    }
+}

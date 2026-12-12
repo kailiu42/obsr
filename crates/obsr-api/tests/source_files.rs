@@ -1,0 +1,748 @@
+#[path = "support/source.rs"]
+pub mod support;
+
+use std::fmt::Write;
+
+use axum::{
+    body::{Body, Bytes},
+    http::{Method, Request, StatusCode, header},
+};
+use futures_util::stream;
+use obsr_model::xml::{
+    self, Directory, RevisionList,
+    directory::{DirectoryEntry, DirectoryItem, DirectorySource, LinkInfo},
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse, XML_BODY_LIMIT};
+
+const PACKAGE: &str = "/source/home:alice/simple";
+const FILE: &str = "/source/home:alice/simple/foo";
+const HISTORY: &str = "/source/home:alice/simple/_history";
+const METADATA: &str = "/source/home:alice/simple/_meta";
+const NEGOTIATE: &str =
+    "/source/home:alice/simple?cmd=commitfilelist&withvalidate=1&user=bob&comment=osc%20ci";
+const COMMIT_FILELIST: &str =
+    "/source/home:alice/simple?cmd=commitfilelist&user=bob&comment=osc%20ci";
+const EMPTY_TREE: &str = "d41d8cd98f00b204e9800998ecf8427e";
+
+const GOLDEN: &str =
+    include_str!("../../obsr-osc-core/tests/data/store/upstream/deletefile/_files");
+const FILES: [(&str, &[u8]); 3] = [
+    (
+        "foo",
+        include_bytes!("../../obsr-osc-core/tests/data/store/upstream/deletefile/foo"),
+    ),
+    (
+        "merge",
+        include_bytes!("../../obsr-osc-core/tests/data/store/upstream/deletefile/merge"),
+    ),
+    (
+        "nochange",
+        include_bytes!("../../obsr-osc-core/tests/data/store/upstream/deletefile/nochange"),
+    ),
+];
+
+async fn fixture() -> SourceApi {
+    let api = SourceApi::start().await;
+    for (path, body) in [
+        (
+            "/source/home:alice/_meta",
+            "<project><title>Sources</title><description/></project>",
+        ),
+        (METADATA, "<package><title>Fixture</title></package>"),
+    ] {
+        api.call(Method::PUT, path, Some(ALICE), body)
+            .await
+            .assert_ok();
+    }
+    api
+}
+
+fn parse_directory(response: &TestResponse) -> Directory {
+    xml::from_str(response.text()).expect("OBS source directory")
+}
+
+fn directory(response: &TestResponse) -> Directory {
+    response.assert_xml(StatusCode::OK, "directory.xsd");
+    parse_directory(response)
+}
+
+fn entries(directory: &Directory) -> impl Iterator<Item = &DirectoryEntry> {
+    directory.items.iter().filter_map(|item| match item {
+        DirectoryItem::Entry(entry) => Some(entry),
+        _ => None,
+    })
+}
+
+fn entry_names(directory: &Directory) -> Vec<&str> {
+    entries(directory)
+        .map(|entry| entry.name.as_deref().expect("file name"))
+        .collect()
+}
+
+fn assert_digest(directory: &Directory, digest: &str) {
+    let Some(DirectorySource::Digest(actual)) = &directory.srcmd5 else {
+        panic!("expected srcmd5 digest: {:?}", directory.srcmd5);
+    };
+    assert_eq!(actual.as_str(), digest);
+}
+
+fn history(response: &TestResponse) -> RevisionList {
+    response.assert_xml(StatusCode::OK, "revisionlist.rng");
+    xml::from_str(response.text()).expect("OBS source history")
+}
+
+#[derive(Deserialize)]
+#[serde(rename = "revision")]
+struct WriteRevision {
+    #[serde(rename = "@rev")]
+    rev: String,
+    srcmd5: String,
+}
+
+fn revision(response: &TestResponse, rev: &str) -> WriteRevision {
+    // The history RNG does not accept a standalone revision document.
+    response.assert_wire_xml(StatusCode::OK);
+    assert!(
+        response.text().starts_with("<revision "),
+        "{}",
+        response.text()
+    );
+    let parsed: WriteRevision = xml::from_str(response.text()).expect("OBS write revision");
+    assert_eq!(parsed.rev, rev);
+    parsed
+}
+
+fn missing(response: &TestResponse) -> Directory {
+    // directory@error is emitted by OBS but absent from directory.xsd.
+    response.assert_wire_xml(StatusCode::OK);
+    assert!(
+        response.text().starts_with("<directory "),
+        "{}",
+        response.text()
+    );
+    let directory = parse_directory(response);
+    assert_eq!(directory.error.as_deref(), Some("missing"));
+    assert_eq!(entries(&directory).count(), directory.items.len());
+    directory
+}
+
+#[tokio::test]
+async fn osc_checkout_add_commit_negotiates_missing_and_matches_upstream_srcmd5() {
+    let api = fixture().await;
+    let golden: Directory = xml::from_str(GOLDEN).expect("upstream osc _files");
+    let Some(DirectorySource::Digest(expected)) = golden.srcmd5.as_ref() else {
+        panic!("osc fixture has no srcmd5");
+    };
+    let projects = api
+        .call(Method::GET, "/source/home:alice?deleted=0", Some(ALICE), "")
+        .await;
+    assert_eq!(entry_names(&directory(&projects)), ["simple"]);
+    api.call(Method::GET, METADATA, Some(ALICE), "")
+        .await
+        .assert_xml(StatusCode::OK, "package.rng");
+    let checkout = api
+        .call(
+            Method::GET,
+            "/source/home:alice/simple?rev=latest",
+            Some(ALICE),
+            "",
+        )
+        .await;
+    let empty = directory(&checkout);
+    assert_digest(&empty, EMPTY_TREE);
+    assert!(empty.items.is_empty());
+    let services = api
+        .call(
+            Method::POST,
+            "/source/home:alice/simple?cmd=getprojectservices",
+            Some(ALICE),
+            "",
+        )
+        .await;
+    services.assert_wire_xml(StatusCode::OK);
+    assert_eq!(services.text().trim_end(), "<services/>");
+
+    // osc sends the complete desired tree, initially without the SHA256 hashes.
+    // Derive it from the unmodified upstream fixture, not the service's output.
+    let mut filelist = Directory {
+        items: entries(&golden)
+            .map(|entry| {
+                DirectoryItem::Entry(DirectoryEntry {
+                    name: entry.name.clone(),
+                    md5: entry.md5.clone(),
+                    ..DirectoryEntry::default()
+                })
+            })
+            .collect(),
+        ..Directory::default()
+    };
+    let unvalidated = Bytes::from(xml::to_string(&filelist).expect("osc filelist request"));
+    let first = api
+        .call(Method::POST, NEGOTIATE, Some(ALICE), unvalidated.clone())
+        .await;
+    let needed = missing(&first);
+    assert_eq!(entry_names(&needed), ["foo", "merge", "nochange"]);
+    for (asked, wanted) in entries(&needed).zip(entries(&filelist)) {
+        assert_eq!(asked.md5, wanted.md5, "server requested a different blob");
+        assert_eq!(asked.hash.as_deref(), Some("new"));
+    }
+    let before = api.call(Method::GET, HISTORY, Some(ALICE), "").await;
+    assert!(
+        history(&before).revisions.is_empty(),
+        "negotiation must not commit an incomplete tree"
+    );
+
+    for (item, (name, contents)) in filelist.items.iter_mut().zip(FILES) {
+        let DirectoryItem::Entry(entry) = item else {
+            panic!("filelist contains a non-entry")
+        };
+        assert_eq!(entry.name.as_deref(), Some(name));
+        let mut hash = String::with_capacity(71);
+        hash.push_str("sha256:");
+        for byte in Sha256::digest(contents) {
+            write!(hash, "{byte:02x}").expect("write digest");
+        }
+        entry.hash = Some(hash);
+    }
+    let validated = Bytes::from(xml::to_string(&filelist).expect("osc filelist with hashes"));
+    let mut response = api
+        .call(
+            Method::POST,
+            COMMIT_FILELIST,
+            Some(ALICE),
+            validated.clone(),
+        )
+        .await;
+    // Keep some blobs outstanding on the first two retries to exercise all
+    // three rounds supported by osc and ensure each reply names only missing files.
+    for (index, (name, contents)) in FILES.into_iter().enumerate() {
+        let needed = missing(&response);
+        assert_eq!(
+            entry_names(&needed),
+            FILES[index..]
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>()
+        );
+        let upload = api
+            .call(
+                Method::PUT,
+                &format!("{PACKAGE}/{name}?rev=repository"),
+                Some(ALICE),
+                contents,
+            )
+            .await;
+        assert_eq!(revision(&upload, "repository").srcmd5, EMPTY_TREE);
+        if index == 0 {
+            let request = api
+                .call(Method::POST, NEGOTIATE, Some(ALICE), unvalidated.clone())
+                .await;
+            let needed = missing(&request);
+            assert_eq!(
+                entries(&needed)
+                    .map(|entry| entry.hash.as_deref())
+                    .collect::<Vec<_>>(),
+                [Some("missing"), Some("new"), Some("new")]
+            );
+        }
+        let still_empty = api
+            .call(
+                Method::GET,
+                "/source/home:alice/simple?rev=latest",
+                Some(ALICE),
+                "",
+            )
+            .await;
+        assert_digest(&directory(&still_empty), EMPTY_TREE);
+        response = api
+            .call(
+                Method::POST,
+                COMMIT_FILELIST,
+                Some(ALICE),
+                validated.clone(),
+            )
+            .await;
+    }
+    let committed = directory(&response);
+    assert_digest(&committed, expected.as_str());
+    let listed = api
+        .call(
+            Method::GET,
+            "/source/home:alice/simple?rev=latest",
+            Some(BOB),
+            "",
+        )
+        .await;
+    let listed = directory(&listed);
+    assert_digest(&listed, expected.as_str());
+    assert_eq!(entry_names(&listed), ["foo", "merge", "nochange"]);
+    for (entry, (name, contents)) in entries(&listed).zip(FILES) {
+        let expected_md5 = entry.md5.as_ref().expect("file checksum");
+        let url = format!("{PACKAGE}/{name}?rev={expected}");
+        let download = api.call(Method::GET, &url, Some(BOB), "").await;
+        download.assert_status(StatusCode::OK);
+        assert_eq!(download.body.as_ref(), contents, "{name}");
+        assert_eq!(
+            download.headers[header::CONTENT_LENGTH]
+                .to_str()
+                .expect("size"),
+            contents.len().to_string()
+        );
+        assert_eq!(
+            download.headers[header::ETAG].to_str().expect("ETag"),
+            format!("\"{expected_md5}\"")
+        );
+    }
+    let log = api.call(Method::GET, HISTORY, Some(ALICE), "").await;
+    let history = history(&log).revisions;
+    let [commit] = history.as_slice() else {
+        panic!("unexpected source history: {history:?}")
+    };
+    assert_eq!(commit.srcmd5.as_str(), expected.as_str());
+    assert_eq!(commit.user.as_str(), "alice");
+    assert_eq!(commit.comment.as_deref(), Some("osc ci"));
+    api.close().await;
+}
+
+#[tokio::test]
+async fn streamed_upload_staging_and_ranges_preserve_files_and_revisions() {
+    let api = fixture().await;
+    // The payload exceeds the instance's XML limit and is sent as multiple frames.
+    let chunk_len = XML_BODY_LIMIT / 2 + 1;
+    let chunks = [
+        Ok::<_, std::io::Error>(Bytes::from(vec![b'a'; chunk_len])),
+        Ok(Bytes::from(vec![b'z'; chunk_len])),
+    ];
+    let put = api
+        .call(
+            Method::PUT,
+            FILE,
+            Some(ALICE),
+            Body::from_stream(stream::iter(chunks)),
+        )
+        .await;
+    let head = revision(&put, "1");
+    let initial = api.call(Method::GET, FILE, Some(ALICE), "").await;
+    initial.assert_status(StatusCode::OK);
+    let content_len = chunk_len * 2;
+    assert_eq!(initial.body.len(), content_len);
+    assert!(initial.body[..chunk_len].iter().all(|byte| *byte == b'a'));
+    assert!(initial.body[chunk_len..].iter().all(|byte| *byte == b'z'));
+
+    let overlap = format!("bytes={}-{}", chunk_len - 2, chunk_len + 1);
+    let partial = ranged(&api, &overlap).await;
+    partial.assert_status(StatusCode::PARTIAL_CONTENT);
+    assert_eq!(partial.body.as_ref(), b"aazz");
+    assert_eq!(partial.headers[header::CONTENT_LENGTH], "4");
+    assert_eq!(partial.headers[header::ETAG], initial.headers[header::ETAG]);
+    assert_eq!(
+        partial.headers[header::CONTENT_RANGE]
+            .to_str()
+            .expect("content range"),
+        format!("bytes {}-{}/{content_len}", chunk_len - 2, chunk_len + 1)
+    );
+    assert_eq!(partial.headers[header::ACCEPT_RANGES], "bytes");
+
+    let suffix = ranged(&api, "bytes=-3").await;
+    suffix.assert_status(StatusCode::PARTIAL_CONTENT);
+    assert_eq!(suffix.body.as_ref(), b"zzz");
+    let past_end = ranged(&api, &format!("bytes={content_len}-")).await;
+    past_end.assert_error(StatusCode::RANGE_NOT_SATISFIABLE, "range_not_satisfiable");
+    assert_eq!(
+        past_end.headers[header::CONTENT_RANGE]
+            .to_str()
+            .expect("unsatisfied size"),
+        format!("bytes */{content_len}")
+    );
+    let unknown_range = ranged(&api, "bytes=none").await;
+    unknown_range.assert_status(StatusCode::OK);
+    assert_eq!(unknown_range.body, initial.body);
+
+    let staged = api
+        .call(
+            Method::PUT,
+            "/source/home:alice/simple/foo?rev=upload",
+            Some(ALICE),
+            "discard me",
+        )
+        .await;
+    let staged = revision(&staged, "upload");
+    assert_ne!(staged.srcmd5, head.srcmd5);
+    let latest = api
+        .call(
+            Method::GET,
+            "/source/home:alice/simple/foo?rev=latest",
+            Some(ALICE),
+            "",
+        )
+        .await;
+    latest.assert_status(StatusCode::OK);
+    assert_eq!(latest.body, initial.body);
+    let upload = api
+        .call(
+            Method::GET,
+            "/source/home:alice/simple/foo?rev=upload",
+            Some(ALICE),
+            "",
+        )
+        .await;
+    upload.assert_status(StatusCode::OK);
+    assert_eq!(upload.text(), "discard me");
+    api.call(
+        Method::POST,
+        "/source/home:alice/simple?cmd=deleteuploadrev",
+        Some(ALICE),
+        "",
+    )
+    .await
+    .assert_ok();
+    let after_discard = api.call(Method::GET, FILE, Some(ALICE), "").await;
+    after_discard.assert_status(StatusCode::OK);
+    assert_eq!(after_discard.body, initial.body);
+
+    let staged = api
+        .call(
+            Method::PUT,
+            "/source/home:alice/simple/foo?rev=upload",
+            Some(ALICE),
+            "publish me",
+        )
+        .await;
+    let staged = revision(&staged, "upload");
+    let published = api
+        .call(
+            Method::POST,
+            "/source/home:alice/simple?cmd=commit&comment=staged&user=bob",
+            Some(ALICE),
+            "",
+        )
+        .await;
+    assert_eq!(revision(&published, "2").srcmd5, staged.srcmd5);
+    let latest = api
+        .call(
+            Method::GET,
+            "/source/home:alice/simple/foo?rev=latest",
+            Some(ALICE),
+            "",
+        )
+        .await;
+    latest.assert_status(StatusCode::OK);
+    assert_eq!(latest.text(), "publish me");
+    let tail = api
+        .call(
+            Method::GET,
+            "/source/home:alice/simple/_history?limit=1",
+            Some(BOB),
+            "",
+        )
+        .await;
+    let revisions = history(&tail).revisions;
+    let [last] = revisions.as_slice() else {
+        panic!("unexpected source history: {revisions:?}")
+    };
+    assert_eq!(last.rev.get(), 2);
+    assert_eq!(last.user.as_str(), "alice");
+    assert_eq!(last.comment.as_deref(), Some("staged"));
+
+    api.call(Method::DELETE, FILE, Some(ALICE), "")
+        .await
+        .assert_ok();
+    api.call(Method::GET, FILE, Some(BOB), "")
+        .await
+        .assert_error(StatusCode::NOT_FOUND, "unknown_file");
+    let empty = api
+        .call(
+            Method::GET,
+            "/source/home:alice/simple?rev=latest",
+            Some(ALICE),
+            "",
+        )
+        .await;
+    assert_digest(&directory(&empty), EMPTY_TREE);
+    let original = api
+        .call(
+            Method::GET,
+            "/source/home:alice/simple/foo?rev=1",
+            Some(BOB),
+            "",
+        )
+        .await;
+    original.assert_status(StatusCode::OK);
+    assert_eq!(original.body, initial.body);
+    api.close().await;
+}
+
+async fn ranged(api: &SourceApi, range: &str) -> TestResponse {
+    api.send(
+        Request::get(FILE)
+            .header(header::AUTHORIZATION, format!("Bearer {ALICE}"))
+            .header(header::RANGE, range)
+            .body(Body::empty())
+            .expect("authenticated range request"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn file_writes_validate_permissions_options_and_xml_without_creating_revisions() {
+    let api = fixture().await;
+    for (method, uri, body, code) in [
+        (Method::PUT, FILE, "hello", "put_file_no_permission"),
+        (Method::DELETE, FILE, "", "delete_file_no_permission"),
+        (
+            Method::POST,
+            COMMIT_FILELIST,
+            "<directory/>",
+            "update_package_not_authorized",
+        ),
+        (
+            Method::POST,
+            "/source/home:alice/simple?cmd=commit",
+            "",
+            "update_package_not_authorized",
+        ),
+        (
+            Method::POST,
+            "/source/home:alice/simple?cmd=deleteuploadrev",
+            "",
+            "update_package_not_authorized",
+        ),
+    ] {
+        api.call(method, uri, Some(BOB), body)
+            .await
+            .assert_error(StatusCode::FORBIDDEN, code);
+    }
+    for (method, uri, code) in [
+        (Method::GET, FILE, "unknown_file"),
+        (Method::DELETE, FILE, "unknown_file"),
+        (
+            Method::PUT,
+            "/source/home:alice/missing/foo",
+            "unknown_package",
+        ),
+        (
+            Method::GET,
+            "/source/home:alice/missing/_history",
+            "unknown_package",
+        ),
+        (
+            Method::POST,
+            "/source/home:alice/missing?cmd=commit",
+            "unknown_package",
+        ),
+    ] {
+        api.call(method, uri, Some(ALICE), "")
+            .await
+            .assert_error(StatusCode::NOT_FOUND, code);
+    }
+    for (method, uri, body, code) in [
+        (
+            Method::PUT,
+            "/source/home:alice/simple/.hidden",
+            "",
+            "invalid_file_name_error",
+        ),
+        (
+            Method::PUT,
+            "/source/home:alice/simple/_attribute",
+            "",
+            "unsupported",
+        ),
+        (
+            Method::PUT,
+            "/source/home:alice/simple/foo?rev=1",
+            "old revision",
+            "invalid_parameter",
+        ),
+        (
+            Method::PUT,
+            "/source/home:alice/simple/_link",
+            "<link>",
+            "validation_failed",
+        ),
+        (
+            Method::PUT,
+            "/source/home:alice/simple/_constraints",
+            "<invalid/>",
+            "validation_failed",
+        ),
+        (
+            Method::POST,
+            COMMIT_FILELIST,
+            "<directory><entry name=\"foo\"/></directory>",
+            "validation_failed",
+        ),
+        (
+            Method::GET,
+            "/source/home:alice/simple?expand=yes",
+            "",
+            "invalid_parameter",
+        ),
+        (
+            Method::POST,
+            "/source/home:alice/simple?cmd=commitfilelist&withvalidate=2",
+            "<directory/>",
+            "invalid_parameter",
+        ),
+        (
+            Method::GET,
+            "/source/home:alice/simple/foo?time=2",
+            "",
+            "unsupported",
+        ),
+        (
+            Method::GET,
+            "/source/home:alice/simple/foo?lastworking=1",
+            "",
+            "unsupported",
+        ),
+        (
+            Method::GET,
+            "/source/home:alice/simple/foo?emptylink=1",
+            "",
+            "unsupported",
+        ),
+        (
+            Method::PUT,
+            "/source/home:alice/simple/foo?repairlink=1",
+            "content",
+            "unsupported",
+        ),
+        (
+            Method::POST,
+            "/source/home:alice/simple?cmd=commitfilelist&keeplink=1",
+            "<directory/>",
+            "unsupported",
+        ),
+    ] {
+        api.call(method, uri, Some(ALICE), body)
+            .await
+            .assert_error(StatusCode::BAD_REQUEST, code);
+    }
+    let untouched = api.call(Method::GET, HISTORY, Some(ALICE), "").await;
+    assert!(history(&untouched).revisions.is_empty());
+
+    let inputs = "<constraints><hostlabel exclude=\"false\">fast</hostlabel>\
+        <hardware><jobs>4</jobs></hardware></constraints>";
+    let path = "/source/home:alice/simple/_constraints";
+    let put = api.call(Method::PUT, path, Some(ALICE), inputs).await;
+    revision(&put, "1");
+    let stored = api.call(Method::GET, path, Some(BOB), "").await;
+    stored.assert_status(StatusCode::OK);
+    support::xml::validate(&stored.body, "constraints.rng");
+    assert_eq!(stored.text(), inputs);
+    api.close().await;
+}
+
+fn link_info(directory: &Directory) -> &LinkInfo {
+    let Some(DirectoryItem::LinkInfo(info)) = directory.items.last() else {
+        panic!("expected linkinfo after entries: {directory:?}");
+    };
+    info
+}
+
+#[tokio::test]
+async fn expanded_link_can_be_downloaded_by_digest_but_not_through_source_protection() {
+    let api = fixture().await;
+    let link_meta = "/source/home:alice/linked/_meta";
+    let link_file = "/source/home:alice/linked/_link";
+    let link_package = "/source/home:alice/linked";
+    let linked_source = "/source/home:alice/linked/foo?expand=1&rev=latest";
+    api.call(Method::PUT, link_meta, Some(ALICE), "<package/>")
+        .await
+        .assert_ok();
+    let put = api
+        .call(Method::PUT, FILE, Some(ALICE), "base content")
+        .await;
+    let base = revision(&put, "1");
+    let input = r#"<link package="simple"/>"#;
+    let put = api.call(Method::PUT, link_file, Some(ALICE), input).await;
+    let local = revision(&put, "1");
+    let get = api.call(Method::GET, link_file, Some(BOB), "").await;
+    get.assert_status(StatusCode::OK);
+    support::xml::validate(&get.body, "link.rng");
+    assert_eq!(get.text(), input);
+
+    let unexpanded = api.call(Method::GET, link_package, Some(BOB), "").await;
+    let unexpanded = directory(&unexpanded);
+    assert_digest(&unexpanded, &local.srcmd5);
+    assert_eq!(entry_names(&unexpanded), ["_link"]);
+    let info = link_info(&unexpanded);
+    assert_eq!(
+        info.package.as_ref().map(|name| name.as_str()),
+        Some("simple")
+    );
+    let xsrcmd5 = info.xsrcmd5.as_ref().expect("computed expansion");
+
+    let expanded = api
+        .call(
+            Method::GET,
+            "/source/home:alice/linked?expand=1&rev=latest",
+            Some(BOB),
+            "",
+        )
+        .await;
+    let expanded = directory(&expanded);
+    assert_digest(&expanded, xsrcmd5.as_str());
+    assert_eq!(entry_names(&expanded), ["foo"]);
+    assert_eq!(
+        link_info(&expanded)
+            .lsrcmd5
+            .as_ref()
+            .map(|digest| digest.as_str()),
+        Some(local.srcmd5.as_str())
+    );
+    assert_eq!(
+        link_info(&expanded).srcmd5,
+        Some(DirectorySource::Digest(
+            base.srcmd5.parse().expect("base digest")
+        ))
+    );
+
+    let pinned = format!("/source/home:alice/linked/foo?rev={xsrcmd5}");
+    let initial = api.call(Method::GET, &pinned, Some(BOB), "").await;
+    initial.assert_status(StatusCode::OK);
+    assert_eq!(initial.text(), "base content");
+    let update = api
+        .call(Method::PUT, FILE, Some(ALICE), "new target content")
+        .await;
+    revision(&update, "2");
+    let latest = api.call(Method::GET, linked_source, Some(BOB), "").await;
+    latest.assert_status(StatusCode::OK);
+    assert_eq!(latest.text(), "new target content");
+    let old = api.call(Method::GET, &pinned, Some(BOB), "").await;
+    old.assert_status(StatusCode::OK);
+    assert_eq!(old.body, initial.body);
+
+    let protect = "<package><sourceaccess><disable/></sourceaccess></package>";
+    api.call(Method::PUT, METADATA, Some(ALICE), protect)
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "update_project_not_authorized");
+    api.call(Method::PUT, METADATA, Some(ADMIN), protect)
+        .await
+        .assert_ok();
+    for path in [PACKAGE, HISTORY, FILE, linked_source, &pinned] {
+        api.call(Method::GET, path, Some(BOB), "")
+            .await
+            .assert_error(StatusCode::FORBIDDEN, "source_access_no_permission");
+    }
+    api.call(Method::GET, METADATA, Some(BOB), "")
+        .await
+        .assert_xml(StatusCode::OK, "package.rng");
+    let services = api
+        .call(
+            Method::POST,
+            "/source/home:alice/simple?cmd=getprojectservices",
+            Some(BOB),
+            "",
+        )
+        .await;
+    services.assert_wire_xml(StatusCode::OK);
+    assert_eq!(services.text().trim_end(), "<services/>");
+    let allowed = api.call(Method::GET, linked_source, Some(ALICE), "").await;
+    allowed.assert_status(StatusCode::OK);
+    assert_eq!(allowed.text(), "new target content");
+    api.close().await;
+}

@@ -9,10 +9,11 @@ use axum::{
     routing::get,
 };
 use ipnet::IpNet;
+use obsr_backend::source::SourceService;
 use obsr_config::components::ApiConfig;
 use obsr_db::redis::Redis;
 use obsr_telemetry::{Health, MetricsHandle};
-use sqlx::{Connection, PgPool};
+use sqlx::{Connection, PgPool, postgres::PgPoolOptions};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceBuilder;
 use tower_http::{
@@ -37,6 +38,8 @@ pub(crate) struct AppState(Arc<StateInner>);
 
 pub(crate) struct StateInner {
     pub(crate) pool: PgPool,
+    pub(crate) sources: Arc<dyn SourceService>,
+    pub(crate) meta_locks: PgPool,
     pub(crate) bearer: Bearer,
     pub(crate) authz: Authz,
     pub(crate) ui: Option<ui::Bff>,
@@ -72,7 +75,12 @@ impl Api {
     /// # Errors
     ///
     /// Returns an error if the verifier or bearer challenge cannot be configured.
-    pub fn new(config: &ApiConfig, pool: PgPool, cache: Option<Redis>) -> anyhow::Result<Self> {
+    pub fn new(
+        config: &ApiConfig,
+        pool: PgPool,
+        cache: Option<Redis>,
+        sources: Arc<dyn SourceService>,
+    ) -> anyhow::Result<Self> {
         let resource = config.public.api_url.clone();
         let metadata_url = well_known::metadata_url(&resource);
         anyhow::ensure!(
@@ -82,8 +90,16 @@ impl Api {
         let authz = Authz::new(pool.clone(), cache);
         let bearer = Bearer::new(&config.oidc, pool.clone(), &authz, &metadata_url)?;
         let ui = ui::Bff::new(config, &bearer)?;
+        // Lock holders and waiters must not exhaust the pool needed by the
+        // independent authz and source transactions inside the critical section.
+        let meta_locks = PgPoolOptions::new()
+            .max_connections(pool.options().get_max_connections())
+            .acquire_timeout(pool.options().get_acquire_timeout())
+            .connect_lazy_with((*pool.connect_options()).clone());
         Ok(Self(AppState(Arc::new(StateInner {
             pool,
+            sources,
+            meta_locks,
             bearer,
             authz,
             ui,
@@ -104,18 +120,24 @@ impl Api {
             router = router.route(&state.metadata_path, get(well_known::get));
         }
 
+        let access = middleware::from_fn_with_state(state.clone(), api_middleware::access);
+        // Only source file PUTs stream under srcstore's object quota instead
+        // of the XML limit. They still require the same bearer and rate checks.
+        let uploads = routes::files::uploads()
+            .route_layer(access.clone())
+            // Semantic files such as _link use the buffered XML extractor.
+            // Ordinary uploads consume the request stream directly.
+            .layer(DefaultBodyLimit::max(state.max_body_size));
         router
             .fallback(|| async { ApiError::missing() })
             .method_not_allowed_fallback(routes::method_not_allowed)
-            .layer(middleware::from_fn_with_state(
-                state.clone(),
-                api_middleware::access,
-            ))
+            .layer(access)
             .nest("/ui-api", ui::router(state))
             .layer(DefaultBodyLimit::disable())
             // Rebox the limited body at the router boundary so the auth middleware
             // receives Axum's request type without buffering the request stream.
             .layer(RequestBodyLimitLayer::new(state.max_body_size))
+            .merge(uploads)
             .layer(
                 ServiceBuilder::new()
                     .layer(SetRequestIdLayer::new(REQUEST_ID, MakeRequestUuid))
@@ -232,7 +254,10 @@ mod tests {
         .expect("BFF configuration");
         let db = TestDb::start().await;
         let pool = db.db().pool();
-        let api = Api::new(&config, pool.clone(), None).expect("configured API");
+        let sources =
+            obsr_backend::source::BackendSourceService::connect(db.db().clone(), "unused")
+                .expect("source client");
+        let api = Api::new(&config, pool.clone(), None, Arc::new(sources)).expect("configured API");
         let token = BASE64_URL_SAFE_NO_PAD.encode([2; 32]);
         let cookie = format!("__Host-obsr_session={token}");
         let mut tx = pool.begin().await.expect("begin test transaction");

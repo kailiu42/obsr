@@ -13,6 +13,7 @@ mod cmd;
 mod error;
 mod middleware;
 mod routes;
+mod source;
 mod ui;
 mod xml;
 

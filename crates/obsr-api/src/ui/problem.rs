@@ -1,5 +1,7 @@
+use std::borrow::Cow;
+
 use axum::{
-    Extension, Json,
+    Json,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -13,22 +15,28 @@ struct Problem<'title> {
     kind: &'static str,
     title: &'title str,
     status: u16,
-    code: &'static str,
+    code: &'title str,
 }
 
-pub(crate) fn response(status: StatusCode, code: &'static str, title: &str) -> Response {
-    (
+pub(crate) fn response(
+    status: StatusCode,
+    code: impl Into<Cow<'static, str>>,
+    title: &str,
+) -> Response {
+    let code = code.into();
+    let mut response = (
         status,
         [(header::CONTENT_TYPE, "application/problem+json")],
-        Extension(ErrorCode(code)),
         Json(Problem {
             kind: "about:blank",
             title,
             status: status.as_u16(),
-            code,
+            code: &code,
         }),
     )
-        .into_response()
+        .into_response();
+    response.extensions_mut().insert(ErrorCode(code));
+    response
 }
 
 #[cfg(test)]

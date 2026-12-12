@@ -39,7 +39,7 @@ pub(crate) async fn log(
     let reason = response
         .extensions()
         .get::<ErrorCode>()
-        .map(|code| code.0)
+        .map(|code| code.0.as_ref())
         .or_else(|| status.canonical_reason())
         .unwrap_or("request completed");
     tracing::info!(

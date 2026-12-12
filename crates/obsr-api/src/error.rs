@@ -9,13 +9,13 @@ use obsr_model::xml::{self, ApiStatus, status::StatusItem};
 pub(crate) const ERROR_CODE: HeaderName = HeaderName::from_static("x-opensuse-errorcode");
 pub(crate) const XML_CONTENT_TYPE: &str = "application/xml; charset=utf-8";
 
-#[derive(Clone, Copy)]
-pub(crate) struct ErrorCode(pub(crate) &'static str);
+#[derive(Clone)]
+pub(crate) struct ErrorCode(pub(crate) Cow<'static, str>);
 
 #[derive(Clone, Debug)]
 pub(crate) struct ApiError {
     status: StatusCode,
-    code: &'static str,
+    code: Cow<'static, str>,
     summary: Cow<'static, str>,
     headers: HeaderMap,
 }
@@ -23,12 +23,12 @@ pub(crate) struct ApiError {
 impl ApiError {
     pub(crate) fn new(
         status: StatusCode,
-        code: &'static str,
+        code: impl Into<Cow<'static, str>>,
         summary: impl Into<Cow<'static, str>>,
     ) -> Self {
         Self {
             status,
-            code,
+            code: code.into(),
             summary: summary.into(),
             headers: HeaderMap::new(),
         }
@@ -48,8 +48,8 @@ impl ApiError {
         self
     }
 
-    pub(crate) fn code(&self) -> &'static str {
-        self.code
+    pub(crate) fn code(&self) -> &str {
+        &self.code
     }
 
     pub(crate) fn status(&self) -> StatusCode {
@@ -78,14 +78,16 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(mut self) -> Response {
         let wire = ApiStatus {
-            code: self.code.into(),
+            code: self.code.into_owned(),
             origin: None,
             items: vec![StatusItem::Summary(self.summary.into())],
         };
         let body =
             xml::to_string(&wire).expect("scalar status and summary always serialize as XML");
-        self.headers
-            .insert(ERROR_CODE, HeaderValue::from_static(self.code));
+        let Ok(code) = HeaderValue::from_str(&wire.code) else {
+            return ApiError::internal("Invalid OBS error code").into_response();
+        };
+        self.headers.insert(ERROR_CODE, code);
         self.headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static(XML_CONTENT_TYPE),
@@ -93,7 +95,7 @@ impl IntoResponse for ApiError {
         (
             self.status,
             self.headers,
-            axum::Extension(ErrorCode(self.code)),
+            axum::Extension(ErrorCode(wire.code.into())),
             body,
         )
             .into_response()

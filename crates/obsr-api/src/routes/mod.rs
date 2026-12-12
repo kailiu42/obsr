@@ -1,5 +1,8 @@
+pub(crate) mod files;
 mod group;
+mod instance;
 mod person;
+mod projects;
 
 use axum::Router;
 use axum::http::StatusCode;
@@ -11,6 +14,10 @@ use crate::error::ApiError;
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
+        .merge(instance::router())
+        .merge(projects::router())
+        .merge(files::router())
+        .merge(crate::source::meta::router())
         .route(cmd::PERSON, post(person::command))
         .route(
             "/person/{login}",

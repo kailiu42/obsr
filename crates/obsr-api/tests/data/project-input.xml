@@ -1,0 +1,22 @@
+<project name="Core">
+  <title>Core &amp; Tools</title>
+  <description>Stable source packages</description>
+  <url>https://example.test/core</url>
+  <link project="Base"/>
+  <group groupid="release_team" role="reviewer"/>
+  <group groupid="site-admins" role="maintainer"/>
+  <person userid="alice" role="maintainer"/>
+  <person userid="bob" role="bugowner"/>
+  <useforbuild><disable/></useforbuild>
+  <debuginfo><enable/></debuginfo>
+  <build><disable/></build>
+  <repository name="alpha">
+    <arch>x86_64</arch>
+  </repository>
+  <repository name="zeta">
+    <hostsystem project="Base" repository="backup"/>
+    <path project="Base" repository="standard"/>
+    <path project="Base" repository="backup"/>
+    <arch>x86_64</arch>
+  </repository>
+</project>
