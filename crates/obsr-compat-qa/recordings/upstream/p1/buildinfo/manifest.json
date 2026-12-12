@@ -9,7 +9,7 @@
       "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
       "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
       "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
-      "frontend": "sha256:49c4494a3e49c2cc08f0c1903da81a7cae27ed706848af02b06a363f2a3687d2",
+      "frontend": "sha256:fc4e216ae09fb79f0c4153db9c4598d482050d66bcbb3b780af302914a282e53",
       "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
     }
   },
@@ -32,8 +32,34 @@
       "status": 200,
       "media_type": "text/xml",
       "headers": {},
-      "md5": "a4f061deccd0410df031663b5ec499bb",
+      "md5": "7883a74861e58a2406e9fc9a366d25c3",
       "size": 609,
+      "retained": true
+    },
+    {
+      "name": "repository-binary-download",
+      "method": "GET",
+      "path": "/build/home:alice:compat-base/standard/x86_64/_repository/compat-alt-b-1-1.noarch.rpm",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/x-rpm",
+      "headers": {},
+      "md5": "f76894d168ae5dd5ec79355c75d0ca41",
+      "size": 6295,
+      "retained": true
+    },
+    {
+      "name": "repository-binary-short-name",
+      "method": "GET",
+      "path": "/build/home:alice:compat-base/standard/x86_64/_repository/compat-alt-b.rpm",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 404,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "897979fda08c01fa8c4e7b71789163a7",
+      "size": 144,
       "retained": true
     },
     {
