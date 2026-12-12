@@ -1,16 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use obsr_db::build::BuildError;
-use obsr_db::build::history::{JobHistoryFilter, job_history};
+use obsr_db::build::history::{JobHistoryFilter, JobHistoryRow, job_history};
 use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, PgBuildJobs};
 use obsr_db::build::prpa_state::{PackageStatus, PgPrpaState, PrpaStateRepository};
 use obsr_db::build::scheduling::list_target_jobs;
 use obsr_db::publish::{PgPublishedRepos, PublishedRepoRepository};
 use obsr_model::types::{
-    Arch, JobId, MultibuildName, PackageCode, ProjectName, RepoName, RepoStateCode,
+    Arch, BuildOutcome, JobId, MultibuildName, PackageCode, ProjectName, Prpa, RepoName,
+    RepoStateCode,
 };
 use obsr_model::xml::ResultList;
 use obsr_model::xml::result::{BuildStatus, RepositoryResult, ResultEntry};
+use sqlx::PgConnection;
 
 use super::overlay;
 use crate::{Backend, BackendError, build_targets};
@@ -29,7 +31,7 @@ pub struct ResultQuery {
     pub packages: Vec<MultibuildName>,
     /// Limit results to these effective status codes; empty selects all codes.
     pub codes: Vec<PackageCode>,
-    /// Report the most recent completed attempt instead of the current package status.
+    /// Report the last build with a log result instead of the current package status.
     pub lastbuild: bool,
 }
 
@@ -65,7 +67,19 @@ pub(super) async fn status(
         query.arch.as_ref(),
     )
     .await?;
-    let requested: BTreeSet<_> = query.packages.iter().collect();
+    let include_packages = !query.lastbuild
+        || query.codes.is_empty()
+        || query.codes.iter().any(|code| {
+            matches!(
+                code,
+                PackageCode::Succeeded | PackageCode::Failed | PackageCode::Unknown
+            )
+        });
+    let requested = if include_packages {
+        query.packages.iter().collect::<BTreeSet<_>>()
+    } else {
+        BTreeSet::new()
+    };
     let mut results = Vec::with_capacity(targets.len());
     let mut publication = HashMap::new();
     for (prpa, target) in targets {
@@ -74,13 +88,15 @@ pub(super) async fn status(
             Some(snapshot) => (
                 snapshot.content.state,
                 snapshot.content.details,
-                Some(snapshot.content.dirty),
+                snapshot.content.dirty.then_some(true),
                 Some(snapshot.checked_at),
                 snapshot.content.packstatus.packages,
             ),
             None => (RepoStateCode::Unknown, None, None, None, BTreeMap::new()),
         };
-        if !requested.is_empty() {
+        if !include_packages {
+            packages.clear();
+        } else if !requested.is_empty() {
             packages.retain(|package, _| requested.contains(package));
             for &package in &requested {
                 if !packages.contains_key(package) {
@@ -88,7 +104,7 @@ pub(super) async fn status(
                 }
             }
         }
-        if code == RepoStateCode::Finished {
+        if code == RepoStateCode::Finished && details.is_none() {
             let published = match publication.entry(target.repository_id) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -96,7 +112,7 @@ pub(super) async fn status(
                 }
             };
             if let Some(published) = published {
-                overlay::publication(&mut code, &mut details, published);
+                (code, details) = overlay::publication(published);
             }
         }
         let mut jobs = if !query.lastbuild
@@ -113,20 +129,7 @@ pub(super) async fn status(
         let mut entries = Vec::with_capacity(packages.len());
         for (package, mut status) in packages {
             if query.lastbuild {
-                let mut history = job_history(
-                    &mut tx,
-                    &prpa,
-                    JobHistoryFilter {
-                        package: Some(&package),
-                        ..JobHistoryFilter::default()
-                    },
-                    1,
-                )
-                .await
-                .map_err(BuildError::from)?;
-                status.code = history
-                    .pop()
-                    .map_or(PackageCode::Unknown, |row| row.code.into());
+                status.code = lastbuild_code(&mut tx, &prpa, &package).await?;
                 status.details = None;
             } else if status.code == PackageCode::Scheduled {
                 while jobs.next_if(|job| job.package_name < package).is_some() {}
@@ -192,6 +195,51 @@ pub(super) async fn status(
         results,
         ..ResultList::default()
     })
+}
+
+async fn lastbuild_code(
+    conn: &mut PgConnection,
+    prpa: &Prpa,
+    package: &MultibuildName,
+) -> Result<PackageCode, BuildError> {
+    let filter = JobHistoryFilter {
+        package: Some(package),
+        ..JobHistoryFilter::default()
+    };
+    let Some(newest) = job_history(conn, prpa, filter, 1).await?.pop() else {
+        return Ok(PackageCode::Unknown);
+    };
+    let logged_outcomes = [
+        (BuildOutcome::Failed, PackageCode::Failed),
+        (BuildOutcome::Succeeded, PackageCode::Succeeded),
+        (BuildOutcome::Unchanged, PackageCode::Succeeded),
+    ];
+    if let Some((_, code)) = logged_outcomes
+        .iter()
+        .find(|(outcome, _)| outcome.as_str() == newest.code)
+    {
+        return Ok(code.clone());
+    }
+
+    // A requirements-generation job does not replace the last build log. The
+    // history API can select one outcome at a time, not a set of outcomes.
+    let mut latest: Option<(JobHistoryRow, PackageCode)> = None;
+    for (outcome, code) in logged_outcomes {
+        let filter = JobHistoryFilter {
+            outcome: Some(&outcome),
+            since: latest.as_ref().map(|(row, _)| row.finished_at),
+            ..filter
+        };
+        if let Some(row) = job_history(conn, prpa, filter, 1).await?.pop()
+            && latest.as_ref().is_none_or(|(previous, _)| {
+                (row.finished_at, row.job_id, row.attempt)
+                    > (previous.finished_at, previous.job_id, previous.attempt)
+            })
+        {
+            latest = Some((row, code));
+        }
+    }
+    Ok(latest.map_or(PackageCode::Unknown, |(_, code)| code))
 }
 
 fn unknown() -> PackageStatus {

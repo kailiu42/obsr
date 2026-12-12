@@ -1,4 +1,5 @@
 use std::num::NonZeroU32;
+use std::pin::pin;
 
 use anyhow::{Context, Result};
 use obsr_backend::{BuildControl, BuildControlQuery, ResultQuery};
@@ -14,7 +15,7 @@ use obsr_db::events::EventConsumer;
 use obsr_db::publish::{PgPublishedRepos, PublishInputs, PublishedRepoRepository};
 use obsr_model::events::{Event, EventPayload, RepoAbortV1, RepoRebuildV1, RepoWipeV1};
 use obsr_model::types::{PackageCode, RepoStateCode};
-use obsr_model::xml::result::{RepositoryResult, ResultEntry};
+use obsr_model::xml::result::{RepositoryResult, ResultEntry, ResultList};
 use serde_json::json;
 use wiremock::matchers::body_json;
 
@@ -50,6 +51,7 @@ async fn rebuild_clears_only_matching_last_metadata_and_emits_a_scoped_request()
         .snapshot(
             &fixture,
             RepoStateCode::Finished,
+            None,
             false,
             [
                 (&fixture.package, PackageCode::Succeeded, None),
@@ -131,7 +133,40 @@ async fn rebuild_clears_only_matching_last_metadata_and_emits_a_scoped_request()
     sqlx::query("ALTER TABLE events DROP CONSTRAINT reject_rebuild")
         .execute(pool)
         .await?;
-    fixture.backend.rebuild(&query).await?;
+
+    // A concurrent import updating the selected metadata row must not turn the
+    // rebuild into a serialization failure.
+    let mut import = pool.begin().await?;
+    let import_pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+        .fetch_one(&mut *import)
+        .await?;
+    PgBuildMeta
+        .put(&mut import, &fixture.target, &fixture.package, &meta)
+        .await?;
+    let mut rebuild = pin!(fixture.backend.rebuild(&query));
+    let wait_for_delete = async {
+        loop {
+            let blocked = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (
+                    SELECT FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))
+                )",
+            )
+            .bind(import_pid)
+            .fetch_one(pool)
+            .await?;
+            if blocked {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let timeout = Duration::from_secs(5);
+    tokio::select! {
+        result = &mut rebuild => panic!("rebuild returned while the importer held the row: {result:?}"),
+        waited = tokio::time::timeout(timeout, wait_for_delete) => waited??,
+    }
+    import.commit().await?;
+    tokio::time::timeout(timeout, rebuild).await??;
 
     let mut conn = pool.acquire().await?;
     assert!(
@@ -273,6 +308,7 @@ async fn status_combines_live_jobs_publication_and_latest_history() -> Result<()
         .snapshot(
             &fixture,
             RepoStateCode::Finished,
+            None,
             true,
             [
                 (&fixture.package, PackageCode::Scheduled, None),
@@ -304,6 +340,8 @@ async fn status_combines_live_jobs_publication_and_latest_history() -> Result<()
         package_status(&result, "not-in-snapshot")?,
         (PackageCode::Unknown, &[][..])
     );
+    let xml = result_xml(result)?;
+    assert!(xml.contains(r#" dirty="true""#), "{xml}");
 
     let lease = claim(&fixture).await?;
     let result = status(&fixture, &query).await?;
@@ -336,7 +374,7 @@ async fn status_combines_live_jobs_publication_and_latest_history() -> Result<()
     let mut tx = pool.begin().await?;
     PgBuildJobs.mark_imported(&mut tx, lease.job).await?;
     let generation = PgPublishedRepos.begin(&mut tx, repo).await?;
-    PgPublishedRepos
+    let generation = PgPublishedRepos
         .mark_failed(&mut tx, repo, generation, "publisher failed")
         .await?;
     tx.commit().await?;
@@ -376,14 +414,147 @@ async fn status_combines_live_jobs_publication_and_latest_history() -> Result<()
     leader
         .snapshot(
             &fixture,
+            RepoStateCode::Finished,
+            Some("scheduler diagnostic"),
+            false,
+            [(&sign, PackageCode::Scheduled, None)],
+        )
+        .await?;
+    let result = status(&fixture, &query).await?;
+    assert_eq!(result.code, Some(RepoStateCode::Finished));
+    assert_eq!(result.details.as_deref(), Some("scheduler diagnostic"));
+
+    let mut tx = pool.begin().await?;
+    PgPublishedRepos
+        .unpublish(&mut tx, repo, generation)
+        .await?;
+    tx.commit().await?;
+    leader
+        .snapshot(
+            &fixture,
+            RepoStateCode::Finished,
+            None,
+            false,
+            [(&sign, PackageCode::Scheduled, None)],
+        )
+        .await?;
+    let result = status(&fixture, &query).await?;
+    assert_eq!(result.code, Some(RepoStateCode::Unpublished));
+
+    leader
+        .snapshot(
+            &fixture,
             RepoStateCode::Building,
+            None,
             false,
             [(&sign, PackageCode::Scheduled, None)],
         )
         .await?;
     let result = status(&fixture, &query).await?;
     assert_eq!(result.code, Some(RepoStateCode::Building));
-    assert_eq!(result.dirty, Some(false));
+    assert_eq!(result.dirty, None);
+    let xml = result_xml(result)?;
+    assert!(!xml.contains(" dirty="), "{xml}");
+    drop(leader);
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lastbuild_reports_only_log_outcomes_and_filters_the_effective_code() -> Result<()> {
+    use BuildOutcome::{Failed, GenBuildReqs, Succeeded, Unchanged};
+
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let leader = Lead::acquire(&fixture).await?;
+    let unchanged = "unchanged".parse()?;
+    let failed = "failed".parse()?;
+    let gen_only = "gen-only".parse()?;
+    let unbuilt = "unbuilt".parse()?;
+    leader
+        .snapshot(
+            &fixture,
+            RepoStateCode::Finished,
+            None,
+            false,
+            [
+                (
+                    &fixture.package,
+                    PackageCode::Scheduled,
+                    Some("not a last-build detail"),
+                ),
+                (&unchanged, PackageCode::Scheduled, None),
+                (&failed, PackageCode::Scheduled, None),
+                (&gen_only, PackageCode::Scheduled, None),
+                (&unbuilt, PackageCode::Scheduled, None),
+            ],
+        )
+        .await?;
+    let histories: [(_, &[_]); 4] = [
+        (&fixture.package, &[Failed, Unchanged, GenBuildReqs]),
+        (&unchanged, &[Succeeded, Unchanged]),
+        (&failed, &[Succeeded, Failed, GenBuildReqs]),
+        (&gen_only, &[GenBuildReqs]),
+    ];
+    let pool = fixture.db.db().pool();
+    for (package, outcomes) in histories {
+        for (index, outcome) in outcomes.iter().enumerate() {
+            leader
+                .enqueue(&fixture, package, false, i32::try_from(index + 1)?)
+                .await?;
+            let lease = claim(&fixture).await?;
+            finish(&fixture, lease, outcome).await?;
+            let mut tx = pool.begin().await?;
+            PgBuildJobs.mark_imported(&mut tx, lease.job).await?;
+            tx.commit().await?;
+        }
+    }
+
+    let mut query = ResultQuery::new(fixture.prpa.project().clone());
+    query.lastbuild = true;
+    let result = status(&fixture, &query).await?;
+    assert_eq!(
+        package_status(&result, PACKAGE)?,
+        (PackageCode::Succeeded, &[][..])
+    );
+    assert_eq!(
+        package_status(&result, "unchanged")?.0,
+        PackageCode::Succeeded
+    );
+    assert_eq!(package_status(&result, "failed")?.0, PackageCode::Failed);
+    assert_eq!(package_status(&result, "gen-only")?.0, PackageCode::Unknown);
+    assert_eq!(package_status(&result, "unbuilt")?.0, PackageCode::Unknown);
+
+    query.codes = vec![PackageCode::Succeeded];
+    let result = status(&fixture, &query).await?;
+    assert_eq!(result.entries.len(), 2);
+    assert_eq!(package_status(&result, PACKAGE)?.0, PackageCode::Succeeded);
+    assert_eq!(
+        package_status(&result, "unchanged")?.0,
+        PackageCode::Succeeded
+    );
+    let xml = result_xml(result)?;
+    assert!(
+        xml.contains(r#"<status package="sample:flavor" code="succeeded""#),
+        "{xml}"
+    );
+
+    query.codes = vec![PackageCode::Failed];
+    let result = status(&fixture, &query).await?;
+    assert_eq!(result.entries.len(), 1);
+    assert_eq!(package_status(&result, "failed")?.0, PackageCode::Failed);
+
+    query.codes = vec![PackageCode::Unknown];
+    let result = status(&fixture, &query).await?;
+    assert_eq!(result.entries.len(), 2);
+    assert_eq!(package_status(&result, "gen-only")?.0, PackageCode::Unknown);
+    assert_eq!(package_status(&result, "unbuilt")?.0, PackageCode::Unknown);
+
+    query.codes = vec![
+        PackageCode::from("genbuildreqs"),
+        PackageCode::from("unchanged"),
+    ];
+    assert!(status(&fixture, &query).await?.entries.is_empty());
     drop(leader);
     fixture.db.close().await;
     Ok(())
@@ -414,6 +585,7 @@ impl Lead {
         &self,
         fixture: &Fixture,
         state: RepoStateCode,
+        details: Option<&str>,
         dirty: bool,
         packages: impl IntoIterator<Item = (&'status MultibuildName, PackageCode, Option<&'status str>)>,
     ) -> Result<()> {
@@ -425,7 +597,7 @@ impl Lead {
                 &fixture.target,
                 &PrpaStateUpdate {
                     state,
-                    details: None,
+                    details: details.map(str::to_owned),
                     dirty,
                     packstatus: PackStatusSnapshot {
                         format: 1,
@@ -546,6 +718,13 @@ async fn status(fixture: &Fixture, query: &ResultQuery) -> Result<RepositoryResu
     let result = fixture.backend.status(query).await?;
     let [target]: [_; 1] = result.results.try_into().expect("fixture has one target");
     Ok(target)
+}
+
+fn result_xml(result: RepositoryResult) -> Result<String> {
+    Ok(obsr_model::xml::to_string(&ResultList {
+        results: vec![result],
+        ..ResultList::default()
+    })?)
 }
 
 fn package_status<'result>(

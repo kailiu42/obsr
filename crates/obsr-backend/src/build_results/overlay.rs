@@ -26,23 +26,11 @@ pub(super) fn job(status: &mut PackageStatus, job: &TargetJob) {
     }
 }
 
-pub(super) fn publication(
-    state: &mut RepoStateCode,
-    details: &mut Option<String>,
-    published: &PublishedRepo,
-) {
-    if *state != RepoStateCode::Finished {
-        return;
-    }
+pub(super) fn publication(published: &PublishedRepo) -> (RepoStateCode, Option<String>) {
     match published.state {
-        PublishState::Publishing => *state = RepoStateCode::Publishing,
-        PublishState::Published => *state = RepoStateCode::Published,
-        PublishState::Failed => {
-            *state = RepoStateCode::PublishFailed;
-            if let Some(error) = &published.last_error {
-                *details = Some(error.clone());
-            }
-        }
-        PublishState::Unpublished => {}
+        PublishState::Publishing => (RepoStateCode::Publishing, None),
+        PublishState::Published => (RepoStateCode::Published, None),
+        PublishState::Failed => (RepoStateCode::PublishFailed, published.last_error.clone()),
+        PublishState::Unpublished => (RepoStateCode::Unpublished, None),
     }
 }

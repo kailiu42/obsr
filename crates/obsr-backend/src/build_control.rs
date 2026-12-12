@@ -77,10 +77,11 @@ pub trait BuildControl: Send + Sync {
 
 impl BuildControl for Backend {
     async fn rebuild(&self, query: &BuildControlQuery) -> Result<(), BackendError> {
+        // Let DELETE recheck a metadata row after a concurrent import commits.
         let mut tx = self
             .db
             .pool()
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await
             .map_err(BuildError::from)?;
         for (prpa, target) in targets(&mut tx, query).await? {
