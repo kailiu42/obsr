@@ -164,6 +164,13 @@ ref = "B8"
 
 [[differences]]
 scenario = "p1/breaking"
+step = "configuration"
+selector = "/configuration/enforce_project_keys"
+reason = "The oracle's dev:bootstrap enables project keys; OBS and OBSR default to off"
+ref = "OBSR-150"
+
+[[differences]]
+scenario = "p1/breaking"
 step = "register"
 selector = "/status/@code"
 reason = "Registration belongs to the IdP"

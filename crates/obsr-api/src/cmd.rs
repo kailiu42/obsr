@@ -151,6 +151,10 @@ pub(crate) fn rejection(method: &Method, uri: &Uri) -> Option<ApiError> {
     lookup(method, uri.path(), uri.query()).map(Command::reject)
 }
 
+pub(crate) fn idp_managed_account() -> ApiError {
+    Command::AccountChange.reject()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

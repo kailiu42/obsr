@@ -101,7 +101,18 @@ pub(super) async fn update(
     let Path(login) = login.map_err(|_| ApiError::missing())?;
     let Extension(actor) = actor.map_err(ApiError::internal)?;
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-    let user = find_user(&mut conn, &login).await?;
+    let Some(user) = PgUsers
+        .get_by_login(&mut conn, &login)
+        .await
+        .map_err(ApiError::internal)?
+    else {
+        // OBS treats a missing login as account creation only for admins.
+        return Err(if actor.is_admin() {
+            cmd::idp_managed_account()
+        } else {
+            ApiError::missing()
+        });
+    };
     if !can_edit(&actor, &user) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
