@@ -1,5 +1,6 @@
 //! Shard-aware clients and shared types for the `obsr.storage.v1` HTTP protocol.
 //!
+//! Use [`StorageClient`] for service identity and [`worker`] for job capabilities.
 //! RFC-0001 §§4, 6, 10.
 
 mod client;
@@ -9,6 +10,7 @@ mod routing;
 #[cfg(feature = "server")]
 pub mod server;
 pub mod v1;
+pub mod worker;
 
 pub use client::{ClientError, HttpError, StorageClient};
 pub use credentials::{ServiceToken, ServiceTokenError};
