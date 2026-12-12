@@ -9,6 +9,24 @@ pub(crate) const MAX_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_LINES: usize = 2_000_000;
 const LIMIT_ERROR: &str = "text exceeds 64 MiB or 2000000 lines";
 const BAD_HUNK: &str = "malformed patch hunk";
+const SEARCH_LIMIT: &str = "patch search budget exhausted";
+
+// One deterministic allowance per expanded tree (the unit cached by xsrcmd5).
+// Charge both lines and bytes so repeated near-matches on long lines are bounded too.
+#[derive(Clone, Copy)]
+pub(crate) struct SearchBudget {
+    lines: usize,
+    bytes: usize,
+}
+
+impl Default for SearchBudget {
+    fn default() -> Self {
+        Self {
+            lines: 8 * MAX_LINES,
+            bytes: 8 * MAX_BYTES,
+        }
+    }
+}
 const NO_NEWLINE: &[u8] = b"\\ No newline at end of file";
 
 pub(crate) fn check_text(input: &[u8]) -> Result<(), String> {
@@ -156,10 +174,11 @@ impl<T: AsRef<[u8]>> Patch<T> {
         &self,
         index: usize,
         files: &mut BTreeMap<String, Vec<u8>>,
+        budget: &mut SearchBudget,
     ) -> Result<(), String> {
         let lookup = |name: &str| files.get(name).map(Vec::as_slice);
         if let Some(FileUpdate { name, contents }) =
-            self.files[index].apply(self.input.as_ref(), lookup)?
+            self.files[index].apply(self.input.as_ref(), lookup, budget)?
         {
             if let Some(contents) = contents {
                 files.insert(name.to_owned(), contents);
@@ -174,12 +193,15 @@ impl<T: AsRef<[u8]>> Patch<T> {
     #[cfg(test)]
     fn apply(self, files: &mut BTreeMap<String, Vec<u8>>) -> Result<(), String> {
         let mut pending: BTreeMap<&str, Option<Vec<u8>>> = BTreeMap::new();
+        let mut budget = SearchBudget::default();
         for diff in &self.files {
             let lookup = |name: &str| match pending.get(name) {
                 Some(contents) => contents.as_deref(),
                 None => files.get(name).map(Vec::as_slice),
             };
-            if let Some(FileUpdate { name, contents }) = diff.apply(self.input.as_ref(), lookup)? {
+            if let Some(FileUpdate { name, contents }) =
+                diff.apply(self.input.as_ref(), lookup, &mut budget)?
+            {
                 pending.insert(name, contents);
             }
         }
@@ -211,6 +233,7 @@ impl FileDiff {
         &self,
         patch: &[u8],
         lookup: impl Fn(&str) -> Option<&'src [u8]>,
+        budget: &mut SearchBudget,
     ) -> Result<Option<FileUpdate<'_>>, String> {
         let (name, source) = if self.action == Action::Create {
             let name = self
@@ -233,8 +256,8 @@ impl FileDiff {
             check_text(source)?;
             return Ok(None);
         }
-        let result =
-            apply_file(source, patch, &self.hunks).map_err(|error| format!("{name}: {error}"))?;
+        let result = apply_file(source, patch, &self.hunks, budget)
+            .map_err(|error| format!("{name}: {error}"))?;
         let contents = if self.action == Action::Delete {
             if !result.is_empty() {
                 return Err(format!("patch did not remove all content from {name}"));
@@ -752,8 +775,14 @@ fn context_rows(
     rows
 }
 
-fn apply_file(input: &[u8], patch: &[u8], hunks: &[Hunk]) -> Result<Vec<u8>, String> {
+fn apply_file(
+    input: &[u8],
+    patch: &[u8],
+    hunks: &[Hunk],
+    budget: &mut SearchBudget,
+) -> Result<Vec<u8>, String> {
     let lines = text_lines(input)?;
+    let mut old = Vec::new();
     let mut output = TextOutput::default();
     let mut cursor = 0;
     let mut offset = 0;
@@ -778,11 +807,14 @@ fn apply_file(input: &[u8], patch: &[u8], hunks: &[Hunk]) -> Result<Vec<u8>, Str
             }
             let rows = &hunk.rows[head..hunk.rows.len() - tail];
             let expected = (hunk.start + head) as isize + offset;
-            let old = rows
-                .iter()
-                .filter(|row| row.kind != Kind::Add)
-                .map(|row| &patch[row.bytes.clone()]);
-            if let Some(near) = locate(&lines[cursor..], old, expected - cursor as isize) {
+            old.clear();
+            old.extend(
+                rows.iter()
+                    .filter(|row| row.kind != Kind::Add)
+                    .map(|row| &patch[row.bytes.clone()]),
+            );
+            if let Some(near) = locate(&lines[cursor..], &old, expected - cursor as isize, budget)?
+            {
                 let start = cursor + near;
                 offset = start as isize - (hunk.start + head) as isize;
                 matched = Some((start, rows));
@@ -812,65 +844,36 @@ fn apply_file(input: &[u8], patch: &[u8], hunks: &[Hunk]) -> Result<Vec<u8>, Str
     Ok(output.finish())
 }
 
-fn locate<'a>(
+fn locate(
     text: &[&[u8]],
-    old: impl Iterator<Item = &'a [u8]> + Clone,
+    old: &[&[u8]],
     expected: isize,
-) -> Option<usize> {
-    let count = old.clone().count();
-    let last = text.len().checked_sub(count)?;
+    budget: &mut SearchBudget,
+) -> Result<Option<usize>, &'static str> {
+    let Some(last) = text.len().checked_sub(old.len()) else {
+        return Ok(None);
+    };
     let expected = expected.clamp(0, last as isize) as usize;
-    if text[expected..expected + count]
-        .iter()
-        .copied()
-        .eq(old.clone())
-    {
-        return Some(expected);
-    }
-    if count == 1 {
-        let needle = old.clone().next()?;
-        let left = text[..expected].iter().rposition(|&line| line == needle);
-        let right = text[expected + 1..].iter().position(|&line| line == needle);
-        return nearest(left, right.map(|i| expected + 1 + i), expected);
-    }
-
-    // A linear substring search avoids retrying an almost-matching long hunk
-    // at every source line. The closest match wins, preferring the forward one.
-    let pattern: Vec<_> = old.collect();
-    let mut prefixes = vec![0; count];
-    let mut length = 0;
-    for i in 1..count {
-        length = matched_prefix(&pattern, &prefixes, length, pattern[i]);
-        prefixes[i] = length;
-    }
-    let mut length = 0;
-    let mut left = None;
-    for (i, line) in text.iter().enumerate() {
-        length = matched_prefix(&pattern, &prefixes, length, line);
-        if length == count {
-            let found = i + 1 - count;
-            if found >= expected {
-                return nearest(left, Some(found), expected);
+    // Prefer the forward match on ties. Never scan the opposite end of the
+    // file when a small offset suffices.
+    for distance in 0..=expected.max(last - expected) {
+        let right = (distance <= last - expected).then_some(expected + distance);
+        let left = expected.checked_sub(distance).filter(|_| distance != 0);
+        'candidate: for start in [right, left].into_iter().flatten() {
+            for (actual, wanted) in text[start..].iter().zip(old) {
+                budget.lines = budget.lines.checked_sub(1).ok_or(SEARCH_LIMIT)?;
+                if actual.len() != wanted.len() {
+                    continue 'candidate;
+                }
+                budget.bytes = budget.bytes.checked_sub(actual.len()).ok_or(SEARCH_LIMIT)?;
+                if actual != wanted {
+                    continue 'candidate;
+                }
             }
-            left = Some(found);
-            length = prefixes[length - 1];
+            return Ok(Some(start));
         }
     }
-    left
-}
-
-fn matched_prefix(pattern: &[&[u8]], prefixes: &[usize], mut length: usize, line: &[u8]) -> usize {
-    while length > 0 && line != pattern[length] {
-        length = prefixes[length - 1];
-    }
-    length + usize::from(line == pattern[length])
-}
-
-fn nearest(left: Option<usize>, right: Option<usize>, expected: usize) -> Option<usize> {
-    match (left, right) {
-        (Some(left), Some(right)) if expected - left < right - expected => Some(left),
-        (left, right) => right.or(left),
-    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -889,7 +892,41 @@ mod tests {
     use proptest::prelude::*;
     use similar::TextDiff;
 
-    use super::{MAX_LINES, Patch, apply, property_config};
+    use super::{MAX_LINES, Patch, SEARCH_LIMIT, SearchBudget, apply, locate, property_config};
+
+    #[test]
+    fn nearest_hunk_prefers_forward_and_stops_at_the_first_matching_distance() {
+        let mut budget = SearchBudget { lines: 2, bytes: 2 };
+        assert_eq!(
+            locate(&[b"a", b"b", b"a"], &[b"a"], 1, &mut budget),
+            Ok(Some(2))
+        );
+    }
+
+    #[test]
+    fn repeated_far_offsets_exhaust_one_shared_search_allowance() {
+        use std::fmt::Write as _;
+        let mut source = String::new();
+        let mut delta = String::from("--- f\n+++ f\n");
+        for index in 0..20 {
+            let expected = if index % 2 == 0 { 1 } else { 1_999_990 };
+            writeln!(source, "line{index}\nb").expect("write source");
+            writeln!(delta, "@@ -{expected},2 +1 @@\n-line{index}\n-b\n+x").expect("write hunk");
+        }
+        // An unmatched tail forces leftward scans, even though the hunks
+        // themselves can all apply to consecutive lines at the start.
+        source.push_str(&"z\n".repeat(1_000));
+        let mut files = BTreeMap::from([("f".to_owned(), source.into_bytes())]);
+        let mut budget = SearchBudget {
+            lines: 2_500,
+            ..Default::default()
+        };
+        let patch = Patch::parse(delta).expect("valid offset stress patch");
+        let error = patch
+            .apply_file(0, &mut files, &mut budget)
+            .expect_err("bounded search");
+        assert!(error.contains(SEARCH_LIMIT), "{error}");
+    }
 
     proptest! {
         #![proptest_config(property_config())]
@@ -973,8 +1010,9 @@ mod tests {
                @@ -0,0 +1 @@\n+keep me\n\\ No newline at end of file\n"[..],
         )?;
         assert!(patch.file_names(1).any(|name| name == "empty name"));
+        let mut budget = SearchBudget::default();
         for index in 0..patch.file_count() {
-            patch.apply_file(index, &mut files)?;
+            patch.apply_file(index, &mut files, &mut budget)?;
         }
         assert_eq!(
             files,

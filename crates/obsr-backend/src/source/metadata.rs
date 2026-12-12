@@ -287,7 +287,7 @@ pub(super) async fn undelete_package(
         .max_by_key(|row| (row.deleted_at, row.id))
         .ok_or_else(|| SourceServiceError::unknown_package(name))?;
     PgPackages.undelete(&mut tx, archived.id).await?;
-    emit_package(&mut tx, project_name, name, SourceChange::Deleted).await?;
+    emit_package(&mut tx, project_name, name, SourceChange::Meta).await?;
     tx.commit().await?;
     Ok(())
 }

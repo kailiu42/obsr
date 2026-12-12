@@ -112,9 +112,11 @@ impl Selection {
             None | Some("upload") => Self::UploadOrHead,
             Some("latest" | "build") => Self::Head,
             Some("repository") => Self::Repository,
-            Some(value) if matches!(value.len(), 32 | 40) => {
-                Self::Digest(value.parse().map_err(SourceServiceError::internal)?)
-            }
+            Some(value) if matches!(value.len(), 32 | 40) => Self::Digest(
+                value
+                    .parse()
+                    .map_err(|_| SourceServiceError::unknown_revision())?,
+            ),
             Some(value) => Self::Number(Rev::new(
                 value
                     .parse()
