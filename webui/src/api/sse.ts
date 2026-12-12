@@ -48,6 +48,11 @@ export function subscribe(
     active = controller;
     const { signal } = controller;
     let received = false;
+    let retryAfter: number | undefined;
+    function markReceived() {
+      received = true;
+      failures = 0;
+    }
     try {
       const headers = new Headers({ Accept: "text/event-stream" });
       if (lastId) headers.set("Last-Event-ID", lastId);
@@ -62,14 +67,21 @@ export function subscribe(
       if (signal.aborted) return;
       if (
         response.status === 204 ||
-        (response.status >= 400 && response.status < 500)
+        (response.status >= 400 &&
+          response.status < 500 &&
+          response.status !== 429)
       ) {
         stop();
         if (response.status === 401) recordSessionExpired(true);
         onStop(response.status);
         return;
       }
-      if (
+      if (response.status === 429 || response.status === 503) {
+        const seconds = response.headers.get("Retry-After");
+        if (seconds !== null && /^\d+$/.test(seconds)) {
+          retryAfter = Number(seconds) * 1000;
+        }
+      } else if (
         response.ok &&
         response.body &&
         response.headers.get("content-type")?.split(";")[0]?.trim() ===
@@ -79,6 +91,7 @@ export function subscribe(
           .pipeThrough(new TextDecoderStream())
           .pipeThrough(
             new EventSourceParserStream({
+              onComment: markReceived,
               onRetry(ms) {
                 retry = ms;
               },
@@ -97,8 +110,7 @@ export function subscribe(
               data: value.data,
               id: value.id,
             });
-            received = true;
-            failures = 0;
+            markReceived();
           }
         } finally {
           reader.releaseLock();
@@ -115,15 +127,29 @@ export function subscribe(
     }
     if (signal.aborted || stopped) return;
     controller.abort();
+    const maxDelay = 30_000;
     if (!received && ++failures >= 3) {
       stop();
-      onFallback();
+      // Refreshing the results snapshot starts a new subscription immediately.
+      // Its first request must respect the last response's cooldown too.
+      if (retryAfter) {
+        reconnect = window.setTimeout(
+          onFallback,
+          Math.min(maxDelay, retryAfter),
+        );
+      } else {
+        onFallback();
+      }
       return;
     }
     const backoff = 1000 * 2 ** Math.max(0, failures - 1);
+    const delay =
+      retry ?? Math.min(maxDelay, backoff * (1 + Math.random() * 0.2));
     reconnect = window.setTimeout(
       connect,
-      retry ?? Math.min(30_000, backoff * (1 + Math.random() * 0.2)),
+      retryAfter === undefined
+        ? delay
+        : Math.min(maxDelay, Math.max(delay, retryAfter)),
     );
   }
   document.addEventListener("visibilitychange", visibility);
