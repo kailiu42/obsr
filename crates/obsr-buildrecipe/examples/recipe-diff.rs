@@ -12,9 +12,9 @@ use clap::Parser;
 use obsr_buildrecipe::recipe::RecipeUsage;
 use obsr_buildrecipe::spec::SpecUsage;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use oracle_diff::{KnownDifference, Registry, compare, display};
+use oracle_diff::{KnownDifference, Registry, compare, compare_spec, display};
 
 /// Compare matching KIND/CASE.json documents and spec batches.
 ///
@@ -161,15 +161,47 @@ impl<'a> Comparison<'a> {
                 known.id, known.reason, known.upstream,
             )?;
         } else {
-            self.unregistered += 1;
-            writeln!(
-                self.report,
-                "- New: `{kind}/{case}{field}`\n  - Perl: `{}`\n  - Rust: `{}`",
-                display(left),
-                display(right),
-            )?;
+            self.new_delta(kind, case, field, left, right)?;
         }
         Ok(())
+    }
+
+    fn new_delta(
+        &mut self,
+        kind: &str,
+        case: &str,
+        field: &str,
+        left: Option<&Value>,
+        right: Option<&Value>,
+    ) -> Result<()> {
+        self.unregistered += 1;
+        writeln!(
+            self.report,
+            "- New: `{kind}/{case}{field}`\n  - Perl: `{}`\n  - Rust: `{}`",
+            display(left),
+            display(right),
+        )?;
+        Ok(())
+    }
+
+    fn compare_document(
+        &mut self,
+        kind: &str,
+        case: &str,
+        left: &Value,
+        right: &Value,
+    ) -> Result<bool> {
+        let mut different = false;
+        let mut emit = |field: &str, left, right| {
+            different = true;
+            self.delta(kind, case, field, left, right)
+        };
+        if kind == "spec" {
+            compare_spec(left, right, &mut emit)?;
+        } else {
+            compare(&mut String::new(), Some(left), Some(right), &mut emit)?;
+        }
+        Ok(different)
     }
 
     fn record_case(&mut self, kind: &str, case: &str) {
@@ -209,13 +241,14 @@ impl<'a> Comparison<'a> {
             writeln!(
                 self.report,
                 "Max Rust work per parse: {} input bytes, {} include bytes, {} line steps, \
-                 {} expansion tokens, {} expansion bytes, {} Lua work.",
+                 {} expansion tokens, {} expansion bytes, {} Lua work, {} diagnostics.",
                 usage.input_bytes,
                 usage.include_bytes,
                 usage.line_steps,
                 usage.expansion_tokens,
                 usage.expansion_bytes,
                 usage.lua_work,
+                usage.diagnostics,
             )?;
         }
         let recipe_failed = if let Some(path) = recipe_usage {
@@ -223,6 +256,17 @@ impl<'a> Comparison<'a> {
         } else {
             false
         };
+        let summary = json!({
+            "documents": self.documents,
+            "architecture_combinations": self.architectures,
+            "known": self.registered,
+            "new": self.unregistered,
+            "stale": stale,
+            "timeouts": self.timeouts,
+            "resource_limits": self.resource_limits,
+            "max_spec_usage": has_spec_batches.then_some(self.spec_usage),
+        });
+        writeln!(self.report, "\nSummary: {summary}")?;
         self.report.flush()?;
         Ok(if self.unregistered == 0 && !recipe_failed {
             ExitCode::SUCCESS
@@ -250,8 +294,18 @@ fn main() -> Result<ExitCode> {
         let left = read_document(&args.oracle.join(&path))?;
         let right = read_document(&args.rust.join(&path))?;
         comparison.documents += 1;
-        comparison.architectures += left.as_object().map_or(0, serde_json::Map::len);
-        if left != right
+        comparison.architectures += left.as_object().map_or(0, |arches| {
+            if kind == "spec" {
+                arches
+                    .values()
+                    .filter_map(Value::as_object)
+                    .map(serde_json::Map::len)
+                    .sum()
+            } else {
+                arches.len()
+            }
+        });
+        if comparison.compare_document(kind, case, &left, &right)?
             && let Some(samples) = &args.samples
         {
             for (role, input) in [("perl", &args.oracle), ("rust", &args.rust)] {
@@ -259,12 +313,6 @@ fn main() -> Result<ExitCode> {
                 fs::copy(input.join(&path), samples.join(role).join(&path))?;
             }
         }
-        compare(
-            &mut String::new(),
-            Some(&left),
-            Some(&right),
-            &mut |field, left, right| comparison.delta(kind, case, field, left, right),
-        )?;
     }
     if let Some(path) = &args.spec_batches
         && let Err(error) = compare_batches(path, args.samples.as_deref(), &mut comparison)
@@ -338,7 +386,8 @@ fn compare_spec_row(
     comparison.documents += 1;
     comparison.architectures += request.arches.len() * profile_count;
 
-    let mut abort = false;
+    let mut timed_out = false;
+    let mut resource_limited = false;
     let mut decoded = |row: &str, role: &str| -> Result<Value> {
         let response: SpecResponse = serde_json::from_str(row).with_context(|| role.to_owned())?;
         ensure!(
@@ -384,39 +433,39 @@ fn compare_spec_row(
                 Ok(result)
             }
             (None, Some(error)) => {
-                abort = true;
                 match (role, error.as_str()) {
-                    ("Perl", "spec case timed out") => comparison.timeouts += 1,
+                    ("Perl", "spec case timed out") => {
+                        timed_out = true;
+                        comparison.timeouts += 1;
+                    }
                     ("Rust", "spec parsing resource limit exceeded") => {
+                        resource_limited = true;
                         comparison.resource_limits += 1;
                     }
                     _ => anyhow::bail!("{role} runner error: {error}"),
                 }
-                Ok(serde_json::json!({ "error": error }))
+                Ok(json!({ "error": error }))
             }
             _ => anyhow::bail!("{role} response must have exactly one of result and error"),
         }
     };
     let left = decoded(perl_row, "Perl")?;
     let right = decoded(rust_row, "Rust")?;
-    if left != right || abort {
-        if let Some(samples) = samples {
-            for (role, row) in [("perl", perl_row), ("rust", rust_row)] {
-                let dir = samples.join(role).join("spec");
-                fs::create_dir_all(&dir)?;
-                fs::write(dir.join(format!("{}.json", comparison.documents)), row)?;
-            }
-        }
-        if abort {
-            // A timed-out or budget-limited case did not produce comparable parser output.
-            comparison.delta("spec", &request.id, "", Some(&left), Some(&right))?;
-        } else {
-            compare(
-                &mut String::new(),
-                Some(&left),
-                Some(&right),
-                &mut |field, left, right| comparison.delta("spec", &request.id, field, left, right),
-            )?;
+    let different = if timed_out {
+        // A timeout never establishes a parser difference the registry can explain.
+        comparison.new_delta("spec", &request.id, "", Some(&left), Some(&right))?;
+        true
+    } else if resource_limited {
+        comparison.delta("spec", &request.id, "", Some(&left), Some(&right))?;
+        true
+    } else {
+        comparison.compare_document("spec", &request.id, &left, &right)?
+    };
+    if different && let Some(samples) = samples {
+        for (role, row) in [("perl", perl_row), ("rust", rust_row)] {
+            let dir = samples.join(role).join("spec");
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join(format!("{}.json", comparison.documents)), row)?;
         }
     }
     Ok(())

@@ -45,10 +45,15 @@ file prerequisites and treats conflicts as `!` dependencies; `full` adds the mai
 description to `backend`. The `description`, `conflicts`, and
 `unfiltered-prereqs` profiles enable just the named behavior. Each profile
 returns `{"result": {...}, "warnings": [...]}`. Spec warnings retain the upstream
-warning prefix but omit the terminal LF. Scalar and array values retain their
-upstream keys, including flat tags such as `source0`, `patch`, `url1`, and
-`icon`. Absent fields are omitted, true flags are `1`, and `deps` and `subpacks`
-are present even when empty.
+warning prefix but omit the terminal LF. Perl's version- and path-dependent
+`gsub macro: ...` warning is normalized to `gsub macro: invalid pattern`
+without changing the prefix. When Rust truncates warnings, the profile also
+contains `warnings_suppressed`, the number omitted. `recipe-diff` requires the
+Perl warning count to equal the Rust warning count plus `warnings_suppressed`
+and compares the retained Rust warnings with the corresponding Perl prefix.
+Scalar and array values retain their upstream keys, including flat tags such as
+`source0`, `patch`, `url1`, and `icon`. Absent fields are omitted, true flags
+are `1`, and `deps` and `subpacks` are present even when empty.
 
 A `recipe` case names its recipe with `input`; the path selects the type as
 `Build::recipe2buildtype` does (`*.dsc`, `debian/control`, `debian.control`,
@@ -109,10 +114,13 @@ sharing per-spec macros or metadata.
 A response is `{"id": "...", "result": {...}}` or `{"id": "...", "error": "..."}`;
 results use the same architecture/profile structure as directory cases. The
 Perl oracle parses each spec in a child with a five-second alarm
-(`spec case timed out`). `ORACLE_BATCH_TIMEOUT` controls the enclosing container
-timeout (default one hour). Run corpus inputs only in the container, which
-cannot mount package inputs or access the network. To regenerate only spec
-fixtures, run `oracle/regen-golden.sh spec` from the crate directory.
+(`spec case timed out`) unless the request sets `timeout_seconds` to an integer
+from 1 to 600. Corpus requests use `min(600, 60 + 30 × architecture count)`;
+golden and limit fixtures keep the five-second default. The parent config-read
+alarm remains five seconds. `ORACLE_BATCH_TIMEOUT` controls the enclosing
+container timeout (default one hour). Run corpus inputs only in the container,
+which cannot mount package inputs or access the network. To regenerate only
+spec fixtures, run `oracle/regen-golden.sh spec` from the crate directory.
 
 `oracle/corpus-diff.sh --kind spec --shard INDEX/TOTAL --jobs N` compares a spec
 corpus in the container. Shard indices are one-based and selection is by hash;
@@ -133,7 +141,12 @@ An empty pointer compares the whole architecture map or a runner
 error such as `{"error":"..."}`.
 The Rust batch envelope also carries `usage`, the per-field high-water mark
 across parses in that case. It is reported separately and is not part of the
-Perl/Rust comparison.
+Perl/Rust comparison. The report ends with `Summary: ` followed by one JSON
+object with `documents`, `architecture_combinations`, `known`, `new`, `stale`,
+`timeouts`, `resource_limits`, and `max_spec_usage` (`null` without spec batches).
+`max_spec_usage.diagnostics` includes retained and suppressed diagnostics.
+Timeouts always count as new differences, and resource limits are counted
+whether or not they match a known difference.
 
 ## Batch protocol
 
