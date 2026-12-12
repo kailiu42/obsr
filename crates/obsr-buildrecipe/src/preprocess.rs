@@ -18,8 +18,8 @@ const MAX_INCLUDES: usize = 10;
 const MAX_INCLUDED_BYTES: usize = 4 * expr::MAX_BYTES;
 pub(crate) const MAX_SPEC_BYTES: usize = 16 * expr::MAX_BYTES;
 const MAX_SPEC_LINES: usize = 1024 * 1024;
-const MAX_SPEC_TOKENS: usize = 1024 * 1024;
-const MAX_SPEC_EXPANSION_BYTES: usize = 64 * expr::MAX_BYTES;
+const MAX_SPEC_TOKENS: usize = 8 * 1024 * 1024;
+const MAX_SPEC_EXPANSION_BYTES: usize = 512 * expr::MAX_BYTES;
 const MAX_SPEC_DIAGNOSTICS: usize = 4096;
 const MAX_SPEC_DIAGNOSTIC_BYTES: usize = 1024 * 1024;
 
@@ -362,12 +362,13 @@ impl<'input> Preprocessor<'input> {
     ///
     /// In addition to the shared expansion budget, strict parsing permits 16 MiB
     /// of input, 4 MiB from `%include`, 1,048,576 line steps (including generated
-    /// lines and continuations), 1,048,576 expansion tokens, 64 MiB of expansion
-    /// bytes, and 256 diagnostics, including the terminal warning. Lua work is
-    /// limited by the shared budget. The upstream macro-step warning and the
-    /// ten-level include cap remain recoverable.
+    /// lines and continuations), 8,388,608 expansion tokens, and 512 MiB of
+    /// expansion bytes. Lua work is limited by the shared budget. Diagnostics
+    /// retain only the first 4,096 messages or 1 MiB of warning text, whichever
+    /// comes first, without stopping parsing.
     pub(crate) fn with_strict_spec_limits(mut self) -> Self {
         debug_assert_eq!(self.mode, Mode::Spec, "strict limits are for spec parsing");
+        self.budget = ExpansionBudget::for_spec(self.input.len());
         self.spec = Some(SpecBudget::new(self.input.len()));
         if self.input.len() > MAX_SPEC_BYTES {
             self.warn(
@@ -424,7 +425,7 @@ impl<'input> Preprocessor<'input> {
             .spec
             .as_ref()
             .expect("only spec mode meters document work");
-        let (tokens, bytes, lua) = self.budget.usage_since(spec.input_len);
+        let (tokens, bytes, lua) = self.budget.spec_usage(spec.input_len);
         (
             MAX_SPEC_LINES - spec.lines,
             MAX_INCLUDED_BYTES - spec.include_bytes,
@@ -474,7 +475,7 @@ impl<'input> Preprocessor<'input> {
         if let Some(spec) = &self.spec
             && !spec.exhausted
         {
-            let (tokens, bytes, _) = self.budget.usage_since(spec.input_len);
+            let (tokens, bytes, _) = self.budget.spec_usage(spec.input_len);
             if tokens > MAX_SPEC_TOKENS {
                 self.warn(source, PreprocessError::DocumentLimit("expansion tokens"));
             } else if bytes > MAX_SPEC_EXPANSION_BYTES {
