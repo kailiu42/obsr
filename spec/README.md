@@ -72,6 +72,7 @@ The mutation cases cover the following implementation requirements:
 | Mutation | Required behavior |
 | --- | --- |
 | `commit_no_lease` | Commit fences on the current attempt and lease ID, and checks expiry before writing. Repeating the same committed result is a no-op. |
+| `handover_reuses_lease` | A session transfer issues a lease newer than the pre-write sequence, even on the same attempt. |
 | `claim_no_attempt_cap` | Stop claiming once the attempt limit is reached; the scheduler can then mark the row failed. |
 | `cancel_mode_overwrite` | A superseding discard survives subsequent cancel requests. |
 | `badhost_in_memory` | The badhost penalty survives a change of dispatcher. |
@@ -100,6 +101,12 @@ If `Drain` retires every worker, `Claim` stays disabled and a scheduled
 job can remain queued forever (`allDrainedCounterexampleTest`). Neither
 D-L2 nor D-L3 assumes available workers.
 
+D-L4 covers an active job superseded by a new revision. The old job has
+`discard` set, cannot renew past its deadline and must release the runnable
+key. The new revision remains reserved until inserted. `Enqueue` is weakly
+fair **per reserved revision**: once insertion stays enabled, it must occur,
+even without worker capacity. Ordinary arrivals have no fairness requirement.
+
 ### What TLC checks
 
 The concrete `dispatch_tlc` instance retains every message and counter for
@@ -119,17 +126,37 @@ reachable concrete database snapshots.
   current, same-attempt stale and earlier-attempt tokens represent those
   comparisons. The empty message bag enables every send; the populated bag
   checks each delivery and duplicate independently. The graph depth of two
-  is intentional: the inductive check starts again from representatives
-  after each write. Tests and the simulator independently exercise histories.
+  is intentional: the check starts again from representatives after each
+  write. Safety and refinement are state/step checks with **no fairness
+  assumptions**. They cover representatives, not every possible pre-state.
+* `induction.qnt` also checks the initial projection and both jobs' projected
+  before/after states on each concrete step against `progress_relation`.
+  Stuttering is legal. A disturbance must consume concrete rank: each unused
+  fault pays for up to three steps, including a reconnect and a handover.
+  `sim` runs the same check on 5,000 concrete histories from `traceInit` to
+  exercise combinations of messages, routes, epochs, drains and failures.
 * `progress.qnt` checks temporal obligations per job. It projects away
   payloads and unrelated steps, retaining the countdowns, settlement,
   attempts and capacity needed for progress. See the model for the mapping
   of concrete steps and weak fairness to the projection.
 
+Weak fairness transfers only when a continuously enabled abstract action
+has a continuously enabled concrete counterpart. `Tick`, `Reap`, `GiveUp`
+and `SignSettle` retain their countdown/phase guards. When all penalties
+clear, the runnable key excludes competing claims, so capacity enables
+`claimFor`. With no pending result, a reporting worker can submit `Finish`
+or `Commit`. For a stable token, per-kind `Deliver` must eventually remove
+the finitely many stale messages and deliver a pending current result.
+Once discard releases the key, no competing insert can take it and
+`enqueueReserved` discharges the reservation. These arguments need no fair
+fault steps. Finite disturbances make eventual permanent aggregate capacity
+equivalent to a particular worker remaining available.
+
 These reductions require review alongside any protocol change. In particular,
 adding another runnable key, reading an additional field in a write, or
 making a fault repeatable can invalidate the reduction argument. TLC checks
-the reduced relations, not the argument relating them to the full model.
+the reduced relations and representative mappings, not a universal proof
+of refinement or fairness transfer.
 
 The model does not represent gRPC transport details, `StreamLog`,
 capability-token cryptography (tokens are assumed unforgeable),

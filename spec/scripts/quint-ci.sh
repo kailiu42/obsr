@@ -116,8 +116,8 @@ check_tlc() {
     liveness) properties=(--no-invariant --temporal liveness) ;;
     *) usage ;;
   esac
-  # M1 has independent finite proof models for preservation and progress.
-  # Keep the original transition system for simulation and MBT.
+  # M1 checks each concrete write against the same progress relation
+  # that TLC uses to check liveness.
   case "$model/$property" in
     dispatch/safety) input=dispatch/induction.qnt; main=dispatch_induction ;;
     dispatch/liveness) input=dispatch/progress.qnt; main=dispatch_progress ;;
@@ -174,7 +174,14 @@ case "$command" in
           done
           ;;
         test) "$quint" test "$model/${model}_test.qnt" --backend typescript ;;
-        sim) simulate "$model" 5000 0x5eed57 ;;
+        sim)
+          simulate "$model" 5000 0x5eed57
+          if [[ "$model" == dispatch ]]; then
+            "$quint" run dispatch/induction.qnt --main dispatch_induction --backend rust \
+              --init traceInit --step traceStep --invariants safety \
+              --max-samples 5000 --seed 0x5eed57 --n-threads 4 --verbosity 1
+          fi
+          ;;
         sim-deep)
           seed="0x$(od -An -N8 -tx1 /dev/urandom | tr -d '[:space:]')"
           simulate "$model" 100000 "$seed"

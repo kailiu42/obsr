@@ -9,6 +9,7 @@ module dispatch_test {
   import dispatch_test_renew_drops_cancel as G4
   import dispatch_test_reap_no_epoch as G5
   import dispatch_test_commit_no_lease as Lease
+  import dispatch_test_handover as Handover
 
   def onWire(kind: str, payload: str): Message = message(kind, token(row(1)), payload)
   action accept = deliverAt(1, onWire("assign", ""))
@@ -121,6 +122,27 @@ module dispatch_test {
     .then(LeaderFailover).then(Tick).then(Tick)
 
   run staleReaperRejectedTest = afterFailover.then(reapAt(1, 1).fail())
+
+  run staleSupersedeRejectedTest = afterFailover
+    .expect(maySupersede(1, 2))
+    .then(supersedeAt(1, 2, 1, true).fail())
+
+  run reservedAfterFailoverTest = init.then(enqueueAt(1, 1, false))
+    .then(claimAt(1, 1, 1)).then(supersedeAt(1, 2, 1, true))
+    .then(LeaderFailover).then(drainAt(1)).then(drainAt(2)).then(drainAt(3))
+    .expect(job(2).replaces == 1 and not(mayEnqueue(2)))
+    .then(Tick).then(Tick).then(reapAt(1, 2))
+    .expect(row(1).status == "cancelled" and mayEnqueue(2))
+    .then(enqueueReserved(2))
+    .expect(row(2).status == "scheduled" and row(2).sign and job(2).replaces == 0 and safety)
+
+  run ordinaryArrivalNotFairTest = init.then(enqueueReserved(1).fail())
+
+  run staleCancelRejectedTest = afterFailover.then(requestCancelAt(1, 1, "discard").fail())
+
+  run staleGiveUpRejectedTest = afterFailover.then(reapAt(1, 2))
+    .then(claimAt(1, 2, 2)).then(Tick).then(Tick).then(reapAt(1, 2))
+    .then(giveUpAt(1, 1).fail())
 
   run staleSchedulerRejectedTest = afterFailover.then(reapAt(1, 2))
     .then(requestCancelAt(1, 2, "discard")).then(enqueueAt(2, 1, false).fail())
@@ -249,4 +271,17 @@ module dispatch_test_commit_no_lease {
     .then(commitAt(1, "succeeded")).then(Tick).then(Tick).expect(row(1).leaseTicks == 0)
     .then(deliverAt(1, message("commit", token(row(1)), "succeeded")))
     .expect(row(1).status == "finished" and row(1).committed == "succeeded" and not(dS2))
+}
+
+module dispatch_test_handover {
+  import dispatch_bounds.TLC from "./dispatch"
+  import dispatch(BOUNDS = TLC, BUGS = Set("handover_reuses_lease")).* from "./dispatch"
+
+  run handoverReusesLeaseCounterexampleTest = init.then(enqueueAt(1, 1, false))
+    .then(claimAt(1, 1, 1)).then(deliverAt(1, message("assign", token(row(1)), "")))
+    .then(commitAt(1, "succeeded"))
+    .then(sessionDropAt(1)).then(connectAt(1, 2)).then(resumeAt(1))
+    .expect(not(dS1))
+    .then(deliverAt(1, message("commit", {attempt: 1, lease: 1, worker: 1}, "succeeded")))
+    .expect(row(1).status == "finished")
 }
