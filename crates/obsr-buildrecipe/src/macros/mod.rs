@@ -276,7 +276,6 @@ impl Expansion<'_, '_> {
                 continue;
             };
             let prefix = &input[frame.offset..start];
-            self.append(&mut out, prefix)?;
 
             self.work.steps = self
                 .work
@@ -284,12 +283,15 @@ impl Expansion<'_, '_> {
                 .checked_sub(1)
                 .ok_or(MacroError::ResourceLimit)?;
             self.charge(length)?;
+            // Build/Rpm.pm checks tries before emitting the matched prefix.
+            // A rejected prefix can itself contain part of a new macro.
             if settings.local_steps >= LOCAL_STEPS {
                 self.warn(MacroError::StepLimit);
                 self.append(&mut out, b"MACRO")?;
                 frame.offset = input.len();
                 continue;
             }
+            self.append(&mut out, prefix)?;
             settings.local_steps += 1;
             let inner = Settings {
                 depth: settings.depth + 1,

@@ -164,6 +164,19 @@ fn rejects_shell_expansion_and_bounds_local_and_global_work() {
 }
 
 #[test]
+fn step_limit_discards_the_unmatched_dependency_prefix() {
+    let mut input = b"BuildRequires: ".to_vec();
+    input.extend_from_slice(&b"%{?absent}".repeat(1001));
+    input.extend_from_slice(b"spurious-%{name}\n");
+    let mut pp = Preprocessor::new(&input, MacroTable::default(), Mode::Spec);
+    assert_eq!(
+        pp.next().expect("expanded dependency").kind,
+        LineKind::Active(BString::from("BuildRequires: MACRO"))
+    );
+    assert_eq!(pp.diagnostics()[0].error, MacroError::StepLimit.into());
+}
+
+#[test]
 fn config_macro_blocks_are_atomic_verbatim_and_conditional() {
     let input = b"%if 0\nMacros:\n%endif\n%(never evaluated)\n:Macros\n%else\n  MaCRoS:\n%endif\n%global x y\n\xff\n :MaCRoS \n%endif\nX: %{x}\n";
     let mut pp = Preprocessor::new(input, MacroTable::default(), Mode::Config);
