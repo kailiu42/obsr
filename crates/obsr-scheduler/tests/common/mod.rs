@@ -95,7 +95,6 @@ struct Package {
     spec: Option<String>,
     files: Option<BTreeMap<String, String>>,
     no_revision: bool,
-    link_error: Option<String>,
     unavailable_tree: bool,
     flags: BTreeMap<String, String>,
 }
@@ -179,11 +178,10 @@ impl From<BuildDependency> for Dependency {
     }
 }
 
-#[derive(Default)]
 struct SourceFiles {
     manifests: BTreeMap<i64, Vec<TreeEntry>>,
     blobs: BTreeMap<Md5, Vec<u8>>,
-    link_errors: BTreeMap<ProjectName, BTreeMap<PackageName, String>>,
+    storage: StorageClient,
     unavailable_trees: BTreeSet<i64>,
 }
 
@@ -229,20 +227,7 @@ impl SourceProvider for SourceFiles {
         package: &'a PackageName,
         srcmd5: &'a SrcMd5,
     ) -> BoxFuture<'a, Result<ExpandResponse>> {
-        Box::pin(async move {
-            let error = self
-                .link_errors
-                .get(project)
-                .and_then(|packages| packages.get(package))
-                .with_context(|| format!("no _link fixture for {project}/{package}"))?;
-            Ok(ExpandResponse {
-                xsrcmd5: srcmd5.clone(),
-                vrev: None,
-                verifymd5: None,
-                hops: Vec::new(),
-                error: Some(error.clone()),
-            })
-        })
+        self.storage.expand(project, package, srcmd5)
     }
 
     fn blob<'a>(
@@ -418,7 +403,16 @@ impl Fixture {
             ServiceToken::new(token_path),
         )?;
         let solv = SolvFixtures::default();
-        let files = seed(&mut tx, root, &scenario, src_shard, repo_shard, &solv).await?;
+        let files = seed(
+            &mut tx,
+            root,
+            &scenario,
+            src_shard,
+            repo_shard,
+            &solv,
+            storage.clone(),
+        )
+        .await?;
         tx.commit().await?;
         let mut conn = pool.acquire().await?;
         let targets = list_scheduling_targets(&mut conn, &arch)
@@ -977,9 +971,15 @@ async fn seed(
     src_shard: i64,
     repo_shard: i64,
     solv: &SolvFixtures,
+    storage: StorageClient,
 ) -> Result<SourceFiles> {
     let mut ids: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
-    let mut files = SourceFiles::default();
+    let mut files = SourceFiles {
+        storage,
+        manifests: BTreeMap::new(),
+        blobs: BTreeMap::new(),
+        unavailable_trees: BTreeSet::new(),
+    };
     for (project_name, project) in &scenario.projects {
         let id = sqlx::query_scalar(
             "INSERT INTO projects (name, kind, src_shard_id, repo_shard_id)
@@ -1036,7 +1036,11 @@ async fn seed(
             if package.unavailable_tree {
                 files.unavailable_trees.insert(package_id);
             }
-            if let Some(error) = &package.link_error {
+            if package
+                .files
+                .as_ref()
+                .is_some_and(|files| files.contains_key("_link"))
+            {
                 sqlx::query(
                     "INSERT INTO source_tree_entries (package_id, srcmd5, name, md5)
                      VALUES ($1, $2, '/LINK', $2)",
@@ -1045,11 +1049,6 @@ async fn seed(
                 .bind(OLD_SOURCE)
                 .execute(&mut **tx)
                 .await?;
-                files
-                    .link_errors
-                    .entry(project_name.parse()?)
-                    .or_default()
-                    .insert(name.parse()?, error.clone());
             }
             if let Some(manifest) = &package.files {
                 for (name, content) in manifest {

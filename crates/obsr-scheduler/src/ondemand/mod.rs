@@ -135,6 +135,8 @@ pub(crate) async fn compute(
     .map_err(unavailable)?;
 
     if !upload && info.versrel.is_some() {
+        // The source snapshot closes before repository I/O and solving. A build
+        // completed in the meantime can advance this advisory counter.
         let mut conn = pool.acquire().await.map_err(unavailable)?;
         buildinfo::add_build_counter(&mut conn, &target.target, &prepared, &name, &mut info)
             .await

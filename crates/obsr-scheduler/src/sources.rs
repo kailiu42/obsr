@@ -712,7 +712,10 @@ impl Sources {
         let mut srcmd5 = revision.srcmd5.clone();
         let mut vrev = revision.vrev.clone();
         if revision.has_link {
-            let expanded = match self.expand_link(origin.project, &name, &srcmd5).await {
+            let expanded = match self
+                .expand_link(origin.project, &name, &srcmd5, links.is_some())
+                .await
+            {
                 Ok(expanded) => expanded,
                 Err(error) => {
                     if let Some(links) = links {
@@ -725,6 +728,10 @@ impl Sources {
                             links,
                         )
                         .await;
+                    } else {
+                        // The RPC maps provider failures to a generic UNAVAILABLE.
+                        // Only the scheduler records diagnostics in packstatus.
+                        return Err(error);
                     }
                     output.source_error = Some(SourceError::Link(error.to_string()));
                     return Ok(output);
@@ -849,6 +856,7 @@ impl Sources {
         project: &ProjectName,
         package: &PackageName,
         srcmd5: &SrcMd5,
+        populate_cache: bool,
     ) -> Result<Arc<ExpandResponse>> {
         let key = LinkKey {
             project: project.clone(),
@@ -859,8 +867,10 @@ impl Sources {
             return Ok(expanded);
         }
         let expanded = Arc::new(self.inner.source.expand(project, package, srcmd5).await?);
-        // A missing target can appear without a useful hop to index for invalidation.
-        if expanded.error.is_none() {
+        // Only leader checks run serially with event invalidation. A concurrent
+        // RPC could otherwise repopulate the cache with a pre-event expansion.
+        // Missing targets may have no useful hop to index for invalidation.
+        if populate_cache && expanded.error.is_none() {
             self.inner
                 .expansions
                 .insert(key, Arc::clone(&expanded))

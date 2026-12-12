@@ -7,7 +7,7 @@ mod common;
 use std::{collections::BTreeSet, io::Write as _};
 
 use anyhow::{Context, Result};
-use common::{ARCH, Fixture, OLD_SOURCE, REPO};
+use common::{ARCH, Fixture, NEW_SOURCE, OLD_SOURCE, REPO};
 use obsr_model::{
     types::{MultibuildName, PackageCode, SrcMd5},
     xml::{self, BuildInfo, buildinfo::BuildDependency},
@@ -17,6 +17,7 @@ use obsr_storage_client::buildinfo::{
     proto::{GetBuildInfoRequest, get_build_info_request::Subject},
 };
 use tonic::{Code, Status};
+use wiremock::{Mock, ResponseTemplate, matchers::path};
 
 const ROOT: &str = "BuildRoot";
 const APP: &str = "app";
@@ -66,7 +67,6 @@ projects:
       unuploaded: { no_revision: true }
       service: { files: { _service_error: "service ran and failed" } }
       link:
-        link_error: "source update failed"
         files: { _link: '<link package="does-not-exist"/>' }
       no-spec: { files: { README: "this is not a spec" } }
       foreign:
@@ -381,10 +381,75 @@ async fn get_ignores_build_filters_linkedbuild_and_blocking() -> Result<()> {
 }
 
 #[tokio::test]
+async fn only_scheduler_checks_populate_the_floating_link_cache() -> Result<()> {
+    let mut f = Fixture::start_inline(
+        r#"
+projects:
+  Links:
+    config: "Type: spec"
+    packages:
+      app:
+        files:
+          _link: '<link package="upstream"/>'
+          app.spec: "Name: app\nVersion: 1\nRelease: 1\n"
+"#,
+    )
+    .await?;
+    let route = "/v1/package/Links/app/expand";
+    let expansion = |digest: &str| {
+        Mock::given(path(route))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"xsrcmd5": digest, "hops": []})),
+            )
+            .expect(1)
+    };
+    let old = expansion(OLD_SOURCE).mount_as_scoped(&f.server).await;
+    let first = f.checker.buildinfo(get("Links", APP)).await?;
+    assert_eq!(first.srcmd5, Some(OLD_SOURCE.parse()?));
+    drop(old);
+
+    // The link itself is unchanged. A scheduler check must still observe
+    // the newer target rather than reusing an RPC's unindexed result.
+    let new = expansion(NEW_SOURCE).mount_as_scoped(&f.server).await;
+    assert_eq!(f.check("Links").await?.created, 1);
+    let job: String = sqlx::query_scalar("SELECT buildinfo FROM build_jobs")
+        .fetch_one(f.pool())
+        .await?;
+    assert_eq!(
+        xml::from_str::<BuildInfo>(&job)?.srcmd5,
+        Some(NEW_SOURCE.parse()?)
+    );
+    drop(new);
+
+    Mock::given(path(route))
+        .respond_with(ResponseTemplate::new(503).set_body_string("srcstore internal failure"))
+        .expect(1)
+        .mount(&f.server)
+        .await;
+    let cached = f.checker.buildinfo(get("Links", APP)).await?;
+    assert_eq!(cached.srcmd5, Some(NEW_SOURCE.parse()?));
+    f.checker.invalidate_links();
+    assert_status(
+        f.checker.buildinfo(get("Links", APP)).await,
+        Code::Unavailable,
+        "build information is unavailable",
+    );
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos() -> Result<()> {
     // Each expansion fits on its own; together they exceed the parser's document budget.
     let too_expensive = "            Summary: %{rep x 65536}\n".repeat(65);
     let mut f = Fixture::start_inline(&format!("{FAILURE_TARGETS}{too_expensive}")).await?;
+    Mock::given(path("/v1/package/Failures/link/expand"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "xsrcmd5": OLD_SOURCE, "hops": [], "error": "source update failed"
+        })))
+        .mount(&f.server)
+        .await;
 
     for (package, message) in [
         ("missing", "no such package"),
