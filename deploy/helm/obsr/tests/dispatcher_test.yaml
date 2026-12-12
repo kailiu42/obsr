@@ -1,0 +1,278 @@
+suite: dispatcher
+templates:
+  - templates/dispatcher/deployment.yaml
+  - templates/dispatcher/configmap.yaml
+  - templates/dispatcher/service.yaml
+  - templates/dispatcher/serviceaccount.yaml
+  - templates/dispatcher/pdb.yaml
+  - templates/networkpolicy.yaml
+  - templates/storage/shards.yaml
+  - templates/routes.yaml
+release:
+  name: check
+  namespace: build
+tests:
+  - it: does not deploy any dispatcher resources until enabled
+    templates:
+      - templates/dispatcher/deployment.yaml
+      - templates/dispatcher/configmap.yaml
+      - templates/dispatcher/service.yaml
+      - templates/dispatcher/serviceaccount.yaml
+      - templates/dispatcher/pdb.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: keeps existing replicas available during an upgrade and spreads new replicas when possible
+    templates: [templates/dispatcher/deployment.yaml]
+    values: [../ci/gateway-values.yaml]
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 2
+      - equal:
+          path: spec.strategy.rollingUpdate.maxUnavailable
+          value: 0
+      - equal:
+          path: spec.template.spec.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution[0].podAffinityTerm
+          value:
+            topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/component: dispatcher
+                app.kubernetes.io/instance: check
+                app.kubernetes.io/part-of: obsr
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 60
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet
+          value: {path: /readyz, port: admin}
+
+  - it: limits voluntary evictions to one dispatcher Pod
+    templates: [templates/dispatcher/pdb.yaml]
+    values: [../ci/gateway-values.yaml]
+    asserts:
+      - equal:
+          path: spec.maxUnavailable
+          value: 1
+      - equal:
+          path: spec.selector.matchLabels["app.kubernetes.io/component"]
+          value: dispatcher
+
+  - it: uses the backend executable and projects only the requested credential entries
+    templates: [templates/dispatcher/deployment.yaml]
+    values: [../ci/gateway-values.yaml]
+    set:
+      storageAuth.audience: ci-storage
+      oidc.existingSecret: unused-api-secret
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: [dispatcher, --config, /etc/obsr/dispatcher.yaml]
+      - matchRegex:
+          path: spec.template.spec.containers[0].image
+          pattern: '/obsr-backend:'
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: storage-client-token
+            projected:
+              defaultMode: 288
+              sources:
+                - serviceAccountToken:
+                    audience: ci-storage
+                    path: token
+                    expirationSeconds: 3600
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: storage-client-token, mountPath: /var/run/secrets/obsr/storage, readOnly: true}
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: capability-signing
+            secret:
+              secretName: ci-dispatcher-private-key
+              defaultMode: 288
+              items:
+                - {key: signing.pem, path: private.pem}
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: capability-keys
+            projected:
+              sources:
+                - secret:
+                    name: ci-dispatcher-public-keys
+                    items:
+                      - {key: public.pem, path: dispatcher-main.pem}
+      - notContains:
+          path: spec.template.spec.volumes
+          any: true
+          content: {name: oidc}
+
+  - it: points the runtime at the mounted keys while preserving an explicitly empty secure sandbox list
+    templates: [templates/dispatcher/configmap.yaml]
+    values: [../ci/gateway-values.yaml]
+    set:
+      dispatcher.config.dispatcher.secure_sandboxes: []
+    asserts:
+      - equal:
+          path: data["dispatcher.yaml"]
+          parse: yaml
+          innerPath: dispatcher
+          value:
+            listen: 0.0.0.0:9090
+            secure_sandboxes: []
+            capability:
+              signing_kid: dispatcher-main
+              signing_key_file: /etc/obsr/secrets/capability-signing/private.pem
+              verification_keys:
+                - kid: dispatcher-main
+                  public_key_file: /etc/obsr/keys/dispatcher-main.pem
+      - equal:
+          path: data["dispatcher.yaml"]
+          parse: yaml
+          innerPath: oidc.ca_file
+          value: /etc/obsr/ca/ca.crt
+
+  - it: rejects a signing key ID absent from the projected verification keyring
+    templates: [templates/dispatcher/deployment.yaml]
+    values: [../ci/gateway-values.yaml]
+    set:
+      dispatcher.capability.signingKid: unverified
+    asserts:
+      - failedTemplate:
+          errorPattern: signingKid must match a kid
+
+  - it: sets Traefik h2c on the backend Service and does not expose admin
+    templates: [templates/dispatcher/service.yaml]
+    values: [../ci/gateway-values.yaml, ../ci/ingress-traefik-values.yaml]
+    asserts:
+      - equal:
+          path: spec.ports
+          value: [{name: grpc, port: 9090, targetPort: grpc, appProtocol: kubernetes.io/h2c}]
+      - equal:
+          path: metadata.annotations["traefik.ingress.kubernetes.io/service.serversscheme"]
+          value: h2c
+
+  - it: restricts dispatcher ingress to the gateway and worker port
+    templates: [templates/networkpolicy.yaml]
+    values: [../ci/gateway-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-dispatcher
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: edge
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: ci-gateway
+                      app.kubernetes.io/instance: ci-edge
+              ports: [{protocol: TCP, port: 9090}]
+
+  - it: projects a native TLS key pair and client CA only when configured
+    templates: [templates/dispatcher/deployment.yaml]
+    values: [../ci/gateway-values.yaml, ../ci/dispatcher-mtls-values.yaml]
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: dispatcher-tls
+            secret:
+              secretName: ci-dispatcher-tls
+              defaultMode: 288
+              items:
+                - {key: certificate.pem, path: tls.crt}
+                - {key: server.pem, path: tls.key}
+                - {key: clients.pem, path: ca.crt}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: dispatcher-tls, mountPath: /etc/obsr/secrets/dispatcher-tls, readOnly: true}
+
+  - it: configures native mTLS to read the projected client CA
+    templates: [templates/dispatcher/configmap.yaml]
+    values: [../ci/gateway-values.yaml, ../ci/dispatcher-mtls-values.yaml]
+    asserts:
+      - equal:
+          path: data["dispatcher.yaml"]
+          parse: yaml
+          innerPath: dispatcher.tls
+          value:
+            cert_file: /etc/obsr/secrets/dispatcher-tls/tls.crt
+            key_file: /etc/obsr/secrets/dispatcher-tls/tls.key
+            client_ca_file: /etc/obsr/secrets/dispatcher-tls/ca.crt
+
+  - it: does not advertise a native TLS listener as h2c
+    templates: [templates/dispatcher/service.yaml]
+    values: [../ci/gateway-values.yaml, ../ci/dispatcher-mtls-values.yaml, ../ci/ingress-traefik-values.yaml]
+    asserts:
+      - notExists:
+          path: spec.ports[0].appProtocol
+      - notExists:
+          path: metadata.annotations
+
+  - it: rejects routing the chart's h2c gateway to a native TLS listener
+    templates: [templates/routes.yaml]
+    values: [../ci/gateway-values.yaml]
+    set:
+      dispatcher.tls.existingSecret: ci-dispatcher-tls
+    asserts:
+      - failedTemplate:
+          errorPattern: routing.routes.worker requires h2c
+
+  - it: authorizes the same-release dispatcher on repostore without a manual username
+    templates: [templates/storage/shards.yaml]
+    values: [../ci/gateway-values.yaml, ../ci/storage-values.yaml]
+    set:
+      repostore.serviceAuth.allowedServiceAccounts: []
+      fullnameOverride: custom
+    documentSelector:
+      path: metadata.name
+      value: custom-repostore-main-config
+    asserts:
+      - equal:
+          path: data["repostore.yaml"]
+          parse: yaml
+          innerPath: storage.service_auth.allowed_service_accounts
+          value: [system:serviceaccount:build:custom-dispatcher]
+
+  - it: does not project the dispatcher's private key into the repostore Pod
+    templates: [templates/storage/shards.yaml]
+    values: [../ci/gateway-values.yaml, ../ci/storage-values.yaml]
+    documentSelector:
+      path: spec.serviceName
+      value: check-pods-repostore-main
+    asserts:
+      - notContains:
+          path: spec.template.spec.volumes
+          any: true
+          content: {name: capability-signing}
+
+  - it: permits dispatcher traffic to repostore on the internal HTTP port without a Gateway rule
+    templates: [templates/networkpolicy.yaml]
+    values: [../ci/gateway-values.yaml, ../ci/storage-values.yaml]
+    set:
+      networkPolicy.allow.repostore.gateway: false
+    documentSelector:
+      path: metadata.name
+      value: check-repostore
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/component: dispatcher
+                      app.kubernetes.io/instance: check
+                      app.kubernetes.io/part-of: obsr
+              ports: [{protocol: TCP, port: 8080}]

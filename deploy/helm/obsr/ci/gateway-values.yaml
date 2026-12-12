@@ -1,5 +1,6 @@
 global:
   domain: ci.example.test
+  trustedCA: ci-trusted-ca
 api:
   enabled: true
   config:
@@ -9,6 +10,17 @@ webui:
   enabled: true
 dispatcher:
   enabled: true
+  config:
+    oidc:
+      issuer: https://id.ci.example.test/realms/obsr
+  capability:
+    signingKid: dispatcher-main
+    existingSecret: ci-dispatcher-private-key
+    privateKeyKey: signing.pem
+    verificationKeys:
+      - kid: dispatcher-main
+        existingSecret: ci-dispatcher-public-keys
+        publicKeyKey: public.pem
 database:
   url: postgresql://obsr@ci-postgres.obsr.svc.cluster.local/obsr
   existingSecret: ci-database
@@ -39,12 +51,6 @@ routing:
         port: 8080
       timeouts:
         request: 35s
-    worker:
-      component: dispatcher
-      kind: grpc
-      host: worker
-      backend:
-        port: 9090
 networkPolicy:
   gatewayFrom:
     namespaceSelector:

@@ -1,6 +1,7 @@
 {{- define "obsr.networkPolicy" -}}
 {{- $policy := .root.Values.networkPolicy -}}
 {{- $allow := get $policy.allow .component | default dict -}}
+{{- $components := $allow.components | default list -}}
 {{- $ports := $allow.ports -}}
 {{- if include "obsr.isStorage" .component -}}
   {{- $ports = list (include "obsr.storagePort" .) -}}
@@ -10,7 +11,10 @@
     {{- end -}}
   {{- end -}}
 {{- end -}}
-{{- $appIngress := or $allow.components $allow.gateway -}}
+{{- if and (eq .component "repostore") .root.Values.dispatcher.enabled -}}
+  {{- $components = append $components "dispatcher" | uniq -}}
+{{- end -}}
+{{- $appIngress := or $components $allow.gateway -}}
 {{- $ingress := or $appIngress $allow.metrics -}}
 {{- $egress := and $policy.egress.enabled $allow.egress -}}
 {{- if or $ingress $egress }}
@@ -44,7 +48,7 @@ spec:
   ingress:
     {{- if $appIngress }}
     - from:
-        {{- range $allow.components }}
+        {{- range $components }}
         - podSelector:
             matchLabels:
               {{- include "obsr.selectorLabels" (dict "root" $.root "component" .) | nindent 14 }}

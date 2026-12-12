@@ -49,6 +49,9 @@ expect_schema_error /database/url 'database.url=postgres://obsr:bad-example@db.e
 expect_schema_error /migrations/image/digest migrations.image.digest=sha256:abc
 expect_schema_error /api/introspection/key 'api.introspection.key=bad/key'
 expect_schema_error /api/session/key 'api.session.key=bad/key'
+expect_schema_error_args /dispatcher/capability/existingSecret --set dispatcher.enabled=true
+expect_schema_error /dispatcher/tls/existingSecret dispatcher.tls.clientCaKey=clients.pem
+expect_schema_error_args /routing/routes/worker/backend/port --set routing.routes.worker.backend.port=8080
 
 expect_schema_error /redis redis.uriKey=uri
 expect_schema_error /redis/url 'redis.url=https://cache.example.test'
@@ -156,6 +159,8 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" default
   render_case "$version" "$render_dir" digest --set-string "migrations.image.digest=$image_digest"
   render_case "$version" "$render_dir" gateway "${gateway_values[@]}"
+  render_case "$version" "$render_dir" dispatcher-mtls "${gateway_values[@]}" \
+    --values "$fixtures/dispatcher-mtls-values.yaml"
   render_case "$version" "$render_dir" ingress-generic "${gateway_values[@]}" --values "$fixtures/ingress-generic-values.yaml"
   render_case "$version" "$render_dir" ingress-traefik "${gateway_values[@]}" --values "$fixtures/ingress-traefik-values.yaml"
   render_case "$version" "$render_dir" single "${gateway_values[@]}" --values "$fixtures/single-values.yaml"
@@ -173,6 +178,10 @@ for version in 1.34.0 1.37.0; do
     validate_config "$render_dir/gateway.yaml" admin check-migrate-config
     for profile in gateway single dev; do
       validate_config "$render_dir/$profile.yaml" api check-api-config
+    done
+    printf '\n==> Validate dispatcher configuration (Kubernetes %s)\n' "$version"
+    for profile in gateway dispatcher-mtls dev; do
+      validate_config "$render_dir/$profile.yaml" dispatcher check-dispatcher-config
     done
     printf '\n==> Validate storage configuration (Kubernetes %s)\n' "$version"
     validate_config "$render_dir/storage-gateway.yaml" srcstore check-srcstore-primary-config

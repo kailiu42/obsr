@@ -39,6 +39,21 @@ api:
 webui:
   enabled: true
 
+dispatcher:
+  enabled: true
+  config:
+    oidc:
+      issuer: https://id.obsr.localhost:8443/realms/obsr
+      # The development realm uses a shared audience; the worker role still applies.
+      audiences: [obsr-api]
+  capability:
+    signingKid: kind
+    existingSecret: obsr-dispatcher-private-key
+    verificationKeys:
+      - kid: kind
+        existingSecret: obsr-dispatcher-public-key
+        publicKeyKey: public.pem
+
 oidc:
   existingSecret: obsr-oidc
   clientSecretKey: client-secret

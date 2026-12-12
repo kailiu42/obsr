@@ -1,0 +1,14 @@
+{{- if and .Values.dispatcher.enabled (ge (int .Values.dispatcher.replicas) 2) -}}
+{{- $context := dict "root" . "component" "dispatcher" -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "obsr.componentFullname" $context }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "obsr.selectorLabels" $context | nindent 6 }}
+{{- end -}}

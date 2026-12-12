@@ -3,6 +3,10 @@ migrations:
 
 srcstore:
   enabled: true
+  capabilityKeys:
+    - kid: kind
+      existingSecret: obsr-dispatcher-public-key
+      publicKeyKey: public.pem
   serviceAuth:
     allowedServiceAccounts:
       - system:serviceaccount:obsr:obsr-api
@@ -16,6 +20,10 @@ srcstore:
 
 repostore:
   enabled: true
+  capabilityKeys:
+    - kid: kind
+      existingSecret: obsr-dispatcher-public-key
+      publicKeyKey: public.pem
   config:
     signer_endpoint: http://obsr-signer.obsr.svc.cluster.local:8080/
   serviceAuth:
@@ -37,9 +45,16 @@ routing:
       host: storage
       backend:
         port: 8080
+    repo-storage:
+      component: repostore
+      shard: main
+      kind: http
+      host: storage
 
 networkPolicy:
   allow:
     srcstore:
       components: [api]
+      gateway: true
+    repostore:
       gateway: true

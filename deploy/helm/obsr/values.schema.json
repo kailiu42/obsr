@@ -230,10 +230,64 @@
       "properties": { "config": false },
       "unevaluatedProperties": false
     },
-    "srcstore": { "$ref": "#/$defs/storageRole" },
+    "srcstore": {
+      "$ref": "#/$defs/storageRole",
+      "if": { "properties": { "enabled": { "const": true } } },
+      "then": {
+        "properties": {
+          "serviceAuth": { "properties": { "allowedServiceAccounts": { "minItems": 1 } } }
+        }
+      }
+    },
     "repostore": { "$ref": "#/$defs/storageRole" },
     "scheduler": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
-    "dispatcher": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
+    "dispatcher": {
+      "allOf": [{ "$ref": "#/$defs/componentBase" }],
+      "unevaluatedProperties": false,
+      "required": ["replicas", "capability", "tls"],
+      "properties": {
+        "capability": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["signingKid", "existingSecret", "privateKeyKey", "verificationKeys"],
+          "properties": {
+            "signingKid": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/capabilityKeyId" }] },
+            "existingSecret": { "$ref": "#/$defs/optionalReference" },
+            "privateKeyKey": { "$ref": "#/$defs/secretKey" },
+            "verificationKeys": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/capabilityVerificationKey" }
+            }
+          }
+        },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["existingSecret", "certKey", "keyKey", "clientCaKey"],
+          "properties": {
+            "existingSecret": { "$ref": "#/$defs/optionalReference" },
+            "certKey": { "$ref": "#/$defs/secretKey" },
+            "keyKey": { "$ref": "#/$defs/secretKey" },
+            "clientCaKey": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/secretKey" }] }
+          },
+          "if": { "properties": { "clientCaKey": { "minLength": 1 } } },
+          "then": { "properties": { "existingSecret": { "minLength": 1 } } }
+        }
+      },
+      "if": { "properties": { "enabled": { "const": true } } },
+      "then": {
+        "properties": {
+          "capability": {
+            "properties": {
+              "signingKid": { "minLength": 1 },
+              "existingSecret": { "minLength": 1 },
+              "verificationKeys": { "minItems": 1 }
+            }
+          }
+        }
+      }
+    },
     "signer": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
     "publisher": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
     "worker": {
@@ -308,6 +362,17 @@
       "anyOf": [{ "const": "" }, { "$ref": "#/$defs/dnsSubdomain" }]
     },
     "secretKey": { "type": "string", "pattern": "^[a-zA-Z0-9._-]+$", "maxLength": 253 },
+    "capabilityKeyId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+    "capabilityVerificationKey": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kid", "existingSecret", "publicKeyKey"],
+      "properties": {
+        "kid": { "$ref": "#/$defs/capabilityKeyId" },
+        "existingSecret": { "$ref": "#/$defs/dnsSubdomain" },
+        "publicKeyKey": { "$ref": "#/$defs/secretKey" }
+      }
+    },
     "stringMap": { "type": "object", "additionalProperties": { "type": "string" } },
     "image": {
       "type": "object",
@@ -391,24 +456,12 @@
         "capabilityKeys": {
           "type": "array",
           "uniqueItems": true,
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["kid", "existingSecret", "publicKeyKey"],
-            "properties": {
-              "kid": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
-              "existingSecret": { "$ref": "#/$defs/dnsSubdomain" },
-              "publicKeyKey": { "$ref": "#/$defs/secretKey" }
-            }
-          }
+          "items": { "$ref": "#/$defs/capabilityVerificationKey" }
         }
       },
       "if": { "properties": { "enabled": { "const": true } } },
       "then": {
-        "properties": {
-          "shards": { "minItems": 1 },
-          "serviceAuth": { "properties": { "allowedServiceAccounts": { "minItems": 1 } } }
-        }
+        "properties": { "shards": { "minItems": 1 } }
       }
     },
     "storageShard": {
@@ -501,7 +554,14 @@
       },
       "else": {
         "required": ["backend"],
-        "not": { "required": ["shard"] }
+        "not": { "required": ["shard"] },
+        "if": { "properties": { "component": { "const": "dispatcher" } } },
+        "then": {
+          "properties": {
+            "kind": { "const": "grpc" },
+            "backend": { "properties": { "port": { "const": 9090 } } }
+          }
+        }
       }
     },
     "selector": {

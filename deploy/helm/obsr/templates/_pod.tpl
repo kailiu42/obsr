@@ -56,6 +56,8 @@ readinessProbe:
 {{- $config := dict -}}
 {{- if eq .component "api" -}}
   {{- $config = include "obsr.api.configDefaults" . | fromYaml -}}
+{{- else if eq .component "dispatcher" -}}
+  {{- $config = include "obsr.dispatcher.configDefaults" . | fromYaml -}}
 {{- end -}}
 {{- range $dependency := .dependencies -}}
   {{- $values := get $.root.Values $dependency -}}

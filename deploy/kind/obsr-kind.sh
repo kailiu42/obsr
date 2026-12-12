@@ -214,6 +214,15 @@ up() {
     ' | secret_stream
     k -n obsr create secret generic obsr-api-session --from-file="keys=$state/api-session.keys" \
         --dry-run=client -o yaml | secret_stream
+    if [[ ! -s $state/dispatcher-private.pem ]]; then
+        openssl genpkey -algorithm Ed25519 -out "$state/dispatcher-private.pem.next"
+        mv "$state/dispatcher-private.pem.next" "$state/dispatcher-private.pem"
+    fi
+    k -n obsr create secret generic obsr-dispatcher-private-key \
+        --from-file="private.pem=$state/dispatcher-private.pem" --dry-run=client -o yaml | secret_stream
+    openssl pkey -in "$state/dispatcher-private.pem" -pubout |
+        k -n obsr create secret generic obsr-dispatcher-public-key \
+            --from-file=public.pem=/dev/stdin --dry-run=client -o yaml | secret_stream
     copy_secret obsr-valkey
     grep -v '^OBSR_VALKEY_PASSWORD=' "$state/credentials.env" |
         k -n obsr-deps create secret generic obsr-keycloak \
@@ -257,7 +266,8 @@ deploy() {
     require_cluster
     h upgrade --install obsr "$here/../helm/obsr" --namespace obsr \
         -f "$here/values-dev.yaml" --set-string "global.domain=$domain" \
-        --set-string "api.config.oidc.issuer=$issuer" "$@"
+        --set-string "api.config.oidc.issuer=$issuer" \
+        --set-string "dispatcher.config.oidc.issuer=$issuer" "$@"
 }
 deploy_worker() {
     require_cluster

@@ -2,7 +2,7 @@
 
 This chart supplies the deployment conventions for OBSR and runs the
 OBS-compatible API, browser UI, source and repository storage shards,
-and build workers.
+dispatcher, and build workers.
 Kubernetes 1.34 or newer and Helm 3.18 or newer are required. For a local
 cluster see the [kind guide](../../kind/); for production see the
 [RKE2 example](docs/rke2.md).
@@ -106,10 +106,11 @@ networkPolicy:
       gateway: true
 ```
 
-- Give repository storage its own `repostore.shards` and
-  `repostore.serviceAuth.allowedServiceAccounts`, and set
+- Give repository storage its own `repostore.shards`, and set
   `repostore.config.signer_endpoint` to the signer HTTP(S) URL without
-  credentials. Both stores use the shared PostgreSQL values above.
+  credentials. The dispatcher in the same release is allowed by default;
+  add other callers to `repostore.serviceAuth.allowedServiceAccounts`.
+  Both stores use the shared PostgreSQL values above.
 - Each shard has a single-replica StatefulSet and a `ReadWriteOnce`
   claim for `/var/lib/obsr/data`; add shards instead of scaling replicas.
   Omit `persistence.storageClassName` to use the cluster default or set it
@@ -201,14 +202,66 @@ configuration if it does not implement the desired per-route behavior.
 
 For Ingress, choose `routing.ingress.preset: generic` to pass through
 per-route annotations, or `traefik` to also select the `obsr-grpc`
-entryPoint on gRPC routes. For Traefik h2c, annotate the backend **Service**
-with `traefik.ingress.kubernetes.io/service.serversscheme: h2c`; use a
-non-443 port that does not start with `https`. Set the Ingress TLS Secret
+entryPoint on gRPC routes and annotate the dispatcher Service for h2c.
+Set the Ingress TLS Secret
 and configure the controller to avoid request body limits or buffering on
 streaming routes, support URLs of at least 20,000 bytes, and allow SSE and
 logs to run for at least an hour. These are controller settings, not
 portable Ingress fields. Test h2c and long-lived streams through the actual
 controller before deploying workers.
+
+## Worker gateway
+
+Enable `dispatcher` to run `obsr-backend` as the worker gateway. Configure
+the shared PostgreSQL and Valkey connections and run migrations before
+starting the dispatcher. Set `dispatcher.config.oidc.issuer` to the provider
+URL; use `global.trustedCA` for a private issuer CA. The worker token must
+carry the `obsr-dispatcher` audience and the `obsr-worker` role in `roles`
+unless you override those settings. Give each worker pool its own OIDC client:
+workers sharing an OIDC subject can claim each other's worker IDs.
+
+```yaml
+dispatcher:
+  enabled: true
+  config:
+    oidc:
+      issuer: https://id.example.net/realms/obsr
+  capability:
+    signingKid: dispatcher-main
+    existingSecret: dispatcher-private-key
+    verificationKeys:
+      - kid: dispatcher-main
+        existingSecret: dispatcher-public-keys
+        publicKeyKey: dispatcher-main.pem
+```
+
+Create the referenced Secrets in the release namespace. The signing Secret
+holds an unencrypted Ed25519 PKCS#8 PEM under `private.pem` (override with
+`privateKeyKey`). Keep it separate from the public key Secrets. Each
+`verificationKeys` entry selects an Ed25519 public key in SPKI PEM format;
+the list must include `signingKid`. Configure the same public keys in
+`srcstore.capabilityKeys` and `repostore.capabilityKeys`. To rotate, roll out
+the new public key to every verifier before switching `signingKid` and
+the private key. Keep the old public key until tokens signed by it expire.
+When updating Secret contents in place, roll the affected Pods to load the
+new keys.
+
+The default `worker.<global.domain>` route terminates TLS at the Gateway
+or Ingress and forwards h2c to port 9090. Enable HTTP/2 end to end and set
+controller timeouts to allow long-lived bidirectional gRPC streams. For
+direct TLS, remove `routing.routes.worker` (set it to `null`) and set
+`dispatcher.tls.existingSecret` to a Secret containing `tls.crt` and `tls.key`.
+Set `dispatcher.tls.clientCaKey` to a CA bundle key in that Secret to require
+worker client certificates. Front this Service with TLS passthrough, not
+the chart's h2c route, and allow only the intended clients in NetworkPolicy.
+
+The dispatcher starts with two replicas, allows one voluntary disruption,
+and rolls with one extra Pod and no planned unavailability. Budget
+`dispatcher.config.database.max_connections` plus two PostgreSQL connections
+per Pod for notifications and reaper election, including the surge Pod.
+If you restrict egress, allow DNS, PostgreSQL, Valkey, the OIDC issuer and
+repostore. The dispatcher uses a projected `storageAuth.audience` token to
+commit results to repostore.
 
 ## Build workers
 
