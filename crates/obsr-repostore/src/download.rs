@@ -9,6 +9,8 @@ use axum::response::{IntoResponse, Response, Result};
 use axum::routing::get;
 use obsr_db::build::binaries::{BinaryRepository, PgBinaries};
 use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, PgBuildJobs};
+use obsr_db::build::meta::{BuildMetaContents, BuildMetaRepository, PgBuildMeta};
+use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMetaRepository};
 use obsr_db::build::{Target, describe_target, resolve_target};
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_filestore::layout::RepoLayout;
@@ -18,12 +20,12 @@ use obsr_model::types::{
 };
 use obsr_proto::capability::StorageAccess;
 use obsr_storage_client::routes::{
-    FULL_SOLV_PATH, GENBUILDREQS_PATH, JOB_LOG_PATH, PACKAGE_LOG_PATH, REPO_BINARY_PATH,
-    REPOSITORY_BINARY_PATH, WORKER_BINARY_PATH,
+    BUILD_META_PATH, FULL_SOLV_PATH, GENBUILDREQS_PATH, JOB_LOG_PATH, PACKAGE_LOG_PATH,
+    REPO_BINARY_PATH, REPOSITORY_BINARY_PATH, WORKER_BINARY_PATH,
 };
 use obsr_storage_client::server::auth::{AuthError, ServiceCaller, WorkerCaller};
 use obsr_storage_client::server::response::{ApiError, BlobRead, ReadMethod, ReadSelection};
-use obsr_storage_client::v1::{LogSelect, OBSR_FULL_GENERATION};
+use obsr_storage_client::v1::{BuildMetaKind, LogSelect, OBSR_FULL_GENERATION};
 use serde::Deserialize;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
 
@@ -48,6 +50,7 @@ pub(crate) fn routes() -> Router<RepostoreHandle> {
         .route(PACKAGE_LOG_PATH, get(package_log).head(package_log))
         .route(JOB_LOG_PATH, get(job_log).head(job_log))
         .route(GENBUILDREQS_PATH, get(generated_buildreqs))
+        .route(BUILD_META_PATH, get(build_meta))
 }
 
 pub(crate) fn worker_routes() -> Router<RepostoreHandle> {
@@ -269,6 +272,101 @@ async fn generated_buildreqs(
     serve_unindexed(reader, &method, &headers).await
 }
 
+#[derive(Deserialize)]
+struct MetaQuery {
+    #[serde(default)]
+    kind: BuildMetaKind,
+}
+
+async fn build_meta(
+    _caller: ServiceCaller,
+    State(state): State<RepostoreHandle>,
+    path: PackageRoute,
+    query: std::result::Result<Query<MetaQuery>, QueryRejection>,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let Path((project, repository, arch, package)) = path.map_err(invalid_path)?;
+    let Query(MetaQuery { kind }) = query.map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_meta_kind",
+            "expected kind=last or kind=success",
+        )
+    })?;
+    let target = local_target(&state, &Prpa::new(project, repository, arch)).await?;
+    let (reader, etag) = {
+        let _guard = read_view(&state, &target).await?;
+        let mut conn = state.db.pool().acquire().await.map_err(internal_error)?;
+        let (contents, md5) = match kind {
+            BuildMetaKind::Last => {
+                let row = PgBuildMeta
+                    .get(&mut conn, &target, &package)
+                    .await
+                    .map_err(internal_error)?
+                    .ok_or_else(not_found)?;
+                (row.metadata.contents, row.metadata.meta_md5)
+            }
+            BuildMetaKind::Success => {
+                let mut rows = PgSuccessMeta
+                    .get_many(&mut conn, &target, std::slice::from_ref(&package))
+                    .await
+                    .map_err(internal_error)?;
+                let row = rows.remove(&package).ok_or_else(not_found)?;
+                (row.metadata.contents, row.metadata.meta_md5)
+            }
+        };
+        drop(conn);
+
+        let etag = strong_etag(md5);
+        if if_none_match(&headers, &etag) {
+            return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response());
+        }
+        let size = match contents {
+            BuildMetaContents::Inline(text) => return Ok(meta_response(etag, Body::from(text))),
+            BuildMetaContents::OnVolume { size } => size,
+        };
+        let layout = match kind {
+            BuildMetaKind::Last => RepoLayout::meta,
+            BuildMetaKind::Success => RepoLayout::success_meta,
+        };
+        let path = layout(target.repository_id, &target.arch, &package).map_err(store_error)?;
+        let reader = match state.volume.open_object(&path).await {
+            Err(StoreError::NotFound) => {
+                tracing::warn!(path = path.as_str(), "indexed build metadata is absent");
+                return Err(view_unavailable().into());
+            }
+            result => result.map_err(store_error)?,
+        };
+        if reader.len() != size {
+            tracing::warn!(
+                path = path.as_str(),
+                expected = size,
+                actual = reader.len(),
+                "indexed build metadata size differs"
+            );
+            return Err(view_unavailable().into());
+        }
+        (reader, etag)
+    };
+    let size = reader.len();
+    let stream = reader.range(0, size).await.map_err(store_error)?;
+    Ok(meta_response(etag, Body::from_stream(stream)))
+}
+
+fn meta_response(etag: HeaderValue, body: Body) -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            ),
+            (header::ETAG, etag),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 async fn full_solv(
     _caller: ServiceCaller,
     State(state): State<RepostoreHandle>,
@@ -320,7 +418,7 @@ async fn full_solv(
     Ok(response)
 }
 
-async fn local_target(state: &RepostoreState, prpa: &Prpa) -> Result<Target> {
+pub(crate) async fn local_target(state: &RepostoreState, prpa: &Prpa) -> Result<Target> {
     let mut conn = state.db.pool().acquire().await.map_err(internal_error)?;
     let project = PgProjects
         .get_by_name(&mut conn, prpa.project())
@@ -476,7 +574,7 @@ fn strong_etag(token: impl Display) -> HeaderValue {
     HeaderValue::try_from(format!("\"{token}\"")).expect("digest and generation tags are ASCII")
 }
 
-fn invalid_path(_: PathRejection) -> ApiError {
+pub(crate) fn invalid_path(_: PathRejection) -> ApiError {
     ApiError::new(
         StatusCode::BAD_REQUEST,
         "invalid_path",

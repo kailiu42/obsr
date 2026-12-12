@@ -1,12 +1,13 @@
 //! Import settlement in PostgreSQL followed by replayable publication on the volume.
 
 mod extract;
-mod journal;
-mod recovery;
+pub(crate) mod journal;
+pub(crate) mod recovery;
 
 use anyhow::{Context, Result};
 use obsr_db::build::jobs::{BuildImport, BuildJobRepository as _, FailureStage, PgBuildJobs};
 use obsr_db::build::meta::{BuildMetaRepository as _, PgBuildMeta};
+use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository as _};
 use obsr_db::build::{BuildError, Target};
 use sqlx::{Acquire as _, PgTransaction};
 use tokio::sync::{OwnedMutexGuard, OwnedRwLockWriteGuard};
@@ -19,7 +20,7 @@ use self::journal::{Journal, Prepared, Publish};
 
 pub(crate) use self::recovery::replay_target;
 
-const MAX_SETTLEMENT_TRIES: usize = 3;
+pub(crate) const MAX_SETTLEMENT_TRIES: usize = 3;
 
 /// Replays committed filesystem changes and removes abandoned staging at startup.
 pub(crate) async fn recover(state: &RepostoreState) -> Result<()> {
@@ -108,12 +109,12 @@ async fn prepare<'s>(
     claim: Claim<'s>,
 ) -> Result<Option<PendingImport<'s>>> {
     let Claim {
-        import,
+        mut import,
         mut tx,
         _import_guard,
     } = claim;
     let journal = Journal::new(&import)?;
-    let prepared = match journal.prepare(state, &mut tx, &import).await {
+    let prepared = match journal.prepare(state, &mut tx, &mut import).await {
         Ok(prepared) => prepared,
         Err(error) if error.is::<InvalidResult>() => {
             settle_invalid(state, tx, &import, &journal, error).await?;
@@ -122,10 +123,10 @@ async fn prepare<'s>(
         Err(error) => return Err(error).context("preparing build result"),
     };
     let mut settlement = tx.begin().await?;
-    let delta = match write_settlement(&mut settlement, &import, &prepared).await {
-        Ok(delta) => {
+    let (publish, delta) = match write_settlement(&mut settlement, &import, prepared).await {
+        Ok(result) => {
             settlement.commit().await?;
-            delta
+            result
         }
         Err(error)
             if matches!(
@@ -145,7 +146,7 @@ async fn prepare<'s>(
         tx,
         _import_guard,
         journal,
-        publish: prepared.publish,
+        publish,
         delta,
     }))
 }
@@ -201,23 +202,37 @@ async fn commit_for_publication(
 async fn write_settlement(
     tx: &mut PgTransaction<'_>,
     import: &BuildImport,
-    prepared: &Prepared,
-) -> Result<Option<full::Delta>> {
+    prepared: Prepared,
+) -> Result<(Publish, Option<full::Delta>)> {
     let delta = if prepared.publish.is_success() {
-        Some(
-            full::replace_results(tx, &import.target, &import.package_name, &prepared.binaries)
-                .await?,
+        full::replace_many(
+            tx,
+            &import.target,
+            &[(&import.package_name, Some(&prepared.binaries))],
         )
+        .await?
     } else {
         None
     };
-    if let Some(meta) = &prepared.metadata {
+    if let Some(meta) = prepared.metadata {
         PgBuildMeta
-            .put(tx, &import.target, &import.package_name, meta)
+            .put(tx, &import.target, &import.package_name, &meta)
             .await?;
+        if prepared.publish.is_success() {
+            let success = SuccessMeta {
+                srcmd5: meta.srcmd5,
+                meta_md5: meta.meta_md5,
+                contents: meta.contents,
+                job_id: meta.job_id,
+                job_attempt: meta.job_attempt,
+            };
+            PgSuccessMeta
+                .put(tx, &import.target, &import.package_name, &success)
+                .await?;
+        }
     }
     PgBuildJobs.mark_imported(tx, import.job).await?;
-    Ok(delta)
+    Ok((prepared.publish, delta))
 }
 
 async fn settle_invalid(

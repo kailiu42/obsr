@@ -76,6 +76,10 @@ fn build_view_keeps_flavored_packages_and_reserved_siblings_distinct() -> Result
             "build/721/aarch64/:meta/pkg:debug",
         ),
         (
+            RepoLayout::success_meta(repository_id, &arch, &package)?,
+            "build/721/aarch64/:meta.success/pkg:debug",
+        ),
+        (
             RepoLayout::success_log(repository_id, &arch, &package)?,
             "build/721/aarch64/:logfiles.success/pkg:debug",
         ),

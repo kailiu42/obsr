@@ -33,25 +33,38 @@ struct Selection {
     size: u64,
 }
 
-/// Replaces the build result and reconciles its old and new binary names in the same transaction.
+/// `None` wipes an existing result; `Some` imports a result even if it has no binaries.
+type Replacement<'a> = (&'a MultibuildName, Option<&'a [BinaryFile]>);
+
+/// Reconcile all affected names once, after replacing every producer in the batch.
 ///
 /// Call under the target lock. A catalog generation conflict must roll back the caller's
 /// transaction before retrying.
-pub(crate) async fn replace_results(
+pub(crate) async fn replace_many(
     tx: &mut PgTransaction<'_>,
     target: &Target,
-    package: &MultibuildName,
-    files: &[BinaryFile],
-) -> Result<Delta> {
+    replacements: &[Replacement<'_>],
+) -> Result<Option<Delta>> {
     let before = PgBinaries.full_generation(tx, target).await?;
-    let old = PgBinaries.list_package(tx, target, package).await?;
-    let affected: BTreeSet<_> = old
-        .iter()
-        .map(|row| &row.file)
-        .chain(files)
-        .filter_map(|file| Candidate::header(file).map(|(header, _)| header.name.as_str()))
-        .collect();
-    let affected: Vec<_> = affected.into_iter().collect();
+    let mut names = BTreeSet::new();
+    let mut changes = Vec::new();
+    for &(package, replacement) in replacements {
+        let old = PgBinaries.list_package(tx, target, package).await?;
+        if old.is_empty() && replacement.is_none() {
+            continue;
+        }
+        let files = replacement.unwrap_or_default();
+        changes.push((package, files));
+        for file in old.iter().map(|row| &row.file).chain(files) {
+            if let Some((header, _)) = Candidate::header(file) {
+                names.insert(header.name.clone());
+            }
+        }
+    }
+    if changes.is_empty() {
+        return Ok(None);
+    }
+    let affected: Vec<_> = names.iter().map(String::as_str).collect();
     let mut affected_paths = Vec::with_capacity(affected.len() * select::SUFFIXES.len());
     for name in &affected {
         for suffix in select::SUFFIXES {
@@ -60,9 +73,12 @@ pub(crate) async fn replace_results(
     }
     let previous = PgBinaries.resolve_full(tx, target, &affected_paths).await?;
 
-    let replaced = PgBinaries
-        .replace_package_results(tx, target, package, files, Some(before))
-        .await?;
+    let mut replaced = before;
+    for (package, files) in changes {
+        replaced = PgBinaries
+            .replace_package_results(tx, target, package, files, Some(replaced))
+            .await?;
+    }
     let candidates = PgBinaries.list_by_names(tx, target, &affected).await?;
 
     let mut candidates: Vec<_> = candidates
@@ -112,20 +128,19 @@ pub(crate) async fn replace_results(
     let after = PgBinaries
         .update_full_entries(tx, target, &changes, replaced)
         .await?;
-    Ok(Delta {
+    Ok(Some(Delta {
         before,
         after,
         removed,
         selected,
-    })
+    }))
 }
 
 /// Publishes the catalog delta after the caller commits PostgreSQL and installs the package view.
 ///
 /// The caller must hold the view write lock through publication.
-pub(crate) async fn apply(state: &RepostoreState, target: &Target, delta: Delta) -> Result<()> {
-    solv::materialize(state, target, Some(delta)).await?;
-    Ok(())
+pub(crate) async fn apply(state: &RepostoreState, target: &Target, delta: Delta) -> Result<u64> {
+    solv::materialize(state, target, Some(delta)).await
 }
 
 /// Repairs or creates `:full` and its cache for the current catalog generation.

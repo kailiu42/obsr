@@ -1,0 +1,269 @@
+use std::{fs, slice};
+
+use obsr_db::build::history::{PackageHistoryRow, package_history};
+use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMetaRepository as _};
+use obsr_filestore::VolumePath;
+use obsr_storage_client::v1::{MAX_WIPE_JSON_BYTES, MAX_WIPE_PACKAGES, WipeResponse};
+
+use super::*;
+use crate::wipe as wipe_service;
+
+const BUILT_REQUIREMENTS: &[u8] = b"BuildRequires: demo\n";
+const WORKER_META: &[u8] = b"0123456789abcdef0123456789abcdef  pkg\n";
+
+#[tokio::test]
+async fn wipe_removes_results_and_preserves_history_and_buildreqs() -> anyhow::Result<()> {
+    let fixture = built_fixture().await?;
+    let before = fixture.generation().await?;
+    let history = history(&fixture).await?;
+    assert_eq!(history.len(), 1, "the successful build has a history entry");
+    assert_catalog(&fixture, true).await?;
+    assert_result_paths(&fixture, true)?;
+
+    let oversized = "x".repeat(MAX_WIPE_JSON_BYTES);
+    for packages in [
+        vec![PACKAGE; MAX_WIPE_PACKAGES + 1],
+        vec![oversized.as_str()],
+    ] {
+        let response = post_wipe(&fixture, REPO_URL, SERVICE, &packages).await?;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    assert_eq!(wipe(&fixture, &[]).await?, u64::try_from(before)?);
+    assert_catalog(&fixture, true).await?;
+    assert_result_paths(&fixture, true)?;
+
+    let generation = wipe(&fixture, &[PACKAGE, PACKAGE]).await?;
+    assert!(generation > u64::try_from(before)?);
+    assert_wiped(&fixture, generation, &history).await?;
+
+    assert_eq!(wipe(&fixture, &[PACKAGE]).await?, generation);
+    assert_eq!(u64::try_from(fixture.generation().await?)?, generation);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wipe_recovers_on_either_side_of_the_postgres_commit() -> anyhow::Result<()> {
+    let fixture = built_fixture().await?;
+    let before = fixture.generation().await?;
+    let previous_history = history(&fixture).await?;
+    let intent = RepoLayout::tmp(fixture.target.repository_id, &fixture.target.arch)?
+        .join("wipe")?
+        .join("intent.json")?;
+    let intent_path = fixture.dir.path().join(intent.as_str());
+
+    // Intent durable, but PostgreSQL rolled back. Startup must preserve the published view.
+    stage_intent(&fixture, &intent).await?;
+    importer::recover(&fixture.store.state).await?;
+    assert!(
+        !intent_path.try_exists()?,
+        "rolled-back intent was not retired",
+    );
+    assert_eq!(fixture.generation().await?, before);
+    assert_catalog(&fixture, true).await?;
+    assert_result_paths(&fixture, true)?;
+    assert_full_solv(
+        fixture.download(&format!("{REPO_URL}/_full.solv")).await,
+        before,
+        "1",
+    )
+    .await?;
+
+    // PostgreSQL committed, but nothing was published to the volume. Discard the
+    // in-memory marker: startup only has the durable intent and the catalog.
+    stage_intent(&fixture, &intent).await?;
+    let state = &fixture.store.state;
+    {
+        let _guard = state.import_lock(&fixture.target).lock_owned().await;
+        let _view = state.view_lock(&fixture.target).write_owned().await;
+        let _delta =
+            wipe_service::commit(state, &fixture.target, slice::from_ref(&fixture.package)).await?;
+        state.mark_settled(&fixture.target);
+    }
+    let generation = fixture.generation().await?;
+    assert!(generation > before);
+    assert_result_paths(&fixture, true)?;
+
+    importer::recover(&fixture.store.state).await?;
+    assert!(
+        !intent_path.try_exists()?,
+        "committed intent was not retired",
+    );
+    assert_wiped(&fixture, u64::try_from(generation)?, &previous_history).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wipe_rejects_nonlocal_targets_and_worker_requests() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    let lease = fixture.schedule().await?;
+    let capability = capability(lease, 0, 0);
+    let missing = format!("/v1/repo/{PROJECT}/missing/{ARCH}");
+    let external = format!("/repos/main{REPO_URL}");
+    for (base, token, status) in [
+        (missing.as_str(), SERVICE, StatusCode::NOT_FOUND),
+        (REMOTE_REPO_URL, SERVICE, StatusCode::MISDIRECTED_REQUEST),
+        (REPO_URL, capability.as_str(), StatusCode::FORBIDDEN),
+        (external.as_str(), SERVICE, StatusCode::NOT_FOUND),
+    ] {
+        let response = post_wipe(&fixture, base, token, &[PACKAGE]).await?;
+        assert_eq!(response.status(), status, "POST {base}/_wipe");
+    }
+    fixture.close().await;
+    Ok(())
+}
+
+async fn built_fixture() -> anyhow::Result<Fixture> {
+    let fixture = Fixture::start().await?;
+    let meta = large_meta(SRC, "wipe");
+    for (outcome, uploads) in [
+        (
+            BuildOutcome::Succeeded,
+            &[
+                ("payload.rpm", RPM_1),
+                ("meta", WORKER_META),
+                ("logfile", FIRST_LOG),
+            ][..],
+        ),
+        (
+            BuildOutcome::Failed,
+            &[("meta", WORKER_META), ("logfile", b"failed build\n")][..],
+        ),
+        (
+            BuildOutcome::GenBuildReqs,
+            &[
+                ("_generated_buildreqs", BUILT_REQUIREMENTS),
+                ("logfile", b"requirements\n"),
+            ][..],
+        ),
+    ] {
+        let lease = fixture.schedule_with_meta(&meta).await?;
+        let files = fixture.stage(lease, uploads).await;
+        assert_eq!(
+            settlement(fixture.commit(lease, outcome, files).await).await,
+            CommitResponse::Accepted,
+        );
+        assert!(importer::import_one(&fixture.store.state).await?);
+    }
+    Ok(fixture)
+}
+
+async fn history(fixture: &Fixture) -> anyhow::Result<Vec<PackageHistoryRow>> {
+    let mut conn = fixture.db().pool().acquire().await?;
+    Ok(package_history(&mut conn, &fixture.target, &fixture.package, 10).await?)
+}
+
+async fn post_wipe(
+    fixture: &Fixture,
+    base: &str,
+    token: &str,
+    packages: &[&str],
+) -> anyhow::Result<Response> {
+    let body = serde_json::to_vec(&serde_json::json!({ "packages": packages }))?;
+    Ok(send(
+        &fixture.app,
+        Method::POST,
+        &format!("{base}/_wipe"),
+        token,
+        &[("content-type", "application/json")],
+        body,
+    )
+    .await)
+}
+
+async fn wipe(fixture: &Fixture, packages: &[&str]) -> anyhow::Result<u64> {
+    let response = post_wipe(fixture, REPO_URL, SERVICE, packages).await?;
+    assert_eq!(response.status(), StatusCode::OK, "wiping {packages:?}");
+    let response: WipeResponse = serde_json::from_slice(&bytes(response).await)?;
+    Ok(response.generation)
+}
+
+async fn stage_intent(fixture: &Fixture, path: &VolumePath) -> anyhow::Result<()> {
+    let body = serde_json::to_vec(&serde_json::json!({ "packages": [PACKAGE] }))?;
+    let mut writer = fixture.store.state.volume.writer().await?;
+    writer.write_chunk(&body).await?;
+    writer.commit_replace(path).await?;
+    Ok(())
+}
+
+async fn assert_catalog(fixture: &Fixture, present: bool) -> anyhow::Result<()> {
+    let mut conn = fixture.db().pool().acquire().await?;
+    let target = &fixture.target;
+    let package = &fixture.package;
+    let binaries = PgBinaries.list_package(&mut conn, target, package).await?;
+    assert_eq!(!binaries.is_empty(), present, "package binaries");
+    let entries = PgBinaries.list_full(&mut conn, target).await?;
+    assert_eq!(!entries.is_empty(), present, "selected binaries");
+    let last = PgBuildMeta.get(&mut conn, target, package).await?;
+    assert_eq!(last.is_some(), present, "last build metadata");
+    let success = PgSuccessMeta
+        .get_many(&mut conn, target, slice::from_ref(package))
+        .await?;
+    assert_eq!(
+        success.contains_key(package),
+        present,
+        "successful build metadata",
+    );
+    Ok(())
+}
+
+fn assert_result_paths(fixture: &Fixture, present: bool) -> anyhow::Result<()> {
+    let repo = fixture.target.repository_id;
+    let arch = &fixture.target.arch;
+    let package = &fixture.package;
+    for path in [
+        RepoLayout::package(repo, arch, package)?,
+        RepoLayout::full(repo, arch)?.join(FULL_NAME)?,
+        RepoLayout::success_log(repo, arch, package)?,
+        RepoLayout::failure_log(repo, arch, package)?,
+        RepoLayout::meta(repo, arch, package)?,
+        RepoLayout::success_meta(repo, arch, package)?,
+    ] {
+        assert_eq!(
+            fixture.dir.path().join(path.as_str()).try_exists()?,
+            present,
+            "volume path {}",
+            path.as_str(),
+        );
+    }
+    let requirements = RepoLayout::genbuildreqs(repo, arch, package)?;
+    assert_eq!(
+        fs::read(fixture.dir.path().join(requirements.as_str()))?,
+        BUILT_REQUIREMENTS,
+        "generated build requirements must survive a wipe",
+    );
+    Ok(())
+}
+
+async fn assert_wiped(
+    fixture: &Fixture,
+    generation: u64,
+    previous_history: &[PackageHistoryRow],
+) -> anyhow::Result<()> {
+    assert_catalog(fixture, false).await?;
+    assert_result_paths(fixture, false)?;
+    assert_eq!(history(fixture).await?, previous_history);
+    let postgres = fixture.generation().await?;
+    assert_eq!(generation, u64::try_from(postgres)?);
+
+    // Check the marker before the GET, which can itself repair an outdated cache.
+    let marker = RepoLayout::full_generation(fixture.target.repository_id, &fixture.target.arch)?;
+    assert_eq!(
+        fs::read_to_string(fixture.dir.path().join(marker.as_str()))?.trim(),
+        postgres.to_string(),
+    );
+    let response = fixture.download(&format!("{REPO_URL}/_full.solv")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[OBSR_FULL_GENERATION],
+        postgres.to_string()
+    );
+    let mut pool = Pool::new();
+    let solv = pool.repo_from_solv("after-wipe", &bytes(response).await)?;
+    assert!(
+        pool.packages(solv).next().is_none(),
+        "solver cache must not contain the wiped RPM",
+    );
+    Ok(())
+}
