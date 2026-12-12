@@ -27,6 +27,7 @@ use super::proto::{
 
 const TEST_KEY_ID: i64 = 1;
 const TEST_TOKEN: &str = "obsr-test-signer-token";
+const DEFAULT_KEY_SEED: u64 = 1_600_000_000;
 
 /// A persistent failure injected until replaced via [`TestSigner::set_fault`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,25 +53,37 @@ pub struct TestSigner {
     client: SignClient,
     task: JoinHandle<Result<(), tonic::transport::Error>>,
     fault: Arc<Mutex<Fault>>,
-    fixture: &'static Fixture,
+    fixture: Arc<Fixture>,
     _token: NamedTempFile,
 }
 
 impl TestSigner {
-    /// Starts a loopback gRPC server and provides a signing client connected to it.
+    /// Starts a loopback signer using the shared test key.
     ///
     /// # Errors
     ///
     /// Returns an error if the fixture or local transport cannot be initialized.
     pub async fn new() -> Result<Self, Status> {
-        static FIXTURE: OnceCell<Fixture> = OnceCell::const_new();
+        static FIXTURE: OnceCell<Arc<Fixture>> = OnceCell::const_new();
         let fixture = FIXTURE
-            .get_or_try_init(|| async {
-                task::spawn_blocking(Fixture::new)
-                    .await
-                    .map_err(|_| Status::internal("test key generator stopped"))?
-            })
+            .get_or_try_init(|| Fixture::generate(DEFAULT_KEY_SEED))
             .await?;
+        Self::start(Arc::clone(fixture)).await
+    }
+
+    /// Starts a loopback signer with a test key generated deterministically from `seed`.
+    ///
+    /// Use a seed other than `1_600_000_000` to exercise rotation from the shared key.
+    /// The signer's numeric service key ID stays the same across seeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fixture or local transport cannot be initialized.
+    pub async fn with_seed(seed: u64) -> Result<Self, Status> {
+        Self::start(Fixture::generate(seed).await?).await
+    }
+
+    async fn start(fixture: Arc<Fixture>) -> Result<Self, Status> {
         let token =
             NamedTempFile::new().map_err(|_| Status::internal("could not create test token"))?;
         tokio::fs::write(token.path(), TEST_TOKEN)
@@ -89,7 +102,7 @@ impl TestSigner {
             Server::builder()
                 .add_service(SignServiceServer::new(TestService {
                     fault: Arc::clone(&fault),
-                    fixture,
+                    fixture: Arc::clone(&fixture),
                 }))
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );
@@ -142,8 +155,14 @@ impl std::fmt::Debug for Fixture {
 }
 
 impl Fixture {
-    fn new() -> Result<Self, Status> {
-        // Generate once per test process. The fixed epoch predates the RPM fixtures.
+    async fn generate(seed: u64) -> Result<Arc<Self>, Status> {
+        task::spawn_blocking(move || Self::new(seed).map(Arc::new))
+            .await
+            .map_err(|_| Status::internal("test key generator stopped"))?
+    }
+
+    fn new(seed: u64) -> Result<Self, Status> {
+        // The fixed epoch predates the RPM fixtures.
         let signer = SecretKeyParamsBuilder::default()
             .version(KeyVersion::V4)
             .key_type(KeyType::Rsa(2048))
@@ -153,7 +172,7 @@ impl Fixture {
             .created_at(Timestamp::from_secs(1_700_000_000))
             .build()
             .map_err(|_| Status::internal("invalid test key parameters"))?
-            .generate(StdRng::seed_from_u64(1_600_000_000))
+            .generate(StdRng::seed_from_u64(seed))
             .map_err(|_| Status::internal("could not generate test signing key"))?;
         let public = signer.to_public_key();
         let v4_key_id = public
@@ -183,7 +202,7 @@ impl Fixture {
 
 struct TestService {
     fault: Arc<Mutex<Fault>>,
-    fixture: &'static Fixture,
+    fixture: Arc<Fixture>,
 }
 
 impl TestService {
@@ -260,7 +279,7 @@ impl SignService for TestService {
         if fault == Fault::BadSignature {
             input.digest[0] ^= 1;
         }
-        let fixture = self.fixture;
+        let fixture = Arc::clone(&self.fixture);
         let signature = task::spawn_blocking(move || {
             fixture.signer.primary_key.sign(
                 &Password::empty(),

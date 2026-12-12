@@ -501,6 +501,31 @@ fn a_cancelled_pending_chunk_cannot_be_published() -> TestResult {
         })
 }
 
+#[tokio::test]
+async fn conditional_replacement_preserves_the_winning_inode() -> TestResult {
+    let root = TempDir::new()?;
+    let volume = open(&root).await?;
+    let target = path("objects/raw");
+    replace(&volume, &target, b"original").await?;
+    let pinned = volume.open_object(&target).await?.into_file();
+    let mut winner = volume.writer().await?;
+    winner.write_chunk(b"new bytes").await?;
+    let mut stale = volume.writer().await?;
+    stale.write_chunk(b"stale bytes").await?;
+
+    assert!(
+        winner
+            .commit_replace_if_current(&target, pinned.try_clone()?)
+            .await?
+    );
+    let winning_inode = volume.open_object(&target).await?.ino();
+    assert!(!stale.commit_replace_if_current(&target, pinned).await?);
+    assert_eq!(volume.open_object(&target).await?.ino(), winning_inode);
+    assert_eq!(fs::read(root.path().join(target.as_str()))?, b"new bytes");
+    assert_staging_empty(&root)?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_replacements_never_expose_a_partial_file() -> TestResult {
     let root = TempDir::new()?;

@@ -2,6 +2,7 @@
 
 #[cfg(any(test, feature = "testing"))]
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -22,6 +23,7 @@ use obsr_storage_client::sign::{SignClient, proto::SignatureType};
 use obsr_storage_client::v1::CommitFile;
 use pgp::types::KeyDetails as _;
 use time::OffsetDateTime;
+use tokio::sync::RwLock;
 use tokio_util::io::ReaderStream;
 use tonic::{Code, Status};
 
@@ -158,6 +160,8 @@ pub async fn recover(
 pub struct Task<'store> {
     store: &'store Repostore,
     job: SignTask,
+    claim_number: i32,
+    lock: Arc<RwLock<i32>>,
     project: ProjectName,
     build_time: Option<u64>,
     key: Detached<SigParams>,
@@ -193,6 +197,8 @@ pub async fn load<'store>(
 ) -> Result<Option<Task<'store>>, StepError> {
     let job = claimed.item;
     let state = &store.state;
+    // Retain the fence from before observing the job in signing until settlement.
+    let lock = state.attempt_lock(job.job_id, job.job_attempt);
     let inputs = {
         let mut connection = state.db.pool().acquire().await.map_err(StepError::retry)?;
         PgBuildJobs
@@ -234,6 +240,8 @@ pub async fn load<'store>(
     Ok(Some(Task {
         store,
         job,
+        claim_number: claimed.attempt.number(),
+        lock,
         project,
         build_time: build_info.buildtime,
         key,
@@ -304,7 +312,7 @@ impl Prepared {
 /// # Errors
 ///
 /// Returns a permanent error for missing files, unsupported formats or invalid
-/// RPMs, and a retryable error for I/O failures.
+/// RPMs, and a retryable error for I/O failures or a conflicting signing claim.
 pub async fn prepare(task: &Task<'_>, name: &str) -> Result<Preparation, StepError> {
     let path = RepoLayout::job_file(task.job.job_id, task.job.job_attempt, name)
         .map_err(|error| sealed_error(error, name))?;
@@ -322,6 +330,7 @@ pub async fn prepare(task: &Task<'_>, name: &str) -> Result<Preparation, StepErr
     if format == Artifact::Unsigned {
         return Ok(Preparation::Unsigned);
     }
+    let ino = reader.ino();
     let len = reader.len();
     let rpm = tokio::task::spawn_blocking(move || RpmFile::read(reader.into_file(), len))
         .await
@@ -340,6 +349,21 @@ pub async fn prepare(task: &Task<'_>, name: &str) -> Result<Preparation, StepErr
     if let Some(created) = expected_created(requested, key_created, task.key.created())
         && rpm.already_signed(&task.key, created)
     {
+        let mut newest = task.lock.write().await;
+        check_claim(*newest, task.claim_number)?;
+        let current = task
+            .store
+            .state
+            .volume
+            .open_object(&path)
+            .await
+            .map_err(|error| sealed_error(error, name))?;
+        if current.ino() != ino {
+            return Err(replaced(&path));
+        }
+        // Treat a verified skip like a replacement: older claims may not
+        // invalidate the signature even when the inode has not changed.
+        *newest = task.claim_number;
         return Ok(Preparation::AlreadySigned);
     }
     Ok(Preparation::Prepared(Prepared {
@@ -353,8 +377,8 @@ pub async fn prepare(task: &Task<'_>, name: &str) -> Result<Preparation, StepErr
 ///
 /// # Errors
 ///
-/// Returns an error if the signature does not match the file or task, or storage
-/// cannot write an atomic replacement.
+/// Returns an error if the signature does not match, another claim changed
+/// the result, or storage cannot write an atomic replacement.
 pub async fn write_back(
     task: &Task<'_>,
     mut file: Prepared,
@@ -374,21 +398,14 @@ pub async fn write_back(
         )));
     }
     let prefix = file.rpm.signed_prefix(packet)?;
-    let state = &task.store.state;
-    let job = task.job.job_id;
-    let attempt = task.job.job_attempt;
-    let sealed = RepoLayout::job_attempt(job, attempt).map_err(StepError::retry)?;
-    let lock = state.attempt_lock(job, attempt);
-    let _guard = lock.read().await;
-    if !state
+    check_claim(*task.lock.read().await, task.claim_number)?;
+    let mut writer = task
+        .store
+        .state
         .volume
-        .tree_exists(&sealed)
+        .writer()
         .await
-        .map_err(StepError::retry)?
-    {
-        return Err(StepError::permanent("sealed result attempt is missing"));
-    }
-    let mut writer = state.volume.writer().await.map_err(StepError::retry)?;
+        .map_err(StepError::retry)?;
     writer
         .write_bytes(prefix.into())
         .await
@@ -397,8 +414,8 @@ pub async fn write_back(
         .write_bytes(file.rpm.header.into())
         .await
         .map_err(StepError::retry)?;
-    let payload = tokio::fs::File::from_std(file.rpm.payload);
-    let mut stream = ReaderStream::with_capacity(payload, COPY_CHUNK_BYTES);
+    let mut payload = tokio::fs::File::from_std(file.rpm.payload);
+    let mut stream = ReaderStream::with_capacity(&mut payload, COPY_CHUNK_BYTES);
     while let Some(chunk) = stream
         .try_next()
         .await
@@ -407,10 +424,43 @@ pub async fn write_back(
     {
         writer.write_bytes(chunk).await.map_err(StepError::retry)?;
     }
-    writer
-        .commit_replace(&file.path)
-        .await
-        .map_err(StepError::retry)
+    let pinned = payload.into_std().await;
+    let path = file.path;
+    let lock = Arc::clone(&task.lock);
+    let claim_number = task.claim_number;
+    // The final operation owns the lock through renaming and recording the
+    // winner, even if the caller stops waiting while filestore is publishing.
+    tokio::spawn(async move {
+        let mut newest = lock.write().await;
+        check_claim(*newest, claim_number)?;
+        if !writer
+            .commit_replace_if_current(&path, pinned)
+            .await
+            .map_err(|error| sealed_error(error, path.as_str()))?
+        {
+            return Err(replaced(&path));
+        }
+        *newest = claim_number;
+        Ok(())
+    })
+    .await
+    .map_err(StepError::retry)?
+}
+
+fn check_claim(newest: i32, claim_number: i32) -> Result<(), StepError> {
+    if newest > claim_number {
+        return Err(StepError::retry(anyhow::anyhow!(
+            "a newer claim already verified a signature for this build attempt"
+        )));
+    }
+    Ok(())
+}
+
+fn replaced(path: &VolumePath) -> StepError {
+    StepError::retry(anyhow::anyhow!(
+        "sealed result {} was replaced during signing",
+        path.as_str()
+    ))
 }
 
 fn expected_created(requested: u32, key_created: u32, now: u32) -> Option<u32> {
