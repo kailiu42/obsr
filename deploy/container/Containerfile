@@ -4,6 +4,16 @@
 FROM registry.suse.com/bci/bci-micro:16.1@sha256:19585a0ead0982c591cc7d2e65f221789a9df59b00773f927e49c1475f9d5537 AS micro
 FROM registry.suse.com/bci/bci-base:16.1@sha256:ecc6c60b50fb5a18fa939de4360f0e70750abd48f2755dc64df6718761e59766 AS bci-base
 
+FROM bci-base AS webui-assets
+RUN zypper --non-interactive install --no-recommends --download-as-needed nodejs24 npm24 \
+    && zypper clean --all \
+    && npm install --global --ignore-scripts --no-audit --no-fund pnpm@12.29.0
+WORKDIR /src/webui
+COPY webui/package.json webui/pnpm-lock.yaml webui/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY webui/ ./
+RUN pnpm build && pnpm licenses:notice
+
 FROM bci-base AS builder
 RUN zypper --non-interactive install --no-recommends --download-as-needed \
       rustup gcc gcc-c++ cmake libclang13 zlib-devel xz-devel libzstd-devel \
@@ -15,9 +25,19 @@ WORKDIR /src
 COPY rust-toolchain.toml .
 RUN rustup toolchain install
 
+# Build the static server independently of the native backend toolchain.
+FROM builder AS webui-binary
+ARG TARGETARCH
+COPY --exclude=webui . .
+COPY webui/security-headers.json webui/
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo build --release --locked -p obsr-webui \
+    && install -Dm755 -t /out target/release/obsr-webui
+
 FROM builder AS binaries
 ARG TARGETARCH
-COPY . .
+COPY --exclude=webui . .
 # Cargo's package lock is outside this mount, so every stage must lock the mount.
 RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
@@ -28,7 +48,7 @@ FROM builder AS licenses
 ARG TARGETARCH
 RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
     cargo install --locked cargo-about --version 0.9.3 --features cli
-COPY . .
+COPY --exclude=webui . .
 RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
     install -Dm644 LICENSE /out/GPL-2.0.txt \
     && install -m644 deploy/container/licenses/GPL-3.0.txt /out/ \
@@ -74,3 +94,9 @@ ENTRYPOINT ["/usr/bin/obsr-backend"]
 FROM runtime AS api
 COPY --from=binaries /out/obsr-api /usr/bin/
 ENTRYPOINT ["/usr/bin/obsr-api"]
+
+FROM runtime AS webui
+COPY --from=webui-binary /out/obsr-webui /usr/bin/
+COPY --from=webui-assets /src/webui/dist/ /usr/share/obsr/webui/
+COPY --from=webui-assets /src/webui/THIRD-PARTY-NOTICES.txt /usr/share/licenses/obsr/
+ENTRYPOINT ["/usr/bin/obsr-webui"]

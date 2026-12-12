@@ -21,7 +21,7 @@ fail() {
   exit 1
 }
 
-for target in admin backend api; do
+for target in admin backend api webui; do
   repository="$namespace/obsr-$target"
   if ! token=$("${request[@]}" --fail --get "${credentials[@]}" \
     --data-urlencode 'service=ghcr.io' --data-urlencode "scope=repository:$repository:pull" \
