@@ -6,6 +6,9 @@ use obsr_buildrecipe::{
     expr::ExprError,
     macros::{ExpansionBudget, IncludeResolver, MacroError, MacroTable},
     preprocess::{LineKind, Mode, PreprocessError, Preprocessor},
+    prjconf::read_config,
+    recipe::RecipeContext,
+    spec::{SpecError, SpecOptions, SpecParser},
 };
 
 const LENGTH_MACRO: &[u8] = b"%define sample %[lua:string.len(lua:string.rep(\"x\", 750000))]";
@@ -181,4 +184,75 @@ fn ordinary_large_spec_remains_within_the_document_budget() {
         .count();
     assert_eq!(dependencies, 20_000);
     assert!(preprocessor.diagnostics().is_empty());
+}
+
+#[test]
+fn spec_keeps_parsing_after_preprocessing_and_tag_warnings_fill_the_budget() -> Result<()> {
+    let config = read_config(b"x86_64", b"Type: spec");
+    let parser = SpecParser::new(&config);
+    let mut input = b"Name: example\nSource0: one\nSource0: two\n%define blocked %(no)\n".to_vec();
+    input.extend_from_slice(&b"%(no)\n".repeat(4094));
+    input.extend_from_slice(b"%{blocked} %{blocked}\nSource0: three\nBuildRequires: kept\n");
+    let (result, usage) = parser.parse_measured(
+        &input,
+        &RecipeContext::default(),
+        SpecOptions::obs_backend(),
+    );
+    let info = result?;
+    assert_eq!(info.deps, [BString::from("kept")]);
+    assert_eq!(info.diagnostics.len(), 4096);
+    assert_eq!(
+        info.diagnostics[0],
+        "warning: spec file parser line 3: source0 already exists"
+    );
+    assert_eq!(
+        info.diagnostics[4095],
+        "warning: spec file parser line 4099: cannot expand %(...)"
+    );
+    assert_eq!(info.suppressed_diagnostics, 2);
+    assert_eq!(usage.diagnostics, 4098);
+    Ok(())
+}
+
+#[test]
+fn spec_keeps_only_the_warning_prefix_that_fits_the_byte_budget() -> Result<()> {
+    let config = read_config(b"x86_64", b"Type: spec");
+    let parser = SpecParser::new(&config);
+    let mut input = b"Name: example\n%define large %[".to_vec();
+    input.resize(input.len() + 400 * 1024, b'x');
+    input.extend_from_slice(
+        b"()]\n%define small %(no)\n%{large} %{large} %{large} %{small}\nBuildRequires: kept\n",
+    );
+    let (result, usage) = parser.parse_measured(
+        &input,
+        &RecipeContext::default(),
+        SpecOptions::obs_backend(),
+    );
+    let info = result?;
+    assert_eq!(info.deps, [BString::from("kept")]);
+    let prefix = b"warning: spec file parser line 4: unsupported expression function ";
+    assert_eq!(info.diagnostics.len(), 2);
+    for warning in &info.diagnostics {
+        assert!(warning.starts_with(prefix));
+        assert_eq!(warning.len(), prefix.len() + 400 * 1024);
+        assert!(warning[prefix.len()..].iter().all(|&byte| byte == b'x'));
+    }
+    assert_eq!(info.suppressed_diagnostics, 2);
+    assert_eq!(usage.diagnostics, 4);
+    Ok(())
+}
+
+#[test]
+fn suppressing_diagnostics_does_not_hide_a_resource_limit() {
+    let config = read_config(b"x86_64", b"Type: spec");
+    let parser = SpecParser::new(&config);
+    let mut input = b"%(no)\n".repeat(4096);
+    input.extend_from_slice(b"%{rep x 1048577}\n");
+    let (result, usage) = parser.parse_measured(
+        &input,
+        &RecipeContext::default(),
+        SpecOptions::obs_backend(),
+    );
+    assert_eq!(result, Err(SpecError::ResourceLimit));
+    assert_eq!(usage.diagnostics, 4097);
 }

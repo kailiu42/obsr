@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::{
     expr::{self, ExprError},
-    macros::{ExpansionBudget, IncludeResolver, MacroError, MacroTable},
+    macros::{ExpansionBudget, IncludeResolver, MacroError, MacroTable, first_diagnostic},
     perl::{is_space, split_ws},
 };
 
@@ -569,13 +569,33 @@ impl<'input> Preprocessor<'input> {
     }
 
     fn expand(&mut self, input: &[u8], source: &Source) -> BString {
-        let expanded = self
-            .macros
-            .expand_recovering(input, self.resolver, &mut self.budget);
-        if expanded.exhausted && self.spec.is_some() {
-            self.warn(source, MacroError::ResourceLimit);
-        } else if let Some(error) = expanded.diagnostic {
-            self.warn(source, error);
+        let warnings = &mut self.spec_warnings;
+        let mode = self.mode;
+        let mut retain_first = first_diagnostic();
+        let expanded = self.macros.expand_recovering(
+            input,
+            self.resolver,
+            &mut self.budget,
+            |error| match mode {
+                Mode::Config => retain_first(error),
+                Mode::Spec => warnings.reserve_error(
+                    source.number,
+                    macro_warning_payload(error),
+                    format_args!("{error}"),
+                ),
+            },
+        );
+        self.diagnostics.extend(
+            expanded
+                .diagnostics
+                .into_iter()
+                .map(|error| source.diagnostic(error.into())),
+        );
+        if expanded.exhausted
+            && let Some(spec) = &mut self.spec
+        {
+            spec.exhausted = true;
+            self.done = true;
         }
         self.enforce_strict_expansion_limits(source);
         if self.done {

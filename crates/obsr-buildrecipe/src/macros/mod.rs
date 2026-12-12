@@ -30,8 +30,13 @@ const MAX_ARGUMENTS: usize = 4096;
 
 pub(crate) struct ExpansionResult {
     pub(crate) output: BString,
-    pub(crate) diagnostic: Option<MacroError>,
+    pub(crate) diagnostics: Vec<MacroError>,
     pub(crate) exhausted: bool,
+}
+
+pub(crate) fn first_diagnostic() -> impl FnMut(&MacroError) -> bool {
+    let mut first = true;
+    move |_: &MacroError| std::mem::take(&mut first)
 }
 
 /// A caller-supplied source of spec includes and raw RPM macro files.
@@ -84,15 +89,22 @@ impl MacroTable {
         input: &[u8],
         budget: &mut ExpansionBudget,
     ) -> Result<BString, MacroError> {
-        let result = self.expand_recovering(input, None, budget);
-        result.diagnostic.map_or(Ok(result.output), Err)
+        let result = self.expand_recovering(input, None, budget, first_diagnostic());
+        result
+            .diagnostics
+            .into_iter()
+            .next()
+            .map_or(Ok(result.output), Err)
     }
 
+    // Apply the caller's retention policy before accumulating errors in nested
+    // expansions; a single logical line can produce many large diagnostics.
     pub(crate) fn expand_recovering(
         &mut self,
         input: &[u8],
         resolver: Option<&dyn IncludeResolver>,
         budget: &mut ExpansionBudget,
+        mut retain_diagnostic: impl FnMut(&MacroError) -> bool,
     ) -> ExpansionResult {
         let limits = budget.line_limits();
         let mut work = ExpansionBudget { ..limits };
@@ -100,23 +112,24 @@ impl MacroTable {
             table: self,
             resolver,
             scopes: Vec::new(),
-            diagnostic: None,
+            diagnostics: Vec::new(),
+            retain_diagnostic: &mut retain_diagnostic,
             work: &mut work,
         };
-        let result = expander.fragment(input, Settings::default());
-        let diagnostic = expander.diagnostic;
+        let (output, exhausted) = match expander.fragment(input, Settings::default()) {
+            Ok(output) => (output, false),
+            Err(error) => {
+                let exhausted = error == MacroError::ResourceLimit;
+                expander.warn(error);
+                (BString::from(b"MACRO"), exhausted)
+            }
+        };
+        let diagnostics = expander.diagnostics;
         budget.settle(&limits, &work);
-        match result {
-            Ok(output) => ExpansionResult {
-                output,
-                diagnostic,
-                exhausted: false,
-            },
-            Err(error) => ExpansionResult {
-                output: BString::from(b"MACRO"),
-                exhausted: error == MacroError::ResourceLimit,
-                diagnostic: diagnostic.or(Some(error)),
-            },
+        ExpansionResult {
+            output,
+            diagnostics,
+            exhausted,
         }
     }
 }
@@ -132,7 +145,8 @@ struct Expansion<'a, 'work> {
     table: &'a mut MacroTable,
     resolver: Option<&'a dyn IncludeResolver>,
     scopes: Vec<Scope>,
-    diagnostic: Option<MacroError>,
+    diagnostics: Vec<MacroError>,
+    retain_diagnostic: &'work mut dyn FnMut(&MacroError) -> bool,
     work: &'work mut ExpansionBudget,
 }
 
@@ -419,8 +433,8 @@ impl Expansion<'_, '_> {
     }
 
     fn warn(&mut self, error: MacroError) {
-        if self.diagnostic.is_none() {
-            self.diagnostic = Some(error);
+        if (self.retain_diagnostic)(&error) {
+            self.diagnostics.push(error);
         }
     }
 
@@ -457,10 +471,9 @@ impl expr::Context for ExpressionContext<'_, '_, '_> {
         // A single depth limit covers alternating expression and macro recursion.
         let mut settings = self.settings.unwrap_or_default();
         settings.depth += expression_depth;
-        self.expansion.fragment(bytes, settings).map_err(|error| {
-            self.expansion.warn(error);
-            ExprError::Limit
-        })
+        self.expansion
+            .fragment(bytes, settings)
+            .map_err(|_| ExprError::Limit)
     }
 
     fn interpolation_enabled(&self) -> bool {
