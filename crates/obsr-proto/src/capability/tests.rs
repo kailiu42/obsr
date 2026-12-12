@@ -96,6 +96,7 @@ fn fixed_vector_is_issued_and_verified() {
     assert!(token.as_str() == TOKEN, "the v1 wire vector changed");
     let verified = keyring().verify(TOKEN, NOW).expect("verify fixed vector");
     assert_eq!(verified.worker_id(), "worker-7");
+    assert_eq!(verified.not_after(), claims().not_after);
     assert_eq!(verified.ensure_lease(42, 3, 9), Ok(()));
 }
 
@@ -286,9 +287,10 @@ fn issuer_and_verifier_enforce_claim_limits() {
     assert!(keyring.verify(issued.as_str(), NOW).is_ok());
 
     type ClaimsMutation = fn(&mut CapabilityClaims);
-    let invalid_claims: [(&str, ClaimsMutation); 5] = [
+    let invalid_claims: [(&str, ClaimsMutation); 6] = [
         ("zero job", |claims| claims.job_id = 0),
         ("zero attempt", |claims| claims.attempt = 0),
+        ("zero lease", |claims| claims.lease_id = 0),
         ("inverted validity window", |claims| {
             claims.not_after = NOW - 1
         }),
