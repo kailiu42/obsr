@@ -1,9 +1,12 @@
 use obsr_model::events::{
     BuildCancelledV1, BuildFinishedV1, Event, EventPayload, ProjectChange, ProjectChangedV1,
-    RepoAbortV1, RepoFinishedV1, RepoRebuildV1, RepoScanV1, RepoWipeV1, SourceChange,
-    SourceChangedV1,
+    RepoAbortV1, RepoFinishedV1, RepoFinishedV2, RepoRebuildV1, RepoScanV1, RepoWipeV1,
+    SourceChange, SourceChangedV1,
 };
-use obsr_model::types::{Attempt, BuildOutcome, JobId, PackageCode, ProjectName, Prpa, Rev};
+use obsr_model::types::{
+    Attempt, BuildOutcome, JobId, PackageCode, ProjectName, Prpa, PublicationGeneration,
+    RepositoryId, Rev,
+};
 use serde_json::{Value, json};
 
 fn project() -> ProjectName {
@@ -24,14 +27,13 @@ fn assert_golden<E: EventPayload>(
 ) {
     let golden: Value = serde_json::from_str(fixture).expect("valid golden JSON");
     assert_eq!(E::TYPE, event_type);
-    assert_eq!(E::VERSION, 1, "{event_type}");
     assert_eq!(
-        serde_json::to_value(&expected).expect("encode v1 payload"),
+        serde_json::to_value(&expected).expect("encode payload"),
         golden,
         "{event_type}"
     );
     assert_eq!(
-        Event::decode(event_type, 1, golden).expect("decode frozen v1 payload"),
+        Event::decode(event_type, E::VERSION, golden).expect("decode frozen payload"),
         variant(expected),
         "{event_type}"
     );
@@ -163,6 +165,68 @@ fn repo_finished_v1() {
 }
 
 #[test]
+fn repo_finished_v2() {
+    assert_golden(
+        "repo.finished",
+        include_str!("data/events/repo.finished.v2.json"),
+        RepoFinishedV2::new(
+            target(),
+            RepositoryId::try_from(42).expect("valid repository id"),
+            Some(PublicationGeneration::try_from(7).expect("valid publication generation")),
+        ),
+        Event::RepoFinishedV2,
+    );
+}
+
+#[test]
+fn repo_finished_v2_without_row() {
+    assert_golden(
+        "repo.finished",
+        include_str!("data/events/repo.finished.v2.no-row.json"),
+        RepoFinishedV2::new(
+            target(),
+            RepositoryId::try_from(42).expect("valid repository id"),
+            None,
+        ),
+        Event::RepoFinishedV2,
+    );
+}
+
+#[test]
+fn repo_finished_versions_dispatch() {
+    let v1_payload: Value = serde_json::from_str(include_str!("data/events/repo.finished.v1.json"))
+        .expect("valid v1 golden JSON");
+    let v2_payload: Value = serde_json::from_str(include_str!("data/events/repo.finished.v2.json"))
+        .expect("valid v2 golden JSON");
+    let v1 = Event::RepoFinishedV1(RepoFinishedV1::new(target()));
+
+    assert_eq!(
+        Event::decode("repo.finished", 1, v1_payload.clone()).expect("decode v1 payload"),
+        v1
+    );
+    assert!(
+        Event::decode("repo.finished", 2, v1_payload).is_err(),
+        "v2 must reject v1 payloads without a repository id"
+    );
+    assert!(matches!(
+        Event::decode("repo.finished", 2, v2_payload.clone()).expect("decode v2 payload"),
+        Event::RepoFinishedV2(_)
+    ));
+    assert_eq!(
+        Event::decode("repo.finished", 1, v2_payload.clone()).expect("v1 ignores v2 fields"),
+        v1
+    );
+    assert_eq!(
+        Event::decode("repo.finished", 3, v2_payload.clone()).expect("preserve unknown version"),
+        Event::Unknown {
+            event_type: "repo.finished".to_owned(),
+            version: 3,
+            payload: v2_payload,
+        }
+    );
+}
+
+#[test]
 fn known_version_accepts_missing_optional_fields_and_ignores_future_fields() {
     let original = json!({"project": "home:alice", "package": "hello", "change": "meta"});
     let extended = json!({
@@ -245,41 +309,66 @@ fn unknown_type_and_version_preserve_the_envelope() {
 
 #[test]
 fn malformed_known_payloads_are_errors_not_unknown_events() {
+    let v2: Value = serde_json::from_str(include_str!("data/events/repo.finished.v2.json"))
+        .expect("valid v2 golden JSON");
+    let missing = |field: &str| {
+        let mut payload = v2.clone();
+        payload.as_object_mut().expect("object").remove(field);
+        ("repo.finished", 2, payload)
+    };
+    let invalid = |field: &str, value| {
+        let mut payload = v2.clone();
+        payload[field] = value;
+        ("repo.finished", 2, payload)
+    };
+
     let cases = [
-        ("project.changed", json!(["home:alice", "meta"])),
+        ("project.changed", 1, json!(["home:alice", "meta"])),
         (
             "project.changed",
+            1,
             json!({"project": "home::alice", "change": "meta"}),
         ),
         (
             "project.changed",
+            1,
             json!({"project": "home:alice", "change": "rename"}),
         ),
         (
             "source.changed",
+            1,
             json!({"project": "home:alice", "change": "commit"}),
         ),
         (
             "source.changed",
+            1,
             json!({
                 "project": "home:alice", "package": "hello", "change": "commit", "rev": "latest"
             }),
         ),
-        ("repo.rebuild", json!({"project": "home:alice", "code": 3})),
+        (
+            "repo.rebuild",
+            1,
+            json!({"project": "home:alice", "code": 3}),
+        ),
         (
             "repo.wipe",
+            1,
             json!({"project": "home:alice", "arch": ["x86_64"]}),
         ),
         (
             "repo.abort",
+            1,
             json!({"project": "home:alice", "arch": ["x86_64"]}),
         ),
         (
             "repo.scan",
+            1,
             json!({"project": "home:alice", "repository": "Factory"}),
         ),
         (
             "build.finished",
+            1,
             json!({
                 "project": "home:alice", "repository": "Factory", "arch": "x86_64",
                 "package": "hello", "job_id": 42, "attempt": -1, "outcome": "failed"
@@ -287,6 +376,7 @@ fn malformed_known_payloads_are_errors_not_unknown_events() {
         ),
         (
             "build.cancelled",
+            1,
             json!({
                 "project": "home:alice", "repository": "Factory", "arch": "x86_64",
                 "package": "hello", "job_id": 42
@@ -294,14 +384,31 @@ fn malformed_known_payloads_are_errors_not_unknown_events() {
         ),
         (
             "repo.finished",
+            1,
             json!({"project": "home:alice", "repository": "Factory"}),
         ),
+        missing("repository_id"),
+        invalid("repository_id", json!(0)),
+        invalid("repository_id", json!(-1)),
+        invalid("repository_id", json!("42")),
+        invalid("repository_id", json!(1.5)),
+        invalid("publication_generation", json!(0)),
+        invalid("publication_generation", json!(-1)),
+        invalid("publication_generation", json!("7")),
+        missing("publication_generation"),
+        invalid("project", json!("home::alice")),
+        missing("arch"),
+        (
+            "repo.finished",
+            2,
+            json!(["home:alice", "Factory", "x86_64", 42, 7]),
+        ),
     ];
-    for (event_type, payload) in cases {
+    for (event_type, version, payload) in cases {
         let input = payload.to_string();
         assert!(
-            Event::decode(event_type, 1, payload).is_err(),
-            "{event_type} v1 accepted malformed payload {input}"
+            Event::decode(event_type, version, payload).is_err(),
+            "{event_type} v{version} accepted malformed payload {input}"
         );
     }
 }

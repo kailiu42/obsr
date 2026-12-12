@@ -6,7 +6,8 @@ use obsr_model::types::{
     Arch, Attempt, BlockMode, BuildOutcome, FileName, FlagKind, FlagState, GlobalRole, GroupTitle,
     JobId, KNOWN_ARCHS, LinkRev, LinkedBuildMode, LocalRole, Login, Md5, MultibuildName, NameKind,
     NameReason, PackageCode, PackageName, Producer, ProjectKind, ProjectName, Prp, Prpa,
-    RebuildMode, RepoName, RepoStateCode, Rev, RevSpec, SrcMd5, VRev,
+    PublicationGeneration, RebuildMode, RepoName, RepoStateCode, RepositoryId, Rev, RevSpec,
+    SrcMd5, VRev,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -517,4 +518,27 @@ fn job_and_attempt_wire_numbers_use_their_storage_widths() {
     );
     assert!(serde_json::from_str::<Attempt>("-1").is_err());
     assert!(serde_json::from_str::<Attempt>("4294967296").is_err());
+}
+
+#[test]
+fn repository_ids_and_publication_generations_require_positive_wire_numbers() {
+    for raw in [1, i64::MAX] {
+        let repository_id =
+            serde_json::from_value::<RepositoryId>(json!(raw)).expect("decode repository id");
+        let publication_generation = serde_json::from_value::<PublicationGeneration>(json!(raw))
+            .expect("decode publication generation");
+        assert_eq!(repository_id.get(), raw);
+        assert_eq!(publication_generation.get(), raw);
+    }
+
+    for raw in [0, -1] {
+        assert!(
+            serde_json::from_value::<RepositoryId>(json!(raw)).is_err(),
+            "accepted {raw} as a repository id"
+        );
+        assert!(
+            serde_json::from_value::<PublicationGeneration>(json!(raw)).is_err(),
+            "accepted {raw} as a publication generation"
+        );
+    }
 }

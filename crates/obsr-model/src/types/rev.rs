@@ -162,6 +162,67 @@ numeric_id!(
     JobId(i64)
 );
 
+/// A non-positive value supplied for a positive database identifier or generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{kind} must be positive, got {value}")]
+pub struct InvalidId {
+    kind: &'static str,
+    value: i64,
+}
+
+macro_rules! positive_id {
+    ($(#[$meta:meta])* $ty:ident) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(try_from = "i64", into = "i64")]
+        pub struct $ty(i64);
+
+        impl $ty {
+            /// Returns the positive database value.
+            #[must_use]
+            pub const fn get(self) -> i64 {
+                self.0
+            }
+        }
+
+        impl TryFrom<i64> for $ty {
+            type Error = InvalidId;
+
+            fn try_from(value: i64) -> Result<Self, Self::Error> {
+                if value <= 0 {
+                    return Err(InvalidId {
+                        kind: stringify!($ty),
+                        value,
+                    });
+                }
+                Ok(Self(value))
+            }
+        }
+
+        impl From<$ty> for i64 {
+            fn from(value: $ty) -> Self {
+                value.get()
+            }
+        }
+
+        impl Display for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                Display::fmt(&self.get(), f)
+            }
+        }
+    };
+}
+
+positive_id!(
+    /// A repository's persistent identity, not reused when its name is reused.
+    RepositoryId
+);
+
+positive_id!(
+    /// The generation of a `published_repos` row, not the repository index generation.
+    PublicationGeneration
+);
+
 numeric_id!(
     /// The wire identifier for a particular build job lease generation.
     LeaseId(u64)

@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use crate::types::{Arch, MultibuildName, PackageCode, ProjectName, Prpa, RepoName};
+use crate::types::{
+    Arch, MultibuildName, PackageCode, ProjectName, Prpa, PublicationGeneration, RepoName,
+    RepositoryId,
+};
 
 use super::EventPayload;
 
@@ -148,6 +151,9 @@ impl EventPayload for RepoScanV1 {
 }
 
 /// Identifies a repository and architecture that the scheduler finished.
+///
+/// This legacy event has no fence and cannot prove it followed `Unpublish`.
+/// Treat it as withdrawn while unpublished. New producers should use [`RepoFinishedV2`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct RepoFinishedV1 {
@@ -175,4 +181,56 @@ impl RepoFinishedV1 {
 impl EventPayload for RepoFinishedV1 {
     const TYPE: &'static str = "repo.finished";
     const VERSION: u16 = 1;
+}
+
+/// A scheduler completion fenced by repository identity and publication generation.
+///
+/// In the outbox transaction, take the per-repository transaction lock shared
+/// with `Unpublish` before reading `PgPublishedRepos::get` and appending the event.
+/// Use a separate namespace (e.g. `publish-request`) from the publisher's
+/// `publish` session lock so signing cannot block scheduler completion.
+///
+/// Discard the request if the repository no longer exists or its name now
+/// resolves to a different ID. Each publication write advances the generation;
+/// the row disappears only with the repository. While the row is `unpublished`,
+/// a generation newer than the captured fence means the request was withdrawn.
+/// `None` precedes every generation. Never replace the fence with a delivery-time read.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct RepoFinishedV2 {
+    /// Project owning the repository.
+    pub project: ProjectName,
+    /// Finished repository.
+    pub repository: RepoName,
+    /// Finished architecture.
+    pub arch: Arch,
+    /// Persistent identity from the scheduler's target.
+    pub repository_id: RepositoryId,
+    /// Required key: `null` means the producer observed no publication row.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub publication_generation: Option<PublicationGeneration>,
+}
+
+impl RepoFinishedV2 {
+    /// Captures the target and publication state observed at production time.
+    #[must_use]
+    pub fn new(
+        target: Prpa,
+        repository_id: RepositoryId,
+        publication_generation: Option<PublicationGeneration>,
+    ) -> Self {
+        let (project, repository, arch) = target.into_parts();
+        Self {
+            project,
+            repository,
+            arch,
+            repository_id,
+            publication_generation,
+        }
+    }
+}
+
+impl EventPayload for RepoFinishedV2 {
+    const TYPE: &'static str = "repo.finished";
+    const VERSION: u16 = 2;
 }
