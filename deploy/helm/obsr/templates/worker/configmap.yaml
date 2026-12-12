@@ -1,0 +1,4 @@
+{{- if .Values.worker.enabled }}
+{{- $ctx := dict "root" . "component" "worker" "configData" (include "obsr.workerConfig" .) -}}
+{{- include "obsr.configMap" $ctx }}
+{{- end }}

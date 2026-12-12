@@ -259,6 +259,23 @@ deploy() {
         -f "$here/values-dev.yaml" --set-string "global.domain=$domain" \
         --set-string "api.config.oidc.issuer=$issuer" "$@"
 }
+deploy_worker() {
+    require_cluster
+    credentials
+    namespace obsr-workers
+    k label --overwrite namespace obsr-workers pod-security.kubernetes.io/enforce=privileged
+    k label --overwrite "node/$cluster-control-plane" obsr.dev/worker=true
+    k -n obsr-workers create configmap obsr-dev-ca --from-file="ca.crt=$state/ca.crt" \
+        --dry-run=client -o yaml | k apply -f -
+    printf '%s' "$OBSR_WORKER_SECRET" |
+        k -n obsr-workers create secret generic obsr-worker-oidc --from-file=client-secret=/dev/stdin \
+            --dry-run=client -o yaml | secret_stream
+    h upgrade --install obsr "$here/../helm/obsr" --namespace obsr-workers \
+        -f "$here/values-worker.yaml" \
+        --set-string "worker.config.gateway.url=https://worker.$domain:9443" \
+        --set-string "worker.config.oidc.issuer=$issuer" \
+        --set-string "worker.config.storage.trusted_origins[0]=https://storage.$domain:8443" "$@"
+}
 load_image() {
     require_cluster
     provider
@@ -394,7 +411,7 @@ image_smoke() (
 )
 
 usage() {
-    printf 'Usage: %s {up|down [--purge]|status|check|deploy [helm args]|load-image IMAGE...|image-smoke ADMIN_IMAGE|creds}\n' "$0"
+    printf 'Usage: %s {up|down [--purge]|status|check|deploy [helm args]|deploy-worker [helm args]|load-image IMAGE...|image-smoke ADMIN_IMAGE|creds}\n' "$0"
 }
 choose_domain
 case ${1:-} in
@@ -418,6 +435,7 @@ case ${1:-} in
         check_environment
         ;;
     deploy) shift; deploy "$@" ;;
+    deploy-worker) shift; deploy_worker "$@" ;;
     load-image) shift; [[ $# -gt 0 ]] || die 'supply at least one image'; load_image "$@" ;;
     image-smoke) [[ $# == 2 ]] || die 'use image-smoke ADMIN_IMAGE'; image_smoke "$2" ;;
     creds)

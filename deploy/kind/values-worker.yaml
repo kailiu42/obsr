@@ -1,0 +1,30 @@
+global:
+  image:
+    registry: ""
+  trustedCA: obsr-dev-ca
+
+migrations:
+  enabled: false
+routing:
+  mode: none
+
+worker:
+  enabled: true
+  privileged: true
+  nodeSelector:
+    obsr.dev/worker: "true"
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+  oidc:
+    existingSecret: obsr-worker-oidc
+  config:
+    gateway:
+      url: https://worker.obsr.localhost:9443
+    oidc:
+      issuer: https://id.obsr.localhost:8443/realms/obsr
+    storage:
+      trusted_origins: [https://storage.obsr.localhost:8443]
+    build:
+      vm_type: podman

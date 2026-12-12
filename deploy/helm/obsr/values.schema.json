@@ -236,7 +236,61 @@
     "dispatcher": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
     "signer": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
     "publisher": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
-    "worker": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
+    "worker": {
+      "allOf": [{ "$ref": "#/$defs/componentBase" }],
+      "unevaluatedProperties": false,
+      "properties": {
+        "replicas": false,
+        "extraEnv": false,
+        "privileged": { "type": "boolean" },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 },
+        "workspace": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hostPath"],
+          "properties": {
+            "hostPath": {
+              "anyOf": [
+                { "const": "" },
+                {
+                  "type": "string",
+                  "pattern": "^/[^/\\s]+(/[^/\\s]+)*$",
+                  "not": { "pattern": "/\\.{1,2}(/|$)" }
+                }
+              ]
+            }
+          }
+        },
+        "oidc": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["existingSecret", "key"],
+          "properties": {
+            "existingSecret": { "$ref": "#/$defs/optionalReference" },
+            "key": { "$ref": "#/$defs/secretKey" }
+          }
+        },
+        "gatewayMtls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["existingSecret", "certKey", "keyKey"],
+          "properties": {
+            "existingSecret": { "$ref": "#/$defs/optionalReference" },
+            "certKey": { "$ref": "#/$defs/secretKey" },
+            "keyKey": { "$ref": "#/$defs/secretKey" }
+          }
+        },
+        "storageMtls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["existingSecret", "identityKey"],
+          "properties": {
+            "existingSecret": { "$ref": "#/$defs/optionalReference" },
+            "identityKey": { "$ref": "#/$defs/secretKey" }
+          }
+        }
+      }
+    },
     "serviceRunner": { "allOf": [{ "$ref": "#/$defs/componentBase" }] }
   },
   "$defs": {

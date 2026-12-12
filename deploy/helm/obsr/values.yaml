@@ -174,5 +174,43 @@ publisher:
   enabled: false
 worker:
   enabled: false
+  # Run only in an administered namespace on dedicated, selected nodes.
+  privileged: false
+  nodeSelector: {}
+  tolerations: []
+  image: {}
+  resources: {}
+  # Allow twice shutdown_grace, plus kill_grace and time for final cleanup.
+  terminationGracePeriodSeconds: 720
+  workspace:
+    # Optional existing, dedicated host directory for roots and cache.
+    # Leave empty to use emptyDir.
+    hostPath: ""
+  oidc:
+    # A separate client credential from the API's oidc.existingSecret.
+    existingSecret: ""
+    key: client-secret
+  gatewayMtls:
+    existingSecret: ""
+    certKey: tls.crt
+    keyKey: tls.key
+  storageMtls:
+    existingSecret: ""
+    # PEM containing the client certificate chain and key.
+    identityKey: identity.pem
+  # OBSR worker YAML settings, independent of global.config. The chart
+  # supplies node identity, mounted credential paths, and the admin listener.
+  config:
+    worker:
+      pool: default
+    gateway:
+      url: ""
+    oidc:
+      issuer: ""
+      client_id: obsr-worker-default
+    storage:
+      trusted_origins: []
+    build:
+      vm_type: kvm
 serviceRunner:
   enabled: false

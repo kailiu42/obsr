@@ -18,8 +18,12 @@ case "${reference##*/}" in
 esac
 
 user=$("$engine" image inspect --format '{{.Config.User}}' "$image")
-if [[ $user != 10001:10001 ]]; then
-  printf 'Expected image USER 10001:10001, got %s\n' "$user" >&2
+expected_user=10001:10001
+if [[ $binary == obsr-worker ]]; then
+  expected_user=0:0
+fi
+if [[ $user != "$expected_user" ]]; then
+  printf 'Expected image USER %s, got %s\n' "$expected_user" "$user" >&2
   exit 1
 fi
 license=$("$engine" image inspect --format '{{index .Config.Labels "org.opencontainers.image.licenses"}}' "$image")

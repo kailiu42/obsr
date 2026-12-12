@@ -1,0 +1,134 @@
+suite: privileged build worker
+templates:
+  - templates/worker/configmap.yaml
+  - templates/worker/daemonset.yaml
+release:
+  name: check
+  namespace: obsr-workers
+tests:
+  - it: creates no worker resources by default
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: refuses an enabled worker without explicit privilege
+    set:
+      worker.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "worker.enabled requires explicit worker.privileged: true"
+        template: templates/worker/daemonset.yaml
+
+  - it: refuses scheduling privileged workers on unselected nodes
+    set:
+      worker.enabled: true
+      worker.privileged: true
+    asserts:
+      - failedTemplate:
+          errorPattern: worker.nodeSelector must select dedicated build nodes
+        template: templates/worker/daemonset.yaml
+
+  - it: joins as the node with file-only credentials and no Kubernetes token
+    values: [../../../kind/values-worker.yaml]
+    set:
+      worker.oidc.key: client-credential
+    template: templates/worker/daemonset.yaml
+    asserts:
+      - isKind:
+          of: DaemonSet
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            obsr.dev/worker: "true"
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: OBSR_WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            privileged: true
+            runAsUser: 0
+            runAsGroup: 0
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: oidc
+            secret:
+              secretName: obsr-worker-oidc
+              defaultMode: 384
+              items:
+                - key: client-credential
+                  path: client-secret
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: workspace
+            emptyDir: {}
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: podman
+            emptyDir: {}
+
+  - it: allocates KVM devices through extended resources without a host volume
+    values: [../../../kind/values-worker.yaml]
+    set:
+      worker.config.build.vm_type: kvm
+      worker.resources:
+        limits:
+          devices.example.net/kvm: 1
+    template: templates/worker/daemonset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits
+          value:
+            devices.example.net/kvm: 1
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: podman
+            emptyDir: {}
+
+  - it: can retain the cache and build roots in a pre-provisioned host directory
+    values: [../../../kind/values-worker.yaml]
+    set:
+      worker.workspace.hostPath: /srv/obsr-worker
+    template: templates/worker/daemonset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: workspace
+            hostPath:
+              path: /srv/obsr-worker
+              type: Directory
+
+  - it: points at projected CA and mTLS files rather than embedding credentials
+    values: [../../../kind/values-worker.yaml]
+    set:
+      worker.gatewayMtls.existingSecret: worker-gateway-tls
+      worker.storageMtls.existingSecret: worker-storage-tls
+    template: templates/worker/configmap.yaml
+    asserts:
+      - matchRegex:
+          path: 'data["worker.yaml"]'
+          pattern: '(?m)^  client_secret_file: /etc/obsr/secrets/oidc/client-secret$'
+      - matchRegex:
+          path: 'data["worker.yaml"]'
+          pattern: '(?m)^  ca_file: /etc/obsr/ca/ca\.crt$'
+      - matchRegex:
+          path: 'data["worker.yaml"]'
+          pattern: '(?m)^  cert_file: /etc/obsr/secrets/gateway/tls\.crt$'
+      - matchRegex:
+          path: 'data["worker.yaml"]'
+          pattern: '(?m)^  key_file: /etc/obsr/secrets/gateway/tls\.key$'
+      - matchRegex:
+          path: 'data["worker.yaml"]'
+          pattern: '(?m)^  client_identity_file: /etc/obsr/secrets/storage/identity\.pem$'

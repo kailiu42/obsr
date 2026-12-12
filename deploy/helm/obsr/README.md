@@ -1,7 +1,8 @@
 # OBSR Helm chart
 
 This chart supplies the deployment conventions for OBSR and runs the
-OBS-compatible API, browser UI, and source and repository storage shards.
+OBS-compatible API, browser UI, source and repository storage shards,
+and build workers.
 Kubernetes 1.34 or newer and Helm 3.18 or newer are required. For a local
 cluster see the [kind guide](../../kind/); for production see the
 [RKE2 example](docs/rke2.md).
@@ -21,7 +22,7 @@ will integrate the schemas exported by `obsr-admin config schema`.
   NetworkPolicy depends on the `instance`, `part-of` and `component` labels.
 - Use the common security context (non-root, no extra capabilities,
   `RuntimeDefault` seccomp, read-only root filesystem, and no automatic
-  service account token). OBSR images run as UID 10001. If a role needs
+  service account token). Most OBSR images run as UID 10001. If a role needs
   a writable `/tmp`, mount an explicit `emptyDir` there rather than
   making the root filesystem writable. A privileged build worker must
   opt out explicitly and run in a separately administered namespace.
@@ -185,8 +186,8 @@ with HTTPS, or `routing.hosts.storage` / `storage.<global.domain>` when no
 route selects that shard. Set `shards[].externalOrigin` to an HTTP(S)
 origin without a path for a nonstandard port or an externally managed
 endpoint. The chart appends the worker prefix in both cases. A public URL
-in the configuration does not itself create a route. Use HTTPS when
-deploying workers outside a local development environment.
+in the configuration does not itself create a route. Workers require HTTPS
+in both production and development.
 
 In Gateway mode, provide `routing.gateway.parentRefs` and `grpcParentRefs`.
 The platform installs Standard Gateway API CRDs, the controller, listeners
@@ -208,6 +209,74 @@ streaming routes, support URLs of at least 20,000 bytes, and allow SSE and
 logs to run for at least an hour. These are controller settings, not
 portable Ingress fields. Test h2c and long-lived streams through the actual
 controller before deploying workers.
+
+## Build workers
+
+Run the worker chart in a separate namespace where the cluster administrator
+allows privileged Pods. Use a dedicated, labelled build node pool, preferably
+tainted away from other workloads. The chart will not render the DaemonSet
+without `worker.enabled: true`, `worker.privileged: true` and a nonempty
+`worker.nodeSelector`. Install only one worker DaemonSet per pool: the
+worker ID is the node name, not the ephemeral Pod name.
+
+Create a Secret in that namespace with a `client-secret` key containing the
+worker's OIDC client credential. Keep the value out of Helm and use a
+dedicated OIDC client, not the API's client. Build and load or push a
+[worker image](../../container/README.md) to the configured image registry;
+the worker image is not published by the chart's usual image workflow.
+For a worker-only release, set `migrations.enabled: false` and
+`routing.mode: none`, then add these settings:
+
+```yaml
+worker:
+  enabled: true
+  privileged: true
+  nodeSelector:
+    obsr.example.net/build-pool: "kvm"
+  image:
+    tag: "<your-worker-image-tag>"
+  oidc:
+    existingSecret: worker-oidc
+  config:
+    worker:
+      pool: default
+      slots: 2
+    gateway:
+      url: https://worker.example.net
+    oidc:
+      issuer: https://id.example.net/realms/obsr
+      client_id: obsr-worker-default
+    storage:
+      trusted_origins: [https://storage.example.net]
+    build:
+      vm_type: kvm
+```
+
+The chart generates a standalone worker configuration. `global.config`
+does not apply. For private CAs, set `global.trustedCA` to the name of an
+existing ConfigMap with a `ca.crt` bundle. For mTLS, set
+`worker.gatewayMtls.existingSecret` (keys `tls.crt` and `tls.key` by default)
+and/or `worker.storageMtls.existingSecret` (a complete `identity.pem` by
+default). Private inputs are mounted read-only with mode `0600`.
+
+For KVM, enable virtualization on the selected nodes and, when using a
+device plugin, request its resource under `worker.resources.limits` (for
+example `devices.example.net/kvm: 1`, with the name and number matching the
+plugin). Set CPU, memory and ephemeral-storage resources for the configured
+slots; root and cache are separate directories in a shared node-local
+`emptyDir`, and are lost when the Pod is replaced. To retain them, set
+`worker.workspace.hostPath` to an existing root-owned directory dedicated
+to a single worker on each selected node. Do not share this path with
+other workloads. Allow at least twice `worker.config.worker.shutdown_grace`
+plus `worker.config.build.kill_grace` and time for final cleanup in
+`worker.terminationGracePeriodSeconds`.
+
+The worker needs outbound TLS to its gateway, issuer and every configured
+storage origin. If egress is restricted, also permit DNS. The chart
+creates no Service or route for the worker; liveness, readiness and metrics
+stay on internal Pod port 9464. A Gateway or Ingress fronting storage must
+allow **8 MiB PATCH request bodies** and **long-running GET requests**;
+the WorkerGateway gRPC listener must allow long-lived HTTP/2 streams.
 
 ## OBS-compatible API
 

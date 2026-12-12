@@ -35,6 +35,15 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
     cargo build --release --locked -p obsr-webui \
     && install -Dm755 -t /out target/release/obsr-webui
 
+# The worker has no native backend dependencies.
+FROM builder AS worker-binary
+ARG TARGETARCH
+COPY --exclude=webui . .
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo build --release --locked -p obsr-worker \
+    && install -Dm755 -t /out target/release/obsr-worker
+
 FROM builder AS binaries
 ARG TARGETARCH
 COPY --exclude=webui . .
@@ -94,6 +103,51 @@ ENTRYPOINT ["/usr/bin/obsr-backend"]
 FROM runtime AS api
 COPY --from=binaries /out/obsr-api /usr/bin/
 ENTRYPOINT ["/usr/bin/obsr-api"]
+
+FROM bci-base AS worker
+LABEL org.opencontainers.image.source="https://github.com/kailiu42/obsr" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later"
+# Pin the openSUSE:Tools signing key (FCAD AFC8 1273 B9E7 F184 F2B0 8266 59A9 013E 5B65)
+# and package bytes, and verify the RPM signatures before installation.
+RUN set -eu; \
+    case "$(uname -m)" in \
+        x86_64) set -- qemu-x86 qemu-seabios ;; \
+        aarch64) set -- qemu-arm ;; \
+        ppc64le) set -- qemu-ppc qemu-skiboot ;; \
+        s390x) set -- qemu-s390x ;; \
+        *) echo 'Unsupported worker image architecture' >&2; exit 1 ;; \
+    esac; \
+    zypper --non-interactive install --no-recommends --download-as-needed \
+        "$@" podman runc curl dpkg e2fsprogs xfsprogs btrfsprogs util-linux \
+        bzip2 cpio gzip xz zstd; \
+    repo=https://download.opensuse.org/repositories/openSUSE:/Tools/16.1; \
+    version=20261204-bp161.1.6; \
+    tmp=$(mktemp -d); \
+    trap 'rm -rf "$tmp"' EXIT; \
+    cd "$tmp"; \
+    curl -fsSLo tools.key "$repo/repodata/repomd.xml.key"; \
+    curl -fsSLo build.rpm "$repo/noarch/build-$version.noarch.rpm"; \
+    curl -fsSLo build-mkbaselibs.rpm "$repo/noarch/build-mkbaselibs-$version.noarch.rpm"; \
+    printf '%s\n' \
+        'cd995054b1ae0e9662b61ad41b7bb926d48e72a5acf38812160351f5606b5c23  tools.key' \
+        'fdfe8071b92589304c1af5f36517cc26121cb5c913ff7637d64948c6a6d6d3bd  build.rpm' \
+        '1d42f16b01026492746f5566040aea793c5b7c234ab1f1b3491a25fc84432815  build-mkbaselibs.rpm' \
+        | sha256sum --check --strict; \
+    rpmkeys --import tools.key; \
+    rpmkeys --checksig --verbose build.rpm build-mkbaselibs.rpm; \
+    zypper --non-interactive install --no-recommends --download-as-needed \
+        "$tmp/build.rpm" "$tmp/build-mkbaselibs.rpm"; \
+    zypper clean --all
+# Nested Podman must not depend on an overlay mount or on systemd running as PID 1.
+RUN mkdir -p /etc/containers/containers.conf.d \
+    && printf '[engine]\ncgroup_manager = "cgroupfs"\n' \
+        > /etc/containers/containers.conf.d/90-obsr-worker.conf \
+    && printf '[storage]\ndriver = "vfs"\nrunroot = "/run/containers/storage"\ngraphroot = "/var/lib/containers/storage"\n' \
+        > /etc/containers/storage.conf
+COPY --from=licenses /out/ /usr/share/licenses/obsr/
+COPY --from=worker-binary /out/obsr-worker /usr/bin/
+USER 0:0
+ENTRYPOINT ["/usr/bin/obsr-worker"]
 
 FROM runtime AS webui
 COPY --from=webui-binary /out/obsr-webui /usr/bin/

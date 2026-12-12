@@ -1,0 +1,35 @@
+worker:
+  id: worker-1
+  pool: default
+  slots: 1
+  jobs: 2
+  threads: 1
+  shutdown_grace: 5m
+
+gateway:
+  url: https://worker.example.net
+  # ca_file: /etc/obsr/ca/ca.crt
+  # cert_file: /etc/obsr/secrets/gateway/tls.crt
+  # key_file: /etc/obsr/secrets/gateway/tls.key
+
+oidc:
+  issuer: https://id.example.net/realms/obsr
+  client_id: obsr-worker-default
+  client_secret_file: /etc/obsr/secrets/oidc/client-secret
+  # ca_file: /etc/obsr/ca/ca.crt
+
+storage:
+  trusted_origins: [https://storage.example.net]
+  # ca_file: /etc/obsr/ca/ca.crt
+  # client_identity_file: /etc/obsr/secrets/storage/identity.pem
+
+build:
+  obs_build: /usr/bin/build
+  root_dir: /var/lib/obsr-worker/roots
+  vm_type: kvm
+
+cache:
+  dir: /var/cache/obsr-worker
+
+telemetry:
+  listen: 127.0.0.1:9464

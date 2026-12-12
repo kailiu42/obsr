@@ -1,0 +1,143 @@
+{{- if .Values.worker.enabled }}
+{{- $worker := .Values.worker }}
+{{- $ctx := dict "root" . "component" "worker" "configData" (include "obsr.workerConfig" .) }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "obsr.componentFullname" $ctx }}
+  labels:
+    {{- include "obsr.labels" $ctx | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "obsr.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "obsr.selectorLabels" $ctx | nindent 8 }}
+      annotations:
+        {{- include "obsr.podAnnotations" $ctx | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ $worker.terminationGracePeriodSeconds }}
+      nodeSelector:
+        {{- toYaml $worker.nodeSelector | nindent 8 }}
+      {{- with $worker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $worker.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: worker
+          image: {{ include "obsr.image" $ctx | quote }}
+          imagePullPolicy: {{ default "IfNotPresent" $worker.image.pullPolicy }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              install -d -m 0755 /var/lib/obsr-worker /var/lib/obsr-worker/roots
+              install -d -m 0700 /var/lib/obsr-worker/cache
+              exec /usr/bin/obsr-worker run --config /etc/obsr/worker.yaml
+          env:
+            - name: OBSR_WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            runAsGroup: 0
+          ports:
+            {{- include "obsr.adminContainerPort" $ctx | nindent 12 }}
+          {{- include "obsr.adminProbes" $ctx | nindent 10 }}
+          {{- with $worker.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/obsr/worker.yaml
+              subPath: worker.yaml
+              readOnly: true
+            - name: oidc
+              mountPath: /etc/obsr/secrets/oidc
+              readOnly: true
+            {{- if $worker.gatewayMtls.existingSecret }}
+            - name: gateway-mtls
+              mountPath: /etc/obsr/secrets/gateway
+              readOnly: true
+            {{- end }}
+            {{- if $worker.storageMtls.existingSecret }}
+            - name: storage-mtls
+              mountPath: /etc/obsr/secrets/storage
+              readOnly: true
+            {{- end }}
+            {{- if .Values.global.trustedCA }}
+            - name: trusted-ca
+              mountPath: /etc/obsr/ca
+              readOnly: true
+            {{- end }}
+            - name: workspace
+              mountPath: /var/lib/obsr-worker
+            - name: tmp
+              mountPath: /tmp
+            {{- if eq $worker.config.build.vm_type "podman" }}
+            - name: podman
+              mountPath: /var/lib/containers/storage
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "obsr.configName" $ctx }}
+        - name: oidc
+          secret:
+            secretName: {{ $worker.oidc.existingSecret | quote }}
+            defaultMode: 384 # 0600
+            items:
+              - key: {{ $worker.oidc.key | quote }}
+                path: client-secret
+        {{- if $worker.gatewayMtls.existingSecret }}
+        - name: gateway-mtls
+          secret:
+            secretName: {{ $worker.gatewayMtls.existingSecret | quote }}
+            defaultMode: 384 # 0600
+            items:
+              - key: {{ $worker.gatewayMtls.certKey | quote }}
+                path: tls.crt
+              - key: {{ $worker.gatewayMtls.keyKey | quote }}
+                path: tls.key
+        {{- end }}
+        {{- if $worker.storageMtls.existingSecret }}
+        - name: storage-mtls
+          secret:
+            secretName: {{ $worker.storageMtls.existingSecret | quote }}
+            defaultMode: 384 # 0600
+            items:
+              - key: {{ $worker.storageMtls.identityKey | quote }}
+                path: identity.pem
+        {{- end }}
+        {{- if .Values.global.trustedCA }}
+        - name: trusted-ca
+          configMap:
+            name: {{ .Values.global.trustedCA | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
+        - name: workspace
+          {{- with $worker.workspace.hostPath }}
+          hostPath:
+            path: {{ . | quote }}
+            type: Directory
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+        {{- if eq $worker.config.build.vm_type "podman" }}
+        - name: podman
+          emptyDir: {}
+        {{- end }}
+{{- end }}

@@ -148,6 +148,30 @@ kubectl -n obsr delete serviceaccount obsr-storage-smoke
 The overlay does not provision worker capability keys or a signer. It checks
 storage startup and internal authentication, not builds or artifact signing.
 
+## Deploy a development worker
+
+After `up`, [build the worker image](../container/README.md) and load its
+local tag. The worker runs in a separate privileged `obsr-workers`
+namespace; the `obsr` namespace stays restricted. The command selects the
+disposable kind node, projects its generated OIDC credential and development
+CA, and defaults to nested Podman with the image's `vfs` storage driver.
+
+```sh
+deploy/kind/obsr-kind.sh load-image obsr-worker:dev-1
+deploy/kind/obsr-kind.sh deploy-worker --set-string worker.image.tag=dev-1
+
+export KUBECONFIG="$PWD/deploy/kind/.state/kubeconfig"
+kubectl -n obsr-workers logs daemonset/obsr-worker
+```
+
+The worker only becomes ready once it connects to a running WorkerGateway.
+This overlay does not provide a dispatcher, storage capability signer or
+build queue. For builds, bring up those services and the storage routes;
+override `worker.config.gateway.url` and
+`worker.config.storage.trusted_origins` if using different endpoints.
+Use the same kind provider for all commands, and do not enable privileged
+workloads on a shared cluster.
+
 ## Deploy and tear down
 
 ```sh
