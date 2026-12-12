@@ -303,18 +303,25 @@ impl Parser<'_, '_> {
     }
 
     fn quoted(&mut self, marker: u8, live: bool, depth: usize) -> Result<BString, ExprError> {
-        let end = self
+        let mut end = self
             .rest
             .iter()
             .position(|&b| b == b'"')
             .ok_or(ExprError::Syntax)?;
-        if self.interpolation_enabled() && (self.rest[..end].contains(&b'%') || !live) {
-            let mut expanded = self.interpolated(marker, |b| *b != b'"', live, depth)?;
-            self.consume(b"\"");
-            if !expanded.is_empty() {
-                expanded.remove(0);
+        if self.interpolation_enabled() {
+            // Build/Rpm.pm:117–121 calls substr("$1$2", 2) after matching v",
+            // so expansion skips two bytes, even if that consumes the closing quote.
+            let skip = if marker == b'v' { 2 } else { 0 };
+            self.rest = self.rest.get(skip..).unwrap_or_default();
+            if end < skip || !live || self.rest[..end - skip].contains(&b'%') {
+                let mut expanded = self.interpolated(marker, |b| *b != b'"', live, depth)?;
+                self.consume(b"\"");
+                if !expanded.is_empty() {
+                    expanded.remove(0);
+                }
+                return Ok(expanded);
             }
-            return Ok(expanded);
+            end -= skip;
         }
         let (value, rest) = self.rest.split_at(end);
         self.rest = &rest[1..];
@@ -511,4 +518,43 @@ pub(crate) fn macro_token_len(input: &[u8]) -> usize {
         i += 1;
     }
     i
+}
+
+#[cfg(test)]
+mod tests {
+    use bstr::BString;
+
+    use super::ExprError;
+    use crate::macros::{MacroError, MacroTable};
+
+    #[test]
+    fn version_literals_skip_two_bytes_before_macro_expansion() {
+        let mut macros = MacroTable::new();
+        macros.set_body(b"version", BString::from("263~rc3"));
+        for (input, expected) in [
+            (br#"%[v"ab" == v"cd"]"#.as_slice(), b"1".as_slice()),
+            (br#"%[v"~a" < v"-"]"#, b"0"),
+            (br#"%[v"%{version}" >= v"261.999"]"#, b"0"),
+            (b"%[v\"\xe2\x82\xac\"]", b"\xac"),
+        ] {
+            assert_eq!(
+                macros.expand_line(input),
+                Ok(BString::from(expected)),
+                "input: {input:?}"
+            );
+        }
+        assert_eq!(
+            macros.expand_line(br#"%[v"" < v"1"]"#),
+            Err(MacroError::Expression(ExprError::Syntax))
+        );
+    }
+
+    #[test]
+    fn version_literals_keep_their_prefix_without_an_expander() {
+        let mut macros = MacroTable::new();
+        assert_eq!(
+            macros.expand_line(br#"%{expr:v"ab" == v"cd"}"#),
+            Ok(BString::from("0"))
+        );
+    }
 }

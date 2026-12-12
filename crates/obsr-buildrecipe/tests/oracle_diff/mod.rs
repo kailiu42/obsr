@@ -106,7 +106,6 @@ type Matcher = fn(&Field<'_>) -> bool;
 /// Named matchers for differences that an exact Rust error cannot describe.
 const MATCHERS: &[(&str, Matcher)] = &[
     ("rich_empty_version", rich_empty_version),
-    ("expr_version_literal", expr_version_literal),
     ("prjconf_inline_if", prjconf_inline_if),
 ];
 
@@ -292,24 +291,10 @@ fn rich_empty_version(field: &Field<'_>) -> bool {
     rust.get("tree").is_some_and(Value::is_null) && perl.get("tree").is_some_and(empty_version)
 }
 
-/// The LF-separated line of the input that a `/ARCH/lines/N` pointer names.
-fn input_line<'a>(field: &Field<'a>) -> Option<&'a [u8]> {
-    let index: usize = field.pointer.rsplit('/').next()?.parse().ok()?;
-    field.input.split(|&b| b == b'\n').nth(index)
-}
-
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
-}
-
-/// obs-build drops the first two bytes of a `v"..."` literal in `%[...]`
-/// (`substr("$1$2", 2)` in `Build::Rpm::expr`); Rust compares the whole literal.
-///
-/// Matches a macro line that uses a version literal in an expression.
-fn expr_version_literal(field: &Field<'_>) -> bool {
-    input_line(field).is_some_and(|line| contains(line, b"%[") && contains(line, b"v\""))
 }
 
 /// After `syntax error in expression` for a `%if` that does not start a line,
