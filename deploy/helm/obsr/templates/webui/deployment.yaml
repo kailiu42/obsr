@@ -1,0 +1,65 @@
+{{- if .Values.webui.enabled -}}
+{{- $context := dict "root" . "component" "webui" -}}
+{{- $webui := .Values.webui -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "obsr.componentFullname" $context }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+spec:
+  replicas: {{ $webui.replicas }}
+  selector:
+    matchLabels:
+      {{- include "obsr.selectorLabels" $context | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "obsr.labels" $context | nindent 8 }}
+      {{- with $webui.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- include "obsr.podSecurity" $context | nindent 6 }}
+      containers:
+        - name: webui
+          image: {{ include "obsr.image" $context | quote }}
+          imagePullPolicy: {{ default "IfNotPresent" ($webui.image | default dict).pullPolicy }}
+          command: [obsr-webui]
+          args:
+            - serve
+            - --listen
+            - 0.0.0.0:8080
+            - --admin-listen
+            - 0.0.0.0:{{ include "obsr.adminPort" $context }}
+            - --root
+            - /usr/share/obsr/webui
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            {{- include "obsr.adminContainerPort" $context | nindent 12 }}
+          {{- include "obsr.containerSecurity" $context | nindent 10 }}
+          {{- include "obsr.adminProbes" $context | nindent 10 }}
+          {{- with $webui.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $webui.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- with $webui.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $webui.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $webui.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end -}}

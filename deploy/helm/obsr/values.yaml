@@ -81,6 +81,12 @@ routing:
       host: api
       backend:
         port: 8080
+    ui:
+      component: webui
+      kind: http
+      host: build
+      backend:
+        port: 8080
     uiApi:
       component: api
       kind: http
@@ -109,6 +115,9 @@ networkPolicy:
     api:
       gateway: true
       ports: [8080]
+    webui:
+      gateway: true
+      ports: [8080]
 
 rbac:
   # Grant TokenReview only to chart-managed srcstore/repostore ServiceAccounts.
@@ -134,6 +143,12 @@ api:
     key: keys
 webui:
   enabled: false
+  replicas: 2
+  image: {}
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
 srcstore:
   enabled: false
   # Each entry needs a name and persistence.size; exactly one is default: true.

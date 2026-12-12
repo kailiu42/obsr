@@ -1,0 +1,164 @@
+suite: Web UI deployment
+templates:
+  - templates/webui/deployment.yaml
+  - templates/webui/service.yaml
+  - templates/webui/networkpolicy.yaml
+  - templates/routes.yaml
+release:
+  name: check
+  namespace: obsr
+chart:
+  appVersion: 4.5.6
+tests:
+  - it: does not create Web UI resources until enabled
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: uses restricted Pods and health probes without publishing the admin port
+    set:
+      webui.enabled: true
+      global.domain: ci.example.test
+    asserts:
+      - isSubset:
+          path: spec.template.spec
+          content:
+            automountServiceAccountToken: false
+            securityContext:
+              runAsNonRoot: true
+              fsGroup: 10001
+              seccompProfile:
+                type: RuntimeDefault
+        template: templates/webui/deployment.yaml
+      - isSubset:
+          path: spec.template.spec.containers[0]
+          content:
+            image: ghcr.io/kailiu42/obsr-webui:4.5.6
+            command: [obsr-webui]
+            args: [serve, --listen, "0.0.0.0:8080", --admin-listen, "0.0.0.0:9464", --root, /usr/share/obsr/webui]
+            ports:
+              - {name: http, containerPort: 8080, protocol: TCP}
+              - {name: admin, containerPort: 9464, protocol: TCP}
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop: [ALL]
+            livenessProbe:
+              httpGet: {path: /livez, port: admin}
+            readinessProbe:
+              httpGet: {path: /readyz, port: admin}
+        template: templates/webui/deployment.yaml
+      - equal:
+          path: spec.ports
+          value:
+            - {name: http, port: 8080, targetPort: http, protocol: TCP}
+        template: templates/webui/service.yaml
+
+  - it: applies replica and placement overrides
+    set:
+      webui.enabled: true
+      routing.mode: none
+      webui.replicas: 0
+      webui.nodeSelector:
+        pool: frontend
+      webui.resources:
+        requests:
+          cpu: 100m
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 0
+        template: templates/webui/deployment.yaml
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value: {pool: frontend}
+        template: templates/webui/deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[0].resources.requests.cpu
+          value: 100m
+        template: templates/webui/deployment.yaml
+
+  - it: sends the build host root to the Web UI and its more specific API prefix to the API
+    set:
+      webui.enabled: true
+      api.enabled: true
+      global.domain: ci.example.test
+    asserts:
+      - isSubset:
+          path: spec
+          content:
+            hostnames: [build.ci.example.test]
+            rules:
+              - matches:
+                  - path: {type: PathPrefix, value: /}
+                backendRefs:
+                  - {name: check-webui, port: 8080}
+        template: templates/routes.yaml
+        documentSelector:
+          path: metadata.name
+          value: check-ui
+      - isSubset:
+          path: spec
+          content:
+            hostnames: [build.ci.example.test]
+            rules:
+              - matches:
+                  - path: {type: PathPrefix, value: /ui-api/}
+                backendRefs:
+                  - {name: check-api, port: 8080}
+        template: templates/routes.yaml
+        documentSelector:
+          path: metadata.name
+          value: check-ui-api
+
+  - it: gives the Web UI the shared host root in single layout
+    values: [../ci/gateway-values.yaml, ../ci/single-values.yaml]
+    asserts:
+      - isSubset:
+          path: spec
+          content:
+            hostnames: [api.ci.example.test]
+            rules:
+              - matches:
+                  - path: {type: PathPrefix, value: /}
+                backendRefs:
+                  - {name: check-webui, port: 8080}
+        template: templates/routes.yaml
+        documentSelector:
+          path: metadata.name
+          value: check-ui
+
+  - it: accepts only Gateway HTTP traffic by default
+    set:
+      webui.enabled: true
+      global.domain: ci.example.test
+    asserts:
+      - equal:
+          path: spec
+          value:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/component: webui
+                app.kubernetes.io/instance: check
+                app.kubernetes.io/part-of: obsr
+            policyTypes: [Ingress]
+            ingress:
+              - from:
+                  - namespaceSelector:
+                      matchLabels:
+                        kubernetes.io/metadata.name: kube-system
+                    podSelector:
+                      matchLabels:
+                        app.kubernetes.io/name: rke2-traefik
+                        app.kubernetes.io/instance: rke2-traefik-kube-system
+                ports:
+                  - {protocol: TCP, port: 8080}
+        template: templates/webui/networkpolicy.yaml
+
+  - it: omits the Web UI policy when network policies are off
+    values: [../ci/gateway-values.yaml, ../ci/networkpolicy-off-values.yaml]
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/webui/networkpolicy.yaml

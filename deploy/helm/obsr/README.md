@@ -1,9 +1,10 @@
 # OBSR Helm chart
 
 This chart supplies the deployment conventions for OBSR and runs the
-OBS-compatible API and source and repository storage shards. Kubernetes 1.34
-or newer and Helm 3.18 or newer are required. For a local cluster see the
-[kind guide](../../kind/); for production see the [RKE2 example](docs/rke2.md).
+OBS-compatible API, browser UI, and source and repository storage shards.
+Kubernetes 1.34 or newer and Helm 3.18 or newer are required. For a local
+cluster see the [kind guide](../../kind/); for production see the
+[RKE2 example](docs/rke2.md).
 
 ## Values and component conventions
 
@@ -147,8 +148,11 @@ networkPolicy:
 `routing.mode` selects `gateway` (default), `ingress`, or `none`.
 When `api.enabled=true`, the chart routes XML requests on the `api` host
 and `/ui-api/` on the `build` host to the API Service. These are the
-`routing.routes.api` and `routing.routes.uiApi` entries. Add other entries
-to `routing.routes` and enable each owning component to render its routes.
+`routing.routes.api` and `routing.routes.uiApi` entries. When
+`webui.enabled=true`, `routing.routes.ui` routes `/` on the `build` host to
+the Web UI Service; the more specific `/ui-api/` still goes to the API.
+Add other entries to `routing.routes` and enable each owning component to
+render its routes.
 A route's `host` names one of `api`, `build`, `worker`, `storage`, or
 `download`. Hostnames default to `<host>.<global.domain>` and can be
 changed in `routing.hosts`. Under `routing.layout: single`, the `build`
@@ -166,11 +170,11 @@ routing:
         - /.well-known/oauth-protected-resource
 ```
 
-Use `/` as the UI fallback, on the same origin as `/ui-api/`. The chart
-rejects an API route and UI route that both claim `/` on the same
+The Web UI is the `/` fallback on the same origin as `/ui-api/`. The
+chart rejects an API route and UI route that both claim `/` on the same
 hostname. The gRPC worker hostname must remain distinct from HTTP hosts.
-The `uiApi` entry renders a route named `<release>-ui-api`. Set
-`routing.routes.uiApi: null` if you manage that route separately.
+The `ui` and `uiApi` entries render `<release>-ui` and `<release>-ui-api`.
+Set either entry to `null` if you manage that route separately.
 
 Storage routes select `shard` by name, or the role's default shard when
 omitted. Only HTTP routes on `/<component>/<shard>/` are exposed; routes
@@ -282,6 +286,17 @@ After posting logout, navigate the browser to the returned `logout_url`.
 Do not fetch it. When the provider needs a logout hint, the API uses a
 short-lived, encrypted HttpOnly cookie to send it during navigation
 without including the ID token in the JSON response.
+
+## Browser UI
+
+Set `webui.enabled: true` to deploy the `obsr-webui` image. The Service
+and default Gateway policy allow HTTP on port 8080; `/livez`, `/readyz`,
+and `/metrics` stay on Pod port 9464. The Web UI starts with two replicas.
+Use `webui.image` to select the image, `webui.resources` for CPU and memory,
+and `webui.nodeSelector`, `webui.tolerations`, and `webui.affinity` for
+placement. No runtime config file or Secret is needed for these Pods.
+Enable the API on the same origin and configure its browser client and
+session key as described under [Browser login](#browser-login).
 
 ## Migration and traffic policies
 
