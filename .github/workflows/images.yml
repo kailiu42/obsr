@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [admin, backend, api]
+        target: [admin, backend, api, webui]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -108,7 +108,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [admin, backend, api]
+        target: [admin, backend, api, webui]
         native:
           - arch: amd64
             runner: ubuntu-24.04
@@ -182,11 +182,12 @@ jobs:
       - name: Validate indexes and publish tags
         shell: bash
         run: |
-          targets=(admin backend api)
+          targets=(admin backend api webui)
           declare -A descriptions=(
             [admin]='OBSR administration and database migrations'
             [backend]='OBSR backend server'
             [api]='OBSR API server'
+            [webui]='OBSR Web UI'
           )
           declare -A amd64 arm64 existing
           while read -r target digest; do
@@ -264,6 +265,7 @@ jobs:
                 admin) flag="--set-string migrations.image.digest=$digest" ;;
                 backend) flag="--set-string srcstore.image.name=backend --set-string srcstore.image.digest=$digest" ;;
                 api) flag="--set-string api.image.digest=$digest" ;;
+                webui) flag="--set-string webui.image.digest=$digest" ;;
               esac
               printf '| %s | %s | %s | %s |\n' "\`$ref\`" "\`$digest\`" "\`$flag\`" "$status"
             done

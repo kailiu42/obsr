@@ -8,6 +8,17 @@
 !crates/**
 !xtask/
 !xtask/**
+!webui/
+!webui/**
+webui/**/node_modules
+webui/dist/
+webui/playwright-report/
+webui/test-results/
+webui/coverage/
+webui/**/*.tsbuildinfo
+webui/src/api/schema.gen.ts
+webui/THIRD-PARTY-NOTICES.txt
+webui/.env*
 !deploy/
 deploy/*
 !deploy/container/

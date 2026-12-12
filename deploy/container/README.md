@@ -1,10 +1,14 @@
 # OBSR service images
 
-Build from the repository root with Docker Buildx or Podman:
+Build from the repository root with a running Docker daemon and Buildx, or
+with Podman using Buildah 1.38 or newer. Cold builds need registry and package repository access (Docker
+Hub, SUSE, Rust, and, for `webui`, npm). Node.js 24 and pnpm 12.29.0 are
+installed inside the asset build stage; no host Node.js, pnpm, or prebuilt
+frontend assets are needed.
 
 ```sh
 tag=dev-$(git rev-parse --short=12 HEAD)
-for target in admin backend api; do
+for target in admin backend api webui; do
   image=ghcr.io/kailiu42/obsr-$target:$tag
   docker buildx build --load -f deploy/container/Containerfile \
     --target "$target" -t "$image" .
@@ -24,19 +28,44 @@ deploy/kind/obsr-kind.sh load-image "ghcr.io/kailiu42/obsr-admin:$tag"
 deploy/kind/obsr-kind.sh image-smoke "ghcr.io/kailiu42/obsr-admin:$tag"
 ```
 
+To build and serve only the Web UI locally:
+
+```sh
+docker buildx build --load -f deploy/container/Containerfile \
+  --target webui -t obsr-webui:dev .
+bash deploy/container/smoke.sh docker obsr-webui:dev obsr-webui
+docker run --rm -d --name obsr-webui-local \
+  --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+  -p 127.0.0.1:8080:8080 obsr-webui:dev serve \
+  --listen 0.0.0.0:8080 --admin-listen 0.0.0.0:9464 --root /usr/share/obsr/webui
+curl -fsS -D - http://127.0.0.1:8080/project/show/x
+asset=$(curl -fsS http://127.0.0.1:8080/ |
+  sed -n 's|.*src="\(/assets/[^"]*\)".*|\1|p' | head -n 1)
+test -n "$asset" && curl -fsSI "http://127.0.0.1:8080$asset"
+docker stop obsr-webui-local
+```
+
+The deep link should serve the app's HTML with a `Content-Security-Policy`
+header. The hashed asset should have `Cache-Control: public, max-age=31536000,
+immutable`. For login, use a gateway that routes `/ui-api/` to `obsr-api` on
+the same origin; `obsr-webui` only serves static content.
+
 ## Image contract
 
-- Image names follow their binaries: `obsr-admin`, `obsr-backend`, and
-  `obsr-api`. Entrypoints are `/usr/bin/obsr-<name>` with no default arguments.
-  The migrate hook uses `admin`; backend role templates pass
+- Image names follow their binaries: `obsr-admin`, `obsr-backend`,
+  `obsr-api`, and `obsr-webui`. Entrypoints are `/usr/bin/obsr-<name>` with no
+  default arguments. The migrate hook uses `admin`; backend role templates pass
   `imageName: backend` to the chart's image helper.
 - Images declare numeric `USER 10001:10001` and contain no setuid files.
   They support a read-only root filesystem and dropped capabilities. Mount
   an `emptyDir` at `/tmp` in the workload if it requires temporary writes.
 - The chart mounts configuration at `/etc/obsr/<component>.yaml`,
   credentials at `/etc/obsr/secrets/<name>/<key>`, and CA bundles at
-  `/etc/obsr/ca/ca.crt`. None are baked into the image.
+  `/etc/obsr/ca/ca.crt` where required. None are baked into the image.
+  `obsr-webui` is configured with CLI flags and serves its bundled assets
+  from `/usr/share/obsr/webui`.
 - Software licenses and third-party notices are in `/usr/share/licenses/obsr`.
+  The Web UI image includes `THIRD-PARTY-NOTICES.txt` for its JS dependencies.
 - Dependabot groups `bci-base` and `bci-micro` digest updates for the
   current tag in one PR. Review both pins; if only one index was rebuilt,
   the other digest stays unchanged. The image build rejects different
@@ -73,6 +102,6 @@ Each published index includes Linux amd64 and arm64 images, with SBOM and
 build provenance. The workflow summary records the digest for deployment
 with the [chart's image settings](../helm/obsr/README.md).
 
-After the first `main` publish, the repository owner must make the three GHCR
+After the first `main` publish, the repository owner must make the GHCR
 packages public if they were created private. This enables anonymous pulls and
 the release workflow's check for existing version tags.
