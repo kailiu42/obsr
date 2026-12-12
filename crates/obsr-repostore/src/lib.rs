@@ -56,7 +56,8 @@ impl Repostore {
     /// # Errors
     ///
     /// Returns an error for an endpoint of the wrong kind, an invalid route
-    /// prefix, or failure to recover a pending volume transaction.
+    /// prefix, a pool too small for concurrent imports and reads, or failure
+    /// to recover a pending volume transaction.
     pub async fn open(
         volume: Volume,
         endpoint: &ShardEndpoint,
@@ -67,6 +68,10 @@ impl Repostore {
         ensure!(
             endpoint.kind == ShardKind::Repository,
             "expected a repository shard endpoint"
+        );
+        ensure!(
+            db.pool().options().get_max_connections() as usize > IMPORT_CONCURRENCY,
+            "repository pool needs more than {IMPORT_CONCURRENCY} connections"
         );
         let path = endpoint.external_url.path();
         ensure!(
@@ -85,7 +90,9 @@ impl Repostore {
             root: settings.root,
             max_object_bytes: settings.max_object_bytes,
             attempts: Default::default(),
-            targets: Default::default(),
+            imports: Default::default(),
+            views: Default::default(),
+            unsettled: Default::default(),
             import_claim: Default::default(),
         }));
         importer::recover(&state)

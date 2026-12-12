@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Deref;
 use std::path::PathBuf;
@@ -13,6 +13,17 @@ use obsr_storage_client::ShardDescription;
 use obsr_storage_client::server::auth::CallerAuthenticator;
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
+/// Target lock order: imports (staging and replay), views (publication), then PG.
+/// Resolve the local target and release that connection before taking locks.
+/// Readers only perform plain SELECTs and open immutable files under a shared
+/// view lock. Never wait for imports or a PG row lock there: up to
+/// `IMPORT_CONCURRENCY` claim transactions can hold connections and row locks
+/// while waiting for the view writer. The pool must leave room for a reader.
+///
+/// All package and `:full` mutations require the view writer. Writers touching
+/// `:tmp` also need the import lock first. Tokio queues new readers behind a
+/// waiting writer; neither preparation nor response streaming holds a view lock.
+/// Keep the lock tables separate so owned guards keep their weak entries live.
 #[derive(Debug)]
 pub(crate) struct RepostoreState {
     pub(crate) db: Db,
@@ -22,7 +33,11 @@ pub(crate) struct RepostoreState {
     pub(crate) root: PathBuf,
     pub(crate) max_object_bytes: u64,
     pub(super) attempts: Locks<(JobId, Attempt), RwLock<()>>,
-    pub(super) targets: Locks<Target, AsyncMutex<()>>,
+    pub(super) imports: Locks<Target, AsyncMutex<()>>,
+    pub(super) views: Locks<Target, RwLock<()>>,
+    // Survives cancellation and eviction of both weak lock entries. Startup
+    // recovery replays durable intents before the volume starts serving reads.
+    pub(super) unsettled: Mutex<HashSet<Target>>,
     pub(crate) import_claim: AsyncMutex<()>,
 }
 
@@ -31,8 +46,38 @@ impl RepostoreState {
         self.attempts.get(&(job, attempt))
     }
 
-    pub(crate) fn target_lock(&self, target: &Target) -> Arc<AsyncMutex<()>> {
-        self.targets.get(target)
+    /// Acquire before staging or replay, never while holding a view lock.
+    pub(crate) fn import_lock(&self, target: &Target) -> Arc<AsyncMutex<()>> {
+        self.imports.get(target)
+    }
+
+    /// Acquire shared for selection, exclusive for publication or repair.
+    pub(crate) fn view_lock(&self, target: &Target) -> Arc<RwLock<()>> {
+        self.views.get(target)
+    }
+
+    /// Inspect under the view lock, or under the import lock before replay.
+    pub(crate) fn is_unsettled(&self, target: &Target) -> bool {
+        self.unsettled
+            .lock()
+            .expect("publication set poisoned")
+            .contains(target)
+    }
+
+    /// Under the view writer, fence readers before attempting PG commit.
+    pub(crate) fn mark_unsettled(&self, target: &Target) {
+        self.unsettled
+            .lock()
+            .expect("publication set poisoned")
+            .insert(target.clone());
+    }
+
+    /// Under the view writer, release the fence only after publication or replay.
+    pub(crate) fn mark_settled(&self, target: &Target) {
+        self.unsettled
+            .lock()
+            .expect("publication set poisoned")
+            .remove(target);
     }
 }
 

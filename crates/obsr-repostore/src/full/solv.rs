@@ -9,6 +9,7 @@ use obsr_db::build::binaries::{BinaryRepository, FullBinary, PgBinaries};
 use obsr_filestore::{ObjectReader, StoreError, Volume, VolumePath, layout::RepoLayout};
 use obsr_model::types::{FileName, MultibuildName};
 use obsr_solv::{BinRef, Pool, SolvError};
+use sqlx::PgTransaction;
 
 use super::Delta;
 use crate::RepostoreState;
@@ -16,31 +17,81 @@ use crate::RepostoreState;
 const REPOSITORY: &str = ":full";
 const MAX_GENERATION_BYTES: u64 = 20;
 
+struct Snapshot {
+    marker_path: VolumePath,
+    solv_path: VolumePath,
+    marker: Option<i64>,
+    solv: Option<ObjectReader>,
+    tx: PgTransaction<'static>,
+    latest: i64,
+}
+
+impl Snapshot {
+    async fn open(state: &RepostoreState, target: &Target) -> Result<Self> {
+        let volume = &state.volume;
+        let marker_path = RepoLayout::full_generation(target.repository_id, &target.arch)?;
+        let solv_path = RepoLayout::full_solv(target.repository_id, &target.arch)?;
+        let marker = read_generation(volume, &marker_path).await?;
+        let solv = open_if_present(volume, &solv_path).await?;
+        let mut tx = state
+            .db
+            .pool()
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let latest = PgBinaries.full_generation(&mut tx, target).await?;
+        Ok(Self {
+            marker_path,
+            solv_path,
+            marker,
+            solv,
+            tx,
+            latest,
+        })
+    }
+
+    fn take_current(&mut self) -> Option<ObjectReader> {
+        if self.marker == Some(self.latest) {
+            self.solv.take()
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) async fn current(
+    state: &RepostoreState,
+    target: &Target,
+) -> Result<Option<(u64, ObjectReader)>> {
+    let mut snapshot = Snapshot::open(state, target).await?;
+    let generation = u64::try_from(snapshot.latest)?;
+    let reader = snapshot.take_current();
+    snapshot.tx.commit().await?;
+    Ok(reader.map(|reader| (generation, reader)))
+}
+
 pub(super) async fn materialize(
     state: &RepostoreState,
     target: &Target,
     delta: Option<Delta>,
 ) -> Result<u64> {
-    let volume = &state.volume;
-    let directory = RepoLayout::full(target.repository_id, &target.arch)?;
-    let marker_path = RepoLayout::full_generation(target.repository_id, &target.arch)?;
-    let solv_path = RepoLayout::full_solv(target.repository_id, &target.arch)?;
-    let current = read_generation(volume, &marker_path).await?;
-    let old_solv = open_if_present(volume, &solv_path).await?;
-
-    let mut tx = state
-        .db
-        .pool()
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .await?;
-    let latest = PgBinaries.full_generation(&mut tx, target).await?;
-    let generation = u64::try_from(latest)?;
-    if Some(latest) == current && old_solv.is_some() {
-        tx.commit().await?;
+    let mut snapshot = Snapshot::open(state, target).await?;
+    let generation = u64::try_from(snapshot.latest)?;
+    if snapshot.take_current().is_some() {
+        snapshot.tx.commit().await?;
         return Ok(generation);
     }
+    // Keep the generation check and any required catalog scan in the same snapshot.
+    let Snapshot {
+        marker_path,
+        solv_path,
+        marker,
+        solv: old_solv,
+        mut tx,
+        latest,
+    } = snapshot;
+    let volume = &state.volume;
     let delta = delta.filter(|delta| {
-        old_solv.is_some() && Some(delta.before) == current && delta.after == latest
+        old_solv.is_some() && Some(delta.before) == marker && delta.after == latest
     });
     if delta
         .as_ref()
@@ -52,6 +103,7 @@ pub(super) async fn materialize(
     }
     let entries = PgBinaries.list_full(&mut tx, target).await?;
     tx.commit().await?;
+    let directory = RepoLayout::full(target.repository_id, &target.arch)?;
     if let Some(delta) = delta {
         for name in delta.removed {
             volume.remove_file(&directory.join(name.as_str())?).await?;

@@ -1,7 +1,9 @@
 use std::num::NonZeroU32;
 use std::os::unix::fs::MetadataExt as _;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use anyhow::Context as _;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
@@ -31,16 +33,19 @@ use obsr_db::testing::{TestDb, expire_build_job_lease};
 use obsr_filestore::{Volume, VolumeIdentity, VolumeOptions, layout::RepoLayout};
 use obsr_model::types::{BuildOutcome, MultibuildName, Prpa};
 use obsr_proto::capability::{CapabilityKeyring, CapabilitySigner, CapabilityToken};
-use obsr_proto::dataplane::{UPLOAD_CONTENT_TYPE, UPLOAD_OFFSET};
+use obsr_proto::dataplane::{REPR_DIGEST, UPLOAD_CONTENT_TYPE, UPLOAD_OFFSET};
 use obsr_proto::worker::v1::{BinaryGrant, CapabilityClaims};
 use obsr_solv::Pool;
 use obsr_storage_client::server::auth::{
     AuthError, CallerAuthenticator, ServiceTokenVerifier, Verification,
 };
-use obsr_storage_client::v1::{CommitFile, CommitRequest, CommitResponse};
+use obsr_storage_client::v1::{
+    CommitFile, CommitRequest, CommitResponse, OBSR_FULL_GENERATION, encode_repr_digest,
+};
 use obsr_storage_client::{ShardEndpoint, ShardId, ShardKind};
 use sha2::Sha256;
 use tempfile::TempDir;
+use tokio::time::timeout;
 use tower::ServiceExt as _;
 
 use super::{Repostore, VolumeSettings, importer};
@@ -57,6 +62,9 @@ const RPM_1: &[u8] = include_bytes!("../tests/data/fixture-1.rpm");
 const RPM_2: &[u8] = include_bytes!("../tests/data/fixture-2.rpm");
 const RPM_NAME: &str = "obsr-repostore-fixture";
 const FULL_NAME: &str = "obsr-repostore-fixture.rpm";
+const FIRST_LOG: &[u8] = b"first build ok\n";
+const SECOND_LOG: &[u8] = b"later build ok\n";
+const VIEW_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct InternalService;
 
@@ -296,6 +304,54 @@ impl Fixture {
             ],
         )
         .await
+    }
+
+    async fn commit_rpm(&self, rpm: &'static [u8], log: &'static [u8]) -> anyhow::Result<JobLease> {
+        let lease = self.schedule().await?;
+        let files = self
+            .stage(
+                lease,
+                &[
+                    ("payload.rpm", rpm),
+                    ("meta", b"0123456789abcdef0123456789abcdef  pkg\n"),
+                    ("logfile", log),
+                ],
+            )
+            .await;
+        assert_eq!(
+            settlement(self.commit(lease, BuildOutcome::Succeeded, files).await).await,
+            CommitResponse::Accepted,
+        );
+        Ok(lease)
+    }
+
+    async fn download(&self, path: &str) -> Response {
+        send(&self.app, Method::GET, path, SERVICE, &[], Body::empty()).await
+    }
+
+    fn journal_dir(&self, lease: JobLease) -> anyhow::Result<PathBuf> {
+        let tmp = RepoLayout::tmp(self.target.repository_id, &self.target.arch)?;
+        let attempt = tmp.join(&format!("{}.{}", lease.job.id, lease.job.attempt))?;
+        Ok(self.dir.path().join(attempt.as_str()))
+    }
+
+    async fn generation(&self) -> anyhow::Result<i64> {
+        let mut conn = self.db().pool().acquire().await?;
+        Ok(PgBinaries.full_generation(&mut conn, &self.target).await?)
+    }
+
+    async fn rpm_validators(&self) -> anyhow::Result<(String, String)> {
+        let mut conn = self.db().pool().acquire().await?;
+        let entries = PgBinaries.list_full(&mut conn, &self.target).await?;
+        let [entry] = entries.as_slice() else {
+            panic!("expected one :full entry, got {entries:?}");
+        };
+        let sha = entry.binary.file.sha256.as_str();
+        let mut digest = [0; 32];
+        for (i, byte) in digest.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&sha[2 * i..2 * i + 2], 16)?;
+        }
+        Ok((format!("\"{sha}\""), encode_repr_digest(&digest)))
     }
 
     async fn close(self) {
@@ -911,6 +967,245 @@ async fn import_recovers_after_each_durable_boundary() -> anyhow::Result<()> {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(bytes(response).await, RPM_1);
     }
+    fixture.close().await;
+    Ok(())
+}
+
+async fn assert_rpm(response: Response, validators: &(String, String), rpm: &[u8]) {
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::ETAG], validators.0);
+    assert_eq!(response.headers()[REPR_DIGEST], validators.1);
+    assert_eq!(bytes(response).await, rpm);
+}
+
+async fn assert_full_solv(
+    response: Response,
+    generation: i64,
+    version: &str,
+) -> anyhow::Result<()> {
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::ETAG],
+        format!("\"{generation}\"")
+    );
+    assert_eq!(
+        response.headers()[OBSR_FULL_GENERATION],
+        generation.to_string()
+    );
+    let mut pool = Pool::new();
+    let solv = pool.repo_from_solv("check", &bytes(response).await)?;
+    let mut entries = pool.packages(solv);
+    let id = entries.next().expect("the selected RPM is in :full.solv");
+    let package = pool.pkg(id).expect("selected package");
+    assert_eq!(package.name(), RPM_NAME);
+    assert_eq!(package.data().version, version);
+    assert!(
+        entries.next().is_none(),
+        "only the selected RPM is published"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn downloads_proceed_while_same_target_import_is_prepared() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    fixture.commit_rpm(RPM_1, FIRST_LOG).await?;
+    assert!(importer::import_one(&fixture.store.state).await?);
+    let old = fixture.rpm_validators().await?;
+    let generation = fixture.generation().await?;
+
+    let lease = fixture.commit_rpm(RPM_2, SECOND_LOG).await?;
+    let pending = importer::begin_import(&fixture.store.state).await?;
+    let path = format!("{REPO_URL}/{PACKAGE}/payload.rpm");
+    timeout(VIEW_TIMEOUT, async {
+        for (method, headers, status, body) in [
+            (Method::GET, &[][..], StatusCode::OK, RPM_1),
+            (Method::HEAD, &[][..], StatusCode::OK, b"".as_slice()),
+            (
+                Method::GET,
+                &[("range", "bytes=2-5")][..],
+                StatusCode::PARTIAL_CONTENT,
+                &RPM_1[2..=5],
+            ),
+        ] {
+            let response = send(&fixture.app, method, &path, SERVICE, headers, Body::empty()).await;
+            assert_eq!(response.status(), status, "prepared import: {headers:?}");
+            assert_eq!(response.headers()[header::ETAG], old.0);
+            if status == StatusCode::OK {
+                assert_eq!(
+                    response.headers()[header::CONTENT_LENGTH],
+                    RPM_1.len().to_string()
+                );
+                assert_eq!(response.headers()[REPR_DIGEST], old.1);
+            }
+            assert_eq!(bytes(response).await, body);
+        }
+        assert_rpm(
+            fixture
+                .download(&format!("{REPO_URL}/_repository/{FULL_NAME}"))
+                .await,
+            &old,
+            RPM_1,
+        )
+        .await;
+        assert_full_solv(
+            fixture.download(&format!("{REPO_URL}/_full.solv")).await,
+            generation,
+            "1",
+        )
+        .await?;
+        let log = fixture
+            .download(&format!("{REPO_URL}/{PACKAGE}/_log?which=succeeded"))
+            .await;
+        assert_eq!(log.status(), StatusCode::OK);
+        assert_eq!(bytes(log).await, FIRST_LOG);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("downloads waited for a prepared import")??;
+    assert!(fixture.journal_dir(lease)?.join("prepared.json").is_file());
+
+    pending.publish().await?;
+    let new = fixture.rpm_validators().await?;
+    assert_rpm(fixture.download(&path).await, &new, RPM_2).await;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn publish_waits_only_for_selection_not_streaming() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    fixture.commit_rpm(RPM_1, FIRST_LOG).await?;
+    assert!(importer::import_one(&fixture.store.state).await?);
+    let path = format!("{REPO_URL}/{PACKAGE}/payload.rpm");
+    let old = fixture.download(&path).await;
+    assert_eq!(old.status(), StatusCode::OK);
+    fixture.commit_rpm(RPM_2, SECOND_LOG).await?;
+
+    // Leave the first response body unread until after its path has been replaced.
+    timeout(VIEW_TIMEOUT, async {
+        importer::begin_import(&fixture.store.state)
+            .await?
+            .publish()
+            .await
+    })
+    .await
+    .context("publication waited for a download body to be consumed")??;
+
+    let new = fixture.download(&path).await;
+    assert_eq!(new.status(), StatusCode::OK);
+    assert_eq!(bytes(new).await, RPM_2);
+    assert_eq!(bytes(old).await, RPM_1);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_publication_is_repaired_by_next_download() -> anyhow::Result<()> {
+    use importer::CrashPoint::{PackageExchanged, PgCommitted};
+
+    // A size check cannot distinguish the pre-exchange file from the newly indexed RPM.
+    assert_eq!(RPM_1.len(), RPM_2.len());
+    let fixture = Fixture::start().await?;
+    fixture.commit_rpm(RPM_1, FIRST_LOG).await?;
+    assert!(importer::import_one(&fixture.store.state).await?);
+    let package = format!("{REPO_URL}/{PACKAGE}/payload.rpm");
+    let repository = format!("{REPO_URL}/_repository/{FULL_NAME}");
+    let solv = format!("{REPO_URL}/_full.solv");
+    let state = &fixture.store.state;
+
+    for (point, rpm, version) in [(PgCommitted, RPM_2, "2"), (PackageExchanged, RPM_1, "1")] {
+        let lease = fixture.commit_rpm(rpm, SECOND_LOG).await?;
+        importer::interrupt_import(state, point).await?;
+        let journal = fixture.journal_dir(lease)?;
+        assert!(journal.join("prepared.json").is_file());
+        let generation = fixture.generation().await?;
+        let validators = fixture.rpm_validators().await?;
+
+        timeout(VIEW_TIMEOUT, async {
+            // After the exchange the package inode is current, but solv is still stale.
+            // Make solv itself trigger recovery in this case.
+            if matches!(point, PackageExchanged) {
+                assert_full_solv(fixture.download(&solv).await, generation, version).await?;
+            }
+            assert_rpm(fixture.download(&package).await, &validators, rpm).await;
+            if matches!(point, PgCommitted) {
+                assert_full_solv(fixture.download(&solv).await, generation, version).await?;
+            }
+            assert_rpm(fixture.download(&repository).await, &validators, rpm).await;
+            let lock = state.view_lock(&fixture.target);
+            let _guard = lock.read().await;
+            assert!(
+                !state.is_unsettled(&fixture.target),
+                "replay left an unsettled view"
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("download waited indefinitely on interrupted publication")??;
+        assert!(
+            !journal.try_exists()?,
+            "replay did not clean up {journal:?}"
+        );
+    }
+
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn log_validators_change_on_reimport_and_control_ranges() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    fixture.commit_rpm(RPM_1, FIRST_LOG).await?;
+    assert!(importer::import_one(&fixture.store.state).await?);
+    let path = format!("{REPO_URL}/{PACKAGE}/_log?which=succeeded");
+    let initial = fixture.download(&path).await;
+    assert_eq!(initial.status(), StatusCode::OK);
+    let old_tag = initial.headers()[header::ETAG].to_str()?.to_owned();
+    assert!(!initial.headers().contains_key(REPR_DIGEST));
+    assert_eq!(bytes(initial).await, FIRST_LOG);
+
+    let repeated = fixture.download(&path).await;
+    assert_eq!(repeated.status(), StatusCode::OK);
+    assert_eq!(repeated.headers()[header::ETAG], old_tag);
+    assert!(!repeated.headers().contains_key(REPR_DIGEST));
+    assert_eq!(bytes(repeated).await, FIRST_LOG);
+
+    fixture.commit_rpm(RPM_2, SECOND_LOG).await?;
+    assert!(importer::import_one(&fixture.store.state).await?);
+    let replaced = fixture.download(&path).await;
+    assert_eq!(replaced.status(), StatusCode::OK);
+    let new_tag = replaced.headers()[header::ETAG].to_str()?.to_owned();
+    assert_ne!(
+        new_tag, old_tag,
+        "replacement must invalidate the log validator"
+    );
+    assert!(!replaced.headers().contains_key(REPR_DIGEST));
+    assert_eq!(bytes(replaced).await, SECOND_LOG);
+
+    for (tag, status, body) in [
+        (old_tag.as_str(), StatusCode::OK, SECOND_LOG),
+        (
+            new_tag.as_str(),
+            StatusCode::PARTIAL_CONTENT,
+            &SECOND_LOG[..5],
+        ),
+    ] {
+        let response = send(
+            &fixture.app,
+            Method::GET,
+            &path,
+            SERVICE,
+            &[("range", "bytes=0-4"), ("if-range", tag)],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), status, "If-Range: {tag}");
+        assert_eq!(response.headers()[header::ETAG], new_tag);
+        assert!(!response.headers().contains_key(REPR_DIGEST));
+        assert_eq!(bytes(response).await, body);
+    }
+
     fixture.close().await;
     Ok(())
 }
