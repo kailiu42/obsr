@@ -75,6 +75,8 @@ Flags:
     disabled: { code: disabled }
     locked: { code: locked }
     foreign: { code: excluded }
+    nameless: { code: broken, details: can not parse name from nameless.spec }
+    nameless-foreign: { code: broken, details: can not parse name from nameless-foreign.spec }
     blacklisted: { code: excluded, details: package blacklist }
 # BSSched/Checker.pm:337-539: missing configuration.
 Broken:
