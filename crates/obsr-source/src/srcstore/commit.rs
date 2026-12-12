@@ -35,6 +35,10 @@ use crate::commitinfo::{self, CommitInfo};
 use crate::manifest::tree_digest;
 use crate::revision::next_vrev;
 
+#[cfg(test)]
+#[path = "commit_race_pg.rs"]
+mod commit_race_pg;
+
 pub(super) async fn commit(
     _caller: ServiceCaller,
     State(state): State<SrcstoreState>,
@@ -67,22 +71,92 @@ struct Commit<'a> {
 
 struct Seed {
     info: CommitInfo,
-    expanded: Option<VRev>,
+    has_link: bool,
 }
 
 struct Snapshot {
-    head: Option<SourceRevision>,
-    upload: Option<SrcMd5>,
     old: Vec<TreeEntry>,
     staged: Vec<TreeEntry>,
     config: Option<String>,
 }
 
-struct Prepared {
-    head: Option<Rev>,
+struct Draft {
+    head: Option<(Rev, SrcMd5)>,
+    head_is_link: bool,
     upload: Option<SrcMd5>,
+    head_bound: bool,
+    entries: Vec<TreeEntry>,
+    prepared: Option<Prepared>,
+    expansion: Option<Expansion>,
+}
+
+// A broken link was still attempted: its replacement is allowed without a floor.
+struct Expansion {
+    floor: Option<VRev>,
+    entries: Vec<TreeEntry>,
+}
+
+struct Prepared {
     staged: Option<Seed>,
     current: Seed,
+}
+
+impl Prepared {
+    fn first(&self) -> &Seed {
+        self.staged.as_ref().unwrap_or(&self.current)
+    }
+}
+
+const FINAL_ROUND: usize = 3;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Write { floor: Option<VRev> },
+    Stale(&'static str),
+}
+
+fn verdict(
+    draft: &Draft,
+    locked: Option<(Rev, &SrcMd5)>,
+    upload: Option<&SrcMd5>,
+    locked_is_link: bool,
+) -> Verdict {
+    if draft.upload.as_ref() != upload {
+        return Verdict::Stale("upload changed");
+    }
+    if draft.head_bound && draft.rev() != locked.map(|(rev, _)| rev) {
+        return Verdict::Stale("base revision changed");
+    }
+    if draft.first_has_link() {
+        return Verdict::Write { floor: None };
+    }
+    if draft.digest() == locked.map(|(_, digest)| digest) {
+        return Verdict::Write {
+            floor: draft.expansion.as_ref().and_then(|e| e.floor.clone()),
+        };
+    }
+    if locked_is_link {
+        return Verdict::Stale("new link predecessor");
+    }
+    Verdict::Write { floor: None }
+}
+
+impl Draft {
+    fn rev(&self) -> Option<Rev> {
+        self.head.as_ref().map(|(rev, _)| *rev)
+    }
+
+    fn digest(&self) -> Option<&SrcMd5> {
+        self.head.as_ref().map(|(_, digest)| digest)
+    }
+
+    fn first_has_link(&self) -> bool {
+        self.prepared.as_ref().is_some_and(|p| p.first().has_link)
+    }
+}
+
+fn has_link(tree: &[TreeEntry]) -> bool {
+    tree.iter().any(|entry| entry.name() == "_link")
 }
 
 impl Commit<'_> {
@@ -116,29 +190,27 @@ impl Commit<'_> {
             .id;
 
         // Retry against the same package identity, even if its name is reused.
-        for attempt in 1..=3 {
-            if let Some(response) = self.attempt(project.id, package_id, listed, conn).await? {
+        let mut attempt = 1;
+        loop {
+            let draft = match self.draft(project.id, package_id, listed, conn).await? {
+                Ok(draft) => draft,
+                Err(missing) => return Ok(missing),
+            };
+            if let Some(response) = self.apply(project.id, package_id, draft, attempt).await? {
                 return Ok(response);
             }
-            if attempt == 3 {
-                break;
-            }
+            attempt += 1;
             conn = pool.acquire().await.map_err(database_error)?;
         }
-        Err(conflict(
-            "stale_revision",
-            "sources changed during commit preparation",
-        ))
     }
 
-    // None means that a competing commit invalidated the prepared trees.
-    async fn attempt(
+    async fn draft(
         &self,
         project_id: i64,
         package_id: i64,
         listed: &[CommitEntry],
         mut conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
-    ) -> Result<Option<CommitResponse>, ApiError> {
+    ) -> Result<Result<Draft, CommitResponse>, ApiError> {
         // Read and hash blobs without holding a package row lock or a pool connection.
         // The previous tree is also used to validate an already-present file without a SHA.
         let revision = self.request.target == CommitTarget::Revision
@@ -162,40 +234,36 @@ impl Commit<'_> {
             };
             (head, upload)
         };
-        let head_digest = head.as_ref().map(|rev| &rev.srcmd5);
-        let old = if revision || self.request.validate || upload.is_none() {
-            read_tree(&mut conn, package_id, head_digest).await?
-        } else {
-            Vec::new()
-        };
-        let staged = read_tree(&mut conn, package_id, upload.as_ref()).await?;
-        let config = if revision {
-            PgProjectConfigs
-                .get(&mut conn, project_id, None)
-                .await
-                .map_err(database_error)?
-                .map(|config| config.content)
+        let head = head.map(|rev| (rev.rev, rev.srcmd5));
+        let head_digest = head.as_ref().map(|(_, digest)| digest);
+        let snapshot = self
+            .snapshot(
+                &mut conn,
+                project_id,
+                package_id,
+                head_digest,
+                upload.as_ref(),
+            )
+            .await?;
+        drop(conn);
+        let link = head_digest.filter(|_| has_link(&snapshot.old));
+        let validating = self.request.validate && !listed.is_empty();
+        let mut expansion = if let Some(digest) = link.filter(|_| validating) {
+            Some(self.expanded_entries(package_id, digest).await?)
         } else {
             None
         };
-        drop(conn);
         let mut puts = Vec::with_capacity(listed.len());
         let mut missing = Vec::new();
         if !listed.is_empty() {
             let known_tree = if self.request.validate || upload.is_none() {
-                &old
+                &snapshot.old
             } else {
-                &staged
+                &snapshot.staged
             };
-            let expanded =
-                if self.request.validate && old.iter().any(|entry| entry.name() == "_link") {
-                    let srcmd5 = head_digest.expect("a nonempty tree has a source digest");
-                    self.expanded_entries(package_id, srcmd5).await?
-                } else {
-                    Vec::new()
-                };
+            let expanded = expansion.as_ref().map_or(&[][..], |e| e.entries.as_slice());
             for entry in listed {
-                let known = find_entry(known_tree, entry).or_else(|| find_entry(&expanded, entry));
+                let known = find_entry(known_tree, entry).or_else(|| find_entry(expanded, entry));
                 let Some(file) = self.inspect_blob(entry, known).await? else {
                     missing.push(mark_missing(entry, self.request.validate.then_some("new")));
                     continue;
@@ -208,24 +276,82 @@ impl Commit<'_> {
             }
         }
         if !missing.is_empty() {
-            return Ok(Some(CommitResponse::Missing { entries: missing }));
+            return Ok(Err(CommitResponse::Missing { entries: missing }));
         }
 
-        let prior_head = head.as_ref().map(|rev| rev.rev);
         let (entries, prepared) = if revision {
-            self.check_expected(prior_head)?;
-            let snapshot = Snapshot {
-                head,
-                upload,
-                old,
-                staged,
-                config,
-            };
-            let (entries, prepared) = self.prepare(snapshot, puts).await?;
+            self.check_expected(head.as_ref().map(|(rev, _)| *rev))?;
+            let (entries, prepared) = self.prepare(snapshot, upload.as_ref(), puts).await?;
+            if let Some(digest) = link
+                && !prepared.first().has_link
+                && expansion.is_none()
+            {
+                expansion = Some(self.floor_expansion(digest).await);
+            }
             (entries, Some(prepared))
         } else {
             (puts, None)
         };
+        Ok(Ok(Draft {
+            head_is_link: link.is_some(),
+            head,
+            upload,
+            entries,
+            prepared,
+            expansion,
+            head_bound: validating || !matches!(self.request.files, CommitFiles::Full(_)),
+        }))
+    }
+
+    async fn snapshot(
+        &self,
+        conn: &mut PgConnection,
+        project_id: i64,
+        package_id: i64,
+        head: Option<&SrcMd5>,
+        upload: Option<&SrcMd5>,
+    ) -> Result<Snapshot, ApiError> {
+        let revision = self.request.target == CommitTarget::Revision
+            && !matches!(self.request.files, CommitFiles::DeleteUpload);
+        let old = if revision || self.request.validate || upload.is_none() {
+            read_tree(conn, package_id, head).await?
+        } else {
+            Vec::new()
+        };
+        let staged = read_tree(conn, package_id, upload).await?;
+        let config = if revision {
+            PgProjectConfigs
+                .get(conn, project_id, None)
+                .await
+                .map_err(database_error)?
+                .map(|config| config.content)
+        } else {
+            None
+        };
+        Ok(Snapshot {
+            old,
+            staged,
+            config,
+        })
+    }
+
+    // None asks the caller to prepare again outside the lock.
+    async fn apply(
+        &self,
+        project_id: i64,
+        package_id: i64,
+        mut draft: Draft,
+        attempt: usize,
+    ) -> Result<Option<CommitResponse>, ApiError> {
+        // On the last round a racing upload can change which tree is committed
+        // first, even with the same link head. Reserve its floor before locking.
+        if attempt == FINAL_ROUND
+            && draft.head_is_link
+            && draft.expansion.is_none()
+            && let Some(digest) = draft.digest()
+        {
+            draft.expansion = Some(self.floor_expansion(digest).await);
+        }
         let mut tx = self
             .state
             .db()
@@ -251,14 +377,50 @@ impl Commit<'_> {
             .get_upload(&mut tx, package_id)
             .await
             .map_err(source_error)?;
-        let entries = if let Some(plan) = &prepared {
-            if plan.head != locked_head || plan.upload != upload {
-                tx.rollback().await.map_err(database_error)?;
-                return Ok(None);
+        let digest = head.as_ref().map(|rev| &rev.srcmd5);
+        let mut floor = None;
+        if draft.prepared.is_some() {
+            let changed = digest != draft.digest();
+            let locked_is_link = changed
+                && !draft.head_bound
+                && !draft.first_has_link()
+                && draft.upload == upload
+                && has_link(&read_tree(&mut tx, package_id, digest).await?);
+            match verdict(
+                &draft,
+                locked_head.zip(digest),
+                upload.as_ref(),
+                locked_is_link,
+            ) {
+                Verdict::Write { floor: resolved } => floor = resolved,
+                Verdict::Stale(reason) if attempt < FINAL_ROUND => {
+                    tracing::debug!(attempt, reason, "retrying source commit");
+                    tx.rollback().await.map_err(database_error)?;
+                    return Ok(None);
+                }
+                Verdict::Stale(reason) => {
+                    tracing::debug!(attempt, reason, "recomputing source commit under lock");
+                    match self
+                        .recompute_locked(
+                            &mut tx,
+                            project_id,
+                            package_id,
+                            digest,
+                            upload.as_ref(),
+                            &mut draft,
+                        )
+                        .await?
+                    {
+                        Ok(resolved) => floor = resolved,
+                        Err(missing) => {
+                            tx.rollback().await.map_err(database_error)?;
+                            return Ok(Some(missing));
+                        }
+                    }
+                }
             }
-            entries
         } else {
-            if self.request.validate && !listed.is_empty() && prior_head != locked_head {
+            if self.request.validate && !draft.entries.is_empty() && draft.rev() != locked_head {
                 return Err(conflict(
                     "stale_revision",
                     "sources changed during file validation",
@@ -268,15 +430,16 @@ impl Commit<'_> {
                 .as_ref()
                 .or_else(|| head.as_ref().map(|rev| &rev.srcmd5));
             if matches!(self.request.files, CommitFiles::Delta { .. }) {
-                compose_entries(
+                draft.entries = compose_entries(
                     &self.request.files,
                     read_tree(&mut tx, package_id, base).await?,
-                    entries,
-                )?
-            } else {
-                entries
+                    draft.entries,
+                )?;
             }
-        };
+        }
+        let Draft {
+            entries, prepared, ..
+        } = draft;
         let srcmd5 = tree_digest(&entries);
         PgSources
             .put_tree(&mut tx, package_id, &srcmd5, &entries)
@@ -300,7 +463,7 @@ impl Commit<'_> {
                             package_id,
                             head.as_ref(),
                             &upload,
-                            staged,
+                            (staged.info, floor.take()),
                             Some("autocommit update revision"),
                         )
                         .await?,
@@ -312,7 +475,7 @@ impl Commit<'_> {
                         package_id,
                         head.as_ref(),
                         &srcmd5,
-                        plan.current,
+                        (plan.current.info, floor),
                         self.request.comment.as_deref(),
                     )
                     .await?
@@ -322,6 +485,78 @@ impl Commit<'_> {
         };
         tx.commit().await.map_err(database_error)?;
         Ok(Some(CommitResponse::Committed { revision, srcmd5 }))
+    }
+
+    // Use only this transaction: lock waiters may occupy the entire pool, and
+    // expand_tree can cache via put_tree on another connection, blocking on our
+    // own package lock. CPU permit holders release them before taking row locks.
+    async fn recompute_locked(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        project_id: i64,
+        package_id: i64,
+        head: Option<&SrcMd5>,
+        upload: Option<&SrcMd5>,
+        draft: &mut Draft,
+    ) -> Result<Result<Option<VRev>, CommitResponse>, ApiError> {
+        let snapshot = self
+            .snapshot(tx, project_id, package_id, head, upload)
+            .await?;
+        let link = has_link(&snapshot.old);
+        let expansion = draft.expansion.as_ref().filter(|_| draft.digest() == head);
+        let need_expansion = || {
+            tracing::info!(
+                package_id,
+                "locked source commit requires a new link expansion"
+            );
+            conflict(
+                "stale_revision",
+                "sources changed during commit preparation",
+            )
+        };
+        let mut puts = std::mem::take(&mut draft.entries);
+        let listed = match &self.request.files {
+            CommitFiles::Full(entries) => entries.as_slice(),
+            CommitFiles::Delta { put, .. } => {
+                // Discard inherited entries, retaining just the inspected blobs.
+                let names: HashSet<_> = put.iter().map(|entry| entry.name.as_str()).collect();
+                puts.retain(|file| names.contains(file.name()));
+                put.as_slice()
+            }
+            CommitFiles::Upload => {
+                puts.clear();
+                &[]
+            }
+            CommitFiles::DeleteUpload => unreachable!("upload deletion is not a revision"),
+        };
+        if self.request.validate && !listed.is_empty() {
+            let expanded = if link {
+                expansion.ok_or_else(need_expansion)?.entries.as_slice()
+            } else {
+                &[]
+            };
+            let missing: Vec<_> = listed
+                .iter()
+                .filter(|entry| {
+                    entry.hash.is_none()
+                        && find_entry(&snapshot.old, entry).is_none()
+                        && find_entry(expanded, entry).is_none()
+                })
+                .map(|entry| mark_missing(entry, Some("missing")))
+                .collect();
+            if !missing.is_empty() {
+                return Ok(Err(CommitResponse::Missing { entries: missing }));
+            }
+        }
+        let (entries, prepared) = self.prepare(snapshot, upload, puts).await?;
+        let floor = if link && !prepared.first().has_link {
+            expansion.ok_or_else(need_expansion)?.floor.clone()
+        } else {
+            None
+        };
+        draft.entries = entries;
+        draft.prepared = Some(prepared);
+        Ok(Ok(floor))
     }
 
     fn check_expected(&self, head: Option<Rev>) -> Result<(), ApiError> {
@@ -340,25 +575,21 @@ impl Commit<'_> {
     async fn prepare(
         &self,
         snapshot: Snapshot,
+        upload: Option<&SrcMd5>,
         puts: Vec<TreeEntry>,
     ) -> Result<(Vec<TreeEntry>, Prepared), ApiError> {
         let Snapshot {
-            head,
-            upload,
             old,
             staged,
             config,
         } = snapshot;
         let config = Arc::new(commitinfo::config(config).await?);
-        let mut link = head
-            .as_ref()
-            .filter(|_| old.iter().any(|entry| entry.name() == "_link"));
         // Only the first predecessor in an autocommit pair has a persisted
         // revision to expand. The staged tree has no revision until insert.
         let autocommit = if matches!(self.request.files, CommitFiles::Full(_)) && upload.is_some() {
             Some(Seed {
                 info: commitinfo::probe(self.state, self.package, &staged, &config).await?,
-                expanded: self.unlink_floor(link.take(), &staged).await,
+                has_link: has_link(&staged),
             })
         } else {
             None
@@ -367,48 +598,41 @@ impl Commit<'_> {
         let entries = compose_entries(&self.request.files, base, puts)?;
         let current = Seed {
             info: commitinfo::probe(self.state, self.package, &entries, &config).await?,
-            expanded: self.unlink_floor(link, &entries).await,
+            has_link: has_link(&entries),
         };
         Ok((
             entries,
             Prepared {
-                head: head.map(|rev| rev.rev),
-                upload,
                 staged: autocommit,
                 current,
             },
         ))
     }
 
-    async fn unlink_floor(
-        &self,
-        link: Option<&SourceRevision>,
-        entries: &[TreeEntry],
-    ) -> Option<VRev> {
-        let link = link?;
-        if entries.iter().any(|entry| entry.name() == "_link") {
-            return None;
-        }
+    async fn floor_expansion(&self, digest: &SrcMd5) -> Expansion {
         // OBS permits replacing a broken link even when it cannot be expanded.
         let result = expand_tree(
             self.state,
             self.project,
             self.package,
             ExpandRequest {
-                srcmd5: link.srcmd5.clone(),
+                srcmd5: digest.clone(),
                 linkrev: None,
             },
         )
         .await
-        .ok()?;
-        result.vrev.filter(|_| result.error.is_none())
+        .ok();
+        Expansion {
+            floor: result.filter(|r| r.error.is_none()).and_then(|r| r.vrev),
+            entries: Vec::new(),
+        }
     }
 
     async fn expanded_entries(
         &self,
         package_id: i64,
         srcmd5: &SrcMd5,
-    ) -> Result<Vec<TreeEntry>, ApiError> {
+    ) -> Result<Expansion, ApiError> {
         let result = expand_tree(
             self.state,
             self.project,
@@ -420,7 +644,10 @@ impl Commit<'_> {
         )
         .await?;
         if result.error.is_some() {
-            return Ok(Vec::new());
+            return Ok(Expansion {
+                floor: None,
+                entries: Vec::new(),
+            });
         }
         let mut conn = self
             .state
@@ -429,7 +656,10 @@ impl Commit<'_> {
             .acquire()
             .await
             .map_err(database_error)?;
-        read_tree(&mut conn, package_id, Some(&result.xsrcmd5)).await
+        Ok(Expansion {
+            floor: result.vrev,
+            entries: read_tree(&mut conn, package_id, Some(&result.xsrcmd5)).await?,
+        })
     }
 
     async fn inspect_blob(
@@ -498,10 +728,10 @@ impl Commit<'_> {
         package_id: i64,
         head: Option<&SourceRevision>,
         srcmd5: &SrcMd5,
-        seed: Seed,
+        (info, floor): (CommitInfo, Option<VRev>),
         comment: Option<&str>,
     ) -> Result<SourceRevision, ApiError> {
-        let version = seed.info.version.as_deref();
+        let version = info.version.as_deref();
         let vrev = if let Some(version) = version {
             let matching = PgSources
                 .last_revision_with_version(tx, package_id, version)
@@ -514,9 +744,9 @@ impl Commit<'_> {
             });
             Some(next_vrev(
                 matching.as_ref().and_then(|rev| rev.vrev.as_ref()),
-                seed.info.release.as_deref(),
+                info.release.as_deref(),
                 previous.and_then(|rev| rev.vrev.as_ref()),
-                previous.and(seed.expanded.as_ref()).map(VRev::as_str),
+                previous.and(floor.as_ref()).map(VRev::as_str),
             ))
         } else {
             None
@@ -673,4 +903,99 @@ fn conflict(code: &'static str, message: impl Into<String>) -> ApiError {
 
 fn bad_request(code: &'static str, message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, code, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed(has_link: bool) -> Seed {
+        Seed {
+            info: CommitInfo {
+                version: None,
+                release: None,
+            },
+            has_link,
+        }
+    }
+
+    #[test]
+    fn snapshot_dependencies_and_first_predecessor() {
+        let old = SrcMd5::try_from("a".repeat(32)).expect("old digest");
+        let new = SrcMd5::try_from("b".repeat(32)).expect("new digest");
+        let floor = Some(VRev::from("19"));
+        let mut draft = Draft {
+            head: Some((Rev::new(1), old.clone())),
+            head_is_link: true,
+            head_bound: false,
+            upload: None,
+            entries: Vec::new(),
+            expansion: Some(Expansion {
+                floor: floor.clone(),
+                entries: Vec::new(),
+            }),
+            prepared: Some(Prepared {
+                staged: None,
+                current: seed(false),
+            }),
+        };
+        let advanced = Rev::new(2);
+        let no_floor = Verdict::Write { floor: None };
+        for (digest, link, expected) in [
+            (
+                &old,
+                true,
+                Verdict::Write {
+                    floor: floor.clone(),
+                },
+            ),
+            (&new, false, Verdict::Write { floor: None }),
+            (&new, true, Verdict::Stale("new link predecessor")),
+        ] {
+            assert_eq!(
+                verdict(&draft, Some((advanced, digest)), None, link),
+                expected
+            );
+        }
+        let same_tree = Some((advanced, &old));
+        draft.head_bound = true;
+        assert_eq!(
+            verdict(&draft, same_tree, None, true),
+            Verdict::Stale("base revision changed")
+        );
+        assert_eq!(
+            verdict(&draft, Some((Rev::new(1), &old)), None, true),
+            Verdict::Write {
+                floor: floor.clone()
+            }
+        );
+        draft.head_bound = false;
+        draft.prepared = Some(Prepared {
+            staged: None,
+            current: seed(true),
+        });
+        assert_eq!(
+            verdict(&draft, Some((advanced, &new)), None, true),
+            no_floor
+        );
+        assert_eq!(
+            verdict(&draft, same_tree, Some(&new), true),
+            Verdict::Stale("upload changed")
+        );
+        draft.upload = Some(new.clone());
+        for (staged_link, current_link, expected) in [
+            (true, false, no_floor),
+            (false, true, Verdict::Write { floor }),
+        ] {
+            draft.prepared = Some(Prepared {
+                staged: Some(seed(staged_link)),
+                current: seed(current_link),
+            });
+            assert_eq!(verdict(&draft, same_tree, Some(&new), true), expected);
+            assert_eq!(
+                verdict(&draft, same_tree, None, true),
+                Verdict::Stale("upload changed")
+            );
+        }
+    }
 }

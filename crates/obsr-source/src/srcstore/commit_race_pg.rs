@@ -1,0 +1,490 @@
+use axum::body::{Body, to_bytes};
+use axum::response::IntoResponse as _;
+use obsr_db::source::packages::Package;
+use obsr_db::source::projects::Project;
+use obsr_storage_client::v1::ErrorBody;
+use sqlx::Postgres;
+use sqlx::pool::PoolConnection;
+
+use super::*;
+use crate::commitinfo_pg::Fixture;
+
+const OPTIMISTIC: usize = 1;
+const FINAL: usize = 3;
+
+// Pause writer A after drafting, commit writer B through the router, then resume A.
+// Holding two drafts lets both apply modes see exactly the same pre-B inputs.
+
+#[tokio::test]
+async fn full_replacement_can_commit_over_a_new_nonlink_head() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("CommitRace", None).await;
+    let pkg = TestPackage::new(&fixture, &project, "pkg").await;
+    pkg.commit(vec![]).await;
+    let a = pkg.upload("a", b"writer A").await;
+    let change = pkg.change(CommitFiles::Full(vec![a.clone()]));
+    let draft = pkg.draft(&change).await;
+
+    let b = pkg.upload("b", b"writer B").await;
+    let (rev_b, _) = pkg.commit(vec![b]).await;
+
+    let response = pkg
+        .apply(&change, draft, OPTIMISTIC)
+        .await
+        .expect("apply full replacement");
+    pkg.assert_commit(response, rev_b.get() + 1, &[&a]).await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn stale_delta_recomposes_against_the_locked_tree() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("CommitRace", None).await;
+    let pkg = TestPackage::new(&fixture, &project, "pkg").await;
+    let old = pkg.upload("old", b"file replaced by writer B").await;
+    pkg.commit(vec![old]).await;
+    let a = pkg.upload("a", b"writer A").await;
+    let change = pkg.change(CommitFiles::Delta {
+        put: vec![a.clone()],
+        delete: vec![],
+    });
+    let first = pkg.draft(&change).await;
+    let last = pkg.draft(&change).await;
+
+    let b = pkg.upload("b", b"writer B").await;
+    let (rev_b, _) = pkg.commit(vec![b.clone()]).await;
+
+    assert_eq!(
+        pkg.apply(&change, first, OPTIMISTIC)
+            .await
+            .expect("optimistic delta"),
+        None,
+        "a stale delta must retry before writing",
+    );
+    let response = pkg
+        .apply(&change, last, FINAL)
+        .await
+        .expect("recompose delta under lock");
+    pkg.assert_commit(response, rev_b.get() + 1, &[&a, &b])
+        .await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn stale_validation_requires_a_hash_for_a_file_no_longer_in_head() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("CommitRace", None).await;
+    let pkg = TestPackage::new(&fixture, &project, "pkg").await;
+    let file = pkg.upload("file", b"still on disk after deletion").await;
+    pkg.commit(vec![file.clone()]).await;
+    let mut change = pkg.change(CommitFiles::Full(vec![file.clone()]));
+    change.request.validate = true;
+    let first = pkg.draft(&change).await;
+    let last = pkg.draft(&change).await;
+
+    let (rev_b, tree_b) = pkg.commit(vec![]).await;
+
+    assert_eq!(
+        pkg.apply(&change, first, OPTIMISTIC)
+            .await
+            .expect("optimistic validation"),
+        None,
+        "validation based on the old head must retry",
+    );
+    assert_eq!(
+        pkg.apply(&change, last, FINAL)
+            .await
+            .expect("revalidate files under lock"),
+        Some(CommitResponse::Missing {
+            entries: vec![CommitEntry {
+                hash: Some("missing".to_owned()),
+                ..file
+            }],
+        }),
+        "a blob that still exists cannot bypass hash negotiation",
+    );
+    pkg.assert_head(rev_b.get(), &tree_b).await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn unlink_discards_the_expanded_floor_when_the_locked_head_is_nonlink() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("CommitRace", None).await;
+    let target = TestPackage::new(&fixture, &project, "linktarget").await;
+    let spec = target
+        .upload(
+            "linktarget.spec",
+            b"Name: linktarget\nVersion: 1\nRelease: 9\n",
+        )
+        .await;
+    target.commit(vec![spec]).await;
+    let raced = TestPackage::new(&fixture, &project, "raced").await;
+    let serial = TestPackage::new(&fixture, &project, "serial").await;
+    let link = b"<link package=\"linktarget\"/>\n";
+    let raced_link = raced.upload("_link", link).await;
+    raced.commit(vec![raced_link]).await;
+    let serial_link = serial.upload("_link", link).await;
+    let (_, srcmd5) = serial.commit(vec![serial_link]).await;
+    let expanded = expand_tree(
+        &fixture.state,
+        &project.name,
+        &serial.package.name,
+        ExpandRequest {
+            srcmd5,
+            linkrev: None,
+        },
+    )
+    .await
+    .expect("expand the original link");
+    assert_eq!(
+        expanded.vrev.as_ref().map(VRev::as_str),
+        Some("10"),
+        "the original link has a higher floor than the serial successor",
+    );
+    let a_spec = b"Name: pkg\nVersion: 2\nRelease: 2\n";
+    let a = raced.upload("raced.spec", a_spec).await;
+    let change = raced.change(CommitFiles::Full(vec![a.clone()]));
+    let draft = raced.draft(&change).await;
+
+    let b = raced
+        .upload("notes", b"no recipe, so version stays unknown")
+        .await;
+    let (rev_b, _) = raced.commit(vec![b]).await;
+    let response = raced
+        .apply(&change, draft, OPTIMISTIC)
+        .await
+        .expect("apply replacement after writer B unlinked the package");
+    let actual = raced.assert_commit(response, rev_b.get() + 1, &[&a]).await;
+
+    let b = serial
+        .upload("notes", b"no recipe, so version stays unknown")
+        .await;
+    let (rev_b, tree_b) = serial.commit(vec![b]).await;
+    let b = serial.assert_head(rev_b.get(), &tree_b).await;
+    assert_eq!(
+        b.version.as_deref(),
+        Some("unknown"),
+        "transitioning from B to A must still use the predecessor's vrev",
+    );
+    let a = serial.upload("serial.spec", a_spec).await;
+    let (rev_a, tree_a) = serial.commit(vec![a]).await;
+    let expected = serial.assert_head(rev_a.get(), &tree_a).await;
+    assert_eq!(actual.version.as_deref(), Some("2"));
+    assert_eq!(
+        actual.vrev, expected.vrev,
+        "writer A must get the serial vrev without the obsolete link floor",
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn unlink_rejects_a_different_link_on_the_final_attempt() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("CommitRace", None).await;
+    let pkg = TestPackage::new(&fixture, &project, "pkg").await;
+    for (name, file, spec) in [
+        (
+            "first",
+            "first.spec",
+            b"Name: first\nVersion: 1\nRelease: 9\n".as_slice(),
+        ),
+        (
+            "second",
+            "second.spec",
+            b"Name: second\nVersion: 1\nRelease: 30\n",
+        ),
+    ] {
+        let target = TestPackage::new(&fixture, &project, name).await;
+        let spec = target.upload(file, spec).await;
+        target.commit(vec![spec]).await;
+    }
+    let link = pkg.upload("_link", b"<link package=\"first\"/>\n").await;
+    pkg.commit(vec![link]).await;
+    let spec = pkg
+        .upload("pkg.spec", b"Name: pkg\nVersion: 2\nRelease: 2\n")
+        .await;
+    let change = pkg.change(CommitFiles::Full(vec![spec]));
+    let first = pkg.draft(&change).await;
+    let last = pkg.draft(&change).await;
+
+    let link = pkg.upload("_link", b"<link package=\"second\"/>\n").await;
+    let (rev_b, tree_b) = pkg.commit(vec![link]).await;
+
+    assert_eq!(
+        pkg.apply(&change, first, OPTIMISTIC)
+            .await
+            .expect("optimistic unlink"),
+        None,
+        "an unlink seed prepared from a different link must retry",
+    );
+    assert_error(
+        pkg.apply(&change, last, FINAL).await,
+        StatusCode::CONFLICT,
+        "stale_revision",
+    )
+    .await;
+    pkg.assert_head(rev_b.get(), &tree_b).await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn expected_revision_is_checked_after_the_head_moves() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("CommitRace", None).await;
+    let pkg = TestPackage::new(&fixture, &project, "pkg").await;
+    let (expected, _) = pkg.commit(vec![]).await;
+    let a = pkg.upload("a", b"writer A").await;
+    let mut change = pkg.change(CommitFiles::Full(vec![a]));
+    change.request.expected_rev = Some(expected);
+    let first = pkg.draft(&change).await;
+    let last = pkg.draft(&change).await;
+
+    let b = pkg.upload("b", b"writer B").await;
+    let (rev_b, tree_b) = pkg.commit(vec![b]).await;
+
+    for (draft, attempt) in [(first, OPTIMISTIC), (last, FINAL)] {
+        assert_error(
+            pkg.apply(&change, draft, attempt).await,
+            StatusCode::CONFLICT,
+            "stale_revision",
+        )
+        .await;
+    }
+    pkg.assert_head(rev_b.get(), &tree_b).await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn stale_delta_delete_returns_not_found_when_the_file_disappears() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("CommitRace", None).await;
+    let pkg = TestPackage::new(&fixture, &project, "pkg").await;
+    let file = pkg.upload("delete-me", b"writer B will remove this").await;
+    let change = pkg.change(CommitFiles::Delta {
+        put: vec![],
+        delete: vec![file.name.clone()],
+    });
+    pkg.commit(vec![file]).await;
+    let first = pkg.draft(&change).await;
+    let last = pkg.draft(&change).await;
+
+    let (rev_b, tree_b) = pkg.commit(vec![]).await;
+
+    assert_eq!(
+        pkg.apply(&change, first, OPTIMISTIC)
+            .await
+            .expect("optimistic delete"),
+        None,
+        "a delete composed from the old tree must retry",
+    );
+    assert_error(
+        pkg.apply(&change, last, FINAL).await,
+        StatusCode::NOT_FOUND,
+        "file_not_found",
+    )
+    .await;
+    pkg.assert_head(rev_b.get(), &tree_b).await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn full_replacement_autocommits_an_upload_that_appeared_after_drafting() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("CommitRace", None).await;
+    let pkg = TestPackage::new(&fixture, &project, "pkg").await;
+    let (old_rev, _) = pkg.commit(vec![]).await;
+    let a = pkg.upload("a", b"writer A").await;
+    let change = pkg.change(CommitFiles::Full(vec![a.clone()]));
+    let first = pkg.draft(&change).await;
+    let last = pkg.draft(&change).await;
+
+    let b = pkg.upload("b", b"staged by writer B").await;
+    let (revision, staged_tree) = fixture
+        .commit(&project, &pkg.package, CommitTarget::Upload, vec![b])
+        .await;
+    assert_eq!(
+        revision, None,
+        "writer B must not advance the numbered head"
+    );
+
+    assert_eq!(
+        pkg.apply(&change, first, OPTIMISTIC)
+            .await
+            .expect("optimistic full commit"),
+        None,
+        "an upload change must invalidate the autocommit plan",
+    );
+    let response = pkg
+        .apply(&change, last, FINAL)
+        .await
+        .expect("autocommit the newly staged upload");
+    pkg.assert_commit(response, old_rev.get() + 2, &[&a]).await;
+    let mut conn = pkg.conn().await;
+    let staged = PgSources
+        .get_revision(
+            &mut conn,
+            pkg.package.id,
+            RevisionSelector::Number(Rev::new(old_rev.get() + 1)),
+        )
+        .await
+        .expect("load the autocommitted revision")
+        .expect("writer B's upload must be autocommitted");
+    assert_eq!(staged.srcmd5, staged_tree);
+    let upload = PgSources
+        .get_upload(&mut conn, pkg.package.id)
+        .await
+        .expect("load the remaining upload");
+    assert_eq!(upload, None, "autocommit must consume the upload");
+    drop(conn);
+    fixture.close().await;
+}
+
+struct TestPackage<'a> {
+    fixture: &'a Fixture,
+    project: &'a Project,
+    package: Package,
+}
+
+impl<'a> TestPackage<'a> {
+    async fn new(fixture: &'a Fixture, project: &'a Project, name: &str) -> Self {
+        let package = fixture
+            .package(project, &name.parse().expect("valid test package name"))
+            .await;
+        Self {
+            fixture,
+            project,
+            package,
+        }
+    }
+
+    fn change(&self, files: CommitFiles) -> Commit<'_> {
+        Commit {
+            state: &self.fixture.state,
+            project: &self.project.name,
+            package: &self.package.name,
+            request: CommitRequest {
+                files,
+                target: CommitTarget::Revision,
+                validate: false,
+                user: "tester".parse().expect("valid test login"),
+                comment: None,
+                request_id: None,
+                expected_rev: None,
+            },
+        }
+    }
+
+    async fn conn(&self) -> PoolConnection<Postgres> {
+        self.fixture
+            .state
+            .db()
+            .pool()
+            .acquire()
+            .await
+            .expect("checkout PostgreSQL connection")
+    }
+
+    async fn draft(&self, change: &Commit<'_>) -> Draft {
+        let listed: &[CommitEntry] = match &change.request.files {
+            CommitFiles::Full(entries) | CommitFiles::Delta { put: entries, .. } => entries,
+            CommitFiles::Upload | CommitFiles::DeleteUpload => &[],
+        };
+        match change
+            .draft(self.project.id, self.package.id, listed, self.conn().await)
+            .await
+            .expect("draft must start from a valid head")
+        {
+            Ok(draft) => draft,
+            Err(response) => panic!("expected writer A to reach apply, got {response:?}"),
+        }
+    }
+
+    async fn apply(
+        &self,
+        change: &Commit<'_>,
+        draft: Draft,
+        attempt: usize,
+    ) -> Result<Option<CommitResponse>, ApiError> {
+        change
+            .apply(self.project.id, self.package.id, draft, attempt)
+            .await
+    }
+
+    async fn upload(&self, name: &str, bytes: &'static [u8]) -> CommitEntry {
+        self.fixture
+            .upload(
+                self.project,
+                &self.package,
+                name.parse().expect("valid test filename"),
+                Body::from(bytes),
+            )
+            .await
+    }
+
+    async fn commit(&self, entries: Vec<CommitEntry>) -> (Rev, SrcMd5) {
+        let (revision, srcmd5) = self
+            .fixture
+            .commit(self.project, &self.package, CommitTarget::Revision, entries)
+            .await;
+        (revision.expect("numbered test revision"), srcmd5)
+    }
+
+    async fn assert_head(&self, rev: u64, srcmd5: &SrcMd5) -> SourceRevision {
+        let mut conn = self.conn().await;
+        let head = PgSources
+            .get_revision(&mut conn, self.package.id, RevisionSelector::Latest)
+            .await
+            .expect("load the latest revision")
+            .expect("package has a numbered revision");
+        assert_eq!(head.rev, Rev::new(rev), "latest revision number");
+        assert_eq!(&head.srcmd5, srcmd5, "latest revision tree");
+        head
+    }
+
+    async fn assert_commit(
+        &self,
+        response: Option<CommitResponse>,
+        rev: u64,
+        expected: &[&CommitEntry],
+    ) -> SourceRevision {
+        let Some(CommitResponse::Committed { revision, srcmd5 }) = response else {
+            panic!("expected a successful numbered commit, got {response:?}");
+        };
+        assert_eq!(revision, Some(Rev::new(rev)), "commit response revision");
+        let head = self.assert_head(rev, &srcmd5).await;
+        let mut conn = self.conn().await;
+        let tree = PgSources
+            .get_tree(&mut conn, self.package.id, &srcmd5)
+            .await
+            .expect("load committed source tree")
+            .expect("head has a registered tree");
+        let actual: Vec<_> = tree
+            .iter()
+            .map(|entry| match entry {
+                TreeEntry::File { name, md5, .. } => (name, md5),
+                _ => panic!("unexpected pseudo-entry: {entry:?}"),
+            })
+            .collect();
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|file| (&file.name, &file.md5))
+            .collect();
+        assert_eq!(actual, expected, "committed file names and digests");
+        head
+    }
+}
+
+async fn assert_error(
+    result: Result<Option<CommitResponse>, ApiError>,
+    status: StatusCode,
+    code: &str,
+) {
+    let response = result.expect_err("commit should fail").into_response();
+    assert_eq!(response.status(), status);
+    let body = to_bytes(response.into_body(), 1024)
+        .await
+        .expect("read commit error");
+    let error: ErrorBody = serde_json::from_slice(&body).expect("decode commit error");
+    assert_eq!(error.error, code);
+}

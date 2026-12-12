@@ -112,6 +112,17 @@ async fn validation_does_not_trust_files_present_only_in_the_upload_tree() {
 
 #[tokio::test]
 async fn commitfilelist_negotiates_and_serializes_revisions_and_outbox() {
+    const DELTA_NAMES: [&str; 8] = [
+        "delta-0.txt",
+        "delta-1.txt",
+        "delta-2.txt",
+        "delta-3.txt",
+        "delta-4.txt",
+        "delta-5.txt",
+        "delta-6.txt",
+        "delta-7.txt",
+    ];
+
     let fixture = TestDb::start().await;
     let directory = tempfile::tempdir().expect("source volume root");
     let (app, package) = app(fixture.db(), directory.path()).await;
@@ -181,18 +192,13 @@ async fn commitfilelist_negotiates_and_serializes_revisions_and_outbox() {
 
     let concurrent = request(entry.clone(), false, None);
     future::join_all((0..4).map(|_| async {
-        // Four racing writers can exhaust the three preparation attempts.
-        // Only a stale snapshot may be retried, and all four must persist once.
-        let (status, body) = post(&app, &concurrent).await;
-        let response = if status == StatusCode::CONFLICT {
-            let error: ErrorBody = serde_json::from_slice(&body).expect("conflict response");
-            assert_eq!(error.error, "stale_revision");
-            commit(&app, &concurrent).await
-        } else {
-            assert_eq!(status, StatusCode::OK);
-            serde_json::from_slice(&body).expect("commit response")
-        };
-        assert!(matches!(response, CommitResponse::Committed { .. }));
+        assert!(matches!(
+            commit(&app, &concurrent).await,
+            CommitResponse::Committed {
+                revision: Some(_),
+                ..
+            }
+        ));
     }))
     .await;
 
@@ -273,6 +279,40 @@ async fn commitfilelist_negotiates_and_serializes_revisions_and_outbox() {
     let error: ErrorBody = serde_json::from_slice(&body).expect("MD5 collision error");
     assert_eq!(error.error, "md5_collision");
 
+    let mut deltas = Vec::with_capacity(DELTA_NAMES.len());
+    for name in DELTA_NAMES {
+        let path = format!("/v1/src/Demo/pkg/{name}");
+        let (status, body) = send(&app, "PUT", &path, Body::from(HELLO)).await;
+        assert_eq!(status, StatusCode::CREATED, "upload {name}");
+        let blob: BlobInfo = serde_json::from_slice(&body).expect("uploaded delta blob");
+        deltas.push(CommitRequest {
+            files: CommitFiles::Delta {
+                put: vec![CommitEntry {
+                    name: name.parse().expect("valid filename"),
+                    md5: blob.md5,
+                    hash: None,
+                }],
+                delete: Vec::new(),
+            },
+            target: CommitTarget::Revision,
+            validate: false,
+            user: "test".parse().expect("valid login"),
+            comment: None,
+            request_id: None,
+            expected_rev: None,
+        });
+    }
+    future::join_all(deltas.iter().map(|delta| async {
+        assert!(matches!(
+            commit(&app, delta).await,
+            CommitResponse::Committed {
+                revision: Some(_),
+                ..
+            }
+        ));
+    }))
+    .await;
+
     sqlx::raw_sql(
         "CREATE FUNCTION block_source_event() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN RAISE EXCEPTION 'injected outbox failure'; END $$;
@@ -298,10 +338,21 @@ async fn commitfilelist_negotiates_and_serializes_revisions_and_outbox() {
             .await
             .expect("read revision history");
         let revisions: Vec<_> = history.iter().map(|revision| revision.rev.get()).collect();
-        assert_eq!(revisions, (1..=8).collect::<Vec<_>>());
+        assert_eq!(revisions, (1..=16).collect::<Vec<_>>());
         assert_eq!(
             history[5].comment.as_deref(),
             Some("autocommit update revision")
+        );
+        let head = history.last().expect("latest source revision");
+        let tree = PgSources
+            .get_tree(&mut conn, package, &head.srcmd5)
+            .await
+            .expect("read head source tree")
+            .expect("head source tree exists");
+        let names: Vec<_> = tree.iter().map(TreeEntry::name).collect();
+        assert_eq!(
+            names, DELTA_NAMES,
+            "all concurrent deltas survive in the head"
         );
         let events: Vec<(i64, String)> = sqlx::query_as(
             "SELECT (payload->>'rev')::bigint, payload->>'srcmd5'
