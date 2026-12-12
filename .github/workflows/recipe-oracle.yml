@@ -50,6 +50,11 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # target/ also holds the pinned obs-build checkout and shard data.
+          # Never restore them from another shard's Cargo cache.
+          prefix-key: spec-registry-v1
+          cache-targets: false
       - name: Restore Factory sources indexed by srcmd5
         id: sources
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
