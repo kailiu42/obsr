@@ -55,8 +55,11 @@ modules = [
     "src/expand",
     "src/expr",
     "src/macros",
+    "src/perl",
     "src/preprocess",
     "src/prjconf",
+    "src/recipe",
+    "src/spec",
     "src/version",
 ]
 fuzz-targets = [

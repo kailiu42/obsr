@@ -103,8 +103,11 @@ keep a Kani proof and are covered by property tests (RFC-0002 §§4.2, 5.1).
 - Kani harnesses live in `src/<module>/verification.rs`, behind
   `#[cfg(kani)]`. Each file header lists what is proven, within which input
   bounds, and what is not. Harnesses gated by `obsr_kani_deep` run nightly.
-- Property tests live in `tests/properties/`; the document-budget property is
-  a unit test in `src/macros/budget.rs`. Strategies and renderers in
+- Recipe proofs include `src/recipe/apk/verification.rs`. They cover byte
+  scanners, budget arithmetic and branch transitions, not the full parsers,
+  regex matching, shell expansion, glob translation or floating-point coercion.
+- Property tests live in `tests/properties/`, with unit properties alongside
+  private helpers and the document budget. Strategies and renderers in
   `tests/strategies/` are shared with the generative differential tests.
 - Commit any `proptest-regressions` file that a real failure produces.
 
