@@ -1,0 +1,553 @@
+//! Replay M2 against a real queue, publication row, signer and shared volume.
+
+pub mod common;
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, bail, ensure};
+use obsr_db::advisory::{self, SessionLock};
+use obsr_db::build::binaries::{BinaryRepository as _, PgBinaries};
+use obsr_db::events::{self, EventConsumer, NewEvent};
+use obsr_db::lease::Claim;
+use obsr_db::publish::{
+    PgPublishedRepos, PublishError, PublishInputs, PublishedRepoRepository as _,
+};
+use obsr_db::tasks::{PgTaskQueue, Task};
+use obsr_db::testing::terminate_advisory_lock_holder;
+use obsr_db::transitions::StateMachine as _;
+use obsr_filestore::SnapshotName;
+use obsr_model::events::{EventPayload as _, RepoFinishedV2};
+use obsr_publisher::Publisher;
+use obsr_publisher::testing::{self, MetaReady, Sealed, Signed, Snapshot, Staged};
+use obsr_storage_client::sign::testing::Fault;
+use quint_connect::runner::{self, RunConfig};
+use quint_connect::{Config, Driver, State, Step, switch};
+use serde::Deserialize;
+use tokio::runtime::{Builder, Runtime};
+use tokio::time::timeout;
+
+use common::{ARM, FIRST, Fixture, RPM1, RPM2, SECOND, X86, verify_metadata};
+
+const LEASE: Duration = Duration::from_secs(120);
+const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[test]
+fn publish_traces() -> Result<()> {
+    let seed = std::env::var("QUINT_SEED").unwrap_or_else(|_| "0x4f425352".into());
+    let samples = std::env::var("OBSR_MBT_TRACES")
+        .unwrap_or_else(|_| "50".into())
+        .parse::<usize>()
+        .context("invalid OBSR_MBT_TRACES")?;
+    ensure!(samples > 0, "OBSR_MBT_TRACES must be positive");
+    eprintln!("QUINT_SEED={seed} OBSR_MBT_TRACES={samples}");
+    let replayed = Cell::new(0);
+    runner::run_test(
+        Replay {
+            runtime: Builder::new_current_thread().enable_all().build()?,
+            trace: None,
+            replayed: &replayed,
+        },
+        runner::Config {
+            test_name: "publish MBT".into(),
+            gen_config: RunConfig {
+                spec: concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../spec/publish/publish_mbt.qnt"
+                )
+                .into(),
+                main: Some("publish_mbt".into()),
+                init: Some("replayInit".into()),
+                step: Some("replayStep".into()),
+                max_samples: Some(samples),
+                max_steps: Some(48),
+                seed,
+            },
+        },
+    )?;
+    ensure!(
+        replayed.get() == samples,
+        "expected {samples} traces, replayed {}",
+        replayed.get()
+    );
+    Ok(())
+}
+
+struct Replay<'run> {
+    runtime: Runtime,
+    trace: Option<Trace>,
+    replayed: &'run Cell<usize>,
+}
+
+impl Replay<'_> {
+    fn close(&mut self) {
+        if let Some(trace) = self.trace.take() {
+            drop(trace.actors);
+            self.runtime.block_on(trace.fixture.close());
+        }
+    }
+}
+
+impl Drop for Replay<'_> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Driver for Replay<'_> {
+    type State = Projection;
+
+    fn config() -> Config {
+        Config {
+            state: &["p"],
+            ..Config::default()
+        }
+    }
+
+    fn step(&mut self, step: &Step) -> Result<()> {
+        if step.action_taken == "replayInit" {
+            self.close();
+            self.trace = Some(self.runtime.block_on(Trace::start())?);
+            self.replayed.set(self.replayed.get() + 1);
+            return Ok(());
+        }
+        let trace = self.trace.as_mut().context("trace did not initialize")?;
+        switch!(step {
+            ReplayEvent(e: Event) => {
+                self.runtime.block_on(async { timeout(STEP_TIMEOUT, trace.apply(&e)).await })
+                    .with_context(|| format!("timeout during {e:?}"))?
+                    .with_context(|| format!("replaying {e:?}"))?;
+            }
+            Idle => {}
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct Event {
+    kind: String,
+    i: usize,
+    j: i64,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Projection {
+    actors: BTreeMap<usize, ActorView>,
+    lock: usize,
+    status: String,
+    generation: i64,
+    pg: i64,
+    pg_inputs: BTreeSet<i64>,
+    snapshots: BTreeMap<i64, Directory>,
+    current: i64,
+    inputs: BTreeSet<i64>,
+    pending: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+struct ActorView {
+    phase: String,
+    generation: i64,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+struct Directory {
+    inputs: BTreeSet<i64>,
+    sealed: bool,
+}
+
+impl State<Replay<'_>> for Projection {
+    fn from_driver(driver: &Replay<'_>) -> Result<Self> {
+        let trace = driver.trace.as_ref().context("trace did not initialize")?;
+        driver.runtime.block_on(trace.project())
+    }
+}
+
+#[derive(Default)]
+struct Actor {
+    session: Option<SessionLock>,
+    work: Work,
+}
+
+#[derive(Default)]
+enum Work {
+    #[default]
+    Idle,
+    Down,
+    Restarting,
+    Acquired,
+    Ready,
+    Begun(i64),
+    Staged(Snapshot<Staged>),
+    Meta(Snapshot<MetaReady>),
+    Signed(Snapshot<Signed>),
+    Sealed(Snapshot<Sealed>),
+    Switched(i64),
+    Flipped(i64),
+}
+
+impl Work {
+    fn view(&self) -> ActorView {
+        let (phase, generation) = match self {
+            Self::Idle => ("idle", 0),
+            Self::Down => ("down", 0),
+            Self::Restarting => ("needsRecover", 0),
+            Self::Acquired => ("acquired", 0),
+            Self::Ready => ("ready", 0),
+            Self::Begun(g) => ("begun", *g),
+            Self::Staged(s) => ("staged", s.name().generation()),
+            Self::Meta(s) => ("meta", s.name().generation()),
+            Self::Signed(s) => ("signed", s.name().generation()),
+            Self::Sealed(s) => ("sealed", s.name().generation()),
+            Self::Switched(g) => ("switched", *g),
+            Self::Flipped(g) => ("flipped", *g),
+        };
+        ActorView {
+            phase: phase.into(),
+            generation,
+        }
+    }
+}
+
+struct Trace {
+    fixture: Fixture,
+    consumer: EventConsumer,
+    tasks: PgTaskQueue,
+    // M2 has one outstanding bit. Each producer actually contributes a
+    // distinct, leased task; keep it until the live coverage check succeeds.
+    requests: Vec<Claim<Task>>,
+    actors: [Actor; 2],
+    now: SystemTime,
+}
+
+impl Trace {
+    async fn start() -> Result<Self> {
+        let fixture = Fixture::start().await?;
+        let consumer = EventConsumer::register(
+            fixture.db().pool(),
+            &format!("publisher-{}", fixture.shard_id),
+            Some(&[RepoFinishedV2::TYPE.into()]),
+        )
+        .await?;
+        Ok(Self {
+            tasks: PgTaskQueue::new(fixture.db()),
+            fixture,
+            consumer,
+            actors: Default::default(),
+            requests: Vec::new(),
+            now: SystemTime::UNIX_EPOCH,
+        })
+    }
+
+    async fn request(&mut self, arch: &str) -> Result<()> {
+        let f = &self.fixture;
+        let mut tx = f.db().pool().begin().await?;
+        advisory::xact_lock(&mut tx, "publish-order", &f.id.to_string()).await?;
+        let fence = PgPublishedRepos
+            .get(&mut tx, f.id)
+            .await?
+            .map(|r| r.generation);
+        let event = RepoFinishedV2::new(
+            f.prpa(arch)?,
+            f.id.try_into()?,
+            fence.map(TryInto::try_into).transpose()?,
+        );
+        events::append(
+            &mut tx,
+            &NewEvent {
+                kind: RepoFinishedV2::TYPE,
+                version: RepoFinishedV2::VERSION.try_into()?,
+                payload: &serde_json::to_value(event)?,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        common::deliver(&f.publisher, &self.consumer, 1).await?;
+        let mut claims = self.tasks.claim(&f.queue(), 2, LEASE, "mbt").await?;
+        ensure!(claims.len() == 1, "expected one new task");
+        let task = &claims[0].item;
+        ensure!(
+            task.kind == "publish" && task.payload["repository_id"] == f.id,
+            "wrong request"
+        );
+        ensure!(
+            task.payload["row_generation"].as_i64() == fence,
+            "wrong publication fence"
+        );
+        self.requests.append(&mut claims);
+        Ok(())
+    }
+
+    async fn ack(&mut self) -> Result<()> {
+        let f = &self.fixture;
+        while let Some(claim) = self.requests.last() {
+            let fence = claim.item.payload["row_generation"].as_i64();
+            if !testing::covered(&f.publisher, f.id, fence).await? {
+                break;
+            }
+            self.tasks.complete(claim).await?;
+            self.requests.pop();
+        }
+        Ok(())
+    }
+
+    async fn apply(&mut self, e: &Event) -> Result<()> {
+        let f = &self.fixture;
+        let i = e.i - 1;
+        match e.kind.as_str() {
+            "EnvImport" => {
+                let arch = if e.j == 1 { X86 } else { ARM };
+                f.import(arch, e.j.try_into()?).await?;
+                return self.request(arch).await;
+            }
+            "Redeliver" => {
+                let arch = if f.build(X86).is_dir() { X86 } else { ARM };
+                return self.request(arch).await;
+            }
+            "Tick" => self.now = testing::tick(&f.publisher, f.id, self.now).await?,
+            "GC" => {
+                let entry = f
+                    .snapshots()
+                    .await?
+                    .into_iter()
+                    .find(|s| s.name.generation() == e.j)
+                    .context("GC target")?;
+                testing::collect_one(&f.publisher, f.id, self.now, entry).await?;
+            }
+            "LockLoss" => {
+                terminate_advisory_lock_holder(&f.pg, "publish", &f.id.to_string())
+                    .await?
+                    .context("no live publisher session")?;
+                self.actors[i].session = None;
+            }
+            "Unpublish" => {
+                f.unpublish(false).await?;
+                self.actors[i].work = Work::Switched(0);
+                self.ack().await?;
+            }
+            "Ack" => {
+                self.ack().await?;
+                self.actors[i] = Actor::default();
+            }
+            _ => self.advance(i, &e.kind).await?,
+        }
+        Ok(())
+    }
+
+    async fn advance(&mut self, i: usize, kind: &str) -> Result<()> {
+        let f = &self.fixture;
+        let actor = &mut self.actors[i];
+        let work = std::mem::take(&mut actor.work);
+        let generation = work.view().generation;
+        let next = match (kind, work) {
+            ("CrashPub", _) => Work::Down,
+            ("RestartPub", Work::Down) => Work::Restarting,
+            ("Acquire", Work::Idle | Work::Restarting) => {
+                actor.session =
+                    Some(advisory::session_lock(f.db(), "publish", &f.id.to_string()).await?);
+                Work::Acquired
+            }
+            ("RecoverPub", state @ (Work::Acquired | Work::Restarting)) => {
+                testing::recover(&f.publisher, f.id).await?;
+                if matches!(state, Work::Acquired) && !self.requests.is_empty() {
+                    Work::Ready
+                } else {
+                    Work::Idle
+                }
+            }
+            ("Begin", Work::Ready) => {
+                let claim = self.requests.last().context("Begin without demand")?;
+                let fence = claim.item.payload["row_generation"].as_i64();
+                Work::Begun(
+                    testing::begin(&f.publisher, f.id, fence)
+                        .await?
+                        .context("Begin skipped")?,
+                )
+            }
+            ("Stage", Work::Begun(g)) => {
+                Work::Staged(testing::stage(&f.area, f.db(), f.id, g).await?)
+            }
+            ("Meta", Work::Staged(s)) => {
+                after_gc(f, generation, s.meta(&f.tool).await.map(Work::Meta)).await?
+            }
+            ("SignMeta", Work::Meta(s)) => {
+                after_gc(
+                    f,
+                    generation,
+                    s.sign(&f.signer.client()).await.map(Work::Signed),
+                )
+                .await?
+            }
+            ("Seal", Work::Signed(s)) => {
+                after_gc(f, generation, s.seal().await.map(Work::Sealed)).await?
+            }
+            ("Switch", Work::Sealed(s)) => match s.switch(f.db()).await {
+                Ok(current) => Work::Switched(current.name().generation()),
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<PublishError>(),
+                        Some(PublishError::StaleGeneration)
+                    ) =>
+                {
+                    Work::Idle
+                }
+                Err(error) => return Err(error),
+            },
+            ("Flip", Work::Switched(g)) => {
+                testing::recover(&f.publisher, f.id).await?;
+                Work::Flipped(g)
+            }
+            ("Fail", work) => {
+                if let Work::Meta(s) = work {
+                    f.signer.set_fault(Fault::BackendError);
+                    let result = s.sign(&f.signer.client()).await;
+                    f.signer.set_fault(Fault::None);
+                    ensure!(result.is_err(), "signing ignored backend failure");
+                }
+                let mut tx = f.db().pool().begin().await?;
+                advisory::xact_lock(&mut tx, "publish-order", &f.id.to_string()).await?;
+                match PgPublishedRepos
+                    .mark_failed(&mut tx, f.id, generation, "injected failure")
+                    .await
+                {
+                    Ok(_) => tx.commit().await?,
+                    Err(PublishError::StaleGeneration) => tx.rollback().await?,
+                    Err(error) => return Err(error.into()),
+                }
+                Work::Idle
+            }
+            (_, work) => bail!("cannot apply {kind} to {:?}", work.view()),
+        };
+        if matches!(next, Work::Idle | Work::Down) {
+            actor.session = None;
+        }
+        actor.work = next;
+        Ok(())
+    }
+
+    async fn project(&self) -> Result<Projection> {
+        let f = &self.fixture;
+        let row = f.row().await?;
+        let pg = row
+            .as_ref()
+            .and_then(|r| r.current_snapshot.as_deref())
+            .map(str::parse::<SnapshotName>)
+            .transpose()?;
+        let mut inputs = BTreeSet::new();
+        let mut conn = f.db().pool().acquire().await?;
+        for (j, arch) in [(1, X86), (2, ARM)] {
+            if PgBinaries
+                .full_generation(&mut conn, &f.target(arch)?)
+                .await?
+                > 0
+            {
+                inputs.insert(j);
+            }
+        }
+        drop(conn);
+        // A queued bit is backed by a *live* lease, not just a local request.
+        for claim in &self.requests {
+            self.tasks.renew(claim, LEASE).await?;
+        }
+        let mut snapshots = BTreeMap::new();
+        let lock = f.area.repository(f.id)?.lock().await?;
+        let current = lock.current()?;
+        let entries = lock.snapshots()?;
+        drop(lock);
+        for pointer in [pg.as_ref(), current.as_ref()].into_iter().flatten() {
+            ensure!(
+                entries.iter().any(|s| !s.staged && &s.name == pointer),
+                "dangling pointer {pointer}"
+            );
+        }
+        for entry in entries {
+            let root = f.root().join(entry.directory_name());
+            #[derive(Deserialize)]
+            struct Manifest {
+                inputs: PublishInputs,
+            }
+            let manifest: Manifest =
+                serde_json::from_slice(&fs::read(root.join("manifest.json"))?)?;
+            let inputs = project_inputs(&manifest.inputs)?;
+            let tree = root.join("tree");
+            for (j, filename, rpm) in [(1, FIRST, RPM1), (2, SECOND, RPM2)] {
+                let path = tree.join("noarch").join(filename);
+                if inputs.contains(&j) {
+                    ensure!(fs::read(path)? == rpm, "incorrect RPM contents");
+                } else {
+                    ensure!(!path.try_exists()?, "RPM outside captured inputs");
+                }
+            }
+            if !entry.staged {
+                verify_metadata(&tree)?;
+            }
+            let old = snapshots.insert(
+                entry.name.generation(),
+                Directory {
+                    inputs,
+                    sealed: !entry.staged,
+                },
+            );
+            ensure!(old.is_none(), "multiple directories for one Begin");
+        }
+        let mut owner = 0;
+        let mut actors = BTreeMap::new();
+        for (i, actor) in self.actors.iter().enumerate() {
+            if actor.session.is_some() {
+                ensure!(owner == 0, "multiple session lock owners");
+                owner = i + 1;
+            }
+            actors.insert(i + 1, actor.work.view());
+        }
+        Ok(Projection {
+            actors,
+            lock: owner,
+            status: row.as_ref().map_or("absent", |r| r.state.as_str()).into(),
+            generation: row.as_ref().map_or(0, |r| r.generation),
+            pg: pg.as_ref().map_or(0, SnapshotName::generation),
+            pg_inputs: row
+                .as_ref()
+                .map(|r| project_inputs(&r.inputs))
+                .transpose()?
+                .unwrap_or_default(),
+            current: current.as_ref().map_or(0, SnapshotName::generation),
+            snapshots,
+            inputs,
+            pending: !self.requests.is_empty(),
+        })
+    }
+}
+
+// GC can invalidate a superseded staging handle. It must never mask a real
+// error on a live directory or allow the stale publisher to recreate it.
+async fn after_gc(f: &Fixture, generation: i64, result: Result<Work>) -> Result<Work> {
+    let exists = f
+        .snapshots()
+        .await?
+        .iter()
+        .any(|s| s.name.generation() == generation);
+    if exists {
+        result
+    } else {
+        ensure!(result.is_err(), "advanced a collected directory");
+        Ok(Work::Idle)
+    }
+}
+
+// Each independent EnvImport maps to one generation of a different build arch.
+fn project_inputs(inputs: &PublishInputs) -> Result<BTreeSet<i64>> {
+    inputs
+        .iter()
+        .map(|(arch, &generation)| {
+            ensure!(generation == 1, "unexpected index generation {generation}");
+            match arch.as_str() {
+                X86 => Ok(1),
+                ARM => Ok(2),
+                other => bail!("unexpected input {other}"),
+            }
+        })
+        .collect()
+}

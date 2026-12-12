@@ -1,0 +1,388 @@
+//! Real scheduler, index, volume and signer inputs shared by round and replay tests.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use obsr_db::advisory;
+use obsr_db::build::binaries::{
+    BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository as _, PgBinaries,
+};
+use obsr_db::build::prpa_state::{
+    PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository as _, PrpaStateUpdate,
+};
+use obsr_db::build::{SchedulerEpoch, Target, resolve_target};
+use obsr_db::config::{ConfigurationRepository as _, PgConfiguration};
+use obsr_db::leader::{LeaderElector, Leadership};
+use obsr_db::pool::Db;
+use obsr_db::publish::{PgPublishedRepos, PublishedRepo, PublishedRepoRepository as _};
+use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
+use obsr_db::source::packages::{PackageRepository as _, PgPackages};
+use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository as _};
+use obsr_db::storage::{
+    NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository as _,
+};
+use obsr_db::tasks::{self, NewTask};
+use obsr_db::testing::TestDb;
+use obsr_filestore::{PublishArea, SnapshotEntry, Volume, VolumeIdentity, VolumeOptions};
+use obsr_model::types::{Attempt, JobId, PackageCode, Producer, Prpa, RepoStateCode};
+use obsr_storage_client::sign::testing::TestSigner;
+use pgp::composed::{Deserializable as _, DetachedSignature, SignedPublicKey};
+use serde_json::json;
+use sha2::{Digest as _, Sha256};
+use tempfile::TempDir;
+use time::OffsetDateTime;
+
+use super::Publisher;
+
+// EventConsumer only releases events below the cluster-wide snapshot xmin.
+// Even an unrelated database's concurrent transaction can hold it back.
+#[cfg(feature = "testing")]
+pub async fn deliver(
+    publisher: &Publisher,
+    consumer: &obsr_db::events::EventConsumer,
+    expected: usize,
+) -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut received = 0;
+        while received < expected {
+            received += obsr_publisher::testing::consume(publisher, consumer).await?;
+        }
+        anyhow::ensure!(
+            received == expected,
+            "received {received} events instead of {expected}"
+        );
+        Ok(())
+    })
+    .await
+    .context("waiting for the outbox watermark")?
+}
+
+pub const X86: &str = "x86_64";
+pub const ARM: &str = "aarch64";
+pub const PROJECT: &str = "Test:Core";
+pub const REPO: &str = "standard";
+pub const PACKAGE: &str = "obsr-repostore-fixture";
+pub const FIRST: &str = "obsr-repostore-fixture-1-1.noarch.rpm";
+pub const SECOND: &str = "obsr-repostore-fixture-2-1.noarch.rpm";
+pub const RPM1: &[u8] = include_bytes!("../../../obsr-repostore/tests/data/fixture-1.rpm");
+pub const RPM2: &[u8] = include_bytes!("../../../obsr-repostore/tests/data/fixture-2.rpm");
+
+pub struct Fixture {
+    pub pg: TestDb,
+    pub id: i64,
+    pub shard_id: i64,
+    pub package_id: i64,
+    pub publisher: Publisher,
+    pub signer: TestSigner,
+    pub tool: PathBuf,
+    pub area: PublishArea,
+    leaders: BTreeMap<&'static str, Leadership>,
+    _volume: Volume,
+    dir: TempDir,
+}
+
+impl Fixture {
+    pub async fn start() -> Result<Self> {
+        let pg = TestDb::start().await;
+        let db = pg.db();
+        let mut tx = db.pool().begin().await?;
+        for (kind, url) in [
+            (ShardKind::Src, "https://src.test"),
+            (ShardKind::Repo, "https://repo.test"),
+        ] {
+            PgStorageShards
+                .register_shard(
+                    &mut tx,
+                    NewStorageShard {
+                        kind,
+                        name: "main",
+                        internal_url: url,
+                        external_url: url,
+                        default: ShardDefault::Promote,
+                    },
+                )
+                .await?;
+        }
+        let project = PgProjects.create(&mut tx, &PROJECT.parse()?).await?;
+        PgProjects
+            .replace_meta(
+                &mut tx,
+                project.id,
+                &ProjectMetaSpec {
+                    children: ProjectMetaChildren {
+                        repositories: vec![RepositorySpec {
+                            name: REPO.parse()?,
+                            rebuild: None,
+                            block: None,
+                            linked_build: None,
+                            paths: vec![],
+                            architectures: vec![X86.parse()?, ARM.parse()?],
+                        }],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let package_id = PgPackages
+            .create(&mut tx, project.id, &PACKAGE.parse()?)
+            .await?
+            .id;
+        let id = resolve_target(
+            &mut tx,
+            &Prpa::new(PROJECT.parse()?, REPO.parse()?, X86.parse()?),
+        )
+        .await?
+        .context("configured repository")?
+        .repository_id;
+        let mut settings = PgConfiguration.get(&mut tx).await?;
+        settings.download_url = Some("https://download.test/repositories".into());
+        PgConfiguration.update(&mut tx, &settings).await?;
+        tx.commit().await?;
+
+        let mut leaders = BTreeMap::new();
+        for arch in [X86, ARM] {
+            let name = SchedulerEpoch::election_name(&arch.parse()?);
+            let leader = LeaderElector::new(db)
+                .acquire(&name, "publisher-test")
+                .await?
+                .context("own scheduler leadership")?;
+            leaders.insert(arch, leader);
+        }
+        let dir = tempfile::tempdir()?;
+        let volume = Volume::open(
+            dir.path(),
+            VolumeIdentity::new("repo", "main"),
+            VolumeOptions::default(),
+        )
+        .await?;
+        let area = PublishArea::open(dir.path())?;
+        let signer = TestSigner::new().await?;
+        // Deterministic generator for fault schedules, not a substitute for the
+        // createrepo integration test. Never recreate a tree removed by GC.
+        let tool = dir.path().join("generate");
+        fs::write(
+            &tool,
+            r#"#!/bin/sh
+set -eu
+for tree do :; done
+cd "$tree"
+mkdir repodata
+printf '<repomd>%s</repomd>\n' "$tree" >repodata/repomd.xml
+"#,
+        )?;
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+        let shard_id = project.repo_shard_id;
+        let publisher = Publisher::new(
+            db.clone(),
+            area.clone(),
+            signer.client(),
+            tool.clone(),
+            shard_id,
+        );
+        Ok(Self {
+            pg,
+            id,
+            shard_id,
+            package_id,
+            publisher,
+            signer,
+            tool,
+            area,
+            leaders,
+            _volume: volume,
+            dir,
+        })
+    }
+
+    pub fn db(&self) -> &Db {
+        self.pg.db()
+    }
+
+    pub fn with_tool(&self, tool: impl Into<PathBuf>) -> Publisher {
+        Publisher::new(
+            self.db().clone(),
+            self.area.clone(),
+            self.signer.client(),
+            tool.into(),
+            self.shard_id,
+        )
+    }
+
+    pub fn prpa(&self, arch: &str) -> Result<Prpa> {
+        Ok(Prpa::new(PROJECT.parse()?, REPO.parse()?, arch.parse()?))
+    }
+
+    pub fn target(&self, arch: &str) -> Result<Target> {
+        Ok(Target {
+            repository_id: self.id,
+            arch: arch.parse()?,
+        })
+    }
+
+    pub fn build(&self, arch: &str) -> PathBuf {
+        self.dir
+            .path()
+            .join(format!("build/{}/{arch}/{PACKAGE}", self.id))
+    }
+
+    pub fn root(&self) -> PathBuf {
+        self.dir.path().join(format!("published/{}", self.id))
+    }
+
+    pub fn current(&self) -> Result<PathBuf> {
+        Ok(self
+            .root()
+            .join(fs::read_link(self.root().join("current"))?))
+    }
+
+    pub async fn snapshots(&self) -> Result<Vec<SnapshotEntry>> {
+        Ok(self.area.repository(self.id)?.lock().await?.snapshots()?)
+    }
+
+    pub async fn row(&self) -> Result<Option<PublishedRepo>> {
+        let mut conn = self.db().pool().acquire().await?;
+        Ok(PgPublishedRepos.get(&mut conn, self.id).await?)
+    }
+
+    pub async fn status(&self) -> Result<PublishedRepo> {
+        self.row().await?.context("published_repos row")
+    }
+
+    pub async fn import(&self, arch: &str, version: u8) -> Result<i64> {
+        let (name, bytes) = match version {
+            1 => (FIRST, RPM1),
+            2 => (SECOND, RPM2),
+            _ => anyhow::bail!("no fixture for version {version}"),
+        };
+        self.replace(arch, version, &[(name, bytes)], RepoStateCode::Finished)
+            .await
+    }
+
+    pub async fn replace(
+        &self,
+        arch: &str,
+        version: u8,
+        results: &[(&str, &[u8])],
+        state: RepoStateCode,
+    ) -> Result<i64> {
+        let target = self.target(arch)?;
+        let job_id = i64::from(version) + if arch == X86 { 10 } else { 20 };
+        let view = self.build(arch);
+        // The importer replaces files, never overwrites an inode that may
+        // already be hard-linked into an immutable snapshot.
+        if view.try_exists()? {
+            fs::remove_dir_all(&view)?;
+        }
+        fs::create_dir_all(&view)?;
+        fs::write(view.join(".job"), format!("{job_id}/1"))?;
+        let mut files = Vec::with_capacity(results.len());
+        for &(filename, bytes) in results {
+            fs::write(view.join(filename), bytes)?;
+            files.push(BinaryFile {
+                filename: filename.parse()?,
+                kind: BinaryKind::Package(Box::new(BinaryPackage {
+                    name: PACKAGE.into(),
+                    epoch: 0,
+                    version: version.to_string(),
+                    release: "1".into(),
+                    arch: "noarch".parse()?,
+                    hdrmd5: "ab00ab00ab00ab00ab00ab00ab00ab00".parse()?,
+                    deps: Default::default(),
+                })),
+                sha256: hex::encode(Sha256::digest(bytes)).try_into()?,
+                size: bytes.len().try_into()?,
+                mtime: OffsetDateTime::UNIX_EPOCH,
+                origin: BinaryOrigin::Job {
+                    id: JobId::new(job_id),
+                    attempt: Attempt::new(1),
+                },
+            });
+        }
+        let mut tx = self.db().pool().begin().await?;
+        let generation = PgBinaries
+            .replace_package_results(
+                &mut tx,
+                &target,
+                &Producer::Package(PACKAGE.parse()?),
+                &files,
+                None,
+            )
+            .await?;
+        PgPrpaState
+            .store_if_changed(
+                &mut tx,
+                &SchedulerEpoch {
+                    arch: target.arch.clone(),
+                    epoch: self.leaders[arch].epoch(),
+                },
+                &target,
+                &PrpaStateUpdate {
+                    state,
+                    details: None,
+                    dirty: false,
+                    packstatus: PackStatusSnapshot {
+                        format: 1,
+                        packages: BTreeMap::from([(
+                            PACKAGE.parse()?,
+                            PackageStatus {
+                                code: PackageCode::Succeeded,
+                                details: None,
+                            },
+                        )]),
+                    },
+                    lastcheck: Some(json!({"published_generation": generation})),
+                },
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(generation)
+    }
+
+    pub fn queue(&self) -> String {
+        format!("publish:{}", self.shard_id)
+    }
+
+    pub async fn unpublish(&self, enqueue: bool) -> Result<i64> {
+        let mut tx = self.db().pool().begin().await?;
+        advisory::xact_lock(&mut tx, "publish-order", &self.id.to_string()).await?;
+        let row = PgPublishedRepos
+            .get(&mut tx, self.id)
+            .await?
+            .context("publication to withdraw")?;
+        let generation = PgPublishedRepos
+            .unpublish(&mut tx, self.id, row.generation)
+            .await?;
+        if enqueue {
+            tasks::enqueue(
+                &mut tx,
+                &NewTask::new(
+                    &self.queue(),
+                    "reconcile",
+                    &json!({"repository_id": self.id}),
+                ),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(generation)
+    }
+
+    pub async fn close(self) {
+        drop(self.leaders);
+        self.pg.close().await;
+    }
+}
+
+pub fn verify_metadata(tree: &Path) -> Result<()> {
+    let data = tree.join("repodata");
+    let xml = fs::read(data.join("repomd.xml"))?;
+    let (sig, _) =
+        DetachedSignature::from_string(&fs::read_to_string(data.join("repomd.xml.asc"))?)?;
+    let (key, _) = SignedPublicKey::from_string(&fs::read_to_string(data.join("repomd.xml.key"))?)?;
+    sig.verify(&key.primary_key, &xml)?;
+    Ok(())
+}

@@ -1,0 +1,436 @@
+use std::{
+    error::Error,
+    fs::{self, OpenOptions, TryLockError},
+    io::Read as _,
+    os::unix::fs::{MetadataExt as _, symlink},
+};
+
+use obsr_filestore::{
+    ObjectReader, PublishArea, PublishedEntry, SnapshotEntry, SnapshotName, StoreError, Volume,
+    VolumeIdentity, VolumeOptions, VolumePath,
+};
+use obsr_model::types::{Arch, Attempt, JobId, MultibuildName};
+use proptest::{arbitrary::any, prop_assert, prop_assert_eq, proptest};
+use tempfile::TempDir;
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+const REPO: i64 = 41;
+const FIRST: &str = "1-0123456789abcdef";
+const SECOND: &str = "2-fedcba9876543210";
+
+async fn initialize() -> TestResult<(TempDir, Volume, PublishArea)> {
+    let root = TempDir::new()?;
+    let volume = open_repo(&root).await?;
+    let area = PublishArea::open(root.path())?;
+    Ok((root, volume, area))
+}
+
+async fn open_repo(root: &TempDir) -> Result<Volume, StoreError> {
+    Volume::open(
+        root.path(),
+        VolumeIdentity::new("repo", "shared-shard"),
+        VolumeOptions::default(),
+    )
+    .await
+}
+
+async fn download(volume: &Volume, path: &str) -> TestResult<ObjectReader> {
+    let path = path.parse::<VolumePath>()?;
+    match volume.open_published(REPO, Some(&path)).await? {
+        PublishedEntry::File(file) => Ok(file),
+        PublishedEntry::Directory(_) => Err("expected a regular published object".into()),
+    }
+}
+
+proptest! {
+    #[test]
+    fn snapshot_names_round_trip(generation in 1..=i64::MAX, nonce in any::<u64>()) {
+        let text = format!("{generation}-{nonce:016x}");
+        let snapshot: SnapshotName = text.parse().expect("canonical generated snapshot name");
+        prop_assert_eq!(snapshot.generation(), generation);
+        prop_assert_eq!(snapshot.to_string(), text);
+    }
+
+    #[test]
+    fn snapshot_names_do_not_admit_a_path_component(
+        name in "[a-zA-Z0-9._-]*",
+        separator in "/{1,4}",
+        remainder in "[a-zA-Z0-9._-]*",
+    ) {
+        let candidate = format!("{name}{separator}{remainder}");
+        prop_assert!(candidate.parse::<SnapshotName>().is_err());
+    }
+
+    #[test]
+    fn downloads_reject_non_normal_components(
+        parent in "[a-z0-9]{1,20}",
+        child in "[a-z0-9]{1,20}",
+        invalid in proptest::sample::select(vec![".", "..", "", "\0"]),
+    ) {
+        let candidate = format!("{parent}/{invalid}/{child}");
+        prop_assert!(candidate.parse::<VolumePath>().is_err());
+    }
+}
+
+#[test]
+fn snapshot_names_reject_noncanonical_generations_and_nonces() -> TestResult {
+    for invalid in [
+        "",
+        "00-0123456789abcdef",
+        "0-0123456789abcdef",
+        "+2-0123456789abcdef",
+        "-2-0123456789abcdef",
+        ".2-0123456789abcdef.tmp",
+        "9223372036854775808-0123456789abcdef",
+        "1-0123456789abcde",
+        "1-0123456789abcdef0",
+        "1-0123456789abcdeF",
+        "1-0123456789abcdeg",
+        "1-0123456789abcdef\n",
+    ] {
+        assert!(invalid.parse::<SnapshotName>().is_err(), "{invalid:?}");
+    }
+    let generated = SnapshotName::new(i64::MAX)?;
+    assert_eq!(generated.generation(), i64::MAX);
+    assert_eq!(generated.as_str().parse::<SnapshotName>()?, generated);
+    Ok(())
+}
+
+#[tokio::test]
+async fn publisher_verifies_repo_marker_without_taking_the_primary_lock() -> TestResult {
+    let root = TempDir::new()?;
+    assert!(matches!(
+        PublishArea::open(root.path()),
+        Err(StoreError::InvalidIdentity)
+    ));
+    assert!(fs::read_dir(root.path())?.next().is_none());
+
+    let primary = open_repo(&root).await?;
+    let area = PublishArea::open(root.path())?;
+    assert_eq!(area.shard_name(), "shared-shard");
+    assert!(area.existing_repository(REPO)?.is_none());
+    assert!(area.repositories()?.is_empty());
+    assert!(!root.path().join("published").exists());
+    assert!(matches!(open_repo(&root).await, Err(StoreError::Locked)));
+    drop(primary);
+
+    fs::write(
+        root.path().join(".obsr-volume"),
+        b"obsr-volume-v1\nsource\nshared-shard\n",
+    )?;
+    assert!(matches!(
+        PublishArea::open(root.path()),
+        Err(StoreError::InvalidIdentity)
+    ));
+    fs::write(
+        root.path().join(".obsr-volume"),
+        b"obsr-volume-v1\nrepo\nshard\nextra\n",
+    )?;
+    assert!(matches!(
+        PublishArea::open(root.path()),
+        Err(StoreError::InvalidIdentity)
+    ));
+    fs::rename(root.path().join(".obsr-volume"), root.path().join("marker"))?;
+    symlink("marker", root.path().join(".obsr-volume"))?;
+    assert!(matches!(
+        PublishArea::open(root.path()),
+        Err(StoreError::UnexpectedEntry)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn build_reader_links_the_attempt_it_checked_even_after_a_view_exchange() -> TestResult {
+    let (root, volume, area) = initialize().await?;
+    let arch: Arch = "x86_64".parse()?;
+    let package: MultibuildName = "package".parse()?;
+    let dir = root.path().join("build/41/x86_64/package");
+    let old_dir = dir.with_file_name("old");
+    let name = "package-1-1.x86_64.rpm";
+    let dest: VolumePath = format!("x86_64/{name}").parse()?;
+    let job = JobId::new(601);
+    let attempt = Attempt::new(3);
+
+    assert!(matches!(
+        area.build_package(REPO, &arch, &package),
+        Err(StoreError::NotFound)
+    ));
+    assert!(
+        !root.path().join("build").exists(),
+        "publisher writes only to published/"
+    );
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join(".job"), b"601/3")?;
+    fs::write(dir.join(name), b"old")?;
+    let reader = area.build_package(REPO, &arch, &package)?;
+    assert!(reader.matches_job(job, attempt)?);
+
+    fs::rename(&dir, &old_dir)?;
+    fs::create_dir(&dir)?;
+    fs::write(dir.join(".job"), b"601/4")?;
+    fs::write(dir.join(name), b"new")?;
+    assert!(
+        !area
+            .build_package(REPO, &arch, &package)?
+            .matches_job(job, attempt)?
+    );
+
+    let repo = area.repository(REPO)?;
+    let snapshot = FIRST.parse()?;
+    let stage = repo.stage(&snapshot)?;
+    assert!(matches!(
+        repo.stage(&snapshot),
+        Err(StoreError::AlreadyExists)
+    ));
+    assert!(matches!(
+        stage.link_build(&reader, name, &dest, 4),
+        Err(StoreError::UnexpectedEntry)
+    ));
+    assert!(matches!(
+        stage.link_build(&reader, "../package.rpm", &dest, 3),
+        Err(StoreError::InvalidPath)
+    ));
+    symlink(name, old_dir.join("link.rpm"))?;
+    assert!(matches!(
+        stage.link_build(&reader, "link.rpm", &dest, 3),
+        Err(StoreError::UnexpectedEntry)
+    ));
+    stage.link_build(&reader, name, &dest, 3)?;
+    stage.write_manifest(b"manifest")?;
+    assert!(matches!(
+        volume.open_published(REPO, None).await,
+        Err(StoreError::NotFound)
+    ));
+    let sealed = stage.seal()?;
+    assert_eq!(sealed.read_manifest()?, b"manifest");
+    assert!(matches!(
+        volume.open_published(REPO, None).await,
+        Err(StoreError::NotFound)
+    ));
+    repo.lock().await?.set_current(Some(&snapshot))?;
+    let downloaded = download(&volume, dest.as_str()).await?;
+    assert_eq!(fs::metadata(old_dir.join(name))?.ino(), downloaded.ino());
+    assert_ne!(fs::metadata(dir.join(name))?.ino(), downloaded.ino());
+    fs::remove_dir_all(old_dir)?;
+    let mut bytes = Vec::new();
+    downloaded.into_file().read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"old");
+    assert_eq!(fs::read(dir.join(name))?, b"new");
+    Ok(())
+}
+
+#[tokio::test]
+async fn sealing_never_overwrites_existing_snapshots_or_follows_tree_links() -> TestResult {
+    let (root, _volume, area) = initialize().await?;
+    let repo = area.repository(REPO)?;
+    let first = FIRST.parse()?;
+    let stage = repo.stage(&first)?;
+    stage.write_manifest(b"original")?;
+    stage.seal()?;
+    let collision = repo.stage(&first)?;
+    collision.write_manifest(b"replacement")?;
+    assert!(matches!(collision.seal(), Err(StoreError::AlreadyExists)));
+    assert_eq!(repo.snapshot(&first)?.read_manifest()?, b"original");
+
+    let second = SECOND.parse()?;
+    let stage = repo.stage(&second)?;
+    stage.write_manifest(b"second")?;
+    symlink(root.path(), stage.tree_path().join("link"))?;
+    assert!(matches!(stage.seal(), Err(StoreError::UnexpectedEntry)));
+    assert!(matches!(repo.snapshot(&second), Err(StoreError::NotFound)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_confines_current_and_every_tree_component() -> TestResult {
+    let (root, volume, area) = initialize().await?;
+    let repo = area.repository(REPO)?;
+    let first: SnapshotName = FIRST.parse()?;
+    let stage = repo.stage(&first)?;
+    stage.write_manifest(b"private")?;
+    fs::create_dir(stage.tree_path().join("repodata"))?;
+    fs::write(stage.tree_path().join("repodata/repomd.xml"), b"metadata")?;
+    fs::write(stage.tree_path().join("repo.repo"), b"config")?;
+    let sealed = stage.seal()?;
+
+    let prp = root.path().join("published/41");
+    symlink(format!("../41/{first}"), prp.join("current"))?;
+    symlink(SECOND, prp.join(".current.tmp"))?;
+    assert!(matches!(
+        volume.open_published(REPO, None).await,
+        Err(StoreError::InvalidPath)
+    ));
+    repo.lock().await?.set_current(Some(&first))?;
+    assert_eq!(fs::read_link(prp.join("current"))?.to_str(), Some(FIRST));
+
+    // Even if a sealed tree is corrupted on disk, links never expose other files.
+    symlink("repodata", sealed.tree_path().join("alias"))?;
+    symlink("../manifest.json", sealed.tree_path().join("secret"))?;
+    for name in ["secret", "alias/repomd.xml"] {
+        let path = name.parse()?;
+        assert!(matches!(
+            volume.open_published(REPO, Some(&path)).await,
+            Err(StoreError::UnexpectedEntry)
+        ));
+    }
+    let manifest = "manifest.json".parse()?;
+    assert!(matches!(
+        volume.open_published(REPO, Some(&manifest)).await,
+        Err(StoreError::NotFound)
+    ));
+    let PublishedEntry::Directory(entries) = volume.open_published(REPO, None).await? else {
+        return Err("expected the root directory listing".into());
+    };
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.directory, entry.size))
+        .collect();
+    assert_eq!(entries, [("repo.repo", false, 6), ("repodata", true, 0)]);
+    assert_eq!(download(&volume, "repodata/repomd.xml").await?.len(), 8);
+
+    fs::remove_file(prp.join("current"))?;
+    let outside = root.path().join("outside");
+    fs::create_dir(&outside)?;
+    symlink(&outside, prp.join(SECOND))?;
+    symlink(SECOND, prp.join("current"))?;
+    assert!(matches!(
+        volume.open_published(REPO, None).await,
+        Err(StoreError::UnexpectedEntry)
+    ));
+    repo.lock().await?.set_current(None)?;
+    assert!(matches!(
+        volume.open_published(REPO, None).await,
+        Err(StoreError::NotFound)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn carried_files_keep_the_same_inode_after_flip_and_collection() -> TestResult {
+    let (_root, volume, area) = initialize().await?;
+    let repo = area.repository(REPO)?;
+    let first: SnapshotName = FIRST.parse()?;
+    let second: SnapshotName = SECOND.parse()?;
+    let stage = repo.stage(&first)?;
+    stage.write_manifest(b"first")?;
+    fs::write(stage.tree_path().join("repo.repo"), b"same inode")?;
+    let source = stage.seal()?;
+    repo.lock().await?.set_current(Some(&first))?;
+    let before = download(&volume, "repo.repo").await?;
+
+    let path = "repo.repo".parse()?;
+    let stage = repo.stage(&second)?;
+    stage.link_snapshot(&source, &path, &path, before.len())?;
+    stage.write_manifest(b"second")?;
+    stage.seal()?;
+
+    let guard = repo.lock().await?;
+    guard.set_current(Some(&second))?;
+    guard.trash(&SnapshotEntry {
+        name: first.clone(),
+        staged: false,
+    })?;
+    guard.reap_trash()?;
+    assert!(matches!(repo.snapshot(&first), Err(StoreError::NotFound)));
+    let after = download(&volume, "repo.repo").await?;
+    assert_eq!(
+        (before.ino(), before.len(), before.mtime()),
+        (after.ino(), after.len(), after.mtime())
+    );
+    let mut contents = String::new();
+    before.into_file().read_to_string(&mut contents)?;
+    assert_eq!(contents, "same inode");
+    Ok(())
+}
+
+#[tokio::test]
+async fn gc_retires_without_letting_stale_handles_mutate_a_new_repository() -> TestResult {
+    let (root, _volume, area) = initialize().await?;
+    let repo = area.repository(REPO)?;
+    let other_repo = area.repository(2)?;
+    let stage = repo.stage(&FIRST.parse()?)?;
+    stage.write_manifest(b"old")?;
+    let prp = root.path().join("published/41");
+
+    let guard = repo.lock().await?;
+    let independently_opened_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(prp.join(".lock"))?;
+    assert!(matches!(
+        independently_opened_lock.try_lock(),
+        Err(TryLockError::WouldBlock)
+    ));
+    let other_guard = other_repo.lock().await?;
+    assert_eq!(area.repositories()?, [2, REPO]);
+    assert!(!guard.remove_if_empty()?, "retains staged directories");
+
+    assert!(guard.read_gc()?.is_none());
+    guard.write_gc(b"old journal")?;
+    fs::write(prp.join(".gc.tmp"), b"interrupted journal")?;
+    assert_eq!(guard.read_gc()?.as_deref(), Some(b"old journal".as_slice()));
+    guard.write_gc(b"durable journal")?;
+    assert_eq!(
+        guard.read_gc()?.as_deref(),
+        Some(b"durable journal".as_slice())
+    );
+
+    let snapshots = guard.snapshots()?;
+    assert_eq!(
+        snapshots,
+        [SnapshotEntry {
+            name: FIRST.parse()?,
+            staged: true,
+        }]
+    );
+    guard.trash(&snapshots[0])?;
+    assert!(prp.join(format!(".trash/.{FIRST}.tmp")).is_dir());
+    assert!(!guard.remove_if_empty()?, "retains trash until reaped");
+    guard.reap_trash()?;
+    fs::create_dir(prp.join("keep"))?;
+    assert!(!guard.remove_if_empty()?, "preserves unknown directories");
+    fs::remove_dir(prp.join("keep"))?;
+    assert!(guard.remove_if_empty()?);
+    drop(guard);
+    drop(other_guard);
+
+    assert!(area.existing_repository(REPO)?.is_none());
+    let fresh = area.repository(REPO)?;
+    assert!(matches!(repo.lock().await, Err(StoreError::NotFound)));
+    assert!(matches!(stage.seal(), Err(StoreError::NotFound)));
+    assert!(fresh.lock().await?.snapshots()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn primary_gc_paths_cannot_address_the_publisher_namespace() -> TestResult {
+    let (root, volume, area) = initialize().await?;
+    let repo = area.repository(REPO)?;
+    let first = FIRST.parse()?;
+    let stage = repo.stage(&first)?;
+    stage.write_manifest(b"manifest")?;
+    fs::write(stage.tree_path().join("repo.repo"), b"preserved")?;
+    stage.seal()?;
+    repo.lock().await?.set_current(Some(&first))?;
+    for prohibited in ["published", "published/41", "published/41/current"] {
+        assert!(matches!(
+            prohibited.parse::<VolumePath>(),
+            Err(StoreError::InvalidPath)
+        ));
+    }
+
+    // Reopening the primary volume clears its private staging, not publisher state.
+    drop(volume);
+    let reopened = open_repo(&root).await?;
+    assert_eq!(download(&reopened, "repo.repo").await?.len(), 9);
+    assert_eq!(area.repositories()?, [REPO]);
+
+    // Complete a retirement interrupted after the directory rename.
+    let retired = root.path().join("published/.retired-43-0123456789abcdef");
+    fs::create_dir(&retired)?;
+    fs::write(retired.join(".lock"), b"")?;
+    assert_eq!(area.repositories()?, [REPO]);
+    assert!(!retired.exists());
+    Ok(())
+}

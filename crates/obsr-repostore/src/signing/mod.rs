@@ -210,13 +210,13 @@ async fn process(
 
 // Return the task only when every file has been processed. For an incomplete
 // task, the caller checks the stop tokens before attempting settlement.
-async fn sign_files<'store>(
-    store: &'store Repostore,
+async fn sign_files(
+    store: &Repostore,
     client: &SignClient,
     claim: &Claim<SignTask>,
     lease_lost: &CancellationToken,
     shutdown: &CancellationToken,
-) -> Result<Option<Task<'store>>, StepError> {
+) -> Result<Option<Task>, StepError> {
     if lease_lost.is_cancelled() || shutdown.is_cancelled() {
         return Ok(None);
     }
@@ -240,7 +240,7 @@ async fn sign_files<'store>(
     Ok(Some(task))
 }
 
-async fn sign_file(task: &Task<'_>, name: &str, client: &SignClient) -> Result<(), StepError> {
+async fn sign_file(task: &Task, name: &str, client: &SignClient) -> Result<(), StepError> {
     let Preparation::Prepared(file) = steps::prepare(task, name).await? else {
         return Ok(());
     };

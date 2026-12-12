@@ -353,7 +353,13 @@ async fn status_combines_live_jobs_publication_and_latest_history() -> Result<()
     let mut tx = pool.begin().await?;
     PgBuildJobs.mark_started(&mut tx, lease).await?;
     PgPublishedRepos
-        .switch_snapshot(&mut tx, repo, generation, "snapshot", &PublishInputs::new())
+        .switch_snapshot(
+            &mut tx,
+            repo,
+            generation,
+            "snapshot",
+            &PublishInputs::from([(fixture.prpa.arch().clone(), 0)]),
+        )
         .await?;
     tx.commit().await?;
     let result = status(&fixture, &query).await?;
@@ -456,6 +462,118 @@ async fn status_combines_live_jobs_publication_and_latest_history() -> Result<()
     assert_eq!(result.dirty, None);
     let xml = result_xml(result)?;
     assert!(!xml.contains(" dirty="), "{xml}");
+    drop(leader);
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn published_requires_all_finished_architectures_even_with_an_arch_filter() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let pool = fixture.db.db().pool();
+    let repo = fixture.target.repository_id;
+    let arch = fixture.prpa.arch();
+    let other: Prpa = "Factory/standard/aarch64".parse()?;
+    let other_arch = other.arch();
+    let mut tx = pool.begin().await?;
+    let project = PgProjects
+        .get_by_name(&mut tx, fixture.prpa.project())
+        .await?
+        .context("fixture project")?;
+    let mut meta = PgProjects.load_meta(&mut tx, project.id).await?;
+    meta.children.repositories[0]
+        .architectures
+        .push(other_arch.clone());
+    PgProjects.replace_meta(&mut tx, project.id, &meta).await?;
+    let sibling = resolve_target(&mut tx, &other).await?.context("sibling")?;
+    let generation = PgPublishedRepos.begin(&mut tx, repo).await?;
+    PgPublishedRepos
+        .switch_snapshot(
+            &mut tx,
+            repo,
+            generation,
+            "first",
+            &PublishInputs::from([(arch.clone(), 0)]),
+        )
+        .await?;
+    tx.commit().await?;
+    let leader = Lead::acquire(&fixture).await?;
+    leader
+        .snapshot(&fixture, RepoStateCode::Finished, None, false, [])
+        .await?;
+    let mut query = ResultQuery::new(fixture.prpa.project().clone());
+    query.arch = Some(arch.clone());
+    assert_eq!(
+        status(&fixture, &query).await?.code,
+        Some(RepoStateCode::Published)
+    );
+
+    let other_leader = LeaderElector::new(fixture.db.db())
+        .acquire(&SchedulerEpoch::election_name(other_arch), "sibling")
+        .await?
+        .context("sibling leadership")?;
+    let mut tx = pool.begin().await?;
+    PgPrpaState
+        .store_if_changed(
+            &mut tx,
+            &SchedulerEpoch {
+                arch: other_arch.clone(),
+                epoch: other_leader.epoch(),
+            },
+            &sibling,
+            &PrpaStateUpdate {
+                state: RepoStateCode::Finished,
+                details: None,
+                dirty: false,
+                packstatus: PackStatusSnapshot {
+                    format: 1,
+                    packages: Default::default(),
+                },
+                lastcheck: None,
+            },
+        )
+        .await?;
+    tx.commit().await?;
+    // Missing input is not equivalent to a snapshot of generation zero.
+    assert_eq!(
+        status(&fixture, &query).await?.code,
+        Some(RepoStateCode::Finished)
+    );
+    let mut tx = pool.begin().await?;
+    let generation = PgPublishedRepos.begin(&mut tx, repo).await?;
+    PgPublishedRepos
+        .switch_snapshot(
+            &mut tx,
+            repo,
+            generation,
+            "both",
+            &PublishInputs::from([(arch.clone(), 0), (other_arch.clone(), 0)]),
+        )
+        .await?;
+    tx.commit().await?;
+    assert_eq!(
+        status(&fixture, &query).await?.code,
+        Some(RepoStateCode::Published)
+    );
+    let mut tx = pool.begin().await?;
+    PgBinaries
+        .set_full_entries(&mut tx, &sibling, &[], 0)
+        .await?;
+    tx.commit().await?;
+    assert_eq!(
+        status(&fixture, &query).await?.code,
+        Some(RepoStateCode::Finished)
+    );
+    query.arch = None;
+    let all = fixture.backend.status(&query).await?;
+    assert_eq!(all.results.len(), 2);
+    assert!(
+        all.results
+            .iter()
+            .all(|r| r.code == Some(RepoStateCode::Finished) && r.state == r.code)
+    );
+    drop(other_leader);
     drop(leader);
     fixture.db.close().await;
     Ok(())

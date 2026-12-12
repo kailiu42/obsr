@@ -34,6 +34,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[path = "facade/build_control.rs"]
 mod build_control;
+#[path = "facade/published.rs"]
+mod published;
 #[cfg(feature = "testing")]
 #[path = "facade/repo_shard.rs"]
 mod repo_shard;

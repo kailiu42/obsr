@@ -1,0 +1,182 @@
+use anyhow::{Context, Result};
+use obsr_backend::{PublishedDownload, PublishedRepos};
+use obsr_db::publish::{PgPublishedRepos, PublishInputs, PublishState, PublishedRepoRepository};
+use obsr_db::tasks::PgTaskQueue;
+use serde_json::json;
+
+use super::*;
+
+#[tokio::test]
+async fn status_tracks_the_served_snapshot_and_unpublish_is_atomic_with_reconciliation()
+-> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let backend = &fixture.backend;
+    let prp = fixture.prpa.prp();
+    let id = fixture.target.repository_id;
+    let pool = fixture.db.db().pool();
+    let missing = "Factory/missing".parse()?;
+    assert_eq!(
+        PublishedRepos::status(backend, &missing)
+            .await
+            .unwrap_err()
+            .kind(),
+        BackendErrorKind::NotFound
+    );
+    assert!(PublishedRepos::status(backend, prp).await?.is_none());
+    assert!(backend.list_repositories(prp.project()).await?.is_empty());
+
+    let mut tx = pool.begin().await?;
+    let shard_id = PgProjects
+        .get_by_name(&mut tx, prp.project())
+        .await?
+        .context("fixture project")?
+        .repo_shard_id;
+    let generation = PgPublishedRepos.begin(&mut tx, id).await?;
+    PgPublishedRepos
+        .switch_snapshot(&mut tx, id, generation, "previous", &PublishInputs::new())
+        .await?;
+    let generation = PgPublishedRepos.begin(&mut tx, id).await?;
+    PgPublishedRepos
+        .mark_failed(&mut tx, id, generation, "failed")
+        .await?;
+    tx.commit().await?;
+    let row = PublishedRepos::status(backend, prp)
+        .await?
+        .context("failed publication")?;
+    assert_eq!(row.state, PublishState::Failed);
+    assert_eq!(row.current_snapshot.as_deref(), Some("previous"));
+    assert_eq!(
+        backend.list_repositories(prp.project()).await?,
+        [prp.repository().clone()]
+    );
+
+    sqlx::query("ALTER TABLE tasks ADD CONSTRAINT reject_reconcile CHECK (kind <> 'reconcile')")
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        backend.unpublish(prp).await.unwrap_err().kind(),
+        BackendErrorKind::Internal
+    );
+    assert_eq!(PublishedRepos::status(backend, prp).await?, Some(row));
+    sqlx::query("ALTER TABLE tasks DROP CONSTRAINT reject_reconcile")
+        .execute(pool)
+        .await?;
+
+    backend.unpublish(prp).await?;
+    let withdrawn = PublishedRepos::status(backend, prp)
+        .await?
+        .context("withdrawn")?;
+    assert_eq!(withdrawn.state, PublishState::Unpublished);
+    assert_eq!(withdrawn.current_snapshot, None);
+    assert!(backend.list_repositories(prp.project()).await?.is_empty());
+    let queue = PgTaskQueue::new(fixture.db.db());
+    let tasks = queue
+        .claim(
+            &format!("publish:{shard_id}"),
+            2,
+            Duration::from_secs(30),
+            "test",
+        )
+        .await?;
+    assert!(
+        matches!(&tasks[..], [task] if task.item.kind == "reconcile" && task.item.payload == json!({"repository_id": id}))
+    );
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn withdrawing_before_the_first_round_leaves_a_fence_and_repeated_requests_reconcile()
+-> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let backend = &fixture.backend;
+    let prp = fixture.prpa.prp();
+    let shard_id = PgProjects
+        .get_by_name(&mut *fixture.db.db().pool().acquire().await?, prp.project())
+        .await?
+        .context("fixture project")?
+        .repo_shard_id;
+    backend.unpublish(prp).await?;
+    let first = PublishedRepos::status(backend, prp)
+        .await?
+        .context("fence")?;
+    assert_eq!(first.state, PublishState::Unpublished);
+    backend.unpublish(prp).await?;
+    assert_eq!(PublishedRepos::status(backend, prp).await?, Some(first));
+    let tasks = PgTaskQueue::new(fixture.db.db())
+        .claim(
+            &format!("publish:{shard_id}"),
+            3,
+            Duration::from_secs(30),
+            "test",
+        )
+        .await?;
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.iter().all(|task| task.item.kind == "reconcile"));
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reads_published_directories_and_conditional_byte_ranges_through_the_project_shard()
+-> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let backend = &fixture.backend;
+    let prp = fixture.prpa.prp();
+    let names = ["repodata".parse()?, "repomd.xml".parse()?];
+    let root = "/v1/published/Factory/standard/repodata";
+    Mock::given(method("GET"))
+        .and(path(root))
+        .and(header("authorization", "Bearer facade-test-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"name":"repomd.xml", "size":6, "directory":false}
+        ])))
+        .mount(&shard)
+        .await;
+    let entries = backend.list(prp, &names[..1]).await?;
+    assert!(
+        matches!(&entries[..], [entry] if entry.name == "repomd.xml" && !entry.directory && entry.size == 6)
+    );
+    let file = format!("{root}/repomd.xml");
+    Mock::given(method("GET"))
+        .and(path(file.as_str()))
+        .and(header("range", "bytes=1-3"))
+        .and(header("if-none-match", "\"old\""))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("etag", "\"new\"")
+                .insert_header("content-range", "bytes 1-3/6")
+                .set_body_string("xml"),
+        )
+        .mount(&shard)
+        .await;
+    let response = backend
+        .open(
+            prp,
+            &names,
+            Some(ByteRange::Inclusive { start: 1, end: 3 }),
+            Some("\"old\""),
+        )
+        .await?;
+    let PublishedDownload::File(download) = response else {
+        anyhow::bail!("a different ETag must return a body")
+    };
+    assert_eq!(download.content_range.context("range")?.complete_length, 6);
+    assert_eq!(download.etag.as_deref(), Some("\"new\""));
+    assert_eq!(body(download).await, b"xml");
+    Mock::given(method("GET"))
+        .and(path(file))
+        .and(header("if-none-match", "\"new\""))
+        .respond_with(ResponseTemplate::new(304).insert_header("etag", "\"new\""))
+        .mount(&shard)
+        .await;
+    assert!(matches!(
+        backend.open(prp, &names, None, Some("\"new\"")).await?,
+        PublishedDownload::NotModified { etag } if etag == "\"new\""
+    ));
+    fixture.db.close().await;
+    Ok(())
+}

@@ -85,6 +85,12 @@ expect_schema_error_args /routing/routes/storage-source/backend/port "${storage_
   --set routing.routes.storage-source.backend.port=9464
 expect_schema_error_args /routing/routes/storage-source/ingress/annotations "${storage_values[@]}" \
   --set-json 'routing.routes.storage-source.ingress.annotations={"nginx.ingress.kubernetes.io/rewrite-target":"/v1/shard"}'
+expect_schema_error_args /routing/routes/download/paths "${storage_values[@]}" \
+  --set publisher.enabled=true --set-json 'routing.routes.download.paths=["/v1/"]'
+expect_schema_error_args /routing/routes/download/component "${storage_values[@]}" \
+  --set publisher.enabled=true --set routing.routes.download.component=srcstore
+expect_schema_error_args /publisher/config/publisher/max_concurrency "${storage_values[@]}" \
+  --set publisher.enabled=true --set publisher.config.publisher.max_concurrency=0
 
 consumer_chart="$tmp_dir/consumer"
 cp -R "$chart_dir/tests/consumer" "$consumer_chart"
@@ -175,9 +181,9 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" ingress-traefik "${gateway_values[@]}" --values "$fixtures/ingress-traefik-values.yaml"
   render_case "$version" "$render_dir" single "${gateway_values[@]}" --values "$fixtures/single-values.yaml"
   render_case "$version" "$render_dir" networkpolicy-off "${gateway_values[@]}" --values "$fixtures/networkpolicy-off-values.yaml"
-  render_case "$version" "$render_dir" storage-gateway "${storage_values[@]}"
+  render_case "$version" "$render_dir" storage-gateway "${storage_values[@]}" --set publisher.enabled=true
   render_case "$version" "$render_dir" storage-ingress "${storage_values[@]}" \
-    --values "$fixtures/ingress-traefik-values.yaml" --set rbac.create=false
+    --values "$fixtures/ingress-traefik-values.yaml" --set rbac.create=false --set publisher.enabled=true
   render_case "$version" "$render_dir" scheduler "${scheduler_values[@]}"
   render_case "$version" "$render_dir" signer "${signer_values[@]}"
   render_case "$version" "$render_dir" dev --values "$chart_dir/../../kind/values-dev.yaml"
@@ -199,6 +205,7 @@ for version in 1.34.0 1.37.0; do
     validate_config "$render_dir/storage-gateway.yaml" srcstore check-srcstore-primary-config
     validate_config "$render_dir/storage-gateway.yaml" srcstore check-srcstore-archive-config
     validate_config "$render_dir/storage-gateway.yaml" repostore check-repostore-main-config
+    validate_config "$render_dir/storage-gateway.yaml" publisher check-publisher-main-config
     validate_config "$render_dir/scheduler.yaml" scheduler check-scheduler-aarch64-config
     printf '\n==> Validate signer configuration (Kubernetes %s)\n' "$version"
     validate_config "$render_dir/signer.yaml" signer check-signer-config

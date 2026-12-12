@@ -37,7 +37,7 @@
   {{- $hostname := "" -}}
   {{- if ne .root.Values.routing.mode "none" -}}
     {{- range $name, $route := .root.Values.routing.routes -}}
-      {{- if eq $route.component $.component -}}
+      {{- if and (ne $name "download") (eq $route.component $.component) -}}
         {{- $target := include "obsr.storageRouteShard" (dict "shards" (get $.root.Values $.component).shards "requested" $route.shard "component" $.component "route" $name) -}}
         {{- if eq $target $.shard.name -}}
           {{- $host := include "obsr.routeHostname" (dict "root" $.root "host" $route.host "name" $name) -}}
@@ -151,6 +151,13 @@
 {{- if eq .component "repostore" }}
 {{- include "obsr.signer.tokenVolume" . | nindent 2 }}
 {{- end }}
+  {{- with .publisher }}
+  - name: {{ .configVolume }}
+    configMap:
+      name: {{ include "obsr.configName" . }}
+  - name: publisher-tmp
+    emptyDir: {}
+  {{- end }}
   {{- with (get .root.Values .component).capabilityKeys }}
   {{- include "obsr.capabilityKeyVolume" . | nindent 2 }}
   {{- end }}
@@ -160,13 +167,31 @@
 {{- include "obsr.volumeMounts" . }}
   - name: data
     mountPath: {{ include "obsr.storageDataDir" . }}
+  {{- if eq .component "publisher" }}
+  - name: publisher-tmp
+    mountPath: /tmp
+  {{- else }}
   {{- include "obsr.tokenReviewMount" . | nindent 2 }}
-  {{- if eq .component "repostore" }}
-  {{- include "obsr.signer.tokenMount" . | nindent 2 }}
-  {{- end }}
   {{- if (get .root.Values .component).capabilityKeys }}
   {{- include "obsr.capabilityKeyMount" . | nindent 2 }}
   {{- end }}
+  {{- end }}
+  {{- if or (eq .component "repostore") (eq .component "publisher") }}
+  {{- include "obsr.signer.tokenMount" . | nindent 2 }}
+  {{- end }}
+{{- end -}}
+
+{{- define "obsr.publisher.configData" -}}
+{{- $config := include "obsr.configData" . | fromYaml -}}
+{{- if not ($config.database | default dict).url -}}
+  {{- fail "publisher requires database.url or a database URL in its runtime config" -}}
+{{- end -}}
+{{- $settings := dict "createrepo_c" "/usr/bin/createrepo_c" "modifyrepo_c" "/usr/bin/modifyrepo_c" "max_concurrency" 4 "signer_endpoint" .signerEndpoint -}}
+{{- $settings = mustMergeOverwrite $settings ($config.publisher | default dict) -}}
+{{- $_ := set $settings "data_dir" (include "obsr.storageDataDir" .) -}}
+{{- $_ := set $config "publisher" $settings -}}
+{{- $_ := set $config "probes" (dict "listen" (printf "0.0.0.0:%s" (include "obsr.adminPort" .))) -}}
+{{- toYaml $config -}}
 {{- end -}}
 
 {{/*

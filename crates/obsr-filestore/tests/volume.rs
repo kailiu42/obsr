@@ -617,19 +617,20 @@ async fn snapshots_hold_old_inodes_and_publish_without_clobbering() -> TestResul
     let volume = open(&root).await?;
     let src = path("source");
     let src_file = path("source/sub/blob");
-    let snap1 = path("published/one");
-    let snap2 = path("published/two");
-    let current = path("published/current");
+    let snap1 = path("snapshots/one");
+    let snap2 = path("snapshots/two");
+    let current = path("snapshots/current");
 
     replace(&volume, &src_file, b"first").await?;
     fs::create_dir(root.path().join("source/empty"))?;
     volume.snapshot_tree(&src, &snap1).await?;
-    let first = volume.open_object(&path("published/one/sub/blob")).await?;
+    let first = volume.open_object(&path("snapshots/one/sub/blob")).await?;
     assert_eq!(first.ino(), volume.open_object(&src_file).await?.ino());
-    assert!(root.path().join("published/one/empty").is_dir());
+    assert!(root.path().join("snapshots/one/empty").is_dir());
     volume.replace_symlink(&current, &path("one")).await?;
+    assert_eq!(volume.read_symlink(&current).await?, "one");
     assert_eq!(
-        fs::read(root.path().join("published/current/sub/blob"))?,
+        fs::read(root.path().join("snapshots/current/sub/blob"))?,
         b"first"
     );
 
@@ -641,23 +642,23 @@ async fn snapshots_hold_old_inodes_and_publish_without_clobbering() -> TestResul
     volume.snapshot_tree(&src, &snap2).await?;
     volume.replace_symlink(&current, &path("two")).await?;
     assert_eq!(
-        fs::read(root.path().join("published/current/sub/blob"))?,
+        fs::read(root.path().join("snapshots/current/sub/blob"))?,
         b"second"
     );
     assert_eq!(
-        fs::read(root.path().join("published/one/sub/blob"))?,
+        fs::read(root.path().join("snapshots/one/sub/blob"))?,
         b"first"
     );
     assert_ne!(
         first.ino(),
         volume
-            .open_object(&path("published/two/sub/blob"))
+            .open_object(&path("snapshots/two/sub/blob"))
             .await?
             .ino()
     );
     assert!(matches!(
         volume
-            .open_object(&path("published/current/sub/blob"))
+            .open_object(&path("snapshots/current/sub/blob"))
             .await,
         Err(StoreError::UnexpectedEntry)
     ));

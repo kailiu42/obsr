@@ -1,4 +1,5 @@
 mod meta;
+mod published;
 #[path = "../tests/repository.rs"]
 mod repository;
 #[path = "../tests/signing.rs"]

@@ -9,6 +9,7 @@ mod download;
 mod full;
 mod headers;
 mod importer;
+mod published;
 mod repository;
 #[cfg(not(feature = "testing"))]
 mod signing;
@@ -119,13 +120,14 @@ impl Repostore {
         })
     }
 
-    /// Serves both internal operations and capability-only worker operations.
+    /// Serves internal operations, capability-only worker operations and public repositories.
     pub fn router(&self) -> Router {
         let worker = upload::worker_routes().merge(download::worker_routes());
         let mut router = Router::new()
             .without_v07_checks()
             .merge(upload::routes())
             .merge(download::routes())
+            .merge(published::routes())
             .merge(repository::routes())
             .merge(wipe::routes())
             .merge(worker.clone());

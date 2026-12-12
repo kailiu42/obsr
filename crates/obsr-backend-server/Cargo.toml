@@ -22,6 +22,7 @@ obsr-dispatcher.workspace = true
 obsr-filestore.workspace = true
 obsr-model.workspace = true
 obsr-proto.workspace = true
+obsr-publisher.workspace = true
 obsr-repostore.workspace = true
 obsr-scheduler.workspace = true
 obsr-signer.workspace = true

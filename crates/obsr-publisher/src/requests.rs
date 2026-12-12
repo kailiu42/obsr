@@ -1,0 +1,337 @@
+//! Durable requests, per-repository fencing and maintenance for one repo shard.
+
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use obsr_config::components::PublisherSettings;
+use obsr_db::advisory;
+use obsr_db::build;
+use obsr_db::events::{Event, EventConsumer};
+use obsr_db::lease::Claim;
+use obsr_db::pool::Db;
+use obsr_db::publish::{PgPublishedRepos, PublishError, PublishState, PublishedRepoRepository};
+use obsr_db::source::projects::{PgProjects, ProjectRepository};
+use obsr_db::storage::{PgStorageShards, ShardKind, StorageShardRepository};
+use obsr_db::tasks::{
+    self, NewTask, PgTaskQueue, Task, TaskFailure, TaskHandler, TaskRunner, TaskRunnerOptions,
+};
+use obsr_db::wakeup::{PgWakeupBus, Subscription, Topic, WakeupBus};
+use obsr_filestore::PublishArea;
+use obsr_model::events::{EventPayload, RepoFinishedV1, RepoFinishedV2};
+use obsr_model::types::Prpa;
+use obsr_storage_client::sign::{DEFAULT_SIGNER_TOKEN_PATH, SignClient};
+use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
+use tokio::time::{self, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::{reconcile, round};
+
+const SCAN_INTERVAL: Duration = Duration::from_secs(300);
+const BATCH: NonZeroU32 = NonZeroU32::new(64).expect("positive event batch");
+
+#[derive(Serialize, Deserialize)]
+struct Request {
+    repository_id: i64,
+    // Absent for reconcile, null for an unfenced legacy event or a first publication.
+    row_generation: Option<i64>,
+}
+
+impl Request {
+    async fn enqueue(
+        &self,
+        conn: &mut PgConnection,
+        shard_id: i64,
+        scan_key: Option<&str>,
+    ) -> Result<()> {
+        let queue = format!("publish:{shard_id}");
+        let payload = serde_json::to_value(self)?;
+        let mut task = NewTask::new(&queue, "publish", &payload);
+        task.max_attempts = i32::MAX;
+        task.unique_key = scan_key;
+        tasks::enqueue(conn, &task).await?;
+        Ok(())
+    }
+}
+
+/// Publisher bound to a single repostore volume and its database shard.
+#[derive(Clone, Debug)]
+pub struct Publisher {
+    pub(crate) db: Db,
+    pub(crate) area: PublishArea,
+    pub(crate) signer: SignClient,
+    pub(crate) createrepo: PathBuf,
+    pub(crate) shard_id: i64,
+}
+
+impl Publisher {
+    /// Constructs a publisher for an already resolved shard.
+    #[must_use]
+    pub fn new(
+        db: Db,
+        area: PublishArea,
+        signer: SignClient,
+        createrepo: PathBuf,
+        shard_id: i64,
+    ) -> Self {
+        Self {
+            db,
+            area,
+            signer,
+            createrepo,
+            shard_id,
+        }
+    }
+
+    /// Resolves the volume marker against the registered repository shards.
+    ///
+    /// # Errors
+    /// Returns an error for an uninitialized or unknown volume, database failure or invalid endpoint.
+    pub async fn open(db: Db, settings: PublisherSettings) -> Result<Self> {
+        let area =
+            tokio::task::spawn_blocking(move || PublishArea::open(&settings.data_dir)).await??;
+        let shard_id = PgStorageShards
+            .list(&mut *db.pool().acquire().await?)
+            .await?
+            .into_iter()
+            .find(|s| s.kind == ShardKind::Repo && s.name == area.shard_name())
+            .context("publisher volume has no registered repository shard")?
+            .id;
+        let signer = SignClient::new(
+            settings.signer_endpoint.as_str(),
+            DEFAULT_SIGNER_TOKEN_PATH.into(),
+        )?;
+        Ok(Self::new(db, area, signer, settings.createrepo_c, shard_id))
+    }
+
+    /// Runs the outbox, bounded task runner and independent link recovery loop.
+    ///
+    /// # Errors
+    /// Returns an error if the durable consumer or wakeup subscription cannot be initialized.
+    pub async fn run(self, concurrency: NonZeroU32, shutdown: CancellationToken) -> Result<()> {
+        let bus = PgWakeupBus::connect(&self.db).await?;
+        let mut events = bus.subscribe(&[Topic::Events]).await?;
+        let consumer = EventConsumer::register(
+            self.db.pool(),
+            &format!("publisher-{}", self.shard_id),
+            Some(&[RepoFinishedV2::TYPE.to_owned()]),
+        )
+        .await?;
+        let mut options = TaskRunnerOptions::new(
+            format!("publish:{}", self.shard_id),
+            Uuid::new_v4().to_string(),
+        );
+        options.concurrency = concurrency;
+        options.lease = Duration::from_secs(120);
+        options.poll_interval = Duration::from_secs(5);
+        let runner = TaskRunner::new(PgTaskQueue::new(&self.db), options)?;
+        let maintenance = async {
+            let mut scan = time::interval(SCAN_INTERVAL);
+            scan.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            loop {
+                scan.tick().await;
+                if let Err(error) = self.sweep().await {
+                    tracing::error!(%error, "cannot scan publication volume");
+                }
+            }
+        };
+        let outbox = async {
+            loop {
+                match self.consume(&consumer).await {
+                    Ok(n) if n == BATCH.get() as usize => continue,
+                    Ok(_) => tokio::select! {
+                        Some(_) = events.recv() => {},
+                        () = time::sleep(Duration::from_secs(2)) => {},
+                    },
+                    Err(error) => {
+                        tracing::error!(%error, "could not advance publisher outbox");
+                        time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            }
+        };
+        // Dropping the runner aborts outstanding jobs. Unacknowledged claims are
+        // recovered by lease expiry and any incomplete snapshots by the next scan.
+        tokio::select! {
+            () = shutdown.cancelled() => {},
+            () = runner.run(&bus, self.clone(), shutdown.clone()) => {},
+            () = maintenance => {},
+            () = outbox => {},
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn consume(&self, consumer: &EventConsumer) -> Result<usize> {
+        let mut batch = consumer.begin(BATCH).await?;
+        let (events, conn) = batch.parts();
+        for event in events {
+            if let Some(request) = self.resolve(conn, event).await? {
+                request.enqueue(conn, self.shard_id, None).await?;
+            }
+        }
+        let count = events.len();
+        batch.commit().await?;
+        Ok(count)
+    }
+
+    async fn resolve(&self, conn: &mut PgConnection, event: &Event) -> Result<Option<Request>> {
+        // Never substitute the generation at consumption: the outbox may lag an unpublish.
+        let (prpa, expected, row_generation) = match u16::try_from(event.version)? {
+            RepoFinishedV2::VERSION => {
+                let e = RepoFinishedV2::deserialize(&event.payload)?;
+                (
+                    Prpa::new(e.project, e.repository, e.arch),
+                    Some(e.repository_id.get()),
+                    e.publication_generation.map(|g| g.get()),
+                )
+            }
+            RepoFinishedV1::VERSION => {
+                let e = RepoFinishedV1::deserialize(&event.payload)?;
+                (Prpa::new(e.project, e.repository, e.arch), None, None)
+            }
+            version => anyhow::bail!("unsupported repo.finished version {version}"),
+        };
+        let Some(target) = build::resolve_target(conn, &prpa).await? else {
+            return Ok(None);
+        };
+        if expected.is_some_and(|id| id != target.repository_id)
+            || !PgProjects
+                .get_by_name(conn, prpa.project())
+                .await?
+                .is_some_and(|p| p.repo_shard_id == self.shard_id)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Request {
+            repository_id: target.repository_id,
+            row_generation,
+        }))
+    }
+
+    async fn pending(&self, conn: &mut PgConnection, id: i64, fence: Option<i64>) -> Result<bool> {
+        let row = PgPublishedRepos.get(conn, id).await?;
+        if row
+            .as_ref()
+            .is_some_and(|r| r.state == PublishState::Unpublished && Some(r.generation) > fence)
+        {
+            return Ok(false);
+        }
+        let inputs = row.map(|r| r.inputs).unwrap_or_default();
+        round::needed(conn, id, self.shard_id, &inputs).await
+    }
+
+    pub(crate) async fn begin(&self, id: i64, fence: Option<i64>) -> Result<Option<i64>> {
+        let mut tx = self.db.pool().begin().await?;
+        // Keep the ordering lock only through Begin, never across a signing RPC.
+        advisory::xact_lock(&mut tx, "publish-order", &id.to_string()).await?;
+        let generation = if self.pending(&mut tx, id, fence).await? {
+            Some(PgPublishedRepos.begin(&mut tx, id).await?)
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok(generation)
+    }
+
+    pub(crate) async fn covered(&self, id: i64, fence: Option<i64>) -> Result<bool> {
+        let mut conn = self.db.pool().acquire().await?;
+        Ok(!self.pending(&mut conn, id, fence).await?)
+    }
+
+    /// Processes one durable request. Success means the queue may acknowledge it.
+    ///
+    /// # Errors
+    /// Returns an error on contention, failed publication or a still-uncovered input.
+    pub async fn publish(&self, id: i64, fence: Option<i64>) -> Result<()> {
+        let _session = advisory::try_session_lock(&self.db, "publish", &id.to_string())
+            .await?
+            .context("publisher busy")?;
+        reconcile::recover(&self.area, &self.db, id).await?;
+        let Some(generation) = self.begin(id, fence).await? else {
+            return Ok(());
+        };
+        if let Err(error) = round::build(
+            &self.area,
+            &self.db,
+            &self.signer,
+            id,
+            generation,
+            &self.createrepo,
+        )
+        .await
+        {
+            if !matches!(
+                error.downcast_ref::<PublishError>(),
+                Some(PublishError::StaleGeneration)
+            ) {
+                let mut tx = self.db.pool().begin().await?;
+                advisory::xact_lock(&mut tx, "publish-order", &id.to_string()).await?;
+                match PgPublishedRepos
+                    .mark_failed(&mut tx, id, generation, &error.to_string())
+                    .await
+                {
+                    Ok(_) => tx.commit().await?,
+                    Err(PublishError::StaleGeneration) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            return Err(error);
+        }
+        reconcile::recover(&self.area, &self.db, id).await?;
+        ensure!(
+            self.covered(id, fence).await?,
+            "repository advanced during publication"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn sweep(&self) -> Result<()> {
+        let area = self.area.clone();
+        for id in tokio::task::spawn_blocking(move || area.repositories()).await?? {
+            if let Err(error) = self.maintain(id).await {
+                tracing::warn!(repository_id=id, %error, "publication maintenance failed");
+            }
+        }
+        Ok(())
+    }
+
+    async fn maintain(&self, id: i64) -> Result<()> {
+        reconcile::recover(&self.area, &self.db, id).await?;
+        let mut conn = self.db.pool().acquire().await?;
+        if let Some(row) = PgPublishedRepos.get(&mut conn, id).await?
+            && row.state != PublishState::Unpublished
+            && round::needed(&mut conn, id, self.shard_id, &row.inputs).await?
+        {
+            // Limit recovery work during a prolonged outage. Unlike scan hints,
+            // outbox requests carry distinct production fences and never coalesce.
+            let key = format!("scan:{id}");
+            Request {
+                repository_id: id,
+                row_generation: Some(row.generation),
+            }
+            .enqueue(&mut conn, self.shard_id, Some(&key))
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+impl TaskHandler for Publisher {
+    async fn handle(&self, claim: &Claim<Task>) -> Result<(), TaskFailure> {
+        let request = Request::deserialize(&claim.item.payload)
+            .map_err(|e| TaskFailure::Permanent(e.to_string()))?;
+        let id = request.repository_id;
+        match claim.item.kind.as_str() {
+            "reconcile" => reconcile::recover(&self.area, &self.db, id).await,
+            "publish" => self.publish(id, request.row_generation).await,
+            _ => return Err(TaskFailure::Permanent("unknown publisher task".into())),
+        }
+        .map_err(|error| {
+            tracing::warn!(repository_id=id, %error, "retrying publication task");
+            TaskFailure::Retry(error.to_string())
+        })
+    }
+}

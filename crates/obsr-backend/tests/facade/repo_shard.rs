@@ -184,6 +184,36 @@ async fn reads_package_and_repository_binaries_with_ranges() {
 }
 
 #[tokio::test]
+async fn lists_published_files_and_revalidates_their_etags() -> anyhow::Result<()> {
+    use obsr_backend::{PublishedDownload, PublishedRepos};
+
+    let (fixture, repo) = start().await;
+    let backend = &fixture.backend;
+    let prp = fixture.prpa.prp();
+    let path = ["x86_64".parse()?, "pkg+1%23.rpm".parse()?];
+    repo.put_published(prp, &path, ARCHIVE, UNIX_EPOCH);
+    let root = backend.list(prp, &[]).await?;
+    assert!(matches!(&root[..], [dir] if dir.directory && dir.name == "x86_64"));
+    let files = backend.list(prp, &path[..1]).await?;
+    assert!(matches!(&files[..], [entry] if !entry.directory && entry.name == path[1].as_str()));
+    let PublishedDownload::File(download) = backend
+        .open(prp, &path, Some(ByteRange::Suffix(3)), None)
+        .await?
+    else {
+        anyhow::bail!("expected file")
+    };
+    assert_eq!(download.last_modified, Some(UNIX_EPOCH));
+    let etag = download.etag.clone().expect("published ETag");
+    assert_eq!(body(download).await, b"ved");
+    assert!(matches!(
+        backend.open(prp, &path, None, Some(&etag)).await?,
+        PublishedDownload::NotModified { etag: current } if current == etag
+    ));
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn switches_from_live_to_staged_then_archived_log() {
     let _guard = LIVE_LOG_TEST_LOCK.lock().await;
     let (mut fixture, repo) = start().await;

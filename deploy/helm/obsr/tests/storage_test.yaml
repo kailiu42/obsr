@@ -10,6 +10,142 @@ tests:
       - hasDocuments:
           count: 0
 
+  - it: rejects a publisher without the repository volume owner
+    set:
+      publisher.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: publisher.enabled requires repostore.enabled
+
+  - it: leaves repository storage standalone unless publication is requested
+    values: [../ci/storage-values.yaml]
+    documentSelector:
+      path: spec.template.metadata.labels["obsr.io/storage-shard"]
+      value: main
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers
+          count: 1
+
+  - it: never mounts source data in a publisher
+    values: [../ci/storage-values.yaml]
+    set:
+      publisher.enabled: true
+    documentSelector:
+      path: spec.template.metadata.labels["obsr.io/storage-shard"]
+      value: archive
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers
+          count: 1
+
+  - it: shares the entire repo claim and signer credential but not review or capability credentials
+    values: [../ci/storage-values.yaml]
+    set:
+      publisher.enabled: true
+      publisher.image.tag: publish-ci
+      repostore.capabilityKeys:
+        - {kid: dispatcher-main, existingSecret: ci-dispatcher-public-keys, publicKeyKey: public.pem}
+    documentSelector:
+      path: spec.template.metadata.labels["obsr.io/storage-shard"]
+      value: main
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: check-repostore
+      - equal:
+          path: spec.template.spec.securityContext.runAsUser
+          value: 10001
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/publisher-config"]
+          pattern: '^[0-9a-f]{64}$'
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: publisher-config
+            configMap: {name: check-publisher-main-config}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: data, mountPath: /var/lib/obsr/data}
+      - isSubset:
+          path: spec.template.spec.containers[1]
+          content:
+            name: publisher
+            image: ghcr.io/kailiu42/obsr-publisher:publish-ci
+            command: [obsr-backend]
+            args: [publisher, --config, /etc/obsr/publisher.yaml]
+            ports: [{name: publisher-admin, containerPort: 9465, protocol: TCP}]
+            livenessProbe: {httpGet: {path: /livez, port: publisher-admin}}
+            readinessProbe: {httpGet: {path: /readyz, port: publisher-admin}}
+            volumeMounts:
+              - {name: publisher-config, mountPath: /etc/obsr/publisher.yaml, subPath: publisher.yaml, readOnly: true}
+              - {name: database, mountPath: /etc/obsr/secrets/database, readOnly: true}
+              - {name: database-ca, mountPath: /etc/obsr/secrets/database-ca, readOnly: true}
+              - {name: data, mountPath: /var/lib/obsr/data}
+              - {name: publisher-tmp, mountPath: /tmp}
+              - {name: signer-client-token, mountPath: /var/run/secrets/obsr/signer, readOnly: true}
+
+  - it: uses the external signer and the mounted repo root with a distinct admin listener
+    values: [../ci/storage-values.yaml]
+    set:
+      publisher.enabled: true
+      publisher.config.publisher.max_concurrency: 2
+      publisher.config.publisher.data_dir: /wrong
+      publisher.config.probes.listen: 0.0.0.0:9464
+    documentSelector:
+      path: metadata.name
+      value: check-publisher-main-config
+    asserts:
+      - equal:
+          path: data["publisher.yaml"]
+          parse: yaml
+          innerPath: publisher
+          value:
+            data_dir: /var/lib/obsr/data
+            createrepo_c: /usr/bin/createrepo_c
+            modifyrepo_c: /usr/bin/modifyrepo_c
+            max_concurrency: 2
+            signer_endpoint: https://signer.obsr.svc:9443/
+      - equal:
+          path: data["publisher.yaml"]
+          parse: yaml
+          innerPath: probes.listen
+          value: 0.0.0.0:9465
+      - equal:
+          path: data["publisher.yaml"]
+          parse: yaml
+          innerPath: database.password_file
+          value: /etc/obsr/secrets/database/password
+
+  - it: resolves the managed signer without another ServiceAccount
+    values: [../ci/signer-values.yaml]
+    set:
+      publisher.enabled: true
+    documentSelector:
+      path: metadata.name
+      value: check-publisher-main-config
+    asserts:
+      - equal:
+          path: data["publisher.yaml"]
+          parse: yaml
+          innerPath: publisher.signer_endpoint
+          value: http://check-signer.obsr.svc:9443/
+
+  - it: keeps the worker origin independent of the download host
+    values: [../ci/signer-values.yaml]
+    set:
+      publisher.enabled: true
+      routing.routes.storage-repo: {component: repostore, kind: http, host: storage}
+    documentSelector:
+      path: metadata.name
+      value: check-repostore-main-config
+    asserts:
+      - equal:
+          path: data["repostore.yaml"]
+          parse: yaml
+          innerPath: storage.external_url
+          value: https://storage.ci.example.test/repostore/main/
+
   - it: pins one shard replica to its own claim and governing Service
     values: [../ci/storage-values.yaml]
     documentSelector:

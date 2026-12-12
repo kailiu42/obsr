@@ -1,11 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use obsr_db::build::BuildError;
 use obsr_db::build::history::{JobHistoryFilter, JobHistoryRow, job_history};
 use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, PgBuildJobs};
 use obsr_db::build::prpa_state::{PackageStatus, PgPrpaState, PrpaStateRepository};
 use obsr_db::build::scheduling::list_target_jobs;
-use obsr_db::publish::{PgPublishedRepos, PublishedRepoRepository};
 use obsr_model::types::{
     Arch, BuildOutcome, JobId, MultibuildName, PackageCode, ProjectName, Prpa, RepoName,
     RepoStateCode,
@@ -81,10 +80,11 @@ pub(super) async fn status(
         BTreeSet::new()
     };
     let mut results = Vec::with_capacity(targets.len());
-    let mut publication = HashMap::new();
-    for (prpa, target) in targets {
+    let mut targets = targets.into_iter().peekable();
+    let mut repo_start = 0;
+    while let Some((prpa, target)) = targets.next() {
         let snapshot = PgPrpaState.load(&mut tx, &target).await?;
-        let (mut code, mut details, dirty, checked_at, mut packages) = match snapshot {
+        let (code, details, dirty, checked_at, mut packages) = match snapshot {
             Some(snapshot) => (
                 snapshot.content.state,
                 snapshot.content.details,
@@ -102,17 +102,6 @@ pub(super) async fn status(
                 if !packages.contains_key(package) {
                     packages.insert(package.clone(), unknown());
                 }
-            }
-        }
-        if code == RepoStateCode::Finished && details.is_none() {
-            let published = match publication.entry(target.repository_id) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(PgPublishedRepos.get(&mut tx, target.repository_id).await?)
-                }
-            };
-            if let Some(published) = published {
-                (code, details) = overlay::publication(published);
             }
         }
         let mut jobs = if !query.lastbuild
@@ -189,6 +178,21 @@ pub(super) async fn status(
             scm_info: None,
             entries,
         });
+        // Targets follow metadata order. Apply one decision to all the finished
+        // architectures of a repository after their scheduler states are known.
+        if targets
+            .peek()
+            .is_none_or(|(_, next)| next.repository_id != target.repository_id)
+        {
+            overlay::publication(
+                &mut tx,
+                target.repository_id,
+                &mut results[repo_start..],
+                query.arch.as_ref(),
+            )
+            .await?;
+            repo_start = results.len();
+        }
     }
     tx.commit().await.map_err(BuildError::from)?;
     Ok(ResultList {

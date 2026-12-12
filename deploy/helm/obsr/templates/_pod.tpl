@@ -6,6 +6,10 @@ redis, oidc) chosen by the role. For component=migrate the runtime role is admin
 automountServiceAccountToken: false
 securityContext:
   runAsNonRoot: true
+  {{- if .publisher }}
+  runAsUser: 10001
+  runAsGroup: 10001
+  {{- end }}
   fsGroup: 10001
   seccompProfile:
     type: RuntimeDefault
@@ -19,10 +23,11 @@ securityContext:
     drop: [ALL]
 {{- end -}}
 
-{{- define "obsr.adminPort" -}}9464{{- end -}}
+{{- define "obsr.adminPort" -}}{{ ternary "9465" "9464" (eq .component "publisher") }}{{- end -}}
+{{- define "obsr.adminPortName" -}}{{ ternary "publisher-admin" "admin" (eq .component "publisher") }}{{- end -}}
 
 {{- define "obsr.adminContainerPort" -}}
-- name: admin
+- name: {{ include "obsr.adminPortName" . }}
   containerPort: {{ include "obsr.adminPort" . }}
   protocol: TCP
 {{- end -}}
@@ -31,11 +36,11 @@ securityContext:
 livenessProbe:
   httpGet:
     path: /livez
-    port: admin
+    port: {{ include "obsr.adminPortName" . }}
 readinessProbe:
   httpGet:
     path: /readyz
-    port: admin
+    port: {{ include "obsr.adminPortName" . }}
 {{- end -}}
 
 {{- define "obsr.tokenReviewDirectory" -}}/var/run/secrets/obsr/kubernetes{{- end -}}
@@ -143,6 +148,9 @@ data:
 {{- $values := get .root.Values (include "obsr.valuesKey" .) | default dict -}}
 {{- $annotations := deepCopy ($values.podAnnotations | default dict) -}}
 {{- $_ := set $annotations "checksum/config" (include "obsr.renderedConfig" . | sha256sum) -}}
+{{- with .publisher -}}
+  {{- $_ := set $annotations "checksum/publisher-config" (include "obsr.renderedConfig" . | sha256sum) -}}
+{{- end -}}
 {{- toYaml $annotations -}}
 {{- end -}}
 
@@ -186,7 +194,7 @@ key names without changing the in-container paths or the runtime mappings.
 
 {{- define "obsr.volumeMounts" -}}
 volumeMounts:
-  - name: config
+  - name: {{ default "config" .configVolume }}
     mountPath: /etc/obsr/{{ include "obsr.configFilename" . }}
     subPath: {{ include "obsr.configFilename" . }}
     readOnly: true

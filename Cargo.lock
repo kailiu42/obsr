@@ -4021,6 +4021,7 @@ dependencies = [
  "obsr-filestore",
  "obsr-model",
  "obsr-proto",
+ "obsr-publisher",
  "obsr-repostore",
  "obsr-scheduler",
  "obsr-signer",
@@ -4161,6 +4162,7 @@ dependencies = [
  "futures-util",
  "md-5 0.11.0",
  "obsr-model",
+ "proptest",
  "rustix",
  "sha2 0.11.3",
  "tempfile",
@@ -4168,6 +4170,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -4268,6 +4271,30 @@ dependencies = [
 [[package]]
 name = "obsr-publisher"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "obsr-config",
+ "obsr-db",
+ "obsr-filestore",
+ "obsr-model",
+ "obsr-storage-client",
+ "pgp 0.22.1",
+ "proptest",
+ "quint-connect",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+]
 
 [[package]]
 name = "obsr-repostore"
@@ -4287,8 +4314,10 @@ dependencies = [
  "obsr-proto",
  "obsr-solv",
  "obsr-storage-client",
+ "percent-encoding",
  "pgp 0.22.1",
  "proptest",
+ "quint-connect",
  "rpm",
  "serde",
  "serde_json",

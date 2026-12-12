@@ -6,9 +6,10 @@ use anyhow::{Context, Result, ensure};
 use super::{Plan, Workspace};
 use crate::ci_changes::ChangePlan;
 
-const IMAGE_TARGETS: [(&str, &str); 4] = [
+const IMAGE_TARGETS: [(&str, &str); 5] = [
     ("admin", "obsr-admin"),
     ("backend", "obsr-backend-server"),
+    ("publisher", "obsr-backend-server"),
     ("api", "obsr-api"),
     ("webui", "obsr-webui"),
 ];
@@ -53,9 +54,11 @@ pub(super) fn select<'a>(
     for (name, info) in &workspace.crates {
         members.insert(info.dir.strip_prefix(&workspace.root)?, name.as_str());
     }
-    let mut images = BTreeMap::new();
-    for (target, package) in IMAGE_TARGETS {
-        images.insert(target, closure(workspace, [package], false)?);
+    let mut image_deps = BTreeMap::new();
+    for (_, package) in IMAGE_TARGETS {
+        if let std::collections::btree_map::Entry::Vacant(entry) = image_deps.entry(package) {
+            entry.insert(closure(workspace, [package], false)?);
+        }
     }
     let kani = closure(workspace, plan.kani.pr.iter().map(String::as_str), true)?;
     let fuzz = closure(
@@ -88,12 +91,12 @@ pub(super) fn select<'a>(
             || path.starts_with(".sqlx/")
             || path.starts_with("deploy/container/")
             || path.starts_with(".github/actions/build-image/");
-        for (target, packages) in &images {
+        for (target, package) in IMAGE_TARGETS {
             if all_images
-                || affected(packages)
-                || (*target == "webui" && path.starts_with("webui/"))
+                || affected(&image_deps[package])
+                || (target == "webui" && path.starts_with("webui/"))
             {
-                reasons.entry(*target).or_insert(path);
+                reasons.entry(target).or_insert(path);
             }
         }
         let ci = all || path == ".github/workflows/ci.yml";
@@ -103,7 +106,7 @@ pub(super) fn select<'a>(
                 "architecture.toml" | ".github/verify-tools.env" | ".github/scripts/verify-plan.jq"
             );
         if ci
-            || affected(&images["admin"])
+            || affected(&image_deps["obsr-admin"])
             || path.starts_with("deploy/helm/")
             || path.starts_with("deploy/kind/")
             || path

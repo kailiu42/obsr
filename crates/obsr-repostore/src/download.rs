@@ -491,7 +491,7 @@ fn view_error(error: anyhow::Error) -> Response {
     view_unavailable()
 }
 
-async fn serve_unindexed(
+pub(super) async fn serve_unindexed(
     reader: ObjectReader,
     method: &Method,
     headers: &HeaderMap,
@@ -506,7 +506,11 @@ async fn serve_unindexed(
         reader.ino(),
         reader.len()
     ));
-    let mut response = serve_file(reader, method, headers, etag, None).await?;
+    let mut response = if if_none_match(headers, &etag) {
+        (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response()
+    } else {
+        serve_file(reader, method, headers, etag, None).await?
+    };
     response.headers_mut().insert(
         header::LAST_MODIFIED,
         HeaderValue::try_from(httpdate::fmt_http_date(modified)).expect("HTTP dates are ASCII"),
@@ -584,7 +588,7 @@ pub(crate) fn invalid_path(_: PathRejection) -> ApiError {
     )
 }
 
-fn not_found() -> ApiError {
+pub(super) fn not_found() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         "not_found",
@@ -592,7 +596,7 @@ fn not_found() -> ApiError {
     )
 }
 
-fn misdirected() -> ApiError {
+pub(super) fn misdirected() -> ApiError {
     ApiError::new(
         StatusCode::MISDIRECTED_REQUEST,
         "misdirected",
@@ -620,7 +624,7 @@ fn store_error(error: StoreError) -> ApiError {
     }
 }
 
-fn internal_error(error: impl Display) -> ApiError {
+pub(super) fn internal_error(error: impl Display) -> ApiError {
     tracing::error!(%error, "repository download failed");
     ApiError::new(
         StatusCode::INTERNAL_SERVER_ERROR,

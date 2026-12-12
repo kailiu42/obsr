@@ -4,3 +4,17 @@
 //! repository snapshots.
 //!
 //! RFC-0001 §§4, 11; OBSR-22.
+
+mod gc;
+mod metadata;
+mod reconcile;
+mod repo_file;
+mod requests;
+mod round;
+mod select;
+mod sign;
+
+#[cfg(feature = "testing")]
+pub mod testing;
+
+pub use requests::Publisher;

@@ -563,6 +563,16 @@ impl Fixture {
         )
     }
 
+    pub fn finished_event(&self, project: &str, publication_generation: Option<i64>) -> Value {
+        serde_json::json!({
+            "project": project,
+            "repository": REPO,
+            "arch": ARCH,
+            "repository_id": self.target(project).target.repository_id,
+            "publication_generation": publication_generation,
+        })
+    }
+
     pub async fn job_count(&self, project: &str) -> Result<i64> {
         Ok(sqlx::query_scalar(
             "SELECT count(*) FROM build_jobs WHERE repository_id = $1 AND arch = $2",

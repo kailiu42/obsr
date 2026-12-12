@@ -100,6 +100,14 @@ routing:
       host: worker
       backend:
         port: 9090
+    # Enabled with publisher. Set to null for internally served repositories.
+    download:
+      component: repostore
+      kind: http
+      host: download
+      paths: [/repositories/]
+      backend:
+        port: 8080
 
 networkPolicy:
   enabled: true
@@ -130,6 +138,7 @@ networkPolicy:
     # Scheduler and dispatcher access to storage is added when enabled.
     scheduler: {}
     srcstore: {}
+    # Gateway access defaults to true only when the download route is active.
     repostore: {}
     # Signer ingress is fixed. Supply egress rules for PostgreSQL, the API
     # server and DNS when enabling signer.
@@ -230,7 +239,11 @@ signer:
     enabled: false
     userId: ""
 publisher:
+  # Runs in each repostore Pod and shares its data volume and signer identity.
   enabled: false
+  image: {}
+  resources: {}
+  config: {}
 worker:
   enabled: false
   # Run only in an administered namespace on dedicated, selected nodes.

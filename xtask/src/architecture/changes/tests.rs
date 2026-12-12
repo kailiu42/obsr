@@ -57,7 +57,7 @@ fn fixture() -> (Workspace, Plan) {
 #[test]
 fn selects_only_affected_jobs() -> Result<()> {
     let (workspace, plan) = fixture();
-    let all = "admin backend api webui";
+    let all = "admin backend publisher api webui";
     for (path, images, jobs) in [
         ("README.md", "", ""),
         ("crates/unrelated/lib.rs", "", ""),
@@ -65,7 +65,7 @@ fn selects_only_affected_jobs() -> Result<()> {
         ("crates/model/src/lib.rs", "admin api", "helm kani fuzz"),
         ("crates/helper/src/lib.rs", "", "kani"),
         ("crates/recipe/fuzz/Cargo.toml", "", "kani fuzz"),
-        ("crates/obsr-proto/x.proto", "backend", "proto"),
+        ("crates/obsr-proto/x.proto", "backend publisher", "proto"),
         ("crates/unrelated/Cargo.toml", all, ""),
         ("deploy/container/Containerfile", all, ""),
         ("deploy/container/check.sh", all, "helm"),

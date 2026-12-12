@@ -5,7 +5,7 @@
 {{- $rootOwners := dict -}}
 {{- range $name, $route := $routing.routes -}}
 {{- $owner := get $root.Values $route.component -}}
-{{- if and $owner $owner.enabled -}}
+{{- if and $owner $owner.enabled (or (ne $name "download") (include "obsr.downloadEnabled" $root)) -}}
 {{- if and (eq $route.component "dispatcher") $root.Values.dispatcher.tls.existingSecret -}}
   {{- fail (printf "routing.routes.%s requires h2c; remove the route when enabling dispatcher.tls" $name) -}}
 {{- end -}}
@@ -31,6 +31,9 @@
   {{- $service = include "obsr.storageName" $context -}}
   {{- $port = include "obsr.storagePort" $context -}}
   {{- $prefix := include "obsr.storagePrefix" $context -}}
+  {{- if eq $name "download" -}}
+    {{- $prefix = "/repositories/" -}}
+  {{- end -}}
   {{- if and $route.paths (not (deepEqual $route.paths (list $prefix))) -}}
     {{- fail (printf "routing.routes.%s must match only its worker storage prefix %s" $name $prefix) -}}
   {{- end -}}

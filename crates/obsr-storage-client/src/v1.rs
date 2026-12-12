@@ -29,6 +29,17 @@ pub(crate) const MAX_COMMIT_RESPONSE_BYTES: usize = br#"{"status":"mismatch","mi
 /// Current `:full` index generation on a solver cache response.
 pub const OBSR_FULL_GENERATION: &str = "obsr-full-generation";
 
+/// A direct child of a directory in the current published snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedListEntry {
+    /// Basename, not a path relative to the repository root.
+    pub name: String,
+    /// Whether this child can itself be listed.
+    pub directory: bool,
+    /// File length in bytes, or zero for a directory.
+    pub size: u64,
+}
+
 /// Selects the package build metadata to read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
