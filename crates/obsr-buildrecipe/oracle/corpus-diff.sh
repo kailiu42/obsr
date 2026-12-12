@@ -72,11 +72,12 @@ mkdir -- "$run_dir"/{perl,rust}
 mkdir -p -- "$run_dir/batch"/{requests,perl,rust}
 failures=0
 timeouts=0
+usage_file=$run_dir/usage.ndjson
 compare_case() {
     local kind=$1 path=$2 id status=0
     id=$(basename -- "${path%/}")
     mkdir -p -- "$run_dir"/{perl,rust}/"$kind"
-    local stage=$run_dir/stage
+    local stage=$run_dir/stage-$id
     mkdir -p -- "$stage"
     "$oracle/run.sh" "$kind" "$path" > "$stage/perl.json" || status=$?
     if ((status == 124)); then
@@ -89,6 +90,7 @@ compare_case() {
         if [[ ! -f $path/recipe-ids.json ]]; then
             mv -- "$stage/perl.json" "$run_dir/perl/$kind/$id.json"
             mv -- "$stage/rust.json" "$run_dir/rust/$kind/$id.json"
+            rmdir -- "$stage"
             return
         fi
         # Both parsers run once per shard; results are compared per recipe.
@@ -96,7 +98,7 @@ compare_case() {
         if python3 -B "$crate/corpus/recipes" split "$path" "$stage/perl.json" "$stage/perl" &&
             python3 -B "$crate/corpus/recipes" split "$path" "$stage/rust.json" "$stage/rust" \
                 --usage "$stage/usage.ndjson"; then
-            cat -- "$stage/usage.ndjson" >> "$run_dir/usage.ndjson"
+            cat -- "$stage/usage.ndjson" >> "$usage_file"
             find "$stage/perl" -name '*.json' -exec mv -t "$run_dir/perl/$kind/" -- {} +
             find "$stage/rust" -name '*.json' -exec mv -t "$run_dir/rust/$kind/" -- {} +
             rm -rf -- "$stage"
@@ -106,6 +108,16 @@ compare_case() {
     rm -rf -- "$stage"
     failures=$((failures + 1))
     printf -- '- Runner failure: `%s/%s`\n' "$kind" "$id" >> "$report"
+}
+
+recipe_worker() {
+    local shard_kind shard_dir report=$1.log usage_file=$1.usage
+    : > "$report"
+    : > "$usage_file"
+    while IFS=$'\t' read -r shard_kind shard_dir; do
+        compare_case "$shard_kind" "$shard_dir"
+    done < "$1"
+    printf '%s %s\n' "$failures" "$timeouts" > "$1.counts"
 }
 
 spec_request() {
@@ -153,9 +165,34 @@ if [[ -n $family ]]; then
         printf '\nNo runnable corpus shards.\n' | tee -a "$report" >&2
         exit 1
     fi
-    while IFS=$'\t' read -r shard_kind shard_dir; do
-        compare_case "$shard_kind" "$shard_dir"
-    done < "$run_dir/shards.tsv"
+    # Four Debian profiles make a cold serial run exceed 90 minutes.
+    # Bound concurrency to two 1 GiB oracles and merge their logs in order.
+    if [[ $family == debian-* ]]; then
+        split -n r/2 --elide-empty-files -- "$run_dir/shards.tsv" "$run_dir/worker-"
+        workers=()
+        inputs=("$run_dir"/worker-??)
+        for input in "${inputs[@]}"; do
+            recipe_worker "$input" &
+            workers+=("$!")
+        done
+        for worker in "${workers[@]}"; do
+            if ! wait "$worker"; then
+                failures=$((failures + 1))
+            fi
+        done
+        for input in "${inputs[@]}"; do
+            [[ -f $input.counts ]] || continue
+            read -r failed expired < "$input.counts"
+            failures=$((failures + failed))
+            timeouts=$((timeouts + expired))
+            cat -- "$input.log" >> "$report"
+            cat -- "$input.usage" >> "$usage_file"
+        done
+    else
+        while IFS=$'\t' read -r shard_kind shard_dir; do
+            compare_case "$shard_kind" "$shard_dir"
+        done < "$run_dir/shards.tsv"
+    fi
     if [[ $family != versions ]]; then
         touch "$run_dir/usage.ndjson"
         for case_dir in "$oracle"/limits/recipe/*/; do
