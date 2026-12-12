@@ -12,7 +12,7 @@ use crate::perl::is_space;
 
 /// Largest recipe accepted by the Debian, PKGBUILD, and APKBUILD parsers.
 pub(super) const MAX_RECIPE_BYTES: usize = 4 << 20;
-/// Total bytes all shell-style expansions in one recipe may produce.
+/// Total work units for shell-style expansions in one recipe.
 const MAX_EXPANSION_BYTES: usize = 32 << 20;
 /// Nesting limit for recursive parameter and command expansion.
 const MAX_EXPANSION_DEPTH: usize = 64;
@@ -131,6 +131,9 @@ pub(super) fn escape_percent(input: &[u8]) -> Vec<u8> {
 
 /// Work and recursion limits for one shell-style recipe evaluation.
 ///
+/// One unit covers one byte of expansion. APKBUILD also charges variable
+/// reads and weighted glob operations against the same allowance.
+///
 /// Upstream has no such limits; inputs that exceed them would exhaust memory
 /// or time in Perl and are recorded in `known-differences.toml`.
 #[derive(Debug)]
@@ -157,13 +160,17 @@ impl Budget {
         self.max_depth
     }
 
-    /// Charges for producing `len` bytes of expanded text.
+    /// Reserves work before scanning or producing text.
     pub(super) fn charge(&mut self, len: usize) -> Result<(), RecipeError> {
         self.bytes = self
             .bytes
             .checked_sub(len)
             .ok_or(RecipeError::ResourceLimit)?;
         Ok(())
+    }
+
+    pub(super) fn charge_product(&mut self, a: usize, b: usize) -> Result<(), RecipeError> {
+        self.charge(a.saturating_mul(b))
     }
 
     /// Enters a nested expansion; pair with [`Self::leave`].

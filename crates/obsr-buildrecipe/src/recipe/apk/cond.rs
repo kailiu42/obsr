@@ -7,22 +7,29 @@ use bstr::BString;
 use crate::perl::{PerlNum, is_space};
 
 /// Evaluates `test` arguments, splitting on `&& [` and `&& test` like upstream.
-pub(super) fn do_test(mut args: Vec<BString>) -> bool {
+pub(super) fn do_test(args: Vec<BString>) -> bool {
+    let mut args = args.as_slice();
     let mut index = 1;
     while index + 1 < args.len() {
         if args[index] == "&&" && (args[index + 1] == "[" || args[index + 1] == "test") {
-            let mut first: Vec<BString> = args.drain(..index).collect();
+            let mut first = &args[..index];
             if first.last().is_some_and(|last| last == "]") {
-                first.pop();
+                first = &first[..first.len() - 1];
             }
-            if !do_test(first) {
+            // This was the first separator, so the prefix cannot contain another.
+            if !eval_clause(first) {
                 return false;
             }
-            args.drain(..2);
-            index = 0;
+            args = &args[index + 2..];
+            index = 1;
+        } else {
+            index += 1;
         }
-        index += 1;
     }
+    eval_clause(args)
+}
+
+fn eval_clause(args: &[BString]) -> bool {
     let arg = |index: usize| args.get(index).map(|arg| arg.as_slice());
     let binary = |op: &[u8]| args.len() > 2 && arg(1) == Some(op);
     let compare = || numeric(&args[0]).compare(numeric(&args[2]));
@@ -169,10 +176,69 @@ pub(super) fn numeric(value: &[u8]) -> Number {
 
 #[cfg(test)]
 mod tests {
+    use proptest::{prelude::*, sample::select};
+
     use super::*;
 
     fn test(args: &[&str]) -> bool {
         do_test(args.iter().map(|&arg| BString::from(arg)).collect())
+    }
+
+    // Keep the original splitter as an oracle for delimiter and bracket handling.
+    fn do_test_drain(mut args: Vec<BString>) -> bool {
+        let mut index = 1;
+        while index + 1 < args.len() {
+            if args[index] == "&&" && (args[index + 1] == "[" || args[index + 1] == "test") {
+                let mut first: Vec<BString> = args.drain(..index).collect();
+                if first.last().is_some_and(|last| last == "]") {
+                    first.pop();
+                }
+                if !do_test_drain(first) {
+                    return false;
+                }
+                args.drain(..2);
+                index = 0;
+            }
+            index += 1;
+        }
+        eval_clause(&args)
+    }
+
+    // True prefixes let evaluation reach the later separators and tail.
+    const TRUE_PREFIXES: &[&[&str]] = &[
+        &["a"],
+        &["&&"],
+        &["a", "]"],
+        &["]", "]"],
+        &["-z", ""],
+        &["1", "-lt", "2"],
+        &["a", "=", "a", "]"],
+    ];
+
+    proptest! {
+        #[test]
+        fn conjunctions_match_drain_oracle(
+            prefixes in prop::collection::vec(
+                (select(TRUE_PREFIXES), select(&["[", "test"][..])),
+                0..16,
+            ),
+            tail in prop_oneof![
+                1 => Just(vec!["a"]),
+                1 => Just(vec!["a", "]"]),
+                3 => prop::collection::vec(
+                    select(&["", "a", "&&", "[", "test", "]", "-z", "-n", "=", "-lt"][..]),
+                    0..16,
+                ),
+            ],
+        ) {
+            let mut args = Vec::new();
+            for (clause, command) in prefixes {
+                args.extend(clause.iter().copied().map(BString::from));
+                args.extend(["&&", command].map(BString::from));
+            }
+            args.extend(tail.into_iter().map(BString::from));
+            prop_assert_eq!(do_test(args.clone()), do_test_drain(args));
+        }
     }
 
     #[test]

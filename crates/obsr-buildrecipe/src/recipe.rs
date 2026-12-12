@@ -407,7 +407,7 @@ fn serialize_tags<S: Serializer>(
 pub struct RecipeUsage {
     /// Bytes in the original recipe, even if rejected before parsing.
     pub input_bytes: usize,
-    /// Bytes charged against the shell evaluation budget.
+    /// Shell work units: expansion bytes plus APKBUILD reads and weighted glob work.
     pub expansion_bytes: usize,
     /// Highest nesting depth entered during shell expansion.
     pub max_depth: usize,

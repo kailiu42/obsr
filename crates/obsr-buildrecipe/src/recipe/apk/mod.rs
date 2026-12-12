@@ -57,6 +57,8 @@ const MAX_LOOP_ITERATIONS: u32 = 100;
 const MAX_CACHED_GLOBS: usize = 256;
 /// Maximum regex compilations, including recompilation after cache eviction.
 const MAX_GLOB_COMPILATIONS: usize = 512;
+/// Compiling a pattern byte took about 2 µs versus 4 ns per expanded byte.
+const GLOB_COMPILE_WEIGHT: usize = 512;
 /// Lines read or replayed during one parse, including empty and quoted lines.
 const MAX_LINES: usize = 256 * 1024;
 /// Compiled size limit for one glob pattern.
@@ -67,8 +69,7 @@ const MAX_GLOB_REGEX_BYTES: usize = 1 << 20;
 struct Shell {
     vars: HashMap<BString, BString>,
     budget: Budget,
-    globs: HashMap<String, Regex>,
-    glob_compilations_left: usize,
+    globs: GlobCache,
 }
 
 impl Shell {
@@ -80,8 +81,7 @@ impl Shell {
         Self {
             vars,
             budget: Budget::new(),
-            globs: HashMap::new(),
-            glob_compilations_left: MAX_GLOB_COMPILATIONS,
+            globs: GlobCache::default(),
         }
     }
 
@@ -91,34 +91,45 @@ impl Shell {
             None => self.vars.remove(name),
         };
     }
+}
 
-    /// Compiles `prefix (?:glob) suffix`, failing where Perl's regex compiler dies.
-    fn glob(
+#[derive(Debug, Default)]
+struct GlobCache {
+    patterns: HashMap<String, Regex>,
+    compilations: usize,
+}
+
+impl GlobCache {
+    /// Reserves one search, even on cache hits, and compiles on a miss.
+    fn get(
         &mut self,
+        budget: &mut Budget,
         glob: &[u8],
         lazy: bool,
         prefix: &str,
         suffix: &str,
+        haystack_len: usize,
     ) -> Result<Regex, RecipeError> {
         let pattern = format!("{prefix}(?:{}){suffix}", glob::translate(glob, lazy)?);
-        if let Some(re) = self.globs.get(&pattern) {
+        budget.charge_product(pattern.len(), haystack_len.max(1))?;
+        if let Some(re) = self.patterns.get(&pattern) {
             return Ok(re.clone());
         }
-        self.glob_compilations_left = self
-            .glob_compilations_left
-            .checked_sub(1)
-            .ok_or(RecipeError::ResourceLimit)?;
-        self.budget.charge(pattern.len())?;
+        if self.compilations >= MAX_GLOB_COMPILATIONS {
+            return Err(RecipeError::ResourceLimit);
+        }
+        budget.charge_product(pattern.len(), GLOB_COMPILE_WEIGHT)?;
+        self.compilations += 1;
         let re = RegexBuilder::new(&pattern)
             .unicode(false)
             .size_limit(MAX_GLOB_REGEX_BYTES)
             .dfa_size_limit(MAX_GLOB_REGEX_BYTES)
             .build()
             .map_err(|_| RecipeError::ResourceLimit)?;
-        if self.globs.len() >= MAX_CACHED_GLOBS {
-            self.globs.clear();
+        if self.patterns.len() >= MAX_CACHED_GLOBS {
+            self.patterns.clear();
         }
-        self.globs.insert(pattern, re.clone());
+        self.patterns.insert(pattern, re.clone());
         Ok(re)
     }
 }
@@ -292,7 +303,7 @@ pub fn parse_measured(
             expansion_bytes: shell.budget.bytes_used(),
             max_depth: shell.budget.max_depth(),
             line_visits: MAX_LINES - reader.lines_left,
-            glob_compilations: MAX_GLOB_COMPILATIONS - shell.glob_compilations_left,
+            glob_compilations: shell.globs.compilations,
         },
     )
 }
@@ -344,7 +355,14 @@ fn parse_preamble(shell: &mut Shell, reader: &mut Reader<'_>) -> Result<RecipeIn
                 let mut matched = false;
                 for pattern in patterns.into_iter().filter(|p| !p.is_empty()) {
                     // Every pattern is compiled, so an invalid one dies even after a match.
-                    let re = shell.glob(pattern, false, r"\A", r"\n?\z")?;
+                    let re = shell.globs.get(
+                        &mut shell.budget,
+                        pattern,
+                        false,
+                        r"\A",
+                        r"\n?\z",
+                        word.len(),
+                    )?;
                     matched |= re.is_match(word);
                 }
                 if !matched {

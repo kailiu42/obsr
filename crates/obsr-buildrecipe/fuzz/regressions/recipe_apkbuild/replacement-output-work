@@ -1,0 +1,3 @@
+x=$(printf %065536d 1)
+replacement=$(printf %0600d 1)
+pkgver=${x//?/$replacement}
