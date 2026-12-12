@@ -2,7 +2,7 @@ use std::process::Command;
 
 #[test]
 fn unfinished_backend_roles_parse_and_fail_closed() -> std::io::Result<()> {
-    for role in ["scheduler", "dispatcher", "signer", "publisher"] {
+    for role in ["scheduler", "signer", "publisher"] {
         let output = Command::new(env!("CARGO_BIN_EXE_obsr-backend"))
             .arg(role)
             .output()?;
@@ -17,10 +17,10 @@ fn unfinished_backend_roles_parse_and_fail_closed() -> std::io::Result<()> {
 }
 
 #[test]
-fn storage_roles_reject_a_missing_explicit_config() -> std::io::Result<()> {
+fn implemented_roles_reject_a_missing_explicit_config() -> std::io::Result<()> {
     let dir = tempfile::tempdir()?;
     let config = dir.path().join("missing.yaml");
-    for role in ["srcstore", "repostore"] {
+    for role in ["dispatcher", "srcstore", "repostore"] {
         let output = Command::new(env!("CARGO_BIN_EXE_obsr-backend"))
             .args([role, "--config"])
             .arg(&config)

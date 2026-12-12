@@ -17,7 +17,8 @@ axum.workspace = true
 clap.workspace = true
 metrics.workspace = true
 obsr-config.workspace = true
-obsr-db.workspace = true
+obsr-db = { workspace = true, features = ["redis"] }
+obsr-dispatcher.workspace = true
 obsr-filestore.workspace = true
 obsr-proto.workspace = true
 obsr-repostore.workspace = true
