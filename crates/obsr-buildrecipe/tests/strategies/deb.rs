@@ -15,6 +15,38 @@ const DEPENDENCY_FIELDS: [&str; 4] = [
 
 const PROFILES: [&str; 3] = ["stage1", "nocheck", "cross"];
 
+const PGP_HEADER: &[u8] = b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n";
+const PGP_TRAILER: &[u8] =
+    b"\n-----BEGIN PGP SIGNATURE-----\n\ndGVzdA==\n-----END PGP SIGNATURE-----\n";
+const SECOND_PARAGRAPH: &[u8] = b"\nPackage: binary-package\nSource: ignored\nVersion: 98-3\nBuild-Depends: ignored-dependency\n";
+
+/// Wraps a source paragraph in the cleartext PGP envelope found in `.dsc` files.
+pub fn signed(source: &[u8]) -> Vec<u8> {
+    let mut text = Vec::with_capacity(PGP_HEADER.len() + source.len() + PGP_TRAILER.len());
+    text.extend_from_slice(PGP_HEADER);
+    text.extend_from_slice(source);
+    text.extend_from_slice(PGP_TRAILER);
+    text
+}
+
+/// Appends a binary stanza which must not affect the parsed source fields.
+pub fn control(mut source: Vec<u8>) -> Vec<u8> {
+    source.extend_from_slice(SECOND_PARAGRAPH);
+    source
+}
+
+pub fn profile_config(profiles: &[&str]) -> Vec<u8> {
+    format!(
+        "Macros:\n%deb_build_profiles {}\n:Macros\n",
+        profiles.join(" ")
+    )
+    .into_bytes()
+}
+
+pub fn target_os_config(os: &str) -> Vec<u8> {
+    format!("Macros:\n%_target_os {os}\n:Macros\n").into_bytes()
+}
+
 /// Debian names and the corresponding OBS aliases, including a passthrough name.
 const ARCH_ALIASES: &[(&str, &[&str])] = &[
     ("amd64", &["x86_64"]),
@@ -257,6 +289,15 @@ pub struct Architecture {
     pub os: &'static str,
     pub value: String,
     pub expected: Option<Vec<&'static str>>,
+}
+
+impl Architecture {
+    pub fn render(&self, version: &str) -> String {
+        format!(
+            "Source: deb-model\nArchitecture: {}\nVersion: {version}\n",
+            self.value,
+        )
+    }
 }
 
 pub fn architecture() -> impl Strategy<Value = Architecture> {

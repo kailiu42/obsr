@@ -7,10 +7,6 @@ use proptest::prelude::*;
 use crate::strategies::{deb as model, scaled_config};
 
 const ARCH: &[u8] = b"x86_64";
-const PGP_HEADER: &str = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n";
-const PGP_TRAILER: &str =
-    "\n-----BEGIN PGP SIGNATURE-----\n\ndGVzdA==\n-----END PGP SIGNATURE-----\n";
-const SECOND_PARAGRAPH: &str = "\nPackage: binary-package\nSource: ignored\nVersion: 98-3\nBuild-Depends: ignored-dependency\n";
 
 proptest! {
     #![proptest_config(scaled_config(2))]
@@ -33,19 +29,18 @@ proptest! {
         folds in model::folds(),
         profiles in model::profiles(),
     ) {
-        let config = format!("Macros:\n%deb_build_profiles {}\n:Macros\n", profiles.join(" "));
-        let config = read_config(ARCH, config.as_bytes());
+        let config = read_config(ARCH, &model::profile_config(&profiles));
         let plain = fields.render(&[]);
         let folded = fields.render(&folds);
-        let signed = format!("{PGP_HEADER}{folded}{PGP_TRAILER}");
-        let control = format!("{folded}{SECOND_PARAGRAPH}");
+        let signed = model::signed(folded.as_bytes());
+        let control = model::control(folded.as_bytes().to_vec());
 
         let expected: Vec<_> = fields.expected(&profiles).into_iter().map(BString::from).collect();
         let parsed = deb::parse(&config, plain.as_bytes())?;
         prop_assert_eq!(&parsed.deps, &expected, "input: {:?}", plain);
-        for text in [&folded, &signed, &control] {
-            let actual = deb::parse(&config, text.as_bytes())?;
-            prop_assert_eq!(&actual, &parsed, "input: {:?}", text);
+        for text in [folded.as_bytes(), &signed, &control] {
+            let actual = deb::parse(&config, text)?;
+            prop_assert_eq!(&actual, &parsed, "input: {:?}", String::from_utf8_lossy(text));
         }
     }
 }
@@ -57,18 +52,14 @@ proptest! {
         arch in model::architecture(),
         (version, upstream) in model::version(),
     ) {
-        let config = format!("Macros:\n%_target_os {}\n:Macros\n", arch.os);
-        let config = read_config(ARCH, config.as_bytes());
-        let text = format!(
-            "Source: deb-model\nArchitecture: {}\nVersion: {version}\n{SECOND_PARAGRAPH}",
-            arch.value,
-        );
-        let parsed = deb::parse(&config, text.as_bytes())?;
+        let config = read_config(ARCH, &model::target_os_config(arch.os));
+        let text = model::control(arch.render(&version).into_bytes());
+        let parsed = deb::parse(&config, &text)?;
         let expected = arch
             .expected
             .map(|aliases| aliases.into_iter().map(BString::from).collect::<Vec<_>>());
-        prop_assert_eq!(parsed.exclarch, expected, "input: {:?}", text);
-        prop_assert_eq!(parsed.version, Some(BString::from(upstream)), "input: {:?}", text);
+        prop_assert_eq!(parsed.exclarch, expected, "input: {:?}", String::from_utf8_lossy(&text));
+        prop_assert_eq!(parsed.version, Some(BString::from(upstream)), "input: {:?}", String::from_utf8_lossy(&text));
         prop_assert!(parsed.subpacks.is_empty());
     }
 

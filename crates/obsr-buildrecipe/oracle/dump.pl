@@ -438,6 +438,12 @@ sub rich_dep {
 
 sub evaluate {
   my ($kind, $case, $batch) = @_;
+  if ($kind eq 'spec') {
+    my ($prepared, $configs) = prepare_spec($case);
+    my $response = fork_spec($prepared, $configs);
+    die "$response->{error}\n" if exists $response->{error};
+    return $response->{result};
+  }
   my $input = defined($case->{input}) ? decode_base64($case->{input}) : undef;
   my @layers = map { decode_base64($_) } @{$case->{configs} || []};
   my $recipe_paths = $kind eq 'recipe' ? $case->{recipe_paths} : undef;
@@ -510,7 +516,7 @@ if ($kind eq '--batch') {
   open(STDOUT, '>&', \*STDERR) or die "redirect stdout: $!";
   $protocol->autoflush(1);
   $SIG{TERM} = sub { exit 143 };
-  print $protocol $json->encode({ready => 1, protocol => 1}), "\n";
+  print $protocol $json->encode({ready => 1, protocol => 2}), "\n";
   while (my $line = <STDIN>) {
     my $request = eval { $json->decode($line) };
     my $answer;
@@ -555,11 +561,4 @@ if ($kind eq '--spec-batch') {
 }
 
 my $case = $json->decode(do { local $/; <STDIN> });
-if ($kind eq 'spec') {
-  my ($prepared, $configs) = prepare_spec($case);
-  my $response = fork_spec($prepared, $configs);
-  die "$response->{error}\n" if exists $response->{error};
-  print $json->encode($response->{result}), "\n";
-  exit;
-}
 print $json->encode(evaluate($kind, $case)), "\n";

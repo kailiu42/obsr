@@ -20,7 +20,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::Parser;
 
-use common::Kind;
+use gen_diff::generate::Target;
 use gen_diff::inject::Injection;
 use gen_diff::oracle::{InProcessOracle, Oracle, ProcessOracle};
 use gen_diff::{Options, generate};
@@ -33,11 +33,11 @@ struct Args {
     /// Run seed; random and printed if omitted.
     #[arg(long)]
     seed: Option<u64>,
-    /// Inputs per kind.
+    /// Inputs per target.
     #[arg(long, default_value_t = 2000)]
     cases: u64,
-    #[arg(long, value_enum, value_delimiter = ',', default_values_t = generate::KINDS)]
-    kinds: Vec<Kind>,
+    #[arg(long, value_enum, value_delimiter = ',', default_values_t = generate::TARGETS)]
+    kinds: Vec<Target>,
     /// Seconds for generation and comparison; shrinking comes after.
     #[arg(long, default_value_t = 900)]
     time_budget: u64,
@@ -57,24 +57,20 @@ struct Args {
     /// Perturb the Rust output to check that a difference is found.
     #[arg(long, value_enum)]
     inject_difference: Option<Injection>,
-    /// Regenerate and minimize one input, as KIND:INDEX.
-    #[arg(long, value_parser = parse_replay)]
-    replay: Option<(Kind, u64)>,
+    /// Regenerate and minimize one input, as TARGET:INDEX.
+    #[arg(long, value_parser = parse_replay, conflicts_with = "kinds")]
+    replay: Option<(Target, u64)>,
     /// Per-case oracle timeout in seconds.
     #[arg(long, default_value_t = 30)]
     oracle_timeout: u64,
 }
 
-fn parse_replay(text: &str) -> Result<(Kind, u64)> {
+fn parse_replay(text: &str) -> Result<(Target, u64)> {
     let (kind, index) = text
         .split_once(':')
-        .ok_or_else(|| anyhow!("expected KIND:INDEX"))?;
-    let kind = <Kind as clap::ValueEnum>::from_str(kind, false).map_err(|error| anyhow!(error))?;
-    ensure!(
-        generate::KINDS.contains(&kind),
-        "no generator for {} cases",
-        kind.name()
-    );
+        .ok_or_else(|| anyhow!("expected TARGET:INDEX"))?;
+    let kind =
+        <Target as clap::ValueEnum>::from_str(kind, false).map_err(|error| anyhow!(error))?;
     Ok((kind, index.parse()?))
 }
 
@@ -97,6 +93,16 @@ fn run() -> Result<u8> {
             .known_differences
             .unwrap_or_else(|| Path::new(CRATE).join("known-differences.toml")),
     )?;
+    for rule in &registry.generated {
+        ensure!(
+            generate::TARGETS
+                .iter()
+                .any(|target| target.name() == rule.kind),
+            "{}: unknown generated target {}",
+            rule.id,
+            rule.kind
+        );
+    }
     std::fs::create_dir_all(&args.out)?;
     let log_path = args.out.join("oracle-stderr.log");
     let log = Arc::new(Mutex::new(

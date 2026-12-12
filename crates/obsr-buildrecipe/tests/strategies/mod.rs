@@ -8,6 +8,8 @@
     reason = "each test target uses a different subset of the strategies"
 )]
 
+pub mod apk;
+pub mod arch;
 pub mod deb;
 pub mod expand;
 pub mod expr;

@@ -50,12 +50,14 @@ pub(crate) enum Kind {
 
 impl Kind {
     /// The kinds supported by the generic oracle batch protocol.
-    pub(crate) const BATCH: [Self; 5] = [
+    pub(crate) const BATCH: [Self; 7] = [
         Self::Prjconf,
         Self::Macros,
         Self::Expand,
         Self::Version,
         Self::Rich,
+        Self::Spec,
+        Self::Recipe,
     ];
 
     /// The directory and oracle name of this kind.
@@ -100,6 +102,22 @@ pub(crate) struct Case {
     /// A version case uses binary types when loaded from `input.versions`.
     #[serde(skip)]
     pub(crate) binary_versions: bool,
+    /// The case-relative filename used to select a recipe parser.
+    #[serde(skip)]
+    pub(crate) recipe_path: Option<String>,
+    #[serde(skip)]
+    pub(crate) spec: Option<SpecRequest>,
+}
+
+/// Spec metadata after include files have been read from the case directory.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SpecRequest {
+    /// An empty list selects the default profile.
+    pub(crate) profiles: Vec<String>,
+    pub(crate) recipe_name: Option<String>,
+    pub(crate) obspackage: Option<String>,
+    pub(crate) buildflavor: Option<String>,
+    pub(crate) includes: BTreeMap<String, BString>,
 }
 
 /// A case manifest with its main input and its config layers, in order.
@@ -110,13 +128,13 @@ pub(crate) struct LoadedCase {
     pub(crate) layers: Vec<Vec<u8>>,
 }
 
-/// Reads a generic batch case and the files its manifest names.
+/// Reads one batch request; recipe manifests with multiple inputs use `dump`.
 pub(crate) fn load(kind: Kind, path: &Path) -> Result<LoadedCase> {
-    ensure!(
-        Kind::BATCH.contains(&kind),
-        "{} uses a separate case format",
-        kind.name()
-    );
+    match kind {
+        Kind::Spec => return load_spec_manifest(path),
+        Kind::Recipe => return load_recipe_manifest(path, read_manifest(path)?),
+        _ => {}
+    }
     let mut case: Case = read_manifest(path)?;
     case.binary_versions =
         kind == Kind::Version && path.join(BINARY_VERSIONS_INPUT).try_exists()?;
@@ -148,23 +166,33 @@ pub(crate) fn dump(kind: Kind, path: &Path) -> Result<Value> {
     .with_context(|| path.display().to_string())
 }
 
-/// Computes the canonical output of a generic batch case without file I/O.
+/// Computes the canonical batch output without file I/O.
 pub(crate) fn evaluate(kind: Kind, case: &Case, input: &[u8], layers: &[Vec<u8>]) -> Result<Value> {
+    if kind == Kind::Spec {
+        return match evaluate_spec(case, input, layers) {
+            Err(error) if error.is::<SpecError>() => Ok(json!({"error": error.to_string()})),
+            result => result,
+        };
+    }
     ensure!(!case.arches.is_empty(), "no arches");
-    let mut parts: Vec<_> = layers.iter().map(Vec::as_slice).collect();
     let combined;
-    let input = if matches!(kind, Kind::Prjconf) && !layers.is_empty() {
-        parts.push(input);
-        combined = combine_configs(&parts);
-        combined.as_slice()
-    } else {
-        input
+    let config_input = match kind {
+        Kind::Prjconf if layers.is_empty() => input,
+        Kind::Prjconf | Kind::Expand | Kind::Recipe => {
+            let mut parts: Vec<_> = layers.iter().map(Vec::as_slice).collect();
+            if kind == Kind::Prjconf {
+                parts.push(input);
+            }
+            combined = combine_configs(&parts);
+            combined.as_slice()
+        }
+        _ => b"",
     };
-    let mut arches = serde_json::Map::new();
+    let mut arches = Map::new();
     for arch in &case.arches {
         let value = match kind {
             Kind::Prjconf => {
-                let config = read_config(arch.as_bytes(), input);
+                let config = read_config(arch.as_bytes(), config_input);
                 let mut value = json!({"config": config});
                 if case.probe_macros {
                     let table = MacroTable::from_definitions(&config.macros);
@@ -195,8 +223,7 @@ pub(crate) fn evaluate(kind: Kind, case: &Case, input: &[u8], layers: &[Vec<u8>]
                 json!({"lines": lines.collect::<Vec<_>>()})
             }
             Kind::Expand => {
-                let config_input = combine_configs(&parts);
-                let config = read_config(arch.as_bytes(), &config_input);
+                let config = read_config(arch.as_bytes(), config_input);
                 let repo = MemRepo::parse(
                     input,
                     IntrepoOptions {
@@ -264,9 +291,12 @@ pub(crate) fn evaluate(kind: Kind, case: &Case, input: &[u8], layers: &[Vec<u8>]
                 });
                 json!({"deps": deps.collect::<Vec<_>>()})
             }
-            Kind::Spec | Kind::Recipe => {
-                anyhow::bail!("{} uses a separate case format", kind.name());
+            Kind::Recipe => {
+                let name = case.recipe_path.as_deref().context("missing recipe path")?;
+                let config = read_config(arch.as_bytes(), config_input);
+                recipe_outcome(&config, name, input)?
             }
+            Kind::Spec => unreachable!("spec evaluates all architectures together"),
         };
         ensure!(
             arches.insert(arch.clone(), value).is_none(),
@@ -297,15 +327,40 @@ struct RecipeManifest {
     recipes: Vec<String>,
 }
 
+fn load_recipe_manifest(path: &Path, manifest: RecipeManifest) -> Result<LoadedCase> {
+    ensure!(
+        manifest.recipes.is_empty(),
+        "a batch request needs a single recipe input"
+    );
+    let name = manifest
+        .input
+        .context("recipe cases need either input or recipes")?;
+    let input = read(path, &name)?;
+    let layers = read_layers(path, &manifest.configs)?;
+    Ok(LoadedCase {
+        case: Case {
+            arches: manifest.arches,
+            configs: manifest.configs,
+            recipe_path: Some(name),
+            ..Case::default()
+        },
+        input,
+        layers,
+    })
+}
+
 fn dump_recipe_manifest(path: &Path) -> Result<Value> {
     let case: RecipeManifest = read_manifest(path)?;
+    if case.recipes.is_empty() {
+        let loaded = load_recipe_manifest(path, case)?;
+        return evaluate(Kind::Recipe, &loaded.case, &loaded.input, &loaded.layers);
+    }
     ensure!(!case.arches.is_empty(), "no arches");
-    let batch = !case.recipes.is_empty();
-    let names = match (&case.input, batch) {
-        (Some(input), false) => std::slice::from_ref(input),
-        (None, true) => case.recipes.as_slice(),
-        _ => anyhow::bail!("recipe cases need either input or recipes"),
-    };
+    ensure!(
+        case.input.is_none(),
+        "recipe cases need either input or recipes"
+    );
+    let names = &case.recipes;
     let inputs = names
         .iter()
         .map(|name| read(path, name))
@@ -319,12 +374,9 @@ fn dump_recipe_manifest(path: &Path) -> Result<Value> {
         let outcomes = names
             .iter()
             .zip(&inputs)
-            .map(|(name, input)| recipe_outcome(&config, name, input));
-        let value = if batch {
-            json!({"recipes": outcomes.collect::<Result<Vec<_>>>()?})
-        } else {
-            recipe_outcome(&config, &names[0], &inputs[0])?
-        };
+            .map(|(name, input)| recipe_outcome(&config, name, input))
+            .collect::<Result<Vec<_>>>()?;
+        let value = json!({"recipes": outcomes});
         ensure!(
             arches.insert(arch.clone(), value).is_none(),
             "duplicate arch {arch}"
@@ -456,6 +508,22 @@ enum SpecProfile {
 }
 
 impl SpecProfile {
+    const ALL: [Self; 6] = [
+        Self::Default,
+        Self::Backend,
+        Self::Full,
+        Self::Description,
+        Self::Conflicts,
+        Self::UnfilteredPrereqs,
+    ];
+
+    fn from_name(name: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|profile| profile.name() == name)
+            .with_context(|| format!("unknown spec profile {name:?}"))
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Default => "default",
@@ -511,8 +579,17 @@ impl SpecConfigs {
     }
 }
 
-fn dump_spec_manifest(path: &Path) -> Result<Value> {
+fn load_spec_manifest(path: &Path) -> Result<LoadedCase> {
     let case: SpecManifest = read_manifest(path)?;
+    let profiles = if let Some(profiles) = case.profiles {
+        ensure!(!profiles.is_empty(), "invalid spec case request");
+        profiles
+            .into_iter()
+            .map(|profile| profile.name().to_owned())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let input = read(
         path,
         case.input.as_deref().unwrap_or(Kind::Spec.input_name()),
@@ -523,18 +600,55 @@ fn dump_spec_manifest(path: &Path) -> Result<Value> {
         ensure!(package_filename(&name), "invalid include filename {name:?}");
         includes.insert(name, read(path, &file)?.into());
     }
+    Ok(LoadedCase {
+        case: Case {
+            arches: case.arches,
+            configs: case.configs,
+            spec: Some(SpecRequest {
+                profiles,
+                includes,
+                recipe_name: case.recipe_name,
+                obspackage: case.obspackage,
+                buildflavor: case.buildflavor,
+            }),
+            ..Case::default()
+        },
+        input,
+        layers,
+    })
+}
+
+fn dump_spec_manifest(path: &Path) -> Result<Value> {
+    let loaded = load_spec_manifest(path)?;
+    evaluate_spec(&loaded.case, &loaded.input, &loaded.layers)
+}
+
+fn evaluate_spec(case: &Case, input: &[u8], layers: &[Vec<u8>]) -> Result<Value> {
+    let default = SpecRequest::default();
+    let spec = case.spec.as_ref().unwrap_or(&default);
+    let parsed_profiles;
+    let profiles = if spec.profiles.is_empty() {
+        &[SpecProfile::Default]
+    } else {
+        parsed_profiles = spec
+            .profiles
+            .iter()
+            .map(|profile| SpecProfile::from_name(profile))
+            .collect::<Result<Vec<_>>>()?;
+        parsed_profiles.as_slice()
+    };
     dump_spec(
         SpecInput {
-            input: &input,
+            input,
             arches: &case.arches,
-            profiles: case.profiles.as_deref().unwrap_or(&[SpecProfile::Default]),
-            includes: &includes,
+            profiles,
+            includes: &spec.includes,
             include_sizes: None,
-            recipe_name: case.recipe_name.as_deref(),
-            obspackage: case.obspackage.as_deref(),
-            buildflavor: case.buildflavor.as_deref(),
+            recipe_name: spec.recipe_name.as_deref(),
+            obspackage: spec.obspackage.as_deref(),
+            buildflavor: spec.buildflavor.as_deref(),
         },
-        &mut SpecConfigs::new(&layers),
+        &mut SpecConfigs::new(layers),
         None,
     )
 }

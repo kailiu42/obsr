@@ -8,14 +8,15 @@ mod oracle_diff;
 mod strategies;
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Result;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use common::Kind;
+use gen_diff::generate::{self, TARGETS, Target};
 use gen_diff::inject::Injection;
-use gen_diff::oracle::{InProcessOracle, Oracle};
-use gen_diff::{Options, Summary, generate};
+use gen_diff::oracle::{InProcessOracle, Oracle, Record};
+use gen_diff::{Options, Summary};
 use oracle_diff::{Field, Registry};
 
 const SEED: u64 = 0x0b5_2026;
@@ -38,36 +39,53 @@ fn in_process_oracle_agrees() -> Result<()> {
     };
     let summary = run(&options)?;
     assert_eq!(summary.exit_code(), 0, "{summary:#?}");
-    assert_eq!(summary.kinds.len(), generate::KINDS.len());
-    for kind in &summary.kinds {
-        assert_eq!((kind.completed, kind.same), (300, 300), "{}", kind.kind);
+    assert_eq!(summary.kinds.len(), TARGETS.len());
+    for (counts, target) in summary.kinds.iter().zip(TARGETS) {
+        assert_eq!(counts.kind, target);
+        assert_eq!(
+            (counts.completed, counts.same),
+            (300, 300),
+            "{}",
+            target.name()
+        );
     }
     Ok(())
 }
 
 #[test]
 fn generation_is_reproducible() -> Result<()> {
-    for kind in generate::KINDS {
+    for target in TARGETS {
+        let request = |seed, index| -> Result<Value> {
+            let generated = generate::tree(target, seed, index)?.current();
+            // Compare the entire request without letting its record id distinguish inputs.
+            Ok(serde_json::to_value(Record::new(
+                0,
+                target.kind(),
+                &generated.case,
+                &generated.input,
+                &generated.layers,
+            ))?)
+        };
         for index in [0, 7, 1999] {
-            let first = generate::tree(kind, SEED, index)?.current();
-            let again = generate::tree(kind, SEED, index)?.current();
-            assert_eq!((&first.input, &first.layers), (&again.input, &again.layers));
+            assert_eq!(
+                request(SEED, index)?,
+                request(SEED, index)?,
+                "{target:?}:{index}"
+            );
         }
-        let other = generate::tree(kind, SEED + 1, 7)?.current();
-        let first = generate::tree(kind, SEED, 7)?.current();
-        let distinct = generate::tree(kind, SEED, 8)?.current();
+        let first = request(SEED, 7)?;
         assert!(
-            other.input != first.input || distinct.input != first.input,
-            "{kind:?} ignores the seed and the index"
+            request(SEED + 1, 7)? != first || request(SEED, 8)? != first,
+            "{target:?} ignores the seed and the index"
         );
     }
     Ok(())
 }
 
-fn injected(kind: Kind, injection: Injection) -> Result<(Options, Summary)> {
+fn injected(target: Target, injection: Injection) -> Result<(Options, Summary)> {
     let options = Options {
         cases: 300,
-        kinds: vec![kind],
+        kinds: vec![target],
         injection: Some(injection),
         ..Options::new(SEED)
     };
@@ -77,7 +95,7 @@ fn injected(kind: Kind, injection: Injection) -> Result<(Options, Summary)> {
 
 #[test]
 fn injected_rpm_tilde_is_minimized() -> Result<()> {
-    let (options, summary) = injected(Kind::Version, Injection::RpmTilde)?;
+    let (options, summary) = injected(Target::Version, Injection::RpmTilde)?;
     assert_eq!(summary.exit_code(), 1);
     let [group] = summary.groups.as_slice() else {
         panic!("expected one group: {summary:#?}");
@@ -97,7 +115,7 @@ fn injected_rpm_tilde_is_minimized() -> Result<()> {
     let index = group.original.index;
     let replay = gen_diff::run(
         &Options {
-            replay: Some((Kind::Version, index)),
+            replay: Some((Target::Version, index)),
             ..options
         },
         &registry()?,
@@ -119,7 +137,7 @@ fn injected_rpm_tilde_is_minimized() -> Result<()> {
 
 #[test]
 fn injected_prjconf_prefer_order_is_minimized() -> Result<()> {
-    let (_, summary) = injected(Kind::Prjconf, Injection::PrjconfPreferOrder)?;
+    let (_, summary) = injected(Target::Prjconf, Injection::PrjconfPreferOrder)?;
     assert_eq!(summary.exit_code(), 1);
     let [group] = summary.groups.as_slice() else {
         panic!("expected one group: {summary:#?}");
@@ -148,24 +166,77 @@ fn injected_prjconf_prefer_order_is_minimized() -> Result<()> {
 }
 
 #[test]
-fn report_files_are_written() -> Result<()> {
-    let (_, summary) = injected(Kind::Version, Injection::RpmTilde)?;
-    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("gen-diff-report");
-    gen_diff::report::write(&out, &summary)?;
-    let markdown = std::fs::read_to_string(out.join("report.md"))?;
-    assert!(markdown.contains("version /*/comparisons/*/rpm number/number"));
-    assert!(markdown.contains("--replay version:"));
-    let report: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(out.join("report.json"))?)?;
-    assert_eq!(report["seed"], SEED);
-    let case = out.join("cases/version-0");
-    let loaded = common::load(Kind::Version, &case)?;
-    assert_eq!(
-        common::evaluate(Kind::Version, &loaded.case, &loaded.input, &loaded.layers)?,
-        serde_json::from_slice::<serde_json::Value>(&std::fs::read(case.join("perl.json"))?)?,
-        "the exported case evaluates to the uninjected output"
-    );
+fn injected_deps_order_is_minimized() -> Result<()> {
+    for (target, signature) in [
+        (Target::Pkgbuild, "pkgbuild /*/result/deps/* bytes/bytes"),
+        (Target::Spec, "spec /*/default/result/deps/* bytes/bytes"),
+    ] {
+        let (_, summary) = injected(target, Injection::DepsOrder)?;
+        assert_eq!(summary.exit_code(), 1, "{summary:#?}");
+        let [group] = summary.groups.as_slice() else {
+            panic!("expected one group for {target:?}: {summary:#?}");
+        };
+        assert_eq!(group.signature, signature);
+        let minimized = group
+            .minimized
+            .as_ref()
+            .expect("dependency order minimized");
+        assert!(minimized.fresh_process_agrees, "{target:?}");
+        assert!(
+            minimized.example.generated.len() < group.original.generated.len(),
+            "{target:?} did not shrink the input"
+        );
+    }
     Ok(())
+}
+
+#[test]
+fn report_files_are_written() -> Result<()> {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("gen-diff-report");
+    for (target, injection) in [
+        (Target::Version, Injection::RpmTilde),
+        (Target::Pkgbuild, Injection::DepsOrder),
+        (Target::Spec, Injection::DepsOrder),
+    ] {
+        let (_, summary) = injected(target, injection)?;
+        let name = target.name();
+        let out = root.join(name);
+        gen_diff::report::write(&out, &summary)?;
+        let markdown = std::fs::read_to_string(out.join("report.md"))?;
+        assert!(markdown.contains(&summary.groups[0].signature));
+        assert!(markdown.contains(&format!("--replay {name}:")));
+        let report: Value = serde_json::from_slice(&std::fs::read(out.join("report.json"))?)?;
+        assert_eq!(report["seed"], SEED);
+        assert_eq!(report["groups"][0]["kind"], name);
+        let case = out.join(format!("cases/{name}-0"));
+        assert_eq!(
+            common::dump(target.kind(), &case)?,
+            serde_json::from_slice::<Value>(&std::fs::read(case.join("perl.json"))?)?,
+            "the exported {name} case evaluates to the uninjected output"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn target_budget_carries_forward_unused_time() {
+    let budget = Duration::from_secs(11);
+    assert_eq!(
+        gen_diff::target_budget(budget, Duration::ZERO, 4),
+        Duration::from_millis(2750)
+    );
+    assert_eq!(
+        gen_diff::target_budget(budget, Duration::from_secs(2), 3),
+        Duration::from_secs(3)
+    );
+    assert_eq!(
+        gen_diff::target_budget(budget, Duration::from_secs(7), 1),
+        Duration::from_secs(4)
+    );
+    assert_eq!(
+        gen_diff::target_budget(budget, Duration::from_secs(12), 1),
+        Duration::ZERO
+    );
 }
 
 fn rules(text: &str) -> Result<Registry> {
@@ -253,6 +324,38 @@ fn registry_rules() -> Result<()> {
     assert!(field(&error("boom")));
     assert!(!field(&error("boom!")));
     assert!(!field(&json!({"output": b"boom"})));
+
+    let root_rule = rules(
+        r#"
+difference = []
+
+[[generated]]
+id = "spec-error"
+kind = "spec"
+field = ""
+reason = "test whole-case errors"
+status = "tracked"
+issue = "OBSR-1"
+rust_error = "boom"
+"#,
+    )?;
+    let perl = json!({"x86_64": {"default": {"result": {}}}});
+    let rust = json!({"error": "boom"});
+    let differences = gen_diff::classify::differences(&root_rule, Target::Spec, &perl, &rust, b"")?;
+    let [difference] = differences.as_slice() else {
+        panic!("expected one difference for a spec error: {differences:?}");
+    };
+    assert_eq!(difference.pointer, "");
+    assert_eq!(
+        difference.rule.as_ref().map(|(id, _)| id.as_str()),
+        Some("spec-error")
+    );
+    let rust = json!({"error": "boom!"});
+    let differences = gen_diff::classify::differences(&root_rule, Target::Spec, &perl, &rust, b"")?;
+    assert!(matches!(
+        gen_diff::classify::verdict(&differences),
+        gen_diff::classify::Verdict::New(_)
+    ));
     Ok(())
 }
 
@@ -324,7 +427,7 @@ fn named_matchers() -> Result<()> {
 #[ignore = "needs OBS_BUILD_CHECKOUT and Perl"]
 fn real_oracle_smoke() -> Result<()> {
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+
     let log = Arc::new(Mutex::new(tempfile_log()?));
     let command = vec![
         concat!(env!("CARGO_MANIFEST_DIR"), "/oracle/run.sh").to_owned(),

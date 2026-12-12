@@ -4,8 +4,9 @@
 use anyhow::Result;
 use serde_json::Value;
 
-use crate::common::Kind;
 use crate::oracle_diff::{self, Field, Registry, RuleStatus};
+
+use super::generate::Target;
 
 /// One differing field.
 #[derive(Clone, Debug)]
@@ -31,37 +32,32 @@ pub(crate) enum Verdict {
 /// All differing fields of `perl` and `rust`, in document order.
 pub(crate) fn differences(
     registry: &Registry,
-    kind: Kind,
+    target: Target,
     perl: &Value,
     rust: &Value,
     input: &[u8],
 ) -> Result<Vec<Difference>> {
     let mut out = Vec::new();
-    oracle_diff::compare(
-        &mut String::new(),
-        Some(perl),
-        Some(rust),
-        &mut |pointer, left, right| {
-            let field = Field {
-                pointer,
-                perl: left,
-                rust: right,
-                perl_document: perl,
-                rust_document: rust,
-                input,
-            };
-            out.push(Difference {
-                pointer: pointer.to_owned(),
-                perl: left.cloned(),
-                rust: right.cloned(),
-                signature: signature(kind, pointer, left, right),
-                rule: registry
-                    .classify(kind.name(), &field)
-                    .map(|rule| (rule.id.clone(), rule.status)),
-            });
-            Ok(())
-        },
-    )?;
+    oracle_diff::compare_generated(perl, rust, &mut |pointer, left, right| {
+        let field = Field {
+            pointer,
+            perl: left,
+            rust: right,
+            perl_document: perl,
+            rust_document: rust,
+            input,
+        };
+        out.push(Difference {
+            pointer: pointer.to_owned(),
+            perl: left.cloned(),
+            rust: right.cloned(),
+            signature: signature(target, pointer, left, right),
+            rule: registry
+                .classify(target.name(), &field)
+                .map(|rule| (rule.id.clone(), rule.status)),
+        });
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -75,10 +71,10 @@ pub(crate) fn verdict(differences: &[Difference]) -> Verdict {
         .map_or(Verdict::Same, |(id, status)| Verdict::Known(id, status))
 }
 
-/// `KIND POINTER PERL/RUST`: the architecture, array indexes and macro probe
+/// `TARGET POINTER PERL/RUST`: the architecture, array indexes and macro probe
 /// names in the pointer become `*`, and each side becomes its outcome class.
 pub(crate) fn signature(
-    kind: Kind,
+    target: Target,
     pointer: &str,
     perl: Option<&Value>,
     rust: Option<&Value>,
@@ -94,7 +90,12 @@ pub(crate) fn signature(
         }
         previous = segment;
     }
-    format!("{} {pattern} {}/{}", kind.name(), class(perl), class(rust))
+    format!(
+        "{} {pattern} {}/{}",
+        target.name(),
+        class(perl),
+        class(rust)
+    )
 }
 
 fn class(value: Option<&Value>) -> &'static str {
@@ -106,9 +107,18 @@ fn class(value: Option<&Value>) -> &'static str {
         Some(Value::String(_)) => "string",
         Some(Value::Array(values)) if oracle_diff::byte_string(values) => "bytes",
         Some(Value::Array(_)) => "array",
-        Some(Value::Object(object)) => ["output", "error", "diagnostics", "packages", "atom", "op"]
-            .into_iter()
-            .find(|key| object.contains_key(*key))
-            .unwrap_or("object"),
+        Some(Value::Object(object)) => [
+            "output",
+            "error",
+            "diagnostics",
+            "packages",
+            "died",
+            "result",
+            "atom",
+            "op",
+        ]
+        .into_iter()
+        .find(|key| object.contains_key(*key))
+        .unwrap_or("object"),
     }
 }
