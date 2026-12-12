@@ -198,6 +198,26 @@ pub struct FullBinary {
     pub binary: Binary,
 }
 
+impl FullBinary {
+    /// Filename for the default `_repository` listing and single-file downloads.
+    ///
+    /// In upstream OBS's flat `:full/` directory, `bs_repserver::putbinary`
+    /// keeps upload filenames, while `BSSched/BuildRepo.pm` installs build
+    /// results under their canonical names. `getbinarylist_repository` lists
+    /// these paths by default; `view=names` uses [`Self::name`] instead.
+    ///
+    /// Listed names need not be unique within a target. Callers requiring
+    /// unique paths should prefer build results over colliding uploads to
+    /// match upstream rename semantics.
+    #[must_use]
+    pub fn listed_name(&self) -> &FileName {
+        match self.binary.package {
+            Producer::Volatile => &self.binary.file.filename,
+            Producer::Package(_) => &self.name,
+        }
+    }
+}
+
 /// Reads and writes binary index data using caller-owned transactions.
 ///
 /// To import a package under `READ COMMITTED`, read [`Self::full_generation`]
@@ -302,6 +322,20 @@ pub trait BinaryRepository: Send + Sync {
         target: &Target,
         package: &Producer,
     ) -> impl Future<Output = Result<Vec<Binary>, BuildError>> + Send;
+
+    /// Finds an exact target, producer and filename match, even if the file
+    /// is not selected for `:full` (e.g. older uploads or `.meta`/`.iso` files).
+    ///
+    /// # Errors
+    ///
+    /// Returns a database or stored-value decoding failure.
+    fn find_file(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        producer: &Producer,
+        filename: &FileName,
+    ) -> impl Future<Output = Result<Option<Binary>, BuildError>> + Send;
 
     /// Lists package binaries on the target whose header names match any requested name.
     ///
@@ -578,6 +612,30 @@ impl BinaryRepository for PgBinaries {
         .into_iter()
         .map(Binary::try_from)
         .collect()
+    }
+
+    async fn find_file(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        producer: &Producer,
+        filename: &FileName,
+    ) -> Result<Option<Binary>, BuildError> {
+        sqlx::query_as!(
+            BinaryRow,
+            r#"SELECT id, package_name, filename, kind, name, epoch, version, release, binary_arch,
+                      hdrmd5, sha256, size, mtime, deps, job_id, job_attempt, NULL::text AS "full_name?"
+               FROM binaries
+               WHERE repository_id = $1 AND arch = $2 AND package_name = $3 AND filename = $4"#,
+            target.repository_id,
+            target.arch.as_str(),
+            producer.as_str(),
+            filename.as_str(),
+        )
+        .fetch_optional(conn)
+        .await?
+        .map(Binary::try_from)
+        .transpose()
     }
 
     async fn list_by_names(

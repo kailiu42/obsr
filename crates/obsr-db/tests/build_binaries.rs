@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use obsr_db::build::binaries::{
-    BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository, FullChange,
-    FullEntry, PgBinaries,
+    Binary, BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository,
+    FullChange, FullEntry, PgBinaries,
 };
 use obsr_db::build::{BuildError, Target};
 use obsr_db::testing::TestDb;
@@ -86,6 +86,103 @@ fn full_entry(name: &str, binary_id: i64) -> FullEntry {
         name: name.parse().expect("valid full name"),
         binary_id,
     }
+}
+
+async fn index_files(
+    tx: &mut sqlx::PgTransaction<'_>,
+    target: &Target,
+    producer: &Producer,
+    files: &[BinaryFile],
+) -> Vec<Binary> {
+    PgBinaries
+        .replace_package_results(tx, target, producer, files, None)
+        .await
+        .expect("index files");
+    PgBinaries
+        .list_package(tx, target, producer)
+        .await
+        .expect("list indexed files")
+}
+
+#[tokio::test]
+async fn find_file_matches_only_the_exact_target_producer_and_filename() {
+    let (db, target, other_repo) = fixture().await;
+    let mut tx = db.db().pool().begin().await.expect("begin import");
+    let package = "example".parse().expect("valid producer");
+    let mut app = named_package_file("app-1-1.x86_64.rpm", "app");
+    let builds = index_files(&mut tx, &target, &package, std::slice::from_ref(&app)).await;
+    app.origin = BinaryOrigin::Upload;
+    let mut other = named_package_file("other-1-1.noarch.rpm", "other");
+    other.origin = BinaryOrigin::Upload;
+    let uploads = index_files(&mut tx, &target, &Producer::Volatile, &[app, other]).await;
+
+    // None of these files has been selected for `:full`.
+    for expected in [&builds[0], &uploads[0], &uploads[1]] {
+        let found = PgBinaries
+            .find_file(&mut tx, &target, &expected.package, &expected.file.filename)
+            .await
+            .expect("look up indexed file");
+        assert_eq!(found.as_ref(), Some(expected));
+    }
+
+    let other_target = Target {
+        repository_id: other_repo,
+        ..target.clone()
+    };
+    let other_arch = Target {
+        arch: "aarch64".parse().expect("valid arch"),
+        ..target.clone()
+    };
+    let missing = "missing.rpm".parse().expect("valid filename");
+    let filename = &builds[0].file.filename;
+    for (scope, name) in [
+        (&target, &uploads[1].file.filename),
+        (&other_target, filename),
+        (&other_arch, filename),
+        (&target, &missing),
+    ] {
+        assert_eq!(
+            PgBinaries
+                .find_file(&mut tx, scope, &package, name)
+                .await
+                .expect("look up absent file"),
+            None
+        );
+    }
+}
+
+#[tokio::test]
+async fn listed_name_shows_upload_filenames_and_full_names_for_builds() {
+    let (db, target, _) = fixture().await;
+    let mut tx = db.db().pool().begin().await.expect("begin import");
+    let mut rpm = named_package_file("compat-alt-b-1-1.noarch.rpm", "compat-alt-b");
+    rpm.origin = BinaryOrigin::Upload;
+    let uploads = index_files(&mut tx, &target, &Producer::Volatile, &[rpm]).await;
+    let package = "example".parse().expect("valid producer");
+    let deb = named_package_file("app_1.0-1_amd64.deb", "app");
+    let builds = index_files(&mut tx, &target, &package, &[deb]).await;
+    PgBinaries
+        .set_full_entries(
+            &mut tx,
+            &target,
+            &[
+                full_entry("compat-alt-b.rpm", uploads[0].id),
+                full_entry("app.deb", builds[0].id),
+            ],
+            2,
+        )
+        .await
+        .expect("select both files");
+    let entries = PgBinaries
+        .list_full(&mut tx, &target)
+        .await
+        .expect("list selected files");
+    assert_eq!(entries[0].listed_name().as_str(), "app.deb");
+    assert_eq!(entries[1].name.as_str(), "compat-alt-b.rpm");
+    assert_eq!(
+        entries[1].listed_name().as_str(),
+        "compat-alt-b-1-1.noarch.rpm"
+    );
 }
 
 async fn full_rows(conn: &mut PgConnection, target: &Target) -> Vec<(String, i64, String)> {
