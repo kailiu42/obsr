@@ -8,7 +8,7 @@
 //! - `line_limits` never exceeds either the document budget or the line budget.
 //! - `settle` deducts exactly what a line spent and never underflows, given
 //!   that the line's remaining allowance does not exceed its starting limits.
-//! - `usage_since` reports that same expenditure for a fresh document.
+//! - `spec_usage` reports that same expenditure for a fresh spec.
 //!
 //! Not proven here: that `Expansion` only ever decreases its counters (the
 //! precondition of `settle`), and the expander itself, which relies on a
@@ -61,16 +61,16 @@ fn line_limits_are_within_both_budgets() {
 }
 
 #[kani::proof]
-fn usage_since_reports_the_settled_line() {
+fn spec_usage_reports_the_settled_line() {
     let len = kani::any();
-    let mut budget = ExpansionBudget::for_document(len);
+    let mut budget = ExpansionBudget::for_spec(len);
     let limits = budget.line_limits();
     let remaining = any_budget();
     kani::assume(remaining.steps <= limits.steps);
     kani::assume(remaining.bytes <= limits.bytes);
     kani::assume(remaining.lua_work <= limits.lua_work);
     budget.settle(&limits, &remaining);
-    let (steps, bytes, lua) = budget.usage_since(len);
+    let (steps, bytes, lua) = budget.spec_usage(len);
     assert_eq!(steps, limits.steps - remaining.steps);
     assert_eq!(bytes, limits.bytes - remaining.bytes);
     assert_eq!(lua, limits.lua_work - remaining.lua_work);
