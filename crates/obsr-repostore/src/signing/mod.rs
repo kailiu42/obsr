@@ -74,13 +74,13 @@ pub(super) async fn run(
         if scan && active.len() < CONCURRENCY as usize {
             let limit =
                 CONCURRENCY - u32::try_from(active.len()).expect("active signing count is bounded");
-            // Do not cancel this transaction: every returned lease must begin
-            // processing even when shutdown arrives while the claim commits.
+            // Let the claim transaction finish. Any leases returned after
+            // shutdown will be recovered by the reaper.
             match steps::claim(&queue, shard, limit, &owner).await {
                 Ok(claims) => {
                     scan = claims.len() == limit as usize;
                     for claim in claims {
-                        active.push(run_claim(store, &queue, client, claim));
+                        active.push(run_claim(store, &queue, client, claim, shutdown));
                     }
                 }
                 Err(error) => {
@@ -124,11 +124,12 @@ pub(crate) async fn run_claim(
     queue: &PgSignTaskQueue,
     client: &SignClient,
     claim: Claim<SignTask>,
+    shutdown: &CancellationToken,
 ) {
     let mut renew = time::interval_at(time::Instant::now() + RENEW_INTERVAL, RENEW_INTERVAL);
     renew.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let lease_lost = CancellationToken::new();
-    let work = process(store, queue, client, &claim, &lease_lost);
+    let work = process(store, queue, client, &claim, &lease_lost, shutdown);
     tokio::pin!(work);
     let result = loop {
         tokio::select! {
@@ -179,8 +180,9 @@ async fn process(
     client: &SignClient,
     claim: &Claim<SignTask>,
     lease_lost: &CancellationToken,
+    shutdown: &CancellationToken,
 ) -> Result<ClaimResult, SignTaskError> {
-    let result = sign_files(store, client, claim, lease_lost).await;
+    let result = sign_files(store, client, claim, lease_lost, shutdown).await;
     if lease_lost.is_cancelled() {
         return Ok(ClaimResult::LeaseLost);
     }
@@ -188,6 +190,7 @@ async fn process(
         Ok(Some(task)) => steps::complete(queue, claim, task.fingerprint())
             .await
             .map(ClaimResult::Settled),
+        Ok(None) if shutdown.is_cancelled() => Ok(ClaimResult::Abandoned),
         Ok(None) => steps::fail(queue, claim, "build attempt no longer needs signing")
             .await
             .map(ClaimResult::Settled),
@@ -205,18 +208,26 @@ async fn process(
     }
 }
 
+// Return the task only when every file has been processed. For an incomplete
+// task, the caller checks the stop tokens before attempting settlement.
 async fn sign_files<'store>(
     store: &'store Repostore,
     client: &SignClient,
     claim: &Claim<SignTask>,
     lease_lost: &CancellationToken,
+    shutdown: &CancellationToken,
 ) -> Result<Option<Task<'store>>, StepError> {
+    if lease_lost.is_cancelled() || shutdown.is_cancelled() {
+        return Ok(None);
+    }
     let Some(task) = steps::load(store, claim, client).await? else {
         return Ok(None);
     };
     for name in task.files() {
-        if lease_lost.is_cancelled() {
-            break;
+        // Finish an in-flight file, but leave the lease to recovery if more
+        // files remain. Shutdown must not interrupt an atomic replacement.
+        if lease_lost.is_cancelled() || shutdown.is_cancelled() {
+            return Ok(None);
         }
         let started = Instant::now();
         let result = sign_file(&task, name, client).await;
