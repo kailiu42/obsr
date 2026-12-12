@@ -16,7 +16,7 @@ use super::{BuildFile, FilePath, binaries::with_visible_project};
 use crate::{
     app::AppState,
     authz::{Denial, LockMode, ProjectScope, Subject},
-    build::uploads,
+    build::{target, uploads},
     error::ApiError,
     routes::files::binary_flag,
     source::{backend_ok, invalid},
@@ -57,8 +57,6 @@ impl BuildFile {
 
 pub(super) async fn check_target(state: &AppState, id: i64, target: &Prpa) -> Result<(), ApiError> {
     let project = target.project();
-    let repo = target.repository();
-    let arch = target.arch();
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
     let meta = PgProjects
         .load_meta(&mut conn, id)
@@ -67,19 +65,7 @@ pub(super) async fn check_target(state: &AppState, id: i64, target: &Prpa) -> Re
             ProjectError::NotFound => Denial::UnknownProject(project.clone()).into(),
             other => ApiError::internal(other),
         })?;
-    let Some(repository) = meta.children.repositories.iter().find(|r| &r.name == repo) else {
-        return Err(ApiError::backend(
-            StatusCode::NOT_FOUND,
-            format!("project '{project}' has no repository '{repo}'"),
-        ));
-    };
-    if !repository.architectures.contains(arch) {
-        return Err(ApiError::backend(
-            StatusCode::NOT_FOUND,
-            format!("repository '{project}/{repo}' has no architecture '{arch}'"),
-        ));
-    }
-    Ok(())
+    target::check(&meta, target).map_err(|missing| missing.backend(target))
 }
 
 pub(super) async fn put(

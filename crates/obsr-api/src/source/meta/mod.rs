@@ -19,13 +19,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use obsr_backend::source::MetaUpdate;
+use obsr_backend::source::{MetaUpdate, SourceErrorKind, SourceServiceError};
 use obsr_db::{
     advisory,
     source::meta::{FlagSpec, PersonSpec},
 };
 use obsr_model::{
-    types::{FileName, FlagKind, FlagState, LocalRole, Login, PackageName, ProjectName},
+    types::{FileName, FlagKind, FlagState, LocalRole, Login, PackageName, ProjectName, RevSpec},
     xml::{PackageMeta, ProjectMeta, project::ProjectChild},
 };
 use serde::Deserialize;
@@ -151,7 +151,8 @@ async fn get_package(
         let download = state
             .sources
             .open_file(&project, &package, &file, &options, byte_range(&headers))
-            .await?;
+            .await
+            .map_err(|error| meta_read_error(error, options.rev.as_ref()))?;
         let mut response = download_response(download)?;
         response.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -162,6 +163,24 @@ async fn get_package(
     Ok(xml_response(
         read_package_meta(&state, &project, &package).await?,
     ))
+}
+
+fn meta_read_error(error: SourceServiceError, rev: Option<&RevSpec>) -> ApiError {
+    if error.kind != SourceErrorKind::NotFound {
+        return error.into();
+    }
+    if error.code == "unknown_revision"
+        && let Some(rev) = rev.map(RevSpec::as_str)
+        // BSRevision treats 32 hex digits as a checksum, even if all are decimal.
+        && rev.len() != 32
+        && rev.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return ApiError::backend(
+            StatusCode::NOT_FOUND,
+            format!("revision '{rev}' does not exist"),
+        );
+    }
+    ApiError::backend(StatusCode::NOT_FOUND, error.summary)
 }
 
 /// Render current metadata after checking package visibility, not source access.
@@ -614,8 +633,8 @@ fn create_project_denial(denial: Denial) -> ApiError {
 }
 
 fn package_meta_denial(denial: Denial) -> ApiError {
-    // OBS compares a String with a Symbol here, so this endpoint always uses
-    // the project update denial.
+    // OBS compares a String with a Symbol for general write denials, so they
+    // fall back to the project update denial.
     operation_denial(
         denial,
         "update_project_not_authorized",
@@ -628,10 +647,7 @@ pub(crate) fn operation_denial(
     code: &'static str,
     summary: &'static str,
 ) -> ApiError {
-    let remap = matches!(
-        denial,
-        Denial::Locked | Denial::Forbidden | Denial::PackageProtection
-    );
+    let remap = matches!(denial, Denial::Locked | Denial::Forbidden);
     let error = ApiError::from(denial);
     if remap {
         ApiError::new(StatusCode::FORBIDDEN, code, summary)

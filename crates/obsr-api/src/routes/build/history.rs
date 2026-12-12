@@ -27,7 +27,7 @@ use super::query::{Query, check_combinations, unsupported};
 use crate::{
     app::AppState,
     authz::{Denial, Subject},
-    build::access::source_package,
+    build::{access::source_package, target},
     error::ApiError,
     source::invalid,
     xml::backend_response,
@@ -42,15 +42,17 @@ pub(crate) async fn package(
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
     let Path((project, repository, arch, package)) = path.map_err(|_| invalid("path"))?;
-    state
+    let id = state
         .authz
         .package(&subject, &project, &source_package(&package)?)
-        .await?;
+        .await?
+        .project()
+        .id();
     let query = Query::parse(raw.as_deref(), &["limit"], &[], &[])?;
     let limit = limit(&query)?.unwrap_or(DEFAULT_LIMIT);
     let prpa = Prpa::new(project, repository, arch);
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-    let target = configured_target(&mut conn, &prpa).await?;
+    let target = configured_target(&mut conn, id, &prpa).await?;
     let rows = history::package_history(&mut conn, &target, &package, limit)
         .await
         .map_err(ApiError::internal)?;
@@ -70,11 +72,11 @@ pub(crate) async fn jobs(
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
     let Path((project, repository, arch)) = path.map_err(|_| invalid("path"))?;
-    state.authz.project(&subject, &project).await?;
+    let id = state.authz.project(&subject, &project).await?.id();
     let filters = JobFilters::parse(raw.as_deref())?;
     let prpa = Prpa::new(project, repository, arch);
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-    configured_target(&mut conn, &prpa).await?;
+    configured_target(&mut conn, id, &prpa).await?;
     let rows = filters.read(&mut conn, &prpa).await?;
     drop(conn);
     let jobs = rows
@@ -136,17 +138,31 @@ pub(crate) async fn project_jobs(
     backend_response(&JobHistList { jobs })
 }
 
-async fn configured_target(conn: &mut PgConnection, prpa: &Prpa) -> Result<Target, ApiError> {
-    resolve_target(conn, prpa)
+async fn configured_target(
+    conn: &mut PgConnection,
+    id: i64,
+    prpa: &Prpa,
+) -> Result<Target, ApiError> {
+    if let Some(target) = resolve_target(conn, prpa)
         .await
         .map_err(ApiError::internal)?
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                format!("unknown build target '{prpa}'"),
-            )
-        })
+    {
+        return Ok(target);
+    }
+    let meta = PgProjects
+        .load_meta(conn, id)
+        .await
+        .map_err(|error| match error {
+            ProjectError::NotFound => Denial::UnknownProject(prpa.project().clone()).into(),
+            other => ApiError::internal(other),
+        })?;
+    target::check(&meta, prpa).map_err(|missing| missing.backend(prpa))?;
+    // The target appeared between the lookup and the metadata read.
+    Err(ApiError::new(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        format!("unknown build target '{prpa}'"),
+    ))
 }
 
 struct JobFilters {

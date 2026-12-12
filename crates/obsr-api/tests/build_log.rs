@@ -189,9 +189,17 @@ async fn log_access_checks_package_before_download_policy() {
 #[tokio::test]
 async fn archive_selection_entry_and_exclusive_offsets() {
     let fixture = Fixture::start().await;
-    let missing = fixture.get("").await;
-    missing.assert_error(StatusCode::NOT_FOUND, "not_found");
-    assert_summary(&missing, "package 'app' has no logfile");
+    // crates/obsr-compat-qa/recordings/upstream/p1/errors-backend: build-log-unbuilt
+    for query in ["", "?start=1"] {
+        fixture.get(query).await.assert_backend_error(
+            StatusCode::NOT_FOUND,
+            "remote error: package 'app' has no logfile",
+        );
+    }
+    fixture
+        .get("?view=entry")
+        .await
+        .assert_backend_error(StatusCode::NOT_FOUND, "package 'app' has no logfile");
     for (query, summary) in [
         ("?unexpected=1", "unknown parameter 'unexpected'"),
         ("?start=nope", "Invalid parameter: start"),

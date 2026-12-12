@@ -37,7 +37,6 @@ body = { kind = "ignore" }
 [[steps]]
 kind = "http"
 name = "delete-missing-file"
-pending = { refs = ["OBSR-160"], reason = "Missing file deletion returns unknown_file instead of not_found", only = "diff", http = 404 }
 identity = "alice"
 request = { method = "DELETE", path = "/source/home:alice:compat-errors-backend/demo/missing.txt", headers = { Accept = "application/xml" } }
 expect = { status = 404, schema = "status.rng" }
@@ -47,7 +46,6 @@ headers = ["x-opensuse-errorcode"]
 [[steps]]
 kind = "http"
 name = "filelist-unknown-revision"
-pending = { refs = ["OBSR-160"], reason = "OBSR renders a Rails error instead of the backend response", only = "diff", http = 404 }
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:compat-errors-backend/demo?rev=999", headers = { Accept = "application/xml" } }
 expect = { status = 404, schema = "status.rng" }
@@ -57,7 +55,6 @@ headers = ["x-opensuse-errorcode"]
 [[steps]]
 kind = "http"
 name = "meta-unknown-revision"
-pending = { refs = ["OBSR-160"], reason = "OBSR renders a Rails error instead of the backend response", only = "diff", http = 404 }
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:compat-errors-backend/demo/_meta?rev=999", headers = { Accept = "application/xml" } }
 expect = { status = 404, schema = "status.rng" }
@@ -77,7 +74,6 @@ headers = ["x-opensuse-errorcode"]
 [[steps]]
 kind = "http"
 name = "build-log-unbuilt"
-pending = { refs = ["OBSR-160"], reason = "OBSR renders a Rails error instead of the backend response", only = "diff", http = 404 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-errors-backend/standard/x86_64/demo/_log", headers = { Accept = "application/xml" } }
 expect = { status = 404, schema = "status.rng" }
@@ -87,7 +83,6 @@ headers = ["x-opensuse-errorcode"]
 [[steps]]
 kind = "http"
 name = "build-history-unknown-repository"
-pending = { refs = ["OBSR-160"], reason = "OBSR renders a Rails error instead of the backend response", only = "diff", http = 404 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-errors-backend/missing/x86_64/demo/_history", headers = { Accept = "application/xml" } }
 expect = { status = 404, schema = "status.rng" }
@@ -97,7 +92,6 @@ headers = ["x-opensuse-errorcode"]
 [[steps]]
 kind = "http"
 name = "build-binary-missing"
-pending = { refs = ["OBSR-160"], reason = "OBSR renders a Rails error instead of the backend response", only = "diff", http = 404 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-errors-backend/standard/x86_64/demo/missing.rpm", headers = { Accept = "application/xml" } }
 expect = { status = 404, schema = "status.rng" }
@@ -107,7 +101,6 @@ headers = ["x-opensuse-errorcode"]
 [[steps]]
 kind = "http"
 name = "published-missing-file"
-pending = { refs = ["OBSR-160"], reason = "OBSR renders a Rails error instead of the backend response", only = "diff", http = 404 }
 identity = "alice"
 request = { method = "GET", path = "/published/home:alice:compat-errors-backend/standard/x86_64/missing.rpm", headers = { Accept = "application/xml" } }
 expect = { status = 404, schema = "status.rng" }

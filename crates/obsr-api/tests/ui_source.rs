@@ -181,6 +181,16 @@ async fn committed_revisions_files_and_links_respect_source_protection() {
     let earlier = get(&api, &format!("{PACKAGE}/files?rev=1")).await;
     assert_eq!(earlier["rev"], "1");
     assert_eq!(earlier["srcmd5"], last["items"][0]["srcmd5"]);
+    let missing = api
+        .call(Method::GET, &format!("{PACKAGE}/files?rev=999"), None, "")
+        .await;
+    missing.assert_status(StatusCode::NOT_FOUND);
+    assert_eq!(
+        missing.headers[header::CONTENT_TYPE],
+        "application/problem+json"
+    );
+    let body: Value = serde_json::from_slice(&missing.body).expect("Problem JSON");
+    assert_eq!(body["code"], "unknown_revision");
     let file = &earlier["files"][0];
     assert_eq!(file["name"], "foo");
     assert_eq!(file["md5"], "900150983cd24fb0d6963f7d28e17f72");

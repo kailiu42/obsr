@@ -437,7 +437,9 @@ async fn hidden_project_responses_are_identical_to_missing_project_responses() {
         ("/source/Shadow/_project", "unknown_project"),
         ("/source/Shadow/_project/_history", "unknown_project"),
         ("/source/Shadow/sources", "unknown_project"),
+        ("/source/Shadow/sources?rev=999", "unknown_project"),
         ("/source/Shadow/sources/_meta", "unknown_project"),
+        ("/source/Shadow/sources/_meta?rev=999", "unknown_project"),
         ("/source/Shadow/sources/_history", "unknown_project"),
         ("/source/Shadow/sources/archive", "unknown_project"),
     ];

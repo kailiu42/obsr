@@ -7,6 +7,7 @@ mod error;
 pub(crate) mod live;
 mod published;
 mod reads;
+pub(crate) mod target;
 mod uploads;
 mod workers;
 

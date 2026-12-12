@@ -333,7 +333,7 @@ async fn repository_lists_upload_names_in_package_order() {
 
         api.call(Method::GET, &format!("{REPOSITORY}/{short}"), Some(BOB), "")
             .await
-            .assert_error(StatusCode::NOT_FOUND, "not_found");
+            .assert_backend_error(StatusCode::NOT_FOUND, &format!("no such binary '{short}'"));
     }
     api.close().await;
 }
@@ -392,12 +392,27 @@ async fn binary_lists_do_not_require_download_permission_and_reject_unsupported_
             "/build/Core/standard/x86_64/missing:debug/x.rpm",
             "unknown_package",
         ),
-        (RPM, "not_found"),
-        (FULL, "not_found"),
     ] {
         api.call(Method::GET, path, Some(BOB), "")
             .await
             .assert_error(StatusCode::NOT_FOUND, code);
+    }
+    for (path, summary) in [
+        // recordings/upstream/p1/errors-backend/007-build-binary-missing.body.xml
+        (RPM, "app-1-1.x86_64.rpm: No such file or directory"),
+        (FULL, "no such binary 'app.deb'"),
+        (
+            "/build/Core/missing/x86_64/app:debug/app-1-1.x86_64.rpm",
+            "project 'Core' has no repository 'missing'",
+        ),
+        (
+            "/build/Core/standard/aarch64/_repository/app.deb",
+            "repository 'Core/standard' has no architecture 'aarch64'",
+        ),
+    ] {
+        api.call(Method::GET, path, Some(BOB), "")
+            .await
+            .assert_backend_error(StatusCode::NOT_FOUND, summary);
     }
     for (path, query, code) in [
         (PACKAGE, "view=cpio", "unsupported"),

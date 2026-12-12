@@ -75,7 +75,15 @@ async fn package(
             return Err(unsupported(option));
         }
     }
-    let directory = read_directory(&state, &subject, &project, &package, &query.read()).await?;
+    let directory = read_directory(
+        &state,
+        &subject,
+        &project,
+        &package,
+        &query.read(),
+        passthrough_error,
+    )
+    .await?;
     directory_response(directory)
 }
 
@@ -87,12 +95,13 @@ pub(crate) async fn read_directory(
     project: &ProjectName,
     package: &PackageName,
     options: &ReadOptions,
+    map_error: impl FnOnce(SourceServiceError) -> ApiError,
 ) -> Result<Directory, ApiError> {
     let mut directory = state
         .sources
         .list_files(project, package, options)
         .await
-        .map_err(read_error)?;
+        .map_err(map_error)?;
     let target = links::authorize(state, subject, &directory, options).await?;
     sanitize_link_errors(&mut directory, target);
     Ok(directory)
@@ -318,7 +327,18 @@ async fn delete(
             query.commit_target()?,
             query.commit(&actor)?,
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            if error.kind != SourceErrorKind::NotFound {
+                return error.into();
+            }
+            let summary = if error.code == "unknown_file" {
+                format!("file '{name}' does not exist")
+            } else {
+                error.summary
+            };
+            ApiError::new(StatusCode::NOT_FOUND, "not_found", summary)
+        })?;
     // source_package_controller.rb:143 renders the delete receipt locally.
     Ok(api_ok())
 }
@@ -411,7 +431,7 @@ fn is_link_info(item: &DirectoryItem) -> bool {
     matches!(item, DirectoryItem::LinkInfo(_))
 }
 
-fn read_error(error: SourceServiceError) -> ApiError {
+pub(crate) fn read_error(error: SourceServiceError) -> ApiError {
     if error.code == "broken_link" {
         return ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -423,10 +443,12 @@ fn read_error(error: SourceServiceError) -> ApiError {
 }
 
 fn passthrough_error(error: SourceServiceError) -> ApiError {
-    if error.kind == SourceErrorKind::NotFound {
-        ApiError::backend(StatusCode::NOT_FOUND, error.summary)
-    } else {
-        read_error(error)
+    match error.kind {
+        SourceErrorKind::NotFound if error.code == "unknown_revision" => {
+            ApiError::backend(StatusCode::NOT_FOUND, "no such revision")
+        }
+        SourceErrorKind::NotFound => ApiError::backend(StatusCode::NOT_FOUND, error.summary),
+        _ => read_error(error),
     }
 }
 

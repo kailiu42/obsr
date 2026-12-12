@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::Response,
 };
-use obsr_backend::{ByteRange, Download, source};
+use obsr_backend::{BackendErrorKind, ByteRange, Download, source};
 use obsr_db::build::binaries::{BinaryFile, BinaryKind, FullBinary};
 use obsr_model::{
     types::{Arch, FileName, MultibuildName, Producer, ProjectName, Prpa, RepoName},
@@ -180,15 +180,26 @@ pub(super) async fn download(
     super::repository::check_target(&state, id, &file.target).await?;
     let backend = reads(&state)?;
     let range = byte_range(&headers);
-    let download = if let Some(package) = &file.package {
+    let opened = if let Some(package) = &file.package {
         backend
             .open_binary(&file.target, package, &file.file, range)
-            .await?
+            .await
     } else {
         backend
             .open_repository_binary(&file.target, &file.file, range)
-            .await?
+            .await
     };
+    let download = opened.map_err(|error| {
+        if error.kind() != BackendErrorKind::NotFound {
+            return error.into();
+        }
+        let summary = if file.package.is_some() {
+            format!("{name}: No such file or directory")
+        } else {
+            format!("no such binary '{name}'")
+        };
+        ApiError::backend(StatusCode::NOT_FOUND, summary)
+    })?;
     let content_type = match name {
         "_buildenv" | "_statistics" => "application/xml",
         _ => package_content_type(name),
