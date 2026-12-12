@@ -198,7 +198,7 @@ async fn rebuild_clears_only_matching_last_metadata_and_emits_a_scoped_request()
             .contains_key(&fixture.package)
     );
     drop(conn);
-    let events = read_events(&outbox).await?;
+    let events = wait_for_events(&outbox).await?;
     let [Event::RepoRebuildV1(event)] = events.as_slice() else {
         panic!("expected one rebuild request, got {events:?}");
     };
@@ -244,6 +244,7 @@ async fn wipe_only_announces_success_and_abort_only_requests_cancellation() -> R
         fixture.backend.wipe(&query).await.unwrap_err().kind(),
         BackendErrorKind::Unavailable
     );
+    // A single read only proves that no wipe event is visible yet.
     assert!(
         read_events(&wipe_outbox).await?.is_empty(),
         "failed wipes must not be announced"
@@ -256,7 +257,7 @@ async fn wipe_only_announces_success_and_abort_only_requests_cancellation() -> R
         .mount(&shard)
         .await;
     fixture.backend.wipe(&query).await?;
-    let events = read_events(&wipe_outbox).await?;
+    let events = wait_for_events(&wipe_outbox).await?;
     let [Event::RepoWipeV1(event)] = events.as_slice() else {
         panic!("expected one successful wipe, got {events:?}");
     };
@@ -267,7 +268,7 @@ async fn wipe_only_announces_success_and_abort_only_requests_cancellation() -> R
 
     let abort_outbox = consumer::<RepoAbortV1>(&fixture).await?;
     fixture.backend.abort(&query).await?;
-    let events = read_events(&abort_outbox).await?;
+    let events = wait_for_events(&abort_outbox).await?;
     let [Event::RepoAbortV1(event)] = events.as_slice() else {
         panic!("expected one abort request, got {events:?}");
     };
@@ -692,6 +693,21 @@ async fn consumer<E: EventPayload>(fixture: &Fixture) -> Result<EventConsumer> {
         EventConsumer::register(fixture.db.db().pool(), E::TYPE, Some(&[E::TYPE.to_owned()]))
             .await?,
     )
+}
+
+// Transactions in other test databases can hold back the cluster-wide snapshot xmin.
+async fn wait_for_events(consumer: &EventConsumer) -> Result<Vec<Event>> {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let events = read_events(consumer).await?;
+            if !events.is_empty() {
+                return Ok(events);
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("no outbox events became visible within 5s")?
 }
 
 async fn read_events(consumer: &EventConsumer) -> Result<Vec<Event>> {
