@@ -1,0 +1,1124 @@
+//! Worker session ownership and capacity (W1, W2, W6, W9, W10).
+//!
+//! The slot runner owns result handling (W3–W5, W7, W8). A disconnect suspends
+//! lease-bound RPCs, not the build. An unreported completion retains its slot
+//! and resume tuple until the supervisor can send `JobFinished`.
+
+use std::collections::hash_map::RandomState;
+use std::future;
+use std::hash::BuildHasher;
+use std::mem;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow, bail};
+use obsr_proto::capability::CapabilityToken;
+use obsr_proto::worker::v1::{
+    AssignJob, CancelJob, CancelMode, Heartbeat, Hello, JobFinished, JobOutcome, JobStarted,
+    LeaseRenewed, Ready, ResumeJob, SessionRequest, SessionResponse, SlotState, SlotStatus,
+    Welcome,
+};
+use obsr_proto::worker::v1::{
+    session_request::Message as Outgoing, session_response::Message as Incoming,
+};
+use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::sync::mpsc;
+use tokio::time::{self, Instant, MissedTickBehavior};
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
+use tonic::Streaming;
+
+use crate::gateway::Gateway;
+use crate::{Runtime, slot};
+
+const RETRY_MIN: Duration = Duration::from_millis(250);
+const RETRY_MAX: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const MIN_REPORT_GRACE: Duration = Duration::from_secs(1);
+const MINIMUM_VERSION_LOG_LIMIT: usize = 80;
+
+/// Supervises one worker identity across sessions until instructed to exit.
+///
+/// # Errors
+///
+/// Returns an error if the SIGTERM listener cannot be installed or the
+/// gateway requires a newer worker.
+pub(crate) async fn run(runtime: Arc<Runtime>, hello: Hello) -> Result<()> {
+    let mut terminate = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
+    let mut supervisor = Supervisor::new(runtime, hello.slots);
+    let mut delay = Duration::ZERO;
+    loop {
+        match supervisor
+            .connect(&hello, jitter(delay), &mut terminate)
+            .await
+        {
+            None => return supervisor.shutdown_result(),
+            Some(Err(HandshakeError::Upgrade(version))) => supervisor.upgrade(&version),
+            Some(Ok(mut connection)) => {
+                let result = supervisor.serve(&mut connection, &mut terminate).await;
+                let Connection {
+                    outbox,
+                    mut stream,
+                    mut reports,
+                    ..
+                } = connection;
+                drop(outbox);
+                while let Ok(report) = reports.try_recv() {
+                    supervisor.slots.reported(report);
+                }
+                supervisor.disconnected();
+                match result {
+                    Ok(()) => {
+                        // Give the peer time to consume the last reports and
+                        // the end of our request stream.
+                        let _ = time::timeout(CLOSE_TIMEOUT, async {
+                            while let Ok(Some(_)) = stream.message().await {}
+                        })
+                        .await;
+                        return supervisor.shutdown_result();
+                    }
+                    Err(error) => tracing::debug!(%error, "worker session disconnected"),
+                }
+                delay = Duration::ZERO;
+            }
+            Some(Err(HandshakeError::Retry(error))) => {
+                tracing::warn!(%error, "worker session handshake failed");
+            }
+        }
+        delay = (delay * 2).clamp(RETRY_MIN, RETRY_MAX);
+    }
+}
+
+fn jitter(delay: Duration) -> Duration {
+    if delay.is_zero() {
+        return delay;
+    }
+    let millis = delay.as_millis() as u64;
+    let half = millis / 2;
+    Duration::from_millis(millis - RandomState::new().hash_one(millis) % (half + 1))
+}
+
+type Outbox = mpsc::Sender<Frame>;
+
+struct Frame {
+    body: SessionRequest,
+    receipt: Option<(u64, u32)>,
+}
+
+impl Frame {
+    fn send(self, outbox: &Outbox) -> Result<()> {
+        // The error owns the unsent message; don't attach its payload.
+        outbox
+            .try_send(self)
+            .map_err(|_| anyhow!("worker session outbound stream is blocked or closed"))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum HandshakeError {
+    #[error(transparent)]
+    Retry(#[from] anyhow::Error),
+    #[error("worker upgrade required")]
+    Upgrade(String),
+}
+
+struct Connection {
+    outbox: Outbox,
+    reports: mpsc::UnboundedReceiver<(u64, u32)>,
+    stream: Streaming<SessionResponse>,
+    heartbeat: Duration,
+    token_expires: Instant,
+}
+
+async fn open(gateway: &Gateway, hello: Hello) -> Result<Connection, HandshakeError> {
+    let revision = hello.protocol_revision;
+    let (mut client, token_expires) = gateway
+        .session_client()
+        .await
+        .map_err(|_| anyhow!("worker session authentication unavailable"))?;
+    // Leave room for simultaneous reports from every slot without letting a
+    // stalled controller accumulate an unbounded number of control messages.
+    let (outbox, receive) = mpsc::channel(2 * hello.slots as usize + 16);
+    send(&outbox, Outgoing::Hello(hello))?;
+    let (reported, reports) = mpsc::unbounded_channel();
+    // There is no gateway acknowledgment for JobFinished. Treat it as sent
+    // only once the transport polls it, not while it merely sits in the queue.
+    let requests = ReceiverStream::new(receive).map(move |frame| {
+        if let Some(receipt) = frame.receipt {
+            let _ = reported.send(receipt);
+        }
+        frame.body
+    });
+    let mut stream = client
+        .session(requests)
+        .await
+        .map_err(|status| anyhow!("opening worker session: {:?}", status.code()))?
+        .into_inner();
+    while let Some(message) = receive_message(&mut stream).await? {
+        match message {
+            Incoming::Welcome(Welcome {
+                session_id,
+                protocol_revision,
+                heartbeat_interval,
+            }) => {
+                if session_id.is_empty()
+                    || !(1..=revision).contains(&protocol_revision)
+                    || heartbeat_interval == 0
+                {
+                    return Err(anyhow!("invalid worker session Welcome").into());
+                }
+                return Ok(Connection {
+                    outbox,
+                    reports,
+                    stream,
+                    heartbeat: Duration::from_secs(u64::from(heartbeat_interval)),
+                    token_expires,
+                });
+            }
+            Incoming::UpgradeRequired(required) => {
+                return Err(HandshakeError::Upgrade(required.minimum_worker_version));
+            }
+            _ => tracing::debug!("ignoring control message before Welcome"),
+        }
+    }
+    Err(anyhow!("worker session closed before Welcome").into())
+}
+
+async fn receive_message(stream: &mut Streaming<SessionResponse>) -> Result<Option<Incoming>> {
+    loop {
+        match stream.message().await {
+            Ok(Some(SessionResponse {
+                message: Some(message),
+            })) => return Ok(Some(message)),
+            Ok(Some(_)) => tracing::debug!("ignoring unknown worker session message"),
+            Ok(None) => return Ok(None),
+            Err(status) => bail!("worker session stream: {:?}", status.code()),
+        }
+    }
+}
+
+fn request(message: Outgoing) -> SessionRequest {
+    SessionRequest {
+        message: Some(message),
+    }
+}
+
+fn send(outbox: &Outbox, message: Outgoing) -> Result<()> {
+    Frame {
+        body: request(message),
+        receipt: None,
+    }
+    .send(outbox)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Accepting,
+    Draining,
+    Grace(Instant),
+    Reporting(Instant),
+    Discarding,
+}
+
+struct Supervisor {
+    runtime: Arc<Runtime>,
+    slots: Slots,
+    events_tx: mpsc::UnboundedSender<slot::Event>,
+    events: mpsc::UnboundedReceiver<slot::Event>,
+    mode: Mode,
+    upgrading: bool,
+    signalled: bool,
+}
+
+impl Supervisor {
+    fn new(runtime: Arc<Runtime>, slots: u32) -> Self {
+        let (events_tx, events) = mpsc::unbounded_channel();
+        Self {
+            runtime,
+            slots: Slots::new(slots),
+            events_tx,
+            events,
+            mode: Mode::Accepting,
+            upgrading: false,
+            signalled: false,
+        }
+    }
+
+    async fn connect(
+        &mut self,
+        hello: &Hello,
+        delay: Duration,
+        terminate: &mut Signal,
+    ) -> Option<Result<Connection, HandshakeError>> {
+        let gateway = self.runtime.gateway.clone();
+        let mut hello = hello.clone();
+        hello.resume = self.slots.resume();
+        let connecting = async {
+            if !delay.is_zero() {
+                time::sleep(delay).await;
+                metrics::counter!("obsr_worker_reconnects_total").increment(1);
+            }
+            time::timeout(HANDSHAKE_TIMEOUT, open(&gateway, hello))
+                .await
+                .context("waiting for worker session handshake")?
+        };
+        tokio::pin!(connecting);
+        loop {
+            self.advance_shutdown();
+            if self.exit() {
+                return None;
+            }
+            let deadline = self.shutdown_deadline();
+            tokio::select! {
+                result = &mut connecting => return Some(result),
+                Some(event) = self.events.recv() => self.event(event),
+                _ = terminate.recv() => self.terminate(),
+                _ = until(deadline) => {}
+            }
+        }
+    }
+
+    async fn serve(&mut self, connection: &mut Connection, terminate: &mut Signal) -> Result<()> {
+        let Connection {
+            outbox,
+            stream,
+            reports,
+            heartbeat,
+            token_expires,
+        } = connection;
+        let (heartbeat, token_expires) = (*heartbeat, *token_expires);
+        let now = Instant::now();
+        if now >= token_expires {
+            bail!("worker session access token expired");
+        }
+        let resume_deadline = now + heartbeat * 2;
+        let mut ticks = time::interval_at(now + heartbeat, heartbeat);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        if self.mode == Mode::Accepting {
+            self.slots.advertise(outbox, self.mode)?;
+            self.runtime.ready.send_replace(true);
+        }
+        loop {
+            self.advance_shutdown();
+            self.slots.expire(resume_deadline, Instant::now());
+            self.slots.report(outbox)?;
+            if self.exit() {
+                return Ok(());
+            }
+            let deadline = self
+                .slots
+                .deadlines(resume_deadline)
+                .chain(self.shutdown_deadline())
+                .chain([token_expires])
+                .min();
+            if Instant::now() >= token_expires {
+                bail!("worker session access token expired");
+            }
+            tokio::select! {
+                biased;
+                _ = until(deadline) => {}
+                _ = terminate.recv() => self.terminate(),
+                Some(report) = reports.recv() => {
+                    if self.slots.reported(report) {
+                        self.slots.advertise(outbox, self.mode)?;
+                    }
+                }
+                Some(event) = self.events.recv() => self.event(event),
+                _ = ticks.tick() => send(outbox, Outgoing::Heartbeat(self.slots.heartbeat()))?,
+                message = receive_message(stream) => {
+                    let message = message?.context("worker session stream ended")?;
+                    self.control(outbox, message)?;
+                }
+            }
+        }
+    }
+
+    fn control(&mut self, outbox: &Outbox, message: Incoming) -> Result<()> {
+        match message {
+            Incoming::AssignJob(assign) => {
+                self.slots
+                    .assign(outbox, self.mode, assign, |index, assign, token| {
+                        slot::spawn(
+                            self.runtime.clone(),
+                            index,
+                            assign,
+                            token,
+                            self.events_tx.clone(),
+                        )
+                    })?;
+            }
+            Incoming::LeaseRenewed(renewed) => self.slots.renew(renewed),
+            Incoming::CancelJob(cancel) => self.slots.cancel(cancel),
+            Incoming::Sysrq(sysrq) => {
+                if let Some(assignment) = self.slots.find(sysrq.job_id, sysrq.attempt)
+                    && let Work::Running(handle) = &assignment.work
+                    && handle.sysrq.try_send(sysrq.key).is_err()
+                {
+                    tracing::debug!("worker slot could not queue Sysrq");
+                }
+            }
+            Incoming::Drain(_) => self.drain(),
+            Incoming::UpgradeRequired(required) => self.upgrade(&required.minimum_worker_version),
+            Incoming::Welcome(_) => tracing::debug!("ignoring duplicate Welcome"),
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, event: slot::Event) {
+        match event {
+            slot::Event::Finished(index, result) => self.slots.finished(index, result),
+            slot::Event::Drain => self.drain(),
+        }
+    }
+
+    fn drain(&mut self) {
+        if self.mode == Mode::Accepting {
+            self.mode = Mode::Draining;
+            self.runtime.ready.send_replace(false);
+        }
+    }
+
+    fn upgrade(&mut self, version: &str) {
+        if !self.upgrading {
+            let minimum_worker_version = printable_version(version);
+            tracing::warn!(%minimum_worker_version, "worker gateway requires an upgrade");
+            self.upgrading = true;
+            self.shutdown();
+        }
+    }
+
+    fn terminate(&mut self) {
+        if !mem::replace(&mut self.signalled, true) {
+            self.shutdown();
+        } else if matches!(self.mode, Mode::Grace(_)) {
+            self.mode = Mode::Grace(Instant::now());
+        }
+    }
+
+    fn shutdown_result(&self) -> Result<()> {
+        if self.upgrading {
+            bail!("worker upgrade required");
+        }
+        Ok(())
+    }
+
+    fn shutdown(&mut self) {
+        self.drain();
+        if self.mode == Mode::Draining {
+            self.mode = Mode::Grace(Instant::now() + self.runtime.config.worker.shutdown_grace);
+        }
+    }
+
+    fn advance_shutdown(&mut self) {
+        let now = Instant::now();
+        match self.mode {
+            Mode::Grace(deadline) if now >= deadline => {
+                // Keep the session alive while slots stage BADHOST logs. Give
+                // that separate phase a deadline too, so a down gateway or
+                // storage service cannot block process shutdown indefinitely.
+                for assignment in self.slots.entries.iter().flatten() {
+                    assignment.stop(CancelMode::Badhost);
+                }
+                let grace = self
+                    .runtime
+                    .config
+                    .worker
+                    .shutdown_grace
+                    .max(MIN_REPORT_GRACE);
+                self.mode = Mode::Reporting(now + grace);
+            }
+            Mode::Reporting(deadline) if now >= deadline => {
+                for assignment in self.slots.entries.iter_mut().flatten() {
+                    assignment.reject();
+                }
+                self.mode = Mode::Discarding;
+            }
+            _ => {}
+        }
+    }
+
+    fn shutdown_deadline(&self) -> Option<Instant> {
+        match self.mode {
+            Mode::Grace(deadline) | Mode::Reporting(deadline) => Some(deadline),
+            _ => None,
+        }
+    }
+
+    fn exit(&self) -> bool {
+        match self.mode {
+            Mode::Grace(_) | Mode::Reporting(_) => self.slots.entries.iter().all(Option::is_none),
+            Mode::Discarding => self
+                .slots
+                .entries
+                .iter()
+                .flatten()
+                .all(|slot| matches!(slot.work, Work::Finished { .. })),
+            _ => false,
+        }
+    }
+
+    fn disconnected(&mut self) {
+        self.runtime.ready.send_replace(false);
+        self.slots.disconnected();
+    }
+}
+
+fn printable_version(version: &str) -> String {
+    version
+        .chars()
+        .filter(char::is_ascii_graphic)
+        .take(MINIMUM_VERSION_LOG_LIMIT)
+        .collect()
+}
+
+async fn until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => time::sleep_until(deadline).await,
+        None => future::pending().await,
+    }
+}
+
+struct Slots {
+    entries: Vec<Option<Assignment>>,
+}
+
+impl Slots {
+    fn new(count: u32) -> Self {
+        Self {
+            entries: (0..count).map(|_| None).collect(),
+        }
+    }
+
+    fn free(&self) -> u32 {
+        self.entries.iter().filter(|slot| slot.is_none()).count() as u32
+    }
+
+    fn find(&mut self, job_id: u64, attempt: u32) -> Option<&mut Assignment> {
+        self.entries
+            .iter_mut()
+            .flatten()
+            .find(|slot| slot.job_id == job_id && slot.attempt == attempt)
+    }
+
+    fn assign(
+        &mut self,
+        outbox: &Outbox,
+        mode: Mode,
+        mut assign: AssignJob,
+        spawn: impl FnOnce(u32, AssignJob, CapabilityToken) -> slot::Handle,
+    ) -> Result<()> {
+        let grant = Grant {
+            id: assign.lease_id,
+            expires_at: assign.lease_expires_at,
+            token: mem::take(&mut assign.capability_token),
+        };
+        if let Some(assignment) = self.find(assign.job_id, assign.attempt) {
+            // A duplicate is not a second assignment, even while draining.
+            // Only a newer generation can confirm resume via AssignJob.
+            if grant.id > assignment.generation {
+                assignment.renew(grant);
+            }
+            return Ok(());
+        }
+
+        let idle = self
+            .entries
+            .iter_mut()
+            .enumerate()
+            .find(|(_, slot)| slot.is_none());
+        if mode == Mode::Accepting
+            && assign.job_id != 0
+            && assign.attempt != 0
+            && let Some((index, entry)) = idle
+            && let Some((expiry, token)) = grant.validate()
+        {
+            let index = index as u32;
+            let started = JobStarted {
+                job_id: assign.job_id,
+                attempt: assign.attempt,
+                slot: index,
+            };
+            send(outbox, Outgoing::JobStarted(started))?;
+            *entry = Some(Assignment {
+                job_id: assign.job_id,
+                attempt: assign.attempt,
+                generation: assign.lease_id,
+                lease: Lease::Held(expiry),
+                work: Work::Running(spawn(index, assign, token)),
+            });
+        } else {
+            // W6: a refused assignment never reaches a slot or sends JobStarted.
+            send(
+                outbox,
+                Outgoing::JobFinished(JobFinished {
+                    job_id: assign.job_id,
+                    attempt: assign.attempt,
+                    outcome: JobOutcome::Badhost.into(),
+                    committed: false,
+                }),
+            )?;
+            if mode == Mode::Accepting && self.free() != 0 {
+                self.advertise(outbox, mode)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn advertise(&self, outbox: &Outbox, mode: Mode) -> Result<()> {
+        if mode == Mode::Accepting {
+            send(
+                outbox,
+                Outgoing::Ready(Ready {
+                    free_slots: self.free(),
+                }),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn resume(&self) -> Vec<ResumeJob> {
+        // W1: local termination doesn't release an attempt; JobFinished does.
+        self.entries
+            .iter()
+            .flatten()
+            .map(|slot| ResumeJob {
+                job_id: slot.job_id,
+                attempt: slot.attempt,
+                lease_id: slot.generation,
+            })
+            .collect()
+    }
+
+    fn heartbeat(&self) -> Heartbeat {
+        Heartbeat {
+            slots: self
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(index, slot)| {
+                    let (state, job_id, attempt) = match slot {
+                        Some(slot) => (SlotState::Busy, slot.job_id, slot.attempt),
+                        None => (SlotState::Idle, 0, 0),
+                    };
+                    SlotStatus {
+                        slot: index as u32,
+                        state: state.into(),
+                        job_id,
+                        attempt,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    fn disconnected(&mut self) {
+        for assignment in self.entries.iter_mut().flatten() {
+            if let Work::Finished { queued, .. } = &mut assignment.work {
+                *queued = false;
+            }
+            if matches!(assignment.lease, Lease::Held(_)) {
+                assignment.lease = Lease::AwaitingResume;
+                if let Work::Running(handle) = &assignment.work {
+                    handle.lease.send_replace(None);
+                }
+            }
+        }
+    }
+
+    fn renew(&mut self, renewed: LeaseRenewed) {
+        // W10: v1 doesn't yet carry cancellation in LeaseRenewed. Any cancel
+        // supplied alongside a renewal follows the same `cancel` path.
+        if let Some(assignment) = self.find(renewed.job_id, renewed.attempt) {
+            assignment.renew(Grant {
+                id: renewed.lease_id,
+                expires_at: renewed.lease_expires_at,
+                token: renewed.capability_token,
+            });
+        }
+    }
+
+    fn cancel(&mut self, cancel: CancelJob) {
+        let Ok(mode @ (CancelMode::Badhost | CancelMode::Kill | CancelMode::Discard)) =
+            CancelMode::try_from(cancel.mode)
+        else {
+            tracing::debug!(mode = cancel.mode, "ignoring unknown worker cancel mode");
+            return;
+        };
+        if let Some(assignment) = self.find(cancel.job_id, cancel.attempt) {
+            if mode == CancelMode::Discard {
+                assignment.reject();
+            } else {
+                assignment.stop(mode);
+            }
+        }
+    }
+
+    fn finished(&mut self, index: u32, result: JobFinished) {
+        if let Some(Some(assignment)) = self.entries.get_mut(index as usize)
+            && (assignment.job_id, assignment.attempt) == (result.job_id, result.attempt)
+        {
+            assignment.work = Work::Finished {
+                result,
+                queued: false,
+            };
+        }
+    }
+
+    fn deadlines(&self, resume_deadline: Instant) -> impl Iterator<Item = Instant> + '_ {
+        self.entries
+            .iter()
+            .flatten()
+            .filter_map(move |slot| slot.deadline(resume_deadline))
+    }
+
+    fn expire(&mut self, resume_deadline: Instant, now: Instant) {
+        for assignment in self.entries.iter_mut().flatten() {
+            if assignment
+                .deadline(resume_deadline)
+                .is_some_and(|deadline| now >= deadline)
+            {
+                assignment.reject();
+            }
+        }
+    }
+
+    fn report(&mut self, outbox: &Outbox) -> Result<()> {
+        for assignment in self.entries.iter_mut().flatten() {
+            if !matches!(assignment.lease, Lease::AwaitingResume)
+                && let Work::Finished { result, queued } = &mut assignment.work
+                && !*queued
+            {
+                Frame {
+                    body: request(Outgoing::JobFinished(JobFinished {
+                        job_id: result.job_id,
+                        attempt: result.attempt,
+                        outcome: result.outcome,
+                        committed: result.committed,
+                    })),
+                    receipt: Some((result.job_id, result.attempt)),
+                }
+                .send(outbox)?;
+                *queued = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn reported(&mut self, report: (u64, u32)) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| {
+            entry.as_ref().is_some_and(|assignment| {
+                (assignment.job_id, assignment.attempt) == report
+                    && matches!(assignment.work, Work::Finished { queued: true, .. })
+            })
+        }) {
+            *entry = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct Assignment {
+    job_id: u64,
+    attempt: u32,
+    generation: u64,
+    lease: Lease,
+    work: Work,
+}
+
+enum Work {
+    Running(slot::Handle),
+    Finished { result: JobFinished, queued: bool },
+}
+
+enum Lease {
+    Held(Expiry),
+    AwaitingResume,
+    Rejected,
+}
+
+struct Expiry {
+    unix_seconds: u64,
+    deadline: Instant,
+}
+
+struct Grant {
+    id: u64,
+    expires_at: u64,
+    token: String,
+}
+
+impl Grant {
+    fn validate(self) -> Option<(Expiry, CapabilityToken)> {
+        let token = CapabilityToken::try_from(self.token).ok()?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        let remaining = Duration::from_secs(self.expires_at).checked_sub(now)?;
+        if self.id == 0 || remaining.is_zero() {
+            return None;
+        }
+        let deadline = Instant::now().checked_add(remaining)?;
+        Some((
+            Expiry {
+                unix_seconds: self.expires_at,
+                deadline,
+            },
+            token,
+        ))
+    }
+}
+
+impl Assignment {
+    fn deadline(&self, resume_deadline: Instant) -> Option<Instant> {
+        match &self.lease {
+            Lease::Held(expiry) => Some(expiry.deadline),
+            Lease::AwaitingResume => Some(resume_deadline),
+            Lease::Rejected => None,
+        }
+    }
+
+    fn renew(&mut self, grant: Grant) {
+        let id = grant.id;
+        match &self.lease {
+            Lease::Rejected => return,
+            Lease::AwaitingResume if id <= self.generation => return,
+            Lease::Held(expiry)
+                if id == self.generation && grant.expires_at < expiry.unix_seconds =>
+            {
+                return;
+            }
+            _ if id < self.generation => return,
+            _ => {}
+        }
+        let Some((expiry, token)) = grant.validate() else {
+            tracing::debug!("ignoring invalid lease renewal");
+            if id > self.generation {
+                // The previous generation has been superseded even if the
+                // replacement credential is unusable.
+                self.reject();
+            }
+            return;
+        };
+        if let Work::Running(handle) = &self.work {
+            if id > self.generation {
+                handle.lease.send_replace(None);
+            }
+            handle.cap.send_replace(token);
+            handle.lease.send_replace(Some(id));
+        }
+        self.generation = id;
+        self.lease = Lease::Held(expiry);
+    }
+
+    fn reject(&mut self) {
+        self.lease = Lease::Rejected;
+        if let Work::Running(handle) = &self.work {
+            handle.stop(CancelMode::Discard);
+            handle.lease.send_replace(None);
+        }
+    }
+
+    fn stop(&self, mode: CancelMode) {
+        if let Work::Running(handle) = &self.work {
+            handle.stop(mode);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::watch;
+
+    const JOB: u64 = 27;
+    const ATTEMPT: u32 = 2;
+    const GENERATION: u64 = 4;
+    const TOKEN: &str = "obsrcap.fixture.original";
+    const RENEWED: &str = "obsrcap.fixture.renewed";
+
+    struct Observe {
+        lease: watch::Receiver<Option<u64>>,
+        cap: watch::Receiver<CapabilityToken>,
+        cancel: watch::Receiver<CancelMode>,
+    }
+
+    fn fixture() -> Result<(Slots, Observe)> {
+        let (lease_tx, lease) = watch::channel(Some(GENERATION));
+        let (cap_tx, cap) = watch::channel(CapabilityToken::try_from(TOKEN.to_owned())?);
+        let (cancel_tx, cancel) = watch::channel(CancelMode::Unspecified);
+        let (sysrq, _) = mpsc::channel(1);
+        let (expiry, _) = grant(GENERATION, TOKEN)
+            .validate()
+            .context("invalid fixture grant")?;
+        let mut slots = Slots::new(1);
+        slots.entries[0] = Some(Assignment {
+            job_id: JOB,
+            attempt: ATTEMPT,
+            generation: GENERATION,
+            lease: Lease::Held(expiry),
+            work: Work::Running(slot::Handle {
+                lease: lease_tx,
+                cap: cap_tx,
+                cancel: cancel_tx,
+                sysrq,
+            }),
+        });
+        Ok((slots, Observe { lease, cap, cancel }))
+    }
+
+    fn grant(id: u64, token: &str) -> Grant {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("test system clock must be after the Unix epoch")
+            .as_secs();
+        Grant {
+            id,
+            expires_at: now + 600,
+            token: token.to_owned(),
+        }
+    }
+
+    fn renewed(id: u64, token: &str) -> LeaseRenewed {
+        let grant = grant(id, token);
+        LeaseRenewed {
+            job_id: JOB,
+            attempt: ATTEMPT,
+            lease_id: grant.id,
+            lease_expires_at: grant.expires_at,
+            capability_token: grant.token,
+        }
+    }
+
+    fn assign(job_id: u64, id: u64, token: &str) -> AssignJob {
+        let grant = grant(id, token);
+        AssignJob {
+            job_id,
+            attempt: ATTEMPT,
+            lease_id: grant.id,
+            lease_expires_at: grant.expires_at,
+            capability_token: grant.token,
+            ..Default::default()
+        }
+    }
+
+    fn unexpected_start(_: u32, _: AssignJob, _: CapabilityToken) -> slot::Handle {
+        panic!("an assignment that wasn't accepted tried to start a slot")
+    }
+
+    fn finished(committed: bool) -> JobFinished {
+        JobFinished {
+            job_id: JOB,
+            attempt: ATTEMPT,
+            outcome: if committed {
+                JobOutcome::Succeeded
+            } else {
+                JobOutcome::Badhost
+            }
+            .into(),
+            committed,
+        }
+    }
+
+    #[test]
+    fn w1_finished_while_disconnected_is_reported_only_after_resume() -> Result<()> {
+        let (mut slots, _) = fixture()?;
+        slots.disconnected();
+        slots.finished(0, finished(true));
+        let (send, mut receive) = mpsc::channel(1);
+
+        slots.report(&send)?;
+        assert!(receive.try_recv().is_err());
+        assert_eq!(
+            slots.resume(),
+            [ResumeJob {
+                job_id: JOB,
+                attempt: ATTEMPT,
+                lease_id: GENERATION
+            }]
+        );
+        assert_eq!(slots.free(), 0);
+
+        slots.renew(renewed(GENERATION + 1, RENEWED));
+        slots.report(&send)?;
+        let frame = receive.try_recv()?;
+        assert_eq!(frame.body, request(Outgoing::JobFinished(finished(true))));
+        assert!(slots.reported(frame.receipt.context("completion frame lacks receipt")?));
+        assert!(slots.resume().is_empty());
+        assert_eq!(slots.free(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn w2_stale_renewal_cannot_resume_but_same_generation_can_rotate_live_capability() -> Result<()>
+    {
+        let (mut slots, observed) = fixture()?;
+        slots.renew(renewed(GENERATION, RENEWED));
+        assert_eq!(observed.cap.borrow().as_str(), RENEWED);
+
+        slots.disconnected();
+        slots.renew(renewed(GENERATION, TOKEN));
+        assert_eq!(*observed.lease.borrow(), None);
+        assert_eq!(observed.cap.borrow().as_str(), RENEWED);
+
+        slots.renew(renewed(GENERATION + 1, TOKEN));
+        assert_eq!(*observed.lease.borrow(), Some(GENERATION + 1));
+        assert_eq!(observed.cap.borrow().as_str(), TOKEN);
+        Ok(())
+    }
+
+    #[test]
+    fn w2_resume_timeout_discards_and_prevents_late_lease_renewal() -> Result<()> {
+        let (mut slots, observed) = fixture()?;
+        slots.disconnected();
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(2);
+
+        slots.expire(deadline, now);
+        assert_eq!(*observed.cancel.borrow(), CancelMode::Unspecified);
+        slots.expire(deadline, deadline);
+        slots.renew(renewed(GENERATION + 1, RENEWED));
+
+        assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
+        assert_eq!(*observed.lease.borrow(), None);
+        assert_eq!(observed.cap.borrow().as_str(), TOKEN);
+        Ok(())
+    }
+
+    #[test]
+    fn w2_only_a_newer_assignment_can_resume_an_existing_slot_while_draining() -> Result<()> {
+        let (mut slots, observed) = fixture()?;
+        let (send, mut receive) = mpsc::channel(1);
+        slots.disconnected();
+
+        slots.assign(
+            &send,
+            Mode::Draining,
+            assign(JOB, GENERATION, RENEWED),
+            unexpected_start,
+        )?;
+        assert_eq!(*observed.lease.borrow(), None);
+        slots.assign(
+            &send,
+            Mode::Draining,
+            assign(JOB, GENERATION + 1, RENEWED),
+            unexpected_start,
+        )?;
+
+        assert_eq!(*observed.lease.borrow(), Some(GENERATION + 1));
+        assert_eq!(observed.cap.borrow().as_str(), RENEWED);
+        assert!(
+            receive.try_recv().is_err(),
+            "resume must not report a second JobStarted"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn w2_discard_targets_exact_attempt_and_cannot_be_weakened_or_resumed() -> Result<()> {
+        let (mut slots, observed) = fixture()?;
+        slots.disconnected();
+        let cancel = |attempt, mode: CancelMode| CancelJob {
+            job_id: JOB,
+            attempt,
+            mode: mode.into(),
+        };
+        slots.cancel(cancel(ATTEMPT - 1, CancelMode::Discard));
+        assert_eq!(*observed.cancel.borrow(), CancelMode::Unspecified);
+
+        slots.cancel(cancel(ATTEMPT, CancelMode::Discard));
+        slots.cancel(cancel(ATTEMPT, CancelMode::Kill));
+        slots.renew(renewed(GENERATION + 1, RENEWED));
+        assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
+        assert_eq!(*observed.lease.borrow(), None);
+
+        let (send, mut receive) = mpsc::channel(1);
+        slots.finished(0, finished(false));
+        slots.report(&send)?;
+        assert_eq!(
+            receive.try_recv()?.body,
+            request(Outgoing::JobFinished(finished(false)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn w6_refuses_excess_draining_and_malformed_assignments_without_starting() -> Result<()> {
+        let (occupied, _) = fixture()?;
+        let known_job = JOB + 1;
+        for (mut slots, mode, token, expected_ready) in [
+            (occupied, Mode::Accepting, TOKEN, false),
+            (Slots::new(1), Mode::Draining, TOKEN, false),
+            (Slots::new(1), Mode::Accepting, "unusable credential!", true),
+        ] {
+            let (send, mut receive) = mpsc::channel(2);
+            slots.assign(
+                &send,
+                mode,
+                assign(known_job, GENERATION + 1, token),
+                unexpected_start,
+            )?;
+            let expected = JobFinished {
+                job_id: known_job,
+                ..finished(false)
+            };
+            assert_eq!(
+                receive.try_recv()?.body,
+                request(Outgoing::JobFinished(expected))
+            );
+            if expected_ready {
+                assert_eq!(
+                    receive.try_recv()?.body,
+                    request(Outgoing::Ready(Ready { free_slots: 1 }))
+                );
+            }
+            assert!(
+                receive.try_recv().is_err(),
+                "refused assignment sent unexpected control messages"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn w9_drain_still_reports_completion_but_never_readvertises_the_slot() -> Result<()> {
+        let (mut slots, observed) = fixture()?;
+        let (send, mut receive) = mpsc::channel(2);
+        slots.advertise(&send, Mode::Draining)?;
+        slots.finished(0, finished(true));
+        slots.report(&send)?;
+
+        let frame = receive.try_recv()?;
+        assert_eq!(frame.body, request(Outgoing::JobFinished(finished(true))));
+        assert!(slots.reported(frame.receipt.context("completion frame lacks receipt")?));
+        slots.advertise(&send, Mode::Draining)?;
+        assert!(receive.try_recv().is_err());
+        assert_eq!(*observed.cancel.borrow(), CancelMode::Unspecified);
+        Ok(())
+    }
+
+    #[test]
+    fn w1_transport_drop_before_transmission_preserves_result_for_next_session() -> Result<()> {
+        let (mut slots, _) = fixture()?;
+        slots.finished(0, finished(true));
+        let (send, receive) = mpsc::channel(1);
+        slots.report(&send)?;
+        drop(receive);
+
+        slots.disconnected();
+        assert_eq!(slots.resume()[0].lease_id, GENERATION);
+        slots.renew(renewed(GENERATION + 1, RENEWED));
+        let (send, mut receive) = mpsc::channel(1);
+        slots.report(&send)?;
+        assert_eq!(
+            receive.try_recv()?.body,
+            request(Outgoing::JobFinished(finished(true)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_version_cannot_inject_control_sequences() {
+        assert_eq!(printable_version("12.\n3\u{1b}\u{202e}.4"), "12.3.4");
+        assert_eq!(printable_version(&"v".repeat(81)), "v".repeat(80));
+    }
+}
