@@ -425,6 +425,14 @@ Run `typecheck`, `test`, `sim`, `mutants`, and `transitions --check` as
 above. The runner's `sim` uses 5,000 samples with seed `0x5eed57` and also
 runs `publish_projection` from `publish/components.qnt` with `traceInit`
 and `traceStep`. The nightly jobs discover `publish` automatically.
+
+Each nightly `quint-tlc` job normally allows 60 minutes, including up to
+50 minutes for TLC. `publish/liveness` needs more time for P-L3; see the
+[`include` entry](../.github/workflows/verify-nightly.yml) for its limits.
+Update or remove that entry if `publish` is renamed or removed, or the
+matrix will add a job for the missing model. A TLC timeout is inconclusive:
+it provides neither a proof nor a counterexample.
+
 These commands route TLC to `publish_sign_tlc` in `components.qnt` and
 the publication checks in `induction.qnt` and `progress.qnt`:
 
