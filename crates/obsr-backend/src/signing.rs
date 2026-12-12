@@ -1,9 +1,14 @@
 //! Project key administration and public-key lookup for the API.
 
+use std::borrow::Cow;
+use std::iter;
+
 use obsr_db::pool::Db;
 use obsr_db::sign::{PgSigningKeys, SigningKeyError, SigningKeyRepository};
+use obsr_db::source::projects::{PgProjects, ProjectError, ProjectRepository};
 use obsr_model::types::ProjectName;
 use obsr_storage_client::sign::{self, SignClient};
+use sqlx::PgConnection;
 use thiserror::Error;
 use tonic::Code;
 
@@ -11,12 +16,34 @@ use tonic::Code;
 #[derive(Clone)]
 pub struct SigningKeys {
     db: Db,
-    client: SignClient,
+    client: Option<SignClient>,
+}
+
+/// Scope that owns a signing key, independent of the project requesting it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyOwner {
+    /// The project itself or one of its ancestors.
+    Project(ProjectName),
+    /// The installation-wide fallback key.
+    Global,
+}
+
+impl KeyOwner {
+    /// The `_keyinfo` project attribute, omitted for a global key.
+    #[must_use]
+    pub fn project(&self) -> Option<&ProjectName> {
+        match self {
+            Self::Project(name) => Some(name),
+            Self::Global => None,
+        }
+    }
 }
 
 /// The same certificate in the forms needed by `_pubkey` and `_keyinfo`.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectKey {
+    /// Scope holding this certificate.
+    pub owner: KeyOwner,
     /// ASCII-armored OpenPGP certificate.
     pub armored: String,
     /// Public fields parsed from that certificate.
@@ -24,7 +51,7 @@ pub struct ProjectKey {
 }
 
 /// Certificate fields exposed by `_keyinfo`.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicKeyInfo {
     /// Public-key algorithm.
     pub algo: String,
@@ -41,10 +68,11 @@ pub struct PublicKeyInfo {
 }
 
 impl ProjectKey {
-    fn parse(armored: String) -> Result<Self, SigningError> {
+    fn parse(armored: String, owner: KeyOwner) -> Result<Self, SigningError> {
         let info = sign::PublicKeyInfo::from_armored(&armored)
             .map_err(|_| SigningError::InvalidCertificate)?;
         Ok(Self {
+            owner,
             armored,
             info: PublicKeyInfo {
                 algo: info.algo,
@@ -62,6 +90,9 @@ impl ProjectKey {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SigningError {
+    /// No signer is configured for key administration. The API should return HTTP 503.
+    #[error("signer not configured")]
+    NotConfigured,
     /// No matching project or key.
     #[error("signing key or project not found")]
     NotFound,
@@ -80,12 +111,15 @@ pub enum SigningError {
     /// The certificate cannot be interpreted as a project key.
     #[error("invalid signing certificate")]
     InvalidCertificate,
-    /// Unable to obtain a database connection.
+    /// Database connection or transaction failure.
     #[error("signing database unavailable")]
     Connection(#[source] sqlx::Error),
     /// Public key resolution failed.
     #[error("signing key lookup failed")]
     Lookup(#[from] SigningKeyError),
+    /// The project owning a public key could not be looked up.
+    #[error("signing key owner lookup failed")]
+    ProjectLookup(#[from] ProjectError),
 }
 
 impl From<tonic::Status> for SigningError {
@@ -109,7 +143,23 @@ impl SigningKeys {
     ) -> Result<Self, SigningError> {
         let client =
             SignClient::new(endpoint, token_path).map_err(|_| SigningError::InvalidArgument)?;
-        Ok(Self { db, client })
+        Ok(Self {
+            db,
+            client: Some(client),
+        })
+    }
+
+    /// Query PostgreSQL without a signer endpoint or service token.
+    ///
+    /// Both [`Self::create_key`] and [`Self::extend_key`] return
+    /// [`SigningError::NotConfigured`] before performing any I/O.
+    #[must_use]
+    pub fn read_only(db: Db) -> Self {
+        Self { db, client: None }
+    }
+
+    fn client(&self) -> Result<&SignClient, SigningError> {
+        self.client.as_ref().ok_or(SigningError::NotConfigured)
     }
 
     /// Generate a project key, replacing any existing project-owned key.
@@ -119,10 +169,10 @@ impl SigningKeys {
         expire_days: Option<u32>,
     ) -> Result<ProjectKey, SigningError> {
         let key = self
-            .client
+            .client()?
             .create_key(project.as_str(), expire_days)
             .await?;
-        ProjectKey::parse(key.public_key)
+        ProjectKey::parse(key.public_key, KeyOwner::Project(project.clone()))
     }
 
     /// Extend only the project's own key, never an inherited certificate.
@@ -131,23 +181,93 @@ impl SigningKeys {
         project: &ProjectName,
         days: Option<u32>,
     ) -> Result<ProjectKey, SigningError> {
-        let key = self.client.extend_key(project.as_str(), days).await?;
-        ProjectKey::parse(key.public_key)
+        let key = self.client()?.extend_key(project.as_str(), days).await?;
+        ProjectKey::parse(key.public_key, KeyOwner::Project(project.clone()))
     }
 
     /// Resolve the nearest active project, ancestor or global key directly from PostgreSQL.
+    ///
+    /// Callers must first check that the requested project exists, returning 404 if not.
+    /// For `_pubkey`, return 404 unless `key.owner == KeyOwner::Project(requested_project)`.
+    /// For `_keyinfo`, use [`KeyOwner::project`] to report the actual owner.
     pub async fn public_key(&self, project: &ProjectName) -> Result<ProjectKey, SigningError> {
-        let mut conn = self
+        // Resolve the key and its owner's live name in the same snapshot, even
+        // if an ancestor is deleted and recreated under the same name.
+        let mut tx = self
             .db
             .pool()
-            .acquire()
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await
             .map_err(SigningError::Connection)?;
         let key = PgSigningKeys
-            .resolve(&mut conn, project)
+            .resolve(&mut tx, project)
             .await?
             .ok_or(SigningError::NotFound)?;
-        drop(conn);
-        ProjectKey::parse(key.public_key)
+        let owner = match key.project_id {
+            Some(id) => key_owner(&mut tx, project, id).await?,
+            None => KeyOwner::Global,
+        };
+        tx.commit().await.map_err(SigningError::Connection)?;
+        ProjectKey::parse(key.public_key, owner)
+    }
+}
+
+async fn key_owner(
+    conn: &mut PgConnection,
+    project: &ProjectName,
+    id: i64,
+) -> Result<KeyOwner, SigningError> {
+    let parents = project.parents().map(|name| name.parse().map(Cow::Owned));
+    for scope in iter::once(Ok(Cow::Borrowed(project))).chain(parents) {
+        let name = scope.map_err(|_| SigningError::NotFound)?;
+        if let Some(owner) = PgProjects.get_by_name(conn, &name).await?
+            && owner.id == id
+        {
+            return Ok(KeyOwner::Project(owner.name));
+        }
+    }
+    Err(SigningError::NotFound)
+}
+
+#[cfg(test)]
+mod tests {
+    use obsr_db::storage::{
+        NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
+    };
+    use obsr_db::testing::TestDb;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn owner_must_match_a_live_project_id_in_the_chain() -> anyhow::Result<()> {
+        let test = TestDb::start().await;
+        let mut tx = test.db().pool().begin().await?;
+        for kind in [ShardKind::Src, ShardKind::Repo] {
+            PgStorageShards
+                .register_shard(
+                    &mut tx,
+                    NewStorageShard {
+                        kind,
+                        name: "main",
+                        internal_url: "http://storage.test",
+                        external_url: "http://storage.test",
+                        default: ShardDefault::Promote,
+                    },
+                )
+                .await?;
+        }
+        let child = "A:B".parse()?;
+        let parent = "A".parse()?;
+        let unrelated = PgProjects.create(&mut tx, &"X".parse()?).await?;
+        let old = PgProjects.create(&mut tx, &parent).await?;
+        PgProjects.soft_delete(&mut tx, old.id).await?;
+        PgProjects.create(&mut tx, &parent).await?;
+        for id in [old.id, unrelated.id] {
+            assert!(matches!(
+                key_owner(&mut tx, &child, id).await,
+                Err(SigningError::NotFound)
+            ));
+        }
+        Ok(())
     }
 }

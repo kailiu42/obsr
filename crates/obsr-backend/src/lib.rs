@@ -33,5 +33,5 @@ pub use published::{PublishedDownload, PublishedListEntry, PublishedRepos};
 pub use repository_binaries::{
     RepositoryBinaries, RepositoryChange, RepositoryUploadOptions, UploadStream,
 };
-pub use signing::{ProjectKey, PublicKeyInfo, SigningError, SigningKeys};
+pub use signing::{KeyOwner, ProjectKey, PublicKeyInfo, SigningError, SigningKeys};
 pub use worker_status::WorkerStatusService;
