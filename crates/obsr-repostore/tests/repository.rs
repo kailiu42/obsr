@@ -58,6 +58,75 @@ async fn put_rpm_selects_publishes_and_requests_a_scan() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn uploads_download_by_original_name_not_by_canonical_name() -> anyhow::Result<()> {
+    const FIRST: &str = "obsr-repostore-fixture-1-1.noarch.rpm";
+    const SECOND: &str = "obsr-repostore-fixture-2-1.noarch.rpm";
+
+    let fixture = Fixture::start().await?;
+    upload(&fixture, FIRST, RPM_1).await?;
+    upload(&fixture, SECOND, RPM_2).await?;
+    assert_uploads(&fixture, &[(FIRST, RPM_1), (SECOND, RPM_2)]).await?;
+    assert_selected(&fixture, &Producer::Volatile, RPM_2).await?;
+
+    for (name, rpm) in [(FIRST, RPM_1), (SECOND, RPM_2)] {
+        let path = repository_path(name);
+        let response = fixture.download(&path).await;
+        assert_eq!(response.status(), StatusCode::OK, "GET {name}");
+        assert_eq!(
+            response.headers()[header::ETAG],
+            format!("\"{}\"", file(name, rpm).sha256.as_str()),
+            "GET {name}"
+        );
+        assert_eq!(bytes(response).await, rpm, "GET {name}");
+
+        let head = send(
+            &fixture.app,
+            Method::HEAD,
+            &path,
+            SERVICE,
+            &[],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(head.status(), StatusCode::OK, "HEAD {name}");
+        assert_eq!(
+            head.headers()[header::CONTENT_LENGTH],
+            rpm.len().to_string(),
+            "HEAD {name}"
+        );
+        assert!(
+            bytes(head).await.is_empty(),
+            "HEAD {name} must not send a body"
+        );
+
+        let partial = send(
+            &fixture.app,
+            Method::GET,
+            &path,
+            SERVICE,
+            &[("range", "bytes=2-5")],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(
+            partial.status(),
+            StatusCode::PARTIAL_CONTENT,
+            "GET range {name}"
+        );
+        assert_eq!(
+            partial.headers()[header::CONTENT_RANGE],
+            format!("bytes 2-5/{}", rpm.len()),
+            "GET range {name}"
+        );
+        assert_eq!(bytes(partial).await, &rpm[2..=5], "GET range {name}");
+    }
+    // `assert_selected` also verifies that the canonical name is not downloadable.
+    assert_download_missing(&fixture, "missing.rpm").await;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn cpio_stores_all_members_but_selects_only_packages() -> anyhow::Result<()> {
     let fixture = Fixture::start().await?;
     let generation = upload(&fixture, ARCHIVE, bundle(RPM_1)).await?;
@@ -73,12 +142,8 @@ async fn cpio_stores_all_members_but_selects_only_packages() -> anyhow::Result<(
         "1",
     )
     .await?;
-    for name in [META, ISO] {
-        assert_eq!(
-            fixture.download(&repository_path(name)).await.status(),
-            StatusCode::NOT_FOUND,
-            "{name} must not be a :full entry"
-        );
+    for (name, data) in [(META, META_BYTES), (ISO, ISO_BYTES)] {
+        assert_download(&fixture, name, data).await;
     }
     fixture.close().await;
     Ok(())
@@ -152,6 +217,7 @@ async fn delete_removes_upload_and_companion_but_not_build_results() -> anyhow::
     assert!(selected(&fixture).await?.is_empty());
     for name in [META, PAYLOAD] {
         assert!(!producer_path(&fixture)?.join(name).try_exists()?);
+        assert_download_missing(&fixture, name).await;
     }
     assert!(!full_path(&fixture)?.try_exists()?);
     assert_missing(delete(&fixture, PAYLOAD).await, PAYLOAD).await?;
@@ -180,6 +246,7 @@ async fn a_build_outranks_an_upload_until_the_build_is_wiped() -> anyhow::Result
     fixture.commit_rpm(RPM_1, FIRST_LOG).await?;
     assert!(importer::import_one(&fixture.store.state).await?);
     assert_selected(&fixture, &Producer::Package(fixture.package.clone()), RPM_1).await?;
+    assert_download(&fixture, PAYLOAD, RPM_2).await;
 
     let response = send(
         &fixture.app,
@@ -650,10 +717,32 @@ async fn assert_selected(fixture: &Fixture, producer: &Producer, rpm: &[u8]) -> 
     assert_eq!(selected.name.as_str(), FULL_NAME);
     assert_eq!(&selected.binary.package, producer);
     assert_eq!(selected.binary.file.sha256, file(FULL_NAME, rpm).sha256);
-    let response = fixture.download(&repository_path(FULL_NAME)).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(bytes(response).await, rpm);
+    let listed_name = selected.listed_name().as_str();
+    match producer {
+        Producer::Volatile => {
+            assert_eq!(listed_name, selected.binary.file.filename.as_str());
+            if listed_name != FULL_NAME {
+                assert_download_missing(fixture, FULL_NAME).await;
+            }
+        }
+        Producer::Package(_) => assert_eq!(listed_name, FULL_NAME),
+    }
+    assert_download(fixture, listed_name, rpm).await;
     Ok(())
+}
+
+async fn assert_download(fixture: &Fixture, name: &str, data: &[u8]) {
+    let response = fixture.download(&repository_path(name)).await;
+    assert_eq!(response.status(), StatusCode::OK, "GET {name}");
+    assert_eq!(bytes(response).await, data, "GET {name}");
+}
+
+async fn assert_download_missing(fixture: &Fixture, name: &str) {
+    assert_eq!(
+        fixture.download(&repository_path(name)).await.status(),
+        StatusCode::NOT_FOUND,
+        "GET {name}"
+    );
 }
 
 async fn assert_scans(fixture: &Fixture, expected: usize) -> anyhow::Result<()> {

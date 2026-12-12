@@ -399,7 +399,11 @@ impl StorageClient {
         .await
     }
 
-    /// Opens the result selected by a `:full` name for streaming download.
+    /// Opens a file by its OBS `_repository` filename for streaming download.
+    ///
+    /// Builds use canonical `:full` names and uploads use their original names
+    /// (see `FullBinary::listed_name`). Older uploads and `.meta` or `.iso`
+    /// files are downloadable even when not listed.
     ///
     /// # Errors
     ///

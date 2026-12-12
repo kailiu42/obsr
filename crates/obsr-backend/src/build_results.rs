@@ -12,7 +12,7 @@ mod status;
 
 pub use status::ResultQuery;
 
-/// Reads build status and opens package files or repository-wide selections.
+/// Reads build status and opens package or repository files.
 pub trait BuildResults: Send + Sync {
     /// Reads repository and package statuses after applying the requested filters.
     ///
@@ -35,7 +35,9 @@ pub trait BuildResults: Send + Sync {
         package: &MultibuildName,
     ) -> impl Future<Output = Result<Vec<Binary>, BackendError>> + Send;
 
-    /// Lists the repository-wide `:full` selections in filename order.
+    /// Lists selected binaries in canonical `:full` name order.
+    ///
+    /// Use [`FullBinary::listed_name`] for the OBS `_repository` filename.
     ///
     /// # Errors
     ///
@@ -58,7 +60,11 @@ pub trait BuildResults: Send + Sync {
         range: Option<ByteRange>,
     ) -> impl Future<Output = Result<Download, BackendError>> + Send;
 
-    /// Opens the file selected under a repository-wide `:full` name.
+    /// Opens a file by its OBS `_repository` filename.
+    ///
+    /// Builds use canonical `:full` names and uploads use their original names
+    /// (see [`FullBinary::listed_name`]). Older uploads and `.meta` or `.iso`
+    /// files are downloadable even when not listed.
     ///
     /// # Errors
     ///
