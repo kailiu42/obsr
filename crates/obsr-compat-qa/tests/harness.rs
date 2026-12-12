@@ -174,6 +174,17 @@ async fn serve(
         "revision" => {
             xml(r#"<revision rev="123" time="1" user="member" note="membership"></revision>"#)
         }
+        "shared-prose" => xml(
+            "<status><summary>robot rights are required to modify this package</summary></status>",
+        ),
+        "identity-login" if endpoint.bearer => xml(r#"<revision user="robot"/>"#),
+        "identity-login" => xml(r#"<revision user="member"/>"#),
+        "changed-prose" if endpoint.bearer => xml(
+            "<status><summary>robot rights are required to delete this package</summary></status>",
+        ),
+        "changed-prose" => xml(
+            "<status><summary>member rights are required to modify this package</summary></status>",
+        ),
         "file/123" if !endpoint.bearer => xml(r#"<file srcmd5="a"><title>oracle</title></file>"#),
         "file/456" if endpoint.bearer && endpoint.setups.load(Ordering::Relaxed) == 1 => {
             xml(r#"<file srcmd5="b"><title>candidate</title></file>"#)
@@ -614,5 +625,106 @@ async fn authenticated_record_replay_diff_and_offline_check() -> Result<()> {
     cli(root, &["check-recordings", "--recordings", "recordings"], 1)?;
     fs::write(recording.join("001-revision.body.xml"), "<corrupt/>")?;
     cli(root, &["check-recordings", "--recordings", "recordings"], 2)?;
+    Ok(())
+}
+
+const LOGIN_REWRITES: &str = r#"
+id = "smoke/login-rewrites"
+description = "Distinguish shared prose from target-specific logins"
+
+[[steps]]
+kind = "http"
+name = "shared-prose"
+identity = "member"
+request = { method = "GET", path = "/shared-prose" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "identity-login"
+identity = "member"
+request = { method = "GET", path = "/identity-login" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "changed-prose"
+identity = "member"
+request = { method = "GET", path = "/changed-prose" }
+expect = { status = 200 }
+body = { kind = "xml" }
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_rewrites_preserve_shared_prose_in_replay_and_diff() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let basic = spawn(&Endpoint::new(false)).await?;
+    let bearer = spawn(&Endpoint::new(true)).await?;
+    make_config(root, &basic, &bearer)?;
+    fs::write(
+        root.join("scenarios/smoke/login-rewrites.toml"),
+        LOGIN_REWRITES,
+    )?;
+
+    let suite = "smoke/login-rewrites";
+    cli(
+        root,
+        &[
+            "record",
+            "--target",
+            "basic",
+            "--suite",
+            suite,
+            "--out",
+            "recordings",
+        ],
+        0,
+    )?;
+    let replay = [
+        "replay",
+        "--target",
+        "bearer",
+        "--suite",
+        suite,
+        "--recordings",
+        "recordings",
+    ];
+    let diff = [
+        "diff", "--left", "basic", "--right", "bearer", "--suite", suite,
+    ];
+    let report_path = root.join("report/report.json");
+    let expected = [
+        ("shared-prose", "pass"),
+        ("identity-login", "pass"),
+        ("changed-prose", "diff"),
+    ];
+    for args in [replay.as_slice(), diff.as_slice()] {
+        cli(root, args, 1)?;
+        let report: Value = serde_json::from_slice(&fs::read(&report_path)?)?;
+        let steps = report["steps"].as_array().context("report steps")?;
+        assert_eq!(steps.len(), expected.len(), "{} report: {steps:?}", args[0]);
+        for (step, (name, status)) in steps.iter().zip(expected) {
+            assert_eq!(step["step"], name, "{} report step", args[0]);
+            assert_eq!(
+                step["status"], status,
+                "{} report for {name}: {step}",
+                args[0]
+            );
+        }
+    }
+    cli(
+        root,
+        &[
+            "check-recordings",
+            "--suite",
+            suite,
+            "--recordings",
+            "recordings",
+        ],
+        0,
+    )?;
     Ok(())
 }

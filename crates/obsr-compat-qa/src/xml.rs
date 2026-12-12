@@ -167,12 +167,12 @@ pub(crate) fn normalize(
             }
             for attribute in &mut element.attributes {
                 if !is_checksum(&attribute.name) {
-                    rewrites.apply(&mut attribute.value);
+                    attribute.origin = rewrites.apply(&mut attribute.value);
                 }
             }
             for child in &mut element.children {
-                if let Content::Text(text) = child {
-                    rewrites.apply(text);
+                if let Content::Text(text, origin) = child {
+                    *origin = rewrites.apply(text);
                 }
             }
         }
@@ -208,19 +208,23 @@ pub(crate) fn normalize(
                     element.optional = mask.optional();
                     let mut has_text = false;
                     for child in &mut element.children {
-                        if let Content::Text(text) = child {
+                        if let Content::Text(text, origin) = child {
+                            *origin = None;
                             text.clear();
                             text.push_str(MASKED);
                             has_text = true;
                         }
                     }
                     if !has_text && element.children.is_empty() {
-                        element.children.push(Content::Text(MASKED.to_owned()));
+                        element
+                            .children
+                            .push(Content::Text(MASKED.to_owned(), None));
                     }
                 }
                 Target::Attribute(_, index) => {
                     let attribute = &mut element.attributes[index];
                     attribute.optional = mask.optional();
+                    attribute.origin = None;
                     attribute.value.clear();
                     attribute.value.push_str(MASKED);
                 }

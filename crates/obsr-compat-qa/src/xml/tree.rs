@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use roxmltree::{Document, Node, ParsingOptions};
 
 use super::selector::{Selector, Target, name_matches};
+use crate::rewrite::Origin;
 
 const MAX_NODES: u32 = 100_000;
 // Bound the stack used by recursive traversal independently of the node limit.
@@ -24,7 +25,7 @@ pub(super) enum Whitespace {
 #[derive(Debug)]
 pub(super) enum Content {
     Element(usize),
-    Text(String),
+    Text(String, Option<Box<Origin>>),
 }
 
 #[derive(Debug)]
@@ -32,6 +33,7 @@ pub(super) struct Attribute {
     pub(super) name: String,
     namespace: Option<String>,
     pub(super) value: String,
+    pub(super) origin: Option<Box<Origin>>,
     pub(super) optional: bool,
 }
 
@@ -169,6 +171,7 @@ impl Tree {
                 name: source[attribute.range_qname()].to_owned(),
                 namespace: attribute.namespace().map(str::to_owned),
                 value: attribute.value().to_owned(),
+                origin: None,
                 optional: false,
             })
             .collect();
@@ -210,10 +213,10 @@ impl Tree {
                 )?));
             } else if !strip_here && let Some(value) = text(child).filter(|value| !value.is_empty())
             {
-                if let Some(Content::Text(previous)) = children.last_mut() {
+                if let Some(Content::Text(previous, _)) = children.last_mut() {
                     previous.push_str(value);
                 } else {
-                    children.push(Content::Text(value.to_owned()));
+                    children.push(Content::Text(value.to_owned(), None));
                 }
             }
         }
@@ -250,7 +253,7 @@ impl Tree {
         let element_ids = || {
             children.iter().filter_map(|child| match child {
                 Content::Element(id) => Some(*id),
-                Content::Text(_) => None,
+                Content::Text(..) => None,
             })
         };
         let mut names = HashMap::<&str, (usize, usize)>::new();
@@ -311,7 +314,7 @@ impl Tree {
         let mut children = mem::take(&mut self.elements[id].children);
         children.sort_by_cached_key(|child| match child {
             Content::Element(id) => self.canonical(*id),
-            Content::Text(_) => unreachable!("sortable children are all elements"),
+            Content::Text(..) => unreachable!("sortable children are all elements"),
         });
         self.elements[id].children = children;
         self.index_children(id);
@@ -348,7 +351,7 @@ impl Tree {
         output.push('>');
         for child in &element.children {
             match child {
-                Content::Text(text) => escape(output, text, Escape::Text),
+                Content::Text(text, _) => escape(output, text, Escape::Text),
                 Content::Element(id) => self.write_element(*id, output),
             }
         }
@@ -367,7 +370,7 @@ impl Tree {
         for child in &self.elements[id].children {
             match child {
                 Content::Element(id) => self.write_string_value(*id, value),
-                Content::Text(text) => value.push_str(text),
+                Content::Text(text, _) => value.push_str(text),
             }
         }
     }

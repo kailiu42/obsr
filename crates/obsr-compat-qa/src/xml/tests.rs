@@ -166,6 +166,61 @@ fn mask_and_rewrite_preserve_shape_and_require_strict_values() {
 }
 
 #[test]
+fn protection_error_prose_is_equal_across_admin_login_rewrites() {
+    let body = r#"<status code="change_package_protection_level">
+  <summary>admin rights are required to raise the protection level of a package</summary>
+</status>"#;
+    let options = Options::default();
+    let normalize_with_login = |body: &str, login: &str| {
+        normalize(
+            body.as_bytes(),
+            &options,
+            &Rewrites {
+                logins: [("admin".to_owned(), login.to_owned())].into(),
+                ..Rewrites::default()
+            },
+        )
+        .unwrap()
+    };
+    let upstream = normalize_with_login(body, "Admin");
+    let target = normalize_with_login(body, "admin");
+    let differences = upstream.diff(&target);
+    assert!(differences.is_empty(), "{differences:?}");
+    let differences = target.diff(&upstream);
+    assert!(differences.is_empty(), "{differences:?}");
+
+    let changed = normalize_with_login(&body.replace("raise", "lower"), "admin");
+    let differences = upstream.diff(&changed);
+    assert_eq!(differences.len(), 1, "{differences:?}");
+    assert_eq!(differences[0].kind, "text-changed");
+    assert_eq!(differences[0].path, "/status/summary");
+}
+
+#[test]
+fn identical_original_values_cannot_bypass_masks() {
+    let body = b"<event actor='admin'>admin</event>";
+    let options: Options = toml::from_str("mask = ['/event', '/event/@actor']").unwrap();
+    let rewrites = Rewrites {
+        logins: [("admin".to_owned(), "admin".to_owned())].into(),
+        ..Rewrites::default()
+    };
+    let masked = normalize(body, &options, &rewrites).unwrap();
+    let unmasked = normalize(body, &Options::default(), &rewrites).unwrap();
+
+    let differences = masked.diff(&unmasked);
+    assert_eq!(differences.len(), 2, "{differences:?}");
+    let expected = [
+        ("/event/@actor", "attribute-changed"),
+        ("/event", "text-changed"),
+    ];
+    for (difference, (path, kind)) in differences.iter().zip(expected) {
+        assert_eq!(difference.path, path);
+        assert_eq!(difference.kind, kind);
+        assert_eq!(difference.before.as_deref(), Some("{{masked}}"));
+    }
+}
+
+#[test]
 fn masks_cannot_touch_checksums_via_wildcards_or_child_text() {
     let input = b"<r xmlns:s='urn:sum'><s:srcmd5><part>1</part></s:srcmd5>\
                   <sibling s:md5='2'/></r>";
