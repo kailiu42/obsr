@@ -351,6 +351,47 @@ mod tests {
 
     use super::*;
 
+    // Minimal v4 binary RSA/SHA-256 packet for testing serialization, not verification.
+    const SIGNATURE: &[u8] = &[
+        0xc2, 29, 4, 0, 1, 8, 0, 6, 5, 2, 0x65, 0, 0, 0, 0, 10, 9, 16, 1, 2, 3, 4, 5, 6, 7, 8, 0,
+        0, 0, 1, 1,
+    ];
+
+    fn fixture(name: &str) -> anyhow::Result<RpmFile> {
+        let file = File::open(format!(
+            "{}/tests/data/{name}.rpm",
+            env!("CARGO_MANIFEST_DIR")
+        ))?;
+        let len = file.metadata()?.len();
+        Ok(RpmFile::read(file, len)?)
+    }
+
+    #[test]
+    fn matches_rpm_rs_signed_prefix() -> anyhow::Result<()> {
+        use sha2::{Digest as _, Sha256};
+
+        for (name, expected) in [
+            (
+                "fixture-1",
+                [
+                    160, 3, 69, 146, 252, 241, 62, 21, 236, 96, 128, 244, 3, 105, 72, 191, 192,
+                    130, 11, 121, 243, 211, 117, 191, 127, 233, 54, 186, 115, 159, 218, 0,
+                ],
+            ),
+            (
+                "fixture-2",
+                [
+                    188, 183, 77, 225, 176, 112, 244, 92, 18, 253, 128, 26, 13, 120, 119, 190, 150,
+                    50, 11, 158, 80, 200, 82, 198, 59, 91, 185, 150, 182, 217, 206, 148,
+                ],
+            ),
+        ] {
+            let prefix = fixture(name)?.signed_prefix(SIGNATURE.to_vec())?;
+            assert_eq!(Sha256::digest(prefix).as_slice(), expected, "{name}");
+        }
+        Ok(())
+    }
+
     fn entry(tag: u32, kind: u32, offset: u32, count: u32) -> [u8; INDEX_ENTRY_BYTES] {
         [tag, kind, offset, count]
             .map(u32::to_be_bytes)
