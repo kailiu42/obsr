@@ -48,8 +48,8 @@ Run these from the repository root:
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked --features obsr-publisher/testing -- -D warnings
+cargo test --workspace --locked --features obsr-publisher/testing
 cargo xtask check-arch
 cargo deny --locked check
 ```
