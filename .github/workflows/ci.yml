@@ -17,6 +17,8 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: '0'
+  # Include features required by gated PR test targets in both lint and test jobs.
+  CI_TEST_FEATURES: obsr-publisher/testing
   SQLX_OFFLINE: 'true'
 
 jobs:
@@ -76,7 +78,7 @@ jobs:
       # obsr-solv-sys builds the vendored libsolv and runs bindgen.
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked --features "$CI_TEST_FEATURES" -- -D warnings
 
   test:
     runs-on: ubuntu-24.04
@@ -92,7 +94,7 @@ jobs:
       # obsr-solv-sys builds the vendored libsolv and runs bindgen.
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev libxml2-utils createrepo-c
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo test --workspace --locked --features obsr-publisher/testing
+      - run: cargo test --workspace --locked --features "$CI_TEST_FEATURES"
       - run: cargo run -p obsr-compat-qa --locked -- check-recordings
 
   kani:
