@@ -6,8 +6,6 @@ accepted = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "BSL-1.0",
-    # libbz2-rs-sys via rpm/signature-pgp, as approved in deny.toml.
-    "bzip2-1.0.6",
     "CC0-1.0",
     "CDLA-Permissive-2.0",
     "GPL-2.0-or-later",

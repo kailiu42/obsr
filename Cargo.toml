@@ -84,8 +84,8 @@ redis = { version = "~1.8.4", default-features = false, features = ["tokio-rustl
 regex = "1.13"
 reqwest = { version = "0.13", features = ["form", "json"] }
 roxmltree = "0.21"
-# signature-meta alone lacks the parse_signature_info backend in rpm 0.30.2.
-rpm = { version = "0.30.2", default-features = false, features = ["signature-pgp"] }
+# Repostore writes signature tags directly to avoid a second rPGP stack (OBSR-122).
+rpm = { version = "0.30.2", default-features = false }
 # Public parameters in rPGP 0.22 use the rsa 0.9 types.
 rsa = { version = "0.9.10", default-features = false }
 rustix = { version = "1", features = ["process", "fs", "system", "mount"] }

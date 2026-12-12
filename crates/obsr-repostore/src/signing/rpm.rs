@@ -2,13 +2,15 @@ use std::fs::File;
 use std::io::{self, Read as _, Write};
 
 use anyhow::Context as _;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use obsr_storage_client::sign::openpgp::{Detached, SigParams};
 use pgp::composed::{Deserializable as _, DetachedSignature, SignedPublicKey};
 use pgp::crypto::hash::HashAlgorithm;
-use pgp::packet::{SignatureType, SignatureVersion};
+use pgp::crypto::public_key::PublicKeyAlgorithm;
+use pgp::packet::{Packet, PacketParser, SignatureType, SignatureVersion};
 use rpm::{
-    Header, HeaderEntry, IndexSignatureTag as Tag, IndexTag, LEAD_SIZE, PackageMetadata, RpmFormat,
-    SignatureHeaderBuilder,
+    Header, HeaderEntry, IndexData, IndexSignatureTag as Tag, IndexTag, LEAD_SIZE, PackageMetadata,
+    RpmFormat, SignatureHeaderBuilder,
 };
 
 use super::steps::StepError;
@@ -103,20 +105,21 @@ impl RpmFile {
     }
 
     pub(super) fn signed_prefix(&mut self, signature: Vec<u8>) -> Result<Vec<u8>, StepError> {
+        validate_signature(&signature)?;
         let format = format(&self.metadata);
         let builder =
             SignatureHeaderBuilder::from_existing(&self.metadata.signature).map_err(|error| {
                 StepError::permanent(format!("cannot read old RPM signature header: {error}"))
             })?;
-        let signature = builder
+        let unsigned = builder
             .format(format)
             .clear_signatures()
-            .add_openpgp_signature(signature)
             .calculate_digests(&self.header)
             .build()
             .context("building RPM signature header")
             .map_err(StepError::retry)?;
-        self.metadata.signature = keep_payload_tags(signature, &self.metadata.signature)?;
+        self.metadata.signature =
+            signature_header(unsigned, &self.metadata.signature, format, signature)?;
         let prefix_len = self.metadata.get_package_segment_offsets().header as usize;
         let mut writer = PrefixWriter {
             bytes: Vec::with_capacity(prefix_len),
@@ -131,25 +134,45 @@ impl RpmFile {
     }
 }
 
-fn keep_payload_tags(
-    signed: Header<Tag>,
+fn validate_signature(bytes: &[u8]) -> Result<(), StepError> {
+    let mut packets = PacketParser::new(bytes);
+    if let Some(Ok(Packet::Signature(sig))) = packets.next()
+        && packets.into_inner().is_empty()
+        && sig.version() == SignatureVersion::V4
+        && sig.typ() == Some(SignatureType::Binary)
+        && sig.hash_alg() == Some(HashAlgorithm::Sha256)
+        && sig
+            .config()
+            .is_some_and(|config| config.pub_alg == PublicKeyAlgorithm::RSA)
+    {
+        return Ok(());
+    }
+    Err(StepError::permanent(
+        "expected one v4 binary RSA/SHA-256 signature",
+    ))
+}
+
+fn signature_header(
+    unsigned: Header<Tag>,
     original: &Header<Tag>,
+    format: RpmFormat,
+    signature: Vec<u8>,
 ) -> Result<Header<Tag>, StepError> {
+    let openpgp = HeaderEntry::new(
+        Tag::RPMSIGTAG_OPENPGP.into(),
+        IndexData::StringArray(vec![STANDARD.encode(&signature)]),
+    );
+    let rsa = (format == RpmFormat::V4)
+        .then(|| HeaderEntry::new(Tag::RPMSIGTAG_RSA.into(), IndexData::Bin(signature)));
     // Header and payload bytes are unchanged. Keep legacy integrity metadata for packages
     // predating the payload digest in the main header; the builder drops these tags.
-    let mut preserved = LEGACY_PAYLOAD_TAGS
-        .into_iter()
-        .filter_map(|tag| {
-            original
-                .entry(tag)
-                .ok()
-                .map(|data| HeaderEntry::new(tag.into(), data))
-        })
-        .peekable();
-    if preserved.peek().is_none() {
-        return Ok(signed);
-    }
-    let entries = signed
+    let preserved = LEGACY_PAYLOAD_TAGS.into_iter().filter_map(|tag| {
+        original
+            .entry(tag)
+            .ok()
+            .map(|data| HeaderEntry::new(tag.into(), data))
+    });
+    let entries = unsigned
         .get_all_entries()
         .context("reading rebuilt RPM tags")
         .map_err(StepError::retry)?;
@@ -158,7 +181,9 @@ fn keep_payload_tags(
             .into_iter()
             .filter(|(tag, _)| *tag != u32::from(Tag::HEADER_SIGNATURES))
             .map(|(tag, data)| HeaderEntry::new(tag, data))
-            .chain(preserved),
+            .chain(preserved)
+            .chain([openpgp])
+            .chain(rsa),
         Tag::HEADER_SIGNATURES,
     ))
 }
@@ -388,6 +413,50 @@ mod tests {
         ] {
             let prefix = fixture(name)?.signed_prefix(SIGNATURE.to_vec())?;
             assert_eq!(Sha256::digest(prefix).as_slice(), expected, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v6_writes_only_the_modern_signature() -> anyhow::Result<()> {
+        let mut rpm = fixture("fixture-1")?;
+        rpm.metadata.signature = SignatureHeaderBuilder::new()
+            .format(RpmFormat::V6)
+            .calculate_digests(&rpm.header)
+            .build()?;
+        let prefix = rpm.signed_prefix(SIGNATURE.to_vec())?;
+        let rebuilt = PackageMetadata::parse(&mut prefix.as_slice().chain(rpm.header.as_slice()))?;
+        assert!(rebuilt.signature.entry_is_present(Tag::RPMSIGTAG_OPENPGP));
+        assert!(!rebuilt.signature.entry_is_present(Tag::RPMSIGTAG_RSA));
+        assert!(!rebuilt.signature.entry_is_present(Tag::RPMSIGTAG_SHA1));
+        let signatures = rebuilt.raw_signatures()?;
+        assert_eq!(signatures.len(), 1);
+        assert_eq!(signatures[0].as_ref(), SIGNATURE);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_packets_before_replacing_signature_header() -> anyhow::Result<()> {
+        let mut rpm = fixture("fixture-1")?;
+        let original = rpm.metadata.signature.get_all_entries()?;
+        let mut dsa = SIGNATURE.to_vec();
+        dsa[4] = 17; // DSA has two MPIs.
+        dsa.extend([0, 1, 1]);
+        dsa[1] += 3;
+        let mut sha1 = SIGNATURE.to_vec();
+        sha1[5] = 2;
+        for packet in [
+            dsa,
+            sha1,
+            SIGNATURE.repeat(2),
+            SIGNATURE[..10].to_vec(),
+            [SIGNATURE, &[0xc2]].concat(),
+        ] {
+            assert!(matches!(
+                rpm.signed_prefix(packet),
+                Err(StepError::Permanent(_))
+            ));
+            assert_eq!(rpm.metadata.signature.get_all_entries()?, original);
         }
         Ok(())
     }
