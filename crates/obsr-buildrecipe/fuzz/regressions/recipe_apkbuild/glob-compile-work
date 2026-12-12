@@ -1,0 +1,6 @@
+pattern=a
+for i in a b c d e f g h i j k l m n; do
+pattern=$pattern$pattern
+done
+x=a
+y=${x//$pattern/}

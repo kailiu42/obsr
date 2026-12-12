@@ -4,6 +4,8 @@
 //! - `reference` consumes 2 to `input.len()` bytes on a match at `$`; names
 //!   contain only letters, digits, and `_`, and braced and command references
 //!   have nonempty, newline-free bodies (6 bytes; 8 bytes in the deep tier).
+//! - `References::at` agrees with a fresh `reference` across monotone queries
+//!   at `$` (any subset; 6 bytes, 8 in the deep tier).
 //! - `substr` returns the requested slice, clipped at the end, or an empty
 //!   result when the offset is out of bounds (3 bytes; one decimal digit each
 //!   for the offset and optional length).
@@ -21,7 +23,7 @@
 use super::{
     QuoteScan,
     cond::Number,
-    words::{Reference, reference, substr},
+    words::{Reference, References, reference, substr},
 };
 
 fn check_reference<const N: usize>() {
@@ -58,6 +60,34 @@ fn reference_has_bounded_consumption_and_valid_body() {
 #[kani::unwind(10)]
 fn reference_has_bounded_consumption_and_valid_body_deep() {
     check_reference::<8>();
+}
+
+fn check_sequential_references<const N: usize>() {
+    let input: [u8; N] = kani::any();
+    let len: usize = kani::any_where(|&len| (1..=N).contains(&len));
+    let input = &input[..len];
+    // Induct over queries rather than unrolling a scan inside a scan.
+    // Increasing the index only removes candidates from the invariant.
+    let target: usize = kani::any_where(|&i| i < len);
+    kani::assume(input[target] == b'$');
+    assert!(References::new(input).valid_at(target));
+    let mut references = References::arbitrary(input);
+    kani::assume(references.valid_at(target));
+    assert!(references.at(target) == reference(&input[target..]));
+    assert!(references.valid_at(target));
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn sequential_references_agree_with_fresh_scanner() {
+    check_sequential_references::<6>();
+}
+
+#[cfg(all(kani, obsr_kani_deep))]
+#[kani::proof]
+#[kani::unwind(10)]
+fn sequential_references_agree_with_fresh_scanner_deep() {
+    check_sequential_references::<8>();
 }
 
 #[kani::proof]

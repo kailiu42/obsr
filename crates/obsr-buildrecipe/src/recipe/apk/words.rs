@@ -18,7 +18,7 @@ use crate::{
     perl::is_space,
     recipe::{
         RecipeError,
-        text::{escape_percent, percent_decode, push_percent, regex, split},
+        text::{Budget, escape_percent, percent_decode, push_percent, regex, split},
     },
 };
 
@@ -38,11 +38,22 @@ static DEFAULT: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([^:]+):-(.*)\n?\z"
 /// Largest `printf` field width evaluated; Perl would allocate the padding.
 const MAX_PRINTF_WIDTH: usize = 1 << 20;
 
+fn read_var<'a>(
+    budget: &mut Budget,
+    value: Option<&'a BString>,
+) -> Result<Option<&'a [u8]>, RecipeError> {
+    if let Some(value) = value {
+        budget.charge(value.len())?;
+    }
+    Ok(value.map(|v| v.as_slice()))
+}
+
 fn group<'h>(captures: &Captures<'h>, index: usize) -> &'h [u8] {
     captures.get(index).map_or(&b""[..], |m| m.as_bytes())
 }
 
 /// The variable form at a `$`, as matched by upstream's expansion regex.
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Reference<'a> {
     /// `$name`.
     Name(&'a [u8]),
@@ -52,41 +63,109 @@ pub(super) enum Reference<'a> {
     Command(&'a [u8]),
 }
 
-/// Matches `\$([a-zA-Z0-9_]+|\{(.+?)\}(?!\})|\((.+?)\)(?!\)))` at `input[0] == '$'`.
-pub(super) fn reference(input: &[u8]) -> Option<(Reference<'_>, usize)> {
-    let rest = &input[1..];
-    let name = rest
-        .iter()
-        .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_')
-        .count();
-    if name > 0 {
-        return Some((Reference::Name(&rest[..name]), 1 + name));
+/// Finds references left to right without rescanning suffixes for missing delimiters.
+pub(super) struct References<'a> {
+    input: &'a [u8],
+    brace: usize,
+    paren: usize,
+    newline: usize,
+}
+
+impl<'a> References<'a> {
+    pub(super) fn new(input: &'a [u8]) -> Self {
+        Self {
+            input,
+            brace: 0,
+            paren: 0,
+            newline: 0,
+        }
     }
-    let (open, close) = match rest.first()? {
-        b'{' => (b'{', b'}'),
-        b'(' => (b'(', b')'),
-        _ => return None,
-    };
-    debug_assert_eq!(rest[0], open);
-    // Lazy `.+?`: the shortest non-empty, newline-free body whose closing
-    // delimiter is not followed by another one.
-    let mut end = 2;
-    while end < rest.len() {
-        if rest[end - 1] == b'\n' {
+
+    /// Matches at a `$`, with `index` nondecreasing across calls.
+    pub(super) fn at(&mut self, index: usize) -> Option<(Reference<'a>, usize)> {
+        let input = self.input;
+        let rest = &input[index + 1..];
+        let (delimiter, cursor) = match rest.first()? {
+            b'{' => (b'}', self.brace),
+            b'(' => (b')', self.paren),
+            _ => {
+                let name = rest
+                    .iter()
+                    .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_')
+                    .count();
+                return (name > 0).then(|| (Reference::Name(&rest[..name]), 1 + name));
+            }
+        };
+        let start = index + 2;
+        self.newline = self.newline.max(start);
+        while self.newline < input.len() && input[self.newline] != b'\n' {
+            self.newline += 1;
+        }
+        // Lazy `.+?`: the shortest non-empty, newline-free body whose closing
+        // delimiter is not followed by another one.
+        let mut end = cursor.max(start + 1);
+        while end < self.newline {
+            if input[end] == delimiter && input.get(end + 1) != Some(&delimiter) {
+                break;
+            }
+            end += 1;
+        }
+        if delimiter == b'}' {
+            self.brace = end;
+        } else {
+            self.paren = end;
+        }
+        if end >= self.newline {
             return None;
         }
-        if rest[end] == close && rest.get(end + 1) != Some(&close) {
-            let body = &rest[1..end];
-            let reference = if open == b'{' {
-                Reference::Braced(&rest[..=end], body)
-            } else {
-                Reference::Command(body)
-            };
-            return Some((reference, end + 2));
-        }
-        end += 1;
+        let body = &input[start..end];
+        let reference = if delimiter == b'}' {
+            Reference::Braced(&input[index + 1..=end], body)
+        } else {
+            Reference::Command(body)
+        };
+        Some((reference, end + 1 - index))
     }
-    None
+}
+
+#[cfg(kani)]
+impl<'a> References<'a> {
+    pub(super) fn arbitrary(input: &'a [u8]) -> Self {
+        Self {
+            input,
+            brace: kani::any(),
+            paren: kani::any(),
+            newline: kani::any(),
+        }
+    }
+
+    /// No cursor has passed a candidate that a query at or after `index` needs.
+    pub(super) fn valid_at(&self, index: usize) -> bool {
+        if self.newline > self.input.len()
+            || self.brace > self.input.len() + 1
+            || self.paren > self.input.len() + 1
+        {
+            return false;
+        }
+        for (i, &byte) in self.input.iter().enumerate() {
+            if i >= index + 2 && i < self.newline && byte == b'\n' {
+                return false;
+            }
+            if i >= index + 3
+                && ((i < self.brace && byte == b'}') || (i < self.paren && byte == b')'))
+                && self.input.get(i + 1) != Some(&byte)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Matches `\$([a-zA-Z0-9_]+|\{(.+?)\}(?!\})|\((.+?)\)(?!\)))` at `input[0] == '$'`.
+#[cfg(kani)]
+pub(super) fn reference(input: &[u8]) -> Option<(Reference<'_>, usize)> {
+    References::new(input).at(0)
 }
 
 impl Shell {
@@ -101,6 +180,7 @@ impl Shell {
     fn expandvars_inner(&mut self, input: &[u8]) -> Result<Vec<u8>, RecipeError> {
         self.budget.charge(input.len())?;
         let mut out = Vec::with_capacity(input.len());
+        let mut references = References::new(input);
         let mut index = 0;
         while index < input.len() {
             if input[index] != b'$' {
@@ -108,7 +188,7 @@ impl Shell {
                 index += 1;
                 continue;
             }
-            let Some((reference, len)) = reference(&input[index..]) else {
+            let Some((reference, len)) = references.at(index) else {
                 out.push(b'$');
                 index += 1;
                 continue;
@@ -128,7 +208,7 @@ impl Shell {
     }
 
     fn lookup_or_complex(&mut self, name: &[u8]) -> Result<Vec<u8>, RecipeError> {
-        match self.vars.get(name) {
+        match read_var(&mut self.budget, self.vars.get(name))? {
             Some(value) => Ok(value.to_vec()),
             None => self.expandvars_cplx(name),
         }
@@ -137,37 +217,36 @@ impl Shell {
     /// Upstream `expandvars_cplx`: `${..}` forms with operators.
     fn expandvars_cplx(&mut self, body: &[u8]) -> Result<Vec<u8>, RecipeError> {
         let mut body = percent_decode(body, true);
-        if let Some(value) = self.vars.get(body.as_slice()) {
+        if let Some(value) = read_var(&mut self.budget, self.vars.get(body.as_slice()))? {
             return Ok(value.to_vec());
         }
         if body.contains(&b'$') {
             body = self.expandvars(&body)?;
         }
-        let var = |shell: &Self, captures: &Captures<'_>| {
-            shell.vars.get(group(captures, 1)).map(|v| v.to_vec())
-        };
+        let var =
+            |budget: &mut Budget, c: &Captures<'_>| read_var(budget, self.vars.get(group(c, 1)));
         if let Some(c) = SUBSTRING_LENGTH.captures(&body) {
-            let Some(value) = var(self, &c) else {
+            let Some(value) = var(&mut self.budget, &c)? else {
                 return Ok(Vec::new());
             };
-            return Ok(substr(&value, group(&c, 2), Some(group(&c, 3))));
+            return Ok(substr(value, group(&c, 2), Some(group(&c, 3))));
         }
         if let Some(c) = SUBSTRING.captures(&body) {
-            let Some(value) = var(self, &c) else {
+            let Some(value) = var(&mut self.budget, &c)? else {
                 return Ok(Vec::new());
             };
-            return Ok(substr(&value, group(&c, 2), None));
+            return Ok(substr(value, group(&c, 2), None));
         }
         for (pattern, all) in [(&*REPLACE_ALL, true), (&*REPLACE_FIRST, false)] {
             if let Some(c) = pattern.captures(&body) {
-                let Some(value) = var(self, &c) else {
+                let Some(value) = var(&mut self.budget, &c)? else {
                     return Ok(Vec::new());
                 };
                 let replacement = group(&c, 3);
                 if group(&c, 2).is_empty() {
                     // Perl reuses the last successful pattern for an empty one:
                     // here the anchored operator pattern that just matched.
-                    return Ok(match pattern.find(&value) {
+                    return Ok(match pattern.find(value) {
                         Some(_) => {
                             let mut out = replacement.to_vec();
                             if value.ends_with(b"\n") {
@@ -175,65 +254,91 @@ impl Shell {
                             }
                             out
                         }
-                        None => value,
+                        None => value.to_vec(),
                     });
                 }
-                let re = self.glob(group(&c, 2), false, "", "")?;
-                return Ok(if all {
-                    re.replace_all(&value, regex::bytes::NoExpand(replacement))
-                        .into_owned()
-                } else {
-                    re.replace(&value, regex::bytes::NoExpand(replacement))
-                        .into_owned()
-                });
+                let re =
+                    self.globs
+                        .get(&mut self.budget, group(&c, 2), false, "", "", value.len())?;
+                let mut out = Vec::new();
+                let mut start = 0;
+                for m in re.find_iter(value) {
+                    self.budget.charge(m.start() - start)?;
+                    self.budget.charge(replacement.len())?;
+                    out.extend_from_slice(&value[start..m.start()]);
+                    out.extend_from_slice(replacement);
+                    start = m.end();
+                    if !all {
+                        break;
+                    }
+                }
+                self.budget.charge(value.len() - start)?;
+                out.extend_from_slice(&value[start..]);
+                return Ok(out);
             }
         }
         if let Some(c) = SUFFIX_LONG.captures(&body) {
-            let Some(value) = var(self, &c) else {
+            let Some(value) = var(&mut self.budget, &c)? else {
                 return Ok(Vec::new());
             };
             // `s/$re$//`, where `$` may also match before a final newline.
-            let re = self.glob(group(&c, 2), false, "", r"(\n?)\z")?;
-            return Ok(match re.captures(&value) {
+            let re = self.globs.get(
+                &mut self.budget,
+                group(&c, 2),
+                false,
+                "",
+                r"(\n?)\z",
+                value.len(),
+            )?;
+            return Ok(match re.captures(value) {
                 Some(m) => {
                     let whole = m.get(0).expect("group 0 always participates");
                     let end = whole.end() - group(&m, 1).len();
                     [&value[..whole.start()], &value[end..]].concat()
                 }
-                None => value,
+                None => value.to_vec(),
             });
         }
         if let Some(c) = SUFFIX_SHORT.captures(&body) {
-            let Some(value) = var(self, &c) else {
+            let Some(value) = var(&mut self.budget, &c)? else {
                 return Ok(Vec::new());
             };
             // `s/(.*)$re$/$1/` with a lazy glob.
-            let re = self.glob(group(&c, 2), true, "(.*)", r"(\n?)\z")?;
-            return Ok(match re.captures(&value) {
+            let re = self.globs.get(
+                &mut self.budget,
+                group(&c, 2),
+                true,
+                "(.*)",
+                r"(\n?)\z",
+                value.len(),
+            )?;
+            return Ok(match re.captures(value) {
                 Some(m) => {
                     let whole = m.get(0).expect("group 0 always participates");
                     let keep = m.get(1).map_or(whole.start(), |g| g.end());
                     let end = whole.end() - group(&m, 2).len();
                     [&value[..keep], &value[end..]].concat()
                 }
-                None => value,
+                None => value.to_vec(),
             });
         }
         for (pattern, lazy) in [(&*PREFIX_LONG, false), (&*PREFIX_SHORT, true)] {
             if let Some(c) = pattern.captures(&body) {
-                let Some(value) = var(self, &c) else {
+                let Some(value) = var(&mut self.budget, &c)? else {
                     return Ok(Vec::new());
                 };
-                let re = self.glob(group(&c, 2), lazy, r"\A", "")?;
-                return Ok(match re.find(&value) {
+                let re =
+                    self.globs
+                        .get(&mut self.budget, group(&c, 2), lazy, r"\A", "", value.len())?;
+                return Ok(match re.find(value) {
                     Some(m) => value[m.end()..].to_vec(),
-                    None => value,
+                    None => value.to_vec(),
                 });
             }
         }
         if let Some(c) = DEFAULT.captures(&body) {
-            return Ok(match var(self, &c) {
-                Some(value) if !value.is_empty() => value,
+            return Ok(match var(&mut self.budget, &c)? {
+                Some(value) if !value.is_empty() => value.to_vec(),
                 _ => group(&c, 2).to_vec(),
             });
         }
@@ -269,16 +374,20 @@ impl Shell {
                     .ok_or(RecipeError::ResourceLimit)?
             };
             self.budget.charge(width)?;
-            let mut out = if zero {
-                match value.strip_prefix('-') {
-                    Some(digits) => format!("-{digits:0>pad$}", pad = width.saturating_sub(1)),
-                    None => format!("{value:0>width$}"),
-                }
-            } else {
-                format!("{value:>width$}")
+            // A valid shell width can exceed the formatter's argument range.
+            let newline = group(&c, 2);
+            let mut out = Vec::with_capacity(width.max(value.len()) + newline.len());
+            let mut digits = value.as_bytes();
+            if zero && digits.starts_with(b"-") {
+                out.push(b'-');
+                digits = &digits[1..];
             }
-            .into_bytes();
-            out.extend_from_slice(group(&c, 2));
+            out.resize(
+                out.len() + width.saturating_sub(value.len()),
+                if zero { b'0' } else { b' ' },
+            );
+            out.extend_from_slice(digits);
+            out.extend_from_slice(newline);
             return Ok(out);
         }
         Ok(Vec::new())
@@ -306,10 +415,8 @@ impl Shell {
                     .iter()
                     .take_while(|&&b| b.is_ascii_alphabetic() || b == b'_')
                     .count();
-                let number = self
-                    .vars
-                    .get(&rest[..len])
-                    .map_or(Number::Int(0), |value| numeric(value));
+                let number = read_var(&mut self.budget, self.vars.get(&rest[..len]))?
+                    .map_or(Number::Int(0), numeric);
                 rest = &rest[len..];
                 number
             } else if first == b'+' || first == b'-' {
@@ -374,12 +481,12 @@ impl Shell {
         unbalanced: bool,
     ) -> Result<Option<Vec<BString>>, RecipeError> {
         self.budget.charge(input.len())?;
-        let mut text = escape_percent(input);
-        let start = text
+        let start = input
             .iter()
             .position(|&b| b != b' ' && b != b'\t')
-            .unwrap_or(text.len());
-        text.drain(..start);
+            .unwrap_or(input.len());
+        let mut text = escape_percent(&input[start..]);
+        let mut out = Vec::new();
         let mut from = 0;
         while let Some(open) = text[from..]
             .iter()
@@ -401,9 +508,14 @@ impl Shell {
                 break;
             };
             let quoted = self.quote(&text[open + 1..close], q)?;
-            // Quoted text has no quote characters left, so scanning resumes after it.
-            from = open + quoted.len();
-            text.splice(open..=close, quoted);
+            out.extend_from_slice(&text[from..open]);
+            out.extend_from_slice(&quoted);
+            from = close + 1;
+        }
+        // Keep the original buffer if no quotes were replaced.
+        if from != 0 {
+            out.extend_from_slice(&text[from..]);
+            text = out;
         }
         if text.contains(&b'$') {
             text = self.expandvars(&text)?;
@@ -436,6 +548,127 @@ pub(super) fn substr(value: &[u8], offset: &[u8], length: Option<&[u8]>) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    fn old_reference(input: &[u8]) -> Option<(Reference<'_>, usize)> {
+        let rest = &input[1..];
+        let name = rest
+            .iter()
+            .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_')
+            .count();
+        if name > 0 {
+            return Some((Reference::Name(&rest[..name]), 1 + name));
+        }
+        let (open, close) = match rest.first()? {
+            b'{' => (b'{', b'}'),
+            b'(' => (b'(', b')'),
+            _ => return None,
+        };
+        let mut end = 2;
+        while end < rest.len() {
+            if rest[end - 1] == b'\n' {
+                return None;
+            }
+            if rest[end] == close && rest.get(end + 1) != Some(&close) {
+                let body = &rest[1..end];
+                let reference = if open == b'{' {
+                    Reference::Braced(&rest[..=end], body)
+                } else {
+                    Reference::Command(body)
+                };
+                return Some((reference, end + 2));
+            }
+            end += 1;
+        }
+        None
+    }
+
+    fn old_unquotesplit_with(
+        shell: &mut Shell,
+        input: &[u8],
+        unbalanced: bool,
+    ) -> Result<Option<Vec<BString>>, RecipeError> {
+        shell.budget.charge(input.len())?;
+        let mut text = escape_percent(input);
+        let start = text
+            .iter()
+            .position(|&b| b != b' ' && b != b'\t')
+            .unwrap_or(text.len());
+        text.drain(..start);
+        let mut from = 0;
+        while let Some(open) = text[from..]
+            .iter()
+            .position(|&b| b == b'"' || b == b'\'' || (unbalanced && b == b'#'))
+            .map(|offset| from + offset)
+        {
+            let q = text[open];
+            if q == b'#' {
+                break;
+            }
+            let Some(close) = text[open + 1..]
+                .iter()
+                .position(|&b| b == q)
+                .map(|offset| open + 1 + offset)
+            else {
+                if unbalanced {
+                    return Ok(None);
+                }
+                break;
+            };
+            let quoted = shell.quote(&text[open + 1..close], q)?;
+            from = open + quoted.len();
+            text.splice(open..=close, quoted);
+        }
+        if text.contains(&b'$') {
+            text = shell.expandvars(&text)?;
+        }
+        Ok(Some(
+            split(&WORD_SEPARATOR, &text)
+                .into_iter()
+                .map(|word| percent_decode(word, true).into())
+                .collect(),
+        ))
+    }
+
+    proptest! {
+        #[test]
+        fn sequential_references_match_old_scanner(
+            input in prop::collection::vec(
+                prop_oneof![1 => any::<u8>(), 4 => prop::sample::select(b"$${}()\n0a_")],
+                0..=128,
+            ),
+        ) {
+            let mut references = References::new(&input);
+            for (index, &byte) in input.iter().enumerate() {
+                if byte == b'$' {
+                    prop_assert_eq!(
+                        references.at(index),
+                        old_reference(&input[index..]),
+                        "reference at byte {}",
+                        index,
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn unquotesplit_matches_old_splicing(
+            input in prop::collection::vec(
+                prop_oneof![1 => any::<u8>(), 4 => prop::sample::select(b"\"'$#% \t\n{}()0a")],
+                0..=128,
+            ),
+        ) {
+            let vars = [("a", "x y'$#%"), ("0", "")];
+            for unbalanced in [false, true] {
+                prop_assert_eq!(
+                    shell(&vars).unquotesplit_with(&input, unbalanced),
+                    old_unquotesplit_with(&mut shell(&vars), &input, unbalanced),
+                    "unbalanced = {}",
+                    unbalanced,
+                );
+            }
+        }
+    }
 
     fn shell(vars: &[(&str, &str)]) -> Shell {
         let mut shell = Shell::new(None);
@@ -487,6 +720,24 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(words(&mut sh, input).concat(), expected, "{input}");
         }
+    }
+
+    #[test]
+    fn printf_pads_large_widths_without_truncating_the_sign() {
+        let mut sh = shell(&[]);
+        for (format, first, last) in [
+            ("printf %01048576d -7", b'-', b"07"),
+            ("printf %1048576d -7", b' ', b"-7"),
+        ] {
+            let out = sh.expandvars_sh(format.as_bytes()).unwrap();
+            assert_eq!(out.len(), MAX_PRINTF_WIDTH);
+            assert_eq!(out[0], first);
+            assert!(out.ends_with(last));
+        }
+        assert_eq!(
+            sh.expandvars_sh(b"printf %1048577d 1"),
+            Err(RecipeError::ResourceLimit)
+        );
     }
 
     #[test]

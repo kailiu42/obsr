@@ -82,14 +82,21 @@ character classes keep Perl's meaning, including `[]` and literal `!` and `^`.
 A glob Perl cannot compile, like an `elif` without `if`, makes upstream die;
 the ports return `RecipeError::Malformed`.
 
-Upstream has no work limits. The ports reject recipes over 4 MiB, more than
-32 MiB of expansion output, and expansion nested over 64 levels with
-`RecipeError::ResourceLimit`. An APKBUILD multi-line quoted value is scanned
-for balance incrementally instead of being re-split for each added line.
+The ports reject recipes over 4 MiB with `RecipeError::ResourceLimit`.
+PKGBUILD and APKBUILD each have a budget of 33,554,432 work units per
+parse. PKGBUILD counts expansion bytes. APKBUILD counts bytes scanned
+and produced during expansion, including variable reads and replacement
+output. Each glob search costs the translated pattern length times the
+word length (at least one byte), even on cache hits. Compilation costs
+another 512 units per translated pattern byte. Work beyond this budget
+or APKBUILD expansion deeper than 64 levels returns `ResourceLimit`;
+upstream has no equivalent budget. Like upstream, APKBUILD stops replaying
+each loop after 100 iterations. Unclosed references and quoted spans are
+scanned in linear time rather than repeatedly scanning the same text.
 The corresponding oracle cases are in `oracle/limits/recipe/`.
 `deb::parse_measured`, `arch::parse_measured` and `apk::parse_measured`
 return `RecipeUsage` even on errors. Input size applies to all three formats;
-Arch and Alpine also track expansion bytes. Alpine tracks peak nesting,
+`expansion_bytes` reports work units for Arch and Alpine. Alpine tracks peak nesting,
 line visits (262,144 per parse) and glob compilations (512 per parse).
 
 Production dispatch enables Debian, Arch, and Alpine. The pinned trixie,
@@ -103,7 +110,7 @@ these per-parse peaks (excluding synthetic limit cases).
 | PKGBUILD input bytes | 60650 | 4194304 | 69.2× |
 | PKGBUILD expansion bytes | 57832 | 33554432 | 580.2× |
 | APKBUILD input bytes | 38501 | 4194304 | 108.9× |
-| APKBUILD expansion bytes | 747954 | 33554432 | 44.9× |
+| APKBUILD work units | 2076242 | 33554432 | 16.2× |
 | APKBUILD nesting | 2 | 64 | 32× |
 | APKBUILD line visits | 1290 | 262144 | 203.2× |
 | APKBUILD glob compilations | 82 | 512 | 6.24× |
