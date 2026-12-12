@@ -180,7 +180,8 @@ before parsing claims.
 - `obsr_proto::capability` signs and verifies tokens without I/O. A
   `VerifiedCapability` can check a job or lease tuple and authorize a
   `StorageAccess`; it does not check server-side lease state. Workers treat
-  tokens as opaque.
+  tokens as opaque: wrap the tokens from `AssignJob` and `LeaseRenewed` with
+  `CapabilityToken::try_from` for transport without verifying their contents.
 
 ## Storage HTTP subset
 
@@ -189,7 +190,8 @@ request. A missing or invalid capability returns `401` with
 `WWW-Authenticate: Bearer error="invalid_token"`; a valid capability outside
 the requested resource's grant returns `403`. Check at request start; expiry
 alone does not interrupt an already authorized stream. Subsequent requests
-need a valid token.
+need a valid token. The Rust worker data-plane client is
+`obsr_storage_client::worker`.
 
 ### Download
 
