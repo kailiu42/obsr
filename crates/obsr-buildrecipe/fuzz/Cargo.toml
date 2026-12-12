@@ -12,6 +12,7 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+bstr = { version = "1.14", default-features = false, features = ["std"] }
 libfuzzer-sys = "0.4"
 obsr-buildrecipe = { path = ".." }
 
@@ -56,6 +57,13 @@ bench = false
 [[bin]]
 name = "expand"
 path = "fuzz_targets/expand.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "spec"
+path = "fuzz_targets/spec.rs"
 test = false
 doc = false
 bench = false

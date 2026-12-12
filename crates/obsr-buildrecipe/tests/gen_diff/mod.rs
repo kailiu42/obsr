@@ -447,15 +447,15 @@ pub(crate) fn run(
     Ok(summary)
 }
 
-/// Every golden case must give its `expected.json` result through the batch
-/// protocol, which shows that batch, single-case and golden outputs agree.
+/// Each golden case for a generic batch kind must give its `expected.json`
+/// result through the batch protocol.
 fn self_check(
     golden: &std::path::Path,
     oracle: &mut dyn Oracle,
     summary: &mut Summary,
 ) -> Result<()> {
     let mut id = 1 << 62;
-    for kind in Kind::ALL {
+    for kind in Kind::BATCH {
         let root = golden.join(kind.name());
         let Ok(entries) = fs::read_dir(&root) else {
             continue;

@@ -2,12 +2,18 @@
 set -euo pipefail
 oracle=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 read -r tag commit < "$oracle/OBS_BUILD_REF"
+case ${1:-} in
+    ''|prjconf|macros|expand|spec) ;;
+    *) echo "Usage: $0 [KIND]" >&2; exit 2 ;;
+esac
+[[ $# -le 1 ]] || { echo "Usage: $0 [KIND]" >&2; exit 2; }
 if [[ -z ${ORACLE_IMAGE:-} ]]; then
     ORACLE_IMAGE=$("$oracle/run.sh" --build)
     export ORACLE_IMAGE
 fi
 for case_dir in "$oracle"/../tests/golden/*/*/; do
     kind=$(basename -- "$(dirname -- "${case_dir%/}")")
+    [[ $# == 0 || $kind == "$1" ]] || continue
     output=$(mktemp)
     trap 'rm -f -- "$output"' EXIT
     "$oracle/run.sh" "$kind" "$case_dir" |

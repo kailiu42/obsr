@@ -54,3 +54,25 @@ layers = ["obs:arch-core"]
 [[project]]
 id = "sle-layered"
 layers = ["build:configs/sle15.7.conf", "obs:sle-15-sp7"]
+
+[spec]
+factory_project = "openSUSE:Factory"
+rawhide_lookaside = "https://pkgs.fedoraproject.org/repo/"
+
+[[spec.matrix]]
+id = "factory"
+source = "factory"
+layers = ["rolling:factory"]
+arches = ["x86_64", "i586", "aarch64", "ppc64le", "s390x", "riscv64", "armv7l"]
+
+[[spec.matrix]]
+id = "factory-sle-layered"
+source = "factory"
+layers = ["build:configs/sle15.7.conf", "obs:sle-15-sp7"]
+arches = ["x86_64", "aarch64"]
+
+[[spec.matrix]]
+id = "rawhide"
+source = "rawhide"
+layers = ["obs:fedora-rawhide"]
+arches = ["x86_64", "aarch64", "ppc64le", "s390x"]

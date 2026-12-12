@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 bstr = { workspace = true, features = ["serde"] }
+regex.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

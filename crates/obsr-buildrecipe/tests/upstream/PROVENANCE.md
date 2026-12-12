@@ -9,6 +9,7 @@ see upstream [COPYING][] and the notices in `Build.pm` and `Build/`.
 | --- | --- | ---: |
 | `t/expression.t` | `upstream_expression.rs` | 45 |
 | `t/macros.t` | `upstream_macros.rs` | 40 |
+| [`t/parse_spec.t`][] | `upstream_parse_spec.rs` | 16 |
 | `t/conflicts.t` | `upstream_expand.rs::conflicts` | 17 |
 | `t/determinism.t` | `upstream_expand.rs::determinism` | 1 |
 | `t/filerequires.t` | `upstream_expand.rs::filerequires` | 12 |
@@ -26,3 +27,10 @@ diagnostics. The Perl oracle is not required to replay these tests.
 
 [obs-build 20261204]: https://github.com/openSUSE/obs-build/tree/a1d70618b41ab5bc2f31985ae20d9af106060745
 [COPYING]: https://github.com/openSUSE/obs-build/blob/a1d70618b41ab5bc2f31985ae20d9af106060745/COPYING
+[`t/parse_spec.t`]: https://github.com/openSUSE/obs-build/blob/a1d70618b41ab5bc2f31985ae20d9af106060745/t/parse_spec.t
+
+## Changelog conversion
+
+The backend does not run `changelog2spec`. The worker invokes the upstream
+`build-recipe`, which still runs that tool in the build root; its separate
+`changelog2spec.t` suite is not a `Build::Rpm::parse` test.

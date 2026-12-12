@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 /// `known-differences.toml`.
@@ -37,9 +37,22 @@ pub(crate) struct Selector {
     pub(crate) case: String,
     pub(crate) field: String,
     /// Only match errors with this exact Rust diagnostic.
-    pub(crate) rust_error: String,
+    pub(crate) rust_error: Option<String>,
     pub(crate) perl_output: Option<String>,
     pub(crate) perl_packages: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "spec_json")]
+    perl_spec_json: Option<Value>,
+    #[serde(default, deserialize_with = "spec_json")]
+    rust_spec_json: Option<Value>,
+}
+
+fn spec_json<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 /// Classifies differences on generated inputs.
@@ -111,11 +124,29 @@ impl Registry {
                 "duplicate known difference {}",
                 item.id
             );
-            ensure!(
-                item.selector.perl_output.is_some() != item.selector.perl_packages.is_some(),
-                "known difference {} must have exactly one Perl outcome",
-                item.id,
-            );
+            let selector = &item.selector;
+            if item.kind == "spec" {
+                ensure!(
+                    selector.rust_error.is_none()
+                        && selector.perl_output.is_none()
+                        && selector.perl_packages.is_none(),
+                    "known spec difference {} uses a non-spec selector",
+                    item.id,
+                );
+                ensure!(
+                    selector.has_spec_outcomes(),
+                    "known spec difference {} has no expected outcomes",
+                    item.id,
+                );
+            } else {
+                ensure!(
+                    !selector.has_spec_outcomes()
+                        && selector.rust_error.is_some()
+                        && selector.perl_output.is_some() != selector.perl_packages.is_some(),
+                    "known difference {} must have exactly one Perl outcome and a Rust error",
+                    item.id,
+                );
+            }
         }
         let fixtures: BTreeSet<_> = self.difference.iter().map(|item| &item.id).collect();
         for rule in &self.generated {
@@ -365,8 +396,16 @@ pub(crate) fn display(value: Option<&Value>) -> String {
 }
 
 impl Selector {
+    fn has_spec_outcomes(&self) -> bool {
+        self.perl_spec_json.is_some() || self.rust_spec_json.is_some()
+    }
+
     pub(crate) fn matches(&self, left: Option<&Value>, right: Option<&Value>) -> bool {
-        let (Some(left), Some(right)) = (left, right) else {
+        if self.has_spec_outcomes() {
+            return left == self.perl_spec_json.as_ref() && right == self.rust_spec_json.as_ref();
+        }
+        let (Some(left), Some(right), Some(rust_error)) = (left, right, self.rust_error.as_deref())
+        else {
             return false;
         };
         let (expected, error) = if let Some(output) = &self.perl_output {
@@ -399,7 +438,7 @@ impl Selector {
         } else {
             return false;
         };
-        expected && canonical_text(error, &self.rust_error)
+        expected && canonical_text(error, rust_error)
     }
 }
 
@@ -412,4 +451,25 @@ pub(crate) fn canonical_text(value: Option<&Value>, text: &str) -> bool {
                 .zip(text.bytes())
                 .all(|(a, b)| a.as_u64() == Some(u64::from(b)))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Selector, Value};
+
+    #[test]
+    fn a_missing_spec_outcome_does_not_match_json_null() {
+        let selector: Selector = toml::from_str(
+            r#"
+case = "example"
+field = "/noarch/default/result/summary"
+perl_spec_json = '[65]'
+"#,
+        )
+        .expect("valid selector");
+        let summary = serde_json::json!([65]);
+
+        assert!(selector.matches(Some(&summary), None));
+        assert!(!selector.matches(Some(&summary), Some(&Value::Null)));
+    }
 }

@@ -16,6 +16,11 @@ mod verification;
 
 const MAX_INCLUDES: usize = 10;
 const MAX_INCLUDED_BYTES: usize = 4 * expr::MAX_BYTES;
+const MAX_SPEC_BYTES: usize = 16 * expr::MAX_BYTES;
+const MAX_SPEC_LINES: usize = 1024 * 1024;
+const MAX_SPEC_TOKENS: usize = 1024 * 1024;
+const MAX_SPEC_EXPANSION_BYTES: usize = 64 * expr::MAX_BYTES;
+pub(crate) const MAX_SPEC_DIAGNOSTICS: usize = 256;
 
 /// Selects the line conventions of the enclosing input format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,9 +34,11 @@ pub enum Mode {
 /// A source line and its preprocessing outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
-    /// Source label, when one was supplied by a line marker or include.
+    /// Source label supplied by a config line marker or include.
     pub file: Option<Arc<BString>>,
-    /// One-based logical source line, as adjusted by `#!!line` markers.
+    /// One-based source line, as adjusted by config `#!!line` markers.
+    ///
+    /// In strict spec parsing, generated and included lines inherit the current root line.
     pub number: usize,
     /// Logical line bytes before expansion, excluding the final LF.
     pub raw: BString,
@@ -46,16 +53,18 @@ pub enum LineKind {
     Active(BString),
     /// The line was in a disabled conditional branch.
     Skipped,
-    /// A line consumed by the conditional state machine.
+    /// A conditional control, an unevaluated `elif`, or any config conditional.
     Conditional,
+    /// A spec condition whose argument was evaluated, regardless of its result.
+    EvaluatedConditional,
 }
 
 /// Nonfatal preprocessing diagnostics, in input order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
-    /// Source label from a line marker or include.
+    /// Source label supplied by a config line marker or include.
     pub file: Option<Arc<BString>>,
-    /// One-based line number, or zero if reset by a line marker at EOF.
+    /// One-based line number, or zero when no line is available.
     pub line: usize,
     /// The reported problem.
     pub error: PreprocessError,
@@ -76,6 +85,32 @@ impl fmt::Display for Diagnostic {
     }
 }
 
+impl Diagnostic {
+    /// Formats a spec warning without decoding any byte-string payload as UTF-8.
+    pub(crate) fn spec_bytes(&self) -> BString {
+        use fmt::Write as _;
+
+        let mut message = String::new();
+        spec_warning_prefix(&mut message, self.line).expect("formatting into a String cannot fail");
+        if let Some((prefix, payload)) = self.error.byte_payload() {
+            message.push_str(prefix);
+            let mut bytes = message.into_bytes();
+            bytes.extend_from_slice(payload);
+            return bytes.into();
+        }
+        write!(message, "{}", self.error).expect("formatting into a String cannot fail");
+        message.into_bytes().into()
+    }
+}
+
+pub(crate) fn spec_warning_prefix(out: &mut impl fmt::Write, line: usize) -> fmt::Result {
+    if line == 0 {
+        out.write_str("warning: spec file parser: ")
+    } else {
+        write!(out, "warning: spec file parser line {line}: ")
+    }
+}
+
 /// An error that can be reported while preprocessing a source line.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
@@ -92,6 +127,29 @@ pub enum PreprocessError {
     /// The source included too many nested lines.
     #[error("%include statment level too high, ignored")]
     IncludeLimit,
+    /// Spec document processing exhausted a resource budget.
+    #[error("spec preprocessing resource limit exceeded ({0})")]
+    DocumentLimit(&'static str),
+}
+
+impl PreprocessError {
+    fn byte_payload(&self) -> Option<(&'static str, &[u8])> {
+        let expression = match self {
+            Self::Expression(error) | Self::Macro(MacroError::Expression(error)) => error,
+            Self::Macro(MacroError::UnsupportedBuiltin(name)) => {
+                return Some(("unsupported builtin macro %", name.as_slice()));
+            }
+            _ => return None,
+        };
+        match expression {
+            ExprError::Ternary(input) => Some(("syntax error while parsing ternary in ", input)),
+            ExprError::UnsupportedFunction(name) => {
+                Some(("unsupported expression function ", name))
+            }
+            ExprError::UnsupportedLua(name) => Some(("unsupported lua macro ", name)),
+            _ => None,
+        }
+    }
 }
 
 /// Expands logical lines and evaluates conditional directives without performing I/O.
@@ -103,27 +161,48 @@ pub struct Preprocessor<'input> {
     skip: Skip,
     source: Source,
     pending: VecDeque<Pending>,
+    joining: Option<Multiline<'input>>,
     diagnostics: Vec<Diagnostic>,
     resolver: Option<&'input dyn IncludeResolver>,
     build_flavor: &'input [u8],
     obs_package: &'input [u8],
+    spec: Option<SpecBudget>,
     includes: usize,
     included_bytes: usize,
     done: bool,
+}
+
+struct SpecBudget {
+    input_len: usize,
+    lines: usize,
+    include_bytes: usize,
+    exhausted: bool,
+}
+
+impl SpecBudget {
+    fn new(input_len: usize) -> Self {
+        Self {
+            input_len,
+            lines: MAX_SPEC_LINES,
+            include_bytes: MAX_INCLUDED_BYTES,
+            exhausted: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 struct Source {
     file: Option<Arc<BString>>,
     number: usize,
+    include_depth: usize,
 }
 
 impl Source {
-    fn diagnostic(&self, error: impl Into<PreprocessError>) -> Diagnostic {
+    fn diagnostic(&self, error: PreprocessError) -> Diagnostic {
         Diagnostic {
             file: self.file.clone(),
             line: self.number,
-            error: error.into(),
+            error,
         }
     }
 }
@@ -139,6 +218,35 @@ struct Pending {
     offset: usize,
     source: Source,
     generated: bool,
+}
+
+struct Multiline<'a> {
+    line: InputLine<'a>,
+    rule: JoinRule,
+}
+
+enum JoinRule {
+    Definition,
+    Condition(Balance),
+}
+
+impl Multiline<'_> {
+    fn add(&mut self, next: InputLine<'_>) -> bool {
+        let bytes = self.line.bytes.to_mut();
+        if matches!(self.rule, JoinRule::Definition) {
+            bytes.pop();
+        }
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&next.bytes);
+        self.line.source = next.source;
+        match &mut self.rule {
+            JoinRule::Definition => bytes.ends_with(b"\\"),
+            JoinRule::Condition(balance) => {
+                balance.add(&next.bytes);
+                balance.more()
+            }
+        }
+    }
 }
 
 impl InputLine<'_> {
@@ -163,14 +271,36 @@ impl<'input> Preprocessor<'input> {
             skip: Skip::ACTIVE,
             source: Source::default(),
             pending: VecDeque::new(),
+            joining: None,
             diagnostics: Vec::new(),
             resolver: None,
             build_flavor: b"",
             obs_package: b"@OBS_PACKAGE@",
+            spec: None,
             includes: 0,
             included_bytes: 0,
             done: false,
         }
+    }
+
+    /// Stops spec parsing on any safety limit that would otherwise lose data.
+    ///
+    /// In addition to the shared expansion budget, strict parsing permits 16 MiB
+    /// of input, 4 MiB from `%include`, 1,048,576 line steps (including generated
+    /// lines and continuations), 1,048,576 expansion tokens, 64 MiB of expansion
+    /// bytes, and 256 diagnostics, including the terminal warning. Lua work is
+    /// limited by the shared budget. The upstream macro-step warning and the
+    /// ten-level include cap remain recoverable.
+    pub(crate) fn with_strict_spec_limits(mut self) -> Self {
+        debug_assert_eq!(self.mode, Mode::Spec, "strict limits are for spec parsing");
+        self.spec = Some(SpecBudget::new(self.input.len()));
+        if self.input.len() > MAX_SPEC_BYTES {
+            self.warn(
+                &Source::default(),
+                PreprocessError::DocumentLimit("input bytes"),
+            );
+        }
+        self
     }
 
     /// Injects the content provider for spec `%include` and `%load` directives.
@@ -199,11 +329,88 @@ impl<'input> Preprocessor<'input> {
         &self.diagnostics
     }
 
+    pub(crate) fn resource_limit_reached(&self) -> bool {
+        self.spec.as_ref().is_some_and(|spec| spec.exhausted)
+    }
+
+    pub(crate) fn spec_usage(&self) -> (usize, usize, usize, usize, usize) {
+        let spec = self
+            .spec
+            .as_ref()
+            .expect("only spec mode meters document work");
+        let (tokens, bytes, lua) = self.budget.usage_since(spec.input_len);
+        (
+            MAX_SPEC_LINES - spec.lines,
+            MAX_INCLUDED_BYTES - spec.include_bytes,
+            tokens,
+            bytes,
+            lua,
+        )
+    }
+
+    pub(crate) fn macros(&self) -> &MacroTable {
+        &self.macros
+    }
+
+    pub(crate) fn macros_mut(&mut self) -> &mut MacroTable {
+        &mut self.macros
+    }
+
+    fn warn(&mut self, source: &Source, error: impl Into<PreprocessError>) {
+        let mut error = error.into();
+        if let Some(spec) = &mut self.spec {
+            if spec.exhausted {
+                return;
+            }
+            if self.diagnostics.len() == MAX_SPEC_DIAGNOSTICS - 1 {
+                error = PreprocessError::DocumentLimit("diagnostics");
+            }
+            if matches!(
+                error,
+                PreprocessError::DocumentLimit(_)
+                    | PreprocessError::Macro(MacroError::ResourceLimit)
+                    | PreprocessError::Expression(ExprError::Limit)
+            ) {
+                spec.exhausted = true;
+                self.done = true;
+            }
+        }
+        self.diagnostics.push(source.diagnostic(error));
+    }
+
+    fn enforce_strict_expansion_limits(&mut self, source: &Source) {
+        if let Some(spec) = &self.spec
+            && !spec.exhausted
+        {
+            let (tokens, bytes, _) = self.budget.usage_since(spec.input_len);
+            if tokens > MAX_SPEC_TOKENS {
+                self.warn(source, PreprocessError::DocumentLimit("expansion tokens"));
+            } else if bytes > MAX_SPEC_EXPANSION_BYTES {
+                self.warn(source, PreprocessError::DocumentLimit("expansion bytes"));
+            }
+        }
+    }
+
     fn pull(&mut self) -> Option<InputLine<'input>> {
+        if self.done {
+            return None;
+        }
+        let line = self.pull_physical()?;
+        if let Some(spec) = &mut self.spec {
+            if spec.lines == 0 {
+                self.warn(&line.source, PreprocessError::DocumentLimit("line steps"));
+                return None;
+            }
+            spec.lines -= 1;
+        }
+        Some(line)
+    }
+
+    fn pull_physical(&mut self) -> Option<InputLine<'input>> {
         while let Some(pending) = self.pending.front_mut() {
             if let Some((bytes, consumed)) = pull_line(&mut &pending.bytes[pending.offset..]) {
                 let source = pending.source.clone();
-                if !pending.generated {
+                if self.spec.is_none() && !pending.generated {
                     pending.source.number += 1;
                 }
                 pending.offset += consumed;
@@ -224,6 +431,28 @@ impl<'input> Preprocessor<'input> {
             source: self.source.clone(),
             generated: false,
         })
+    }
+
+    fn pull_logical(&mut self) -> Option<(InputLine<'input>, bool)> {
+        while let Some(line) = self.pull() {
+            if self.spec.is_some() && needed_for_build(&line.bytes).is_some() {
+                return Some((line, true));
+            }
+            if let Some(mut joined) = self.joining.take() {
+                if joined.add(line) {
+                    self.joining = Some(joined);
+                } else {
+                    return Some((joined.line, false));
+                }
+            } else if !line.generated
+                && let Some(rule) = join_rule(&line.bytes)
+            {
+                self.joining = Some(Multiline { line, rule });
+            } else {
+                return Some((line, false));
+            }
+        }
+        None
     }
 
     fn macro_blob(&mut self) -> BString {
@@ -247,46 +476,20 @@ impl<'input> Preprocessor<'input> {
         blob.into()
     }
 
-    fn multiline(&mut self, line: &mut InputLine<'input>) -> bool {
-        let trimmed = trim_start(&line.bytes);
-        if matches!(directive(trimmed), Some((b"define" | b"global", args)) if args.first().is_some_and(|&b| is_space(b)))
-        {
-            while line.bytes.ends_with(b"\\") {
-                let Some(next) = self.pull() else {
-                    return false;
-                };
-                let joined = line.bytes.to_mut();
-                joined.pop();
-                joined.push(b'\n');
-                joined.extend_from_slice(&next.bytes);
-                line.source = next.source;
-            }
-        }
-        if multiline_conditional(trim(&line.bytes)) {
-            let mut balance = Balance::default();
-            balance.add(&line.bytes);
-            while balance.more() {
-                let Some(next) = self.pull() else {
-                    return false;
-                };
-                balance.add(&next.bytes);
-                let joined = line.bytes.to_mut();
-                joined.push(b'\n');
-                joined.extend_from_slice(&next.bytes);
-                line.source = next.source;
-            }
-        }
-        true
-    }
-
     fn expand(&mut self, input: &[u8], source: &Source) -> BString {
-        let (expanded, error) =
-            self.macros
-                .expand_recovering(input, self.resolver, &mut self.budget);
-        if let Some(error) = error {
-            self.diagnostics.push(source.diagnostic(error));
+        let expanded = self
+            .macros
+            .expand_recovering(input, self.resolver, &mut self.budget);
+        if expanded.exhausted && self.spec.is_some() {
+            self.warn(source, MacroError::ResourceLimit);
+        } else if let Some(error) = expanded.diagnostic {
+            self.warn(source, error);
         }
-        self.split_generated(expanded, source)
+        self.enforce_strict_expansion_limits(source);
+        if self.done {
+            return expanded.output;
+        }
+        self.split_generated(expanded.output, source)
     }
 
     fn split_generated(&mut self, mut expanded: BString, source: &Source) -> BString {
@@ -320,8 +523,7 @@ impl<'input> Preprocessor<'input> {
                 } else {
                     if let Some(result) = &mut result {
                         if result.len().saturating_add(at + 1) > expr::MAX_BYTES {
-                            self.diagnostics
-                                .push(source.diagnostic(MacroError::ResourceLimit));
+                            self.warn(source, MacroError::ResourceLimit);
                             return BString::from(b"MACRO");
                         }
                         result.extend_from_slice(&rest[..=at]);
@@ -337,8 +539,7 @@ impl<'input> Preprocessor<'input> {
                     .saturating_add(replaced.1.len())
                     > expr::MAX_BYTES
                 {
-                    self.diagnostics
-                        .push(source.diagnostic(MacroError::ResourceLimit));
+                    self.warn(source, MacroError::ResourceLimit);
                     return BString::from(b"MACRO");
                 }
                 output.extend_from_slice(&rest[..at]);
@@ -347,10 +548,16 @@ impl<'input> Preprocessor<'input> {
             }
             if let Some(mut output) = result {
                 if output.len().saturating_add(rest.len()) > expr::MAX_BYTES {
-                    self.diagnostics
-                        .push(source.diagnostic(MacroError::ResourceLimit));
+                    self.warn(source, MacroError::ResourceLimit);
                     return BString::from(b"MACRO");
                 }
+                if self.spec.is_some()
+                    && let Err(error) = self.budget.charge_bytes(output.len() + rest.len())
+                {
+                    self.warn(source, error);
+                    return BString::from(b"MACRO");
+                }
+                self.enforce_strict_expansion_limits(source);
                 output.extend_from_slice(rest);
                 expanded = output.into();
             }
@@ -364,15 +571,16 @@ impl<'input> Preprocessor<'input> {
                 let active = match self.budget.evaluate_condition(arg) {
                     Ok((value, complete)) => {
                         if !complete {
-                            self.diagnostics.push(source.diagnostic(ExprError::Syntax));
+                            self.warn(source, ExprError::Syntax);
                         }
                         value.truthy()
                     }
                     Err(error) => {
-                        self.diagnostics.push(source.diagnostic(error));
+                        self.warn(source, error);
                         false
                     }
                 };
+                self.enforce_strict_expansion_limits(source);
                 self.skip = Skip::opened(active);
                 return true;
             }
@@ -383,7 +591,7 @@ impl<'input> Preprocessor<'input> {
             _ => return false,
         };
         let target = self
-            .macros
+            .macros()
             .body(target)
             .filter(|t| !matches!(*t, b"" | b"0"))
             .unwrap_or(b"unknown");
@@ -420,39 +628,69 @@ impl<'input> Preprocessor<'input> {
         let Some(resolver) = self.resolver else {
             return;
         };
-        if self.includes >= MAX_INCLUDES {
-            self.diagnostics
-                .push(source.diagnostic(PreprocessError::IncludeLimit));
+        let depth = if self.spec.is_some() {
+            source.include_depth
+        } else {
+            self.includes
+        };
+        if depth >= MAX_INCLUDES {
+            self.warn(source, PreprocessError::IncludeLimit);
             return;
         }
-        self.includes += 1;
+        if self.spec.is_none() {
+            self.includes += 1;
+        }
         let Some(raw) = resolver.resolve(name) else {
             return;
         };
-        self.included_bytes = self.included_bytes.saturating_add(raw.len());
         let charged = self.budget.charge_bytes(raw.len());
-        if self.included_bytes > MAX_INCLUDED_BYTES || charged.is_err() {
-            self.diagnostics
-                .push(source.diagnostic(MacroError::ResourceLimit));
+        if let Some(spec) = &mut self.spec {
+            let Some(remaining) = spec.include_bytes.checked_sub(raw.len()) else {
+                self.warn(source, PreprocessError::DocumentLimit("included bytes"));
+                return;
+            };
+            spec.include_bytes = remaining;
+        } else {
+            self.included_bytes = self.included_bytes.saturating_add(raw.len());
+            if self.included_bytes > MAX_INCLUDED_BYTES {
+                self.warn(source, MacroError::ResourceLimit);
+                return;
+            }
+        }
+        if let Err(error) = charged {
+            self.warn(source, error);
             return;
         }
+        self.enforce_strict_expansion_limits(source);
+        if self.done {
+            return;
+        }
+        let source = if self.spec.is_some() {
+            Source {
+                include_depth: depth + 1,
+                ..source.clone()
+            }
+        } else {
+            Source {
+                file: Some(Arc::new(BString::from(name))),
+                number: 1,
+                ..Source::default()
+            }
+        };
         self.pending.push_front(Pending {
             bytes: raw,
             offset: 0,
-            source: Source {
-                file: Some(Arc::new(BString::from(name))),
-                number: 1,
-            },
+            source,
             generated: false,
         });
     }
-}
 
-impl Iterator for Preprocessor<'_> {
-    type Item = Line;
-
-    fn next(&mut self) -> Option<Line> {
-        while let Some(mut line) = self.pull() {
+    fn next_line(&mut self) -> Option<Line> {
+        while let Some((line, needed_for_build)) = self.pull_logical() {
+            if needed_for_build {
+                let expanded = BString::from(line.bytes.as_ref());
+                return Some(line.finish(LineKind::Active(expanded)));
+            }
             if self.mode == Mode::Config
                 && !line.generated
                 && trim(&line.bytes).eq_ignore_ascii_case(b"macros:")
@@ -464,11 +702,9 @@ impl Iterator for Preprocessor<'_> {
                     LineKind::Skipped
                 }));
             }
-            if !line.generated && !self.multiline(&mut line) {
-                continue;
-            }
             if trim_start(&line.bytes).starts_with(b"#") && !line.bytes.starts_with(b"#!") {
                 if self.mode == Mode::Spec
+                    && self.spec.is_none()
                     && line
                         .bytes
                         .strip_prefix(b"#")
@@ -485,6 +721,9 @@ impl Iterator for Preprocessor<'_> {
             } else {
                 BString::from(line.bytes.as_ref())
             };
+            if self.done {
+                return None;
+            }
             if !(skipped && line.generated)
                 && let Some((keyword, _)) = directive(&expanded)
             {
@@ -504,9 +743,17 @@ impl Iterator for Preprocessor<'_> {
                             let percent = expanded.len() - trim_start(&expanded).len();
                             drop(expanded.drain(percent + 1..percent + 3));
                             expanded = self.expand(&expanded, &line.source);
+                            if self.done {
+                                return None;
+                            }
                             expanded = self.substitute(expanded, &line.source);
-                            if let Some((keyword, args)) = directive(&expanded) {
-                                self.open_conditional(keyword, args, &line.source);
+                            if self.done {
+                                return None;
+                            }
+                            if let Some((keyword, args)) = directive(&expanded)
+                                && self.open_conditional(keyword, args, &line.source)
+                            {
+                                return Some(line.finish(self.evaluated_conditional()));
                             }
                         }
                         return Some(line.finish(LineKind::Conditional));
@@ -521,6 +768,9 @@ impl Iterator for Preprocessor<'_> {
                 return Some(line.finish(LineKind::Skipped));
             }
             let expanded = self.substitute(expanded, &line.source);
+            if self.done {
+                return None;
+            }
             if expanded.iter().enumerate().any(|(i, &b)| {
                 b == b'%'
                     && directive(&expanded[i..]).is_some_and(|(keyword, args)| {
@@ -528,7 +778,7 @@ impl Iterator for Preprocessor<'_> {
                             && self.open_conditional(keyword, args, &line.source)
                     })
             }) {
-                return Some(line.finish(LineKind::Conditional));
+                return Some(line.finish(self.evaluated_conditional()));
             }
             if self.mode == Mode::Config {
                 self.record_location(&expanded);
@@ -549,8 +799,30 @@ impl Iterator for Preprocessor<'_> {
                     .diagnostic(PreprocessError::UnterminatedConditional),
             );
         }
+        self.joining = None;
         self.done = true;
         None
+    }
+
+    fn evaluated_conditional(&self) -> LineKind {
+        if self.spec.is_some() {
+            LineKind::EvaluatedConditional
+        } else {
+            LineKind::Conditional
+        }
+    }
+}
+
+impl Iterator for Preprocessor<'_> {
+    type Item = Line;
+
+    fn next(&mut self) -> Option<Line> {
+        let line = self.next_line();
+        if self.resource_limit_reached() {
+            None
+        } else {
+            line
+        }
     }
 }
 
@@ -626,6 +898,27 @@ fn directive(line: &[u8]) -> Option<(&[u8], &[u8])> {
         .position(|b| !b.is_ascii_alphanumeric() && *b != b'_')
         .unwrap_or(content.len());
     Some(content.split_at(end))
+}
+
+/// Matches `neededforbuild` against an unjoined line, before any macro expansion.
+pub(crate) fn needed_for_build(line: &[u8]) -> Option<&[u8]> {
+    let rest = trim_start(line.strip_prefix(b"#")?).strip_prefix(b"neededforbuild")?;
+    let rest = trim_start(rest);
+    (!rest.is_empty()).then_some(rest)
+}
+
+fn join_rule(line: &[u8]) -> Option<JoinRule> {
+    if line.ends_with(b"\\")
+        && matches!(directive(line), Some((b"define" | b"global", args)) if args.first().is_some_and(|&b| is_space(b)))
+    {
+        return Some(JoinRule::Definition);
+    }
+    if multiline_conditional(trim(line)) {
+        let mut balance = Balance::default();
+        balance.add(line);
+        return balance.more().then_some(JoinRule::Condition(balance));
+    }
+    None
 }
 
 fn multiline_conditional(line: &[u8]) -> bool {
@@ -709,4 +1002,131 @@ fn trim_end(input: &[u8]) -> &[u8] {
 
 fn trim(input: &[u8]) -> &[u8] {
     trim_end(trim_start(input))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_reports_only_conditions_that_were_evaluated() {
+        let input = b"%if 0\n%if 1\n%elif 1\n%endif\n%elif 1\n\
+                      Name: yes\n%elif 1\n%else\nName: no\n%endif\n";
+        let kinds: Vec<_> = Preprocessor::new(input, MacroTable::new(), Mode::Spec)
+            .with_strict_spec_limits()
+            .map(|line| line.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                LineKind::EvaluatedConditional,
+                LineKind::Skipped,
+                LineKind::Conditional,
+                LineKind::Conditional,
+                LineKind::EvaluatedConditional,
+                LineKind::Active(BString::from(b"Name: yes")),
+                LineKind::Conditional,
+                LineKind::Conditional,
+                LineKind::Skipped,
+                LineKind::Conditional,
+            ]
+        );
+    }
+
+    #[test]
+    fn needed_for_build_is_taken_out_of_a_join_without_discarding_the_continuation() {
+        let input = b"%define title first\\\n\
+                      #neededforbuildfallback\n\
+                      second\n\
+                      #neededforbuild \t\n\
+                      \x20#neededforbuild ignored\n\
+                      %title\n";
+        let mut pp =
+            Preprocessor::new(input, MacroTable::new(), Mode::Spec).with_strict_spec_limits();
+        let needed = pp.next().expect("neededforbuild inside a continuation");
+        assert_eq!(needed.number, 2);
+        assert_eq!(needed_for_build(&needed.raw), Some(b"fallback".as_slice()));
+        let definition = pp.next().expect("definition completed");
+        assert_eq!(definition.number, 3);
+        let expanded: Vec<_> = pp.map(|line| (line.number, line.kind)).collect();
+        assert_eq!(
+            expanded,
+            [
+                (6, LineKind::Active(BString::from(b"first"))),
+                (6, LineKind::Active(BString::from(b"second"))),
+            ]
+        );
+    }
+
+    #[test]
+    fn spec_warnings_use_physical_root_locations_and_include_depth_is_recoverable() {
+        struct Includes;
+        impl IncludeResolver for Includes {
+            fn resolve(&self, name: &[u8]) -> Option<BString> {
+                match name {
+                    b"warn" => Some(BString::from(b"# comment\n#!test %(ignored)\n")),
+                    b"recurse" => Some(BString::from(b"%include recurse\n")),
+                    _ => None,
+                }
+            }
+        }
+        let input =
+            b"# comment\n#!test %(ignored)\n%include warn\n%include recurse\nName: recovered\n";
+        let mut pp = Preprocessor::new(input, MacroTable::new(), Mode::Spec)
+            .with_strict_spec_limits()
+            .with_include_resolver(&Includes);
+        let name = pp.by_ref().last().expect("root line after nested includes");
+        assert_eq!(name.number, 5);
+        assert_eq!(
+            name.kind,
+            LineKind::Active(BString::from(b"Name: recovered"))
+        );
+        assert!(!pp.resource_limit_reached());
+        assert_eq!(
+            pp.diagnostics()
+                .iter()
+                .map(Diagnostic::spec_bytes)
+                .collect::<Vec<_>>(),
+            [
+                "warning: spec file parser line 2: cannot expand %(...)",
+                "warning: spec file parser line 3: cannot expand %(...)",
+                "warning: spec file parser line 4: %include statment level too high, ignored",
+            ]
+            .map(BString::from)
+        );
+    }
+
+    #[test]
+    fn spec_line_budget_counts_continuations_and_discards_an_incomplete_line() {
+        let mut pp = Preprocessor::new(
+            b"%define title first\\\nsecond\\\nthird\n",
+            MacroTable::new(),
+            Mode::Spec,
+        )
+        .with_strict_spec_limits();
+        pp.spec.as_mut().expect("spec budget").lines = 2;
+        assert_eq!(pp.next(), None);
+        assert!(pp.resource_limit_reached());
+        assert_eq!(
+            pp.diagnostics().last().map(|diagnostic| &diagnostic.error),
+            Some(&PreprocessError::DocumentLimit("line steps"))
+        );
+        assert_eq!(pp.macros().body(b"title"), None);
+    }
+
+    #[test]
+    fn setting_a_macro_body_keeps_parameter_options() {
+        let mut pp = Preprocessor::new(
+            b"Release: %release -x selected\n",
+            MacroTable::from_definitions(&[BString::from(b"%define release(x:) old")]),
+            Mode::Spec,
+        )
+        .with_strict_spec_limits();
+        pp.macros_mut()
+            .set_body(b"release", BString::from(b"%{-x*}"));
+        assert_eq!(
+            pp.next().expect("release line").kind,
+            LineKind::Active(BString::from(b"Release: selected"))
+        );
+    }
 }

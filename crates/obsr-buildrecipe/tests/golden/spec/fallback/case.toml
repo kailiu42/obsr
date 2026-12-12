@@ -1,0 +1,2 @@
+arches = ["x86_64"]
+recipe_name = "fallback.spec"

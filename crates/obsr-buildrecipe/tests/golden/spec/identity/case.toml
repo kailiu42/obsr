@@ -1,0 +1,7 @@
+arches = ["x86_64", "aarch64"]
+configs = ["base.conf", "overlay.conf"]
+input = "flavored.spec"
+profiles = ["default", "description"]
+recipe_name = "fallback.spec"
+obspackage = "demo"
+buildflavor = "tools"

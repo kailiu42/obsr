@@ -1,0 +1,9 @@
+arches = ["x86_64"]
+profiles = ["full"]
+
+[includes]
+"preamble.inc" = "preamble.inc"
+"dependency.inc" = "local-dependency.inc"
+"_service:download:dependency.inc" = "dependency.inc"
+"_service" = "service.xml"
+"macros.inc" = "macros.inc"

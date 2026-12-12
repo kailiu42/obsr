@@ -72,6 +72,14 @@ impl MacroTable {
             .get(name)
             .map(|entry| entry.body.as_slice())
     }
+
+    pub(crate) fn set_body(&mut self, name: &[u8], body: BString) {
+        if let Some(entry) = self.definitions.get_mut(name) {
+            entry.body = Arc::new(body);
+        } else {
+            self.insert(name, None, body);
+        }
+    }
 }
 
 pub(super) type ParsedDefinition<'input> = (&'input [u8], Option<&'input [u8]>, &'input [u8]);

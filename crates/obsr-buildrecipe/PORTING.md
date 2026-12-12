@@ -10,6 +10,9 @@ repository query caches in caller-owned objects rather than process globals.
 | `Build::do_subst`, `do_subst_vers` | `BuildConfig::substitute_dependencies`, `BuildConfig::substitute_versioned_dependencies` |
 | `Build::Rpm::expr`, `expandmacros` | `expr::evaluate`, `macros::MacroTable::expand_line` |
 | `Build::Rpm::parse` line preprocessing | `preprocess::Preprocessor` in `Mode::Config` or `Mode::Spec` |
+| `Build::Rpm::parse` metadata | `spec::SpecParser::parse` |
+| `Build::recipe2buildtype`, `Build::parse_typed` | `recipe::RecipeType::from_recipe_name`, `recipe::parse_typed` |
+| `bs_srcserver::rpm_includecallback` | `recipe::PackageIncludes` with a revision-scoped reader |
 | `Build::{Rpm,Deb,Apk}::verscmp` | `version::{rpm,deb,apk}` |
 | `Build::Rpm::parse_rich_dep`, `testcaseformat`, `shiftrich` | `deps::parse_rich_dep`, `deps::testcase_format`, `deps::shift_rich` |
 | `Build::matchsingledep`, `whatprovides` | `deps::matches`, `expand::RepoQuery::what_provides` |
@@ -17,10 +20,17 @@ repository query caches in caller-owned objects rather than process globals.
 | `Build::Expand::expand` | `expand::BuildExpander::expand` |
 | `Build::get_build`, `get_sysbuild`, `get_deps`, `get_sysroot`, `get_preinstalls`, `get_vminstalls`, `get_runscripts` | same methods on `expand::BuildEnv` |
 
-Initialize a spec preprocessor with `MacroTable::from_definitions(&config.macros)`.
-Each `Line` distinguishes active text, skipped text, and consumed conditional
-directives. Review `diagnostics()` after draining the iterator. Spec consumers
-can supply an `IncludeResolver`; prjconf mode never uses it.
+`SpecParser` caches the initial macro table per configuration and starts each
+recipe with fresh local state. `RecipeContext` supplies multibuild substitutions
+and a package-scoped `IncludeResolver`. The parser never reads a path or
+executes a shell command. Exhausting the document resource budget returns an
+error rather than partial dependencies.
+
+The two spec profiles mirror upstream callers: the backend keeps file
+prerequisites and emits `!dep` for conflicts; obs-build defaults apply
+`FileProvides` filtering and emit `-dep`. Both preserve `-dep` for
+`#!BuildIgnore`, absent versus empty `ExclusiveArch`, and recipe-name fallback
+after assembling `subpacks`.
 
 `Preprocessor` and `read_config` budget expansion across an entire input,
 including conditional evaluation and any resolved includes. For callers

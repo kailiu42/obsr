@@ -12,4 +12,6 @@ pub mod macros;
 mod perl;
 pub mod preprocess;
 pub mod prjconf;
+pub mod recipe;
+pub mod spec;
 pub mod version;

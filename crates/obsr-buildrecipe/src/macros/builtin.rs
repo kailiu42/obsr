@@ -32,7 +32,7 @@ pub(super) fn is_builtin(name: &[u8]) -> bool {
     )
 }
 
-impl Expansion<'_> {
+impl Expansion<'_, '_> {
     pub(super) fn builtin(
         &mut self,
         name: &[u8],
@@ -150,7 +150,7 @@ impl Expansion<'_> {
                 }
                 BString::default()
             }
-            _ => match lua::call(name, &args, &mut self.lua_work) {
+            _ => match lua::call(name, &args, &mut self.work.lua_work) {
                 Ok(result) => result,
                 Err(crate::expr::ExprError::Limit) => return Err(MacroError::ResourceLimit),
                 Err(error) => {

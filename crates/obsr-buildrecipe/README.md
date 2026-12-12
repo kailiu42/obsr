@@ -1,8 +1,13 @@
 # Build recipes
 
-`obsr-buildrecipe` parses OBS project configuration, expands RPM macros, and
-computes build dependencies without running Perl, RPM, or a resolver process.
-The compatibility reference is obs-build 20261204.
+`obsr-buildrecipe` parses OBS project configuration and RPM spec metadata,
+expands RPM macros, and computes build dependencies without running Perl, RPM,
+or a resolver process. The compatibility reference is obs-build 20261204.
+
+Use `recipe::RecipeParser` for production dispatch. RPM spec dispatch stays
+disabled until the Factory and Rawhide corpus comparison clears the compatibility
+gate. Use `spec::SpecParser` directly for compatibility testing, selecting
+`SpecOptions::obs_backend()` or `SpecOptions::obs_build()` explicitly.
 
 ## Compatibility tests
 
@@ -24,6 +29,10 @@ differing JSON pairs under `target/recipe-oracle/` at the workspace root. New
 differences fail the run; an unused known difference is marked stale.
 `oracle/corpus-diff.sh --case prjconf tests/golden/prjconf/lists` compares one
 case without fetching the corpus.
+
+`oracle/corpus-diff.sh --kind spec --jobs 4 --out target/recipe-oracle` compares
+the rolling Factory and Rawhide spec snapshots. Keep the report and snapshot lock
+together; the source sets change over time.
 
 See [the canonical format](oracle/CANONICAL.md) for inputs and comparison rules.
 
