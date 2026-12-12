@@ -1,0 +1,123 @@
+//! Staging is resumable and strictly sequential. Only CommitResult publishes.
+
+use crate::{
+    inputs,
+    slot::{Failure, Job},
+};
+use obsr_proto::worker::v1::{
+    BeginUploadRequest, CommitResultRequest, CommitResultStatus, JobOutcome, ResultFile,
+};
+use obsr_storage_client::worker::{DataPlaneError, UploadTarget};
+use std::{
+    collections::BTreeMap,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+fn classify(err: DataPlaneError) -> Failure {
+    match err {
+        DataPlaneError::UploadExpired => Failure::Retry,
+        _ => inputs::classify(&err).map_or(Failure::Fenced, Failure::Outcome),
+    }
+}
+
+async fn begin(job: &Job) -> Result<UploadTarget, Failure> {
+    let response = job
+        .rpc(
+            |_| {
+                Ok(BeginUploadRequest {
+                    job_id: job.id,
+                    attempt: job.attempt,
+                })
+            },
+            |mut client, req| async move { client.begin_upload(req).await },
+        )
+        .await?;
+    job.runtime.plane.upload_target(&response).map_err(classify)
+}
+
+async fn file(
+    job: &Job,
+    target: &mut UploadTarget,
+    name: &str,
+    path: &Path,
+) -> Result<ResultFile, Failure> {
+    if !tokio::fs::symlink_metadata(path)
+        .await
+        .is_ok_and(|m| m.is_file() && m.nlink() == 1)
+    {
+        return Err(Failure::Outcome(JobOutcome::Failed));
+    }
+    let mut renewed = false;
+    let mut expired = false;
+    loop {
+        job.connected().await?;
+        let previous = job.cap.borrow().clone();
+        match job
+            .runtime
+            .plane
+            .upload_file(target, name, &job.cap, path)
+            .await
+        {
+            Ok(uploaded) => {
+                metrics::counter!("obsr_worker_upload_bytes_total").increment(uploaded.bytes_sent);
+                return Ok(ResultFile::from(&uploaded));
+            }
+            Err(DataPlaneError::UploadExpired) if !expired => {
+                expired = true;
+                *target = begin(job).await?;
+            }
+            Err(DataPlaneError::Unauthorized) if !renewed => {
+                renewed = true;
+                job.refreshed(&previous).await?;
+            }
+            Err(err) => return Err(classify(err)),
+        }
+    }
+}
+
+pub(crate) async fn stage(
+    job: &Job,
+    outcome: JobOutcome,
+    files: &BTreeMap<String, PathBuf>,
+) -> Result<Vec<ResultFile>, Failure> {
+    let mut target = begin(job).await?;
+    let mut manifest = vec![file(job, &mut target, "logfile", &job.root.join(".build.log")).await?];
+    if outcome != JobOutcome::Badhost {
+        manifest.push(file(job, &mut target, "meta", &job.root.join(".build.meta")).await?);
+    }
+    if matches!(
+        outcome,
+        JobOutcome::Succeeded | JobOutcome::Genbuildreqs | JobOutcome::Unchanged
+    ) {
+        for (name, path) in files {
+            manifest.push(file(job, &mut target, name, path).await?);
+        }
+    }
+    Ok(manifest)
+}
+
+pub(crate) async fn commit(
+    job: &Job,
+    outcome: JobOutcome,
+    files: &[ResultFile],
+) -> Result<CommitResultStatus, Failure> {
+    let response = job
+        .rpc(
+            |lease_id| {
+                if !crate::slot::allowed(*job.cancel.borrow(), outcome) {
+                    return Err(Failure::Fenced);
+                }
+                Ok(CommitResultRequest {
+                    job_id: job.id,
+                    attempt: job.attempt,
+                    lease_id,
+                    outcome: outcome.into(),
+                    files: files.to_vec(),
+                })
+            },
+            |mut client, req| async move { client.commit_result(req).await },
+        )
+        .await?;
+    Ok(response.status())
+}
