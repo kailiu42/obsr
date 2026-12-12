@@ -2,12 +2,15 @@ use std::fmt;
 
 use futures_util::future::BoxFuture;
 use obsr_backend::{
-    BackendErrorKind, BuildResults, ByteRange, ContentRange, DownloadBody, LogEntry, LogSelect,
-    LogService, ResultQuery,
+    BackendErrorKind, BuildResults, ByteRange, ContentRange, Download, DownloadBody, LogEntry,
+    LogSelect, LogService, ResultQuery,
 };
-use obsr_db::build::jobs::JobAttempt;
+use obsr_db::build::{
+    binaries::{Binary, FullBinary},
+    jobs::JobAttempt,
+};
 use obsr_model::{
-    types::{MultibuildName, Prpa},
+    types::{FileName, MultibuildName, Prpa},
     xml::ResultList,
 };
 
@@ -61,6 +64,36 @@ pub trait BuildReads: Send + Sync {
         query: &'a ResultQuery,
     ) -> BoxFuture<'a, Result<ResultList, BuildReadError>>;
 
+    /// List the indexed files produced by a package or flavor.
+    fn list_binaries<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+        package: &'a MultibuildName,
+    ) -> BoxFuture<'a, Result<Vec<Binary>, BuildReadError>>;
+
+    /// List the names selected for the repository-wide `:full` view.
+    fn list_repository<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+    ) -> BoxFuture<'a, Result<Vec<FullBinary>, BuildReadError>>;
+
+    /// Open a package or flavor's file, optionally selecting a range.
+    fn open_binary<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+        package: &'a MultibuildName,
+        name: &'a FileName,
+        range: Option<ByteRange>,
+    ) -> BoxFuture<'a, Result<Download, BuildReadError>>;
+
+    /// Open the file selected under a repository-wide name.
+    fn open_repository_binary<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+        name: &'a FileName,
+        range: Option<ByteRange>,
+    ) -> BoxFuture<'a, Result<Download, BuildReadError>>;
+
     /// Only `None` permits archive fallback. Use `max_bytes = 0` to probe the end.
     fn live_log<'a>(
         &'a self,
@@ -94,6 +127,44 @@ impl<T: BuildResults + LogService> BuildReads for T {
         query: &'a ResultQuery,
     ) -> BoxFuture<'a, Result<ResultList, BuildReadError>> {
         Box::pin(async move { Ok(BuildResults::status(self, query).await?) })
+    }
+
+    fn list_binaries<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+        package: &'a MultibuildName,
+    ) -> BoxFuture<'a, Result<Vec<Binary>, BuildReadError>> {
+        Box::pin(async move { Ok(BuildResults::list_binaries(self, prpa, package).await?) })
+    }
+
+    fn list_repository<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+    ) -> BoxFuture<'a, Result<Vec<FullBinary>, BuildReadError>> {
+        Box::pin(async move { Ok(BuildResults::list_repository(self, prpa).await?) })
+    }
+
+    fn open_binary<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+        package: &'a MultibuildName,
+        name: &'a FileName,
+        range: Option<ByteRange>,
+    ) -> BoxFuture<'a, Result<Download, BuildReadError>> {
+        Box::pin(
+            async move { Ok(BuildResults::open_binary(self, prpa, package, name, range).await?) },
+        )
+    }
+
+    fn open_repository_binary<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+        name: &'a FileName,
+        range: Option<ByteRange>,
+    ) -> BoxFuture<'a, Result<Download, BuildReadError>> {
+        Box::pin(
+            async move { Ok(BuildResults::open_repository_binary(self, prpa, name, range).await?) },
+        )
     }
 
     fn live_log<'a>(

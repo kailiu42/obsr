@@ -1,5 +1,7 @@
 #[path = "support/ui_builds.rs"]
 pub mod support;
+#[path = "support/ui_session.rs"]
+pub mod ui_session;
 
 use axum::{
     body::to_bytes,

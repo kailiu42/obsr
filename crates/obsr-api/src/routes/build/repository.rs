@@ -11,11 +11,11 @@ use obsr_backend::RepositoryUploadOptions;
 use obsr_db::source::projects::{PgProjects, ProjectError, ProjectRepository};
 use serde::Deserialize;
 
-use super::{BuildFile, FilePath};
+use super::{BuildFile, FilePath, binaries::with_visible_project};
 use crate::{
     app::AppState,
     authz::{Denial, LockMode, ProjectScope, Subject},
-    build::{access::source_package, uploads},
+    build::uploads,
     error::ApiError,
     routes::files::binary_flag,
     source::{invalid, ok},
@@ -32,31 +32,28 @@ struct UploadQuery {
 impl BuildFile {
     // OBS resolves the package and checks download policy before the write
     // permission, even for package paths that cannot ultimately be written.
-    async fn authorize(
+    pub(super) async fn authorize(
         &self,
         state: &AppState,
         subject: &Subject,
         check: impl FnOnce(&ProjectScope<'_>) -> Result<(), ApiError>,
     ) -> Result<i64, ApiError> {
-        let project;
-        let package;
-        let scope = if let Some(name) = &self.package {
-            let source = source_package(name)?;
-            package = state
-                .authz
-                .package(subject, self.target.project(), &source)
-                .await?;
-            package.project()
-        } else {
-            project = state.authz.project(subject, self.target.project()).await?;
-            &project
-        };
-        scope.download_binaries(Some(self.target.repository()), Some(self.target.arch()))?;
-        check(scope)?;
-        Ok(scope.id())
+        with_visible_project(
+            state,
+            subject,
+            &self.target,
+            self.package.as_ref(),
+            |scope| {
+                scope
+                    .download_binaries(Some(self.target.repository()), Some(self.target.arch()))?;
+                check(scope)?;
+                Ok(scope.id())
+            },
+        )
+        .await
     }
 
-    async fn preflight(&self, state: &AppState, id: i64) -> Result<(), ApiError> {
+    pub(super) async fn preflight(&self, state: &AppState, id: i64) -> Result<(), ApiError> {
         let project = self.target.project();
         let repo = self.target.repository();
         let arch = self.target.arch();

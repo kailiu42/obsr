@@ -4,8 +4,7 @@
 mod backend;
 #[path = "build_reads.rs"]
 pub mod build_reads;
-#[path = "ui_session.rs"]
-pub mod ui_session;
+use crate::ui_session;
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 

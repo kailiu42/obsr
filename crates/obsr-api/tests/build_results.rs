@@ -1,0 +1,546 @@
+#[path = "support/build_reads.rs"]
+pub mod build_reads;
+#[path = "support/source.rs"]
+pub mod support;
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use axum::http::{Method, StatusCode, header};
+use build_reads::FakeBuildReads;
+use obsr_api::SseOptions;
+use obsr_db::build::{
+    binaries::{BinaryFile, BinaryKind, BinaryOrigin, BinaryRepository, PgBinaries},
+    resolve_target,
+};
+use obsr_model::{
+    types::{Attempt, JobId, PackageCode, Producer, Prpa, RepoStateCode},
+    xml::{
+        self, ApiStatus, BuildStatus, ResultList, WireValue,
+        result::{RepositoryResult, ResultEntry},
+        status::StatusItem,
+    },
+};
+use support::{ADMIN, BOB, SourceApi, TestResponse};
+use time::OffsetDateTime;
+use tokio::{
+    task::{JoinSet, yield_now},
+    time::{advance, pause, resume, timeout},
+};
+
+const RESULTS: &str = "/build/Core/_result";
+const WAIT: Duration = Duration::from_secs(10);
+const ZERO: &str = "00000000000000000000000000000000";
+
+async fn fixture(poll_interval: Duration) -> (Arc<SourceApi>, Arc<FakeBuildReads>) {
+    let reads = Arc::new(FakeBuildReads::default());
+    let api = SourceApi::configured(Some("http://repo.test"), |api, _| {
+        api.with_build_reads(reads.clone())
+            .with_sse_options(SseOptions {
+                poll_interval,
+                ..SseOptions::default()
+            })
+    })
+    .await;
+    api.call(
+        Method::PUT,
+        "/source/Core/_meta",
+        Some(ADMIN),
+        r#"<project>
+  <sourceaccess><disable/></sourceaccess>
+  <binarydownload><disable/></binarydownload>
+  <repository name="standard"><arch>x86_64</arch><arch>aarch64</arch></repository>
+  <repository name="backup"><arch>x86_64</arch></repository>
+</project>"#,
+    )
+    .await
+    .assert_ok();
+    for package in ["pkg", "peer"] {
+        api.call(
+            Method::PUT,
+            &format!("/source/Core/{package}/_meta"),
+            Some(ADMIN),
+            "<package/>",
+        )
+        .await
+        .assert_ok();
+    }
+    (Arc::new(api), reads)
+}
+
+async fn close(api: Arc<SourceApi>) {
+    Arc::into_inner(api)
+        .expect("test requests joined")
+        .close()
+        .await;
+}
+
+fn status(package: &str, code: PackageCode) -> ResultEntry {
+    ResultEntry::Status(BuildStatus {
+        package: Some(package.parse().expect("fixture package")),
+        code: Some(code),
+        ..BuildStatus::default()
+    })
+}
+
+fn target(repository: &str, arch: &str, entries: Vec<ResultEntry>) -> RepositoryResult {
+    RepositoryResult {
+        project: "Core".parse().expect("fixture project"),
+        repository: repository.parse().expect("fixture repository"),
+        arch: arch.parse().expect("fixture arch"),
+        code: Some(RepoStateCode::Building),
+        state: Some(RepoStateCode::Building),
+        details: None,
+        dirty: None,
+        scm_sync: None,
+        scm_info: None,
+        entries,
+    }
+}
+
+fn snapshot(results: Vec<RepositoryResult>) -> ResultList {
+    ResultList {
+        results,
+        ..ResultList::default()
+    }
+}
+
+fn polled_snapshot(pkg: PackageCode, peer: PackageCode) -> ResultList {
+    snapshot(vec![target(
+        "standard",
+        "x86_64",
+        vec![status("pkg", pkg), status("peer", peer)],
+    )])
+}
+
+async fn response(api: &SourceApi, suffix: &str) -> TestResponse {
+    api.call(Method::GET, &format!("{RESULTS}{suffix}"), Some(BOB), "")
+        .await
+}
+
+async fn result(api: &SourceApi, suffix: &str) -> ResultList {
+    let response = response(api, suffix).await;
+    response.assert_xml(StatusCode::OK, "buildresult.rng");
+    xml::from_str(response.text()).expect("OBS result list")
+}
+
+fn statuses(target: &RepositoryResult) -> Vec<(&str, &str)> {
+    target
+        .entries
+        .iter()
+        .filter_map(|entry| {
+            let ResultEntry::Status(status) = entry else {
+                return None;
+            };
+            Some((
+                status.package.as_ref()?.as_str(),
+                status.code.as_ref()?.as_str(),
+            ))
+        })
+        .collect()
+}
+
+fn assert_error(reply: &TestResponse, status: StatusCode, code: &str, message: &str) {
+    reply.assert_error(status, code);
+    let error: ApiStatus = xml::from_str(reply.text()).expect("OBS status");
+    assert!(
+        error
+            .items
+            .iter()
+            .any(|item| matches!(item, StatusItem::Summary(text) if text.contains(message))),
+        "{}",
+        reply.text(),
+    );
+}
+
+#[tokio::test]
+async fn validates_access_and_query_before_returning_results() {
+    let (api, reads) = fixture(Duration::from_secs(3)).await;
+    reads.set_results(polled_snapshot(PackageCode::Building, PackageCode::Failed));
+    let anonymous = api.call(Method::GET, RESULTS, None, "").await;
+    anonymous.assert_error(StatusCode::UNAUTHORIZED, "authentication_required");
+    assert!(
+        anonymous.headers[header::WWW_AUTHENTICATE]
+            .to_str()
+            .expect("challenge")
+            .starts_with("Bearer ")
+    );
+
+    api.call(
+        Method::PUT,
+        "/source/Hidden/_meta",
+        Some(ADMIN),
+        "<project><access><disable/></access></project>",
+    )
+    .await
+    .assert_ok();
+    for project in ["Hidden", "Missing"] {
+        api.call(
+            Method::GET,
+            &format!("/build/{project}/_result"),
+            Some(BOB),
+            "",
+        )
+        .await
+        .assert_error(StatusCode::NOT_FOUND, "unknown_project");
+    }
+
+    for (suffix, error, message) in [
+        ("?extra=1", "400", "unknown parameter 'extra'"),
+        (
+            "?oldstate=0&oldstate=1",
+            "400",
+            "duplicate parameter 'oldstate'",
+        ),
+        (
+            "?lastbuild=1&lastbuild",
+            "400",
+            "duplicate parameter 'lastbuild'",
+        ),
+        (
+            "?multibuild=true",
+            "400",
+            "invalid boolean parameter 'multibuild'",
+        ),
+        ("?oldstate=123", "invalid_parameter", "oldstate"),
+        (
+            "?locallink=",
+            "400",
+            "invalid boolean parameter 'locallink'",
+        ),
+        ("?view=status&view=info", "unsupported", "view 'info'"),
+    ] {
+        let reply = response(&api, suffix).await;
+        assert_error(&reply, StatusCode::BAD_REQUEST, error, message);
+    }
+    for (suffix, error, message) in [
+        (
+            "?repository=standard&repository=missing",
+            "not_found",
+            "unknown repository 'missing'",
+        ),
+        (
+            "?package=ghost%3Adebug",
+            "unknown_package",
+            "unknown package 'ghost:debug'",
+        ),
+    ] {
+        let reply = response(&api, suffix).await;
+        assert_error(&reply, StatusCode::NOT_FOUND, error, message);
+    }
+    let visible = result(
+        &api,
+        "?package=pkg&repository=standard&arch=x86_64&locallink",
+    )
+    .await;
+    assert_eq!(statuses(&visible.results[0]), [("pkg", "building")]);
+    let empty = result(&api, "?repository=backup&arch=aarch64").await;
+    assert!(empty.results.is_empty());
+    assert_eq!(empty.state.expect("state").as_str(), ZERO);
+    close(api).await;
+}
+
+#[tokio::test]
+async fn selects_targets_packages_and_flavors_for_current_and_last_builds() {
+    let (api, reads) = fixture(Duration::from_secs(3)).await;
+    let current = snapshot(vec![
+        target(
+            "standard",
+            "x86_64",
+            vec![
+                status("pkg", PackageCode::Scheduled),
+                status("pkg:debug", PackageCode::Failed),
+                status("peer", PackageCode::Succeeded),
+            ],
+        ),
+        target(
+            "standard",
+            "aarch64",
+            vec![
+                status("pkg:arm", PackageCode::Succeeded),
+                status("pkg:debug", PackageCode::Broken),
+            ],
+        ),
+        target(
+            "backup",
+            "x86_64",
+            vec![status("pkg:backup", PackageCode::Succeeded)],
+        ),
+    ]);
+    reads.set_results(current);
+    let multiple = result(
+        &api,
+        "?repository=standard&repository=backup&arch=x86_64&arch=i586&package=pkg&package=peer&code=failed&code=succeeded&multibuild=1",
+    )
+    .await;
+    assert_eq!(multiple.results.len(), 2);
+    assert_eq!(multiple.results[0].repository.as_str(), "standard");
+    assert_eq!(
+        statuses(&multiple.results[0]),
+        [("peer", "succeeded"), ("pkg:debug", "failed")]
+    );
+    assert_eq!(multiple.results[1].repository.as_str(), "backup");
+    assert_eq!(
+        statuses(&multiple.results[1]),
+        [("pkg:backup", "succeeded")]
+    );
+
+    let exact = result(&api, "?arch=aarch64&package=pkg:arm&multibuild=0").await;
+    assert_eq!(statuses(&exact.results[0]), [("pkg:arm", "succeeded")]);
+    let unknown = result(&api, "?arch=aarch64&package=peer&multibuild").await;
+    assert_eq!(statuses(&unknown.results[0]), [("peer", "unknown")]);
+
+    reads.set_lastbuild(snapshot(vec![
+        target(
+            "standard",
+            "x86_64",
+            vec![
+                status("pkg", PackageCode::Failed),
+                status("pkg:debug", PackageCode::Succeeded),
+                status("pkg:arm", PackageCode::Failed),
+            ],
+        ),
+        target(
+            "standard",
+            "aarch64",
+            vec![
+                status("pkg", PackageCode::Succeeded),
+                status("pkg:arm", PackageCode::Failed),
+                status("pkg:debug", PackageCode::Succeeded),
+            ],
+        ),
+    ]));
+    let last = result(
+        &api,
+        "?repository=standard&package=pkg&multibuild&lastbuild",
+    )
+    .await;
+    assert_eq!(
+        statuses(&last.results[0]),
+        [("pkg", "failed"), ("pkg:debug", "succeeded")]
+    );
+    assert_eq!(
+        statuses(&last.results[1]),
+        [
+            ("pkg", "succeeded"),
+            ("pkg:arm", "failed"),
+            ("pkg:debug", "succeeded")
+        ]
+    );
+    close(api).await;
+}
+
+#[tokio::test]
+async fn combines_summary_and_binarylist_without_emitting_unrequested_statuses() {
+    let (api, reads) = fixture(Duration::from_secs(3)).await;
+    reads.set_results(snapshot(vec![target(
+        "standard",
+        "x86_64",
+        vec![
+            status("pkg", PackageCode::Succeeded),
+            status("pkg:backup", PackageCode::Failed),
+            status("pkg:broken", PackageCode::Broken),
+            status("pkg:build", PackageCode::Building),
+            status("pkg:disabled", PackageCode::Disabled),
+            status("pkg:failed", PackageCode::Failed),
+            status("pkg:scheduled", PackageCode::Scheduled),
+            status("pkg:unresolvable", PackageCode::Unresolvable),
+            status("peer", PackageCode::Succeeded),
+        ],
+    )]));
+    let prpa: Prpa = "Core/standard/x86_64".parse().expect("fixture target");
+    let producer = Producer::Package("pkg".parse().expect("fixture package"));
+    let mut tx = api
+        .db()
+        .pool()
+        .begin()
+        .await
+        .expect("begin binary indexing");
+    let build_target = resolve_target(&mut tx, &prpa)
+        .await
+        .expect("target lookup")
+        .expect("configured target");
+    PgBinaries
+        .replace_package_results(
+            &mut tx,
+            &build_target,
+            &producer,
+            &[BinaryFile {
+                filename: "_statistics".parse().expect("file name"),
+                kind: BinaryKind::Other,
+                sha256: "01".repeat(32).parse().expect("valid SHA-256"),
+                size: 4_294_967_297,
+                mtime: OffsetDateTime::from_unix_timestamp(1_701_234_567).expect("valid mtime"),
+                origin: BinaryOrigin::Job {
+                    id: JobId::new(11),
+                    attempt: Attempt::new(2),
+                },
+            }],
+            None,
+        )
+        .await
+        .expect("index binary files");
+    let files = PgBinaries
+        .list_package(&mut tx, &build_target, &producer)
+        .await
+        .expect("read indexed files");
+    tx.commit().await.expect("commit binary index");
+    reads.set_binaries(prpa, "pkg".parse().expect("fixture package"), files);
+
+    let summary = result(&api, "?view=summary").await;
+    let [ResultEntry::Summary(summary)] = summary.results[0].entries.as_slice() else {
+        panic!("expected summary without statuses");
+    };
+    assert_eq!(
+        summary
+            .counts
+            .iter()
+            .map(|count| (count.code.as_str(), count.count))
+            .collect::<Vec<_>>(),
+        [
+            ("succeeded", 2),
+            ("failed", 2),
+            ("unresolvable", 1),
+            ("broken", 1),
+            ("scheduled", 1),
+            ("building", 1),
+            ("disabled", 1)
+        ]
+    );
+    let path = "?package=pkg&view=binarylist&view=summary&view=binarylist";
+    let combined = result(&api, path).await;
+    let [
+        ResultEntry::BinaryList(binaries),
+        ResultEntry::Summary(summary),
+    ] = combined.results[0].entries.as_slice()
+    else {
+        panic!("expected one binary list and one summary");
+    };
+    assert_eq!(
+        binaries.package.as_ref().expect("package name").as_str(),
+        "pkg"
+    );
+    let [file] = binaries.binaries.as_slice() else {
+        panic!("expected the indexed artifact");
+    };
+    assert_eq!(file.filename.as_str(), "_statistics");
+    assert_eq!(file.size, Some(WireValue::Value(4_294_967_297)));
+    assert_eq!(file.mtime, Some(WireValue::Value(1_701_234_567)));
+    assert_eq!(file.md5, None);
+    assert_eq!(summary.counts[0].count, 1);
+    let with_status = result(&api, &format!("{path}&view=status")).await;
+    assert_eq!(statuses(&with_status.results[0]), [("pkg", "succeeded")]);
+    assert_ne!(combined.state, with_status.state);
+    assert_eq!(combined.state, result(&api, path).await.state);
+    close(api).await;
+}
+
+async fn wait_for_reads(reads: &FakeBuildReads, expected: usize) {
+    // Stay runnable so a paused test clock advances only when the test asks.
+    let deadline = Instant::now() + WAIT;
+    while reads.status_calls() < expected {
+        assert!(
+            Instant::now() < deadline,
+            "requests did not reach the result wait"
+        );
+        yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn oldstate_ignores_unselected_changes_and_wakes_for_changed_xml() {
+    let poll_interval = Duration::from_secs(1);
+    let tick = poll_interval + Duration::from_millis(10);
+    let (api, reads) = fixture(poll_interval).await;
+    reads.set_results(polled_snapshot(PackageCode::Building, PackageCode::Failed));
+    let base = "?package=pkg";
+    let before = result(&api, base).await;
+    let oldstate = before.state.as_ref().expect("state");
+
+    // A nonmatching cursor returns without starting a wait.
+    let stale = timeout(WAIT, result(&api, &format!("{base}&oldstate={ZERO}")))
+        .await
+        .expect("stale cursor returns current results");
+    assert_eq!(stale.state, before.state);
+
+    let initial_reads = reads.status_calls();
+    let poll = tokio::spawn({
+        let api = api.clone();
+        let path = format!("{base}&oldstate={oldstate}");
+        async move { result(&api, &path).await }
+    });
+    wait_for_reads(&reads, initial_reads + 3).await;
+    pause();
+    let reads_before_update = reads.status_calls();
+    reads.set_results(polled_snapshot(
+        PackageCode::Building,
+        PackageCode::Succeeded,
+    ));
+    advance(tick).await;
+    wait_for_reads(&reads, reads_before_update + 2).await;
+    assert!(
+        !poll.is_finished(),
+        "unselected package changed the response"
+    );
+    reads.set_results(polled_snapshot(
+        PackageCode::Succeeded,
+        PackageCode::Succeeded,
+    ));
+    advance(tick).await;
+    resume();
+    let after = timeout(WAIT, poll)
+        .await
+        .expect("changed response wakes oldstate")
+        .expect("request succeeds");
+    assert_ne!(after.state, before.state);
+    assert_eq!(statuses(&after.results[0]), [("pkg", "succeeded")]);
+    close(api).await;
+}
+
+#[tokio::test]
+async fn oldstate_limits_waiters_and_times_out_with_original_result() {
+    const SLOTS: usize = 256;
+    let (api, reads) = fixture(Duration::from_secs(60)).await;
+    reads.set_results(polled_snapshot(PackageCode::Building, PackageCode::Failed));
+    let before = result(&api, "").await;
+    let path = format!("?oldstate={}", before.state.as_ref().expect("state"));
+    let start = reads.status_calls();
+    let mut waiters = JoinSet::new();
+    for _ in 0..SLOTS {
+        let api = api.clone();
+        let path = path.clone();
+        waiters.spawn(async move { response(&api, &path).await });
+    }
+    // Every admitted waiter reads before matching its cursor and after
+    // subscribing; the project hub loads one shared initial snapshot.
+    wait_for_reads(&reads, start + 2 * SLOTS + 1).await;
+    assert!(waiters.try_join_next().is_none(), "a waiter returned early");
+    let excess = timeout(WAIT, result(&api, &path))
+        .await
+        .expect("request beyond the replica limit returns immediately");
+    assert_eq!(excess, before);
+    waiters.shutdown().await;
+
+    let start = reads.status_calls();
+    let poll = tokio::spawn({
+        let api = api.clone();
+        async move { result(&api, &path).await }
+    });
+    wait_for_reads(&reads, start + 2).await;
+    pause();
+    advance(Duration::from_secs(54)).await;
+    assert!(
+        !poll.is_finished(),
+        "unchanged result returned before 55 seconds"
+    );
+    advance(Duration::from_secs(1)).await;
+    let timed_out = timeout(Duration::from_millis(100), poll)
+        .await
+        .expect("wait expires at 55 seconds")
+        .expect("request succeeds");
+    resume();
+    assert_eq!(timed_out, before);
+    close(api).await;
+}

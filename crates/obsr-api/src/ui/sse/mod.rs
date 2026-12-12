@@ -143,28 +143,18 @@ struct Inner {
 #[derive(Clone)]
 pub(crate) struct Sse(Arc<Inner>);
 
-impl Default for Sse {
-    fn default() -> Self {
-        Self::new(SseOptions::default())
-    }
-}
-
 impl Sse {
-    pub(crate) fn new(options: SseOptions) -> Self {
+    pub(crate) fn new(options: SseOptions, shutdown: CancellationToken) -> Self {
         Self(Arc::new(Inner {
             options,
             streams: Mutex::default(),
             log_reads: Semaphore::new(16),
-            shutdown: CancellationToken::new(),
+            shutdown,
         }))
     }
 
     pub(crate) fn options(&self) -> &SseOptions {
         &self.0.options
-    }
-
-    pub(crate) fn shutdown(&self) {
-        self.0.shutdown.cancel();
     }
 
     pub(crate) async fn log_permit(&self) -> SemaphorePermit<'_> {

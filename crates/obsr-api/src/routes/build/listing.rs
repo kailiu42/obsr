@@ -1,0 +1,98 @@
+use axum::{
+    Extension,
+    extract::{Path, RawQuery, State, rejection::PathRejection},
+    http::StatusCode,
+    response::Response,
+};
+use obsr_backend::ResultQuery;
+use obsr_db::source::Visibility;
+use obsr_model::{
+    types::{Arch, ProjectName, RepoName},
+    xml::result::ResultEntry,
+};
+
+use super::query::Query;
+use crate::{
+    app::AppState,
+    authz::Subject,
+    build,
+    error::ApiError,
+    routes::projects::{directory, entry},
+    source::{self, invalid},
+};
+
+fn names<T: Into<String>>(items: impl Iterator<Item = T>) -> Result<Response, ApiError> {
+    directory(items.map(|item| entry(item.into(), None)).collect(), false)
+}
+
+pub(super) async fn projects(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    Query::parse(raw.as_deref(), &[], &[], &[])?;
+    let projects = source::projects(&state, &subject, Visibility::Live).await?;
+    names(projects.into_iter().map(|project| project.name))
+}
+
+pub(super) async fn repositories(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    path: Result<Path<ProjectName>, PathRejection>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    let Path(project) = path.map_err(|_| invalid("project"))?;
+    state.authz.project(&subject, &project).await?;
+    Query::parse(raw.as_deref(), &[], &[], &[])?;
+    let meta = state.sources.project_meta(&project).await?;
+    names(meta.children.repositories.into_iter().map(|repo| repo.name))
+}
+
+pub(super) async fn architectures(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    path: Result<Path<(ProjectName, RepoName)>, PathRejection>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    let Path((project, repository)) = path.map_err(|_| invalid("path"))?;
+    state.authz.project(&subject, &project).await?;
+    Query::parse(raw.as_deref(), &[], &[], &[])?;
+    let meta = state.sources.project_meta(&project).await?;
+    let repo = meta
+        .children
+        .repositories
+        .into_iter()
+        .find(|r| r.name == repository)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("unknown repository '{repository}'"),
+            )
+        })?;
+    names(repo.architectures.into_iter())
+}
+
+pub(super) async fn packages(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    path: Result<Path<(ProjectName, RepoName, Arch)>, PathRejection>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    let Path((project, repository, arch)) = path.map_err(|_| invalid("path"))?;
+    state.authz.project(&subject, &project).await?;
+    Query::parse(raw.as_deref(), &[], &[], &[])?;
+    let mut query = ResultQuery::new(project);
+    query.repository = Some(repository);
+    query.arch = Some(arch);
+    let snapshot = build::reads(&state)?.status(&query).await?;
+    let target = snapshot
+        .results
+        .into_iter()
+        .next()
+        .ok_or_else(ApiError::missing)?;
+    names(target.entries.into_iter().filter_map(|entry| match entry {
+        ResultEntry::Status(status) => status.package,
+        _ => None,
+    }))
+}

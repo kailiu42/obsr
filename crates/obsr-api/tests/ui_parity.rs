@@ -46,7 +46,6 @@ async fn replica(build: &Build, idp: &MockServer) -> Result<Router> {
 }
 
 #[tokio::test]
-#[ignore = "等待 OBSR-27：XML _result"]
 async fn xml_and_ui_report_the_same_target_and_package_statuses() -> Result<()> {
     let build = Build::start().await?;
     let idp = MockServer::start().await;
@@ -95,7 +94,6 @@ async fn xml_and_ui_report_the_same_target_and_package_statuses() -> Result<()> 
 }
 
 #[tokio::test]
-#[ignore = "等待 OBSR-27：XML _log"]
 async fn log_download_matches_the_raw_build_log_byte_for_byte() -> Result<()> {
     let build = Build::start().await?;
     let content = b"building\r\n\xff\x00failed\n";
