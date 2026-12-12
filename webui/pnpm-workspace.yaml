@@ -1,6 +1,9 @@
 minimumReleaseAge: 1440
 allowBuilds: {}
 ignoreScripts: true
+overrides:
+  # Remove when openapi-ts/openapi-typescript#2723 adds TypeScript 6 support.
+  "openapi-typescript>typescript:peer": "^5.9.3 || ~6.0.3"
 permissions:
   "@tanstack/react-router":
     skills: false
