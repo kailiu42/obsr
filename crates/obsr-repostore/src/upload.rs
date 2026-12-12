@@ -403,7 +403,13 @@ async fn commit_locked(
             .map_err(store_error)?;
         let manifest = RepoLayout::job_manifest(job.id, job.attempt).map_err(store_error)?;
         let matching_seal = if volume.tree_exists(&sealed).await.map_err(store_error)? {
-            let matches = read_manifest(volume, &manifest).await? == request;
+            let matches = read_manifest(volume, &manifest)
+                .await
+                .map_err(|error| match error {
+                    ManifestError::Storage(error) => store_error(error),
+                    error => manifest_storage_error(error),
+                })?
+                == request;
             if !matches {
                 volume
                     .rename_tree(&sealed, &temporary)
@@ -556,20 +562,31 @@ async fn seal_attempt(
         .map_err(store_error)
 }
 
-async fn read_manifest(volume: &Volume, path: &VolumePath) -> Result<CommitRequest, ApiError> {
-    let reader = volume.open_object(path).await.map_err(store_error)?;
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ManifestError {
+    #[error(transparent)]
+    Storage(#[from] StoreError),
+    #[error("sealed manifest exceeds its size limit")]
+    Oversized,
+    #[error("invalid sealed manifest JSON")]
+    Json(#[source] serde_json::Error),
+}
+
+pub(crate) async fn read_manifest(
+    volume: &Volume,
+    path: &VolumePath,
+) -> Result<CommitRequest, ManifestError> {
+    let reader = volume.open_object(path).await?;
     let size = reader.len();
     if size > MAX_MANIFEST_BYTES as u64 {
-        return Err(manifest_storage_error(
-            "sealed manifest exceeds its size limit",
-        ));
+        return Err(ManifestError::Oversized);
     }
-    let mut stream = reader.range(0, size).await.map_err(store_error)?;
+    let mut stream = reader.range(0, size).await?;
     let mut bytes = Vec::with_capacity(size as usize);
     while let Some(chunk) = stream.next().await {
-        bytes.extend_from_slice(&chunk.map_err(StoreError::from).map_err(store_error)?);
+        bytes.extend_from_slice(&chunk.map_err(StoreError::from)?);
     }
-    serde_json::from_slice(&bytes).map_err(manifest_storage_error)
+    serde_json::from_slice(&bytes).map_err(ManifestError::Json)
 }
 
 fn temporary_attempt(job: JobAttempt) -> Result<VolumePath, StoreError> {

@@ -109,6 +109,12 @@ impl ObjectReader {
         self.ino
     }
 
+    /// Consumes the reader and returns the pinned, read-only file descriptor.
+    #[must_use]
+    pub fn into_file(self) -> File {
+        self.file
+    }
+
     /// Hashes the pinned descriptor and returns it rewound for a subsequent range read.
     ///
     /// # Errors

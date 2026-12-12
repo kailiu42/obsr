@@ -1,0 +1,476 @@
+//! Individually callable signing actions for the executor and model-based tests.
+
+#[cfg(any(test, feature = "testing"))]
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use futures_util::TryStreamExt as _;
+use obsr_db::build::jobs::{BuildJobRepository as _, BuildJobState, PgBuildJobs};
+use obsr_db::dispatch::DispatchQueue as _;
+use obsr_db::lease::Claim;
+use obsr_db::sign::{PgSignTaskQueue, SignCompletion, SignOutcome, SignTask, SignTaskError};
+use obsr_filestore::layout::RepoLayout;
+use obsr_filestore::{StoreError, VolumePath};
+#[cfg(any(test, feature = "testing"))]
+use obsr_filestore::{Volume, VolumeIdentity, VolumeOptions};
+use obsr_model::types::ProjectName;
+use obsr_model::xml::{self, BuildInfo};
+use obsr_proto::dataplane::validate_result_name;
+use obsr_storage_client::sign::openpgp::{Detached, SigParams, Signed};
+use obsr_storage_client::sign::{SignClient, proto::SignatureType};
+use obsr_storage_client::v1::CommitFile;
+use pgp::types::KeyDetails as _;
+use time::OffsetDateTime;
+use tokio_util::io::ReaderStream;
+use tonic::{Code, Status};
+
+use crate::Repostore;
+use crate::upload::{self, ManifestError};
+
+use super::rpm::{self, RpmFile};
+use super::select::{self, Artifact};
+
+const LEASE: Duration = Duration::from_secs(60);
+const REAP_LIMIT: u32 = 100;
+const FUTURE_TOLERANCE: u32 = 5 * 60;
+// Batch the payload transfer so a large RPM doesn't require two blocking tasks per 4 KiB.
+const COPY_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Whether a problem settles the job as failed or leaves it for lease recovery.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum StepError {
+    /// The request or sealed artifacts cannot be signed.
+    #[error("{0}")]
+    Permanent(String),
+    /// Another claim may retry after the lease expires.
+    #[error(transparent)]
+    Retry(anyhow::Error),
+}
+
+impl StepError {
+    pub(super) fn permanent(message: impl Into<String>) -> Self {
+        Self::Permanent(message.into())
+    }
+
+    pub(super) fn retry(error: impl Into<anyhow::Error>) -> Self {
+        Self::Retry(error.into())
+    }
+}
+
+impl From<Status> for StepError {
+    fn from(error: Status) -> Self {
+        if error.code() == Code::NotFound {
+            Self::permanent("no signing key is available for the project")
+        } else {
+            Self::retry(error)
+        }
+    }
+}
+
+/// Claim up to `limit` sign tasks for one repository shard.
+///
+/// # Errors
+///
+/// Returns a queue or lease owner error.
+pub async fn claim(
+    queue: &PgSignTaskQueue,
+    shard: i64,
+    limit: u32,
+    owner: &str,
+) -> Result<Vec<Claim<SignTask>>, SignTaskError> {
+    queue.claim(&shard, limit, LEASE, owner).await
+}
+
+/// Extend the claim's lease before processing another file.
+///
+/// # Errors
+///
+/// Returns `LeaseLost` if this attempt no longer owns a live lease, or a queue error.
+pub async fn renew(
+    queue: &PgSignTaskQueue,
+    claimed: &Claim<SignTask>,
+) -> Result<OffsetDateTime, SignTaskError> {
+    queue.renew(claimed, LEASE).await
+}
+
+/// Settle the claim after every file is durable.
+///
+/// # Errors
+///
+/// Returns `LeaseLost` for stale or expired claims, or a queue error.
+pub async fn complete(
+    queue: &PgSignTaskQueue,
+    claimed: &Claim<SignTask>,
+    fingerprint: &str,
+) -> Result<SignCompletion, SignTaskError> {
+    queue
+        .complete(
+            claimed,
+            SignOutcome::Succeeded {
+                key_fingerprint: fingerprint,
+            },
+        )
+        .await
+}
+
+/// Settle a live claim with a permanent failure diagnostic.
+///
+/// # Errors
+///
+/// Returns `LeaseLost` for stale or expired claims, or a queue error.
+pub async fn fail(
+    queue: &PgSignTaskQueue,
+    claimed: &Claim<SignTask>,
+    diagnostic: &str,
+) -> Result<SignCompletion, SignTaskError> {
+    queue
+        .complete(claimed, SignOutcome::Failed { error: diagnostic })
+        .await
+}
+
+/// Recover a bounded batch of expired claims without fencing other replicas.
+///
+/// # Errors
+///
+/// Returns a queue error if the recovery transaction fails.
+pub async fn reap(queue: &PgSignTaskQueue) -> Result<u64, SignTaskError> {
+    queue.requeue_expired(&(), REAP_LIMIT).await
+}
+
+/// Reopen a crashed executor's volume, cleaning unpublished staging files without touching PG.
+///
+/// # Errors
+///
+/// Returns an error if the volume cannot be opened or recovered.
+#[cfg(any(test, feature = "testing"))]
+pub async fn recover(
+    root: &Path,
+    identity: VolumeIdentity,
+    options: VolumeOptions,
+) -> Result<Volume, StoreError> {
+    Volume::open(root, identity, options).await
+}
+
+/// A claimed signing attempt's sealed manifest and selected project key.
+#[derive(Debug)]
+pub struct Task<'store> {
+    store: &'store Repostore,
+    job: SignTask,
+    project: ProjectName,
+    build_time: Option<u64>,
+    key: Detached<SigParams>,
+    files: Vec<CommitFile>,
+}
+
+impl Task<'_> {
+    /// The manifest's logical result paths, in signing order.
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        self.files.iter().map(|file| file.name.as_str())
+    }
+
+    /// The one public key fingerprint selected for this task.
+    #[must_use]
+    pub fn fingerprint(&self) -> &str {
+        self.key.fingerprint()
+    }
+}
+
+/// Read the current build attempt and resolve one key before any signature can be written.
+///
+/// Absence means the job no longer needs this claim; settlement will report cancellation
+/// or fence the stale lease.
+///
+/// # Errors
+///
+/// Returns a permanent error for bad inputs or no key, and a retryable error for unavailable
+/// storage or other signer errors.
+pub async fn load<'store>(
+    store: &'store Repostore,
+    claimed: &Claim<SignTask>,
+    client: &SignClient,
+) -> Result<Option<Task<'store>>, StepError> {
+    let job = claimed.item;
+    let state = &store.state;
+    let inputs = {
+        let mut connection = state.db.pool().acquire().await.map_err(StepError::retry)?;
+        PgBuildJobs
+            .dispatch_inputs(&mut connection, job.job_id)
+            .await
+            .map_err(StepError::retry)?
+    };
+    let Some(inputs) = inputs.filter(|inputs| {
+        inputs.job.attempt == job.job_attempt
+            && inputs.state == BuildJobState::Signing
+            && inputs.repo_shard_id == job.repo_shard_id
+    }) else {
+        return Ok(None);
+    };
+    let build_info: BuildInfo = xml::from_str(&inputs.buildinfo)
+        .map_err(|_| StepError::permanent("invalid signing job buildinfo XML"))?;
+    let manifest =
+        RepoLayout::job_manifest(job.job_id, job.job_attempt).map_err(StepError::retry)?;
+    let manifest = upload::read_manifest(&state.volume, &manifest)
+        .await
+        .map_err(|error| match error {
+            ManifestError::Storage(error) => sealed_error(error, "manifest.json"),
+            error => StepError::permanent(error.to_string()),
+        })?;
+    for file in &manifest.files {
+        if validate_result_name(&file.name).is_err() {
+            return Err(StepError::permanent(
+                "invalid filename in the sealed manifest",
+            ));
+        }
+        if select::classify(&file.name) == Artifact::Unsupported {
+            return Err(unsupported(&file.name));
+        }
+    }
+    let project = inputs.prpa.project().clone();
+    let key = client
+        .prepare(project.as_str(), SignatureType::Binary, None)
+        .await?;
+    Ok(Some(Task {
+        store,
+        job,
+        project,
+        build_time: build_info.buildtime,
+        key,
+        files: manifest.files,
+    }))
+}
+
+/// Result of reading and checking one sealed artifact.
+#[derive(Debug)]
+#[non_exhaustive]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "keeping one prepared RPM inline avoids another allocation for each signed file"
+)]
+pub enum Preparation {
+    /// A file not requiring a signature.
+    Unsigned,
+    /// A file already carrying the expected valid signature.
+    AlreadySigned,
+    /// A file ready for signing with the task key.
+    Prepared(Prepared),
+}
+
+/// Parsed RPM and pinned file descriptor for writing the signed replacement.
+#[derive(Debug)]
+pub struct Prepared {
+    path: VolumePath,
+    rpm: RpmFile,
+    requested: u32,
+}
+
+impl Prepared {
+    /// Original RPM header bytes, excluding lead, signature header, and payload.
+    #[must_use]
+    pub fn header(&self) -> &[u8] {
+        &self.rpm.header
+    }
+
+    /// Fetch authoritative parameters for this header and matched task key.
+    ///
+    /// # Errors
+    ///
+    /// Returns a permanent error if there is no key, or a retryable error if the
+    /// signer fails or the selected key has changed.
+    pub async fn params(
+        &self,
+        task: &Task<'_>,
+        client: &SignClient,
+    ) -> Result<Detached<SigParams>, StepError> {
+        let params = client
+            .prepare(
+                task.project.as_str(),
+                SignatureType::Binary,
+                Some(self.requested),
+            )
+            .await?;
+        if params.fingerprint() != task.fingerprint() {
+            return Err(StepError::retry(anyhow::anyhow!(
+                "signing key changed during the task"
+            )));
+        }
+        Ok(params)
+    }
+}
+
+/// Parse and check an RPM without rewriting the sealed inode or reading the payload.
+///
+/// # Errors
+///
+/// Returns a permanent error for missing files, unsupported formats or invalid
+/// RPMs, and a retryable error for I/O failures.
+pub async fn prepare(task: &Task<'_>, name: &str) -> Result<Preparation, StepError> {
+    let path = RepoLayout::job_file(task.job.job_id, task.job.job_attempt, name)
+        .map_err(|error| sealed_error(error, name))?;
+    let format = select::classify(name);
+    if format == Artifact::Unsupported {
+        return Err(unsupported(name));
+    }
+    let reader = task
+        .store
+        .state
+        .volume
+        .open_object(&path)
+        .await
+        .map_err(|error| sealed_error(error, name))?;
+    if format == Artifact::Unsigned {
+        return Ok(Preparation::Unsigned);
+    }
+    let len = reader.len();
+    let rpm = tokio::task::spawn_blocking(move || RpmFile::read(reader.into_file(), len))
+        .await
+        .map_err(StepError::retry)?
+        .map_err(|error| match error {
+            StepError::Permanent(message) => StepError::permanent(format!("{name}: {message}")),
+            error => error,
+        })?;
+    let requested = match task.build_time {
+        Some(time) => time,
+        None => rpm.build_time()?,
+    };
+    // Inputs larger than the protocol's u32 range are necessarily future times.
+    let requested = u32::try_from(requested).unwrap_or(u32::MAX);
+    let key_created = task.key.public_key().primary_key.created_at().as_secs();
+    if let Some(created) = expected_created(requested, key_created, task.key.created())
+        && rpm.already_signed(&task.key, created)
+    {
+        return Ok(Preparation::AlreadySigned);
+    }
+    Ok(Preparation::Prepared(Prepared {
+        rpm,
+        path,
+        requested,
+    }))
+}
+
+/// Durably replace the sealed path with a new inode, leaving existing hard links intact.
+///
+/// # Errors
+///
+/// Returns an error if the signature does not match the file or task, or storage
+/// cannot write an atomic replacement.
+pub async fn write_back(
+    task: &Task<'_>,
+    mut file: Prepared,
+    signed: Detached<Signed>,
+) -> Result<(), StepError> {
+    let packet = signed.to_binary()?;
+    if signed.fingerprint() != task.fingerprint()
+        || !rpm::verifies(
+            &packet,
+            task.key.public_key(),
+            signed.created(),
+            file.header(),
+        )
+    {
+        return Err(StepError::retry(anyhow::anyhow!(
+            "signature does not match the prepared RPM"
+        )));
+    }
+    let prefix = file.rpm.signed_prefix(packet)?;
+    let state = &task.store.state;
+    let job = task.job.job_id;
+    let attempt = task.job.job_attempt;
+    let sealed = RepoLayout::job_attempt(job, attempt).map_err(StepError::retry)?;
+    let lock = state.attempt_lock(job, attempt);
+    let _guard = lock.read().await;
+    if !state
+        .volume
+        .tree_exists(&sealed)
+        .await
+        .map_err(StepError::retry)?
+    {
+        return Err(StepError::permanent("sealed result attempt is missing"));
+    }
+    let mut writer = state.volume.writer().await.map_err(StepError::retry)?;
+    writer
+        .write_bytes(prefix.into())
+        .await
+        .map_err(StepError::retry)?;
+    writer
+        .write_bytes(file.rpm.header.into())
+        .await
+        .map_err(StepError::retry)?;
+    let payload = tokio::fs::File::from_std(file.rpm.payload);
+    let mut stream = ReaderStream::with_capacity(payload, COPY_CHUNK_BYTES);
+    while let Some(chunk) = stream
+        .try_next()
+        .await
+        .context("reading pinned RPM payload")
+        .map_err(StepError::retry)?
+    {
+        writer.write_bytes(chunk).await.map_err(StepError::retry)?;
+    }
+    writer
+        .commit_replace(&file.path)
+        .await
+        .map_err(StepError::retry)
+}
+
+fn expected_created(requested: u32, key_created: u32, now: u32) -> Option<u32> {
+    (key_created <= now && requested <= now.saturating_add(FUTURE_TOLERANCE))
+        .then(|| requested.clamp(key_created, now))
+}
+
+fn sealed_error(error: StoreError, name: &str) -> StepError {
+    match error {
+        StoreError::NotFound | StoreError::UnexpectedEntry => {
+            StepError::permanent(format!("sealed result {name} is missing or not regular"))
+        }
+        StoreError::InvalidPath | StoreError::CrossDevice => {
+            StepError::permanent(format!("invalid sealed result path {name}"))
+        }
+        error => StepError::retry(anyhow::Error::new(error).context(format!("opening {name}"))),
+    }
+}
+
+fn unsupported(name: &str) -> StepError {
+    StepError::permanent(format!("signing is not supported for result {name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::{FUTURE_TOLERANCE, expected_created};
+
+    proptest! {
+        #[test]
+        fn signing_time_stays_within_key_and_signer_clock(
+            requested in any::<u32>(), key_created in any::<u32>(), now in any::<u32>(),
+        ) {
+            let key_created = key_created.min(now);
+            match expected_created(requested, key_created, now) {
+                Some(created) => {
+                    prop_assert!((key_created..=now).contains(&created));
+                    if (key_created..=now).contains(&requested) {
+                        prop_assert_eq!(created, requested);
+                    }
+                    if requested < key_created {
+                        prop_assert_eq!(created, key_created);
+                    }
+                    if requested > now {
+                        prop_assert_eq!(created, now);
+                        prop_assert!(requested - now <= FUTURE_TOLERANCE);
+                    }
+                }
+                None => prop_assert!(i64::from(requested) - i64::from(now) > i64::from(FUTURE_TOLERANCE)),
+            }
+        }
+
+        #[test]
+        fn signing_time_handles_future_threshold_without_wrapping(now in any::<u32>()) {
+            let threshold = now.saturating_add(FUTURE_TOLERANCE);
+            prop_assert_eq!(expected_created(threshold, 0, now), Some(now));
+            if let Some(over) = threshold.checked_add(1) {
+                prop_assert_eq!(expected_created(over, 0, now), None);
+            }
+        }
+    }
+}
