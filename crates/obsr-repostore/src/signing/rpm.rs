@@ -21,6 +21,9 @@ const MAX_SIGNATURE_ENTRIES: u32 = 32;
 const MAX_SIGNATURE_STORE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MAIN_HEADER_ENTRIES: u32 = u16::MAX as u32;
 const MAX_MAIN_HEADER_STORE_BYTES: u64 = 0x0fff_ffff;
+// One invalid UTF-8 item can make rpm allocate a String for every array item.
+// Budget 24 MiB of String descriptors per header on 64-bit shards (four claims).
+const MAX_HEADER_STRINGS: usize = 1 << 20;
 const LEGACY_PAYLOAD_TAGS: [Tag; 3] = [
     Tag::RPMSIGTAG_MD5,
     Tag::RPMSIGTAG_PAYLOADSIZE,
@@ -243,29 +246,82 @@ fn read_header(
     raw[..intro.len()].copy_from_slice(&intro);
     file.read_exact(&mut raw[intro.len()..])
         .map_err(read_error)?;
-    let entries = &raw[intro.len()..intro.len() + entries_len as usize];
-    let mut eager_bytes = 0;
-    for entry in entries.as_chunks::<INDEX_ENTRY_BYTES>().0 {
-        let entry_offset = u64::from(word(entry, 8));
-        let count = u64::from(word(entry, 12));
+    let (entries, data) = raw[intro.len()..].split_at(entries_len as usize);
+    validate_entries(
+        entries.as_chunks::<INDEX_ENTRY_BYTES>().0,
+        &data[..store_len as usize],
+    )?;
+    Ok(raw)
+}
+
+fn validate_entries(entries: &[[u8; INDEX_ENTRY_BYTES]], store: &[u8]) -> Result<(), StepError> {
+    let invalid = || StepError::permanent("invalid or overlapping RPM header entries");
+    let mut end = 0;
+    let mut strings_left = MAX_HEADER_STRINGS;
+    // The first region index points *forward* to a binary trailer. It is not
+    // part of the ordinary ascending data sequence, but owns its 16 bytes.
+    let mut trailer = None;
+    for (index, entry) in entries.iter().enumerate() {
+        let start = word(entry, 8) as usize;
+        let count = word(entry, 12) as usize;
         let kind = word(entry, 4);
-        let bytes = match kind {
-            1 | 2 | 7..=9 => count,
-            3 => count * 2,
-            4 => count * 4,
-            5 => count * 8,
-            6 => 1,
-            _ => 0,
-        };
-        if (1..=5).contains(&kind) {
-            eager_bytes += bytes;
+        if start < end || start > store.len() {
+            return Err(invalid());
         }
-        // The dependency eagerly allocates numeric tags and verifies binary bounds lazily.
-        if entry_offset + bytes > store_len || eager_bytes > store_len {
+        if index == 0
+            && matches!(
+                word(entry, 0),
+                rpm::HEADER_SIGNATURES | rpm::HEADER_IMMUTABLE
+            )
+        {
+            if kind != 7 || count != INDEX_ENTRY_BYTES || count > store.len() - start {
+                return Err(invalid());
+            }
+            trailer = Some(start..start + count);
+            continue;
+        }
+        // Monotone, disjoint ranges bound both total decoded bytes and scan
+        // time by the store length, including for legacy string arrays.
+        end = match kind {
+            6 | 8 | 9 => {
+                if count == 0 || (kind == 6 && count != 1) {
+                    return Err(invalid());
+                }
+                strings_left = strings_left
+                    .checked_sub(count)
+                    .ok_or_else(|| StepError::permanent("too many strings in RPM header"))?;
+                let mut cursor = start;
+                for _ in 0..count {
+                    let nul = store[cursor..]
+                        .iter()
+                        .position(|&b| b == 0)
+                        .ok_or_else(invalid)?;
+                    cursor += nul + 1;
+                }
+                cursor
+            }
+            1..=5 | 7 => {
+                let width = match kind {
+                    3 => 2,
+                    4 => 4,
+                    5 => 8,
+                    _ => 1,
+                };
+                if count > (store.len() - start) / width {
+                    return Err(invalid());
+                }
+                start + count * width
+            }
+            _ => return Err(invalid()),
+        };
+        if trailer
+            .as_ref()
+            .is_some_and(|range| start < range.end && end > range.start)
+        {
             return Err(invalid());
         }
     }
-    Ok(raw)
+    Ok(())
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
@@ -294,6 +350,58 @@ mod tests {
     use proptest::test_runner::{Config, TestRunner};
 
     use super::*;
+
+    fn entry(tag: u32, kind: u32, offset: u32, count: u32) -> [u8; INDEX_ENTRY_BYTES] {
+        [tag, kind, offset, count]
+            .map(u32::to_be_bytes)
+            .as_flattened()
+            .try_into()
+            .expect("four index fields")
+    }
+
+    #[test]
+    fn validates_string_extents_and_excludes_the_region_trailer() {
+        let mut store = b"ab\0c\0\0".to_vec();
+        store.extend([0; INDEX_ENTRY_BYTES]);
+        let region = entry(rpm::HEADER_IMMUTABLE, 7, 6, 16);
+        let first = entry(1000, 6, 0, 1);
+        let array = entry(1001, 8, 3, 2);
+        validate_entries(&[region, first, array], &store).expect("adjacent strings before trailer");
+        for entries in [
+            [region, first, entry(1001, 8, 1, 2)],
+            [region, array, entry(1002, 9, 3, 2)],
+            [region, array, first],
+            [region, first, entry(1001, 8, 3, 3)],
+            [region, entry(1000, 4, 0, 1), entry(1001, 7, 3, 1)],
+        ] {
+            assert!(matches!(
+                validate_entries(&entries, &store),
+                Err(StepError::Permanent(_))
+            ));
+        }
+        assert!(matches!(
+            validate_entries(&[array], b"ab\0c\0x"),
+            Err(StepError::Permanent(_))
+        ));
+    }
+
+    #[test]
+    fn limits_lossy_string_expansion_across_the_whole_header() {
+        let limit = MAX_HEADER_STRINGS as u32;
+        let mut store = vec![0; MAX_HEADER_STRINGS + 2];
+        store[0] = 0xff;
+        let array = entry(1000, 8, 0, limit);
+        validate_entries(&[array], &store).expect("at the string budget");
+        for entries in [
+            &[entry(1000, 8, 0, limit + 1)][..],
+            &[array, entry(1001, 9, limit + 1, 1)],
+        ] {
+            assert!(matches!(
+                validate_entries(entries, &store),
+                Err(StepError::Permanent(_))
+            ));
+        }
+    }
 
     #[tokio::test]
     async fn preserves_original_lead_header_and_payload_when_rebuilding_v4_signature()
