@@ -454,7 +454,7 @@ fn visit_tree(
     Ok(())
 }
 
-fn stat_mtime(stat: &Stat) -> Result<SystemTime, StoreError> {
+pub(crate) fn stat_mtime(stat: &Stat) -> Result<SystemTime, StoreError> {
     let seconds = Duration::from_secs(stat.st_mtime.unsigned_abs());
     let fraction = Duration::from_nanos(
         u64::try_from(i128::from(stat.st_mtime_nsec)).map_err(|_| StoreError::InvalidRange)?,

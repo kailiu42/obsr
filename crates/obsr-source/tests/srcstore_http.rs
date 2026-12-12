@@ -1,12 +1,15 @@
 mod support;
 
+use std::fs::File;
 use std::io;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::header::{
-    AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, RANGE, WWW_AUTHENTICATE,
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE, RANGE,
+    WWW_AUTHENTICATE,
 };
 use axum::http::{Method, Request, StatusCode};
 use axum::response::Response;
@@ -27,7 +30,9 @@ use obsr_proto::dataplane::{INVALID_TOKEN_CHALLENGE, REPR_DIGEST};
 use obsr_proto::worker::v1::{CapabilityClaims, SourceGrant};
 use obsr_source::placement::PgShardCatalog;
 use obsr_source::srcstore::{BytesWritten, SrcstoreState, router};
-use obsr_storage_client::v1::SOURCE_MTIME;
+use obsr_storage_client::v1::{
+    ErrorBody, ExpandRequest, ExpandResponse, SOURCE_MTIME, SourceTreeMtimes,
+};
 use obsr_storage_client::{BlobInfo, ShardCatalog, ShardDescription, ShardId, ShardKind};
 use tower::ServiceExt as _;
 
@@ -40,6 +45,9 @@ const DIGEST: &str = "sha-256=:uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek=:";
 const PROJECT: &str = "Demo:Core";
 const PACKAGE: &str = "pkg";
 const NAME: &str = "hello.txt";
+const EMPTY_NAME: &str = "Z-empty.txt";
+const EMPTY_MD5: &str = "d41d8cd98f00b204e9800998ecf8427e";
+const LINK_PACKAGE: &str = "linked";
 const SRCMD5: &str = "0123456789abcdef0123456789abcdef";
 const OTHER_SRCMD5: &str = "fedcba9876543210fedcba9876543210";
 const PUT_PATH: &str = "/v1/src/Demo%3ACore/pkg/hello.txt";
@@ -113,6 +121,14 @@ async fn authenticated_source_routes_preserve_blob_and_tree_boundaries() {
         )
         .await
         .expect("create package");
+    let linked = PgPackages
+        .create(
+            &mut tx,
+            project.id,
+            &LINK_PACKAGE.parse().expect("valid link package"),
+        )
+        .await
+        .expect("create link package");
     tx.commit().await.expect("commit source metadata setup");
 
     let temp = tempfile::tempdir().expect("source volume directory");
@@ -359,12 +375,20 @@ async fn authenticated_source_routes_preserve_blob_and_tree_boundaries() {
     assert_eq!(head.headers()[SOURCE_MTIME], mtime.to_string().as_str());
     assert!(body(head).await.is_empty());
 
-    let empty = put(&app, "/v1/src/Demo:Core/pkg/empty.txt", &[], Body::empty()).await;
+    let empty = put(
+        &app,
+        &format!("/v1/src/Demo:Core/pkg/{EMPTY_NAME}"),
+        &[],
+        Body::empty(),
+    )
+    .await;
     assert_eq!(empty.status(), StatusCode::CREATED);
+    let empty: BlobInfo =
+        serde_json::from_slice(&body(empty).await).expect("empty upload metadata");
     let empty_read = send(
         &app,
         Method::GET,
-        "/v1/src/Demo:Core/pkg/d41d8cd98f00b204e9800998ecf8427e/empty.txt",
+        &format!("/v1/src/Demo:Core/pkg/{EMPTY_MD5}/{EMPTY_NAME}"),
         Some(SERVICE_TOKEN),
         &[],
         Body::empty(),
@@ -373,6 +397,16 @@ async fn authenticated_source_routes_preserve_blob_and_tree_boundaries() {
     assert_eq!(empty_read.status(), StatusCode::OK);
     assert_eq!(empty_read.headers()[CONTENT_LENGTH], "0");
     assert!(body(empty_read).await.is_empty());
+
+    let link = put(
+        &app,
+        &format!("/v1/src/Demo:Core/{LINK_PACKAGE}/_link"),
+        &[],
+        Body::from(r#"<link package="pkg"/>"#),
+    )
+    .await;
+    assert_eq!(link.status(), StatusCode::CREATED);
+    let link: BlobInfo = serde_json::from_slice(&body(link).await).expect("link upload metadata");
 
     // A published file is not yet a worker input. Do not cache the missing tree.
     assert_eq!(
@@ -394,16 +428,78 @@ async fn authenticated_source_routes_preserve_blob_and_tree_boundaries() {
             &mut tx,
             package.id,
             &SRCMD5.parse().expect("valid tree hash"),
-            &[TreeEntry::File {
-                name: NAME.parse().expect("valid filename"),
-                md5: info.md5,
-                sha256: info.sha256,
-                size: info.size,
-            }],
+            &[
+                TreeEntry::File {
+                    name: NAME.parse().expect("valid filename"),
+                    md5: info.md5,
+                    sha256: info.sha256,
+                    size: info.size,
+                },
+                TreeEntry::File {
+                    name: EMPTY_NAME.parse().expect("valid empty filename"),
+                    md5: empty.md5,
+                    sha256: empty.sha256,
+                    size: empty.size,
+                },
+            ],
         )
         .await
         .expect("persist authorized tree");
+    let link_srcmd5 = OTHER_SRCMD5.parse().expect("valid link tree hash");
+    PgSources
+        .put_tree(
+            &mut tx,
+            linked.id,
+            &link_srcmd5,
+            &[TreeEntry::File {
+                name: "_link".parse().expect("valid link filename"),
+                md5: link.md5,
+                sha256: link.sha256,
+                size: link.size,
+            }],
+        )
+        .await
+        .expect("persist unexpanded link tree");
     tx.commit().await.expect("commit tree");
+
+    assert_tree_mtimes_match_head(&app, temp.path(), PACKAGE, SRCMD5).await;
+    assert_tree_mtimes_boundaries(&app, &worker).await;
+
+    let expand = send(
+        &app,
+        Method::POST,
+        &format!("/v1/package/Demo%3ACore/{LINK_PACKAGE}/expand"),
+        Some(SERVICE_TOKEN),
+        &[(CONTENT_TYPE.as_str(), "application/json")],
+        Body::from(
+            serde_json::to_vec(&ExpandRequest {
+                srcmd5: link_srcmd5,
+                linkrev: Some(SRCMD5.to_owned()),
+            })
+            .expect("encode expansion request"),
+        ),
+    )
+    .await;
+    assert_eq!(expand.status(), StatusCode::OK);
+    let expanded: ExpandResponse =
+        serde_json::from_slice(&body(expand).await).expect("expansion response JSON");
+    assert_eq!(expanded.error, None);
+    let expanded_entries = {
+        let mut conn = db.pool().acquire().await.expect("read expanded tree");
+        PgSources
+            .get_tree(&mut conn, linked.id, &expanded.xsrcmd5)
+            .await
+            .expect("query expanded tree")
+            .expect("expanded tree is persisted")
+    };
+    assert_eq!(
+        expanded_entries
+            .iter()
+            .map(TreeEntry::name)
+            .collect::<Vec<_>>(),
+        ["/LINK", "/LOCAL", EMPTY_NAME, NAME],
+    );
+    assert_tree_mtimes_match_head(&app, temp.path(), LINK_PACKAGE, expanded.xsrcmd5.as_str()).await;
 
     let full = send(
         &app,
@@ -511,6 +607,103 @@ async fn authenticated_source_routes_preserve_blob_and_tree_boundaries() {
         "an unauthorized request must not need PostgreSQL",
     );
     fixture.close().await;
+}
+
+async fn assert_tree_mtimes_match_head(app: &Router, root: &Path, package: &str, srcmd5: &str) {
+    // Bytewise order puts the uppercase name first. Distinct times in reverse
+    // numeric order catch a response sorted by timestamp rather than filename.
+    let files = [(EMPTY_NAME, EMPTY_MD5, 2_000), (NAME, MD5, 1_000)];
+    let mut head_mtimes = Vec::with_capacity(files.len());
+    for (name, md5, seconds) in files {
+        let object = root.join(format!("sources/{package}/{md5}-{name}"));
+        File::open(&object)
+            .expect("open source object to set its mtime")
+            .set_modified(UNIX_EPOCH + Duration::from_millis(seconds * 1_000 + 250))
+            .expect("set deterministic source mtime");
+        let path = format!("/v1/src/Demo%3ACore/{package}/{md5}/{name}");
+        let head = send(
+            app,
+            Method::HEAD,
+            &path,
+            Some(SERVICE_TOKEN),
+            &[],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(head.status(), StatusCode::OK, "{path}");
+        let mtime: u64 = head.headers()[SOURCE_MTIME]
+            .to_str()
+            .expect("valid mtime header")
+            .parse()
+            .expect("mtime header in Unix seconds");
+        assert_eq!(mtime, seconds, "mtime is truncated to seconds for {path}");
+        head_mtimes.push(mtime);
+    }
+    let path = format!("/v1/package/Demo%3ACore/{package}/trees/{srcmd5}/mtimes");
+    let response = send(
+        app,
+        Method::GET,
+        &path,
+        Some(SERVICE_TOKEN),
+        &[],
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    let result: SourceTreeMtimes =
+        serde_json::from_slice(&body(response).await).expect("tree mtimes response JSON");
+    assert_eq!(result.mtimes, head_mtimes, "{path}");
+}
+
+async fn assert_tree_mtimes_boundaries(app: &Router, worker: &CapabilityToken) {
+    let path = format!("/v1/package/Demo%3ACore/pkg/trees/{SRCMD5}/mtimes");
+    let missing_token = send(app, Method::GET, &path, None, &[], Body::empty()).await;
+    assert_eq!(missing_token.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        missing_token.headers()[WWW_AUTHENTICATE],
+        INVALID_TOKEN_CHALLENGE,
+    );
+    for (path, token, status, code) in [
+        (
+            format!("/v1/package/Demo%3ACore/pkg/trees/{OTHER_SRCMD5}/mtimes"),
+            SERVICE_TOKEN,
+            StatusCode::NOT_FOUND,
+            "tree_not_found",
+        ),
+        (
+            format!("/v1/package/Demo%3ACore/missing/trees/{SRCMD5}/mtimes"),
+            SERVICE_TOKEN,
+            StatusCode::NOT_FOUND,
+            "package_not_found",
+        ),
+        (
+            format!("/v1/package/Remote%3ACore/pkg/trees/{SRCMD5}/mtimes"),
+            SERVICE_TOKEN,
+            StatusCode::MISDIRECTED_REQUEST,
+            "misdirected",
+        ),
+        (path, worker.as_str(), StatusCode::FORBIDDEN, "forbidden"),
+    ] {
+        let response = send(app, Method::GET, &path, Some(token), &[], Body::empty()).await;
+        assert_eq!(response.status(), status, "{path}");
+        let error: ErrorBody =
+            serde_json::from_slice(&body(response).await).expect("tree mtimes error JSON");
+        assert_eq!(error.error, code, "{path}");
+    }
+    let external = format!("/srcstore/main/v1/package/Demo%3ACore/pkg/trees/{SRCMD5}/mtimes");
+    assert_eq!(
+        send(
+            app,
+            Method::GET,
+            &external,
+            Some(SERVICE_TOKEN),
+            &[],
+            Body::empty()
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND,
+    );
 }
 
 async fn body(response: Response) -> Bytes {

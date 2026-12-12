@@ -1,5 +1,5 @@
 use std::sync::LazyLock;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::rejection::PathRejection;
@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt as _;
+use obsr_db::source::revisions::TreeEntry;
 use obsr_filestore::{StoreError, Volume, VolumePath, WriteOutcome};
 use obsr_model::types::{FileName, Md5, PackageName, ProjectName, Sha256, SrcMd5};
 use obsr_proto::capability::StorageAccess;
@@ -16,11 +17,13 @@ use obsr_proto::dataplane::REPR_DIGEST;
 use obsr_storage_client::BlobInfo;
 use obsr_storage_client::routes::{
     SHARD_PATH, SOURCE_COMMIT_PATH, SOURCE_EXPAND_PATH, SOURCE_PUT_PATH, SOURCE_READ_PATH,
-    WORKER_SOURCE_READ_PATH,
+    SOURCE_TREE_MTIMES_PATH, WORKER_SOURCE_READ_PATH,
 };
 use obsr_storage_client::server::auth::{AuthError, ServiceCaller, WorkerCaller};
 use obsr_storage_client::server::response::{ApiError, BlobRead, ReadMethod, ReadSelection};
-use obsr_storage_client::v1::{MAX_PACKAGE_JSON_BYTES, SOURCE_MTIME, decode_repr_digest};
+use obsr_storage_client::v1::{
+    MAX_PACKAGE_JSON_BYTES, SOURCE_MTIME, SourceTreeMtimes, decode_repr_digest,
+};
 
 use super::{BytesWritten, SrcstoreState, commit, expand};
 
@@ -28,6 +31,7 @@ pub(super) type PackagePath = Result<Path<(ProjectName, PackageName)>, PathRejec
 
 type UploadPath = Result<Path<(ProjectName, PackageName, FileName)>, PathRejection>;
 type ServiceReadPath = Result<Path<(ProjectName, PackageName, Md5, FileName)>, PathRejection>;
+type TreeMtimesPath = Result<Path<(ProjectName, PackageName, SrcMd5)>, PathRejection>;
 type WorkerReadPath = Result<Path<(ProjectName, PackageName, SrcMd5, FileName)>, PathRejection>;
 
 static SOURCE_ROOT: LazyLock<VolumePath> = LazyLock::new(|| {
@@ -44,6 +48,7 @@ pub fn router(state: SrcstoreState) -> Router {
         .route(SHARD_PATH, get(shard_info))
         .route(SOURCE_PUT_PATH, put(put_blob))
         .route(SOURCE_READ_PATH, get(service_read).head(service_read))
+        .route(SOURCE_TREE_MTIMES_PATH, get(tree_mtimes))
         .route(
             SOURCE_COMMIT_PATH,
             post(commit::commit).layer(DefaultBodyLimit::max(MAX_PACKAGE_JSON_BYTES)),
@@ -136,6 +141,32 @@ async fn service_read(
     serve_blob(state.volume(), &path, &md5, None, method, &headers).await
 }
 
+async fn tree_mtimes(
+    _caller: ServiceCaller,
+    State(state): State<SrcstoreState>,
+    route: TreeMtimesPath,
+) -> Result<Json<SourceTreeMtimes>, ApiError> {
+    let Path((project, package, srcmd5)) = route.map_err(invalid_path)?;
+    let paths = state
+        .live_tree(&project, &package, &srcmd5)
+        .await?
+        .into_iter()
+        .filter_map(|entry| match entry {
+            TreeEntry::File { name, md5, .. } => Some(blob_path(&package, &md5, &name)),
+            _ => None,
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mtimes = state
+        .volume()
+        .object_mtimes(paths)
+        .await
+        .map_err(store_error)?
+        .into_iter()
+        .map(unix_seconds)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Json(SourceTreeMtimes { mtimes }))
+}
+
 async fn worker_read(
     WorkerCaller(capability): WorkerCaller,
     State(state): State<SrcstoreState>,
@@ -197,14 +228,7 @@ async fn serve_blob(
         expected.map(|(digest, _)| digest),
     )?;
     let mtime = if expected.is_none() {
-        let elapsed = reader.mtime().duration_since(UNIX_EPOCH).map_err(|_| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "invalid_source_mtime",
-                "source file modification time precedes the Unix epoch",
-            )
-        })?;
-        Some(HeaderValue::from(elapsed.as_secs()))
+        Some(HeaderValue::from(unix_seconds(reader.mtime())?))
     } else {
         None
     };
@@ -219,6 +243,18 @@ async fn serve_blob(
         response.headers_mut().insert(SOURCE_MTIME, mtime);
     }
     Ok(response)
+}
+
+fn unix_seconds(time: SystemTime) -> Result<u64, ApiError> {
+    time.duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid_source_mtime",
+                "source file modification time precedes the Unix epoch",
+            )
+        })
 }
 
 pub(super) fn package_dir(package: &PackageName) -> Result<VolumePath, ApiError> {

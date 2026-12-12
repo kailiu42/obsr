@@ -25,10 +25,126 @@ use obsr_model::types::{
 use obsr_model::xml::Directory;
 use obsr_model::xml::directory::{DirectoryEntry, DirectoryItem, DirectorySource, LinkInfo};
 use obsr_source::manifest::EMPTY_SRCMD5;
+use obsr_source::placement::PgShardCatalog;
 use obsr_source::testing::TestSrcstore;
+use obsr_storage_client::routes::{SOURCE_EXPAND_PATH, SOURCE_READ_PATH, SOURCE_TREE_MTIMES_PATH};
+use obsr_storage_client::v1::SOURCE_MTIME;
+use obsr_storage_client::{ServiceToken, ShardRouter, StorageClient};
+use reqwest::Method;
 
 const FILE: &[u8] = b"hello world";
 const FILE_MD5: &str = "5eb63bbbe01eeed093cb22bb8f5acdc3";
+
+fn assert_requests(shard: &TestSrcstore, expected: &[(Method, &str)]) {
+    let requests = shard.requests();
+    let actual: Vec<_> = requests
+        .iter()
+        .map(|(method, path)| (method.clone(), path.as_str()))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn listing_batches_file_mtimes_and_matches_blob_heads() {
+    let fixture = TestDb::start().await;
+    let db = fixture.db();
+    let shard = TestSrcstore::start(db).await;
+    register_other_shards(db).await;
+    let router = ShardRouter::new(Arc::new(PgShardCatalog::new(db.clone())));
+    let storage = StorageClient::new(router, ServiceToken::new(shard.token_path()))
+        .expect("configure storage client");
+    let service = BackendSourceService::new(db.clone(), storage.clone());
+    let project = "Batch".parse().expect("project");
+    let package = "sources".parse().expect("package");
+    let user = "tester".parse().expect("user");
+    service
+        .create_project(
+            &project,
+            meta_update(
+                &ProjectMetaSpec::default(),
+                br#"<project name="Batch"/>"#,
+                &user,
+            ),
+        )
+        .await
+        .expect("create project");
+    service
+        .create_package(
+            &project,
+            &package,
+            meta_update(
+                &PackageMetaSpec::default(),
+                br#"<package project="Batch" name="sources"/>"#,
+                &user,
+            ),
+        )
+        .await
+        .expect("create package");
+    shard.clear_requests();
+    let empty = service
+        .list_files(&project, &package, &ReadOptions::default())
+        .await
+        .expect("list empty package");
+    assert!(empty.items.is_empty());
+    assert_requests(&shard, &[]);
+
+    let mut entries = Vec::new();
+    for i in 0..40 {
+        let name = format!("file-{i:02}").parse().expect("file name");
+        let uploaded = service
+            .upload_file(
+                &project,
+                &package,
+                upload(&name, UploadTarget::Repository, commit(&user)),
+                body([FILE]),
+            )
+            .await
+            .expect("upload blob");
+        entries.push(CommitEntry {
+            name,
+            md5: uploaded.blob.md5,
+            hash: None,
+        });
+    }
+    let committed = service
+        .commit_filelist(
+            &project,
+            &package,
+            FileListCommit {
+                entries: entries.clone(),
+                validate: false,
+                target: CommitTarget::Revision,
+                commit: commit(&user),
+            },
+        )
+        .await
+        .expect("commit tree");
+    shard.clear_requests();
+    let listing = service
+        .list_files(&project, &package, &ReadOptions::default())
+        .await
+        .expect("list tree");
+    assert_requests(&shard, &[(Method::GET, SOURCE_TREE_MTIMES_PATH)]);
+    assert_eq!(listing.items.len(), entries.len());
+    for file in entries {
+        let head = storage
+            .head_source_blob(&project, &package, &file.md5, &file.name)
+            .await
+            .expect("read individual blob metadata");
+        let seconds = head.headers()[SOURCE_MTIME]
+            .to_str()
+            .expect("mtime header")
+            .parse::<u64>()
+            .expect("unix seconds");
+        for directory in [&committed, &listing] {
+            assert_eq!(entry(directory, file.name.as_str()).mtime, Some(seconds));
+        }
+    }
+    drop(service);
+    drop(storage);
+    drop(shard);
+    fixture.close().await;
+}
 
 #[tokio::test]
 async fn osc_negotiation_streams_and_pins_old_link_expansions() {
@@ -207,10 +323,19 @@ async fn osc_negotiation_streams_and_pins_old_link_expansions() {
         expand: true,
         ..ReadOptions::default()
     };
+    shard.clear_requests();
     let expanded = service
         .list_files(&project_name, &linked, &options)
         .await
         .expect("expand link");
+    assert_requests(
+        &shard,
+        &[
+            (Method::POST, SOURCE_EXPAND_PATH),
+            (Method::GET, SOURCE_READ_PATH),
+            (Method::GET, SOURCE_TREE_MTIMES_PATH),
+        ],
+    );
     assert_eq!(digest(&expanded), &original_expanded);
     assert_eq!(linkinfo(&expanded).lsrcmd5.as_ref(), Some(&original_local));
     assert_eq!(
@@ -278,10 +403,20 @@ async fn osc_negotiation_streams_and_pins_old_link_expansions() {
         ),
         ..ReadOptions::default()
     };
+    shard.clear_requests();
     let old = service
         .list_files(&project_name, &linked, &historical)
         .await
         .expect("list persisted expanded revision");
+    assert_requests(
+        &shard,
+        &[
+            (Method::POST, SOURCE_EXPAND_PATH),
+            (Method::GET, SOURCE_READ_PATH),
+            (Method::GET, SOURCE_TREE_MTIMES_PATH),
+        ],
+    );
+    assert!(entry(&old, "hello.txt").mtime.is_some());
     assert_eq!(
         linkinfo(&old).srcmd5,
         Some(DirectorySource::Digest(original_target))

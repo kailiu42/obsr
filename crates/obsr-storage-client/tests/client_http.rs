@@ -13,7 +13,7 @@ use obsr_model::types::{
 use obsr_storage_client::v1::{
     ByteRange, CommitEntry, CommitFile, CommitFiles, CommitRequest, CommitResponse, CommitTarget,
     ContentRange, ExpandRequest, ExpandResponse, LinkHop, OBSR_FULL_GENERATION,
-    PackageCommitRequest, PackageCommitResponse,
+    PackageCommitRequest, PackageCommitResponse, SourceTreeMtimes,
 };
 use obsr_storage_client::{
     BlobInfo, CatalogFuture, ClientError, ProjectPlacement, ServiceToken, ShardCatalog,
@@ -33,6 +33,8 @@ const PUT_PATH: &str = "/v1/src/home:alice/pkg/file";
 const READ_PATH: &str = "/v1/src/home:alice/pkg/5d41402abc4b2a76b9719d911017c592/file";
 const COMMIT_PATH: &str = "/v1/package/home:alice/pkg/commit";
 const EXPAND_PATH: &str = "/v1/package/home:alice/pkg/expand";
+const TREE_MTIMES_PATH: &str =
+    "/v1/package/home:alice/pkg/trees/5d41402abc4b2a76b9719d911017c592/mtimes";
 
 #[tokio::test]
 async fn commit_can_return_unlisted_staged_files_beyond_the_normal_metadata_limit() {
@@ -219,6 +221,13 @@ impl Fixture {
             .await
     }
 
+    async fn tree_mtimes(&self) -> Result<SourceTreeMtimes, ClientError> {
+        let srcmd5 = MD5.parse().expect("source digest");
+        self.client
+            .source_tree_mtimes(&self.project, &self.package, &srcmd5)
+            .await
+    }
+
     fn rotate_token(&self, new_value: &str) {
         let temp = self.dir.path().join("next");
         std::fs::write(&temp, new_value).expect("write replacement token");
@@ -345,9 +354,34 @@ async fn get_and_head_refresh_stale_endpoint_and_retry_connection_once() {
         assert_eq!(fixture.catalog.placement_reads.load(Ordering::SeqCst), 1);
     }
 
+    let fixture = Fixture::new([vec![endpoint(1, &stale)], vec![endpoint(1, &server.uri())]]);
+    Mock::given(method("GET"))
+        .and(path(TREE_MTIMES_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "mtimes": [11, 10] })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(
+        fixture
+            .tree_mtimes()
+            .await
+            .expect("tree mtimes after endpoint refresh")
+            .mtimes,
+        [11, 10]
+    );
+    assert_eq!(fixture.catalog.endpoint_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.catalog.placement_reads.load(Ordering::SeqCst), 1);
+
     let fixture = Fixture::new([vec![endpoint(1, &stale)]]);
     assert!(matches!(
         fixture.get(None).await,
+        Err(ClientError::Transport(_))
+    ));
+    assert_eq!(fixture.catalog.endpoint_reads.load(Ordering::SeqCst), 2);
+
+    let fixture = Fixture::new([vec![endpoint(1, &stale)]]);
+    assert!(matches!(
+        fixture.tree_mtimes().await,
         Err(ClientError::Transport(_))
     ));
     assert_eq!(fixture.catalog.endpoint_reads.load(Ordering::SeqCst), 2);
@@ -621,6 +655,67 @@ async fn expansion_preserves_the_endpoint_prefix_and_returns_link_metadata() {
 }
 
 #[tokio::test]
+async fn tree_mtimes_uses_service_authorization_and_decodes_values_in_order() {
+    let server = MockServer::start().await;
+    let fixture = Fixture::new([vec![endpoint(1, &format!("{}/storage/", server.uri()))]]);
+    Mock::given(method("GET"))
+        .and(path(format!("/storage{TREE_MTIMES_PATH}")))
+        .and(header("authorization", "Bearer first-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "mtimes": [4_294_967_296_u64, 0, 42]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(
+        fixture.tree_mtimes().await.expect("tree mtimes"),
+        SourceTreeMtimes {
+            mtimes: vec![4_294_967_296, 0, 42],
+        }
+    );
+}
+
+#[tokio::test]
+async fn misdirected_tree_mtimes_invalidates_both_caches_without_replaying() {
+    let old_shard = MockServer::start().await;
+    let new_shard = MockServer::start().await;
+    let fixture = Fixture::new([
+        vec![endpoint(1, &old_shard.uri())],
+        vec![endpoint(2, &new_shard.uri())],
+    ]);
+    Mock::given(method("GET"))
+        .and(path(TREE_MTIMES_PATH))
+        .respond_with(ResponseTemplate::new(421))
+        .expect(1)
+        .mount(&old_shard)
+        .await;
+    assert!(matches!(
+        fixture.tree_mtimes().await,
+        Err(ClientError::Misdirected)
+    ));
+    assert_eq!(fixture.catalog.endpoint_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.catalog.placement_reads.load(Ordering::SeqCst), 1);
+
+    fixture.catalog.source.store(2, Ordering::SeqCst);
+    Mock::given(method("GET"))
+        .and(path(TREE_MTIMES_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "mtimes": [42] })))
+        .expect(1)
+        .mount(&new_shard)
+        .await;
+    assert_eq!(
+        fixture
+            .tree_mtimes()
+            .await
+            .expect("explicit read after placement changes")
+            .mtimes,
+        [42]
+    );
+    assert_eq!(fixture.catalog.endpoint_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.catalog.placement_reads.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn commit_does_not_retry_connection_errors() {
     let server = MockServer::start().await;
     let (_socket, stale) = unlistening_socket();
@@ -753,6 +848,19 @@ async fn package_json_limits_apply_to_requests_and_success_responses() {
                 linkrev: None,
             })
             .await,
+        Err(ClientError::MetadataTooLarge)
+    ));
+
+    let mut response = br#"{"mtimes":[42]}"#.to_vec();
+    response.resize(LIMIT + 1, b' ');
+    Mock::given(method("GET"))
+        .and(path(TREE_MTIMES_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(response))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        fixture.tree_mtimes().await,
         Err(ClientError::MetadataTooLarge)
     ));
 }

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use obsr_model::types::{Attempt, FileName, JobId, PackageName, ProjectName, SrcMd5};
 use obsr_storage_client::routes::{
-    commit_url, source_put_url, worker_binary_url, worker_result_url, worker_source_url,
-    worker_upload_url,
+    commit_url, source_put_url, source_tree_mtimes_url, worker_binary_url, worker_result_url,
+    worker_source_url, worker_upload_url,
 };
 use obsr_storage_client::{
     CatalogFuture, ProjectPlacement, RoutingError, RoutingOptions, ShardCatalog, ShardEndpoint,
@@ -253,6 +253,22 @@ fn route_append_preserves_authority_prefix_and_literal_file_segment() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn tree_mtimes_url_keeps_project_and_source_digest_as_literal_segments() {
+    let base = Url::parse("https://gateway.example:9443/src%20store").expect("base URL");
+    let project: ProjectName = "home:alice".parse().expect("project");
+    let package: PackageName = "pkg".parse().expect("package");
+    let srcmd5: SrcMd5 = "0123456789abcdef0123456789abcdef01234567"
+        .parse()
+        .expect("source checksum");
+    let url =
+        source_tree_mtimes_url(&base, &project, &package, &srcmd5).expect("tree mtimes route");
+    assert_eq!(
+        url.as_str(),
+        "https://gateway.example:9443/src%20store/v1/package/home:alice/pkg/trees/0123456789abcdef0123456789abcdef01234567/mtimes",
+    );
 }
 
 #[test]
