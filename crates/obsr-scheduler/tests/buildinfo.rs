@@ -181,6 +181,61 @@ fn dependency_inputs(info: &BuildInfo) -> BTreeSet<DependencyInput<'_>> {
 }
 
 #[tokio::test]
+async fn get_uses_declared_flavor_recipe_and_rejects_excluded_base() -> Result<()> {
+    let f = Fixture::start_inline(
+        r#"
+projects:
+  BuildRoot:
+    config: "Type: spec"
+    packages:
+      pkg:
+        files:
+          _multibuild: '<multibuild buildemptyflavor="false"><flavor>extra</flavor></multibuild>'
+          pkg.spec: |
+            Name: pkg
+            Version: 1
+            Release: 1
+          extra.spec: |
+            Name: pkg-extra
+            Version: 1
+            Release: 1
+            BuildRequires: @OBS_PACKAGE@-@BUILD_FLAVOR@-dep
+    binaries:
+      pkg-extra-dep: {}
+"#,
+    )
+    .await?;
+
+    let info = f.checker.buildinfo(get(ROOT, "pkg:extra")).await?;
+    assert_eq!(info.error, None);
+    assert_eq!(
+        info.package.as_ref().map(MultibuildName::as_str),
+        Some("pkg:extra")
+    );
+    assert_eq!(info.specfile.as_deref(), Some("extra.spec"));
+    assert_eq!(
+        info.build_dependencies
+            .iter()
+            .map(|dep| dep.name.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("pkg-extra-dep")],
+        "the flavor recipe must expand both context markers in its dependency"
+    );
+    assert_status(
+        f.checker.buildinfo(get(ROOT, "pkg:undeclared")).await,
+        Code::InvalidArgument,
+        "no such package",
+    );
+    assert_status(
+        f.checker.buildinfo(get(ROOT, "pkg")).await,
+        Code::InvalidArgument,
+        "excluded",
+    );
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn get_matches_scheduled_inputs_without_scheduling() -> Result<()> {
     let mut f = Fixture::start_inline(RPM_TARGET).await?;
     let repository_id = f.target(ROOT).target.repository_id;

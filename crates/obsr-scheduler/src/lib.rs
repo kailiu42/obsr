@@ -14,6 +14,7 @@ pub mod expand;
 mod jobs;
 mod leader;
 pub mod meta;
+mod multibuild;
 mod ondemand;
 mod runtime;
 mod score;

@@ -39,6 +39,7 @@ use sqlx::{PgPool, PgTransaction};
 use tonic::Status;
 
 use crate::core::LinkOrigin;
+use crate::multibuild::{self, Flavors};
 use crate::ondemand::upload::Upload;
 use crate::solv::{CachedSolv, RepositorySolv, SolvProvider};
 
@@ -72,7 +73,7 @@ pub struct Prepared {
 }
 
 /// Effective source inputs from a stored package or an uploaded recipe.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct PreparedPackage {
     /// Project that owns the source tree.
     pub origin_project: ProjectName,
@@ -106,6 +107,7 @@ impl PreparedPackage {
         match self.source_error.as_ref()? {
             SourceError::Link(error) => Some(error),
             SourceError::Service => Some("source update failed"),
+            SourceError::EmptyFlavor => Some("excluded"),
         }
     }
 
@@ -113,6 +115,7 @@ impl PreparedPackage {
         let message = match &self.source_error {
             Some(SourceError::Link(error)) => error.as_str(),
             Some(SourceError::Service) => "source service failed",
+            Some(SourceError::EmptyFlavor) => "excluded",
             None if self.revision.is_none() => "no source uploaded",
             None => return None,
         };
@@ -128,10 +131,11 @@ impl PreparedPackage {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum SourceError {
     Link(String),
     Service,
+    EmptyFlavor,
 }
 
 fn excludes_arch(recipe: &RecipeInfo, arch: &Arch, config: &BuildConfig) -> bool {
@@ -151,7 +155,7 @@ fn excludes_arch(recipe: &RecipeInfo, arch: &Arch, config: &BuildConfig) -> bool
 }
 
 /// A parsed build recipe and the real manifest filename from which it was read.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct PreparedRecipe {
     /// Name as materialized in the worker's source directory.
     pub file: FileName,
@@ -343,8 +347,8 @@ struct RecipeKey {
     srcmd5: SrcMd5,
     config_md5: [u8; 16],
     arch: Arch,
-    // @OBS_PACKAGE@ depends on the package, even when source trees are identical.
-    package: PackageName,
+    // Identical files can expand @OBS_PACKAGE@ and @BUILD_FLAVOR@ differently.
+    name: MultibuildName,
     file: FileName,
 }
 
@@ -361,11 +365,28 @@ struct ProjectSource<'a> {
     modes: &'a [LinkRevisionMode],
 }
 
+struct ResolvedSource {
+    base: PackageName,
+    package: PreparedPackage,
+    tree: Vec<TreeEntry>,
+    flavors: Option<Flavors>,
+}
+
 #[derive(Clone, Copy)]
 enum PackageSelection<'a> {
     All,
     One(&'a str),
     ProjectOnly,
+}
+
+impl<'a> PackageSelection<'a> {
+    fn base(package: &'a MultibuildName) -> Result<Self> {
+        let context = RecipeContext::for_package(package.as_str().as_bytes());
+        let base = context
+            .obs_package
+            .context("expected a base package name")?;
+        Ok(Self::One(str::from_utf8(base)?))
+    }
 }
 
 impl Sources {
@@ -445,8 +466,7 @@ impl Sources {
         check_package_name(package)?;
         check_target(target)?;
         let snapshot =
-            ProjectSnapshot::load(tx, target, path, PackageSelection::One(package.as_str()))
-                .await?;
+            ProjectSnapshot::load(tx, target, path, PackageSelection::base(package)?).await?;
         if !snapshot
             .projects
             .values()
@@ -473,11 +493,7 @@ impl Sources {
         let selection = if repository_upload {
             PackageSelection::ProjectOnly
         } else {
-            let context = RecipeContext::for_package(package.as_str().as_bytes());
-            let base = context
-                .obs_package
-                .context("expected a base package name")?;
-            PackageSelection::One(str::from_utf8(base)?)
+            PackageSelection::base(&package)?
         };
         let mut snapshot = ProjectSnapshot::load(tx, target, path, selection).await?;
         let prpa = to_prpa(target);
@@ -639,23 +655,48 @@ impl Sources {
                     Some(name) => name.clone(),
                     None => package.package.as_str().parse::<MultibuildName>()?,
                 };
-                let std::collections::btree_map::Entry::Vacant(entry) = packages.entry(name) else {
+                if packages.contains_key(&name) {
                     continue;
-                };
-                let prepared = self
-                    .prepare_package(
+                }
+                let ResolvedSource {
+                    base,
+                    package: mut prepared,
+                    tree,
+                    flavors,
+                } = self
+                    .resolve_source(
                         &context,
                         &origin,
                         package,
                         requested.is_none().then_some(&mut links),
                     )
                     .await?;
+                let tree = Arc::new(tree);
+                if name.as_str() != base.as_str() {
+                    if !flavors.is_some_and(|flavors| flavors.names.contains(&name)) {
+                        return Err(Status::invalid_argument("no such package").into());
+                    }
+                } else if let Some(flavors) = flavors {
+                    if requested.is_none() {
+                        for flavor in flavors.names {
+                            let mut variant = prepared.clone();
+                            self.select_recipe(&context, &base, &flavor, &tree, &mut variant)
+                                .await;
+                            packages.insert(flavor, variant);
+                        }
+                    }
+                    if !flavors.build_empty {
+                        prepared.source_error = Some(SourceError::EmptyFlavor);
+                    }
+                }
                 if requested.is_some()
                     && let Some(error) = prepared.buildinfo_source_error()
                 {
                     return Err(error.into());
                 }
-                entry.insert(prepared);
+                self.select_recipe(&context, &base, &name, &tree, &mut prepared)
+                    .await;
+                packages.insert(name, prepared);
             }
         }
 
@@ -677,43 +718,49 @@ impl Sources {
         })
     }
 
-    async fn prepare_package(
+    async fn resolve_source(
         &self,
         context: &TargetContext<'_>,
         origin: &ProjectSource<'_>,
         package: PackageBuildInput,
         mut links: Option<&mut BTreeSet<(ProjectName, PackageName)>>,
-    ) -> Result<PreparedPackage> {
+    ) -> Result<ResolvedSource> {
         let package_id = package.package_id;
-        let mut output = PreparedPackage {
-            origin_project: origin.project.clone(),
-            origin: origin.origin,
-            flags: package.flags,
-            revision: package.revision,
-            srcmd5: None,
-            verifymd5: None,
-            vrev: None,
-            constraintsmd5: None,
-            selected_file: None,
-            recipe: None,
-            source_error: None,
-            error: None,
+        let mut resolved = ResolvedSource {
+            base: package.package,
+            tree: Vec::new(),
+            flavors: None,
+            package: PreparedPackage {
+                origin_project: origin.project.clone(),
+                origin: origin.origin,
+                flags: package.flags,
+                revision: package.revision,
+                srcmd5: None,
+                verifymd5: None,
+                vrev: None,
+                constraintsmd5: None,
+                selected_file: None,
+                recipe: None,
+                source_error: None,
+                error: None,
+            },
         };
-        let name = package.package;
+        let output = &mut resolved.package;
+        let name = &resolved.base;
         if origin.origin != LinkOrigin::Own
             && let Some(links) = &mut links
         {
             links.insert((origin.project.clone(), name.clone()));
         }
         let Some(revision) = &output.revision else {
-            return Ok(output);
+            return Ok(resolved);
         };
 
         let mut srcmd5 = revision.srcmd5.clone();
         let mut vrev = revision.vrev.clone();
         if revision.has_link {
             let expanded = match self
-                .expand_link(origin.project, &name, &srcmd5, links.is_some())
+                .expand_link(origin.project, name, &srcmd5, links.is_some())
                 .await
             {
                 Ok(expanded) => expanded,
@@ -722,7 +769,7 @@ impl Sources {
                         self.index_broken_link(
                             context.pool,
                             origin.project,
-                            &name,
+                            name,
                             package_id,
                             &srcmd5,
                             links,
@@ -734,7 +781,7 @@ impl Sources {
                         return Err(error);
                     }
                     output.source_error = Some(SourceError::Link(error.to_string()));
-                    return Ok(output);
+                    return Ok(resolved);
                 }
             };
             if let Some(links) = links {
@@ -748,7 +795,7 @@ impl Sources {
                     self.index_broken_link(
                         context.pool,
                         origin.project,
-                        &name,
+                        name,
                         package_id,
                         &srcmd5,
                         links,
@@ -758,7 +805,7 @@ impl Sources {
             }
             if let Some(error) = &expanded.error {
                 output.source_error = Some(SourceError::Link(error.clone()));
-                return Ok(output);
+                return Ok(resolved);
             }
             srcmd5 = expanded.xsrcmd5.clone();
             output.verifymd5.clone_from(&expanded.verifymd5);
@@ -768,7 +815,7 @@ impl Sources {
             Ok(vrev) => vrev,
             Err(error) => {
                 output.source_error = Some(SourceError::Link(error.to_string()));
-                return Ok(output);
+                return Ok(resolved);
             }
         };
         let tree = self
@@ -784,29 +831,65 @@ impl Sources {
         });
         if tree.iter().any(|file| file.name() == "_service_error") {
             output.source_error = Some(SourceError::Service);
-        } else if let Some(kind) = package_type(&tree) {
+        } else if let Some(TreeEntry::File {
+            name: file,
+            md5,
+            sha256,
+            size,
+        }) = multibuild::find_file(&tree)
+        {
+            if *size > multibuild::MAX_MULTIBUILD_BYTES as u64 {
+                tracing::warn!(package = %name, size, "ignoring oversized _multibuild");
+            } else {
+                let bytes = self.blob(origin.project, name, md5, sha256, file).await?;
+                resolved.flavors = multibuild::parse(name, &bytes);
+            }
+        }
+        output.srcmd5 = Some(srcmd5);
+        resolved.tree = tree;
+        Ok(resolved)
+    }
+
+    async fn select_recipe(
+        &self,
+        context: &TargetContext<'_>,
+        base: &PackageName,
+        name: &MultibuildName,
+        tree: &Arc<Vec<TreeEntry>>,
+        output: &mut PreparedPackage,
+    ) {
+        let Some(srcmd5) = &output.srcmd5 else {
+            return;
+        };
+        if output.source_error.is_some() {
+            return;
+        }
+        let stem = name
+            .as_str()
+            .strip_prefix(base.as_str())
+            .and_then(|suffix| suffix.strip_prefix(':'))
+            .unwrap_or(base.as_str());
+        if let Some(kind) = package_type(tree) {
             output.error = Some(format!("package type {kind} is not supported yet"));
         } else if context.config.recipe_type.as_slice() != b"spec" {
             let kind = String::from_utf8_lossy(context.config.recipe_type.as_slice());
             output.error = Some(format!("build type {kind} is not supported yet"));
-        } else if let Some(file) = select_spec(&name, context.target.repository(), &tree) {
+        } else if let Some(file) = select_spec(stem, context.target.repository(), tree) {
             let file = file.clone();
             output.selected_file = Some(file.clone());
             let key = RecipeKey {
-                project: origin.project.clone(),
+                project: output.origin_project.clone(),
                 srcmd5: srcmd5.clone(),
                 config_md5: context.config_md5,
                 arch: context.target.arch().clone(),
-                package: name,
+                name: name.clone(),
                 file: file.clone(),
             };
-            match self.parse_recipe(context, key, tree).await {
+            match self.parse_recipe(context, key, base, tree).await {
                 Ok(info) => output.recipe = Some(PreparedRecipe { file, info }),
                 Err(error) => output.error = Some(format!("{error:#}")),
             }
         }
-        output.srcmd5 = Some(srcmd5);
-        Ok(output)
     }
 
     async fn index_broken_link(
@@ -883,20 +966,23 @@ impl Sources {
         &self,
         context: &TargetContext<'_>,
         key: RecipeKey,
-        tree: Vec<TreeEntry>,
+        base: &PackageName,
+        tree: &Arc<Vec<TreeEntry>>,
     ) -> Result<Arc<RecipeInfo>> {
         if let Some(info) = self.inner.recipes.get(&key).await {
             return Ok(info);
         }
         let (md5, sha256) =
-            file_digests(&tree, key.file.as_str()).context("recipe entry missing")?;
+            file_digests(tree, key.file.as_str()).context("recipe entry missing")?;
         let input = self
-            .blob(&key.project, &key.package, md5, sha256, &key.file)
+            .blob(&key.project, base, md5, sha256, &key.file)
             .await?;
         let cfg = Arc::clone(&context.config);
         let sources = self.clone();
         let project = key.project.clone();
-        let package = key.package.clone();
+        let package = base.clone();
+        let name = key.name.clone();
+        let tree = Arc::clone(tree);
         let file = key.file.clone();
         let handle = tokio::runtime::Handle::current();
         let parsed = tokio::task::spawn_blocking(move || {
@@ -925,7 +1011,7 @@ impl Sources {
                     }
                 },
             );
-            let mut context = RecipeContext::for_package(package.as_str().as_bytes());
+            let mut context = RecipeContext::for_package(name.as_str().as_bytes());
             context.recipe_name = Some(file.as_str().as_bytes());
             context.includes = Some(&includes);
             let result = sources.inner.recipe.parse(&cfg, &input, &context);
@@ -1214,7 +1300,7 @@ fn file_digests<'a>(tree: &'a [TreeEntry], name: &str) -> Option<(&'a Md5, &'a S
 
 /// Selects an RPM spec as in `bs_srcserver::findfile`, with a repository set.
 fn select_spec<'a>(
-    package: &PackageName,
+    package: &str,
     repository: &RepoName,
     tree: &'a [TreeEntry],
 ) -> Option<&'a FileName> {
@@ -1236,7 +1322,6 @@ fn select_spec<'a>(
             }
         }
     }
-    let package = package.as_str();
     let exact = |stem: &str| files.get(format!("{stem}.spec").as_str()).copied();
     let repository_stem = format!("{package}-{repository}");
     if let Some(spec) = exact(&repository_stem).or_else(|| exact(package)) {
@@ -1301,7 +1386,7 @@ mod tests {
             file("_service:z:widget-standard.spec"),
             file("widget-standard.spec"),
         ];
-        let selected = select_spec(&"widget".parse()?, &"standard".parse()?, &tree);
+        let selected = select_spec("widget", &"standard".parse()?, &tree);
         assert_eq!(
             selected.map(FileName::as_str),
             Some("_service:z:widget-standard.spec")
@@ -1311,12 +1396,11 @@ mod tests {
 
     #[test]
     fn multiple_specs_require_a_unique_package_or_repository_match() -> Result<()> {
-        let package = "Widget".parse()?;
+        let package = "Widget";
         let repository = "standard".parse()?;
         let dotted = [file("Widget.spec"), file("related.spec")];
         assert_eq!(
-            select_spec(&"Widget.variant.debug".parse()?, &repository, &dotted)
-                .map(FileName::as_str),
+            select_spec("Widget.variant.debug", &repository, &dotted).map(FileName::as_str),
             Some("Widget.spec")
         );
         let tree = [
@@ -1325,10 +1409,27 @@ mod tests {
             file("Widget-test.spec"),
         ];
         assert_eq!(
-            select_spec(&package, &repository, &tree).map(FileName::as_str),
+            select_spec(package, &repository, &tree).map(FileName::as_str),
             Some("widget-standard-extra.spec")
         );
-        assert!(select_spec(&package, &"other".parse()?, &tree).is_none());
+        assert!(select_spec(package, &"other".parse()?, &tree).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn flavor_prefers_repository_then_flavor_then_single_spec() -> Result<()> {
+        let repository = "standard".parse()?;
+        let tree = [
+            file("pkg.spec"),
+            file("extra.spec"),
+            file("extra-standard.spec"),
+        ];
+        for (index, entry) in tree.iter().enumerate() {
+            assert_eq!(
+                select_spec("extra", &repository, &tree[..=index]).map(FileName::as_str),
+                Some(entry.name())
+            );
+        }
         Ok(())
     }
 

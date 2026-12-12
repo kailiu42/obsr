@@ -308,6 +308,15 @@ async fn dependency_and_policy_golden_cases() -> Result<()> {
 }
 
 #[tokio::test]
+async fn multibuild_golden_cases() -> Result<()> {
+    let mut f = Fixture::start("multibuild").await?;
+    f.check("Multibuild").await?;
+    f.assert_expected("Multibuild", "Multibuild").await?;
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn meta_change_propagates_according_to_repository_rebuild_policy() -> Result<()> {
     let mut f = Fixture::start("rebuild").await?;
     for project in ["Transitive", "Direct", "Local"] {
@@ -604,6 +613,107 @@ async fn deleting_a_package_wipes_obsolete_results_once() -> Result<()> {
     f.assert_expected(STARTER, "deleted").await?;
     assert_eq!(f.check(STARTER).await?.created, 0);
     f.assert_expected(STARTER, "deleted").await?;
+    f.server.verify().await;
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn removed_flavor_is_wiped_once_and_scheduled_after_readding() -> Result<()> {
+    const PROJECT: &str = "Flavors";
+    const FLAVOR: &str = "app:extra";
+    const SPEC: &str = "Name: app\nVersion: 1\nRelease: 1\n";
+    const WITH_EXTRA: &str = "<multibuild><flavor>extra</flavor></multibuild>";
+    const RESTORED_SOURCE: &str = "33333333333333333333333333333333";
+
+    let mut f = Fixture::start_inline(&format!(
+        r#"
+projects:
+  Flavors:
+    config: "Type: spec"
+    packages:
+      app:
+        files:
+          app.spec: {SPEC:?}
+          _multibuild: '{WITH_EXTRA}'
+"#
+    ))
+    .await?;
+    let flavor: MultibuildName = FLAVOR.parse()?;
+    let initial = f.check(PROJECT).await?;
+    assert_eq!(
+        initial.state.packstatus.packages[&flavor].code,
+        PackageCode::Scheduled
+    );
+    Mock::given(method("POST"))
+        .and(path(format!("/v1/repo/{PROJECT}/{REPO}/{ARCH}/_wipe")))
+        .and(body_json(json!({ "packages": [FLAVOR] })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "generation": 0 })))
+        .expect(1)
+        .mount(&f.server)
+        .await;
+
+    f.replace_source(
+        PROJECT,
+        APP,
+        2,
+        NEW_SOURCE,
+        &[("app.spec", SPEC), ("_multibuild", "<multibuild/>")],
+    )
+    .await?;
+    for _ in 0..2 {
+        let removed = f.check(PROJECT).await?;
+        assert!(
+            !removed.state.packstatus.packages.contains_key(&flavor),
+            "removed flavor remained in the persisted packstatus"
+        );
+    }
+    let cancellations = f.events("build.cancelled").await?;
+    assert_eq!(
+        cancellations
+            .iter()
+            .filter(|event| event["package"] == FLAVOR)
+            .count(),
+        1,
+        "the removed flavor's job must be cancelled once"
+    );
+
+    f.replace_source(
+        PROJECT,
+        APP,
+        3,
+        RESTORED_SOURCE,
+        &[
+            ("app.spec", SPEC),
+            (
+                "_multibuild",
+                "<multibuild>\n  <flavor>extra</flavor>\n</multibuild>",
+            ),
+        ],
+    )
+    .await?;
+    let restored = f.check(PROJECT).await?;
+    assert_eq!(
+        restored.state.packstatus.packages[&flavor].code,
+        PackageCode::Scheduled
+    );
+    let jobs: Vec<(String, String)> = sqlx::query_as(
+        "SELECT srcmd5, state FROM build_jobs
+         WHERE repository_id = $1 AND arch = $2 AND package_name = $3 ORDER BY id",
+    )
+    .bind(f.target(PROJECT).target.repository_id)
+    .bind(ARCH)
+    .bind(FLAVOR)
+    .fetch_all(f.pool())
+    .await?;
+    assert_eq!(
+        jobs,
+        [
+            (OLD_SOURCE.to_owned(), "cancelled".to_owned()),
+            (RESTORED_SOURCE.to_owned(), "scheduled".to_owned()),
+        ],
+        "re-adding the flavor must schedule a fresh job at the new revision"
+    );
     f.server.verify().await;
     f.close().await;
     Ok(())

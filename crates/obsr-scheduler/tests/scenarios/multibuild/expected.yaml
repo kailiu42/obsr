@@ -1,0 +1,15 @@
+Multibuild:
+  state: building
+  packages:
+    # These two statuses match the upstream p1/build-results 001 recording.
+    unresolvable: &missing { code: unresolvable, details: nothing provides compat-absent }
+    "unresolvable:extra": *missing
+    flavored: &scheduled { code: scheduled }
+    "flavored:extra": { code: unresolvable, details: nothing provides flavor-absent }
+    noempty: { code: excluded }
+    "noempty:x": *scheduled
+    disabledbase: &disabled { code: disabled }
+    "disabledbase:extra": *disabled
+  jobs:
+    flavored: &new { reason: new build }
+    "noempty:x": *new

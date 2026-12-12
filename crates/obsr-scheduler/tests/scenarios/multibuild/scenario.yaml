@@ -1,0 +1,21 @@
+projects:
+  Multibuild:
+    config: "Type: spec"
+    packages:
+      unresolvable:
+        spec: unresolvable.spec
+        files:
+          _multibuild: '<multibuild><flavor>extra</flavor></multibuild>'
+      flavored:
+        spec: flavored.spec
+        files:
+          _multibuild: '<multibuild><flavor>extra</flavor></multibuild>'
+      noempty:
+        spec: plain.spec
+        files:
+          _multibuild: '<multibuild buildemptyflavor="false"><flavor>x</flavor></multibuild>'
+      disabledbase:
+        spec: plain.spec
+        flags: { build: disable }
+        files:
+          _multibuild: '<multibuild><flavor>extra</flavor></multibuild>'
