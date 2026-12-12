@@ -1,0 +1,8 @@
+arches = ["x86_64"]
+profiles = ["backend"]
+
+[includes]
+"empty.inc" = "empty.inc"
+"nested.inc" = "nested.inc"
+"dep.inc" = "dep.inc"
+"ignored.inc" = "ignored.inc"
