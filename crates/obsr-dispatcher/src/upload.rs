@@ -1,0 +1,280 @@
+//! Issues repository staging URLs and submits worker result manifests.
+
+use obsr_db::build::jobs::JobAttempt;
+use obsr_db::storage::ShardKind;
+use obsr_model::types::LeaseId;
+use obsr_proto::dataplane::validate_result_name;
+use obsr_proto::worker::v1::{
+    BeginUploadRequest, BeginUploadResponse, CommitResultRequest, CommitResultResponse,
+    CommitResultStatus, JobOutcome, ResultFile,
+};
+use obsr_storage_client::routes::worker_upload_url;
+use obsr_storage_client::v1::{
+    CommitFile, CommitRequest, CommitResponse, MAX_RESULT_FILES, MAX_UPLOAD_CHUNK_BYTES,
+};
+use obsr_storage_client::{ClientError, ShardId, StorageClient};
+use tonic::Status;
+
+use crate::capability::Authorized;
+use crate::inputs::{external_url, shards};
+use crate::lease::model_outcome;
+use crate::{Gateway, unavailable};
+
+/// Submits results to the attempt's storage shard, which verifies staging and fences publication.
+#[tonic::async_trait]
+pub trait ResultCommitter: Send + Sync {
+    /// Commits the manifest exactly once or returns an equivalent already-committed response.
+    ///
+    /// # Errors
+    /// Returns `FAILED_PRECONDITION` for a fenced or conflicting result, or `UNAVAILABLE`
+    /// for a retryable storage failure. Staging mismatches are successful responses.
+    async fn commit_result(
+        &self,
+        shard: ShardId,
+        job: JobAttempt,
+        result: &CommitRequest,
+    ) -> Result<CommitResponse, Status>;
+}
+
+#[tonic::async_trait]
+impl ResultCommitter for StorageClient {
+    async fn commit_result(
+        &self,
+        shard: ShardId,
+        job: JobAttempt,
+        result: &CommitRequest,
+    ) -> Result<CommitResponse, Status> {
+        self.commit_result(shard, job.id, job.attempt, result)
+            .await
+            .map_err(commit_error)
+    }
+}
+
+pub(crate) async fn begin(
+    g: &Gateway,
+    a: &Authorized,
+    _req: BeginUploadRequest,
+) -> Result<BeginUploadResponse, Status> {
+    let base = external_url(&shards(g).await?, ShardKind::Repo, a.inputs.repo_shard_id)?;
+    let job = a.inputs.job;
+    let url = worker_upload_url(&base, job.id, job.attempt).map_err(unavailable)?;
+    Ok(BeginUploadResponse {
+        upload_url: url.into(),
+        max_chunk_bytes: MAX_UPLOAD_CHUNK_BYTES as u32,
+        expires_at: a.capability.not_after(),
+    })
+}
+
+pub(crate) async fn commit(
+    g: &Gateway,
+    a: &Authorized,
+    req: CommitResultRequest,
+) -> Result<CommitResultResponse, Status> {
+    a.capability
+        .ensure_lease(req.job_id, req.attempt, req.lease_id)
+        .map_err(|_| fenced())?;
+    let result = manifest(req)?;
+    // Repostore compares the lease atomically with publication and recognizes
+    // identical retries, including after an attempt no longer has a live lease.
+    let response =
+        g.0.committer
+            .commit_result(ShardId(a.inputs.repo_shard_id), a.inputs.job, &result)
+            .await?;
+    commit_response(response)
+}
+
+fn manifest(req: CommitResultRequest) -> Result<CommitRequest, Status> {
+    if req.files.len() > MAX_RESULT_FILES {
+        return Err(Status::invalid_argument("too many result files"));
+    }
+    let outcome = JobOutcome::try_from(req.outcome)
+        .ok()
+        .and_then(model_outcome)
+        .ok_or_else(|| Status::invalid_argument("invalid job outcome"))?;
+    let files = req
+        .files
+        .into_iter()
+        .map(commit_file)
+        .collect::<Result<_, Status>>()?;
+    Ok(CommitRequest {
+        lease_id: LeaseId::new(req.lease_id),
+        outcome,
+        files,
+    })
+}
+
+fn commit_file(file: ResultFile) -> Result<CommitFile, Status> {
+    let ResultFile {
+        name,
+        size,
+        sha256,
+        md5,
+    } = file;
+    validate_result_name(&name).map_err(|error| Status::invalid_argument(error.to_string()))?;
+    Ok(CommitFile {
+        name,
+        size,
+        sha256: sha256
+            .try_into()
+            .map_err(|_| Status::invalid_argument("invalid result SHA-256"))?,
+        md5: md5
+            .try_into()
+            .map_err(|_| Status::invalid_argument("invalid result MD5"))?,
+    })
+}
+
+fn commit_response(response: CommitResponse) -> Result<CommitResultResponse, Status> {
+    let (status, mismatched) = match response {
+        CommitResponse::Accepted => (CommitResultStatus::Accepted, Vec::new()),
+        CommitResponse::AlreadyCommitted => (CommitResultStatus::AlreadyCommitted, Vec::new()),
+        CommitResponse::Mismatch { mismatched } => (CommitResultStatus::Mismatch, mismatched),
+        _ => return Err(Status::unavailable("unsupported storage commit response")),
+    };
+    Ok(CommitResultResponse {
+        status: status as i32,
+        mismatched,
+    })
+}
+
+fn commit_error(error: ClientError) -> Status {
+    match error {
+        ClientError::Http(error) => match error.status().as_u16() {
+            409 => fenced(),
+            400 | 413 | 422 => Status::invalid_argument("storage rejected the result manifest"),
+            _ => unavailable(error),
+        },
+        error => unavailable(error),
+    }
+}
+
+fn fenced() -> Status {
+    Status::failed_precondition("result lease is no longer authorized")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use obsr_model::types::{Attempt, JobId, ProjectName};
+    use obsr_storage_client::{
+        CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardEndpoint, ShardRouter,
+    };
+    use serde_json::json;
+    use tonic::Code;
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    const MD5: &str = "5d41402abc4b2a76b9719d911017c592";
+    const SHA256: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+
+    fn request() -> CommitResultRequest {
+        CommitResultRequest {
+            job_id: 45,
+            attempt: 2,
+            lease_id: 91,
+            outcome: JobOutcome::Failed as i32,
+            files: vec![ResultFile {
+                name: "logfile".into(),
+                size: 5,
+                md5: MD5.into(),
+                sha256: SHA256.into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_path_digest_and_file_count() {
+        let mut invalid_path = request();
+        invalid_path.files[0].name = "results/../logfile".into();
+        let mut invalid_digest = request();
+        invalid_digest.files[0].sha256 = MD5.into();
+        let mut excess = request();
+        excess
+            .files
+            .resize(MAX_RESULT_FILES + 1, excess.files[0].clone());
+        for req in [invalid_path, invalid_digest, excess] {
+            assert_eq!(
+                manifest(req).expect_err("reject invalid manifest").code(),
+                Code::InvalidArgument
+            );
+        }
+    }
+
+    struct SingleShard(ShardEndpoint);
+
+    impl ShardCatalog for SingleShard {
+        fn endpoints(&self) -> CatalogFuture<'_, Vec<ShardEndpoint>> {
+            Box::pin(async { Ok(vec![self.0.clone()]) })
+        }
+
+        fn placement<'a>(
+            &'a self,
+            _project: &'a ProjectName,
+        ) -> CatalogFuture<'a, Option<ProjectPlacement>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    #[tokio::test]
+    async fn maps_storage_fencing_and_retries_without_losing_mismatch_details() -> anyhow::Result<()>
+    {
+        let storage = MockServer::start().await;
+        let shard = ShardId(13);
+        let catalog = SingleShard(ShardEndpoint {
+            kind: obsr_storage_client::ShardKind::Repository,
+            id: shard,
+            name: "results".into(),
+            internal_url: storage.uri().parse()?,
+            external_url: "https://external.test/repository".parse()?,
+        });
+        let token_dir = tempfile::tempdir()?;
+        let token_path = token_dir.path().join("token");
+        std::fs::write(&token_path, "fixture-token\n")?;
+        let client = StorageClient::new(
+            ShardRouter::new(Arc::new(catalog)),
+            ServiceToken::new(token_path),
+        )?;
+        let req = manifest(request())?;
+        let job = JobAttempt {
+            id: JobId::new(45),
+            attempt: Attempt::new(2),
+        };
+        for (upstream, code) in [(409, Code::FailedPrecondition), (503, Code::Unavailable)] {
+            let mock = commit_mock()
+                .respond_with(ResponseTemplate::new(upstream))
+                .expect(1)
+                .mount_as_scoped(&storage)
+                .await;
+            let error = ResultCommitter::commit_result(&client, shard, job, &req)
+                .await
+                .expect_err("map storage failure");
+            assert_eq!(error.code(), code);
+            drop(mock);
+        }
+        commit_mock()
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "mismatch",
+                "mismatched": ["logfile", "products/missing.rpm"]
+            })))
+            .expect(1)
+            .mount(&storage)
+            .await;
+        let response =
+            commit_response(ResultCommitter::commit_result(&client, shard, job, &req).await?)?;
+        assert_eq!(response.status(), CommitResultStatus::Mismatch);
+        assert_eq!(response.mismatched, ["logfile", "products/missing.rpm"]);
+        Ok(())
+    }
+
+    fn commit_mock() -> wiremock::MockBuilder {
+        Mock::given(method("POST"))
+            .and(path("/v1/jobs/45/2/commit"))
+            .and(body_json(json!({
+                "lease_id": 91,
+                "outcome": "failed",
+                "files": [{"name": "logfile", "size": 5, "md5": MD5, "sha256": SHA256}]
+            })))
+    }
+}

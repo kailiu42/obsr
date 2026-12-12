@@ -1,0 +1,84 @@
+//! The gateway authenticates each RPC independently of the session connection.
+
+use obsr_proto::worker::v1::{self, worker_gateway_server::WorkerGateway};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status, Streaming, metadata::MetadataMap};
+
+use crate::{Gateway, capability, inputs, logs, session, upload};
+
+impl Gateway {
+    async fn authorize(
+        &self,
+        metadata: &MetadataMap,
+        job: u64,
+        attempt: u32,
+    ) -> Result<capability::Authorized, Status> {
+        let identity = self.0.auth.authenticate(metadata).await?;
+        capability::authorize(self, &identity, metadata, job, attempt).await
+    }
+}
+
+#[tonic::async_trait]
+impl WorkerGateway for Gateway {
+    type SessionStream = ReceiverStream<Result<v1::SessionResponse, Status>>;
+
+    async fn session(
+        &self,
+        request: Request<Streaming<v1::SessionRequest>>,
+    ) -> Result<Response<Self::SessionStream>, Status> {
+        if self.0.shutdown.is_cancelled() {
+            return Err(Status::unavailable("dispatcher shutting down"));
+        }
+        let identity = self.0.auth.authenticate(request.metadata()).await?;
+        session::open(self.clone(), identity, request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn stream_log(
+        &self,
+        request: Request<Streaming<v1::StreamLogRequest>>,
+    ) -> Result<Response<v1::StreamLogResponse>, Status> {
+        let identity = self.0.auth.authenticate(request.metadata()).await?;
+        logs::stream(self, &identity, request)
+            .await
+            .map(Response::new)
+    }
+
+    async fn resolve_inputs(
+        &self,
+        request: Request<v1::ResolveInputsRequest>,
+    ) -> Result<Response<v1::ResolveInputsResponse>, Status> {
+        let req = request.get_ref();
+        let grant = self
+            .authorize(request.metadata(), req.job_id, req.attempt)
+            .await?;
+        inputs::resolve(self, &grant).await.map(Response::new)
+    }
+
+    async fn begin_upload(
+        &self,
+        request: Request<v1::BeginUploadRequest>,
+    ) -> Result<Response<v1::BeginUploadResponse>, Status> {
+        let req = request.get_ref();
+        let grant = self
+            .authorize(request.metadata(), req.job_id, req.attempt)
+            .await?;
+        upload::begin(self, &grant, request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn commit_result(
+        &self,
+        request: Request<v1::CommitResultRequest>,
+    ) -> Result<Response<v1::CommitResultResponse>, Status> {
+        let req = request.get_ref();
+        let grant = self
+            .authorize(request.metadata(), req.job_id, req.attempt)
+            .await?;
+        upload::commit(self, &grant, request.into_inner())
+            .await
+            .map(Response::new)
+    }
+}
