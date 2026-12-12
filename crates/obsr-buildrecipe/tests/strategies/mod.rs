@@ -8,12 +8,15 @@
     reason = "each test target uses a different subset of the strategies"
 )]
 
+pub mod deb;
 pub mod expand;
 pub mod expr;
 pub mod macros;
 pub mod preprocess;
 pub mod prjconf;
 pub mod rich;
+pub mod shell;
+pub mod spec;
 pub mod version;
 
 use proptest::prelude::*;
