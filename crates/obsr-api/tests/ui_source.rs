@@ -219,6 +219,20 @@ async fn committed_revisions_files_and_links_respect_source_protection() {
     ] {
         problem(&api, &path, StatusCode::FORBIDDEN).await;
     }
+
+    api.call(Method::DELETE, "/source/Demo/app", Some(ADMIN), "")
+        .await
+        .assert_ok();
+    let broken = get(&api, LINK).await;
+    let error = "Demo/app: package 'app' does not exist";
+    assert_eq!(broken["linkinfo"]["error"], error);
+    assert_eq!(broken["current"], link["current"]);
+    let local = get(&api, &format!("{LINK}/files?rev=1")).await;
+    assert_eq!(local["linkinfo"]["error"], error);
+    assert_eq!(local["srcmd5"], broken["current"]["srcmd5"]);
+    let files = local["files"].as_array().expect("local files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["name"], "_link");
     api.close().await;
 }
 

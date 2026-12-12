@@ -50,11 +50,11 @@ impl Payload {
 }
 
 enum Comparison {
-    Xml(&'static [&'static str]),
+    Xml {
+        masks: &'static [&'static str],
+        unordered: &'static [&'static str],
+    },
     ExactBytes,
-    // OBSR-147 covers link directory contents and missing-target handling.
-    LinkDirectoryMediaType,
-    DeletedLinkTarget,
 }
 
 struct Step {
@@ -70,13 +70,19 @@ impl Step {
             name,
             payload: None,
             capture_srcmd5: None,
-            compare: Comparison::Xml(&[]),
+            compare: Comparison::Xml {
+                masks: &[],
+                unordered: &[],
+            },
         }
     }
 
     const fn masked(self, masks: &'static [&'static str]) -> Self {
         Self {
-            compare: Comparison::Xml(masks),
+            compare: Comparison::Xml {
+                masks,
+                unordered: &[],
+            },
             ..self
         }
     }
@@ -90,7 +96,11 @@ impl Step {
 
     const fn link_directory(name: &'static str) -> Self {
         Self {
-            compare: Comparison::LinkDirectoryMediaType,
+            // OBS puts linkinfo first; OBSR uses the directory schema order.
+            compare: Comparison::Xml {
+                masks: ENTRY_MTIME,
+                unordered: &["/directory"],
+            },
             ..Self::xml(name)
         }
     }
@@ -203,10 +213,7 @@ const LINK: &[Step] = &[
     Step::exact("download-overridden-file"),
     Step::xml("link-history").masked(HISTORY_TIME),
     Step::exact("delete-target"),
-    Step {
-        compare: Comparison::DeletedLinkTarget,
-        ..Step::xml("list-broken-link")
-    },
+    Step::link_directory("list-broken-link"),
 ];
 
 const PACKAGE_META: &[Step] = &[
@@ -314,14 +321,6 @@ async fn replay(suite: &str, setup: &[Setup], steps: &[Step]) {
             identity => panic!("{context}: unknown recorded identity {identity:?}"),
         };
         let response = send(&api, method, &path, token, step.payload, suite, &captures).await;
-        // OBSR-147: target authorization currently produces a frontend error,
-        // not a backend directory. Verify the media type of the actual producer.
-        if matches!(step.compare, Comparison::DeletedLinkTarget)
-            && response.status == StatusCode::NOT_FOUND
-        {
-            response.assert_error(StatusCode::NOT_FOUND, "unknown_package");
-            continue;
-        }
         response
             .assert_status(StatusCode::from_u16(recorded.status).expect("recorded HTTP status"));
         // The recording stores only the media type essence. Rails XML also sends a charset.
@@ -339,11 +338,12 @@ async fn replay(suite: &str, setup: &[Setup], steps: &[Step]) {
         );
 
         match step.compare {
-            Comparison::Xml(masks) => {
+            Comparison::Xml { masks, unordered } => {
                 assert_xml_eq(
                     &response.body,
                     &recording.body(index, recorded),
                     masks,
+                    unordered,
                     &context,
                 );
             }
@@ -354,7 +354,6 @@ async fn replay(suite: &str, setup: &[Setup], steps: &[Step]) {
                     "{context}: response bytes"
                 );
             }
-            Comparison::LinkDirectoryMediaType | Comparison::DeletedLinkTarget => {}
         }
         if let Some(name) = step.capture_srcmd5 {
             let prior = captures.insert(name, revision_srcmd5(&response.body, &context));
