@@ -383,6 +383,7 @@ impl Worktree<'_> {
         }
         target.append(&mut local);
         let mut files = target;
+        let mut budget = patch::SearchBudget::default();
         for op in spec::operations(link) {
             let error = match op {
                 LinkPatch::Delete(patch) => {
@@ -390,8 +391,13 @@ impl Worktree<'_> {
                     None
                 }
                 LinkPatch::Apply(instruction) => {
-                    self.apply_patch(&instruction.name, &inputs[&instruction.name], &mut files)
-                        .await?
+                    self.apply_patch(
+                        &instruction.name,
+                        &inputs[&instruction.name],
+                        &mut files,
+                        &mut budget,
+                    )
+                    .await?
                 }
                 LinkPatch::Add(instruction) => {
                     self.edit_specs(&mut files, SpecEdit::Add(Arc::new(instruction.clone())))
@@ -415,6 +421,7 @@ impl Worktree<'_> {
         name: &FileName,
         input: &File,
         files: &mut Files,
+        budget: &mut patch::SearchBudget,
     ) -> Result<Option<String>, ApiError> {
         let failed = || format!("could not apply patch '{name}'");
         let Some(input) = self.load(name, input).await? else {
@@ -430,7 +437,10 @@ impl Worktree<'_> {
         };
         let patch = Arc::new(patch);
         for index in 0..patch.file_count() {
-            if let Some(error) = self.apply_patch_section(&patch, index, files, name).await? {
+            if let Some(error) = self
+                .apply_patch_section(&patch, index, files, name, budget)
+                .await?
+            {
                 return Ok(Some(error));
             }
         }
@@ -443,6 +453,7 @@ impl Worktree<'_> {
         index: usize,
         files: &mut Files,
         patch_name: &FileName,
+        budget: &mut patch::SearchBudget,
     ) -> Result<Option<String>, ApiError> {
         let mut data = BTreeMap::new();
         let previous = if let Some((name, file)) = patch
@@ -457,6 +468,7 @@ impl Worktree<'_> {
             None
         };
         let patch = Arc::clone(patch);
+        let mut remaining = *budget;
         let result = self
             .workspace
             .compute(move || {
@@ -465,13 +477,16 @@ impl Worktree<'_> {
                     (name, sha256)
                 });
                 patch
-                    .apply_file(index, &mut data)
+                    .apply_file(index, &mut data, &mut remaining)
                     .map_err(|_| PatchError::Failed)?;
                 // One file section modifies, creates, or removes at most one file.
                 let Some((name, data)) = data.into_iter().next() else {
-                    return Ok(previous.map_or(SectionEdit::Unchanged, |(name, _)| {
-                        SectionEdit::Remove(name)
-                    }));
+                    return Ok((
+                        previous.map_or(SectionEdit::Unchanged, |(name, _)| {
+                            SectionEdit::Remove(name)
+                        }),
+                        remaining,
+                    ));
                 };
                 if !spec::valid_file(&name) || name == "_link" {
                     return Err(PatchError::IllegalName);
@@ -480,28 +495,35 @@ impl Worktree<'_> {
                     original.as_str() == name
                         && <[u8; 32]>::from(Sha256Hasher::digest(&data)) == *checksum
                 }) {
-                    return Ok(SectionEdit::Unchanged);
+                    return Ok((SectionEdit::Unchanged, remaining));
                 }
-                Ok(SectionEdit::Put(
-                    FileName::try_from(name).map_err(|_| PatchError::IllegalName)?,
-                    data,
+                Ok((
+                    SectionEdit::Put(
+                        FileName::try_from(name).map_err(|_| PatchError::IllegalName)?,
+                        data,
+                    ),
+                    remaining,
                 ))
             })
             .await?;
-        match result {
-            Ok(SectionEdit::Unchanged) => {}
-            Ok(SectionEdit::Remove(name)) => {
-                files.remove(&name);
-            }
-            Ok(SectionEdit::Put(name, data)) => {
-                let written = self.write(&name, data).await?;
-                files.insert(name, written);
-            }
+        let (edit, remaining) = match result {
+            Ok(result) => result,
             Err(PatchError::Failed) => {
                 return Ok(Some(format!("could not apply patch '{patch_name}'")));
             }
             Err(PatchError::IllegalName) => {
                 return Ok(Some("patch created an illegal file".to_owned()));
+            }
+        };
+        *budget = remaining;
+        match edit {
+            SectionEdit::Unchanged => {}
+            SectionEdit::Remove(name) => {
+                files.remove(&name);
+            }
+            SectionEdit::Put(name, data) => {
+                let written = self.write(&name, data).await?;
+                files.insert(name, written);
             }
         }
         Ok(None)

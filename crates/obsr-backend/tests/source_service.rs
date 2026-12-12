@@ -677,7 +677,7 @@ async fn metadata_config_and_upload_lifecycle_preserve_history_and_events() {
             ("source.changed", "commit"),
             ("source.changed", "commit"),
             ("source.changed", "deleted"),
-            ("source.changed", "deleted"),
+            ("source.changed", "meta"),
             ("project.changed", "deleted"),
             ("project.changed", "created"),
         ],

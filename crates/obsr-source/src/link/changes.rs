@@ -1,6 +1,6 @@
 //! Date-based merge behavior of OBS's `bs_mergechanges`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::str;
 
 use time::{Date, Month, OffsetDateTime, Time, UtcOffset};
@@ -152,15 +152,12 @@ fn find_ancestor(branch: Entry<'_>, base: &[Entry<'_>]) -> usize {
     }
     // bs_mergechanges compares the sorted hash reference to 0.75, not its
     // similarity score. Thus the highest-ranked available ancestor always wins.
+    let branch_words: HashSet<_> = tokens(branch.text).collect();
     let score = |ancestor: &Entry<'_>| {
         let (mut words, mut common) = (0u64, 0u64);
-        for word in ancestor
-            .text
-            .split(|byte| byte.is_ascii_whitespace())
-            .filter(|w| !w.is_empty())
-        {
+        for word in tokens(ancestor.text) {
             words += 1;
-            common += u64::from(branch.text.windows(word.len()).any(|bytes| bytes == word));
+            common += u64::from(branch_words.contains(word));
         }
         if common == 0 { (0, 1) } else { (words, common) }
     };
@@ -169,6 +166,11 @@ fn find_ancestor(branch: Entry<'_>, base: &[Entry<'_>]) -> usize {
         .enumerate()
         .max_by(|(_, (aw, ac)), (_, (bw, bc))| (aw * bc).cmp(&(bw * ac)))
         .map_or(0, |(index, _)| index)
+}
+
+fn tokens(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split(u8::is_ascii_whitespace)
+        .filter(|word| !word.is_empty())
 }
 
 fn without_lf(line: &[u8]) -> &[u8] {
@@ -448,6 +450,17 @@ mod tests {
             prop_assert_eq!(merge(&base, &left, &right).map_err(TestCaseError::fail)?, expected.as_slice());
             prop_assert_eq!(merge(&base, &right, &left).map_err(TestCaseError::fail)?, expected);
         }
+    }
+
+    #[test]
+    fn same_date_ancestor_matching_uses_whole_words() -> Result<(), String> {
+        let when = "Wed Aug  2 14:59:15 UTC 2017 - obs@example.org";
+        let first = entry(when, "cat\n");
+        let second = entry(when, "dog\n");
+        let edited = entry(when, "cat dogma\n");
+        let base = [first.as_slice(), &second].concat();
+        assert_eq!(merge(&base, &edited, &first)?, edited);
+        Ok(())
     }
 
     #[test]
