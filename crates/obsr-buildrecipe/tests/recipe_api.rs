@@ -1,4 +1,4 @@
-//! Public behavior of the dsc, PKGBUILD, and APKBUILD parsers beyond upstream parity.
+//! Public recipe dispatch and parser behavior beyond upstream parity.
 
 use std::time::{Duration, Instant};
 
@@ -79,9 +79,41 @@ fn production_dispatch_matches_module_parsers() {
 }
 
 #[test]
+fn production_spec_dispatch_uses_backend_conflicts_and_package_context() {
+    let config = read_config(b"x86_64", b"Type: spec\n");
+    let ctx = RecipeContext {
+        obs_package: Some(b"demo"),
+        ..RecipeContext::default()
+    };
+    let input = b"Name: @OBS_PACKAGE@\nBuildRequires: compiler\nBuildConflicts: old-tool\n";
+    let parser = RecipeParser::new(RecipeType::Spec, &config).expect("enabled spec parser");
+    let info = parser.parse(input, &ctx).expect("valid spec");
+    assert_eq!(info.name, Some("demo".into()));
+    assert_eq!(info.deps, ["compiler", "!old-tool"]);
+    assert_eq!(
+        parse_typed(RecipeType::Spec, &config, input, &ctx),
+        Ok(info)
+    );
+}
+
+#[test]
 fn unverified_types_remain_unsupported() {
     let config = read_config(b"x86_64", b"");
-    for ty in [RecipeType::Spec, RecipeType::Kiwi] {
+    for ty in [
+        RecipeType::Kiwi,
+        RecipeType::ProductCompose,
+        RecipeType::LiveBuild,
+        RecipeType::Collax,
+        RecipeType::Snapcraft,
+        RecipeType::Appimage,
+        RecipeType::Docker,
+        RecipeType::Fissile,
+        RecipeType::PreinstallImage,
+        RecipeType::SimpleImage,
+        RecipeType::Helm,
+        RecipeType::Flatpak,
+        RecipeType::Mkosi,
+    ] {
         assert!(!ty.is_enabled(), "{ty:?}");
         assert!(
             matches!(
