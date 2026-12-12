@@ -3,7 +3,8 @@ name = "obsr-solv-sys"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# Statically links the vendored BSD-3-Clause libsolv.
+license = "GPL-2.0-or-later AND BSD-3-Clause"
 publish.workspace = true
 repository.workspace = true
 links = "solv"

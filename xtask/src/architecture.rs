@@ -17,6 +17,17 @@ mod verification;
 
 const LICENSE: &str = "GPL-2.0-or-later";
 const UNSAFE_EXCEPTION: &str = "obsr-solv-sys";
+/// Crates that bundle third-party source under another license. The
+/// expression must match exactly.
+const LICENSE_EXCEPTIONS: &[(&str, &str)] =
+    &[("obsr-solv-sys", "GPL-2.0-or-later AND BSD-3-Clause")];
+
+fn expected_license(name: &str) -> &'static str {
+    LICENSE_EXCEPTIONS
+        .iter()
+        .find(|(krate, _)| *krate == name)
+        .map_or(LICENSE, |(_, license)| license)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -324,8 +335,9 @@ fn validate(architecture: &Architecture, workspace: &Workspace) -> Vec<String> {
             ));
             continue;
         };
-        if krate.license.as_deref() != Some(LICENSE) {
-            violations.push(format!("{name} must have license = \"{LICENSE}\""));
+        let license = expected_license(name);
+        if krate.license.as_deref() != Some(license) {
+            violations.push(format!("{name} must have license = \"{license}\""));
         }
         if !krate.publish_disabled {
             violations.push(format!("{name} must have publish = false"));

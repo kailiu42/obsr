@@ -21,7 +21,7 @@ fn fixture() -> Result<(Architecture, Workspace)> {
         crates.insert(
             name.clone(),
             CrateInfo {
-                license: Some(LICENSE.into()),
+                license: Some(expected_license(name).into()),
                 publish_disabled: true,
                 lints,
                 dependencies: Vec::new(),
@@ -229,6 +229,41 @@ fn wrong_license_and_enabled_publish_are_rejected() -> Result<()> {
         r#"obsr-model must have license = "GPL-2.0-or-later""#,
     );
     assert_diagnostic(&violations, "obsr-model must have publish = false");
+    Ok(())
+}
+
+#[test]
+fn license_exception_matches_exactly() -> Result<()> {
+    let (architecture, mut workspace) = fixture()?;
+    let violations = validate(&architecture, &workspace);
+    assert!(
+        !violations.iter().any(|message| message.contains("license")),
+        "{violations:#?}"
+    );
+
+    krate(&mut workspace, "obsr-solv-sys")?.license = Some(LICENSE.into());
+    krate(&mut workspace, "obsr-model")?.license = Some("GPL-2.0-or-later AND BSD-3-Clause".into());
+    let violations = validate(&architecture, &workspace);
+    assert_diagnostic(
+        &violations,
+        r#"obsr-solv-sys must have license = "GPL-2.0-or-later AND BSD-3-Clause""#,
+    );
+    assert_diagnostic(
+        &violations,
+        r#"obsr-model must have license = "GPL-2.0-or-later""#,
+    );
+
+    for variant in [
+        "BSD-3-Clause AND GPL-2.0-or-later",
+        "gpl-2.0-or-later and bsd-3-clause",
+        "GPL-2.0-or-later OR BSD-3-Clause",
+    ] {
+        krate(&mut workspace, "obsr-solv-sys")?.license = Some(variant.into());
+        assert_diagnostic(
+            &validate(&architecture, &workspace),
+            r#"obsr-solv-sys must have license = "GPL-2.0-or-later AND BSD-3-Clause""#,
+        );
+    }
     Ok(())
 }
 
