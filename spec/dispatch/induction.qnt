@@ -1,0 +1,101 @@
+// Check the actual transition relation from representatives of each write's
+// read set. History-independent predicates are checked before and after the
+// step. The strengthening below is needed for induction (in particular, D-S4
+// alone would admit a superseded row whose cancellation had been lost).
+module dispatch_induction {
+  import dispatch_bounds.TLC from "./dispatch"
+  import dispatch(BOUNDS = TLC, BUGS = Set()) as M from "./dispatch"
+
+  var checked: bool
+
+  // One runnable key: at most one active or scheduled row. Name the row
+  // being updated j. The other row can block insertion but cannot enable a
+  // write to j. Supersede is the only two-row write; its target is absent.
+  // Inactive rows have neither a slot nor a live token. Include all states
+  // below, including terminal rows on which delayed messages are harmless.
+  pure def basis(j: int, a: M::Job, redis: bool): M::State =
+    M::initialState.with("jobs", M::initialState.jobs.set(j, a))
+      .with("redis", redis).with("epoch", 2).with("sequence", a.row.lastLease)
+
+  // Equality to the current token, not the concrete counter values, decides
+  // delivery. Include a different lease of the same attempt and an earlier
+  // attempt. Extra pending messages cannot affect a delivery. Empty bags
+  // cover the send guards; the full bag covers every payload and token.
+  pure def deliveries(r: M::Row): Set[M::Message] = {
+    val t = M::token(r)
+    val tokens = Set(t, t.with("lease", 1), t.with("attempt", 0).with("lease", 1))
+    tokens.map(tk => Set(
+      M::message("assign", tk, ""), M::message("finish", tk, ""),
+      M::message("commit", tk, "succeeded"), M::message("commit", tk, "failed"),
+      M::message("commit", tk, "badhost"), M::message("cancel", tk, "discard"),
+      M::message("cancel", tk, "kill"), M::message("cancel", tk, "badhost"),
+      M::message("renew", tk, ""), M::message("renew", tk, "discard"),
+      M::message("renew", tk, "kill"), M::message("renew", tk, "badhost")
+    )).flatten()
+  }
+
+  // Only Claim increments attempt or reads a badhost penalty. The two
+  // selections are independent, so test every worker against both cases.
+  action inactive = {
+    nondet j = M::JOBS.oneOf()
+    nondet phase = Set("scheduled", "signing", "finished", "done", "failed", "cancelled").oneOf()
+    nondet n = 0.to(M::MAX_ATTEMPTS).oneOf()
+    nondet banned = M::WORKERS.powerset().oneOf()
+    nondet redis = Bool.oneOf()
+    val bans = M::WORKERS.mapBy(w => {ticks: if (banned.contains(w)) M::BADHOST_TICKS else 0, replica: 0})
+    val r = M::emptyJob.row.with("status", phase).with("attempt", n)
+      .with("badhosts", bans).with("lastLease", 2)
+    val a = M::emptyJob.with("row", r).with("messages", deliveries(r))
+    M::state' = basis(j, a, redis)
+  }
+
+  // Full cancellation lattice, both commit destinations and the three
+  // countdown values. Acceptance, session mismatch and heartbeat affect
+  // which steps are enabled, not the token comparison or the write itself.
+  // The hand-over case is separate so that stale sessions are exercised.
+  action running = {
+    nondet j = M::JOBS.oneOf()
+    nondet w = M::WORKERS.oneOf()
+    nondet phase = Set("dispatched", "building").oneOf()
+    nondet cancel = Set("", "kill", "badhost", "discard").oneOf()
+    nondet ttl = 0.to(M::LEASE_TICKS).oneOf()
+    nondet redis = Bool.oneOf()
+    nondet sign = Bool.oneOf()
+    nondet kind = Set("receive", "accepted", "send", "resume").oneOf()
+    val r = M::emptyJob.row.with("status", phase).with("attempt", M::MAX_ATTEMPTS)
+      .with("lastLease", 2).with("worker", w).with("session", if (kind == "resume") 0 else 1)
+      .with("cancel", cancel).with("sign", sign).with("leaseTicks", ttl)
+    val a = M::emptyJob.with("row", r).with("accepted", kind != "receive")
+      .with("messages", if (kind == "receive" or kind == "accepted") deliveries(r) else Set())
+      .with("heartbeat", if (redis and kind == "accepted") M::HEARTBEAT_TICKS else 0)
+      .with("superseded", cancel == "discard")
+    M::state' = basis(j, a, redis)
+  }
+
+  // Exercise the unique-key exclusion itself, including when the other
+  // revision is reserved. In the other representatives omitting such a
+  // reservation only enables more actions.
+  action reserved = {
+    nondet j = M::JOBS.oneOf()
+    nondet k = M::JOBS.exclude(Set(j)).oneOf()
+    val old = M::emptyJob.with("superseded", true)
+      .with("row", M::emptyJob.row.with("status", "cancelled").with("cancel", "discard"))
+    val s = basis(j, old, true)
+    M::state' = s.with("jobs", s.jobs.set(k, M::emptyJob.with("replaces", j)))
+  }
+  action init = all { checked' = false, any { M::init, inactive, running, reserved } }
+  action step = all { not(checked), M::step, checked' = true }
+
+  invariant shape = all {
+    M::JOBS.filter(j => M::runnable(M::row(j))).size() <= 1,
+    M::JOBS.forall(j => all {
+      M::job(j).accepted implies M::active(M::row(j)),
+      (M::job(j).superseded and M::active(M::row(j))) implies M::row(j).cancel == "discard"
+    })
+  }
+  invariant safety = M::safety and shape
+  observation handover = checked and M::state.sequence == 3 and M::JOBS.exists(j =>
+    M::active(M::row(j)) and M::job(j).accepted)
+  observation discarded = checked and M::JOBS.exists(j => M::job(j).superseded and
+    M::row(j).status == "cancelled")
+}
