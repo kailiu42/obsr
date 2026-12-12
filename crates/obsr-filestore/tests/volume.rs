@@ -203,12 +203,62 @@ async fn path_validation_and_operations_do_not_follow_links() -> TestResult {
             Err(StoreError::UnexpectedEntry)
         ));
         assert!(matches!(
+            volume.object_mtimes(vec![target.clone()]).await,
+            Err(StoreError::UnexpectedEntry)
+        ));
+        assert!(matches!(
             replace(&volume, &target, b"inside").await,
             Err(StoreError::UnexpectedEntry)
         ));
     }
     assert_eq!(fs::read(outside.path().join("file"))?, b"outside");
     assert_staging_empty(&root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn object_mtimes_match_open_objects_in_input_order() -> TestResult {
+    let root = TempDir::new()?;
+    let volume = open(&root).await?;
+    let first = path("objects/a");
+    let second = path("objects/b");
+    let third = path("root");
+    for (object, mtime) in [
+        (&first, UNIX_EPOCH + Duration::from_millis(1_000_250)),
+        (&second, UNIX_EPOCH - Duration::from_millis(1_500)),
+        (&third, UNIX_EPOCH + Duration::from_secs(2_000)),
+    ] {
+        replace(&volume, object, b"object").await?;
+        File::open(root.path().join(object.as_str()))?.set_modified(mtime)?;
+    }
+
+    let paths = vec![second.clone(), first, third, second];
+    let mut expected = Vec::with_capacity(paths.len());
+    for object in &paths {
+        expected.push(volume.open_object(object).await?.mtime());
+    }
+    assert_eq!(volume.object_mtimes(paths).await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn object_mtimes_reject_missing_objects_and_directories() -> TestResult {
+    let root = TempDir::new()?;
+    let volume = open(&root).await?;
+    let object = path("objects/present");
+    replace(&volume, &object, b"object").await?;
+
+    assert!(matches!(
+        volume
+            .object_mtimes(vec![object, path("objects/missing")])
+            .await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        volume.object_mtimes(vec![path("objects")]).await,
+        Err(StoreError::UnexpectedEntry)
+    ));
+    assert!(volume.object_mtimes(Vec::new()).await?.is_empty());
     Ok(())
 }
 

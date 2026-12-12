@@ -12,6 +12,7 @@ use obsr_model::types::{FileName, PackageName, ProjectName, SrcMd5};
 use obsr_storage_client::server::auth::CallerAuthenticator;
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::{BlobInfo, ShardDescription, ShardEndpoint, ShardKind};
+use sqlx::PgConnection;
 
 const MAX_CACHED_TREES: usize = 64;
 const MAX_CACHED_TREE_ENTRIES: usize = 256;
@@ -102,12 +103,47 @@ impl SrcstoreState {
 
     pub(super) async fn check_project(&self, name: &ProjectName) -> Result<(), ApiError> {
         let mut conn = self.0.db.pool().acquire().await.map_err(database_error)?;
+        self.owned_project(&mut conn, name).await?;
+        Ok(())
+    }
+
+    async fn owned_project(
+        &self,
+        conn: &mut PgConnection,
+        name: &ProjectName,
+    ) -> Result<Project, ApiError> {
         let project = PgProjects
-            .get_by_name(&mut conn, name)
+            .get_by_name(conn, name)
             .await
             .map_err(database_error)?;
-        self.require_owner(project)?;
-        Ok(())
+        self.require_owner(project)
+    }
+
+    async fn live_package_id(
+        &self,
+        conn: &mut PgConnection,
+        project: &ProjectName,
+        package: &PackageName,
+    ) -> Result<i64, ApiError> {
+        let project = self.owned_project(conn, project).await?;
+        PgPackages
+            .get_by_name(conn, project.id, package)
+            .await
+            .map_err(database_error)?
+            .map(|package| package.id)
+            .ok_or_else(|| not_found("package_not_found", "source package not found"))
+    }
+
+    /// Reads the live package's tree in bytewise file-name order, without consulting the cache.
+    pub(super) async fn live_tree(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        srcmd5: &SrcMd5,
+    ) -> Result<Vec<TreeEntry>, ApiError> {
+        let mut conn = self.0.db.pool().acquire().await.map_err(database_error)?;
+        let package_id = self.live_package_id(&mut conn, project, package).await?;
+        read_tree(&mut conn, package_id, srcmd5).await
     }
 
     pub(super) async fn worker_blob(
@@ -118,31 +154,18 @@ impl SrcstoreState {
         name: &FileName,
     ) -> Result<BlobInfo, ApiError> {
         let mut conn = self.0.db.pool().acquire().await.map_err(database_error)?;
-        let project = PgProjects
-            .get_by_name(&mut conn, project)
-            .await
-            .map_err(database_error)?;
-        let project = self.require_owner(project)?;
-        let package = PgPackages
-            .get_by_name(&mut conn, project.id, package)
-            .await
-            .map_err(database_error)?
-            .ok_or_else(|| not_found("package_not_found", "source package not found"))?;
+        let package_id = self.live_package_id(&mut conn, project, package).await?;
         // Resolve the live package first: reusing a deleted name does not reuse its tree cache.
         if let Some(found) = self
             .0
             .trees
             .lock()
             .expect("source tree cache poisoned")
-            .find(package.id, &srcmd5, name)
+            .find(package_id, &srcmd5, name)
         {
             return found.ok_or_else(file_not_found);
         }
-        let entries = PgSources
-            .get_tree(&mut conn, package.id, &srcmd5)
-            .await
-            .map_err(database_error)?
-            .ok_or_else(|| not_found("tree_not_found", "source tree not found"))?;
+        let entries = read_tree(&mut conn, package_id, &srcmd5).await?;
         drop(conn);
         let blob = find_blob(&entries, name);
         if entries.len() <= MAX_CACHED_TREE_ENTRIES
@@ -156,7 +179,7 @@ impl SrcstoreState {
                 .trees
                 .lock()
                 .expect("source tree cache poisoned")
-                .insert(package.id, srcmd5, entries);
+                .insert(package_id, srcmd5, entries);
         }
         blob.ok_or_else(file_not_found)
     }
@@ -173,6 +196,18 @@ impl SrcstoreState {
         }
         Ok(project)
     }
+}
+
+async fn read_tree(
+    conn: &mut PgConnection,
+    package_id: i64,
+    srcmd5: &SrcMd5,
+) -> Result<Vec<TreeEntry>, ApiError> {
+    PgSources
+        .get_tree(conn, package_id, srcmd5)
+        .await
+        .map_err(database_error)?
+        .ok_or_else(|| not_found("tree_not_found", "source tree not found"))
 }
 
 impl FromRef<SrcstoreState> for CallerAuthenticator {

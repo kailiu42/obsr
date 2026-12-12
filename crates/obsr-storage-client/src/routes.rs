@@ -19,6 +19,8 @@ pub const SOURCE_READ_PATH: &str = "/v1/src/{project}/{package}/{md5}/{name}";
 pub const SOURCE_COMMIT_PATH: &str = "/v1/package/{project}/{package}/commit";
 /// Service-side source link expansion.
 pub const SOURCE_EXPAND_PATH: &str = "/v1/package/{project}/{package}/expand";
+/// Service-side modification times for the files in a source tree.
+pub const SOURCE_TREE_MTIMES_PATH: &str = "/v1/package/{project}/{package}/trees/{srcmd5}/mtimes";
 /// Capability-authenticated source input access.
 pub const WORKER_SOURCE_READ_PATH: &str = "/v1/worker/src/{project}/{package}/{srcmd5}/{name}";
 /// Worker-facing resumable upload of one result file.
@@ -155,6 +157,31 @@ pub fn source_expand_url(
             project.as_str(),
             package.as_str(),
             "expand",
+        ],
+    )
+}
+
+/// Appends the source tree modification times route to a service endpoint.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn source_tree_mtimes_url(
+    base: &Url,
+    project: &ProjectName,
+    package: &PackageName,
+    srcmd5: &SrcMd5,
+) -> Result<Url, RouteError> {
+    append(
+        base,
+        [
+            "v1",
+            "package",
+            project.as_str(),
+            package.as_str(),
+            "trees",
+            srcmd5.as_str(),
+            "mtimes",
         ],
     )
 }

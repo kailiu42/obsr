@@ -84,10 +84,21 @@ pub enum CommitResponse {
 }
 
 /// Modification time of a service-read source blob, in Unix seconds.
+///
+/// For an entire tree, use the [batch endpoint](crate::routes::SOURCE_TREE_MTIMES_PATH).
 pub const SOURCE_MTIME: &str = "x-obsr-source-mtime";
 
-/// Maximum JSON body size for a package commit or expansion request or success response.
+/// Maximum JSON body size for package requests and success responses.
 pub const MAX_PACKAGE_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+/// Modification times for the files in a source tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceTreeMtimes {
+    /// Unix seconds, one per file in the tree, in bytewise filename order.
+    ///
+    /// Tree markers are omitted, so the length equals the number of actual files.
+    pub mtimes: Vec<u64>,
+}
 
 /// The service that owns a registered shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

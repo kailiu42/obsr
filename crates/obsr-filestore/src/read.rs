@@ -5,13 +5,15 @@ use std::{
     time::SystemTime,
 };
 
+use rustix::fs::FileType;
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom, Take};
 use tokio_util::io::ReaderStream;
 
 use crate::{
     StoreError, Volume, VolumePath,
-    volume::{blocking, open_regular},
+    tree::stat_mtime,
+    volume::{blocking, entry_stat, open_regular},
 };
 
 /// A byte stream bounded to the selected interval of an open object.
@@ -46,6 +48,41 @@ impl Volume {
                 mtime: metadata.modified()?,
                 ino: metadata.ino(),
             })
+        })
+        .await
+    }
+
+    /// Returns modification times of regular objects in input order without opening the files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if an object is missing,
+    /// [`StoreError::UnexpectedEntry`] if a path names a non-regular object,
+    /// or an error if the path cannot be inspected within the volume.
+    pub async fn object_mtimes(
+        &self,
+        paths: Vec<VolumePath>,
+    ) -> Result<Vec<SystemTime>, StoreError> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let volume = self.clone();
+        blocking(move || {
+            let mut directory = None;
+            let mut mtimes = Vec::with_capacity(paths.len());
+            for path in &paths {
+                let (parent, name) = path.split_parent();
+                let dir = match directory {
+                    Some((previous, ref dir)) if previous == parent => dir,
+                    _ => &directory.insert((parent, volume.open_directory(parent)?)).1,
+                };
+                let stat = entry_stat(dir, name, volume.0.device)?;
+                if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                    return Err(StoreError::UnexpectedEntry);
+                }
+                mtimes.push(stat_mtime(&stat)?);
+            }
+            Ok(mtimes)
         })
         .await
     }

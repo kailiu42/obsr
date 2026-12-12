@@ -2,7 +2,7 @@ use std::io;
 use std::sync::LazyLock;
 
 use bytes::Bytes;
-use futures_util::{StreamExt as _, TryStreamExt as _, stream};
+use futures_util::{TryStreamExt as _, stream};
 use md5::{Digest as _, Md5 as Md5Hasher};
 use obsr_db::pool::Db;
 use obsr_db::source::meta_revisions::{
@@ -20,7 +20,7 @@ use obsr_model::xml::revision::Revision;
 use obsr_model::xml::{self, Directory, Link, RevisionList};
 use obsr_source::manifest::{EMPTY_SRCMD5, tree_digest};
 use obsr_storage_client::StorageClient;
-use obsr_storage_client::v1::{ContentRange as WireContentRange, ExpandRequest, SOURCE_MTIME};
+use obsr_storage_client::v1::{ContentRange as WireContentRange, ExpandRequest};
 use reqwest::{Response, StatusCode, header};
 use sqlx::PgConnection;
 use tokio::sync::Semaphore;
@@ -32,7 +32,6 @@ const PROJECT_PACKAGE: &str = "_project";
 // This read only supplies linkinfo. Use the same input bound as srcstore's
 // expansion engine and bound concurrently buffered XML even for broken links.
 const MAX_LINK_BYTES: u64 = 64 * 1024 * 1024;
-const CONCURRENT_STATS: usize = 16;
 static LINK_READS: LazyLock<Semaphore> = LazyLock::new(|| {
     Semaphore::new(std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
 });
@@ -54,35 +53,42 @@ impl Tree {
         package: &PackageName,
         linkinfo: Option<LinkInfo>,
     ) -> Result<Directory, SourceServiceError> {
-        let stats = self.files.into_iter().filter_map(|entry| match entry {
+        // Both sides read the same immutable tree in bytewise name order.
+        let file_count = self
+            .files
+            .iter()
+            .filter(|entry| matches!(entry, TreeEntry::File { .. }))
+            .count();
+        let mtimes = if file_count == 0 {
+            Vec::new()
+        } else {
+            storage
+                .source_tree_mtimes(project, package, &self.digest)
+                .await?
+                .mtimes
+        };
+        if mtimes.len() != file_count {
+            return Err(SourceServiceError::internal(
+                "source storage returned the wrong number of file mtimes",
+            ));
+        }
+        let files = self.files.into_iter().filter_map(|entry| match entry {
             TreeEntry::File {
                 name, md5, size, ..
-            } => Some(async move {
-                let headers = storage
-                    .head_source_blob(project, package, &md5, &name)
-                    .await?;
-                let mtime = headers
-                    .headers()
-                    .get(SOURCE_MTIME)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.parse().ok())
-                    .ok_or_else(|| {
-                        SourceServiceError::internal("source storage did not supply a valid mtime")
-                    })?;
-                Ok::<_, SourceServiceError>(DirectoryItem::Entry(DirectoryEntry {
-                    name: Some(name.into()),
-                    md5: Some(md5),
-                    size: Some(size),
-                    mtime: Some(mtime),
-                    ..DirectoryEntry::default()
-                }))
-            }),
+            } => Some((name, md5, size)),
             _ => None,
         });
-        let items = stream::iter(linkinfo.map(|info| Ok(DirectoryItem::LinkInfo(info))))
-            .chain(stream::iter(stats).buffered(CONCURRENT_STATS))
-            .try_collect()
-            .await?;
+        let mut items = Vec::with_capacity(file_count + usize::from(linkinfo.is_some()));
+        items.extend(linkinfo.map(DirectoryItem::LinkInfo));
+        for ((name, md5, size), mtime) in files.zip(mtimes) {
+            items.push(DirectoryItem::Entry(DirectoryEntry {
+                name: Some(name.into()),
+                md5: Some(md5),
+                size: Some(size),
+                mtime: Some(mtime),
+                ..DirectoryEntry::default()
+            }));
+        }
         Ok(Directory {
             name: Some(package.to_string()),
             srcmd5: Some(if self.upload {

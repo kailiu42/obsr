@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::TryStream;
 use obsr_model::types::{
-    Attempt, FileName, JobId, Md5, MultibuildName, PackageName, ProjectName, Prpa, Sha256,
+    Attempt, FileName, JobId, Md5, MultibuildName, PackageName, ProjectName, Prpa, Sha256, SrcMd5,
 };
 use obsr_proto::dataplane::REPR_DIGEST;
 use reqwest::header;
@@ -20,7 +20,7 @@ use crate::routes::{self, RouteError};
 use crate::v1::{
     ByteRange, CommitRequest, CommitResponse, ContentRange, ErrorBody, ExpandRequest,
     ExpandResponse, LogSelect, MAX_PACKAGE_JSON_BYTES, PackageCommitRequest, PackageCommitResponse,
-    repr_digest_header,
+    SourceTreeMtimes, repr_digest_header,
 };
 use crate::{
     BlobInfo, RoutingError, ServiceToken, ServiceTokenError, ShardDescription, ShardEndpoint,
@@ -283,6 +283,33 @@ impl StorageClient {
             .send()
             .await?;
         let response = self.check_misdirected(Some(project), response).await?;
+        let response = expect_status(response, &[StatusCode::OK]).await?;
+        decode_json(response, MAX_PACKAGE_JSON_BYTES).await
+    }
+
+    /// Reads the modification times of all files in a source tree from its assigned shard.
+    ///
+    /// Connection establishment can be retried once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] for routing, transport, unexpected status, invalid JSON,
+    /// or a success response that exceeds the 4 MiB package limit.
+    pub async fn source_tree_mtimes(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        srcmd5: &SrcMd5,
+    ) -> Result<SourceTreeMtimes, ClientError> {
+        let (_, response) = self
+            .send_read(
+                ReadTarget::Project(project, ShardKind::Source),
+                Method::GET,
+                |base| routes::source_tree_mtimes_url(base, project, package, srcmd5),
+                None,
+                None,
+            )
+            .await?;
         let response = expect_status(response, &[StatusCode::OK]).await?;
         decode_json(response, MAX_PACKAGE_JSON_BYTES).await
     }
