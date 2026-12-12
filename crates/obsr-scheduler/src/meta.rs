@@ -20,6 +20,7 @@ use obsr_storage_client::{StorageClient, v1::BuildMetaKind};
 use sqlx::PgPool;
 use time::OffsetDateTime;
 
+use crate::conflict::{CheckConflict, ConflictCause};
 use crate::core::rebuild::{ChangeKind, MetaComparison, PackageChange, retry_due};
 
 // Large, immutable metadata objects may be shared across all packages of an architecture.
@@ -288,14 +289,13 @@ impl Metadata {
             let mut diffs = Vec::with_capacity(changed.len().min(DIFF_BATCH_SIZE));
             for (package, check) in changed.by_ref().take(DIFF_BATCH_SIZE) {
                 let summary = &batch.summaries[&package];
-                let previous = latest.remove(&package).with_context(|| {
-                    format!("build metadata for {package} was removed during check")
-                })?;
-                ensure!(
-                    previous.updated_at == summary.updated_at
-                        && previous.metadata.meta_md5 == summary.meta_md5,
-                    "build metadata for {package} changed during check"
-                );
+                let previous = latest
+                    .remove(&package)
+                    .filter(|row| {
+                        row.updated_at == summary.updated_at
+                            && row.metadata.meta_md5 == summary.meta_md5
+                    })
+                    .ok_or_else(|| CheckConflict::new(ConflictCause::Meta))?;
                 let previous = self
                     .read_text(
                         &prpa,

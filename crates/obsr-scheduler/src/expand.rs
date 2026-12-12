@@ -12,7 +12,7 @@ use obsr_buildrecipe::{
     prjconf::BuildConfig,
 };
 use obsr_model::{
-    types::{FlagKind, FlagState, LinkedBuildMode, MultibuildName},
+    types::{FileName, FlagKind, FlagState, LinkedBuildMode, MultibuildName},
     xml::BuildInfo,
 };
 use obsr_solv::{
@@ -23,6 +23,7 @@ use obsr_solv::{
 
 use crate::{
     buildinfo::{BinaryInputs, InstallLists, JobInfo},
+    conflict::{CheckConflict, ConflictCause},
     core::{LinkOrigin, flags},
     sources::{Prepared, PreparedRecipe},
 };
@@ -30,7 +31,7 @@ use crate::{
 /// Dependency order and per-package build inputs for a single scheduler target.
 #[derive(Debug)]
 pub struct Expanded {
-    local_binaries: BTreeMap<obsr_model::types::FileName, (i64, String)>,
+    local_binaries: BTreeMap<FileName, (i64, String)>,
     /// Package names with known dependencies before their consumers.
     pub order: Vec<MultibuildName>,
     /// Individual loops cut to compute dependency-first order.
@@ -57,24 +58,26 @@ impl Expanded {
         &mut self,
         conn: &mut sqlx::PgConnection,
         target: &obsr_db::build::Target,
-    ) -> Result<()> {
-        use obsr_db::build::{
-            BuildError,
-            binaries::{BinaryRepository, PgBinaries},
-        };
+        in_flight: impl Fn(&MultibuildName) -> bool,
+    ) -> Result<BTreeSet<FileName>> {
+        use obsr_db::build::binaries::{BinaryRepository, PgBinaries};
+        let mut replaced = BTreeSet::new();
         if self.local_binaries.is_empty() {
-            return Ok(());
+            return Ok(replaced);
         }
         let names: Vec<_> = self.local_binaries.keys().cloned().collect();
         let full = PgBinaries.resolve_full(conn, target, &names).await?;
         if full.len() != names.len() {
-            return Err(BuildError::Conflict.into());
+            return Err(CheckConflict::new(ConflictCause::Producers).into());
         }
         let mut producers = HashMap::new();
         for entry in full {
             let (id, binary) = &self.local_binaries[&entry.name];
             if entry.binary.id != *id {
-                return Err(BuildError::Conflict.into());
+                if !in_flight(&entry.binary.package) {
+                    return Err(CheckConflict::new(ConflictCause::Producers).into());
+                }
+                replaced.insert(entry.name);
             }
             producers.insert(binary.as_str(), entry.binary.package);
         }
@@ -85,7 +88,12 @@ impl Expanded {
                 }
             }
         }
-        Ok(())
+        Ok(replaced)
+    }
+
+    /// Buildinfo contains RPM names, not the filenames used to look up :full.
+    pub(crate) fn binary_name(&self, filename: &FileName) -> &str {
+        &self.local_binaries[filename].1
     }
 }
 

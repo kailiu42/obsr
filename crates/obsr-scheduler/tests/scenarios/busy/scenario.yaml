@@ -1,0 +1,20 @@
+projects:
+  Busy:
+    config: |
+      Type: spec
+    block: all
+    rebuild: local
+    packages:
+      consumer: {}
+      provider-a: {}
+      provider-b: {}
+      provider-c: {}
+      provider-d: {}
+      provider-e: {}
+      work: {}
+    binaries:
+      provider-a-lib: { source: provider-a }
+      provider-b-lib: { source: provider-b }
+      provider-c-lib: { source: provider-c }
+      provider-d-lib: { source: provider-d }
+      provider-e-lib: { source: provider-e }

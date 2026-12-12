@@ -1,0 +1,10 @@
+finished:
+  state: finished
+  packages:
+    consumer: &succeeded { code: succeeded }
+    provider-a: *succeeded
+    provider-b: *succeeded
+    provider-c: *succeeded
+    provider-d: *succeeded
+    provider-e: *succeeded
+    work: *succeeded

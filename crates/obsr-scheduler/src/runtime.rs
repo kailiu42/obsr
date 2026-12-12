@@ -1,6 +1,7 @@
 //! The leader-owned scheduling loop for a single architecture.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ use tokio::time::{self, Instant, Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::checker::Checker;
+use crate::conflict::{ConflictCause, ConflictStreaks, conflict_cause};
 use crate::core::lookat::{Lookat, Priority};
 use crate::leader::{Election, Exit, build_error};
 use crate::state::ArchState;
@@ -96,6 +98,7 @@ impl Scheduler {
         let mut queue = Lookat::default();
         enqueue_sweep(&state, &mut queue);
         let gauges = QueueGauges::new();
+        let mut conflicts = ConflictStreaks::new();
         let origin = Instant::now();
         let mut poll = interval(POLL_INTERVAL);
         let mut rescore = interval(SCORE_INTERVAL);
@@ -119,6 +122,7 @@ impl Scheduler {
                 _ = sweep.tick() => {
                     let mut conn = pool.acquire().await?;
                     state.reload(&mut conn, &self.arch).await.context("reload scheduling targets")?;
+                    conflicts.retain(|id| state.targets.contains_key(&id));
                     checker.invalidate_links();
                     enqueue_sweep(&state, &mut queue);
                     checks_pending = true;
@@ -140,6 +144,7 @@ impl Scheduler {
                 },
                 () = async {}, if events_pending => {
                     events_pending = events::process_batch(&consumer, epoch, &mut state, &mut queue, &checker).await?;
+                    conflicts.retain(|id| state.targets.contains_key(&id));
                     checks_pending = true;
                 }
                 () = async {}, if exhausted_pending => {
@@ -158,8 +163,17 @@ impl Scheduler {
                     let started = Instant::now();
                     let result = checker.check(epoch, id, &state.targets, &state.states).await;
                     metrics::histogram!("obsr_scheduler_check_seconds").record(started.elapsed());
+                    let (project, repository, arch) =
+                        (&target.project, &target.repository, &target.target.arch);
                     match result {
                         Ok(checked) => {
+                            complete_check(
+                                &mut queue,
+                                &mut conflicts,
+                                id,
+                                format_args!("{project}/{repository}/{arch}"),
+                                &checked.stale,
+                            );
                             if notready(state.states.get(&id)) != notready(Some(&checked.state)) {
                                 for dependent in state.path_dependents(id) {
                                     queue.push(dependent, Priority::Next);
@@ -172,27 +186,70 @@ impl Scheduler {
                             }
                         }
                         Err(error) => {
-                            let retry = match build_error(&error) {
-                                Some(BuildError::Fenced) => return Err(error),
-                                Some(BuildError::Conflict) => POLL_INTERVAL,
-                                _ => {
-                                    tracing::warn!(repository_id = id, error = %error, "prpa check failed");
-                                    CHECK_RETRY
-                                }
+                            let Some(retry) = CheckRetry::for_error(&error) else {
+                                return Err(error);
                             };
+                            match retry {
+                                CheckRetry::Conflict(cause) => conflicts.retried(
+                                    id,
+                                    format_args!("{project}/{repository}/{arch}"),
+                                    cause,
+                                ),
+                                CheckRetry::Failed => {
+                                    conflicts.clear(id);
+                                    tracing::warn!(repository_id = id, error = %error, "prpa check failed");
+                                }
+                            }
                             let mut tx = pool.begin().await?;
                             PgPrpaState.mark_dirty(&mut tx, epoch, std::slice::from_ref(&target.target)).await?;
                             tx.commit().await?;
                             if let Some(previous) = state.states.get_mut(&id) {
                                 previous.dirty = true;
                             }
-                            queue.push(id, Priority::Med);
-                            queue.delay(id, origin.elapsed().as_secs() + retry.as_secs());
+                            retry.enqueue(&mut queue, id, origin.elapsed().as_secs());
                         }
                     }
                 }
             }
         }
+    }
+}
+
+fn complete_check(
+    queue: &mut Lookat,
+    conflicts: &mut ConflictStreaks,
+    id: i64,
+    prpa: fmt::Arguments<'_>,
+    stale: &BTreeSet<ConflictCause>,
+) {
+    conflicts.committed(id, prpa, stale);
+    if !stale.is_empty() {
+        queue.push(id, Priority::Med);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CheckRetry {
+    Conflict(ConflictCause),
+    Failed,
+}
+
+impl CheckRetry {
+    fn for_error(error: &anyhow::Error) -> Option<Self> {
+        if matches!(build_error(error), Some(BuildError::Fenced)) {
+            return None;
+        }
+        Some(conflict_cause(error).map_or(Self::Failed, Self::Conflict))
+    }
+
+    fn enqueue(self, queue: &mut Lookat, id: i64, now: u64) {
+        queue.push(id, Priority::Med);
+        let delay = match self {
+            Self::Conflict(ConflictCause::Wipe) => return,
+            Self::Conflict(_) => POLL_INTERVAL,
+            Self::Failed => CHECK_RETRY,
+        };
+        queue.delay(id, now + delay.as_secs());
     }
 }
 
@@ -475,6 +532,9 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use obsr_db::build::BuildError;
     use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, PgBuildJobs};
     use obsr_db::build::meta::meta_md5;
     use obsr_db::build::prpa_state::{PgPrpaState, PrpaStateRepository};
@@ -482,8 +542,62 @@ mod tests {
     use obsr_model::types::{MultibuildName, PackageCode};
     use serde_json::json;
 
+    use crate::conflict::{CheckConflict, ConflictCause, ConflictStreaks};
+
     use super::fixtures::{Fixture, META, SRCMD5};
-    use super::{ArchState, Lookat, empty_dirty_state, settle_exhausted};
+    use super::{
+        ArchState, CheckRetry, Lookat, Priority, complete_check, empty_dirty_state,
+        settle_exhausted,
+    };
+
+    #[test]
+    fn wipe_retries_immediately_while_conflicts_and_failures_wait() {
+        let mut queue = Lookat::default();
+        let now = 17;
+        for (id, error) in [
+            (1, CheckConflict::new(ConflictCause::Jobs).into()),
+            (2, CheckConflict::new(ConflictCause::Wipe).into()),
+            (3, anyhow::anyhow!("storage unavailable")),
+        ] {
+            CheckRetry::for_error(&error)
+                .expect("check failure should be retried")
+                .enqueue(&mut queue, id, now);
+        }
+        assert_eq!(queue.len(Priority::Med), 3);
+        assert_eq!(queue.pop(now), Some(2));
+        assert_eq!(queue.pop(now + 1), None);
+        assert_eq!(queue.pop(now + 2), Some(1));
+        assert_eq!(queue.pop(now + 14), None);
+        assert_eq!(queue.pop(now + 15), Some(3));
+        assert!(CheckRetry::for_error(&BuildError::Fenced.into()).is_none());
+    }
+
+    #[test]
+    fn degraded_commit_requeues_immediately_and_coalesces_with_import_event() {
+        let mut queue = Lookat::default();
+        let mut conflicts = ConflictStreaks::new();
+        let id = 1;
+        complete_check(
+            &mut queue,
+            &mut conflicts,
+            id,
+            format_args!("Project/standard/x86_64"),
+            &BTreeSet::from([ConflictCause::Generation]),
+        );
+        assert_eq!(queue.len(Priority::Med), 1);
+        queue.push(id, Priority::Med);
+        assert_eq!(queue.pop(0), Some(id));
+        assert_eq!(queue.pop(0), None);
+
+        complete_check(
+            &mut queue,
+            &mut conflicts,
+            id,
+            format_args!("Project/standard/x86_64"),
+            &BTreeSet::new(),
+        );
+        assert_eq!(queue.pop(0), None);
+    }
 
     #[tokio::test]
     async fn settling_the_attempt_persists_the_source_and_meta_guard_for_recovery() {

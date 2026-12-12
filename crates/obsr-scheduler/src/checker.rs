@@ -1,6 +1,7 @@
 //! Orchestrate one dependency-ordered target check. The write transaction
 //! starts only after source, repository, and metadata reads are complete.
 use crate::{
+    conflict::{CheckConflict, ConflictCause},
     core::{
         CheckResult, Decision, Dependency, PackageInput, PrpaInput, Recipe, check::checkpkgs,
         repo_state::should_publish,
@@ -28,10 +29,10 @@ use obsr_db::{
 use obsr_model::{
     events::{EventPayload, RepoFinishedV1},
     types::{
-        BlockMode, LinkedBuildMode, MultibuildName, PackageCode, PackageName, ProjectName,
+        BlockMode, LinkedBuildMode, MultibuildName, PackageCode, PackageName, ProjectName, Prpa,
         RebuildMode, RepoStateCode,
     },
-    xml::BuildInfo,
+    xml::{BuildInfo, buildinfo::BuildDependency},
 };
 use obsr_storage_client::StorageClient;
 use serde_json::{Value, json};
@@ -47,6 +48,8 @@ type Jobs<'a> = BTreeMap<&'a MultibuildName, &'a TargetJob>;
 type Comparisons = BTreeMap<MultibuildName, Compared>;
 
 pub struct Checked {
+    /// Inputs that changed while solving. Recheck before publishing.
+    pub stale: BTreeSet<ConflictCause>,
     pub state: PrpaStateUpdate,
     pub links: Vec<(ProjectName, PackageName)>,
     pub link_projects: Vec<ProjectName>,
@@ -85,6 +88,30 @@ fn search_path(id: i64, targets: &Targets) -> Result<Vec<SchedulingTarget>> {
 
 fn build_info<'a>(expanded: &'a Expanded, name: &MultibuildName) -> Option<&'a BuildInfo> {
     expanded.packages.get(name)?.as_ref().ok()
+}
+
+fn invalid_input(
+    local: &Prpa,
+    dep: &BuildDependency,
+    obsolete: &[MultibuildName],
+    replaced: &BTreeSet<&str>,
+) -> Option<ConflictCause> {
+    if dep.project.as_ref() != Some(local.project())
+        || dep.repository.as_ref() != Some(local.repository())
+    {
+        return None;
+    }
+    if dep
+        .package
+        .as_ref()
+        .is_some_and(|p| obsolete.binary_search(p).is_ok())
+    {
+        return Some(ConflictCause::Wipe);
+    }
+    dep.name
+        .as_deref()
+        .is_some_and(|name| replaced.contains(name))
+        .then_some(ConflictCause::Producers)
 }
 
 fn dependencies<'a>(
@@ -339,6 +366,7 @@ impl Checker {
             .await?;
         tx.commit().await?;
         Ok(Checked {
+            stale: BTreeSet::new(),
             state,
             links: vec![],
             link_projects: vec![],
@@ -364,6 +392,14 @@ impl Checker {
             Ok(path) => path,
             Err(e) => return self.broken(epoch, target, old, e.to_string()).await,
         };
+        // Read jobs before solv: an import atomically changes :full, retires
+        // the job and emits BuildFinished. A later import therefore leaves its
+        // producer in this check's blocking set. Only the fenced leader creates
+        // jobs; it processes import and external wipe events between checks.
+        let jobs = {
+            let mut conn = self.pool.acquire().await?;
+            list_target_jobs(&mut conn, &target.target).await?
+        };
         let prepared = match self.sources.prepare(&self.pool, target, &path).await {
             Ok(v) => v,
             Err(e) if e.is::<SetupError>() => {
@@ -381,39 +417,66 @@ impl Checker {
             Err(e) => return self.broken(epoch, target, old, e.to_string()).await,
         };
         let mut conn = self.pool.acquire().await?;
-        expanded
-            .resolve_producers(&mut conn, &target.target)
+        let by_package: Jobs<'_> = jobs.iter().map(|job| (&job.package_name, job)).collect();
+        let replaced = expanded
+            .resolve_producers(&mut conn, &target.target, |name| {
+                by_package.contains_key(name)
+            })
             .await?;
         let now = crate::clock(&mut conn).await?;
-        let jobs = list_target_jobs(&mut conn, &target.target).await?;
         drop(conn);
+        let mut stale = BTreeSet::new();
+        if !replaced.is_empty() {
+            stale.insert(ConflictCause::Producers);
+        }
         let evaluation = Evaluation {
             target,
             prepared: &prepared,
             expanded: &expanded,
             previous,
-            jobs: jobs.iter().map(|job| (&job.package_name, job)).collect(),
+            jobs: by_package,
             deps: dependencies(&expanded, &path, states),
         };
         let (result, compared) = evaluation.decide(self, now).await?;
-        let mut obsolete = BTreeSet::new();
+        // Packstatus is ordered, so the wipe list is also binary-searchable.
+        let mut obsolete = Vec::new();
         if let Some(old) = old {
             for (name, status) in &old.packstatus.packages {
                 if !prepared.packages.contains_key(name)
                     || (status.code != PackageCode::Excluded
                         && matches!(result.decisions.get(name),Some(Decision::Status(s)) if s.code==PackageCode::Excluded))
                 {
-                    obsolete.insert(name.clone());
+                    obsolete.push(name.clone());
                 }
             }
         }
         if !obsolete.is_empty() {
             let mut guard = self.pool.begin().await?;
             epoch.fence(&mut guard).await?;
-            self.storage
-                .wipe(&prepared.target, &obsolete.into_iter().collect::<Vec<_>>())
-                .await?;
+            let wiped = self.storage.wipe(&prepared.target, &obsolete).await?;
             guard.commit().await?;
+            if wiped.generation != prepared.solv[0].generation {
+                stale.insert(ConflictCause::Generation);
+            }
+        }
+        // Include install-only dependencies: even a non-blocking consumer
+        // cannot fetch a binary we already know has disappeared.
+        if !obsolete.is_empty() || !replaced.is_empty() {
+            let names = replaced
+                .iter()
+                .map(|file| expanded.binary_name(file))
+                .collect();
+            for (name, decision) in &result.decisions {
+                if matches!(decision, Decision::Build(_))
+                    && let Some(info) = build_info(&expanded, name)
+                    && let Some(cause) = info
+                        .build_dependencies
+                        .iter()
+                        .find_map(|dep| invalid_input(&prepared.target, dep, &obsolete, &names))
+                {
+                    return Err(CheckConflict::new(cause).into());
+                }
+            }
         }
         let mut tx = self.pool.begin().await?;
         epoch.fence(&mut tx).await?;
@@ -430,7 +493,7 @@ impl Checker {
                 .find(|old| old.job.id == job.job.id)
                 .is_some_and(|old| old.srcmd5 == job.srcmd5 && old.cancel_mode == job.cancel_mode)
         }) {
-            return Err(BuildError::Conflict.into());
+            return Err(CheckConflict::new(ConflictCause::Jobs).into());
         }
         let sign = if result
             .decisions
@@ -481,7 +544,7 @@ impl Checker {
                     PgBuildJobs
                         .cancel_package(&mut tx, epoch, &target.target, name, CancelMode::Discard)
                         .await?
-                        .ok_or(BuildError::Conflict)?
+                        .ok_or_else(|| CheckConflict::new(ConflictCause::Jobs))?
                         .outcome
                 }
             };
@@ -539,23 +602,29 @@ impl Checker {
             };
             statuses.insert(name, status);
         }
-        // A concurrent import can change :full before the first jobs read.
-        // Validate the snapshots actually solved, including path repositories,
-        // before committing jobs, cancellations, or a completion notification.
+        // Preserve progress but never announce completion on stale inputs.
         for (repo, snapshot) in path.iter().zip(&prepared.solv) {
             let current = PgBinaries.full_generation(&mut tx, &repo.target).await?;
             if u64::try_from(current)? != snapshot.generation {
-                return Err(BuildError::Conflict.into());
+                stale.insert(if repo.target.repository_id == id {
+                    ConflictCause::Generation
+                } else {
+                    ConflictCause::PathGeneration
+                });
             }
         }
         let generation = i64::try_from(prepared.solv[0].generation)?;
         let mut published = previous["published_generation"].as_i64();
-        let publish = should_publish(
-            old.map(|s| &s.state),
+        // A path-only change can defer a transition to Finished without
+        // advancing our own generation. Remember that edge across retries.
+        let pending = previous["publication_pending"] == true;
+        let due = should_publish(
+            old.filter(|_| !pending).map(|s| &s.state),
             &result.state,
             Some(generation),
             published,
         );
+        let publish = due && stale.is_empty();
         if publish {
             published = Some(generation);
         }
@@ -563,10 +632,10 @@ impl Checker {
             .iter()
             .filter_map(|(name, c)| c.quick.as_ref().map(|q| (name, q)))
             .collect();
-        let state = PrpaStateUpdate {
+        let mut state = PrpaStateUpdate {
             state: result.state,
             details: None,
-            dirty: false,
+            dirty: !stale.is_empty(),
             packstatus: PackStatusSnapshot {
                 format: 1,
                 packages: statuses,
@@ -575,6 +644,12 @@ impl Checker {
                 json!({"notready":result.notready,"quick":quick,"published_generation":published,"reserved":reserved,"jobs":digests,"exhausted":exhausted,"packagechange":changes}),
             ),
         };
+        if due
+            && !publish
+            && let Some(lastcheck) = &mut state.lastcheck
+        {
+            lastcheck["publication_pending"] = Value::Bool(true);
+        }
         PgPrpaState
             .store_if_changed(&mut tx, epoch, &target.target, &state)
             .await?;
@@ -596,10 +671,38 @@ impl Checker {
             metrics::counter!("obsr_scheduler_jobs_created_total","reason"=>reason).increment(1);
         }
         Ok(Checked {
+            stale,
             state,
             links: prepared.links,
             link_projects: prepared.link_projects,
             created,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_local_inputs_are_invalidated_by_wipes_and_replacements() {
+        let local: Prpa = "Build/standard/x86_64".parse().expect("local target");
+        let mut dep = BuildDependency::default();
+        dep.project = Some(local.project().clone());
+        dep.repository = Some(local.repository().clone());
+        dep.package = Some("provider".parse().expect("producer"));
+        dep.name = Some("libprovider".into());
+        let obsolete = ["provider".parse().expect("obsolete producer")];
+        let replaced = BTreeSet::from(["libprovider"]);
+        assert_eq!(
+            invalid_input(&local, &dep, &obsolete, &replaced),
+            Some(ConflictCause::Wipe)
+        );
+        assert_eq!(
+            invalid_input(&local, &dep, &[], &replaced),
+            Some(ConflictCause::Producers)
+        );
+        dep.repository = Some("remote".parse().expect("remote repo"));
+        assert_eq!(invalid_input(&local, &dep, &obsolete, &replaced), None);
     }
 }

@@ -3465,6 +3465,7 @@ dependencies = [
  "futures-util",
  "md-5",
  "metrics",
+ "metrics-exporter-prometheus",
  "moka",
  "obsr-buildrecipe",
  "obsr-db",
