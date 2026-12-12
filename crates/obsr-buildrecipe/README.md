@@ -6,8 +6,8 @@ or a resolver process. The compatibility reference is obs-build 20261204.
 
 Debian `.dsc` and `debian/control`, Arch `PKGBUILD`, and Alpine `APKBUILD`
 metadata is read by `recipe::deb`, `recipe::arch`, and `recipe::apk` without
-executing any recipe code. `RecipeParser` supports Debian (`Dsc`) and Alpine
-(`Apk`). Arch stays disabled pending full PKGBUILD and version comparisons.
+executing any recipe code. `RecipeParser` supports Debian (`Dsc`), Arch
+(`Arch`), and Alpine (`Apk`).
 
 Use `recipe::RecipeParser` for production dispatch. RPM spec dispatch stays
 disabled until the Factory and Rawhide corpus comparison clears the compatibility

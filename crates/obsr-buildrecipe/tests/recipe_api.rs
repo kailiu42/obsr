@@ -40,10 +40,20 @@ fn resource_limit_usage(
 }
 
 #[test]
-fn production_dispatch_matches_debian_and_alpine_parsers() {
+fn production_dispatch_matches_module_parsers() {
     let config = read_config(b"x86_64", b"");
     let ctx = RecipeContext::default();
-    let cases: [(RecipeType, Parse, &[u8]); 3] = [
+    let cases: [(RecipeType, Parse, &[u8]); 5] = [
+        (
+            RecipeType::Arch,
+            arch::parse,
+            include_bytes!("golden/recipe/pkgbuild-basic/PKGBUILD"),
+        ),
+        (
+            RecipeType::Arch,
+            arch::parse,
+            include_bytes!("golden/recipe/pkgbuild-split/PKGBUILD"),
+        ),
         (
             RecipeType::Dsc,
             deb::parse,
@@ -71,7 +81,7 @@ fn production_dispatch_matches_debian_and_alpine_parsers() {
 #[test]
 fn unverified_types_remain_unsupported() {
     let config = read_config(b"x86_64", b"");
-    for ty in [RecipeType::Arch, RecipeType::Spec, RecipeType::Kiwi] {
+    for ty in [RecipeType::Spec, RecipeType::Kiwi] {
         assert!(!ty.is_enabled(), "{ty:?}");
         assert!(
             matches!(

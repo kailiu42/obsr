@@ -89,14 +89,16 @@ return `RecipeUsage` even on errors. Input size applies to all three formats;
 Arch and Alpine also track expansion bytes. Alpine tracks peak nesting,
 line visits (262,144 per parse) and glob compilations (512 per parse).
 
-Production dispatch enables Debian and Alpine. The pinned trixie and aports
-corpora in `corpus/recipes.toml` yielded these per-parse peaks (excluding
-synthetic limit cases). Arch still requires full recipe and version parity.
+Production dispatch enables Debian, Arch, and Alpine. The pinned trixie,
+Arch packaging state, and aports corpora in `corpus/recipes.toml` yielded
+these per-parse peaks (excluding synthetic limit cases).
 
 | Budget | Peak | Limit | Headroom |
 | --- | ---: | ---: | ---: |
 | `.dsc` input bytes | 219407 | 4194304 | 19.1× |
 | `debian/control` input bytes | 561952 | 4194304 | 7.46× |
+| PKGBUILD input bytes | 60650 | 4194304 | 69.2× |
+| PKGBUILD expansion bytes | 57832 | 33554432 | 580.2× |
 | APKBUILD input bytes | 38501 | 4194304 | 108.9× |
 | APKBUILD expansion bytes | 747954 | 33554432 | 44.9× |
 | APKBUILD nesting | 2 | 64 | 32× |
