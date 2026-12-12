@@ -17,15 +17,15 @@ scheduler:
   enabled: true
   arches: [x86_64]
 
-signer:
-  enabled: false
+# The kind profile provisions the signer's KEK and bootstraps its global key.
 publisher:
-  enabled: false
+  enabled: true
 
 repostore:
   serviceAuth:
     allowedServiceAccounts:
       - system:serviceaccount:obsr:obsr-api
+      - system:serviceaccount:obsr:obsr-storage-smoke
 
 networkPolicy:
   allow:
