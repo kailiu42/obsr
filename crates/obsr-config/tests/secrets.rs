@@ -307,7 +307,16 @@ fn signer_secret_aliases_work_under_the_tagged_backend() {
     let dir = tempdir().expect("temporary secret directory");
     let missing = dir.path().join("not-mounted");
     let yaml = format!(
-        "{DATABASE}signer:\n  listen: '127.0.0.1:9443'\n  key_backend:\n    type: envelope\n    kek_file: '{}'\n  max_concurrency: 4\n  key_cache_ttl: 5m\n",
+        "{DATABASE}signer:
+  listen: '127.0.0.1:9443'
+  key_backend:
+    type: envelope
+    kek_file: '{}'
+  max_concurrency: 4
+  key_cache_ttl: 5m
+  service_auth:
+    allowed_service_accounts: [system:serviceaccount:obsr:obsr-repostore]
+",
         missing.display()
     );
     let opts = options(

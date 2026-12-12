@@ -7,6 +7,7 @@ use url::Url;
 use super::{Duration, names, validate_base_url};
 use crate::ValidationIssues;
 
+pub(crate) const STORAGE_AUDIENCE: &str = "obsr-storage";
 const MAX_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// Kubernetes identity verification settings for internal service requests.
@@ -31,27 +32,51 @@ pub struct ServiceAuthConfig {
 
 impl ServiceAuthConfig {
     pub(crate) fn validate(&self, base: &str, issues: &mut ValidationIssues) {
-        if self.audience.is_empty() {
-            issues.add(format!("{base}.audience"), "must not be empty");
-        }
-        if self.allowed_service_accounts.is_empty() {
+        validate_service_auth(
+            base,
+            &self.audience,
+            &self.allowed_service_accounts,
+            &self.token_review,
+            self.cache_ttl,
+            issues,
+        );
+    }
+}
+
+pub(crate) fn validate_service_auth(
+    base: &str,
+    audience: &str,
+    accounts: &[String],
+    token_review: &TokenReviewConfig,
+    cache_ttl: Duration,
+    issues: &mut ValidationIssues,
+) {
+    if audience.is_empty() {
+        issues.add(format!("{base}.audience"), "must not be empty");
+    }
+    let path = format!("{base}.allowed_service_accounts");
+    if accounts.is_empty() {
+        issues.add(path, "must contain at least one service account");
+    } else {
+        validate_service_accounts(&path, accounts, issues);
+    }
+    token_review.validate(&format!("{base}.token_review"), issues);
+    if cache_ttl > MAX_CACHE_TTL {
+        issues.add(format!("{base}.cache_ttl"), "must be at most 10m");
+    }
+}
+
+pub(crate) fn validate_service_accounts(
+    base: &str,
+    accounts: &[String],
+    issues: &mut ValidationIssues,
+) {
+    for (index, account) in accounts.iter().enumerate() {
+        if !is_service_account(account) {
             issues.add(
-                format!("{base}.allowed_service_accounts"),
-                "must contain at least one service account",
+                format!("{base}[{index}]"),
+                "must be system:serviceaccount:<namespace>:<name> with a DNS label namespace and DNS subdomain name",
             );
-        }
-        for (index, account) in self.allowed_service_accounts.iter().enumerate() {
-            if !is_service_account(account) {
-                issues.add(
-                    format!("{base}.allowed_service_accounts[{index}]"),
-                    "must be system:serviceaccount:<namespace>:<name> with a DNS label namespace and DNS subdomain name",
-                );
-            }
-        }
-        self.token_review
-            .validate(&format!("{base}.token_review"), issues);
-        if self.cache_ttl > MAX_CACHE_TTL {
-            issues.add(format!("{base}.cache_ttl"), "must be at most 10m");
         }
     }
 }
@@ -106,9 +131,9 @@ fn is_service_account(account: &str) -> bool {
 }
 
 fn default_audience() -> String {
-    "obsr-storage".to_owned()
+    STORAGE_AUDIENCE.to_owned()
 }
 
-const fn default_cache_ttl() -> Duration {
+pub(crate) const fn default_cache_ttl() -> Duration {
     Duration::from_secs(5 * 60)
 }

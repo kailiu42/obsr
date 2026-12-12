@@ -86,7 +86,7 @@
       "type": "string"
     },
     "KeyBackend": {
-      "description": "Backend for unwrapping or using project signing keys.",
+      "description": "Backend for unwrapping or using project signing keys.\nOnly `envelope` is supported; plaintext private key files are not accepted.",
       "oneOf": [
         {
           "additionalProperties": false,
@@ -164,17 +164,66 @@
       "description": "Sensitive text whose debug and display representations never reveal its value.",
       "type": "string"
     },
+    "SignerAuthConfig": {
+      "additionalProperties": false,
+      "description": "Authenticate callers from either account list, then authorize each RPC separately.",
+      "properties": {
+        "allowed_service_accounts": {
+          "description": "Accounts allowed to call `PrepareSignature` and `SignDigest`, in\n`system:serviceaccount:<namespace>:<name>` form.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "audience": {
+          "default": "obsr-signer",
+          "description": "Audience expected in caller tokens, distinct from the storage audience.",
+          "minLength": 1,
+          "not": {
+            "const": "obsr-storage"
+          },
+          "type": "string"
+        },
+        "cache_ttl": {
+          "$ref": "#/$defs/Duration",
+          "default": "5m",
+          "description": "How long to cache a token review, up to 10m; 0s disables caching."
+        },
+        "token_review": {
+          "$ref": "#/$defs/TokenReviewConfig",
+          "default": {
+            "api_server": "https://kubernetes.default.svc/",
+            "ca_file": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+            "token_file": "/var/run/secrets/kubernetes.io/serviceaccount/token"
+          },
+          "description": "Kubernetes TokenReview endpoint and credentials."
+        }
+      },
+      "required": [
+        "allowed_service_accounts"
+      ],
+      "type": "object"
+    },
     "SignerSettings": {
       "additionalProperties": false,
       "description": "RPC and key handling settings for a signer.",
       "properties": {
+        "key_admin_service_accounts": {
+          "default": [],
+          "description": "Accounts allowed to call `CreateKey` and `ExtendKey`, separate from signing callers.\nAn empty list denies both RPCs. Both lists share the audience and TokenReview settings.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "key_backend": {
           "$ref": "#/$defs/KeyBackend",
           "description": "Backend for accessing project signing keys."
         },
         "key_cache_ttl": {
           "$ref": "#/$defs/Duration",
-          "description": "Lifetime of cached project signing keys."
+          "description": "Lifetime of cached project signing keys, from 1s through 1h."
         },
         "listen": {
           "description": "Address for signing requests.",
@@ -183,16 +232,44 @@
         "max_concurrency": {
           "description": "Maximum number of concurrent signing operations.",
           "format": "uint32",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
+        },
+        "service_auth": {
+          "$ref": "#/$defs/SignerAuthConfig",
+          "description": "Caller authentication and signing permissions."
         }
       },
       "required": [
         "listen",
         "key_backend",
         "max_concurrency",
-        "key_cache_ttl"
+        "key_cache_ttl",
+        "service_auth"
       ],
+      "type": "object"
+    },
+    "TokenReviewConfig": {
+      "additionalProperties": false,
+      "description": "Endpoint and mounted files used to call the Kubernetes TokenReview API.",
+      "properties": {
+        "api_server": {
+          "default": "https://kubernetes.default.svc/",
+          "description": "HTTPS base URL of the Kubernetes API server.",
+          "format": "uri",
+          "type": "string"
+        },
+        "ca_file": {
+          "default": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+          "description": "CA certificate file used to verify the API server.",
+          "type": "string"
+        },
+        "token_file": {
+          "default": "/var/run/secrets/kubernetes.io/serviceaccount/token",
+          "description": "Mounted service account token file for submitting TokenReviews.",
+          "type": "string"
+        }
+      },
       "type": "object"
     }
   },

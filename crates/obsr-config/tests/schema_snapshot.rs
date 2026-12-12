@@ -25,6 +25,43 @@ fn dispatcher_schema_allows_empty_but_not_invalid_secure_sandboxes() {
 }
 
 #[test]
+fn signer_audience_excludes_storage_tokens() {
+    let signer = schema(Component::Signer);
+    let audience = &signer["$defs"]["SignerAuthConfig"]["properties"]["audience"];
+    assert_eq!(audience["default"], "obsr-signer");
+    assert_eq!(audience["not"]["const"], "obsr-storage");
+    let validator = jsonschema::validator_for(&signer).expect("compile signer schema");
+    let mut sample: Value = serde_saphyr::from_str(include_str!("../samples/signer.yaml"))
+        .expect("parse signer sample");
+    assert!(validator.is_valid(&sample));
+    sample["signer"]["service_auth"]["audience"] = json!("obsr-storage");
+    assert!(!validator.is_valid(&sample));
+}
+
+#[test]
+fn signer_and_storage_share_the_token_review_contract() {
+    let signer = schema(Component::Signer);
+    let auth = &signer["$defs"]["SignerAuthConfig"];
+    for component in [Component::Srcstore, Component::Repostore] {
+        let storage = schema(component);
+        let shared = &storage["$defs"]["ServiceAuthConfig"];
+        assert_eq!(shared["properties"]["audience"]["default"], "obsr-storage");
+        assert_eq!(auth["required"], shared["required"]);
+        let fields = auth["properties"].as_object().expect("signer properties");
+        let expected = shared["properties"]
+            .as_object()
+            .expect("storage properties");
+        assert_eq!(fields.len(), expected.len());
+        for name in expected.keys() {
+            assert!(fields.contains_key(name), "missing signer field {name}");
+        }
+        for field in ["token_review", "cache_ttl"] {
+            assert_eq!(auth["properties"][field], shared["properties"][field]);
+        }
+    }
+}
+
+#[test]
 fn exported_schemas_match_the_checked_in_snapshots() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
     for component in Component::ALL {
