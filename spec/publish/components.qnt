@@ -16,8 +16,10 @@ module publish_sign_tlc {
   }
   invariant safety = safeSign(s)
   observation allEdgesCovered = signEdges(s).size() == 6
+  // Permanent errors may happen, but are not required for progress.
   pure val progress = signEvents.filter(e => not(crashes.contains(e.kind)) and
-    not(disruptions.contains(e.kind)) and e.kind != "BackendUp" and e.kind != "Renew")
+    not(disruptions.contains(e.kind)) and
+      not(Set("BackendUp", "Renew", "CompleteFail").contains(e.kind)))
   temporal fair = progress.forall(e => weakFair(move(e), (s, f)))
   temporal liveness = (fair and eventually(always(signerOk(s)))) implies eventually(always(terminal(s)))
 }
@@ -35,7 +37,7 @@ module publish_projection {
   action traceStep = {
     val publishers = pubEvents(x.pub)
     val events = signEvents.union(publishers.exclude(Set(env(1), env(2))))
-    // At most 93 choices in a safe state including Idle, below Quint's
+    // At most 95 choices in a safe state including Idle, below Quint's
     // default retry threshold. Failed guards backtrack without taking a step.
     nondet e = events.union(Set(at("Idle", 1))).oneOf()
     all {

@@ -32,6 +32,29 @@ module publish_test {
     assert(good(t) and t.last.sign.lateWrite and row.finishes == 1 and row.attempt == 2
       and row.archive == "success" and ps3(t.last.sign))
   }
+  run completeFailWitnessTest = {
+    val t = replay(SIM, digest(1, 1).concat(seqFor(1, ["WriteBack", "Prepare",
+      "CompleteFail", "Import"])))
+    val row = t.last.sign.jobs.get(1)
+    assert(good(t) and row.task == "failed" and row.finishes == 1 and row.attempt == 1
+      and row.archive == "failure" and row.signed == Set(1) and row.linked == Set()
+      and requested(t.last.pub) == 0 and ps2Sign(t.last.sign) and ps3(t.last.sign))
+  }
+  run completeFailFencesTest = {
+    val claimed = [event("Claim", 1, 1)]
+    val expired = replay(TLC, claimed.concat(seqFor(1, ["Tick", "Tick", "CompleteFail"])))
+    val reassigned = replay(TLC, claimed.concat(expiry)
+      .concat([event("Claim", 2, 1), at("CompleteFail", 1)]))
+    val cancelled = replay(TLC, claimed.concat(seqFor(1, ["CancelJob", "CompleteFail"])))
+    val old = expired.last.sign.jobs.get(1)
+    val current = reassigned.last.sign.jobs.get(1)
+    val stopped = cancelled.last.sign.jobs.get(1)
+    assert(good(expired) and old.task == "running" and old.lease == 0 and old.finishes == 0
+      and good(reassigned) and current.task == "running" and current.attempt == 2
+      and current.lease == signLeaseTicks and current.finishes == 0
+      and good(cancelled) and stopped.task == "cancelled" and stopped.finishes == 0
+      and not(enabledEvent(cancelled.last, at("Import", 1), TLC)))
+  }
   run signRecoveryTest = {
     val t = replay(TLC, digest(1, 1).concat(seqFor(1, ["WriteBack", "SignCrash", "SignRestart",
       "SignRecover"])).concat(expiry).concat(seqFor(1, ["Claim", "Prepare", "Complete", "Import"])))

@@ -238,19 +238,21 @@ shared filesystem such as NFS requires re-evaluating those guarantees.
 | Step | Operation | Durable change |
 | --- | --- | --- |
 | S0 `Claim` | `PgSignTaskQueue::claim` uses `SKIP LOCKED` and issues a new attempt and lease. `Renew` extends a still-valid lease. | Running task and lease in PostgreSQL. |
-| S1 `Prepare` | Read the RPM header and compute the digest. | None. |
-| S2 `SignParams` | Ask `SignService` for the timestamp, key ID, and hashed subpackets. | None. |
-| S3 `SignDigest` | Ask `SignService` to sign the digest. A backend error produces no writeback and no success. | None. |
+| S1 `Prepare` | Read and validate the original RPM header. | None. |
+| S2 `SignParams` | Ask `SignService` for signing parameters, then construct the hashed subpackets and compute the digest locally. | None. |
+| S3 `SignDigest` | Ask `SignService` to sign the digest and verify the signature before writeback. A backend error produces no writeback and no success. | None. |
 | S4 `WriteBack` | For each RPM, write a temporary file, fsync it, rename it over the original in the sealed job tree, and fsync the directory. Skip RPMs already bearing a valid project signature. Never modify a linked inode in place. | Valid signed RPMs on the volume. |
 | S5 `Complete` | After all files are durable, call `PgSignTaskQueue::complete`. Fence on the task attempt and lease and on the job still being `signing` on the expected job attempt. | Task success and job `signing → finished` in one transaction, with import notification. |
+| `CompleteFail` | For a permanent error such as an invalid RPM header, unsupported signing format, missing file or missing key, call `PgSignTaskQueue::complete` with a failure under the same fence. | Task failure and job `signing → finished` with a failure reason in one transaction, with import notification. |
 | `Recover` | Remove only this instance's temporary files. `Reap` (`requeue_expired`) retries expired tasks up to the attempt cap; the next claim can reuse completed writebacks. | Recovery itself does not write PostgreSQL. |
 
 Cancellation cancels a pending task with its job. A running task is
-settled by `Complete` or `Reap` after cancellation. Late writeback
+settled by `Complete`, `CompleteFail`, or `Reap` after cancellation. Late writeback
 from a stale attempt must still write a valid signature, but cannot
-complete the job. Exhausted signing attempts finish the job with a failed
-result. The importer may archive that failure, but must not link its
-binaries into `build/`. Successful imports link only signed RPMs and
+complete the job. A permanent error or exhausted signing attempts finish
+the job with a failed result. The importer may archive that failure, but
+must not link its binaries into `build/`, even if some files were already signed.
+Successful imports link only signed RPMs and
 request publication of the resulting inputs.
 
 ### Publisher (OBSR-22)
@@ -408,7 +410,8 @@ also finite (each needs a claim, job or budgeted fault). A continuously
 enabled instance cannot be starved by infinitely many other instances
 of its family. `Tick` is shared: a positive signing timer continuously
 enables it, and on every such tick the signing projection changes.
-No fairness is assumed for `Renew`, backend recovery or faults.
+No fairness is assumed for `CompleteFail`, `Renew`, backend recovery or faults.
+`CompleteFail` consumes the executor's claim, so it too is bounded by claims.
 
 Publication uses `publish_progress` for P-L1/P-L2. The induction checks
 the rank descent and enabled progress witnesses for each representative.
