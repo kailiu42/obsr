@@ -179,45 +179,60 @@ impl From<BuildDependency> for Dependency {
 }
 
 struct SourceFiles {
-    manifests: BTreeMap<i64, Vec<TreeEntry>>,
+    manifests: BTreeMap<i64, BTreeMap<String, Vec<TreeEntry>>>,
     blobs: BTreeMap<Md5, Vec<u8>>,
-    storage: StorageClient,
     unavailable_trees: BTreeSet<i64>,
 }
 
 impl SourceFiles {
-    fn insert(&mut self, package: i64, name: &str, bytes: Vec<u8>) -> Result<()> {
+    fn file(&mut self, name: &str, bytes: Vec<u8>) -> Result<TreeEntry> {
         let md5: Md5 = format!(
             "{:032x}",
             u128::from_be_bytes(DigestMd5::digest(&bytes).into())
         )
         .parse()?;
+        let entry = TreeEntry::File {
+            name: name.parse()?,
+            md5: md5.clone(),
+            sha256: "0".repeat(64).parse()?,
+            size: bytes.len().try_into()?,
+        };
+        self.blobs.insert(md5, bytes);
+        Ok(entry)
+    }
+
+    fn insert_tree(&mut self, package: i64, source: &str, tree: Vec<TreeEntry>) {
         self.manifests
             .entry(package)
             .or_default()
-            .push(TreeEntry::File {
-                name: name.parse()?,
-                md5: md5.clone(),
-                sha256: "0".repeat(64).parse()?,
-                size: bytes.len().try_into()?,
-            });
-        self.blobs.insert(md5, bytes);
-        Ok(())
+            .insert(source.to_owned(), tree);
     }
 }
 
-impl SourceProvider for SourceFiles {
+struct FixtureSources {
+    files: Arc<RwLock<SourceFiles>>,
+    storage: StorageClient,
+}
+
+impl SourceProvider for FixtureSources {
     fn tree<'a>(
         &'a self,
         _: &'a PgPool,
         id: i64,
-        _: &'a SrcMd5,
+        source: &'a SrcMd5,
     ) -> BoxFuture<'a, Result<Vec<TreeEntry>>> {
         Box::pin(async move {
-            if self.unavailable_trees.contains(&id) {
+            let files = self.files.read().expect("source fixture lock");
+            if files.unavailable_trees.contains(&id) {
                 anyhow::bail!("source tree unavailable");
             }
-            Ok(self.manifests.get(&id).cloned().unwrap_or_default())
+            // Existing source-change and link fixtures vary the digest without changing the files.
+            Ok(files
+                .manifests
+                .get(&id)
+                .and_then(|trees| trees.get(source.as_str()).or_else(|| trees.get(OLD_SOURCE)))
+                .cloned()
+                .unwrap_or_default())
         })
     }
 
@@ -238,7 +253,10 @@ impl SourceProvider for SourceFiles {
         filename: &'a FileName,
     ) -> BoxFuture<'a, Result<Vec<u8>>> {
         Box::pin(async move {
-            self.blobs
+            self.files
+                .read()
+                .expect("source fixture lock")
+                .blobs
                 .get(md5)
                 .cloned()
                 .with_context(|| format!("no source blob {project}/{package}/{filename} ({md5})"))
@@ -344,6 +362,7 @@ pub(super) struct Fixture {
     _token: TempDir,
     expected: BTreeMap<String, ExpectedTarget>,
     repo_shard: i64,
+    files: Arc<RwLock<SourceFiles>>,
     solv: SolvFixtures,
 }
 
@@ -403,16 +422,9 @@ impl Fixture {
             ServiceToken::new(token_path),
         )?;
         let solv = SolvFixtures::default();
-        let files = seed(
-            &mut tx,
-            root,
-            &scenario,
-            src_shard,
-            repo_shard,
-            &solv,
-            storage.clone(),
-        )
-        .await?;
+        let files = Arc::new(RwLock::new(
+            seed(&mut tx, root, &scenario, src_shard, repo_shard, &solv).await?,
+        ));
         tx.commit().await?;
         let mut conn = pool.acquire().await?;
         let targets = list_scheduling_targets(&mut conn, &arch)
@@ -431,8 +443,15 @@ impl Fixture {
         };
         let checker = Checker::with_sources(
             pool.clone(),
-            storage,
-            Sources::with_providers(files, TestSpecParser, solv.clone()),
+            storage.clone(),
+            Sources::with_providers(
+                FixtureSources {
+                    files: Arc::clone(&files),
+                    storage,
+                },
+                TestSpecParser,
+                solv.clone(),
+            ),
         );
         Ok(Self {
             db,
@@ -445,6 +464,7 @@ impl Fixture {
             _token: token,
             expected,
             repo_shard,
+            files,
             solv,
         })
     }
@@ -580,6 +600,31 @@ impl Fixture {
     }
 
     pub async fn change_source(&self, project: &str, package: &str) -> Result<()> {
+        self.commit_source(project, package, 2, NEW_SOURCE, None)
+            .await
+    }
+
+    /// Commit a new package revision with the given complete file tree.
+    pub async fn replace_source(
+        &self,
+        project: &str,
+        package: &str,
+        revision: i64,
+        source: &str,
+        files: &[(&str, &str)],
+    ) -> Result<()> {
+        self.commit_source(project, package, revision, source, Some(files))
+            .await
+    }
+
+    async fn commit_source(
+        &self,
+        project: &str,
+        package: &str,
+        revision: i64,
+        source: &str,
+        files: Option<&[(&str, &str)]>,
+    ) -> Result<()> {
         let mut tx = self.pool().begin().await?;
         let id: i64 =
             sqlx::query_scalar("SELECT id FROM packages WHERE project_id = $1 AND name = $2")
@@ -587,7 +632,15 @@ impl Fixture {
                 .bind(package)
                 .fetch_one(&mut *tx)
                 .await?;
-        insert_revision(&mut tx, id, 2, NEW_SOURCE).await?;
+        insert_revision(&mut tx, id, revision, source).await?;
+        if let Some(files) = files {
+            let mut sources = self.files.write().expect("source fixture lock");
+            let tree = files
+                .iter()
+                .map(|(name, content)| sources.file(name, content.as_bytes().to_vec()))
+                .collect::<Result<_>>()?;
+            sources.insert_tree(id, source, tree);
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -971,11 +1024,9 @@ async fn seed(
     src_shard: i64,
     repo_shard: i64,
     solv: &SolvFixtures,
-    storage: StorageClient,
 ) -> Result<SourceFiles> {
     let mut ids: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
     let mut files = SourceFiles {
-        storage,
         manifests: BTreeMap::new(),
         blobs: BTreeMap::new(),
         unavailable_trees: BTreeSet::new(),
@@ -1050,17 +1101,22 @@ async fn seed(
                 .execute(&mut **tx)
                 .await?;
             }
-            if let Some(manifest) = &package.files {
-                for (name, content) in manifest {
-                    files.insert(package_id, name, content.as_bytes().to_vec())?;
-                }
-            } else if let Some(root) = root {
+            let mut tree = Vec::new();
+            if let Some(root) = root
+                && (package.spec.is_some() || package.files.is_none())
+            {
                 let default = format!("{name}.spec");
                 let path = package.spec.as_deref().unwrap_or(&default);
                 let bytes = fs::read(root.join("specs").join(path))
                     .with_context(|| format!("read fixture spec {path}"))?;
-                files.insert(package_id, &default, bytes)?;
+                tree.push(files.file(&default, bytes)?);
             }
+            if let Some(manifest) = &package.files {
+                for (name, content) in manifest {
+                    tree.push(files.file(name, content.as_bytes().to_vec())?);
+                }
+            }
+            files.insert_tree(package_id, OLD_SOURCE, tree);
         }
         ids.insert(project_name.as_str(), (id, repo));
         let target = Target {
