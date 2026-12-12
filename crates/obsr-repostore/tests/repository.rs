@@ -8,7 +8,7 @@ use obsr_model::types::Producer;
 use obsr_storage_client::v1::{ErrorBody, RepositoryChange};
 
 use super::*;
-use crate::repository::interrupt_upload;
+use crate::repository::{interrupt_upload, pending_upload};
 
 const PAYLOAD: &str = "payload.rpm";
 const META: &str = "payload.meta";
@@ -334,6 +334,66 @@ async fn concurrent_uploads_and_import_preserve_every_result() -> anyhow::Result
     .await?;
     assert_selected(&fixture, &Producer::Package(fixture.package.clone()), RPM_1).await?;
     assert_scans(&fixture, 3).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_keeps_the_only_upload_view_until_the_writer_finishes() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    let state = &fixture.store.state;
+    let target = &fixture.target;
+    let journal = RepoLayout::tmp(target.repository_id, &target.arch)?.join("_repository")?;
+    let dir = fixture.dir.path().join(journal.as_str());
+    let volatile = producer_path(&fixture)?.join(PAYLOAD);
+    let full = full_path(&fixture)?;
+
+    // The first upload has no generation row to lock. Release the local
+    // guards as on connection loss, but keep PostgreSQL's writer transaction.
+    for commit in [true, false] {
+        let before = fixture.generation().await?;
+        let attempted = if commit { RPM_1 } else { RPM_2 };
+        let writer = pending_upload(
+            state,
+            target,
+            &prpa()?,
+            PAYLOAD.parse()?,
+            Body::from(attempted),
+        )
+        .await?;
+        let error = importer::recover(state)
+            .await
+            .expect_err("writer is still active");
+        assert!(error.to_string().contains("transaction still in progress"));
+        assert!(state.is_unsettled(target));
+        assert!(dir.join("prepared.json").is_file());
+        assert_eq!(fs::read(dir.join("view").join(PAYLOAD))?, attempted);
+        assert_eq!(fixture.generation().await?, before);
+        if commit {
+            assert!(!volatile.try_exists()? && !full.try_exists()?);
+            writer.commit().await?;
+        } else {
+            assert_eq!(fs::read(&volatile)?, RPM_1);
+            assert_eq!(fs::read(&full)?, RPM_1);
+            writer.rollback().await?;
+        }
+        importer::recover(state).await?;
+        assert!(!state.is_unsettled(target));
+        assert!(!dir.try_exists()?);
+        let generation = fixture.generation().await?;
+        assert_eq!(generation > before, commit);
+        assert_eq!(fs::read(&volatile)?, RPM_1);
+        assert_eq!(fs::read(&full)?, RPM_1);
+        assert_uploads(&fixture, &[(PAYLOAD, RPM_1)]).await?;
+        assert_selected(&fixture, &Producer::Volatile, RPM_1).await?;
+        assert_full_solv(
+            fixture.download(&format!("{REPO_URL}/_full.solv")).await,
+            generation,
+            "1",
+        )
+        .await?;
+        assert_scans(&fixture, 1).await?;
+    }
     fixture.close().await;
     Ok(())
 }
