@@ -259,3 +259,48 @@ jobs:
           path: spec/out/*/sim-deep.itf.json
           if-no-files-found: ignore
           retention-days: 7
+
+  mbt-random:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: obsr
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d obsr"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 10
+      valkey:
+        image: valkey/valkey:8.1
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: ./.github/actions/setup-quint
+      - run: printf '%s/spec/node_modules/.bin\n' "$GITHUB_WORKSPACE" >> "$GITHUB_PATH"
+      - name: Replay random dispatch traces
+        env:
+          OBSR_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/obsr?sslmode=disable
+          OBSR_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.valkey.ports['6379'] }}
+          OBSR_MBT_TRACES: '500'
+        run: |
+          set -euo pipefail
+          QUINT_SEED="0x$(od -An -N6 -tx1 /dev/urandom | tr -d '[:space:]')"
+          export QUINT_SEED
+          printf 'QUINT_SEED=%s\n' "$QUINT_SEED"
+          cargo test --locked -p obsr-dispatcher --features mbt --test mbt_dispatch -- --nocapture

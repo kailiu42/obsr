@@ -56,6 +56,22 @@ finite model, not the Rust implementation. Nightly simulation prints its
 random seed for replay. The runner saves TLC statistics and failure traces
 in `spec/out/dispatch/tlc-*.log`.
 
+### Dispatch replay against the implementation
+
+With the local `quint` CLI on `PATH`, replay model traces against two
+loopback dispatcher replicas backed by PostgreSQL and Valkey:
+
+```sh
+PATH="$PWD/spec/node_modules/.bin:$PATH" \
+  cargo test -p obsr-dispatcher --features mbt --test mbt_dispatch -- --nocapture
+```
+
+The fixtures use Docker unless `OBSR_TEST_DATABASE_URL` (a role with
+`CREATEDB`) and `OBSR_TEST_REDIS_URL` select external services. The driver
+prints `QUINT_SEED`; set it and `OBSR_MBT_TRACES` to replay a CI run. The
+replay entrypoint uses M1's actions within a bounded schedule that can
+be driven over gRPC and compares durable job state after every step.
+
 ## M1: dispatch
 
 PostgreSQL owns the job state and write fences. The dispatcher replicas
@@ -165,7 +181,7 @@ capability-token cryptography (tokens are assumed unforgeable),
 `_constraints` matching, signing or import internals, priority preemption,
 wall-clock skew, `Sysrq`, or `UpgradeRequired`. `Drain` stops new claims;
 it does not interrupt running work. Signing and publishing internals
-belong to M2 below. The dispatcher MBT driver belongs to OBSR-20.
+belong to M2 below.
 
 ## M2: signing and publishing
 

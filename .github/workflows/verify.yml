@@ -48,6 +48,7 @@ jobs:
     outputs:
       rust: ${{ steps.paths.outputs.rust }}
       spec: ${{ steps.paths.outputs.spec }}
+      mbt: ${{ steps.paths.outputs.mbt }}
     steps:
       - if: github.event_name != 'workflow_dispatch'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,14 +68,16 @@ jobs:
           set -euo pipefail
           rust=false
           spec=false
+          mbt=false
           case "$EVENT_NAME" in
-            workflow_dispatch) rust=true; spec=true ;;
+            workflow_dispatch) rust=true; spec=true; mbt=true ;;
             pull_request) diff_range="$PR_BASE...$PR_HEAD" ;;
             push)
               if [[ "$PUSH_BEFORE" =~ ^0+$ ]] || ! git cat-file -e "$PUSH_BEFORE^{commit}"; then
                 # New or force-pushed branch with no available old tree.
                 rust=true
                 spec=true
+                mbt=true
               else
                 diff_range="$PUSH_BEFORE..$PUSH_AFTER"
               fi
@@ -91,9 +94,12 @@ jobs:
                 crates/*|xtask/*|architecture.toml|Cargo.toml|Cargo.lock|.github/scripts/verify-plan.jq) rust=true ;;
                 spec/*|.github/actions/setup-quint/*) spec=true ;;
               esac
+              case "$path" in
+                spec/*|crates/obsr-dispatcher/*|crates/obsr-db/*|crates/obsr-proto/*|crates/obsr-config/*|Cargo.toml|Cargo.lock|.github/workflows/verify.yml|.github/verify-tools.env|.github/actions/setup-quint/*) mbt=true ;;
+              esac
             done < "$paths"
           fi
-          printf 'rust=%s\nspec=%s\n' "$rust" "$spec" >> "$GITHUB_OUTPUT"
+          printf 'rust=%s\nspec=%s\nmbt=%s\n' "$rust" "$spec" "$mbt" >> "$GITHUB_OUTPUT"
 
   loom:
     needs: changes
@@ -143,3 +149,49 @@ jobs:
           path: spec/out/*/sim.itf.json
           if-no-files-found: ignore
           retention-days: 7
+
+  mbt:
+    needs: changes
+    if: needs.changes.outputs.mbt == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: obsr
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d obsr"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 10
+      valkey:
+        image: valkey/valkey:8.1
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: ./.github/actions/setup-quint
+      - run: printf '%s/spec/node_modules/.bin\n' "$GITHUB_WORKSPACE" >> "$GITHUB_PATH"
+      - name: Run dispatcher integration tests and replay fixed dispatch traces
+        env:
+          OBSR_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/obsr?sslmode=disable
+          OBSR_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.valkey.ports['6379'] }}
+          QUINT_SEED: '0x4f425352'
+          OBSR_MBT_TRACES: '50'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p obsr-dispatcher --features testing --tests
+          cargo test --locked -p obsr-dispatcher --features mbt --test mbt_dispatch -- --nocapture
