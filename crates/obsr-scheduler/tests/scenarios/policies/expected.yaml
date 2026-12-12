@@ -1,0 +1,143 @@
+# BSSched/Checker.pm:1194-1400; BSSched/BuildJob/Package.pm:75-359:
+# local-only and all-path blocking, including binary names in details.
+Upstream:
+  state: building
+  packages:
+    producer: &scheduled { code: scheduled }
+  jobs:
+    producer: &new { reason: new build }
+Blocked:
+  state: blocked
+  packages:
+    remote: { code: blocked, details: upstream-lib }
+Local:
+  state: building
+  packages:
+    remote: *scheduled
+  jobs:
+    remote:
+      reason: new build
+      bdeps:
+        upstream-lib:
+          package: producer
+          project: Upstream
+          repository: standard
+          repoarch: x86_64
+          hdrmd5: &hdr "0123456789abcdef0123456789abcdef"
+          version: "1"
+          release: "2"
+# Package.pm:109: a pending local source shadows even a path binary.
+Shadowed:
+  state: building
+  packages:
+    remote: { code: blocked, details: upstream-lib }
+    producer: *scheduled
+    consumer: &local_blocked { code: blocked, details: chain-lib }
+  jobs:
+    producer: *new
+Never:
+  state: building
+  packages:
+    producer: *scheduled
+    consumer: *scheduled
+  jobs:
+    producer: *new
+    consumer:
+      reason: new build
+      bdeps:
+        chain-lib:
+          package: producer
+          project: Never
+          repository: standard
+          repoarch: x86_64
+          hdrmd5: *hdr
+          version: "1"
+          release: "2"
+Chain:
+  state: building
+  packages:
+    producer: *scheduled
+    consumer: *local_blocked
+    tail: { code: blocked, details: consumer-lib }
+  jobs:
+    producer: *new
+# BSSched/Checker.pm:919-957,1194-1400: expansion failures.
+Errors:
+  state: finished
+  packages:
+    missing: { code: unresolvable, details: nothing provides unavailable }
+    ambiguous: { code: unresolvable, details: "have choice for virtual: choice-a choice-b" }
+# BSSched/Checker.pm:1194-1400; BSSched/BuildJob/Package.pm:75-359:
+# build, lock, ExclusiveArch and excludebuild gates.
+Flags:
+  state: unpublished
+  packages:
+    disabled: { code: disabled }
+    locked: { code: locked }
+    foreign: { code: excluded }
+    blacklisted: { code: excluded, details: package blacklist }
+# BSSched/Checker.pm:337-539: missing configuration.
+Broken:
+  state: broken
+  details: no config (Broken)
+# BSSched/Checker.pm:919-957,1194-1400: reciprocal cycle, including cycle-wide notready.
+Cycle:
+  state: building
+  packages:
+    a: *scheduled
+    b: { code: blocked, details: a-lib }
+    tail: { code: blocked, details: b-lib }
+  jobs:
+    a:
+      reason: new build
+      bdeps:
+        b-lib:
+          package: b
+          project: Cycle
+          repository: standard
+          repoarch: x86_64
+          hdrmd5: *hdr
+          version: "1"
+          release: "2"
+# BSSched/Checker.pm:1194-1400; BSSched/BuildJob/Package.pm:75-359:
+# linkedbuild off/localdep/all.
+LinkOff:
+  state: finished
+  packages:
+    independent: &link_excluded { code: excluded, details: project link }
+    linkedconsumer: *link_excluded
+LinkLocal:
+  state: building
+  packages:
+    independent: { code: excluded, details: "project link, only depends on non-local packages" }
+    linkedconsumer: *scheduled
+  jobs:
+    linkedconsumer:
+      reason: new build
+      bdeps:
+        feature:
+          package: feature
+          project: LinkLocal
+          repository: standard
+          repoarch: x86_64
+          hdrmd5: *hdr
+          version: "1"
+          release: "2"
+LinkAll:
+  state: building
+  packages:
+    independent: *scheduled
+    linkedconsumer: *scheduled
+  jobs:
+    independent: *new
+    linkedconsumer:
+      reason: new build
+      bdeps:
+        feature:
+          package: feature
+          project: LinkAll
+          repository: standard
+          repoarch: x86_64
+          hdrmd5: *hdr
+          version: "1"
+          release: "2"

@@ -122,8 +122,9 @@ networkPolicy:
   `<release>-<component>-<shard>` (long names are shortened).
   Internal callers use the Service at base path `/`. Probes and metrics
   use the pod's separate admin port 9464, not the data Service.
-- Only the listed Kubernetes usernames can authenticate to internal
-  storage APIs. Client pods use their own ServiceAccount and request a
+- Only allowlisted Kubernetes usernames can authenticate to internal
+  storage APIs. The chart adds the scheduler's ServiceAccount to both
+  stores when enabled. Client pods use their own ServiceAccount and request a
   projected token for `storageAuth.audience` (`obsr-storage` by default),
   not the API-server audience. In component templates, helpers
   `obsr.storageClientTokenVolume` and `obsr.storageClientTokenMount`
@@ -144,6 +145,25 @@ networkPolicy:
   `metricsFrom` peer and `<role>.metrics: true`. With default-deny egress
   enabled, explicitly allow DNS, PostgreSQL, the Kubernetes API for
   TokenReview, and any other configured upstream such as the signer.
+
+## Build scheduling
+
+Set `scheduler.enabled: true` and list the build architectures in
+`scheduler.arches`, for example `[x86_64, aarch64]`. Each architecture gets
+its own Deployment with two replicas by default; one leads while the other
+stands by. The pods keep a disposable solver cache bounded by
+`scheduler.solvCacheSizeLimit` (default `1Gi`).
+
+Configure `database.url` and the existing PostgreSQL credentials. The
+scheduler configuration still requires `redis.url`, but the scheduler
+does not connect to Redis. It discovers storage shards through PostgreSQL.
+For stores managed outside the release, add the scheduler's ServiceAccount
+to their allowlists and allow its traffic to reach the shard endpoints.
+
+The chart permits the scheduler to reach chart-managed stores on port
+8080. If `networkPolicy.egress.enabled` is set, configure PostgreSQL and
+DNS peers (and any external storage peers) in
+`networkPolicy.allow.scheduler.egress`.
 
 ## Routing
 

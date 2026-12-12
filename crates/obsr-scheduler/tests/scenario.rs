@@ -1,0 +1,390 @@
+mod common;
+
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use common::{ARCH, Fixture, NEW_SOURCE, OLD_SOURCE, REPO, binary};
+use obsr_db::{
+    build::{
+        BuildError, SchedulerEpoch,
+        jobs::{BuildJobRepository, PgBuildJobs},
+        meta::{BuildMetaRepository, PgBuildMeta},
+        prpa_state::{PgPrpaState, PrpaStateRepository},
+    },
+    leader::LeaderElector,
+    testing::terminate_advisory_lock_holder,
+};
+use obsr_model::types::BuildOutcome;
+use serde_json::json;
+use wiremock::{
+    Mock, ResponseTemplate,
+    matchers::{body_json, method, path},
+};
+
+const CHANGED_HDR: &str = "fedcba9876543210fedcba9876543210";
+const STARTER: &str = "Starter";
+const APP: &str = "app";
+
+#[tokio::test]
+async fn first_build_pins_inputs_and_import_does_not_loop() -> Result<()> {
+    let mut f = Fixture::start("first_build").await?;
+    assert_eq!(f.check(STARTER).await?.created, 1);
+    f.assert_expected(STARTER, "initial").await?;
+    assert!(f.events("repo.finished").await?.is_empty());
+
+    let lease = f.claim(STARTER, APP).await?;
+    f.import(lease, BuildOutcome::Succeeded).await?;
+    assert_eq!(f.check(STARTER).await?.created, 0);
+    f.assert_expected(STARTER, "imported").await?;
+    let event = json!({ "project": STARTER, "repository": REPO, "arch": ARCH });
+    assert_eq!(
+        f.events("repo.finished").await?,
+        std::slice::from_ref(&event)
+    );
+
+    assert_eq!(f.check(STARTER).await?.created, 0);
+    f.assert_expected(STARTER, "imported").await?;
+    assert_eq!(
+        f.job_count(STARTER).await?,
+        1,
+        "the imported attempt must be the only job"
+    );
+    assert_eq!(
+        f.events("repo.finished").await?,
+        std::slice::from_ref(&event)
+    );
+
+    f.update_solv(STARTER, &[]).await?;
+    assert_eq!(f.check(STARTER).await?.created, 0);
+    assert_eq!(f.check(STARTER).await?.created, 0);
+    assert_eq!(f.events("repo.finished").await?, [event.clone(), event]);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dependency_and_policy_golden_cases() -> Result<()> {
+    let mut f = Fixture::start("policies").await?;
+    for project in [
+        "Upstream",
+        "Blocked",
+        "Local",
+        "Shadowed",
+        "Never",
+        "Chain",
+        "Errors",
+        "Flags",
+        "Broken",
+        "Cycle",
+        "LinkOff",
+        "LinkLocal",
+        "LinkAll",
+    ] {
+        f.check(project).await?;
+        f.assert_expected(project, project).await?;
+    }
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn meta_change_propagates_according_to_repository_rebuild_policy() -> Result<()> {
+    let mut f = Fixture::start("rebuild").await?;
+    for project in ["Transitive", "Direct", "Local"] {
+        assert_eq!(f.check(project).await?.created, 1);
+        f.assert_expected(project, "provider_first").await?;
+        f.import(f.claim(project, "provider").await?, BuildOutcome::Succeeded)
+            .await?;
+        assert_eq!(f.check(project).await?.created, 1);
+        f.assert_expected(project, &format!("{project}_consumer_first"))
+            .await?;
+        f.import(f.claim(project, "consumer").await?, BuildOutcome::Succeeded)
+            .await?;
+        assert_eq!(f.check(project).await?.created, 0);
+        f.assert_expected(project, "imported").await?;
+        assert_eq!(f.job_count(project).await?, 2);
+    }
+
+    f.update_solv("Origin", &[binary("foundation", "foundation", CHANGED_HDR)])
+        .await?;
+    for project in ["Transitive", "Direct", "Local"] {
+        if project == "Local" {
+            assert_eq!(
+                f.check(project).await?.created,
+                0,
+                "local must ignore external metadata"
+            );
+            f.assert_expected(project, "imported").await?;
+            // Force the provider to build despite rebuild=local, as cmd=rebuild does.
+            let mut tx = f.pool().begin().await?;
+            PgBuildMeta
+                .delete_many(&mut tx, &f.target(project).target, &["provider".parse()?])
+                .await?;
+            tx.commit().await?;
+        }
+        assert_eq!(f.check(project).await?.created, 1);
+        f.assert_expected(
+            project,
+            if project == "Local" {
+                "provider_forced"
+            } else {
+                "provider_changed"
+            },
+        )
+        .await?;
+        f.import(f.claim(project, "provider").await?, BuildOutcome::Succeeded)
+            .await?;
+        f.update_solv(project, &[binary("provider-lib", "provider", CHANGED_HDR)])
+            .await?;
+        let checked = f.check(project).await?;
+        if project == "Transitive" {
+            assert_eq!(checked.created, 1);
+            f.assert_expected(project, "consumer_changed").await?;
+            let checkpoint = checked
+                .state
+                .lastcheck
+                .context("persisted metadata comparison")?;
+            assert_eq!(
+                checkpoint["packagechange"]["consumer"],
+                json!([{ "change": "md5sum", "key": "provider-lib/foundation" }]),
+                "the nested foundation input, not the provider's source, changed",
+            );
+            f.import(f.claim(project, "consumer").await?, BuildOutcome::Succeeded)
+                .await?;
+            assert_eq!(
+                f.check(project).await?.created,
+                0,
+                "transitive metadata must converge"
+            );
+        } else {
+            assert_eq!(
+                checked.created, 0,
+                "{project} must ignore changes to nested dependencies"
+            );
+        }
+        f.assert_expected(project, "imported").await?;
+        assert_eq!(
+            f.job_count(project).await?,
+            if project == "Transitive" { 4 } else { 3 }
+        );
+    }
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fake_meta_waits_on_database_time_and_success_metadata_detects_source_changes() -> Result<()>
+{
+    let mut f = Fixture::start("first_build").await?;
+    f.check(STARTER).await?;
+    f.import(f.claim(STARTER, APP).await?, BuildOutcome::Failed)
+        .await?;
+    assert_eq!(f.check(STARTER).await?.created, 0);
+    f.assert_expected(STARTER, "failed").await?;
+    assert_eq!(
+        f.job_count(STARTER).await?,
+        1,
+        "fresh fake meta must not reschedule the job"
+    );
+
+    sqlx::query("UPDATE build_meta SET updated_at = now() - interval '3 hours 59 minutes' WHERE repository_id = $1")
+        .bind(f.target(STARTER).target.repository_id)
+        .execute(f.pool())
+        .await?;
+    assert_eq!(f.check(STARTER).await?.created, 0);
+    f.assert_expected(STARTER, "failed").await?;
+
+    sqlx::query("UPDATE build_meta SET updated_at = now() - interval '4 hours 1 minute' WHERE repository_id = $1")
+        .bind(f.target(STARTER).target.repository_id)
+        .execute(f.pool())
+        .await?;
+    assert_eq!(f.check(STARTER).await?.created, 1);
+    f.assert_expected(STARTER, "retry").await?;
+    f.import(f.claim(STARTER, APP).await?, BuildOutcome::Succeeded)
+        .await?;
+    f.change_source(STARTER, APP).await?;
+    assert_eq!(f.check(STARTER).await?.created, 1);
+    f.assert_expected(STARTER, "source_change").await?;
+    let source: String = sqlx::query_scalar(
+        "SELECT srcmd5 FROM build_jobs WHERE repository_id = $1 AND state = 'scheduled'",
+    )
+    .bind(f.target(STARTER).target.repository_id)
+    .fetch_one(f.pool())
+    .await?;
+    assert_eq!(source, NEW_SOURCE);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduled_supersession_atomically_replaces_the_old_job() -> Result<()> {
+    let mut f = Fixture::start("first_build").await?;
+    f.check(STARTER).await?;
+    f.change_source(STARTER, APP).await?;
+    assert_eq!(f.check(STARTER).await?.created, 1);
+    f.assert_expected(STARTER, "initial").await?;
+    assert_eq!(
+        job_rows(&f).await?,
+        [
+            (OLD_SOURCE.to_owned(), "cancelled".to_owned()),
+            (NEW_SOURCE.to_owned(), "scheduled".to_owned())
+        ],
+    );
+    // PostgreSQL records the transaction that wrote each of these two row versions.
+    let one_transaction: bool = sqlx::query_scalar(
+        "SELECT count(DISTINCT xmin::text) = 1 FROM build_jobs WHERE repository_id = $1",
+    )
+    .bind(f.target(STARTER).target.repository_id)
+    .fetch_one(f.pool())
+    .await?;
+    assert!(
+        one_transaction,
+        "cancellation and replacement must commit together"
+    );
+    assert_eq!(f.events("build.cancelled").await?.len(), 1);
+    assert_eq!(f.check(STARTER).await?.created, 0);
+    assert_eq!(f.job_count(STARTER).await?, 2);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn leased_supersession_reserves_until_worker_cancellation() -> Result<()> {
+    let mut f = Fixture::start("first_build").await?;
+    f.check(STARTER).await?;
+    let lease = f.claim(STARTER, APP).await?;
+    f.change_source(STARTER, APP).await?;
+    let check = f.check(STARTER).await?;
+    assert_eq!(check.created, 0, "runnable key is still held by the worker");
+    f.assert_expected(STARTER, "initial").await?;
+    let lastcheck = check
+        .state
+        .lastcheck
+        .context("persisted supersession checkpoint")?;
+    assert_eq!(lastcheck["reserved"][APP], NEW_SOURCE);
+    let cancel_mode: String = sqlx::query_scalar(
+        "SELECT cancel_mode FROM build_jobs WHERE id = $1 AND state = 'building'",
+    )
+    .bind(lease.job.id.get())
+    .fetch_one(f.pool())
+    .await?;
+    assert_eq!(cancel_mode, "discard");
+    assert!(
+        f.events("build.cancelled").await?.is_empty(),
+        "the worker has not acknowledged"
+    );
+
+    let mut tx = f.pool().begin().await?;
+    PgBuildJobs.release(&mut tx, lease).await?;
+    tx.commit().await?;
+    assert_eq!(
+        f.events("build.cancelled").await?,
+        [json!({
+            "project": STARTER, "repository": REPO, "arch": ARCH, "package": APP,
+            "job_id": lease.job.id, "attempt": lease.job.attempt,
+        })],
+    );
+    // The follow-up check is the same check performed for build.cancelled or by a sweep.
+    assert_eq!(f.check(STARTER).await?.created, 1);
+    f.assert_expected(STARTER, "initial").await?;
+    assert_eq!(
+        job_rows(&f).await?,
+        [
+            (OLD_SOURCE.to_owned(), "cancelled".to_owned()),
+            (NEW_SOURCE.to_owned(), "scheduled".to_owned())
+        ],
+    );
+    assert_eq!(f.check(STARTER).await?.created, 0);
+    assert_eq!(f.job_count(STARTER).await?, 2);
+    f.close().await;
+    Ok(())
+}
+
+async fn job_rows(f: &Fixture) -> Result<Vec<(String, String)>> {
+    Ok(
+        sqlx::query_as("SELECT srcmd5, state FROM build_jobs WHERE repository_id = $1 ORDER BY id")
+            .bind(f.target(STARTER).target.repository_id)
+            .fetch_all(f.pool())
+            .await?,
+    )
+}
+
+#[tokio::test]
+async fn successor_restores_snapshot_and_stale_leader_cannot_schedule() -> Result<()> {
+    let mut f = Fixture::start("first_build").await?;
+    f.check(STARTER).await?;
+    let name = SchedulerEpoch::election_name(&f.epoch.arch);
+    let elector = LeaderElector::new(f.db.db());
+    assert!(elector.acquire(&name, "scenario-b").await?.is_none());
+    assert!(
+        terminate_advisory_lock_holder(&f.db, "leader", &name)
+            .await?
+            .is_some()
+    );
+    let new_leader = elector
+        .acquire(&name, "scenario-b")
+        .await?
+        .context("acquire after failover")?;
+    tokio::time::timeout(Duration::from_secs(5), f.leader.lost()).await?;
+
+    let id = f.target(STARTER).target.repository_id;
+    let error = f
+        .checker
+        .check(&f.epoch, id, &f.targets, &f.states)
+        .await
+        .err()
+        .context("the old epoch must be rejected")?;
+    assert!(
+        matches!(error.downcast_ref::<BuildError>(), Some(BuildError::Fenced)),
+        "{error:#}"
+    );
+
+    f.states.clear();
+    let mut conn = f.pool().acquire().await?;
+    let previous = PgPrpaState
+        .load(&mut conn, &f.targets[&id].target)
+        .await?
+        .context("restore previously recorded target")?;
+    drop(conn);
+    f.states.insert(id, previous.content.clone());
+    f.epoch.epoch = new_leader.epoch();
+    f.leader = new_leader;
+    let check = f.check(STARTER).await?;
+    assert_eq!(
+        check.state, previous.content,
+        "same decision after restoring the target"
+    );
+    assert_eq!(check.created, 0);
+    f.assert_expected(STARTER, "initial").await?;
+    assert_eq!(f.job_count(STARTER).await?, 1);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleting_a_package_wipes_obsolete_results_once() -> Result<()> {
+    let mut f = Fixture::start("first_build").await?;
+    f.check(STARTER).await?;
+    f.import(f.claim(STARTER, APP).await?, BuildOutcome::Succeeded)
+        .await?;
+    f.check(STARTER).await?;
+    Mock::given(method("POST"))
+        .and(path(format!("/v1/repo/{STARTER}/{REPO}/{ARCH}/_wipe")))
+        .and(body_json(json!({ "packages": [APP] })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "generation": 0 })))
+        .expect(1)
+        .mount(&f.server)
+        .await;
+    sqlx::query("UPDATE packages SET deleted_at = now() WHERE project_id = $1 AND name = $2")
+        .bind(f.target(STARTER).project_id)
+        .bind(APP)
+        .execute(f.pool())
+        .await?;
+    assert_eq!(f.check(STARTER).await?.created, 0);
+    f.assert_expected(STARTER, "deleted").await?;
+    assert_eq!(f.check(STARTER).await?.created, 0);
+    f.assert_expected(STARTER, "deleted").await?;
+    f.server.verify().await;
+    f.close().await;
+    Ok(())
+}

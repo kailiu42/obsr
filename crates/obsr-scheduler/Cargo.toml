@@ -7,5 +7,34 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[dependencies]
+anyhow.workspace = true
+bstr.workspace = true
+futures-util.workspace = true
+md-5.workspace = true
+metrics.workspace = true
+moka.workspace = true
+obsr-buildrecipe.workspace = true
+obsr-db.workspace = true
+obsr-model.workspace = true
+obsr-solv.workspace = true
+obsr-storage-client.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+obsr-db = { workspace = true, features = ["testing"] }
+proptest.workspace = true
+serde-saphyr.workspace = true
+wiremock.workspace = true
+
 [lints]
 workspace = true

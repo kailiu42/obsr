@@ -1,0 +1,573 @@
+//! Orchestrate one dependency-ordered target check. The write transaction
+//! starts only after source, repository, and metadata reads are complete.
+use crate::{
+    core::{
+        CheckResult, Decision, Dependency, PackageInput, PrpaInput, Recipe, check::checkpkgs,
+        repo_state::should_publish,
+    },
+    expand::{Expanded, expand},
+    jobs::Writer,
+    meta::{Compared, MetaBatch, MetaRequest, Metadata, QuickChecks},
+    sources::{Prepared, SetupError, Sources},
+};
+use anyhow::{Context, Result, anyhow, bail};
+use obsr_db::{
+    build::{
+        BuildError, SchedulerEpoch,
+        binaries::{BinaryRepository, PgBinaries},
+        jobs::{BuildJobRepository, BuildJobState, CancelMode, CancelOutcome, PgBuildJobs},
+        prpa_state::{
+            PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
+        },
+        scheduling::{SchedulingTarget, TargetJob, list_target_jobs},
+    },
+    events::{self, NewEvent},
+    sign::{PgSigningKeys, SigningKeyRepository},
+    source::meta::RepositoryPathKind,
+};
+use obsr_model::{
+    events::{EventPayload, RepoFinishedV1},
+    types::{
+        BlockMode, LinkedBuildMode, MultibuildName, PackageCode, PackageName, ProjectName,
+        RebuildMode, RepoStateCode,
+    },
+    xml::BuildInfo,
+};
+use obsr_storage_client::StorageClient;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
+
+type Targets = BTreeMap<i64, SchedulingTarget>;
+type States = BTreeMap<i64, PrpaStateUpdate>;
+type Jobs<'a> = BTreeMap<&'a MultibuildName, &'a TargetJob>;
+type Comparisons = BTreeMap<MultibuildName, Compared>;
+
+pub struct Checked {
+    pub state: PrpaStateUpdate,
+    pub links: Vec<(ProjectName, PackageName)>,
+    pub link_projects: Vec<ProjectName>,
+    pub created: usize,
+}
+
+pub struct Checker {
+    pool: PgPool,
+    storage: StorageClient,
+    sources: Sources,
+    metadata: Metadata,
+}
+
+fn search_path(id: i64, targets: &Targets) -> Result<Vec<SchedulingTarget>> {
+    let mut stack = vec![id];
+    let mut seen = BTreeSet::new();
+    let mut path = Vec::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let target = &targets[&id];
+        for dep in target.paths.iter().rev() {
+            if dep.kind == RepositoryPathKind::HostSystem {
+                bail!("cross builds are not supported yet");
+            }
+            if !targets.contains_key(&dep.repository_id) {
+                bail!("repository {} does not exist", dep.target);
+            }
+            stack.push(dep.repository_id);
+        }
+        path.push(target.clone());
+    }
+    Ok(path)
+}
+
+fn build_info<'a>(expanded: &'a Expanded, name: &MultibuildName) -> Option<&'a BuildInfo> {
+    expanded.packages.get(name)?.as_ref().ok()
+}
+
+fn dependencies<'a>(
+    expanded: &'a Expanded,
+    path: &[SchedulingTarget],
+    states: &States,
+) -> BTreeMap<MultibuildName, Vec<Dependency<'a>>> {
+    let mut notready = BTreeSet::new();
+    for repo in path.iter().skip(1) {
+        if let Some(packages) = states
+            .get(&repo.target.repository_id)
+            .and_then(|s| s.lastcheck.as_ref())
+            .and_then(|v| v["notready"].as_array())
+        {
+            for name in packages.iter().filter_map(Value::as_str) {
+                notready.insert((repo.project.as_str(), repo.repository.as_str(), name));
+            }
+        }
+    }
+    let local = &path[0];
+    expanded
+        .packages
+        .iter()
+        .filter_map(|(name, result)| {
+            let deps = result
+                .as_ref()
+                .ok()?
+                .build_dependencies
+                .iter()
+                .filter(|d| d.notmeta != Some(true))
+                .filter_map(|d| {
+                    let source = d.package.as_ref()?;
+                    let project = d.project.as_ref()?;
+                    let repository = d.repository.as_ref()?;
+                    let is_local = project == &local.project && repository == &local.repository;
+                    let source = if is_local {
+                        expanded.source_names.get(source).unwrap_or(source)
+                    } else {
+                        source
+                    };
+                    Some(Dependency {
+                        binary: d.name.as_deref()?,
+                        source,
+                        local: is_local,
+                        remote_notready: notready.contains(&(
+                            project.as_str(),
+                            repository.as_str(),
+                            source.as_str(),
+                        )),
+                    })
+                })
+                .collect();
+            Some((name.clone(), deps))
+        })
+        .collect()
+}
+
+struct Evaluation<'a> {
+    target: &'a SchedulingTarget,
+    prepared: &'a Prepared,
+    expanded: &'a Expanded,
+    previous: &'a Value,
+    jobs: Jobs<'a>,
+    deps: BTreeMap<MultibuildName, Vec<Dependency<'a>>>,
+}
+impl Evaluation<'_> {
+    async fn decide(
+        &self,
+        checker: &Checker,
+        now: time::OffsetDateTime,
+    ) -> Result<(CheckResult, Comparisons)> {
+        let target = self.target;
+        let prepared = self.prepared;
+        let expanded = self.expanded;
+        let (excluded, only) = crate::expand::build_filters(&prepared.config);
+        let summaries = checker.metadata.summaries(&checker.pool, target).await?;
+        let previous: QuickChecks = match self.previous.get("quick") {
+            Some(value) => serde::Deserialize::deserialize(value)?,
+            None => QuickChecks::new(),
+        };
+        let mut compared = Comparisons::new();
+        loop {
+            let mut packages = BTreeMap::new();
+            for (name, package) in &prepared.packages {
+                let info = build_info(expanded, name);
+                let recipe = if package.recipe_excluded(&target.target.arch, &prepared.config) {
+                    Recipe::Excluded
+                } else if let Some(error) = package.error.as_deref() {
+                    Recipe::Broken(error)
+                } else if package.recipe.is_some() {
+                    Recipe::Rpm
+                } else {
+                    Recipe::Missing
+                };
+                let exhausted = &self.previous["exhausted"][name.as_str()];
+                let meta = compared.get(name);
+                let exhausted_at = exhausted["at"].as_i64().filter(|_| {
+                    package
+                        .srcmd5
+                        .as_ref()
+                        .is_some_and(|src| Some(src.as_str()) == exhausted["srcmd5"].as_str())
+                        && exhausted["meta_md5"].as_str().is_none_or(|digest| {
+                            meta.and_then(|m| m.job_meta.as_ref())
+                                .is_some_and(|m| m.md5.as_str() == digest)
+                        })
+                });
+                packages.insert(
+                    name.clone(),
+                    PackageInput {
+                        source_name: expanded.source_names.get(name).or(Some(name)),
+                        release_name: info.and_then(|v| v.releasename.as_deref()),
+                        origin: package.origin,
+                        flags: &package.flags,
+                        source_error: package.source_error.as_deref(),
+                        recipe,
+                        current_job: self.jobs.get(name).is_some_and(|job| {
+                            Some(&job.srcmd5) == package.srcmd5.as_ref()
+                                && job.cancel_mode != Some(CancelMode::Discard)
+                        }),
+                        expansion_error: expanded
+                            .packages
+                            .get(name)
+                            .and_then(|r| r.as_ref().err())
+                            .map(String::as_str),
+                        dependencies: self.deps.get(name).map_or(&[], Vec::as_slice),
+                        meta: meta.map(|m| m.comparison.as_core()),
+                        last_failed: summaries
+                            .get(name)
+                            .is_some_and(|m| m.consecutive_failures > 0),
+                        exhausted_at,
+                        build_error: expanded.build_errors.get(name).map(String::as_str),
+                    },
+                );
+            }
+            let result = checkpkgs(&PrpaInput {
+                arch: &target.target.arch,
+                repository: &target.repository,
+                project_kind: target.project_kind,
+                flags: &prepared.project_flags,
+                block: target.block.unwrap_or(BlockMode::All),
+                rebuild: target.rebuild.unwrap_or(RebuildMode::Transitive),
+                linked_build: target.linked_build.unwrap_or(LinkedBuildMode::Off),
+                now: now.unix_timestamp(),
+                packages,
+                order: &expanded.order,
+                cycles: &expanded.sccs,
+                excludebuild: &excluded,
+                onlybuild: (!only.is_empty()).then_some(&only),
+            });
+            let mut requests = BTreeMap::new();
+            for (name, decision) in &result.decisions {
+                if !matches!(decision, Decision::NeedsMeta) {
+                    continue;
+                }
+                anyhow::ensure!(
+                    !compared.contains_key(name),
+                    "unresolved comparison for {name}"
+                );
+                let info = build_info(expanded, name)
+                    .with_context(|| format!("missing build inputs for {name}"))?;
+                let source = info
+                    .verifymd5
+                    .as_ref()
+                    .or(info.srcmd5.as_ref())
+                    .context("missing build source")?;
+                requests.insert(
+                    name.clone(),
+                    MetaRequest {
+                        source,
+                        dependencies: &info.build_dependencies,
+                        subpackages: &info.subpackages,
+                        force_generate: !self.previous["exhausted"][name.as_str()].is_null(),
+                    },
+                );
+            }
+            if requests.is_empty() {
+                return Ok((result, compared));
+            }
+            let batch = checker
+                .metadata
+                .compare(
+                    &checker.pool,
+                    target,
+                    MetaBatch {
+                        requests: &requests,
+                        previous: &previous,
+                        summaries: &summaries,
+                        now,
+                    },
+                )
+                .await?;
+            anyhow::ensure!(
+                requests.keys().eq(batch.keys()),
+                "incomplete metadata comparison"
+            );
+            compared.extend(batch);
+        }
+    }
+}
+
+impl Checker {
+    pub fn invalidate_links(&self) {
+        self.sources.invalidate_links();
+    }
+    pub fn new(pool: PgPool, storage: StorageClient, cache: PathBuf) -> Self {
+        let sources = Sources::new(storage.clone(), cache);
+        Self::with_sources(pool, storage, sources)
+    }
+    pub fn with_sources(pool: PgPool, storage: StorageClient, sources: Sources) -> Self {
+        let metadata = Metadata::new(storage.clone());
+        Self {
+            pool,
+            storage,
+            sources,
+            metadata,
+        }
+    }
+    async fn broken(
+        &self,
+        epoch: &SchedulerEpoch,
+        target: &SchedulingTarget,
+        previous: Option<&PrpaStateUpdate>,
+        details: String,
+    ) -> Result<Checked> {
+        let state = PrpaStateUpdate {
+            state: RepoStateCode::Broken,
+            details: Some(details),
+            dirty: false,
+            packstatus: previous.map(|s| s.packstatus.clone()).unwrap_or_else(|| {
+                PackStatusSnapshot {
+                    format: 1,
+                    packages: BTreeMap::new(),
+                }
+            }),
+            lastcheck: previous.and_then(|s| s.lastcheck.clone()),
+        };
+        let mut tx = self.pool.begin().await?;
+        PgPrpaState
+            .store_if_changed(&mut tx, epoch, &target.target, &state)
+            .await?;
+        tx.commit().await?;
+        Ok(Checked {
+            state,
+            links: vec![],
+            link_projects: vec![],
+            created: 0,
+        })
+    }
+    pub async fn check(
+        &self,
+        epoch: &SchedulerEpoch,
+        id: i64,
+        targets: &Targets,
+        states: &States,
+    ) -> Result<Checked> {
+        let target = targets.get(&id).context("unknown scheduling target")?;
+        if target.target.arch != epoch.arch {
+            return Err(BuildError::Fenced.into());
+        }
+        let old = states.get(&id);
+        let previous = old
+            .and_then(|s| s.lastcheck.as_ref())
+            .unwrap_or(&Value::Null);
+        let path = match search_path(id, targets) {
+            Ok(path) => path,
+            Err(e) => return self.broken(epoch, target, old, e.to_string()).await,
+        };
+        let prepared = match self.sources.prepare(&self.pool, target, &path).await {
+            Ok(v) => v,
+            Err(e) if e.is::<SetupError>() => {
+                return self.broken(epoch, target, old, e.to_string()).await;
+            }
+            Err(e) => return Err(e),
+        };
+        let (prepared, expanded) = tokio::task::spawn_blocking(move || {
+            let result = expand(&prepared);
+            (prepared, result)
+        })
+        .await?;
+        let mut expanded = match expanded {
+            Ok(v) => v,
+            Err(e) => return self.broken(epoch, target, old, e.to_string()).await,
+        };
+        let mut conn = self.pool.acquire().await?;
+        expanded
+            .resolve_producers(&mut conn, &target.target)
+            .await?;
+        let now = crate::clock(&mut conn).await?;
+        let jobs = list_target_jobs(&mut conn, &target.target).await?;
+        drop(conn);
+        let evaluation = Evaluation {
+            target,
+            prepared: &prepared,
+            expanded: &expanded,
+            previous,
+            jobs: jobs.iter().map(|job| (&job.package_name, job)).collect(),
+            deps: dependencies(&expanded, &path, states),
+        };
+        let (result, compared) = evaluation.decide(self, now).await?;
+        let mut obsolete = BTreeSet::new();
+        if let Some(old) = old {
+            for (name, status) in &old.packstatus.packages {
+                if !prepared.packages.contains_key(name)
+                    || (status.code != PackageCode::Excluded
+                        && matches!(result.decisions.get(name),Some(Decision::Status(s)) if s.code==PackageCode::Excluded))
+                {
+                    obsolete.insert(name.clone());
+                }
+            }
+        }
+        if !obsolete.is_empty() {
+            let mut guard = self.pool.begin().await?;
+            epoch.fence(&mut guard).await?;
+            self.storage
+                .wipe(&prepared.target, &obsolete.into_iter().collect::<Vec<_>>())
+                .await?;
+            guard.commit().await?;
+        }
+        let mut tx = self.pool.begin().await?;
+        epoch.fence(&mut tx).await?;
+        let current = list_target_jobs(&mut tx, &target.target).await?;
+        if current != jobs {
+            return Err(BuildError::Conflict.into());
+        }
+        let sign = if result
+            .decisions
+            .values()
+            .any(|d| matches!(d, Decision::Build(_)))
+        {
+            PgSigningKeys
+                .resolve(&mut tx, &target.project)
+                .await?
+                .is_some()
+        } else {
+            false
+        };
+        let writer = Writer {
+            epoch,
+            target: &target.target,
+            prepared: &prepared,
+            sign,
+            now: now.unix_timestamp(),
+        };
+        let mut reserved = BTreeMap::new();
+        for job in &jobs {
+            let name = &job.package_name;
+            let cancel = match result.decisions.get(name) {
+                None | Some(Decision::Build(_)) => true,
+                Some(Decision::Status(status)) => match status.code {
+                    PackageCode::Disabled | PackageCode::Excluded | PackageCode::Locked => true,
+                    PackageCode::Blocked | PackageCode::Broken | PackageCode::Unresolvable => {
+                        job.state == BuildJobState::Scheduled
+                    }
+                    _ => prepared
+                        .packages
+                        .get(name)
+                        .is_some_and(|p| p.srcmd5.as_ref() != Some(&job.srcmd5)),
+                },
+                Some(Decision::NeedsMeta) => bail!("unresolved decision"),
+            };
+            if !cancel {
+                continue;
+            }
+            let outcome = match job.state {
+                BuildJobState::Signing | BuildJobState::Finished => {
+                    PgBuildJobs
+                        .cancel(&mut tx, epoch, job.job, CancelMode::Discard)
+                        .await?
+                }
+                _ => {
+                    PgBuildJobs
+                        .cancel_package(&mut tx, epoch, &target.target, name, CancelMode::Discard)
+                        .await?
+                        .ok_or(BuildError::Conflict)?
+                        .outcome
+                }
+            };
+            if matches!(outcome, CancelOutcome::Requested { .. })
+                && matches!(result.decisions.get(name), Some(Decision::Build(_)))
+            {
+                reserved.insert(name.clone(), prepared.packages[name].srcmd5.as_ref());
+            }
+        }
+        let mut statuses = BTreeMap::new();
+        let mut changes = BTreeMap::new();
+        let mut digests = BTreeMap::new();
+        let mut exhausted = BTreeMap::new();
+        let mut reasons = Vec::new();
+        for (name, decision) in result.decisions {
+            let status = match decision {
+                Decision::Status(status) => {
+                    if status.code == PackageCode::Scheduled
+                        && let Some(digest) = previous["jobs"][name.as_str()].as_str()
+                    {
+                        digests.insert(name.clone(), digest);
+                    }
+                    if status.code == PackageCode::Failed
+                        && !previous["exhausted"][name.as_str()].is_null()
+                    {
+                        exhausted.insert(name.clone(), &previous["exhausted"][name.as_str()]);
+                    }
+                    status
+                }
+                Decision::Build(request) => {
+                    if !reserved.contains_key(&name) {
+                        let info = expanded
+                            .packages
+                            .get_mut(&name)
+                            .and_then(|r| r.as_mut().ok())
+                            .context("buildinfo missing")?;
+                        let meta = compared[&name]
+                            .job_meta
+                            .as_ref()
+                            .context("job meta missing")?;
+                        let reason = request.reason.as_str();
+                        writer.enqueue(&mut tx, &name, info, meta, reason).await?;
+                        reasons.push(reason);
+                        digests.insert(name.clone(), meta.md5.as_str());
+                        if !request.packagechange.is_empty() {
+                            changes.insert(name.clone(), request.packagechange);
+                        }
+                    }
+                    PackageStatus {
+                        code: PackageCode::Scheduled,
+                        details: None,
+                    }
+                }
+                Decision::NeedsMeta => return Err(anyhow!("missing comparison for {name}")),
+            };
+            statuses.insert(name, status);
+        }
+        let generation = PgBinaries.full_generation(&mut tx, &target.target).await?;
+        let mut published = previous["published_generation"].as_i64();
+        let publish = should_publish(
+            old.map(|s| &s.state),
+            &result.state,
+            Some(generation),
+            published,
+        );
+        if publish {
+            published = Some(generation);
+        }
+        let quick: BTreeMap<_, _> = compared
+            .iter()
+            .filter_map(|(name, c)| c.quick.as_ref().map(|q| (name, q)))
+            .collect();
+        let state = PrpaStateUpdate {
+            state: result.state,
+            details: None,
+            dirty: false,
+            packstatus: PackStatusSnapshot {
+                format: 1,
+                packages: statuses,
+            },
+            lastcheck: Some(
+                json!({"notready":result.notready,"quick":quick,"published_generation":published,"reserved":reserved,"jobs":digests,"exhausted":exhausted,"packagechange":changes}),
+            ),
+        };
+        PgPrpaState
+            .store_if_changed(&mut tx, epoch, &target.target, &state)
+            .await?;
+        if publish {
+            let payload = serde_json::to_value(RepoFinishedV1::new(prepared.target))?;
+            events::append(
+                &mut tx,
+                &NewEvent {
+                    kind: RepoFinishedV1::TYPE,
+                    version: RepoFinishedV1::VERSION.try_into()?,
+                    payload: &payload,
+                },
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        let created = reasons.len();
+        for reason in reasons {
+            metrics::counter!("obsr_scheduler_jobs_created_total","reason"=>reason).increment(1);
+        }
+        Ok(Checked {
+            state,
+            links: prepared.links,
+            link_projects: prepared.link_projects,
+            created,
+        })
+    }
+}

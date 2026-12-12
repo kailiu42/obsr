@@ -3,11 +3,27 @@ use std::future::Future;
 use obsr_db::build::binaries::{Binary, BinaryRepository, FullBinary, PgBinaries};
 use obsr_db::build::{self, BuildError};
 use obsr_model::types::{FileName, MultibuildName, Prpa};
+use obsr_model::xml::ResultList;
 
 use crate::{Backend, BackendError, ByteRange, Download};
 
-/// Lists indexed build results and opens package files or repository-wide selections.
+mod overlay;
+mod status;
+
+pub use status::ResultQuery;
+
+/// Reads build status and opens package files or repository-wide selections.
 pub trait BuildResults: Send + Sync {
+    /// Reads repository and package statuses after applying the requested filters.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selected build scope is missing or cannot be read.
+    fn status(
+        &self,
+        query: &ResultQuery,
+    ) -> impl Future<Output = Result<ResultList, BackendError>> + Send;
+
     /// Lists a package or multibuild flavor's indexed results in filename order.
     ///
     /// # Errors
@@ -56,6 +72,10 @@ pub trait BuildResults: Send + Sync {
 }
 
 impl BuildResults for Backend {
+    async fn status(&self, query: &ResultQuery) -> Result<ResultList, BackendError> {
+        status::status(self, query).await
+    }
+
     async fn list_binaries(
         &self,
         prpa: &Prpa,

@@ -46,6 +46,9 @@ app.kubernetes.io/component: {{ include "obsr.componentName" . | quote }}
 {{- with .shard }}
 obsr.io/storage-shard: {{ .name | quote }}
 {{- end }}
+{{- with .arch }}
+obsr.io/scheduler-arch: {{ . | quote }}
+{{- end }}
 {{- end -}}
 
 {{- define "obsr.labels" -}}

@@ -31,6 +31,9 @@ use tokio::time::{sleep, timeout};
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+#[path = "facade/build_control.rs"]
+mod build_control;
+
 const TARGET: &str = "Factory/standard/x86_64";
 const PACKAGE: &str = "sample:flavor";
 const ARTIFACT: &str = "sample-1-1.x86_64.rpm";

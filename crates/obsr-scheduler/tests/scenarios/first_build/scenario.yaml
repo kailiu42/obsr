@@ -1,0 +1,17 @@
+projects:
+  Inputs:
+    config: |
+      Type: spec
+    binaries:
+      bootstrap: {}
+      vm: {}
+      dep: { source: dep-source, hdrmd5: "fedcba9876543210fedcba9876543210" }
+  Starter:
+    config: |
+      Type: spec
+      Preinstall: bootstrap
+      VMinstall: bootstrap vm
+      Runscripts: bootstrap
+    paths: [Inputs]
+    packages:
+      app: {}

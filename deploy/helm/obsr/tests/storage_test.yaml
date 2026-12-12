@@ -135,3 +135,29 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: srcstore.shards repeats shard name
+
+  - it: adds the scheduler account without dropping other source callers
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-srcstore-primary-config
+    asserts:
+      - equal:
+          path: data["srcstore.yaml"]
+          parse: yaml
+          innerPath: storage.service_auth.allowed_service_accounts
+          value: [system:serviceaccount:obsr:check-api, system:serviceaccount:obsr:check-scheduler]
+
+  - it: allows chart-managed scheduling as the only repo store caller
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      repostore.serviceAuth.allowedServiceAccounts: []
+    documentSelector:
+      path: metadata.name
+      value: check-repostore-main-config
+    asserts:
+      - equal:
+          path: data["repostore.yaml"]
+          parse: yaml
+          innerPath: storage.service_auth.allowed_service_accounts
+          value: [system:serviceaccount:obsr:check-scheduler]

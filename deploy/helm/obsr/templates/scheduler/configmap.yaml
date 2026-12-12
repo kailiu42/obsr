@@ -1,0 +1,8 @@
+{{- if .Values.scheduler.enabled -}}
+{{- range $arch := .Values.scheduler.arches -}}
+{{- $context := dict "root" $ "component" "scheduler" "arch" $arch "nameSuffix" (include "obsr.scheduler.nameSuffix" $arch) "dependencies" (list "database" "redis") }}
+---
+{{- $_ := set $context "configData" (include "obsr.scheduler.configData" $context) }}
+{{ include "obsr.configMap" $context }}
+{{- end -}}
+{{- end -}}

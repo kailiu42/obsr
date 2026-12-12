@@ -1,0 +1,103 @@
+projects:
+  Upstream:
+    config: &spec |
+      Type: spec
+    packages:
+      producer: {}
+    binaries:
+      upstream-lib: { source: producer }
+  Blocked:
+    config: *spec
+    paths: [Upstream]
+    block: all
+    packages:
+      remote: {}
+  Local:
+    config: *spec
+    paths: [Upstream]
+    block: local
+    packages:
+      remote: {}
+  Shadowed:
+    config: *spec
+    paths: [Upstream]
+    block: local
+    packages:
+      remote: {}
+      producer: {}
+      consumer: {}
+    binaries:
+      chain-lib: { source: producer }
+  Never:
+    config: *spec
+    block: never
+    packages:
+      producer: {}
+      consumer: {}
+    binaries:
+      chain-lib: { source: producer }
+  Chain:
+    config: *spec
+    packages:
+      producer: {}
+      consumer: {}
+      tail: {}
+    binaries:
+      chain-lib: { source: producer }
+      consumer-lib: { source: consumer }
+  Errors:
+    config: *spec
+    packages:
+      missing: {}
+      ambiguous: {}
+    binaries:
+      choice-a: { provides: [virtual] }
+      choice-b: { provides: [virtual] }
+  Flags:
+    config: |
+      Type: spec
+      BuildFlags: excludebuild:blacklisted
+    flags: { publish: disable }
+    packages:
+      disabled:
+        spec: producer.spec
+        flags: { build: disable }
+      locked:
+        spec: producer.spec
+        flags: { lock: enable }
+      foreign: {}
+      blacklisted:
+        spec: producer.spec
+  Broken: {}
+  Cycle:
+    config: *spec
+    packages:
+      a: {}
+      b:
+        flags: { useforbuild: disable }
+      tail:
+        spec: cycle-tail.spec
+    binaries:
+      a-lib: { source: a }
+      b-lib: { source: b }
+  Base:
+    config: *spec
+    packages:
+      independent: {}
+      linkedconsumer: {}
+  LinkOff:
+    config: *spec
+    link: Base
+    linkedbuild: "off"
+    binaries: &feature
+      feature: {}
+  LinkLocal:
+    config: *spec
+    link: Base
+    linkedbuild: localdep
+    binaries: *feature
+  LinkAll:
+    config: *spec
+    link: Base
+    linkedbuild: all
+    binaries: *feature

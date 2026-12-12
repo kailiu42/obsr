@@ -7,7 +7,9 @@
 //! RFC-0001 §§3–4; OBSR-10, OBSR-17, and OBSR-18.
 
 mod backend;
+mod build_control;
 mod build_results;
+mod build_targets;
 mod download;
 mod logs;
 pub mod source;
@@ -16,7 +18,8 @@ pub mod testing;
 mod worker_status;
 
 pub use backend::{Backend, BackendError, BackendErrorKind};
-pub use build_results::BuildResults;
+pub use build_control::{BuildControl, BuildControlQuery};
+pub use build_results::{BuildResults, ResultQuery};
 pub use download::{ByteRange, ContentRange, Download, DownloadBody, ParseRangeError};
 pub use logs::{LiveLog, LogEntry, LogSelect, LogService};
 pub use worker_status::WorkerStatusService;

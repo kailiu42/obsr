@@ -3,6 +3,17 @@
   "title": "OBSR Helm chart values",
   "type": "object",
   "additionalProperties": false,
+  "if": {
+    "not": {
+      "required": ["scheduler"],
+      "properties": { "scheduler": { "properties": { "enabled": { "const": true } } } }
+    }
+  },
+  "then": {
+    "properties": {
+      "srcstore": { "$ref": "#/$defs/requireStorageCallers" }
+    }
+  },
   "properties": {
     "fullnameOverride": {
       "type": "string",
@@ -230,17 +241,8 @@
       "properties": { "config": false },
       "unevaluatedProperties": false
     },
-    "srcstore": {
-      "$ref": "#/$defs/storageRole",
-      "if": { "properties": { "enabled": { "const": true } } },
-      "then": {
-        "properties": {
-          "serviceAuth": { "properties": { "allowedServiceAccounts": { "minItems": 1 } } }
-        }
-      }
-    },
+    "srcstore": { "$ref": "#/$defs/storageRole" },
     "repostore": { "$ref": "#/$defs/storageRole" },
-    "scheduler": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
     "dispatcher": {
       "allOf": [{ "$ref": "#/$defs/componentBase" }],
       "unevaluatedProperties": false,
@@ -287,6 +289,26 @@
           }
         }
       }
+    },
+    "scheduler": {
+      "allOf": [{ "$ref": "#/$defs/componentBase" }],
+      "unevaluatedProperties": false,
+      "required": ["arches", "replicas", "solvCacheSizeLimit"],
+      "properties": {
+        "arches": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([a-z0-9_-]{0,61}[a-z0-9])?$",
+            "not": { "const": "0" }
+          }
+        },
+        "replicas": { "minimum": 2 },
+        "solvCacheSizeLimit": { "$ref": "#/$defs/storageSize" }
+      },
+      "if": { "properties": { "enabled": { "const": true } } },
+      "then": { "properties": { "arches": { "minItems": 1 } } }
     },
     "signer": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
     "publisher": { "allOf": [{ "$ref": "#/$defs/componentBase" }] },
@@ -460,9 +482,19 @@
         }
       },
       "if": { "properties": { "enabled": { "const": true } } },
+      "then": { "properties": { "shards": { "minItems": 1 } } }
+    },
+    "requireStorageCallers": {
+      "if": { "properties": { "enabled": { "const": true } } },
       "then": {
-        "properties": { "shards": { "minItems": 1 } }
+        "properties": {
+          "serviceAuth": { "properties": { "allowedServiceAccounts": { "minItems": 1 } } }
+        }
       }
+    },
+    "storageSize": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]*(Ei|Pi|Ti|Gi|Mi|Ki|E|P|T|G|M|k)?$"
     },
     "storageShard": {
       "type": "object",
@@ -481,7 +513,7 @@
           "additionalProperties": false,
           "required": ["size"],
           "properties": {
-            "size": { "type": "string", "pattern": "^[1-9][0-9]*(Ei|Pi|Ti|Gi|Mi|Ki|E|P|T|G|M|k)?$" },
+            "size": { "$ref": "#/$defs/storageSize" },
             "storageClassName": { "$ref": "#/$defs/optionalReference" }
           }
         },

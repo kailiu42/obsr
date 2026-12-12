@@ -45,7 +45,7 @@ readinessProbe:
 {{- end -}}
 
 {{- define "obsr.configName" -}}
-{{- $suffix := include "obsr.componentName" . -}}
+{{- $suffix := default (include "obsr.componentName" .) .nameSuffix -}}
 {{- with .shard -}}
   {{- $suffix = printf "%s-%s" $suffix .name -}}
 {{- end -}}
