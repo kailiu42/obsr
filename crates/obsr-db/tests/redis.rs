@@ -112,10 +112,13 @@ async fn stream_rejects_retries_and_ranges_by_byte_offset() -> TestResult {
     let test = TestRedis::start().await;
     let redis = test.redis();
     redis.append_log("job", 1, 0, b"zero").await?;
+    assert_eq!(redis.log_end("job", 1).await?, Some(4));
     redis.append_log("job", 1, 4, b"\0\xff").await?;
     redis.append_log("job", 1, 6, b"last").await?;
     assert!(redis.append_log("job", 1, 6, b"retry").await.is_err());
     assert!(redis.append_log("job", 1, 5, b"late").await.is_err());
+    assert_eq!(redis.log_end("job", 1).await?, Some(10));
+    assert_eq!(redis.log_end("job", 2).await?, None);
 
     let two = NonZeroUsize::new(2).expect("range limit is nonzero");
     let chunks = redis.read_log("job", 1, 4..6, two).await?;
@@ -149,6 +152,12 @@ async fn stream_rejects_retries_and_ranges_by_byte_offset() -> TestResult {
     );
 
     redis.append_log("job", 1, u64::MAX, b"highest").await?;
+    assert!(
+        redis
+            .log_end("job", 1)
+            .await
+            .is_err_and(|error| error.kind() == redis::ErrorKind::UnexpectedReturnType)
+    );
     let chunks = redis.read_log("job", 1, .., NonZeroUsize::MIN).await?;
     assert_eq!(
         chunks,
@@ -181,6 +190,55 @@ async fn stream_rejects_retries_and_ranges_by_byte_offset() -> TestResult {
     let remaining: i64 = redis::cmd("PTTL").arg(key).query_async(&mut conn).await?;
     assert!((3_590_000..=3_600_000).contains(&remaining));
     assert!(!redis.finish_log("job", 2).await?);
+
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn log_end_survives_trimming_until_the_finished_log_expires() -> TestResult {
+    let test = TestRedis::start().await;
+    let redis = test.redis();
+    redis.append_log("job", 1, 12, b"first").await?;
+    redis.append_log("job", 1, 32, b"\0\xff").await?;
+    assert_eq!(redis.log_end("job", 1).await?, Some(34));
+
+    let mut conn = wire(&test).await?;
+    let key = format!("{}log:job:1", test.key_prefix());
+    let trimmed: usize = redis::cmd("XTRIM")
+        .arg(key)
+        .arg("MAXLEN")
+        .arg(1)
+        .query_async(&mut conn)
+        .await?;
+    assert_eq!(trimmed, 1);
+    let chunks = redis.read_log("job", 1, .., NonZeroUsize::MIN).await?;
+    assert_eq!(
+        chunks,
+        [LogChunk {
+            offset: 32,
+            data: b"\0\xff".to_vec(),
+        }]
+    );
+    assert_eq!(redis.log_end("job", 1).await?, Some(34));
+
+    let ttl = Duration::from_millis(600);
+    let finisher = Redis::new(
+        test.url(),
+        RedisOptions {
+            key_prefix: test.key_prefix().to_owned(),
+            log_ttl: ttl,
+            ..RedisOptions::default()
+        },
+    )?;
+    assert!(finisher.finish_log("job", 1).await?);
+    timeout(ttl + WAIT, async {
+        while redis.log_end("job", 1).await?.is_some() {
+            sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, redis::RedisError>(())
+    })
+    .await??;
 
     test.close().await;
     Ok(())

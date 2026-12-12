@@ -275,7 +275,6 @@ impl Redis {
         offsets: impl RangeBounds<u64> + Send,
         limit: NonZeroUsize,
     ) -> RedisResult<Vec<LogChunk>> {
-        type WireChunk = (String, (String, Vec<u8>));
         let chunks: Vec<WireChunk> = self
             .query(
                 client::cmd("XRANGE")
@@ -286,17 +285,40 @@ impl Redis {
                     .arg(limit.get()),
             )
             .await?;
-        chunks
-            .into_iter()
-            .map(|(id, (field, data))| {
-                let offset = id
-                    .strip_suffix("-1")
-                    .filter(|_| field == "d")
-                    .and_then(|offset| offset.parse().ok())
-                    .ok_or((ErrorKind::UnexpectedReturnType, "invalid log stream entry"))?;
-                Ok(LogChunk { offset, data })
-            })
-            .collect()
+        chunks.into_iter().map(parse_log_chunk).collect()
+    }
+
+    /// Return the exclusive end byte offset of the latest live log chunk, if any.
+    ///
+    /// Trimming older chunks does not change this offset. Missing, expired,
+    /// and empty streams return `None`.
+    ///
+    /// Calling this and then [`Self::append_log`] is not atomic; use a single
+    /// writer per job attempt when resuming a stream from this offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the command fails, times out, returns an invalid
+    /// chunk, or the exclusive end exceeds `u64::MAX`.
+    pub async fn log_end(&self, job: &str, attempt: u32) -> RedisResult<Option<u64>> {
+        let mut chunks: Vec<WireChunk> = self
+            .query(
+                client::cmd("XREVRANGE")
+                    .arg(self.0.keys.log(job, attempt))
+                    .arg("+")
+                    .arg("-")
+                    .arg("COUNT")
+                    .arg(1),
+            )
+            .await?;
+        let Some(chunk) = chunks.pop() else {
+            return Ok(None);
+        };
+        let LogChunk { offset, data } = parse_log_chunk(chunk)?;
+        offset
+            .checked_add(data.len() as u64)
+            .map(Some)
+            .ok_or_else(|| (ErrorKind::UnexpectedReturnType, "log end offset overflow").into())
     }
 
     /// Start the configured retention period at job completion without creating a key.
@@ -420,6 +442,8 @@ pub enum RedisOp {
     AppendLog,
     /// Read log chunks.
     ReadLog,
+    /// Read the exclusive end offset of a live log.
+    LogEnd,
     /// Set a finished stream's retention.
     FinishLog,
     /// Publish a hint.
@@ -441,6 +465,7 @@ impl RedisOp {
             Self::PutCache => "put_cache",
             Self::AppendLog => "append_log",
             Self::ReadLog => "read_log",
+            Self::LogEnd => "log_end",
             Self::FinishLog => "finish_log",
             Self::Publish => "publish",
             Self::Subscribe => "subscribe",
@@ -476,4 +501,15 @@ fn stream_bound(offset: Bound<&u64>, unbounded: &'static str) -> Cow<'static, st
         Bound::Excluded(offset) => Cow::Owned(format!("({offset}-1")),
         Bound::Unbounded => Cow::Borrowed(unbounded),
     }
+}
+
+type WireChunk = (String, (String, Vec<u8>));
+
+fn parse_log_chunk((id, (field, data)): WireChunk) -> RedisResult<LogChunk> {
+    let offset = id
+        .strip_suffix("-1")
+        .filter(|_| field == "d")
+        .and_then(|offset| offset.parse().ok())
+        .ok_or((ErrorKind::UnexpectedReturnType, "invalid log stream entry"))?;
+    Ok(LogChunk { offset, data })
 }
