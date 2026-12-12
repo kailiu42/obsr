@@ -3,6 +3,7 @@
 use obsr_db::advisory;
 use obsr_db::build::jobs::JobAttempt;
 use obsr_db::redis::{Redis, RedisOp, best_effort};
+use obsr_proto::capability::VerifiedCapability;
 use obsr_proto::worker::v1::{StreamLogRequest, StreamLogResponse};
 use tonic::{Request, Status, Streaming};
 
@@ -29,7 +30,16 @@ pub async fn stream(
         .ok_or_else(|| Status::invalid_argument("empty log stream"))?;
     let job_id = chunk.job_id;
     let attempt = chunk.attempt;
-    capability::authorize(g, identity, &metadata, job_id, attempt).await?;
+    let capability = capability::authorize(
+        g,
+        identity,
+        &metadata,
+        job_id,
+        attempt,
+        capability::Use::Live,
+    )
+    .await?
+    .capability;
     drop(metadata);
 
     let redis =
@@ -52,7 +62,7 @@ pub async fn stream(
             .offset
             .checked_add(chunk.data.len() as u64)
             .ok_or_else(|| Status::invalid_argument("log chunk end offset overflow"))?;
-        let acknowledged = append(g, redis, &lock, &job, attempt, &chunk, end).await?;
+        let acknowledged = append(g, redis, &lock, &job, &capability, &chunk, end).await?;
         received_offset = received_offset.max(acknowledged);
         let Some(next) = stream.message().await? else {
             return Ok(StreamLogResponse { received_offset });
@@ -66,7 +76,7 @@ async fn append(
     redis: &Redis,
     lock: &str,
     job: &str,
-    attempt: u32,
+    capability: &VerifiedCapability,
     chunk: &StreamLogRequest,
     end: u64,
 ) -> Result<u64, Status> {
@@ -76,9 +86,14 @@ async fn append(
     advisory::xact_lock(&mut tx, "dispatcher-log", lock)
         .await
         .map_err(unavailable)?;
+    let attempt = chunk.attempt;
     let tail = best_effort(RedisOp::LogEnd, redis.log_end(job, attempt).await)
         .ok_or_else(|| Status::unavailable("could not read live log offset"))?
         .unwrap_or(0);
+    // Waiting for the lock or the tail read can outlive the capability.
+    if capability.is_expired(capability::unix_seconds(g.0.clock.now())?) {
+        return Err(Status::unauthenticated("job capability expired"));
+    }
     let received = if chunk.data.is_empty() || tail >= end {
         // Never acknowledge bytes beyond this client's segment, even if a
         // concurrent stream has already written them.

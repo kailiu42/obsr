@@ -136,8 +136,12 @@ async fn initialize(
         },
     ) {
         Ok(redis) => Some(redis),
-        Err(_) => {
-            tracing::warn!("Valkey could not be configured; dispatcher will use PostgreSQL leases");
+        Err(error) => {
+            tracing::warn!(
+                kind = ?error.kind(),
+                %error,
+                "Valkey could not be configured; dispatcher will use PostgreSQL leases"
+            );
             None
         }
     };

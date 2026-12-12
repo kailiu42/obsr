@@ -41,9 +41,9 @@ pub struct LogEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LiveLog {
-    /// Attempt that produced these bytes; offsets restart on a new attempt.
+    /// Active attempt; offsets restart on a new attempt.
     pub job: JobAttempt,
-    /// Byte offset of the first available byte, which may follow a gap.
+    /// Offset of the first returned byte, or the requested start if `data` is empty.
     pub offset: u64,
     /// Live bytes, at most the requested maximum.
     pub data: Vec<u8>,
@@ -53,16 +53,26 @@ pub struct LiveLog {
 pub trait LogService: Send + Sync {
     /// Reads up to `max_bytes` from the active attempt at or after `start`.
     ///
-    /// A gap before the first retained byte advances the returned offset. A
-    /// later gap ends this read without joining non-contiguous data. Returns
-    /// `None` when no live bytes are available; callers may try the archive.
+    /// Only `Ok(None)` allows falling back to the archive: no attempt is
+    /// dispatched or building. An active attempt returns `Ok(Some(log))` even
+    /// if the caller is caught up, the log was trimmed or expired, Valkey is
+    /// unconfigured or unavailable, or `max_bytes` is zero. If no bytes can be
+    /// returned, `log.data` is empty and `log.offset` equals `start`.
+    ///
+    /// A gap before the first returned byte advances the offset. A later gap
+    /// ends the read without joining non-contiguous data. Callers should track
+    /// [`LiveLog::job`] and restart at offset zero when the attempt changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if PostgreSQL cannot locate the active attempt.
     fn live_log(
         &self,
         prpa: &Prpa,
         package: &MultibuildName,
         start: u64,
         max_bytes: usize,
-    ) -> impl Future<Output = Option<LiveLog>> + Send;
+    ) -> impl Future<Output = Result<Option<LiveLog>, BackendError>> + Send;
 
     /// Opens a completed log with an optional byte range.
     ///
@@ -97,19 +107,19 @@ impl LogService for Backend {
         package: &MultibuildName,
         start: u64,
         max_bytes: usize,
-    ) -> Option<LiveLog> {
-        let redis = self.redis.as_ref()?;
-        if max_bytes == 0 {
-            return None;
-        }
-        let job = match self.active_log_attempt(prpa, package).await {
-            Ok(job) => job?,
-            Err(error) => {
-                tracing::warn!(%error, "could not locate active build log");
-                return None;
-            }
+    ) -> Result<Option<LiveLog>, BackendError> {
+        let Some(job) = self.active_log_attempt(prpa, package).await? else {
+            return Ok(None);
         };
-        read_live_bytes(redis, job, start, max_bytes).await
+        let log = match &self.redis {
+            Some(redis) if max_bytes > 0 => read_live_bytes(redis, job, start, max_bytes).await,
+            _ => LiveLog {
+                job,
+                offset: start,
+                data: Vec::new(),
+            },
+        };
+        Ok(Some(log))
     }
 
     async fn archived_log(
@@ -233,12 +243,7 @@ impl Backend {
     }
 }
 
-async fn read_live_bytes(
-    redis: &Redis,
-    job: JobAttempt,
-    start: u64,
-    max_bytes: usize,
-) -> Option<LiveLog> {
+async fn read_live_bytes(redis: &Redis, job: JobAttempt, start: u64, max_bytes: usize) -> LiveLog {
     let id = job.id.to_string();
     let mut lower = Included(start.saturating_sub(MAX_LIVE_CHUNK_BYTES - 1));
     let mut offset = start;
@@ -282,5 +287,5 @@ async fn read_live_bytes(
             break;
         }
     }
-    (!data.is_empty()).then_some(LiveLog { job, offset, data })
+    LiveLog { job, offset, data }
 }

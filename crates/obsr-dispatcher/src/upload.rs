@@ -143,6 +143,7 @@ fn commit_error(error: ClientError) -> Status {
             400 | 413 | 422 => Status::invalid_argument("storage rejected the result manifest"),
             _ => unavailable(error),
         },
+        ClientError::Transport(error) => unavailable(error.without_url()),
         error => unavailable(error),
     }
 }

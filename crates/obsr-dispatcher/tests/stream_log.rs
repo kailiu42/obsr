@@ -3,14 +3,19 @@
 mod common;
 
 use std::num::NonZeroUsize;
+use std::time::Duration;
 
 use obsr_db::redis::LogChunk;
 use obsr_db::testing::TestRedis;
+use obsr_dispatcher::Clock;
 use obsr_dispatcher::testing::{WORKER_BEARER, rpc_request};
 use obsr_proto::worker::v1::{AssignJob, StreamLogRequest};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Status};
 
-use common::{Fixture, Replica, assign};
+use common::{DEADLINE, Fixture, Replica, assign};
 
 fn chunk(assignment: &AssignJob, offset: u64, data: Vec<u8>) -> StreamLogRequest {
     StreamLogRequest {
@@ -98,6 +103,64 @@ async fn overlapping_streams_on_two_replicas_store_only_one_copy() {
     assert_eq!(data, b"abcdefghijk");
 
     drop((worker, first, second));
+    fixture.close().await;
+    valkey.close().await;
+}
+
+#[tokio::test]
+async fn expired_capability_cannot_append_to_an_open_stream() {
+    let fixture = Fixture::start().await;
+    let valkey = TestRedis::start().await;
+    let redis = valkey.redis();
+    let replica = fixture.replica(Some(redis.clone())).await;
+    fixture.enqueue("expiring-log").await;
+    let mut worker = replica.worker("logging-worker", 1).await;
+    let job = assign(&mut worker).await;
+    let id = job.job_id.to_string();
+    let (tx, rx) = mpsc::channel(1);
+    let request = rpc_request(
+        ReceiverStream::new(rx),
+        WORKER_BEARER,
+        Some(&job.capability_token),
+    )
+    .expect("valid worker RPC metadata");
+    let produce = async {
+        tx.send(chunk(&job, 0, b"first".to_vec()))
+            .await
+            .expect("send first chunk");
+        // Wait for the server to authorize the stream and store the first chunk.
+        while redis
+            .log_end(&id, job.attempt)
+            .await
+            .expect("read log tail")
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+        let now = u64::try_from(fixture.clock.now().unix_timestamp()).expect("fixture time");
+        // The capability extends 60s past the lease, plus 30s verifier skew.
+        fixture
+            .clock
+            .advance(Duration::from_secs(job.lease_expires_at + 91 - now));
+        tx.send(chunk(&job, 5, b"late".to_vec()))
+            .await
+            .expect("send late chunk");
+        drop(tx);
+    };
+    let mut client = replica.rpc();
+    let (result, ()) = timeout(DEADLINE, async {
+        tokio::join!(client.stream_log(request), produce)
+    })
+    .await
+    .expect("log stream completed");
+    let status = result.expect_err("expired stream rejected");
+    assert_eq!(status.code(), Code::Unauthenticated);
+    assert_eq!(
+        redis.log_end(&id, job.attempt).await.expect("log tail"),
+        Some(5)
+    );
+
+    drop((client, worker, replica));
     fixture.close().await;
     valkey.close().await;
 }

@@ -42,6 +42,7 @@ rcgen.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 tonic = { workspace = true, features = ["transport"] }
+tracing-subscriber.workspace = true
 wiremock.workspace = true
 
 [[test]]

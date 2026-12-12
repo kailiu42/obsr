@@ -5,7 +5,7 @@ use std::{collections::HashSet, fs};
 use anyhow::Context as _;
 use obsr_config::components::DispatcherConfig;
 use obsr_db::build::{
-    jobs::{BuildJobRepository, DispatchInputs, JobLease, PgBuildJobs},
+    jobs::{BuildJobRepository, BuildJobState, DispatchInputs, JobLease, PgBuildJobs},
     workers::{PgWorkers, WorkerRepository},
 };
 use obsr_model::{
@@ -104,12 +104,21 @@ impl Grants {
     }
 }
 
+/// Selects which durable assignment checks the RPC needs.
+pub(crate) enum Use {
+    /// Inputs, staging URLs, and live logs require the current active lease.
+    Live,
+    /// Result publication fences the lease atomically and allows idempotent retries.
+    Commit,
+}
+
 pub(crate) async fn authorize(
     g: &Gateway,
     identity: &auth::Identity,
     metadata: &MetadataMap,
     job: u64,
     attempt: u32,
+    usage: Use,
 ) -> Result<Authorized, Status> {
     let rejected = || Status::unauthenticated("valid job capability required");
     let raw = auth::metadata_value(metadata, CAPABILITY_METADATA_KEY).ok_or_else(rejected)?;
@@ -135,10 +144,28 @@ pub(crate) async fn authorize(
         .map_err(unavailable)?
         .filter(|inputs| inputs.job.attempt.get() == attempt)
         .ok_or_else(stale)?;
+    match usage {
+        Use::Live => {
+            let fenced = || Status::failed_precondition("job lease is no longer current");
+            let lease_id = inputs
+                .lease_id
+                .filter(|_| {
+                    matches!(
+                        inputs.state,
+                        BuildJobState::Dispatched | BuildJobState::Building
+                    )
+                })
+                .ok_or_else(fenced)?;
+            capability
+                .ensure_lease(job, attempt, lease_id.get())
+                .map_err(|_| fenced())?;
+        }
+        Use::Commit => {}
+    }
     Ok(Authorized { inputs, capability })
 }
 
-fn unix_seconds(date: OffsetDateTime) -> Result<u64, Status> {
+pub(crate) fn unix_seconds(date: OffsetDateTime) -> Result<u64, Status> {
     u64::try_from(date.unix_timestamp())
         .map_err(|_| Status::internal("job capability time is out of range"))
 }
