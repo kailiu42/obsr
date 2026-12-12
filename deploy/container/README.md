@@ -30,6 +30,16 @@ podman build -f deploy/container/Containerfile --target worker \
 deploy/container/smoke.sh podman "obsr-worker:$tag" obsr-worker
 ```
 
+The openSUSE:Tools repository can retire old builds. If a pinned URL
+returns 404, select a matching `build` and `build-mkbaselibs` release from
+the same repository and distribution. Verify the repository signing key
+fingerprint against the trusted project key, check both RPM signatures
+with `rpmkeys --checksig --verbose`, then compute `sha256sum` for both
+packages. Update `version` and both RPM digests together in the `worker`
+stage of `Containerfile`. Review any key rotation separately; do not
+replace the trusted key digest just to make a build pass. Run the build
+and smoke commands above before submitting the pin update.
+
 To load the Docker-built admin image and exercise the migration Job in a
 restricted namespace, follow the [kind setup](../kind/README.md), then run:
 

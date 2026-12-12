@@ -362,6 +362,45 @@ async fn unavailable_slots_and_malformed_capabilities_are_rejected() {
     outcome(&session.finished(2).await, JobOutcome::Succeeded, true);
 }
 
+#[tokio::test]
+async fn inherited_build_pipes_do_not_drain_the_worker() {
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+    let build = begin(&worker, &mut session, 1).await;
+    build.hold_pipes();
+    build.finish();
+    outcome(&session.finished(1).await, JobOutcome::Succeeded, true);
+    assert!(build.held_pipes());
+    assert_eq!(session.ready().await.free_slots, 1);
+    begin(&worker, &mut session, 2).await.finish();
+    outcome(&session.finished(2).await, JobOutcome::Succeeded, true);
+}
+
+#[tokio::test]
+async fn completed_build_survives_a_prolonged_dispatcher_failover() {
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+    // The tenth UNAVAILABLE arrives after 11.25 seconds of accumulated backoff.
+    worker
+        .gateway
+        .script((0..10).map(|_| CommitReply::Unavailable));
+    begin(&worker, &mut session, 1).await.finish();
+    let finished = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let FromWorker::JobFinished(report) = session.next().await {
+                break report;
+            }
+        }
+    })
+    .await
+    .expect("commit after dispatcher recovery");
+    outcome(&finished, JobOutcome::Succeeded, true);
+    worker.gateway.check_publication(1, 11, |calls| {
+        assert!(calls.iter().all(|call| call.request == calls[0].request));
+    });
+    assert_eq!(worker.gateway.starts(1), 1);
+}
+
 /// W7: retry an idempotent commit on UNAVAILABLE with the newest lease and capability.
 #[tokio::test]
 async fn unavailable_commit_retries_with_renewed_lease() {
@@ -556,6 +595,27 @@ async fn untrusted_input_never_receives_attempt_credentials() {
         0,
         "worker contacted an untrusted HTTPS origin"
     );
+}
+
+#[tokio::test]
+async fn idp_outage_during_early_refresh_preserves_the_valid_token() {
+    // The 60-second refresh margin opens after one second. The first
+    // heartbeat occurs at least one second after the handshake.
+    let mut worker = Worker::start(1, 61).await;
+    let mut session = ready(&mut worker, 1).await;
+    worker.interrupt_idp();
+    session.heartbeat().await;
+    begin(&worker, &mut session, 1).await.finish();
+    outcome(&session.finished(1).await, JobOutcome::Succeeded, true);
+    assert!(worker.refresh_failures() > 0);
+    worker.gateway.check_publication(1, 1, |calls| {
+        assert_eq!(calls[0].access_generation, session.access_generation);
+    });
+    let log = worker.output();
+    assert!(log.contains("HTTP status 503"));
+    assert!(!log.contains("never-log-this-body"));
+    assert!(!log.contains("fixture-access-"));
+    assert!(!log.contains("initial-test-secret"));
 }
 
 #[tokio::test]

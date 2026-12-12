@@ -48,18 +48,24 @@ pub(crate) async fn run(runtime: Arc<Runtime>, hello: Hello) -> Result<()> {
     let mut supervisor = Supervisor::new(runtime, hello.slots);
     let mut delay = Duration::ZERO;
     loop {
-        match supervisor
+        let session = match supervisor
             .connect(&hello, jitter(delay), &mut terminate)
             .await
         {
             None => return supervisor.shutdown_result(),
-            Some(Err(HandshakeError::Upgrade(version))) => supervisor.upgrade(&version),
+            Some(Err(HandshakeError::Upgrade(version))) => {
+                supervisor.upgrade(&version);
+                None
+            }
             Some(Ok(mut connection)) => {
+                let connected_at = Instant::now();
                 let result = supervisor.serve(&mut connection, &mut terminate).await;
+                let uptime = connected_at.elapsed();
                 let Connection {
                     outbox,
                     mut stream,
                     mut reports,
+                    heartbeat,
                     ..
                 } = connection;
                 drop(outbox);
@@ -79,13 +85,23 @@ pub(crate) async fn run(runtime: Arc<Runtime>, hello: Hello) -> Result<()> {
                     }
                     Err(error) => tracing::debug!(%error, "worker session disconnected"),
                 }
-                delay = Duration::ZERO;
+                Some((uptime, heartbeat))
             }
             Some(Err(HandshakeError::Retry(error))) => {
-                tracing::warn!(%error, "worker session handshake failed");
+                tracing::warn!(error = %format_args!("{error:#}"), "worker session handshake failed");
+                None
             }
-        }
-        delay = (delay * 2).clamp(RETRY_MIN, RETRY_MAX);
+        };
+        delay = next_reconnect_delay(delay, session);
+    }
+}
+
+fn next_reconnect_delay(delay: Duration, session: Option<(Duration, Duration)>) -> Duration {
+    // A peer that drops right after Welcome should not reset the backoff.
+    if session.is_some_and(|(uptime, heartbeat)| uptime >= heartbeat) {
+        RETRY_MIN
+    } else {
+        (delay * 2).clamp(RETRY_MIN, RETRY_MAX)
     }
 }
 
@@ -135,7 +151,7 @@ async fn open(gateway: &Gateway, hello: Hello) -> Result<Connection, HandshakeEr
     let (mut client, token_expires) = gateway
         .session_client()
         .await
-        .map_err(|_| anyhow!("worker session authentication unavailable"))?;
+        .context("worker session authentication unavailable")?;
     // Leave room for simultaneous reports from every slot without letting a
     // stalled controller accumulate an unbounded number of control messages.
     let (outbox, receive) = mpsc::channel(2 * hello.slots as usize + 16);
@@ -917,6 +933,24 @@ mod tests {
             .into(),
             committed,
         }
+    }
+
+    #[test]
+    fn short_lived_sessions_back_off_until_one_survives_a_heartbeat_interval() {
+        let heartbeat = Duration::from_secs(5);
+        let brief_session = Some((heartbeat - Duration::from_millis(1), heartbeat));
+        let after_failed_handshake = next_reconnect_delay(Duration::ZERO, None);
+        let after_brief_session = next_reconnect_delay(after_failed_handshake, brief_session);
+        assert!(after_brief_session > after_failed_handshake);
+
+        let after_flapping = (0..10).fold(after_brief_session, |delay, _| {
+            next_reconnect_delay(delay, brief_session)
+        });
+        assert_eq!(after_flapping, RETRY_MAX);
+        assert_eq!(
+            next_reconnect_delay(after_flapping, Some((heartbeat, heartbeat))),
+            after_failed_handshake,
+        );
     }
 
     #[test]

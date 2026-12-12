@@ -18,6 +18,7 @@ use crate::{
 };
 
 const RETRY: Duration = Duration::from_millis(250);
+const MAX_PUBLICATION_DELAY: Duration = Duration::from_secs(10);
 struct Superseded;
 
 impl Job {
@@ -210,7 +211,7 @@ impl Job {
         let mut state = Publication::new(result.outcome);
         let mut cancel = self.cancel.clone();
         let mut manifest = Vec::new();
-        let mut retries = 0;
+        let mut delay = RETRY;
         loop {
             state.step(Event::Cancel(*cancel.borrow_and_update()));
             let outcome = match state.effect {
@@ -243,25 +244,23 @@ impl Job {
             match action {
                 Ok(event) => {
                     state.step(event);
-                    retries = 0;
+                    delay = RETRY;
                 }
-                Err(Failure::Retry) if retries < 8 => {
-                    retries += 1;
+                // W7: the lease, not an attempt count, bounds result retention.
+                // Each retry takes a fresh snapshot of both credentials.
+                Err(Failure::Retry) => {
                     tokio::select! {
-                        _ = sleep(RETRY * retries) => (),
-                        _ = cancel.changed() => (),
+                        _ = sleep(delay) => delay = (delay + RETRY).min(MAX_PUBLICATION_DELAY),
+                        _ = cancel.changed() => delay = RETRY,
                     }
                 }
-                Err(err) => {
+                Err(Failure::Outcome(failure)) => return (failure, false),
+                Err(Failure::Fenced) => {
                     let mode = *cancel.borrow();
-                    if !super::allowed(mode, outcome) && err == Failure::Fenced {
+                    if !super::allowed(mode, outcome) {
                         state.step(Event::Cancel(mode));
-                        continue;
-                    }
-                    match err {
-                        Failure::Outcome(failure) => return (failure, false),
-                        Failure::Retry => return (JobOutcome::Badhost, false),
-                        Failure::Fenced => state.step(Event::Fenced),
+                    } else {
+                        state.step(Event::Fenced);
                     }
                 }
             }

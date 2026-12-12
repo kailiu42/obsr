@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use obsr_buildrecipe::prjconf::{self, FlagValue};
+use obsr_buildrecipe::prjconf::{self, BuildConfig, FlagValue};
 use obsr_model::xml::BuildInfo;
 
 use super::{VmType, rpmlist, vm};
@@ -132,16 +132,20 @@ fn disk_vm(vm: VmType) -> bool {
     matches!(vm, VmType::Kvm | VmType::Qemu)
 }
 
-/// Generates argv (including the tool or cando helper at index zero).
-///
-/// The recipe is inspected here because OBS stores the credential requests and
-/// `@OBS_PACKAGE@` substitution marker in the recipe, not in buildinfo.
+/// The command and whether it exposes uninstalled package archives to the build.
+#[derive(Debug)]
+pub(super) struct Invocation {
+    pub(super) argv: Vec<OsString>,
+    pub(super) exposes_binary_archives: bool,
+}
+
+/// Inspects the recipe and renders argv, including the tool or cando helper at index zero.
 pub(super) fn build(
     cfg: &WorkerConfig,
     root: &Path,
     info: &BuildInfo,
     recipe: &[u8],
-) -> Result<Vec<OsString>> {
+) -> Result<Invocation> {
     render(
         &Settings {
             hostarch: &cfg.worker.hostarch,
@@ -226,10 +230,10 @@ fn render(
     root: &Path,
     info: &BuildInfo,
     recipe: &[u8],
-) -> Result<Vec<OsString>> {
+) -> Result<Invocation> {
     let job = CommandInfo::new(info)?;
     let recipe_name = recipe_name(info)?;
-    let needs_obspackage = inspect_recipe(recipe)?;
+    let features = inspect_recipe(recipe)?;
     let prjconf = prjconf::read_config(job.arch.as_bytes(), job.config.as_bytes());
     if let Some(error) = prjconf.parse_error.as_ref() {
         bail!("invalid project configuration: {error}");
@@ -320,7 +324,7 @@ fn render(
         .rsplit_once(':')
         .filter(|(package, _)| !matches!(*package, "_product" | "_patchinfo"))
         .map_or((job.package, None), |(name, flavor)| (name, Some(flavor)));
-    if needs_obspackage {
+    if features.needs_obspackage {
         args.push(format!("--obspackage={package}").into());
     }
     if let Some(flavor) = flavor {
@@ -331,18 +335,50 @@ fn render(
             .join(recipe_name)
             .into_os_string(),
     );
-    Ok(args)
+    Ok(Invocation {
+        argv: args,
+        exposes_binary_archives: features.needs_binaries
+            || engine_needs_binaries(recipe_name, &prjconf),
+    })
 }
 
-fn inspect_recipe(recipe: &[u8]) -> Result<bool> {
+fn engine_needs_binaries(recipe: &str, config: &BuildConfig) -> bool {
+    // obs-build's recipe_set_buildtype checks the global engine before the
+    // per-format flag. Only these two implicit archive consumers are in P1.
+    let (flag, exposed_engine) = if recipe.ends_with(".spec") {
+        (b"buildengine.spec".as_slice(), b"mock".as_slice())
+    } else if recipe.ends_with(".dsc") {
+        (b"buildengine.dsc".as_slice(), b"debootstrap".as_slice())
+    } else {
+        return false;
+    };
+    let engine = config
+        .buildengine
+        .as_ref()
+        .map(|engine| engine.as_slice())
+        .filter(|engine| !matches!(*engine, b"" | b"0" | b"UNDEFINED"))
+        .or_else(|| config.buildflag(flag).map(FlagValue::as_bytes));
+    engine == Some(exposed_engine)
+}
+
+#[derive(Debug, Default)]
+struct RecipeFeatures {
+    needs_binaries: bool,
+    needs_obspackage: bool,
+}
+
+fn inspect_recipe(recipe: &[u8]) -> Result<RecipeFeatures> {
     const OBS_PACKAGE: &[u8] = b"@OBS_PACKAGE@";
-    let mut needs_obspackage = false;
+    let mut features = RecipeFeatures::default();
     for line in recipe.split(|byte| *byte == b'\n') {
         if let Some(marker) = line
             .strip_prefix(b"#")
             .or_else(|| line.strip_prefix(b"Obs:"))
         {
             match marker.trim_ascii() {
+                b"needsbinariesforbuild" if line.starts_with(b"#") => {
+                    features.needs_binaries = true;
+                }
                 b"needspubkeyforbuild" if line.starts_with(b"#") => {
                     bail!("needspubkeyforbuild is not supported");
                 }
@@ -351,13 +387,13 @@ fn inspect_recipe(recipe: &[u8]) -> Result<bool> {
                 _ => {}
             }
         }
-        if !needs_obspackage {
-            needs_obspackage = line
+        if !features.needs_obspackage {
+            features.needs_obspackage = line
                 .windows(OBS_PACKAGE.len())
                 .any(|window| window == OBS_PACKAGE);
         }
     }
-    Ok(needs_obspackage)
+    Ok(features)
 }
 
 fn push_option(args: &mut Vec<OsString>, key: &'static str, value: impl Into<OsString>) {
@@ -400,6 +436,20 @@ mod tests {
         info
     }
 
+    fn settings(vm_type: VmType) -> Settings<'static> {
+        Settings {
+            vm_type,
+            hostarch: "x86_64",
+            jobs: 8,
+            threads: 4,
+            obs_build: Path::new("/usr/bin/build"),
+            memory: 2048,
+            disk: 10240,
+            swap: 1024,
+            filesystem: "xfs",
+        }
+    }
+
     #[test]
     fn golden_obs_build_argv() {
         for (vm_type, golden) in [
@@ -424,27 +474,64 @@ mod tests {
                 info.file = Some("_service:source:APKBUILD".into());
                 info.config = Some("BuildFlags: setvcs:0\n".into());
             }
-            let settings = Settings {
-                vm_type,
-                hostarch: "x86_64",
-                jobs: 8,
-                threads: 4,
-                obs_build: Path::new("/usr/bin/build"),
-                memory: 2048,
-                disk: 10240,
-                swap: 1024,
-                filesystem: "xfs",
-            };
             let recipe: &[u8] = if vm_type == VmType::Chroot {
                 b"pkgname=sample"
             } else {
                 b"Name: @OBS_PACKAGE@"
             };
-            let args = render(&settings, Path::new("/jobs/0"), &info, recipe).unwrap();
+            let invocation = render(&settings(vm_type), Path::new("/jobs/0"), &info, recipe)
+                .expect("render OBS command");
             assert_eq!(
-                args,
+                invocation.argv,
                 golden.lines().map(OsString::from).collect::<Vec<_>>(),
                 "{vm_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_binary_exposure_follows_recipe_markers_and_effective_engines() {
+        let settings = settings(VmType::Chroot);
+        let mut info = job();
+        for (name, recipe, config, exposed) in [
+            (
+                "sample.spec",
+                "Name: sample\n#\tneedsbinariesforbuild ",
+                "",
+                true,
+            ),
+            ("sample.spec", "#needsbinariesforbuild-other\n", "", false),
+            ("sample.spec", " # needsbinariesforbuild\n", "", false),
+            ("sample.dsc", "Obs: needsbinariesforbuild\n", "", false),
+            ("sample.spec", "", "BuildEngine: mock\n", true),
+            ("sample.dsc", "", "BuildEngine: debootstrap\n", true),
+            ("PKGBUILD", "", "BuildEngine: mock\n", false),
+            (
+                "sample.dsc",
+                "",
+                "BuildFlags: buildengine.dsc:debootstrap\n",
+                true,
+            ),
+            (
+                "sample.spec",
+                "",
+                "BuildFlags: buildengine.spec:mock\n",
+                true,
+            ),
+            (
+                "sample.spec",
+                "",
+                "BuildEngine: debbuild\nBuildFlags: buildengine.spec:mock\n",
+                false,
+            ),
+        ] {
+            info.file = Some(name.into());
+            info.config = Some(config.into());
+            let invocation = render(&settings, Path::new("/jobs/0"), &info, recipe.as_bytes())
+                .expect("render job");
+            assert_eq!(
+                invocation.exposes_binary_archives, exposed,
+                "{name}, {recipe:?}, {config:?}"
             );
         }
     }

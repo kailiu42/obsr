@@ -28,11 +28,11 @@ use super::vm::PodmanRecipe;
 const LOGFILE: &str = ".build.log";
 const LOG_POLL: Duration = Duration::from_millis(250);
 const LOG_TAIL: usize = 10_240;
+const KERNEL_LOG_TAIL: usize = 250;
 
 pub(super) enum End {
     Exited {
         code: Option<i32>,
-        kernel: bool,
         package_error: bool,
     },
     Stopped(JobOutcome),
@@ -78,69 +78,76 @@ pub(super) async fn run(
         .context("capturing obs-build stderr")?;
     // obs-build tees to --logfile and may replace its inode. Drain the separate
     // pipes, retaining only enough output to diagnose errors before it logs.
-    let capture = async { tokio::try_join!(capture_tail(stdout), capture_tail(stderr)) };
-    tokio::pin!(capture);
-    let mut output = None;
-    let completion = {
+    let mut stdout_tail = Vec::new();
+    let mut stderr_tail = Vec::new();
+    let output = {
+        let capture = async {
+            tokio::try_join!(
+                capture_tail(stdout, &mut stdout_tail),
+                capture_tail(stderr, &mut stderr_tail)
+            )
+        };
+        tokio::pin!(capture);
         let monitor = supervise(cfg, root, info, podman, &mut child, stop, sysrq);
         tokio::pin!(monitor);
-        tokio::select! {
-            end = &mut monitor => end,
-            captured = &mut capture => {
-                output = Some(captured);
-                monitor.await
-            }
+        let (completion, captured) = tokio::select! {
+            end = &mut monitor => (end?, None),
+            captured = &mut capture => (monitor.await?, Some(captured)),
+        };
+        match completion {
+            Completion::Stopped(outcome) => return Ok(End::Stopped(outcome)),
+            Completion::Unreaped => return Ok(End::Unreaped),
+            Completion::Exited => {}
         }
-    }?;
-    match completion {
-        Completion::Stopped(outcome) => return Ok(End::Stopped(outcome)),
-        Completion::Unreaped => return Ok(End::Unreaped),
-        Completion::Exited => {}
-    }
-    let output = match output {
-        Some(captured) => captured,
-        None => match time::timeout(cfg.build.kill_grace, capture).await {
-            Ok(captured) => captured,
-            Err(_) => {
-                child.kill_and_wait().await?;
-                note(root, "obs-build exited but left its output pipes open").await?;
-                return Ok(End::Unreaped);
-            }
-        },
-    }
-    .context("reading obs-build diagnostics")?;
+        match captured {
+            Some(captured) => Some(captured),
+            None => time::timeout(cfg.build.kill_grace, capture).await.ok(),
+        }
+    };
 
-    let code = child.kill_and_wait().await?.code();
+    // Descendants can keep stdout or stderr open after the leader exits.
+    // Kill the group regardless, but keep the leader's observed exit status.
+    let code = match child.kill_and_wait().await {
+        Ok(status) => status.code(),
+        Err(error) => {
+            note(root, &format!("could not reap obs-build: {error:#}")).await?;
+            return Ok(End::Unreaped);
+        }
+    };
+    let pipes_open = output
+        .transpose()
+        .context("reading obs-build diagnostics")?
+        .is_none();
     let path = root.join(LOGFILE);
     let mut log = read_log(&path)?;
-    if log.as_ref().is_none_or(|(_, meta)| meta.len() == 0) {
-        let (stdout, stderr) = output;
-        if !stdout.is_empty() || !stderr.is_empty() {
-            let (mut writable, _) =
-                log_file(&path, OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE)?;
-            writable.write_all(&stdout).await?;
-            writable.write_all(&stderr).await?;
-            writable.flush().await?;
-            log = read_log(&path)?;
-        }
+    if log.as_ref().is_none_or(|(_, meta)| meta.len() == 0)
+        && (!stdout_tail.is_empty() || !stderr_tail.is_empty())
+    {
+        let (mut writable, _) = log_file(&path, OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE)?;
+        writable.write_all(&stdout_tail).await?;
+        writable.write_all(&stderr_tail).await?;
+        writable.flush().await?;
+        log = read_log(&path)?;
     }
-    let mut kernel = false;
     let mut package_error = false;
     if let Some((file, meta)) = log {
         let limits = Limits::new(cfg, info);
-        let tail = read_tail(file, meta.len()).await?;
-        kernel = kernel_fault(&tail);
-        package_error = matches!(code, Some(3 | 4)) && package_fault(&tail);
+        let host_error = matches!(code, Some(3 | 4));
+        if host_error {
+            package_error = package_fault(&read_tail(file, meta.len(), LOG_TAIL).await?);
+        }
         if limits.size_exceeded(meta.len()) {
             truncate(root, limits.size).await?;
-            if !matches!(code, Some(3 | 4)) && !kernel {
+            if !host_error {
                 return Ok(End::Stopped(JobOutcome::Failed));
             }
         }
     }
+    if pipes_open {
+        note(root, "obs-build exited but left its output pipes open").await?;
+    }
     Ok(End::Exited {
         code,
-        kernel,
         package_error,
     })
 }
@@ -184,6 +191,12 @@ async fn supervise(
             () = &mut timeout => break StopReason::Timeout,
             _ = poll.tick() => {
                 match log.check(limits).await {
+                    // The leader may have exited during the logfile read.
+                    Ok(Some(StopReason::Kernel)) => match child.has_exited() {
+                        Ok(true) => return Ok(Completion::Exited),
+                        Ok(false) => break StopReason::Kernel,
+                        Err(error) => break StopReason::Monitor(error),
+                    },
                     Ok(Some(reason)) => break reason,
                     Ok(None) => {}
                     Err(error) => break StopReason::Monitor(error),
@@ -367,12 +380,16 @@ impl Group {
         Ok(Self { child, group, exit })
     }
 
-    async fn exited(&mut self) -> Result<()> {
+    fn has_exited(&self) -> Result<bool> {
         // Observe exit without reaping. The leader's PID cannot be recycled
         // until wait(), so the subsequent process-group signal is not racy.
         let pid = self.group.0.context("process group already stopped")?;
         let flags = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
-        while waitid(WaitId::Pid(pid), flags)?.is_none() {
+        Ok(waitid(WaitId::Pid(pid), flags)?.is_some())
+    }
+
+    async fn exited(&mut self) -> Result<()> {
+        while !self.has_exited()? {
             self.exit.recv().await.context("SIGCHLD listener closed")?;
         }
         Ok(())
@@ -485,8 +502,9 @@ impl LogWatch {
             if self.seen != Some(fingerprint) {
                 self.seen = Some(fingerprint);
                 self.last_write = Instant::now();
-                let tail = read_tail(file, len).await?;
-                if kernel_fault(&tail) {
+                if len > KERNEL_LOG_TAIL as u64
+                    && kernel_fault(&read_tail(file, len, KERNEL_LOG_TAIL).await?)
+                {
                     return Ok(Some(StopReason::Kernel));
                 }
             }
@@ -518,21 +536,20 @@ fn read_log(path: &Path) -> Result<Option<(File, Metadata)>> {
     }
 }
 
-async fn read_tail(mut file: File, len: u64) -> Result<Vec<u8>> {
-    let start = len.saturating_sub(LOG_TAIL as u64);
+async fn read_tail(mut file: File, len: u64, limit: usize) -> Result<Vec<u8>> {
+    let start = len.saturating_sub(limit as u64);
     file.seek(SeekFrom::Start(start)).await?;
     let mut tail = Vec::with_capacity((len - start) as usize);
-    file.take(LOG_TAIL as u64).read_to_end(&mut tail).await?;
+    file.take(limit as u64).read_to_end(&mut tail).await?;
     Ok(tail)
 }
 
-async fn capture_tail(mut pipe: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
-    let mut tail = Vec::new();
+async fn capture_tail(mut pipe: impl AsyncRead + Unpin, tail: &mut Vec<u8>) -> io::Result<()> {
     let mut buffer = [0; 8192];
     loop {
         let count = pipe.read(&mut buffer).await?;
         if count == 0 {
-            return Ok(tail);
+            return Ok(());
         }
         let overflow = (tail.len() + count).saturating_sub(LOG_TAIL);
         if overflow > 0 {
@@ -630,6 +647,8 @@ fn strip_timestamp(line: &[u8]) -> &[u8] {
 mod tests {
     use super::*;
 
+    const NULL_DEREFERENCE: &str = "BUG: unable to handle kernel NULL pointer dereference at";
+
     #[test]
     fn distinguishes_guest_faults_from_broken_packages() {
         let short_lockup = b"[ 20s] BUG: soft lockup - CPU#12 stuck for 23s! [make:1]";
@@ -655,7 +674,91 @@ mod tests {
         let stdout = child.child.stdout.take().context("test stdout")?;
         let short = Duration::from_secs(2);
         assert!(child.wait_bounded(short).await?.success());
-        time::timeout(short, capture_tail(stdout)).await??;
+        time::timeout(short, capture_tail(stdout, &mut Vec::new())).await??;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn keeps_exit_status_and_captured_output_when_descendants_hold_open_pipes() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let end = run_shell(
+            root.path(),
+            &["printf 'build stdout\\n'; printf 'build stderr\\n' >&2; sleep 5 & exit 1"],
+        )
+        .await?;
+        assert!(
+            matches!(end, End::Exited { code: Some(1), .. }),
+            "a pipe holder must not override the leader's failure status or drain the worker"
+        );
+        let log = tokio::fs::read_to_string(root.path().join(LOGFILE)).await?;
+        assert!(log.contains("build stdout\n"), "{log}");
+        assert!(log.contains("build stderr\n"), "{log}");
+        assert!(log.contains("left its output pipes open"), "{log}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ignores_kernel_signatures_in_diagnostics_captured_after_exit() -> Result<()> {
+        for (status, code) in [("0", 0), ("1", 1)] {
+            let root = tempfile::tempdir()?;
+            let end = run_shell(
+                root.path(),
+                &[
+                    "printf '%s\\n' \"$1\"; exit \"$2\"",
+                    "obs-build",
+                    NULL_DEREFERENCE,
+                    status,
+                ],
+            )
+            .await?;
+            assert!(
+                matches!(end, End::Exited { code: Some(actual), .. } if actual == code),
+                "the kernel signature changed exit code {code}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn monitors_only_the_last_250_bytes_for_running_kernel_faults() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut log = LogWatch::new(root.path());
+        let limits = Limits {
+            size: 8192,
+            idle: Duration::from_secs(30),
+        };
+        let stale = format!("{NULL_DEREFERENCE}\n{}", "x".repeat(250));
+        tokio::fs::write(&log.path, &stale).await?;
+        assert!(log.check(limits).await?.is_none());
+        tokio::fs::write(&log.path, format!("{stale}\n{NULL_DEREFERENCE}\n")).await?;
+        assert!(matches!(log.check(limits).await?, Some(StopReason::Kernel)));
+        Ok(())
+    }
+
+    async fn run_shell(root: &Path, args: &[&str]) -> Result<End> {
+        let cfg: WorkerConfig = serde_saphyr::from_str_with_options(
+            r#"
+worker: {pool: test}
+gateway: {url: 'https://gateway.example'}
+oidc: {issuer: 'https://idp.example', client_id: test, client_secret_file: /unused}
+storage: {trusted_origins: ['https://storage.example']}
+build: {obs_build: /bin/true, root_dir: /unused, vm_type: chroot, kill_grace: '50ms'}
+cache: {dir: /unused}
+"#,
+            serde_saphyr::options! { strict_booleans: true, },
+        )?;
+        let argv = ["/bin/sh", "-c"]
+            .into_iter()
+            .chain(args.iter().copied())
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let (_stop, stop) = watch::channel(CancelMode::Unspecified);
+        let (_sysrq, sysrq) = mpsc::channel(1);
+        time::timeout(
+            Duration::from_secs(2),
+            run(&cfg, root, &BuildInfo::default(), &argv, None, stop, sysrq),
+        )
+        .await?
     }
 }

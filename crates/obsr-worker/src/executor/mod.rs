@@ -18,6 +18,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 
 use crate::config::WorkerConfig;
+use crate::inputs;
 
 pub(crate) use args::{recipe_name, validate};
 pub(crate) use process::note;
@@ -85,11 +86,19 @@ impl Executor for ObsBuildExecutor {
         if recipe_bytes.len() as u64 > MAX_RECIPE_BYTES {
             return failed(root, &anyhow::anyhow!("build recipe exceeds 16 MiB")).await;
         }
-        let mut argv = match args::build(cfg, root, info, &recipe_bytes) {
-            Ok(argv) => argv,
+        let args::Invocation {
+            mut argv,
+            exposes_binary_archives,
+        } = match args::build(cfg, root, info, &recipe_bytes) {
+            Ok(invocation) => invocation,
             Err(error) => return failed(root, &error).await,
         };
         drop(recipe_bytes);
+        if exposes_binary_archives {
+            inputs::isolate_packages(packages)
+                .await
+                .context("isolating exposed build binaries")?;
+        }
         let rpmlist = match rpmlist::render(info, packages) {
             Ok(rpmlist) => rpmlist,
             Err(error) => return failed(root, &error).await,
@@ -146,17 +155,8 @@ impl Executor for ObsBuildExecutor {
         match report? {
             process::End::Exited {
                 code,
-                kernel,
                 package_error,
-            } => {
-                if kernel && !package_error {
-                    return Ok(BuildResult {
-                        drain: code == Some(4),
-                        ..BuildResult::empty(JobOutcome::Badhost)
-                    });
-                }
-                results::collect(root, vm_type, recipe, info, code, package_error).await
-            }
+            } => results::collect(root, vm_type, recipe, info, code, package_error).await,
             process::End::Stopped(outcome) => Ok(BuildResult::empty(outcome)),
             process::End::Unreaped => Ok(BuildResult {
                 drain: true,
