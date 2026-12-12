@@ -1,5 +1,19 @@
 version: 2
 updates:
+  - package-ecosystem: npm
+    directory: /webui
+    schedule:
+      interval: weekly
+      day: monday
+      time: '03:00'
+      timezone: Asia/Shanghai
+    groups:
+      webui:
+        patterns: ['*']
+        update-types: [minor, patch]
+    commit-message:
+      prefix: webui
+
   - package-ecosystem: docker
     directory: /deploy/container
     schedule:
