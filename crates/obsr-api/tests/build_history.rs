@@ -306,14 +306,22 @@ async fn history_visibility_and_query_failures_are_obs_statuses() {
                 .assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
         }
     }
-    for uri in [
-        "/build/Core/missing/x86_64/_jobhistory",
-        "/build/Core/standard/aarch64/_jobhistory",
-        "/build/Core/standard/aarch64/fakepackage/_history",
+    // recordings/upstream/p1/errors-backend/006-build-history-unknown-repository.body.xml
+    for (target, summary) in [
+        (
+            "/build/Core/missing/x86_64",
+            "project 'Core' has no repository 'missing'",
+        ),
+        (
+            "/build/Core/standard/aarch64",
+            "repository 'Core/standard' has no architecture 'aarch64'",
+        ),
     ] {
-        get(&api, uri)
-            .await
-            .assert_error(StatusCode::NOT_FOUND, "not_found");
+        for endpoint in ["_jobhistory", "fakepackage/_history"] {
+            get(&api, &format!("{target}/{endpoint}"))
+                .await
+                .assert_backend_error(StatusCode::NOT_FOUND, summary);
+        }
     }
     get(&api, "/build/Core/standard/x86_64/missing/_history")
         .await

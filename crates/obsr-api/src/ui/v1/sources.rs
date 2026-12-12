@@ -25,7 +25,7 @@ use crate::{
     auth::Principal,
     authz::{LockMode, Subject},
     error::ApiError,
-    routes::files::read_directory,
+    routes::files::{read_directory, read_error},
     source::{self, invalid},
     ui::UiError,
 };
@@ -381,7 +381,8 @@ async fn current_source(
         rev: Some(head.rev.to_string().parse().map_err(ApiError::internal)?),
         ..ReadOptions::default()
     };
-    let linkinfo = match read_directory(state, subject, project, package, &options).await {
+    let directory = read_directory(state, subject, project, package, &options, read_error).await;
+    let linkinfo = match directory {
         Ok(directory) => directory.items.into_iter().find_map(|item| match item {
             DirectoryItem::LinkInfo(info) => Some(info.into()),
             _ => None,
@@ -455,7 +456,8 @@ async fn files(
         expand: query.expand.unwrap_or_default(),
         ..ReadOptions::default()
     };
-    let directory = read_directory(&state, &subject, &project, &package, &options).await?;
+    let directory =
+        read_directory(&state, &subject, &project, &package, &options, read_error).await?;
     let mut files = Vec::with_capacity(directory.items.len());
     let mut linkinfo = None;
     for item in directory.items {

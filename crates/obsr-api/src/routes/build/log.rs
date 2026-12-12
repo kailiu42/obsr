@@ -108,7 +108,7 @@ pub(crate) async fn get(
         let info = reads
             .archived_log_entry(&target, &package, which)
             .await
-            .map_err(|error| archive_error(&package, error))?;
+            .map_err(|error| archive_error(&package, error, entry))?;
         return log_entry(info);
     }
     archived(reads.as_ref(), &target, &package, which, offsets).await
@@ -134,7 +134,7 @@ async fn archived(
         let size = reads
             .archived_log_entry(target, package, which)
             .await
-            .map_err(|error| archive_error(package, error))?
+            .map_err(|error| archive_error(package, error, false))?
             .len;
         let start = if offsets.start < 0 {
             size.saturating_sub(offsets.start.unsigned_abs())
@@ -162,16 +162,17 @@ async fn archived(
     let log = reads
         .archived_log(target, package, which, range)
         .await
-        .map_err(|error| archive_error(package, error))?;
+        .map_err(|error| archive_error(package, error, false))?;
     Ok(text(Body::from_stream(log.body), Some(log.len)))
 }
 
-fn archive_error(package: &MultibuildName, error: BuildReadError) -> ApiError {
+fn archive_error(package: &MultibuildName, error: BuildReadError, entry: bool) -> ApiError {
     if error.kind() == BackendErrorKind::NotFound {
-        ApiError::new(
+        // Only the log stream goes through the upstream watcher handoff.
+        let prefix = if entry { "" } else { "remote error: " };
+        ApiError::backend(
             StatusCode::NOT_FOUND,
-            "not_found",
-            format!("package '{package}' has no logfile"),
+            format!("{prefix}package '{package}' has no logfile"),
         )
     } else {
         error.into()

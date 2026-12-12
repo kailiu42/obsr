@@ -29,7 +29,6 @@ body = { kind = "ignore" }
 [[steps]]
 kind = "http"
 name = "raise-source-protection"
-pending = { refs = ["OBSR-160"], reason = "Package protection denial uses the project authorization error code", only = "diff", http = 403 }
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:compat-errors-protection/demo/_meta", body_file = "data/errors-protection/protected.xml", headers = { Accept = "application/xml", "Content-Type" = "application/xml" } }
 expect = { status = 403, schema = "status.rng" }

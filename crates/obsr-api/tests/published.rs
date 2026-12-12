@@ -169,13 +169,14 @@ async fn published_endpoints_require_bearer_and_hide_inaccessible_resources() {
             "No permission for binaries from project Restricted",
         );
     }
+    // crates/obsr-compat-qa/recordings/upstream/p1/errors-backend: published-missing-file
     for path in [
+        "/published/Core/standard/x86_64/missing.rpm",
         "/published/Core/missing",
         "/published/Core/standard/repodata/missing",
     ] {
         let response = api.call(Method::GET, path, Some(BOB), "").await;
-        response.assert_error(StatusCode::NOT_FOUND, "not_found");
-        assert_summary(&response, "no such file");
+        response.assert_backend_error(StatusCode::NOT_FOUND, "no such file");
     }
     for (path, code) in [
         ("/published/Core?view=ymp", "unsupported"),

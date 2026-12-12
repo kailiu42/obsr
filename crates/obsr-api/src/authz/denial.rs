@@ -39,7 +39,7 @@ pub enum Denial {
     #[error("No permission to change project protection level")]
     ProjectProtection,
     /// The subject cannot change the package's protection level.
-    #[error("No permission to change package protection level")]
+    #[error("admin rights are required to raise the protection level of a package")]
     PackageProtection,
     /// The requested modification is blocked by a lock.
     #[error("The target is locked")]

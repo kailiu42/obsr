@@ -185,7 +185,7 @@ async fn list(
 ) -> Result<Response, ApiError> {
     let children = backend.list(target, path).await.map_err(|error| {
         if error.kind() == BackendErrorKind::NotFound {
-            ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such file")
+            ApiError::backend(StatusCode::NOT_FOUND, "no such file")
         } else {
             error.into()
         }
