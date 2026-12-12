@@ -61,6 +61,48 @@ test("decodes split UTF-8 and resumes from the last event after the requested de
   expect(ids).toEqual([null, "mark"]);
 });
 
+test("reconnects with the last event ID after three keepalive-only streams close", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(0);
+  const ids: (string | null)[] = [];
+  const encoder = new TextEncoder();
+  const event = encoder.encode("id: mark\ndata: tick\n\n");
+  const ping = encoder.encode(": ping\n\n");
+  server.use(
+    http.get(path, ({ request }) => {
+      ids.push(request.headers.get("Last-Event-ID"));
+      return eventStream(ids.length === 1 ? event : ping);
+    }),
+  );
+  stop = subscribe(path, handlers);
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(ids).toEqual([null, "mark", "mark", "mark", "mark"]);
+  expect(handlers.onEvent).toHaveBeenCalledExactlyOnceWith({
+    event: "message",
+    data: "tick",
+    id: "mark",
+  });
+  expect(handlers.onFallback).not.toHaveBeenCalled();
+  expect(handlers.onStop).not.toHaveBeenCalled();
+});
+
+test("a comment resets the failure count after empty streams", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(0);
+  let calls = 0;
+  const comment = new TextEncoder().encode(":\n\n");
+  server.use(
+    http.get(path, () =>
+      ++calls === 3 ? eventStream(comment) : eventStream(),
+    ),
+  );
+  stop = subscribe(path, handlers);
+  await vi.advanceTimersByTimeAsync(6_999);
+  expect(calls).toBe(5);
+  expect(handlers.onFallback).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(calls).toBe(6);
+  expect(handlers.onFallback).toHaveBeenCalledTimes(1);
+});
+
 test.each([401, 403, 404])("stops on HTTP %i", async (status) => {
   server.use(http.get(path, () => new HttpResponse(null, { status })));
   stop = subscribe(path, handlers);
@@ -72,18 +114,102 @@ test.each([401, 403, 404])("stops on HTTP %i", async (status) => {
   );
 });
 
-test("falls back once after three failed attempts", async () => {
+test.each([
+  { label: "empty streams", response: () => eventStream() },
+  {
+    label: "HTTP 429 responses",
+    response: () => new HttpResponse(null, { status: 429 }),
+  },
+  {
+    label: "HTTP 503 responses",
+    response: () => new HttpResponse(null, { status: 503 }),
+  },
+])("falls back once after three $label", async ({ response }) => {
   let calls = 0;
   server.use(
     http.get(path, () => {
       calls++;
-      return new HttpResponse(null, { status: 503 });
+      return response();
     }),
   );
   stop = subscribe(path, handlers);
   await vi.advanceTimersByTimeAsync(10000);
   expect(calls).toBe(3);
   expect(handlers.onFallback).toHaveBeenCalledTimes(1);
+  expect(handlers.onStop).not.toHaveBeenCalled();
+});
+
+test.each([
+  { status: 429, header: "3", delay: 3_000 },
+  { status: 503, header: "3", delay: 3_000 },
+  { status: 429, header: "120", delay: 30_000 },
+  { status: 503, header: "1", delay: 1_125 },
+  { status: 503, header: "3.5", delay: 1_125 },
+  { status: 500, header: "3", delay: 1_125 },
+])(
+  "waits $delay ms after HTTP $status with Retry-After: $header",
+  async ({ status, header, delay }) => {
+    vi.spyOn(Math, "random").mockReturnValue(0.625);
+    let calls = 0;
+    server.use(
+      http.get(path, () => {
+        const headers = ++calls === 1 ? { "Retry-After": header } : undefined;
+        return new HttpResponse(null, { status, headers });
+      }),
+    );
+    stop = subscribe(path, handlers);
+    await vi.advanceTimersByTimeAsync(delay - 1);
+    expect(calls).toBe(1);
+    expect(handlers.onStop).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(2);
+
+    // The first response's Retry-After does not replace the backoff.
+    await vi.advanceTimersByTimeAsync(2_249);
+    expect(calls).toBe(2);
+    expect(handlers.onFallback).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(3);
+    expect(handlers.onFallback).toHaveBeenCalledTimes(1);
+  },
+);
+
+test("respects the final Retry-After before fallback can resubscribe", async () => {
+  server.use(
+    http.get(
+      path,
+      () =>
+        new HttpResponse(null, {
+          status: 503,
+          headers: { "Retry-After": "3" },
+        }),
+    ),
+  );
+  stop = subscribe(path, handlers);
+  await vi.advanceTimersByTimeAsync(8_999);
+  expect(handlers.onFallback).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(handlers.onFallback).toHaveBeenCalledTimes(1);
+});
+
+test("does not shorten the SSE retry interval for a smaller Retry-After", async () => {
+  let calls = 0;
+  const stream = new TextEncoder().encode("retry: 4000\n: ping\n\n");
+  server.use(
+    http.get(path, () =>
+      ++calls === 2
+        ? new HttpResponse(null, {
+            status: 503,
+            headers: { "Retry-After": "3" },
+          })
+        : eventStream(stream),
+    ),
+  );
+  stop = subscribe(path, handlers);
+  await vi.advanceTimersByTimeAsync(7_999);
+  expect(calls).toBe(2);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(calls).toBe(3);
 });
 
 test("aborts the open request on unsubscribe", async () => {
