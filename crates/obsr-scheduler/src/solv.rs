@@ -7,10 +7,14 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, ensure};
 use futures_util::future::BoxFuture;
+use md5::{Digest as _, Md5};
 use obsr_model::types::Prpa;
 use obsr_storage_client::{StorageClient, v1::OBSR_FULL_GENERATION};
-use reqwest::StatusCode;
+use reqwest::{Response, StatusCode};
 use tempfile::NamedTempFile;
+
+// Bound the serialized bytes held in memory for any one repository snapshot.
+const MAX_SOLV_BYTES: usize = 128 * 1024 * 1024;
 
 /// One trusted repostore snapshot, owned independently of any libsolv pool.
 #[derive(Debug, Clone)]
@@ -55,53 +59,62 @@ impl CachedSolv {
             .join(target.arch().as_str());
         let cache_path = directory.join("full.solv");
         let cached = {
-            let cache_path = cache_path.clone();
-            match tokio::task::spawn_blocking(move || CachedFile::open(&cache_path, repository_id))
+            let path = cache_path.clone();
+            match tokio::task::spawn_blocking(move || CachedFile::open(&path, repository_id))
                 .await?
             {
                 Ok(cached) => cached,
                 Err(error) => {
-                    tracing::warn!(%target, %error, "could not read scheduler solv cache");
+                    discard_bad_cache(target, &cache_path, &error).await;
                     None
                 }
             }
         };
         let known_generation = cached.as_ref().map(|cached| cached.generation);
-        let response = self.storage.get_full_solv(target, known_generation).await?;
-        let generation = response
-            .headers()
-            .get(OBSR_FULL_GENERATION)
-            .context("missing full repository generation")?
-            .to_str()?
-            .parse::<u64>()
-            .context("invalid full repository generation")?;
+        let mut response = self.storage.get_full_solv(target, known_generation).await?;
 
-        let bytes = if response.status() == StatusCode::NOT_MODIFIED {
+        if response.status() == StatusCode::NOT_MODIFIED {
             let cached = cached.context("repostore returned 304 without a cached snapshot")?;
+            let generation = response_generation(&response)?;
             ensure!(
                 generation == cached.generation,
                 "repostore returned 304 for a different generation"
             );
-            tokio::task::spawn_blocking(move || cached.read()).await??
-        } else {
-            let bytes = Arc::<[u8]>::from(response.bytes().await?.as_ref());
-            let cached_bytes = Arc::clone(&bytes);
-            if let Err(error) = tokio::task::spawn_blocking(move || {
-                store(
-                    &directory,
-                    &cache_path,
-                    repository_id,
-                    generation,
-                    &cached_bytes,
-                )
-            })
-            .await?
-            {
-                // A full or read-only cache volume must not hide a healthy repository.
-                tracing::warn!(%target, %error, "could not write scheduler solv cache");
+            match tokio::task::spawn_blocking(move || cached.read()).await? {
+                Ok(bytes) => {
+                    return Ok(RepositorySolv {
+                        target: target.clone(),
+                        generation,
+                        bytes,
+                    });
+                }
+                Err(error) => discard_bad_cache(target, &cache_path, &error).await,
             }
-            bytes
-        };
+            // Revalidation confirmed only the generation, not the on-disk bytes.
+            response = self.storage.get_full_solv(target, None).await?;
+            ensure!(
+                response.status() != StatusCode::NOT_MODIFIED,
+                "repostore returned 304 for an unconditional snapshot request"
+            );
+        }
+
+        let generation = response_generation(&response)?;
+        let bytes = read_response(response, MAX_SOLV_BYTES).await?;
+        let cached_bytes = Arc::clone(&bytes);
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            store(
+                &directory,
+                &cache_path,
+                repository_id,
+                generation,
+                &cached_bytes,
+            )
+        })
+        .await?
+        {
+            // A full or read-only cache volume must not hide a healthy repository.
+            tracing::warn!(%target, %error, "could not write scheduler solv cache");
+        }
         Ok(RepositorySolv {
             target: target.clone(),
             generation,
@@ -120,12 +133,50 @@ impl SolvProvider for CachedSolv {
     }
 }
 
-const HEADER_SIZE: u64 = 24;
+fn response_generation(response: &Response) -> Result<u64> {
+    response
+        .headers()
+        .get(OBSR_FULL_GENERATION)
+        .context("missing full repository generation")?
+        .to_str()?
+        .parse()
+        .context("invalid full repository generation")
+}
+
+async fn read_response(mut response: Response, max_bytes: usize) -> Result<Arc<[u8]>> {
+    let size = response.content_length().unwrap_or_default();
+    ensure!(
+        size <= max_bytes as u64,
+        "solver snapshot exceeds {max_bytes} bytes"
+    );
+    let mut bytes = Vec::with_capacity(usize::try_from(size)?);
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            chunk.len() <= max_bytes - bytes.len(),
+            "solver snapshot exceeds {max_bytes} bytes"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes.into())
+}
+
+async fn discard_bad_cache(target: &Prpa, path: &Path, error: &io::Error) {
+    tracing::warn!(%target, %error, "could not read scheduler solv cache");
+    if let Err(error) = tokio::fs::remove_file(path).await
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(%target, %error, "could not discard scheduler solv cache");
+    }
+}
+
+const HEADER_SIZE: u64 = 40;
 
 struct CachedFile {
     file: File,
+    repository_id: i64,
     generation: u64,
     size: usize,
+    checksum: [u8; 16],
 }
 
 impl CachedFile {
@@ -146,24 +197,45 @@ impl CachedFile {
         file.read_exact(&mut generation)?;
         file.read_exact(&mut size)?;
         let size = u64::from_be_bytes(size);
-        if file.metadata()?.len().checked_sub(HEADER_SIZE) != Some(size) {
+        if size > MAX_SOLV_BYTES as u64
+            || file.metadata()?.len().checked_sub(HEADER_SIZE) != Some(size)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid solver cache length",
             ));
         }
+        let mut checksum = [0; 16];
+        file.read_exact(&mut checksum)?;
         Ok(Some(Self {
             file,
+            repository_id,
             generation: u64::from_be_bytes(generation),
             size: usize::try_from(size).map_err(io::Error::other)?,
+            checksum,
         }))
     }
 
     fn read(mut self) -> io::Result<Arc<[u8]>> {
         let mut bytes = vec![0; self.size];
         self.file.read_exact(&mut bytes)?;
+        if self.checksum != cache_checksum(self.repository_id, self.generation, &bytes) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid solver cache checksum",
+            ));
+        }
         Ok(bytes.into())
     }
+}
+
+fn cache_checksum(repository_id: i64, generation: u64, bytes: &[u8]) -> [u8; 16] {
+    // This detects accidental damage in the private cache, not untrusted input.
+    let mut digest = Md5::new();
+    digest.update(repository_id.to_be_bytes());
+    digest.update(generation.to_be_bytes());
+    digest.update(bytes);
+    digest.finalize().into()
 }
 
 fn store(
@@ -179,15 +251,46 @@ fn store(
     file.write_all(&generation.to_be_bytes())?;
     let size = u64::try_from(bytes.len()).map_err(io::Error::other)?;
     file.write_all(&size.to_be_bytes())?;
+    file.write_all(&cache_checksum(repository_id, generation, bytes))?;
     file.write_all(bytes)?;
+    file.as_file().sync_all()?;
     // Keep the generation and the payload in the same replacement operation.
     file.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    File::open(directory)?.sync_all()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Seek as _, SeekFrom};
+
+    use obsr_model::types::ProjectName;
+    use obsr_storage_client::{
+        CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardEndpoint, ShardId,
+        ShardKind, ShardRouter,
+    };
+    use wiremock::matchers::{header, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    struct Catalog(ShardEndpoint);
+
+    impl ShardCatalog for Catalog {
+        fn endpoints(&self) -> CatalogFuture<'_, Vec<ShardEndpoint>> {
+            Box::pin(async { Ok(vec![self.0.clone()]) })
+        }
+
+        fn placement<'a>(
+            &'a self,
+            _: &'a ProjectName,
+        ) -> CatalogFuture<'a, Option<ProjectPlacement>> {
+            Box::pin(async {
+                Ok(Some(ProjectPlacement {
+                    src: ShardId(1),
+                    repo: self.0.id,
+                }))
+            })
+        }
+    }
 
     #[test]
     fn generation_stays_bound_to_open_snapshot_after_replacement() -> Result<()> {
@@ -215,6 +318,86 @@ mod tests {
         let path = directory.path().join("full.solv");
         store(directory.path(), &path, 41, 1, b"old snapshot")?;
         assert!(CachedFile::open(&path, 42)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn corrupted_payload_is_refetched_after_304_and_replaced() -> Result<()> {
+        let server = MockServer::start().await;
+        let directory = tempfile::tempdir()?;
+        let target: Prpa = "home:alice/standard/x86_64".parse()?;
+        let url: reqwest::Url = server.uri().parse()?;
+        let token = directory.path().join("token");
+        fs::write(&token, "test-token\n")?;
+        let storage = StorageClient::new(
+            ShardRouter::new(Arc::new(Catalog(ShardEndpoint {
+                id: ShardId(2),
+                kind: ShardKind::Repository,
+                name: "repository".into(),
+                internal_url: url.clone(),
+                external_url: url,
+            }))),
+            ServiceToken::new(token),
+        )?;
+        let provider = CachedSolv::new(storage, directory.path().to_owned());
+        let cache_dir = directory.path().join("home:alice/standard/x86_64");
+        let cache_path = cache_dir.join("full.solv");
+        let snapshot = b"repository snapshot";
+        store(&cache_dir, &cache_path, 41, 17, snapshot)?;
+        {
+            let mut file = fs::OpenOptions::new().write(true).open(&cache_path)?;
+            file.seek(SeekFrom::Start(HEADER_SIZE))?;
+            file.write_all(b"!")?;
+        }
+
+        let route = "/v1/repo/home:alice/standard/x86_64/_full.solv";
+        Mock::given(path(route))
+            .and(header("if-none-match", "\"17\""))
+            .respond_with(ResponseTemplate::new(304).insert_header(OBSR_FULL_GENERATION, "17"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(path(route))
+            .and(|request: &wiremock::Request| !request.headers.contains_key("if-none-match"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header(OBSR_FULL_GENERATION, "17")
+                    .set_body_bytes(snapshot),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let repaired = provider.load(&target, 41).await?;
+        assert_eq!(
+            (repaired.generation, &*repaired.bytes),
+            (17, snapshot.as_slice())
+        );
+        let revalidated = provider.load(&target, 41).await?;
+        assert_eq!(&*revalidated.bytes, snapshot);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn solver_download_bounds_known_and_unknown_body_lengths() -> Result<()> {
+        let server = MockServer::start().await;
+        for (route, expected_length) in [("/known", Some(5)), ("/chunked", None)] {
+            let mut response = ResponseTemplate::new(200).set_body_bytes(b"12345");
+            if expected_length.is_none() {
+                response = response.insert_header("transfer-encoding", "chunked");
+            }
+            Mock::given(path(route))
+                .respond_with(response)
+                .mount(&server)
+                .await;
+
+            let response = reqwest::get(format!("{}{route}", server.uri())).await?;
+            assert_eq!(response.content_length(), expected_length);
+            let error = read_response(response, 4)
+                .await
+                .expect_err("oversized solver snapshot must be rejected");
+            assert_eq!(error.to_string(), "solver snapshot exceeds 4 bytes");
+        }
         Ok(())
     }
 }

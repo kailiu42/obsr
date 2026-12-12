@@ -171,20 +171,23 @@ impl Scheduler {
                                 score::refresh(pool, epoch).await.context("score new scheduling jobs")?;
                             }
                         }
-                        Err(error) => match build_error(&error) {
-                            Some(BuildError::Fenced) => return Err(error),
-                            Some(BuildError::Conflict) => queue.push(id, Priority::Med),
-                            _ => {
-                                tracing::warn!(repository_id = id, error = %error, "prpa check failed");
-                                let mut tx = pool.begin().await?;
-                                PgPrpaState.mark_dirty(&mut tx, epoch, std::slice::from_ref(&target.target)).await?;
-                                tx.commit().await?;
-                                if let Some(previous) = state.states.get_mut(&id) {
-                                    previous.dirty = true;
+                        Err(error) => {
+                            let retry = match build_error(&error) {
+                                Some(BuildError::Fenced) => return Err(error),
+                                Some(BuildError::Conflict) => POLL_INTERVAL,
+                                _ => {
+                                    tracing::warn!(repository_id = id, error = %error, "prpa check failed");
+                                    CHECK_RETRY
                                 }
-                                queue.push(id, Priority::Med);
-                                queue.delay(id, origin.elapsed().as_secs() + CHECK_RETRY.as_secs());
+                            };
+                            let mut tx = pool.begin().await?;
+                            PgPrpaState.mark_dirty(&mut tx, epoch, std::slice::from_ref(&target.target)).await?;
+                            tx.commit().await?;
+                            if let Some(previous) = state.states.get_mut(&id) {
+                                previous.dirty = true;
                             }
+                            queue.push(id, Priority::Med);
+                            queue.delay(id, origin.elapsed().as_secs() + retry.as_secs());
                         }
                     }
                 }

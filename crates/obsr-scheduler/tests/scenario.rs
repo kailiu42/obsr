@@ -8,13 +8,14 @@ use obsr_db::{
     build::{
         BuildError, SchedulerEpoch,
         jobs::{BuildJobRepository, PgBuildJobs},
-        meta::{BuildMetaRepository, PgBuildMeta},
+        meta::{BuildMetaContents, BuildMetaRepository, PgBuildMeta, meta_md5},
         prpa_state::{PgPrpaState, PrpaStateRepository},
+        success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository},
     },
     leader::LeaderElector,
     testing::terminate_advisory_lock_holder,
 };
-use obsr_model::types::BuildOutcome;
+use obsr_model::types::{BuildOutcome, MultibuildName, PackageCode};
 use serde_json::json;
 use wiremock::{
     Mock, ResponseTemplate,
@@ -24,6 +25,163 @@ use wiremock::{
 const CHANGED_HDR: &str = "fedcba9876543210fedcba9876543210";
 const STARTER: &str = "Starter";
 const APP: &str = "app";
+
+#[tokio::test]
+async fn a_stale_search_path_rolls_back_jobs_and_completion() -> Result<()> {
+    let mut f = Fixture::start("first_build").await?;
+    let id = f.target(STARTER).target.repository_id;
+    f.race_solv("Inputs");
+    let err = f
+        .check(STARTER)
+        .await
+        .err()
+        .context("path changed before enqueue")?;
+    assert!(
+        matches!(err.downcast_ref::<BuildError>(), Some(BuildError::Conflict)),
+        "{err:#}"
+    );
+    assert_eq!(f.job_count(STARTER).await?, 0);
+    assert_eq!(f.check(STARTER).await?.created, 1);
+    f.import(f.claim(STARTER, APP).await?, BuildOutcome::Succeeded)
+        .await?;
+
+    f.race_solv(STARTER);
+    let err = f
+        .check(STARTER)
+        .await
+        .err()
+        .context("own generation changed before publication")?;
+    assert!(
+        matches!(err.downcast_ref::<BuildError>(), Some(BuildError::Conflict)),
+        "{err:#}"
+    );
+    assert!(f.events("repo.finished").await?.is_empty());
+    let mut conn = f.pool().acquire().await?;
+    let state = PgPrpaState
+        .load(&mut conn, &f.targets[&id].target)
+        .await?
+        .context("prior snapshot")?;
+    assert_eq!(state.content, f.states[&id]);
+    drop(conn);
+    let checked = f.check(STARTER).await?;
+    assert_eq!(
+        checked.state.lastcheck.context("checkpoint")?["published_generation"],
+        1
+    );
+    assert_eq!(f.events("repo.finished").await?.len(), 1);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatch_during_check_preserves_the_lease_and_commits_the_snapshot() -> Result<()> {
+    let mut f = Fixture::start("first_build").await?;
+    f.check(STARTER).await?;
+    let id = f.target(STARTER).target.repository_id;
+    // The obsolete-package wipe runs after evaluation and before the fenced
+    // write. Hold that response until another connection starts the job.
+    let mut old = f.states[&id].clone();
+    let package = APP.parse::<MultibuildName>()?;
+    old.packstatus.packages.insert(
+        "removed".parse()?,
+        old.packstatus.packages[&package].clone(),
+    );
+    old.dirty = true;
+    let mut tx = f.pool().begin().await?;
+    PgPrpaState
+        .store_if_changed(&mut tx, &f.epoch, &f.targets[&id].target, &old)
+        .await?;
+    tx.commit().await?;
+    f.states.insert(id, old);
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let on_request = started.clone();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let wait = std::sync::Mutex::new(wait);
+    Mock::given(method("POST"))
+        .and(path(format!("/v1/repo/{STARTER}/{REPO}/{ARCH}/_wipe")))
+        .and(body_json(json!({"packages":["removed"]})))
+        .respond_with(move |_: &wiremock::Request| {
+            on_request.notify_one();
+            wait.lock()
+                .expect("response lock")
+                .recv_timeout(Duration::from_secs(10))
+                .expect("job starts");
+            ResponseTemplate::new(200).set_body_json(json!({"generation":0}))
+        })
+        .expect(1)
+        .mount(&f.server)
+        .await;
+    let dispatch = async {
+        tokio::time::timeout(Duration::from_secs(10), started.notified()).await?;
+        let lease = f.claim(STARTER, APP).await?;
+        resume.send(())?;
+        Ok::<_, anyhow::Error>(lease)
+    };
+    let (checked, lease) = tokio::try_join!(
+        f.checker.check(&f.epoch, id, &f.targets, &f.states),
+        dispatch
+    )?;
+    assert_eq!(checked.created, 0);
+    let mut conn = f.pool().acquire().await?;
+    let current = PgBuildJobs
+        .locate(&mut conn, lease.job.id)
+        .await?
+        .context("active attempt")?;
+    assert_eq!(current.job, lease.job);
+    assert_eq!(current.state, obsr_db::build::jobs::BuildJobState::Building);
+    assert_eq!(current.cancel_mode, None);
+    let state = PgPrpaState
+        .load(&mut conn, &f.targets[&id].target)
+        .await?
+        .context("snapshot")?;
+    assert!(!state.content.dirty);
+    assert_eq!(state.content, checked.state);
+    assert_eq!(state.content.packstatus.packages.len(), 1);
+    drop(conn);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_success_meta_only_breaks_its_consumer() -> Result<()> {
+    let mut f = Fixture::start("rebuild").await?;
+    let project = "Transitive";
+    f.check(project).await?;
+    let lease = f.claim(project, "provider").await?;
+    f.import(lease, BuildOutcome::Succeeded).await?;
+    let mut tx = f.pool().begin().await?;
+    let provider: MultibuildName = "provider".parse()?;
+    let consumer: MultibuildName = "consumer".parse()?;
+    let text = format!("{OLD_SOURCE}  provider\nmalformed dependency\n");
+    PgSuccessMeta
+        .put(
+            &mut tx,
+            &f.target(project).target,
+            &provider,
+            &SuccessMeta {
+                srcmd5: OLD_SOURCE.parse()?,
+                meta_md5: meta_md5(&text),
+                contents: BuildMetaContents::Inline(text),
+                job_id: lease.job.id,
+                job_attempt: lease.job.attempt,
+            },
+        )
+        .await?;
+    tx.commit().await?;
+    let result = f.check(project).await?;
+    assert_eq!(result.created, 0);
+    let packages = result.state.packstatus.packages;
+    assert_eq!(packages[&provider].code, PackageCode::Succeeded);
+    assert_eq!(packages[&consumer].code, PackageCode::Broken);
+    assert!(
+        packages[&consumer]
+            .details
+            .as_deref()
+            .is_some_and(|s| s.contains("provider"))
+    );
+    f.close().await;
+    Ok(())
+}
 
 #[tokio::test]
 async fn first_build_pins_inputs_and_import_does_not_loop() -> Result<()> {
