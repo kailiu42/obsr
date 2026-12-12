@@ -1,0 +1,91 @@
+//! Test fixtures for crates that reach source storage through this facade.
+//!
+//! Enabled by the `testing` feature. The public API exposes no
+//! `obsr-source` types, so dependents only need `obsr-backend` and `obsr-db`.
+
+use std::path::PathBuf;
+
+use obsr_db::pool::Db;
+use obsr_db::storage::{
+    NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
+};
+use obsr_source::testing::TestSrcstore;
+
+/// Runs a real srcstore on a loopback port against the test's PostgreSQL database.
+///
+/// Connect a facade with
+/// [`BackendSourceService::connect`](crate::source::BackendSourceService::connect)
+/// using [`token_path`](Self::token_path). The server stops when the fixture is
+/// dropped.
+#[derive(Debug)]
+pub struct TestSourceStore {
+    inner: TestSrcstore,
+    repo_shard: i64,
+}
+
+impl TestSourceStore {
+    /// Registers the default source shard and starts its srcstore.
+    ///
+    /// Project creation also needs a default repository shard. If none is
+    /// registered yet, this registers an unreachable placeholder as the
+    /// default; source operations never contact it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the port, database, or filesystem cannot provision the fixture.
+    pub async fn start(db: &Db) -> Self {
+        let inner = TestSrcstore::start(db).await;
+        let repo_shard = ensure_default_repo_shard(db).await;
+        Self { inner, repo_shard }
+    }
+
+    /// Returns the token file path to pass to the storage client.
+    pub fn token_path(&self) -> PathBuf {
+        self.inner.token_path()
+    }
+
+    /// Returns the ID of the default source shard served by this fixture.
+    pub fn shard_id(&self) -> i64 {
+        self.inner.shard_id()
+    }
+
+    /// Returns the ID of the default repository shard new projects use.
+    pub fn repo_shard_id(&self) -> i64 {
+        self.repo_shard
+    }
+}
+
+async fn ensure_default_repo_shard(db: &Db) -> i64 {
+    let mut tx = db
+        .pool()
+        .begin()
+        .await
+        .expect("begin repository shard setup");
+    let existing = PgStorageShards
+        .list(&mut tx)
+        .await
+        .expect("list storage shards")
+        .into_iter()
+        .find(|shard| shard.kind == ShardKind::Repo && shard.is_default);
+    let id = match existing {
+        Some(shard) => shard.id,
+        None => {
+            PgStorageShards
+                .register_shard(
+                    &mut tx,
+                    NewStorageShard {
+                        kind: ShardKind::Repo,
+                        name: "test-repo",
+                        internal_url: "http://repo.invalid",
+                        external_url: "http://repo.invalid",
+                        default: ShardDefault::Promote,
+                    },
+                )
+                .await
+                .expect("register placeholder repository shard")
+                .id
+        }
+    };
+    tx.commit().await.expect("commit repository shard setup");
+    id
+}
