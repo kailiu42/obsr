@@ -12,7 +12,7 @@ die() {
 }
 
 usage() {
-  die 'Usage: quint-ci.sh models --json | typecheck | test | sim | sim-deep | mutants | transitions [--check | MODEL] | tlc MODEL safety|liveness'
+  die 'Usage: quint-ci.sh models --json | typecheck | test | sim | sim-deep | mutants | transitions [--check | MODEL] | tlc MODEL {safety|liveness} [--full (publish only)]'
 }
 
 shopt -s nullglob
@@ -55,6 +55,20 @@ require_evaluator() {
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
+# Each route names a file stem and a main module; TLC routes may also name a
+# log suffix. M1 safety checks concrete writes against its liveness relation.
+declare -Ar projection_routes=(
+  [dispatch]=induction:dispatch_induction
+  [publish]=components:publish_projection
+)
+declare -Ar tlc_routes=(
+  [dispatch/safety]=induction:dispatch_induction
+  [dispatch/liveness]=progress:dispatch_progress
+  [publish/safety]='components:publish_sign_tlc:sign induction:publish_induction:pub'
+  [publish/liveness]='progress:publish_progress:pub components:publish_sign_tlc:sign'
+  [publish/full]=publish:publish_tlc:full
+)
+
 simulate() {
   local model=$1 samples=$2 seed=$3 trace="out/$1/$command.itf.json"
   mkdir -p -- "$(dirname -- "$trace")"
@@ -64,6 +78,16 @@ simulate() {
     --invariants safety --max-samples "$samples" --seed "$seed" --n-threads 4 \
     --out-itf "$trace"
   rm -f -- "$trace"
+}
+
+simulate_projection() {
+  local model=$1 samples=$2 seed=$3 file main
+  local route=${projection_routes[$model]-}
+  [[ -n "$route" ]] || return 0
+  IFS=: read -r file main <<< "$route"
+  "$quint" run "$model/$file.qnt" --main "$main" --backend rust \
+    --init traceInit --step traceStep --invariants safety \
+    --max-samples "$samples" --seed "$seed" --n-threads 4 --verbosity 1
 }
 
 check_mutants() {
@@ -79,8 +103,9 @@ check_mutants() {
     trace="out/$model/$mutant.itf.json"
     rm -f -- "$report" "$trace"
     printf 'Checking mutant %s (seed=0x5eed57)\n' "$mutant"
+    # A stale Flip after two imports, two publishes and GC needs 35 steps.
     if "$quint" run "$model/$model.qnt" --main "$mutant" --backend rust \
-      --invariants safety --max-samples 5000 --seed 0x5eed57 --n-threads 4 \
+      --invariants safety --max-steps 40 --max-samples 5000 --seed 0x5eed57 --n-threads 4 \
       --out "$report" --out-itf "$trace"; then
       die "Mutant $mutant survived simulation"
     else
@@ -106,60 +131,80 @@ export_transitions() {
   jq -ef scripts/itf-transitions.jq "$trace"
 }
 
-check_tlc() {
-  local model=$1 property=$2 status=0
-  local input="$1/$1.qnt" main="${1}_tlc"
-  local base="out/$1/tlc-$2" dist="$QUINT_HOME/apalache-dist-$APALACHE_VERSION/apalache"
-  local -a properties
+tlc_pass() {
+  local model=$1 property=$2 input=$3 main=$4 label=$5 aggregate=$6 status=0
+  local log="out/$model/tlc-$property${label:+-$label}.log"
+  local -a properties logs=("$log")
   case "$property" in
     safety) properties=(--invariants safety --search-observations) ;;
     liveness) properties=(--no-invariant --temporal liveness) ;;
     *) usage ;;
   esac
-  # M1 checks each concrete write against the same progress relation
-  # that TLC uses to check liveness.
-  case "$model/$property" in
-    dispatch/safety) input=dispatch/induction.qnt; main=dispatch_induction ;;
-    dispatch/liveness) input=dispatch/progress.qnt; main=dispatch_progress ;;
-  esac
-  [[ -x "$dist/bin/apalache-mc" && -f "$dist/lib/apalache.jar" ]] \
-    || die "Install the pinned Apalache v$APALACHE_VERSION in $QUINT_HOME (see spec/README.md)"
-  local java_settings
-  java_settings=$(java -XshowSettings:properties -version 2>&1) \
-    || die "TLC requires Java $JAVA_VERSION on PATH"
-  grep -Eq "^[[:space:]]*java\\.specification\\.version = $JAVA_VERSION$" <<< "$java_settings" \
-    || die "TLC requires Java $JAVA_VERSION on PATH"
-
-  mkdir -p -- "out/$model"
+  : > "$log" || return
+  if [[ -n "$aggregate" ]]; then logs+=("$aggregate"); fi
   # Verbosity 3 retains TLC's native counterexamples and state counts. The
   # TLC backend does not emit ITF; --out would suppress even the raw log.
-  "$quint" verify "$input" --main "$main" --backend tlc \
-    --apalache-version "$APALACHE_VERSION" --tlc-config tlc.json \
-    --verbosity 3 "${properties[@]}" \
-    2>&1 | tee "$base.log" || status=$?
+  {
+    printf '### %s / %s\n' "$main" "$property"
+    "$quint" verify "$input" --main "$main" --backend tlc \
+      --apalache-version "$APALACHE_VERSION" --tlc-config tlc.json \
+      --verbosity 3 "${properties[@]}"
+  } 2>&1 | tee -a "${logs[@]}" || status=$?
   # Require native completion of the property pass, not just a zero exit.
   # Later searches may intentionally violate negated observations.
   if (( status == 0 )) && ! awk '
     /^Model checking completed\. No error has been found\./ { proved = 1 }
     /^[[:space:]]*\[ok\] No violation found/ { concluded = 1; exit }
     END { exit !(proved && concluded) }
-  ' "$base.log"; then
-    printf '%s\n' 'TLC did not report a completed property check' >&2
+  ' "$log"; then
+    printf '%s\n' "$main: TLC did not report a completed property check" >&2
     status=1
   fi
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     {
-      printf "### Quint TLC: \`%s\` / \`%s\`\n\nExit status: %s\n\n\`\`\`text\n" "$model" "$property" "$status"
+      printf "### Quint TLC: \`%s\` / \`%s\`\n\nExit status: %s\n\n\`\`\`text\n" "$main" "$property" "$status"
       awk '
         /^\[TLC\] Searching for observations:/ { searching = 1 }
         / states generated, .* distinct states found/ && !searching { counts = $0 }
         /^[[:space:]]*\[(ok|violation|failure|warning)\]|^\[TLC\] Searching for observations:|^Observations:| was (not )?observed$/ { print }
         END { if (counts) print counts }
-      ' "$base.log"
+      ' "$log"
       printf '```\n'
     } >> "$GITHUB_STEP_SUMMARY"
   fi
   return "$status"
+}
+
+check_tlc() {
+  local model=$1 property=$2 route="$1/$2"
+  local dist="$QUINT_HOME/apalache-dist-$APALACHE_VERSION/apalache"
+  local java_settings target file main label aggregate=
+  local -a targets
+  [[ "$property" == safety || "$property" == liveness ]] || usage
+  if [[ $# == 3 ]]; then
+    [[ "$model" == publish && $3 == --full ]] || usage
+    route="$model/full"
+  fi
+  read -r -a targets <<< "${tlc_routes[$route]:-$model:${model}_tlc}"
+
+  [[ -x "$dist/bin/apalache-mc" && -f "$dist/lib/apalache.jar" ]] \
+    || die "Install the pinned Apalache v$APALACHE_VERSION in $QUINT_HOME (see spec/README.md)"
+  java_settings=$(java -XshowSettings:properties -version 2>&1) \
+    || die "TLC requires Java $JAVA_VERSION on PATH"
+  grep -Eq "^[[:space:]]*java\\.specification\\.version = $JAVA_VERSION$" <<< "$java_settings" \
+    || die "TLC requires Java $JAVA_VERSION on PATH"
+
+  mkdir -p -- "out/$model"
+  # Retain the existing nightly artifact path as well as each pass's log.
+  if (( ${#targets[@]} > 1 )); then
+    aggregate="out/$model/tlc-$property.log"
+    : > "$aggregate"
+  fi
+  for target in "${targets[@]}"; do
+    IFS=: read -r file main label <<< "$target"
+    # Don't start the expensive signing liveness pass after a failed progress proof.
+    tlc_pass "$model" "$property" "$model/$file.qnt" "$main" "$label" "$aggregate" || return
+  done
 }
 
 case "$command" in
@@ -176,11 +221,7 @@ case "$command" in
         test) "$quint" test "$model/${model}_test.qnt" --backend typescript ;;
         sim)
           simulate "$model" 5000 0x5eed57
-          if [[ "$model" == dispatch ]]; then
-            "$quint" run dispatch/induction.qnt --main dispatch_induction --backend rust \
-              --init traceInit --step traceStep --invariants safety \
-              --max-samples 5000 --seed 0x5eed57 --n-threads 4 --verbosity 1
-          fi
+          simulate_projection "$model" 5000 0x5eed57
           ;;
         sim-deep)
           seed="0x$(od -An -N8 -tx1 /dev/urandom | tr -d '[:space:]')"
@@ -207,9 +248,9 @@ case "$command" in
     fi
     ;;
   tlc)
-    [[ $# == 2 ]] || usage
+    [[ $# == 2 || $# == 3 ]] || usage
     require_model "$1"
-    check_tlc "$1" "$2"
+    check_tlc "$@"
     ;;
   *) usage ;;
 esac
