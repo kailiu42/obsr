@@ -119,7 +119,7 @@ fn project_canonical_xml() {
 </project>
 "#;
     let project = "home:alice:Release".parse().unwrap();
-    let spec = spec::project(parse_xml(input).unwrap()).unwrap();
+    let spec = spec::project(parse_xml(input, Schema::Project).unwrap()).unwrap();
     assert_eq!(render::project(&project, &spec).unwrap(), expected);
 }
 
@@ -161,7 +161,12 @@ fn package_canonical_xml() {
 "#;
     let project = "home:alice".parse().unwrap();
     let package = "widget".parse().unwrap();
-    let spec = spec::package(&project, &package, parse_xml(input).unwrap()).unwrap();
+    let spec = spec::package(
+        &project,
+        &package,
+        parse_xml(input, Schema::Package).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
         render::package(&project, &package, &spec).unwrap(),
         expected

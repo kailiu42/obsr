@@ -75,7 +75,7 @@ pub(crate) async fn authenticate(
         if policy == AuthPolicy::AnonymousOnly {
             match state.authz.settings().await {
                 Ok(settings) if settings.anonymous => {}
-                Ok(_) => return authentication_required().into_problem(),
+                Ok(_) => return ApiError::authentication_required().into_problem(),
                 Err(error) => return error.into_problem(),
             }
         }
@@ -129,7 +129,7 @@ pub(crate) async fn authenticate(
                         next.run(request).await
                     }
                     Ok(false) if clear => session::expired().into_problem(),
-                    Ok(false) => authentication_required().into_problem(),
+                    Ok(false) => ApiError::authentication_required().into_problem(),
                     Err(error) => error.into_problem(),
                 }
             }
@@ -226,14 +226,6 @@ fn csrf_error() -> ApiError {
         StatusCode::FORBIDDEN,
         "csrf_failed",
         "CSRF validation failed",
-    )
-}
-
-fn authentication_required() -> ApiError {
-    ApiError::new(
-        StatusCode::UNAUTHORIZED,
-        "authentication_required",
-        "Authentication required",
     )
 }
 

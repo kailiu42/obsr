@@ -198,7 +198,10 @@ impl Authz {
             )
             .await
             .map_err(|_| Denial::Unavailable)?
-            .ok_or_else(|| Denial::UnknownPackage(package.clone()))?;
+            .ok_or_else(|| Denial::UnknownPackage {
+                project: project.clone(),
+                package: package.clone(),
+            })?;
         let mut chain = vec![target];
         self.ancestors(subject, project, &mut chain).await?;
         Ok(PackageScope::new(subject, chain, package_facts))

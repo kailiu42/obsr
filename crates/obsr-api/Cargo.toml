@@ -26,6 +26,7 @@ obsr-db = { workspace = true, features = ["redis"] }
 obsr-model.workspace = true
 obsr-oidc.workspace = true
 obsr-telemetry.workspace = true
+quick-xml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

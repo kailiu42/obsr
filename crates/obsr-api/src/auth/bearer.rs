@@ -106,12 +106,7 @@ impl Bearer {
         } else {
             self.challenge.clone()
         };
-        ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "authentication_required",
-            "Authentication required",
-        )
-        .header(header::WWW_AUTHENTICATE, challenge)
+        ApiError::authentication_required().header(header::WWW_AUTHENTICATE, challenge)
     }
 }
 

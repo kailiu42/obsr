@@ -18,8 +18,8 @@ use axum::{
 use bytes::Bytes;
 use futures_util::{TryStreamExt, stream};
 use obsr_backend::source::{
-    FileDownload, FileListCommit, ReadOptions, SourceServiceError, SourceStream, UploadFile,
-    UploadTarget,
+    FileDownload, FileListCommit, ReadOptions, SourceErrorKind, SourceServiceError, SourceStream,
+    UploadFile, UploadTarget,
 };
 use obsr_model::types::{FileName, PackageName, ProjectName, Rev, SrcMd5};
 use obsr_model::xml::{
@@ -170,7 +170,7 @@ async fn download(
             .sources
             .list_files(&project, &package, &options)
             .await
-            .map_err(read_error)?;
+            .map_err(passthrough_error)?;
         links::authorize(&state, &subject, &directory, &options).await?;
         // Use exactly the immutable expansion checked above instead of resolving
         // an unpinned link again after its target may have changed.
@@ -189,7 +189,7 @@ async fn download(
         .sources
         .open_file(&project, &package, &name, &options, byte_range(&headers))
         .await
-        .map_err(read_error)?;
+        .map_err(passthrough_error)?;
     download_response(download)
 }
 
@@ -230,14 +230,8 @@ async fn upload(
     let Extension(subject) = subject.map_err(ApiError::internal)?;
     let Extension(actor) = actor.map_err(ApiError::internal)?;
     let (project, package) = names(project, package)?;
-    let authorized = authorize_write(
-        &state,
-        &subject,
-        &project,
-        &package,
-        "put_file_no_permission",
-    )
-    .await?;
+    let authorized =
+        authorize_write(&state, &subject, &project, &package, FileWrite::Store).await?;
     let target = authorized.target();
     let name = file_name(file)?;
     if name.as_str() == "_attribute" {
@@ -310,14 +304,8 @@ async fn delete(
     let Extension(subject) = subject.map_err(ApiError::internal)?;
     let Extension(actor) = actor.map_err(ApiError::internal)?;
     let (project, package) = names(project, package)?;
-    let authorized = authorize_write(
-        &state,
-        &subject,
-        &project,
-        &package,
-        "delete_file_no_permission",
-    )
-    .await?;
+    let authorized =
+        authorize_write(&state, &subject, &project, &package, FileWrite::Delete).await?;
     let target = authorized.target();
     let name = file_name(file)?;
     let query = SourceQuery::parse(&uri)?;
@@ -434,6 +422,14 @@ fn read_error(error: SourceServiceError) -> ApiError {
     error.into()
 }
 
+fn passthrough_error(error: SourceServiceError) -> ApiError {
+    if error.kind == SourceErrorKind::NotFound {
+        ApiError::backend(StatusCode::NOT_FOUND, error.summary)
+    } else {
+        read_error(error)
+    }
+}
+
 fn directory_response(mut directory: Directory) -> Result<Response, ApiError> {
     // The facade emits its optional linkinfo before the entries, but directory.xsd
     // requires the entries first.
@@ -497,17 +493,40 @@ async fn authorize_read(
     Ok(())
 }
 
+enum FileWrite {
+    Store,
+    Delete,
+}
+
+impl FileWrite {
+    fn forbidden(self, project: &ProjectName, package: &PackageName) -> ApiError {
+        match self {
+            Self::Store => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "put_file_no_permission",
+                format!(
+                    "Insufficient permissions to store file in package {package}, project {project}"
+                ),
+            ),
+            Self::Delete => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "delete_file_no_permission",
+                "Insufficient permissions to delete file",
+            ),
+        }
+    }
+}
+
 async fn authorize_write(
     state: &AppState,
     subject: &Subject,
     project: &ProjectName,
     package: &PackageName,
-    code: &'static str,
+    operation: FileWrite,
 ) -> Result<Authorized<ModifyPackage>, ApiError> {
-    let forbidden = || ApiError::new(StatusCode::FORBIDDEN, code, "No permission to modify file");
     if package.as_str() == PROJECT_PACKAGE {
         state.authz.project(subject, project).await?;
-        return Err(forbidden());
+        return Err(operation.forbidden(project, package));
     }
     state
         .authz
@@ -515,7 +534,7 @@ async fn authorize_write(
         .await?
         .modify(LockMode::Enforce)
         .map_err(|denial| match denial {
-            Denial::Forbidden | Denial::Locked => forbidden(),
+            Denial::Forbidden | Denial::Locked => operation.forbidden(project, package),
             denial => denial.into(),
         })
 }

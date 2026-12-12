@@ -353,7 +353,11 @@ pub(super) async fn validate_package(
             .package(actor, &target.project, &target.package)
             .await
             .map_err(|denial| match denial {
-                Denial::UnknownProject(_) => Denial::UnknownPackage(target.package.clone()).into(),
+                Denial::UnknownProject(_) => Denial::UnknownPackage {
+                    project: target.project.clone(),
+                    package: target.package.clone(),
+                }
+                .into(),
                 denial => ApiError::from(denial),
             })?;
         if &target.project == project && &target.package == name {

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -14,8 +16,13 @@ pub enum Denial {
     #[error("Project not found: {0}")]
     UnknownProject(ProjectName),
     /// A package is absent within a visible project.
-    #[error("Package not found: {0}")]
-    UnknownPackage(PackageName),
+    #[error("Package not found: {project}/{package}")]
+    UnknownPackage {
+        /// Requested project name.
+        project: ProjectName,
+        /// Requested package name.
+        package: PackageName,
+    },
     /// The subject cannot read protected source.
     #[error("No permission to access source")]
     SourceAccess,
@@ -49,7 +56,7 @@ impl Denial {
     fn code(&self) -> &'static str {
         match self {
             Self::UnknownProject(_) => "unknown_project",
-            Self::UnknownPackage(_) => "unknown_package",
+            Self::UnknownPackage { .. } => "unknown_package",
             Self::SourceAccess => "source_access_no_permission",
             Self::BinaryDownload => "download_binary_no_permission",
             Self::InactiveUser => "inactive_user",
@@ -64,7 +71,11 @@ impl Denial {
 
     /// Adapts lock and general denials to an OBS endpoint's operation-specific error.
     /// All other denials retain their standard XML response.
-    pub fn operation_response(self, code: &'static str, summary: &'static str) -> Response {
+    pub fn operation_response(
+        self,
+        code: &'static str,
+        summary: impl Into<Cow<'static, str>>,
+    ) -> Response {
         if matches!(self, Self::Locked | Self::Forbidden) {
             self.count();
             ApiError::new(StatusCode::FORBIDDEN, code, summary).into_response()
@@ -82,7 +93,7 @@ impl From<Denial> for ApiError {
     fn from(denial: Denial) -> Self {
         denial.count();
         let status = match denial {
-            Denial::UnknownProject(_) | Denial::UnknownPackage(_) => StatusCode::NOT_FOUND,
+            Denial::UnknownProject(_) | Denial::UnknownPackage { .. } => StatusCode::NOT_FOUND,
             Denial::Unavailable => StatusCode::INTERNAL_SERVER_ERROR,
             _ => StatusCode::FORBIDDEN,
         };
@@ -93,5 +104,19 @@ impl From<Denial> for ApiError {
 impl IntoResponse for Denial {
     fn into_response(self) -> Response {
         ApiError::from(self).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_package_names_the_full_requested_path() {
+        let denial = Denial::UnknownPackage {
+            project: "home:alice".parse().expect("project"),
+            package: "demo".parse().expect("package"),
+        };
+        assert_eq!(denial.to_string(), "Package not found: home:alice/demo");
     }
 }

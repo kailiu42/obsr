@@ -67,11 +67,7 @@ impl SourceQuery {
         actor: &'a Principal,
     ) -> Result<CommitOptions<'a>, ApiError> {
         let Principal::User { login, .. } = actor else {
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "authentication_required",
-                "Authentication required",
-            ));
+            return Err(ApiError::authentication_required());
         };
         Ok(CommitOptions {
             user: login,

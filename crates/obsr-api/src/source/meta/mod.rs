@@ -1,11 +1,12 @@
 //! Project and package metadata, including atomic authorization of metadata changes.
 
 mod render;
+mod schema;
 mod spec;
 #[cfg(test)]
 mod tests;
 
-use std::{borrow::Cow, str};
+use std::borrow::Cow;
 
 use axum::{
     Extension, Router,
@@ -25,9 +26,9 @@ use obsr_db::{
 };
 use obsr_model::{
     types::{FileName, FlagKind, FlagState, LocalRole, Login, PackageName, ProjectName},
-    xml::{self, PackageMeta, ProjectMeta, project::ProjectChild},
+    xml::{PackageMeta, ProjectMeta, project::ProjectChild},
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgTransaction;
 
@@ -43,6 +44,8 @@ use crate::{
     source::{api_ok, invalid, unsupported},
     ui::events::results_changed,
 };
+
+use self::schema::{Schema, parse_xml};
 
 const PROJECT_META: &str = "/source/{project}/_meta";
 const PACKAGE_META: &str = "/source/{project}/{package}/_meta";
@@ -207,8 +210,8 @@ pub(crate) async fn write_project_meta(
     edit: Edit<'_>,
 ) -> Result<String, ApiError> {
     let login = login(principal)?;
-    let meta: ProjectMeta = parse_xml(edit.body)?;
-    check_name(meta.name.as_ref(), project, "project_name_mismatch")?;
+    let meta: ProjectMeta = parse_xml(edit.body, Schema::Project)?;
+    check_name(meta.name.as_ref(), project, Schema::Project)?;
     let explicit_access = meta
         .children
         .iter()
@@ -328,9 +331,9 @@ pub(crate) async fn write_package_meta(
     edit: Edit<'_>,
 ) -> Result<String, ApiError> {
     let login = login(principal)?;
-    let meta: PackageMeta = parse_xml(edit.body)?;
-    check_name(meta.project.as_ref(), project, "project_name_mismatch")?;
-    check_name(meta.name.as_ref(), package, "package_name_mismatch")?;
+    let meta: PackageMeta = parse_xml(edit.body, Schema::Package)?;
+    check_name(meta.project.as_ref(), project, Schema::Project)?;
+    check_name(meta.name.as_ref(), package, Schema::Package)?;
     let mut spec = spec::package(project, package, meta)?;
 
     let tx = write_lock(state, project).await?;
@@ -350,7 +353,7 @@ pub(crate) async fn write_package_meta(
             }
             Some(previous)
         }
-        Err(Denial::UnknownPackage(_)) if edit.if_match.is_none() => {
+        Err(Denial::UnknownPackage { .. }) if edit.if_match.is_none() => {
             let scope = state.authz.project(&actor, project).await?;
             let _authorized = scope.create_package(package).map_err(package_meta_denial)?;
             None
@@ -581,19 +584,19 @@ async fn request_body(request: Request, state: &AppState) -> Result<Bytes, ApiEr
     })
 }
 
-fn parse_xml<T: DeserializeOwned + Serialize>(body: &[u8]) -> Result<T, ApiError> {
-    let xml = str::from_utf8(body).map_err(|_| validation_failed("Metadata must be UTF-8"))?;
-    xml::from_str_strict(xml)
-        .map_err(|_| validation_failed("Malformed or unrecognized metadata XML"))
-}
-
-fn check_name<T: Eq>(name: Option<&T>, expected: &T, code: &'static str) -> Result<(), ApiError> {
+fn check_name<T: Eq>(name: Option<&T>, expected: &T, resource: Schema) -> Result<(), ApiError> {
     if name.is_some_and(|name| name != expected) {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            code,
-            "Metadata name does not match the request path",
-        ));
+        let (code, summary) = match resource {
+            Schema::Project => (
+                "project_name_mismatch",
+                "project name in xml data does not match resource path component",
+            ),
+            Schema::Package => (
+                "package_name_mismatch",
+                "package name in xml data does not match resource path component",
+            ),
+        };
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, code, summary));
     }
     Ok(())
 }
@@ -611,11 +614,12 @@ fn create_project_denial(denial: Denial) -> ApiError {
 }
 
 fn package_meta_denial(denial: Denial) -> ApiError {
-    // The OBS package metadata endpoint uses the project update error code.
+    // OBS compares a String with a Symbol here, so this endpoint always uses
+    // the project update denial.
     operation_denial(
         denial,
         "update_project_not_authorized",
-        "You are not authorized to update this package",
+        "You are not authorized to update this project",
     )
 }
 

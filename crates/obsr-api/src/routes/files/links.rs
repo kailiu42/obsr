@@ -232,7 +232,7 @@ async fn target_access(
             scope.source_access()?;
             Ok(TargetAccess::Readable)
         }
-        Err(denial @ Denial::UnknownPackage(_)) => Ok(TargetAccess::Absent(denial)),
+        Err(denial @ Denial::UnknownPackage { .. }) => Ok(TargetAccess::Absent(denial)),
         Err(denial) => Err(denial.into()),
     }
 }

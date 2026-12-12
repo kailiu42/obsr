@@ -12,7 +12,7 @@ use obsr_db::storage::{
     NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
 };
 use obsr_db::{pool::Db, testing::TestDb};
-use obsr_model::xml::{self as model_xml, ApiStatus};
+use obsr_model::xml::{self as model_xml, ApiStatus, status::StatusItem};
 use serde_json::json;
 use tower::ServiceExt;
 use wiremock::{
@@ -239,14 +239,51 @@ impl TestResponse {
     }
 
     pub fn assert_error(&self, status: StatusCode, code: &str) {
+        self.rails_error(status, code);
+    }
+
+    pub fn assert_error_summary(&self, status: StatusCode, code: &str, summary: &str) {
+        let response = self.rails_error(status, code);
+        assert!(
+            matches!(
+                response.items.as_slice(),
+                [StatusItem::Summary(actual)] if actual == summary
+            ),
+            "{}: expected only summary {summary:?}, got {}",
+            self.context,
+            self.text()
+        );
+    }
+
+    pub fn assert_backend_error(&self, status: StatusCode, summary: &str) {
+        self.assert_backend_xml(status, "status.rng");
+        assert!(
+            !self.headers.contains_key("x-opensuse-errorcode"),
+            "{}: backend error must not carry X-Opensuse-Errorcode",
+            self.context
+        );
+        let code = status.as_u16().to_string();
+        let response = self.assert_status_body(&code);
+        let [StatusItem::Summary(actual), StatusItem::Details(details)] = response.items.as_slice()
+        else {
+            panic!(
+                "{}: expected backend summary and details, got {}",
+                self.context,
+                self.text()
+            );
+        };
+        assert_eq!(actual, summary, "{}", self.context);
+        assert_eq!(details, &format!("{code} {summary}"), "{}", self.context);
+    }
+
+    fn rails_error(&self, status: StatusCode, code: &str) -> ApiStatus {
         self.assert_api_xml(status, "status.rng");
-        let response: ApiStatus = model_xml::from_str(self.text()).expect("OBS status");
-        assert_eq!(response.code, code, "{}", self.context);
         assert_eq!(
             self.headers["x-opensuse-errorcode"], code,
             "{}",
             self.context
         );
+        self.assert_status_body(code)
     }
 
     pub fn assert_ok(&self) {
@@ -266,6 +303,12 @@ impl TestResponse {
             self.context,
             String::from_utf8_lossy(&self.body)
         );
+    }
+
+    fn assert_status_body(&self, code: &str) -> ApiStatus {
+        let response: ApiStatus = model_xml::from_str(self.text()).expect("OBS status");
+        assert_eq!(response.code, code, "{}", self.context);
+        response
     }
 }
 

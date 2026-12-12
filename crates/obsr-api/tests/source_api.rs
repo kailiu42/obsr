@@ -85,6 +85,138 @@ async fn source_reads_and_writes_require_a_bearer() {
 }
 
 #[tokio::test]
+async fn source_errors_match_obs_status_receipts() {
+    const PROJECT_META_PATH: &str = "/source/home:alice:compat-errors/_meta";
+    const PACKAGE_META_PATH: &str = "/source/home:alice:compat-errors/demo/_meta";
+    const PACKAGE_XML: &str = r#"<package name="demo" project="home:alice:compat-errors"><title>Source errors</title><description/></package>"#;
+
+    let api = SourceApi::start().await;
+    api.call(Method::PUT, PROJECT_META_PATH, Some(ALICE), EMPTY_PROJECT)
+        .await
+        .assert_ok();
+    api.call(Method::PUT, PACKAGE_META_PATH, Some(ALICE), PACKAGE_XML)
+        .await
+        .assert_ok();
+
+    // Expectations from crates/obsr-compat-qa/recordings/upstream/p1/errors/.
+    for (path, token, status, code, summary) in [
+        (
+            "/source/home:alice:compat-errors",
+            None,
+            StatusCode::UNAUTHORIZED,
+            "authentication_required",
+            "Authentication Required",
+        ),
+        (
+            "/source/home:alice:compat-errors:missing",
+            Some(ALICE),
+            StatusCode::NOT_FOUND,
+            "unknown_project",
+            "Project not found: home:alice:compat-errors:missing",
+        ),
+        (
+            "/source/home:alice:compat-errors/missing",
+            Some(ALICE),
+            StatusCode::NOT_FOUND,
+            "unknown_package",
+            "Package not found: home:alice:compat-errors/missing",
+        ),
+    ] {
+        api.call(Method::GET, path, token, "")
+            .await
+            .assert_error_summary(status, code, summary);
+    }
+    api.call(
+        Method::GET,
+        "/source/home:alice:compat-errors/demo/missing.txt",
+        Some(ALICE),
+        "",
+    )
+    .await
+    .assert_backend_error(StatusCode::NOT_FOUND, "missing.txt: no such file");
+
+    for (method, path, token, body, status, code, summary) in [
+        (
+            Method::PUT,
+            PACKAGE_META_PATH,
+            ALICE,
+            "<not-a-package/>",
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            "package validation error: 1:0: ERROR: Expecting element package, got not-a-package",
+        ),
+        (
+            Method::PUT,
+            PROJECT_META_PATH,
+            ALICE,
+            r#"<project name="home:alice:compat-errors:other"><title/><description/></project>"#,
+            StatusCode::BAD_REQUEST,
+            "project_name_mismatch",
+            "project name in xml data does not match resource path component",
+        ),
+        (
+            Method::PUT,
+            PACKAGE_META_PATH,
+            ALICE,
+            r#"<package name="other" project="home:alice:compat-errors"><title/><description/></package>"#,
+            StatusCode::BAD_REQUEST,
+            "package_name_mismatch",
+            "package name in xml data does not match resource path component",
+        ),
+        (
+            Method::GET,
+            "/source/home:alice:compat-errors?view=not-a-view",
+            ALICE,
+            "",
+            StatusCode::BAD_REQUEST,
+            "invalid_parameter",
+            "'not-a-view' is not a valid 'view' parameter value.",
+        ),
+        (
+            Method::POST,
+            "/source/home:alice:compat-errors?cmd=not-a-command",
+            ALICE,
+            "",
+            StatusCode::NOT_FOUND,
+            "illegal_request",
+            "invalid_command",
+        ),
+        (
+            Method::PUT,
+            PACKAGE_META_PATH,
+            BOB,
+            PACKAGE_XML,
+            StatusCode::FORBIDDEN,
+            "update_project_not_authorized",
+            "You are not authorized to update this project",
+        ),
+        (
+            Method::PUT,
+            "/source/home:alice:compat-errors/demo/forbidden.txt",
+            BOB,
+            "not allowed",
+            StatusCode::FORBIDDEN,
+            "put_file_no_permission",
+            "Insufficient permissions to store file in package demo, project home:alice:compat-errors",
+        ),
+        (
+            Method::DELETE,
+            "/source/home:alice:compat-errors/demo",
+            BOB,
+            "",
+            StatusCode::FORBIDDEN,
+            "delete_package_no_permission",
+            "no permission to delete package demo in project home:alice:compat-errors",
+        ),
+    ] {
+        api.call(method, path, Some(token), body)
+            .await
+            .assert_error_summary(status, code, summary);
+    }
+    api.close().await;
+}
+
+#[tokio::test]
 async fn listing_deletion_and_restoration_obey_scope_and_deleted_presence() {
     let api = SourceApi::start().await;
     create_core(&api).await;
@@ -172,14 +304,15 @@ async fn listing_deletion_and_restoration_obey_scope_and_deleted_presence() {
     let packages = directory(&api.call(Method::GET, PROJECT, Some(BOB), "").await);
     assert_eq!(packages.count, Some(1));
     assert_eq!(names(&packages), ["sources"]);
+    api.call(Method::DELETE, "/source/Core/_project", Some(BOB), "")
+        .await
+        .assert_error_summary(
+            StatusCode::FORBIDDEN,
+            "delete_package_no_permission",
+            "_project package can not be deleted.",
+        );
     for (method, path, body, code) in [
         (Method::DELETE, PACKAGE, "", "delete_package_no_permission"),
-        (
-            Method::DELETE,
-            "/source/Core/_project",
-            "",
-            "delete_package_no_permission",
-        ),
         (
             Method::PUT,
             PACKAGE_META,
@@ -298,6 +431,7 @@ async fn hidden_project_responses_are_identical_to_missing_project_responses() {
     let api = SourceApi::start().await;
     let paths = [
         ("/source/Shadow", "unknown_project"),
+        ("/source/Shadow?view=not-a-view", "unknown_project"),
         ("/source/Shadow/_meta", "unknown_project"),
         ("/source/Shadow/_config", "not_found"),
         ("/source/Shadow/_project", "unknown_project"),
