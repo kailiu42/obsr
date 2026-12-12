@@ -115,6 +115,9 @@ jobs:
           if [[ "$packages" == '[]' ]]; then
             echo "Skipped: verify-plan lists no Kani packages"
           fi
+      - name: Install libsolv build dependencies
+        if: steps.plan.outputs.packages != '[]'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
       - uses: ./.github/actions/setup-kani
         if: steps.plan.outputs.packages != '[]'
       - name: Verify Kani harnesses
