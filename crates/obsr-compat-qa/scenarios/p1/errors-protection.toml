@@ -1,0 +1,53 @@
+id = "p1/errors-protection"
+description = "Reject a package source protection increase and verify unchanged metadata"
+tags = ["p1", "source"]
+
+[[setup]]
+kind = "http"
+name = "reset-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-errors-protection?force=1", headers = { Accept = "application/xml" } }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-errors-protection/_meta", body_file = "data/errors-protection/project.xml", headers = { Accept = "application/xml", "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-errors-protection/demo/_meta", body_file = "data/errors-protection/package.xml", headers = { Accept = "application/xml", "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "raise-source-protection"
+pending = { refs = ["OBSR-160"], reason = "Package protection denial uses the project authorization error code", only = "diff", http = 403 }
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-errors-protection/demo/_meta", body_file = "data/errors-protection/protected.xml", headers = { Accept = "application/xml", "Content-Type" = "application/xml" } }
+expect = { status = 403, schema = "status.rng" }
+body = { kind = "xml" }
+headers = ["x-opensuse-errorcode"]
+
+[[steps]]
+kind = "http"
+name = "meta-unchanged"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:compat-errors-protection/demo/_meta", headers = { Accept = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[teardown]]
+kind = "http"
+name = "delete-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-errors-protection?force=1", headers = { Accept = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }

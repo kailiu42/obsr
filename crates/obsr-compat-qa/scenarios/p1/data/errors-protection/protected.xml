@@ -1,0 +1,7 @@
+<package name="demo" project="home:alice:compat-errors-protection">
+  <title>Package protection errors</title>
+  <description/>
+  <sourceaccess>
+    <disable/>
+  </sourceaccess>
+</package>
