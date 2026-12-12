@@ -35,7 +35,7 @@ module publish_core {
   pure def rpc(e: Event): Event = if (e.kind == "SignerCrash") at("SignerDown", e.i) else e
   pure val jobActions = Set("Reap", "CancelJob", "Import")
   pure val executorActions = Set("Prepare", "SignParams", "SignDigest", "WriteBack",
-    "Complete", "Renew", "SignCrash", "SignRestart", "SignRecover", "BackendError",
+    "Complete", "CompleteFail", "Renew", "SignCrash", "SignRestart", "SignRecover", "BackendError",
     "SignerDown", "SignerCrash", "SignerUp")
   pure val publisherActions = Set("Acquire", "RecoverPub", "Begin", "Stage", "Meta",
     "SignMeta", "Seal", "Switch", "Flip", "Ack", "LockLoss", "Fail", "Unpublish",
@@ -90,6 +90,7 @@ module publish {
   action SignDigest = { nondet i = ids.oneOf() takeEvent(at("SignDigest", i)) }
   action WriteBack = { nondet i = ids.oneOf() takeEvent(at("WriteBack", i)) }
   action Complete = { nondet i = ids.oneOf() takeEvent(at("Complete", i)) }
+  action CompleteFail = { nondet i = ids.oneOf() takeEvent(at("CompleteFail", i)) }
   action Renew = { nondet i = ids.oneOf() takeEvent(at("Renew", i)) }
   action Reap = { nondet j = ids.oneOf() takeEvent(event("Reap", 1, j)) }
   action Import = { nondet j = ids.oneOf() takeEvent(event("Import", 1, j)) }
@@ -127,7 +128,7 @@ module publish {
   action Tick = takeEvent(at("Tick", 1))
   action Idle = x' = x
   action step = any {
-    Claim, Prepare, SignParams, SignDigest, WriteBack, Complete, Renew, Reap, Import,
+    Claim, Prepare, SignParams, SignDigest, WriteBack, Complete, CompleteFail, Renew, Reap, Import,
     SignCrash, SignRestart, SignRecover, SignerCrash, SignerUp, SignerDown,
     BackendError, BackendUp, CancelJob, Acquire, RecoverPub, Begin, Stage, Meta,
     SignMeta, Seal, Switch, Flip, Ack, GC, LockLoss, Fail, Unpublish, Redeliver,

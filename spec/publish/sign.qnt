@@ -11,7 +11,7 @@ module signing {
   type SignJob = {
     status: str, task: str, attempt: int, lease: int,
     files: int, signed: Set[int],
-    archive: str, importedSigned: bool, finishes: int
+    archive: str, linked: Set[int], importedSigned: bool, finishes: int
   }
   type SignExecutor = { stage: str, job: int, attempt: int, file: int }
   type SignState = {
@@ -25,7 +25,7 @@ module signing {
   pure val signInit: SignState = {
     jobs: ids.mapBy(_ => {
       status: "signing", task: "pending", attempt: 0, lease: 0,
-      files: 1, signed: Set(), archive: "none", importedSigned: true, finishes: 0
+      files: 1, signed: Set(), archive: "none", linked: Set(), importedSigned: true, finishes: 0
     }),
     executors: ids.mapBy(_ => signIdle),
     signers: ids, backend: true,
@@ -116,7 +116,8 @@ module signing {
       else if (e.kind == "Complete") {
         executor.stage == "ready" or
           (executor.stage == "digest" and c.bugs.contains("complete_before_writeback"))
-      } else if (e.kind == "SignCrash") executor.stage != "down"
+      } else if (e.kind == "CompleteFail") Set("claimed", "prepared").contains(executor.stage)
+      else if (e.kind == "SignCrash") executor.stage != "down"
       else if (e.kind == "SignRestart") executor.stage == "down"
       else if (e.kind == "SignRecover") executor.stage == "recovering"
       else false
@@ -159,9 +160,11 @@ module signing {
       // contain no binary links and do not advance the imported version.
       val row = s.jobs.get(e.j)
       val success = row.task == "succeeded"
+      val linked = if (success) 1.to(row.files) else Set()
       val archived = row.with("status", "done")
         .with("archive", if (success) "success" else "failure")
-        .with("importedSigned", not(success) or allSigned(row))
+        .with("linked", linked)
+        .with("importedSigned", linked.subseteq(row.signed))
       writeSignJob(s, e.j, archived)
     } else if (e.kind == "SignCrash") {
       // The executor loses the token and scratch state; PG and renames survive.
@@ -173,7 +176,7 @@ module signing {
       // It cannot revive the old claim or roll back a finished WriteBack.
       setExecutor(s, e.i, signIdle)
     } else if (Set("Prepare", "SignParams", "SignDigest", "BackendError",
-                   "WriteBack", "Complete", "Renew").contains(e.kind)) {
+                   "WriteBack", "Complete", "CompleteFail", "Renew").contains(e.kind)) {
       val executor = s.executors.get(e.i)
       val j = executor.job
       if (e.kind == "SignParams") {
@@ -205,13 +208,15 @@ module signing {
             .with("lateWrite", s.lateWrite or late)
             .with("lateWriteValid", s.lateWriteValid and (not(late) or good))
           setExecutor(written, e.i, advanceRpm(executor, row))
-        } else if (e.kind == "Complete") {
+        } else if (e.kind == "Complete" or e.kind == "CompleteFail") {
           // PgSignTaskQueue::complete: the lease and attempt must still match.
           // Settle a cancelled build's task, but never finish the build again.
+          // CompleteFail abstracts a permanent error before the digest RPC.
+          val outcome = if (e.kind == "Complete") "succeeded" else "failed"
           val settled = if (not(liveSignLease(row, executor))) s
                         else if (row.status != "signing")
                           writeSignJob(s, j, row.with("task", "cancelled").with("lease", 0))
-                        else writeSignJob(s, j, finishSignJob(row, "succeeded"))
+                        else writeSignJob(s, j, finishSignJob(row, outcome))
           setExecutor(settled, e.i, signIdle)
         } else {
           // PgSignTaskQueue::renew may fail after expiry or reassignment.
