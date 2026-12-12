@@ -110,7 +110,7 @@ result. Digest strings use lowercase hex.
 | `UNAUTHENTICATED` | The OIDC bearer or job capability is missing, invalid, or expired, including a capability that expires during `StreamLog`. | Retry with current credentials. |
 | `PERMISSION_DENIED` | The caller lacks the worker role, the capability does not cover the requested job and attempt, or the worker named by the capability is not registered to the authenticated subject. | Treat the assignment as fenced. |
 | `FAILED_PRECONDITION` | The job attempt is no longer current, a live RPC has no matching active lease, or `CommitResult` has a mismatched lease or a fenced or conflicting result. | Treat the assignment as fenced. |
-| `INVALID_ARGUMENT` | The log stream is empty, changes job or attempt, or overflows its end offset; or the result manifest or outcome is invalid. | Classify as a `FAILED` outcome. |
+| `INVALID_ARGUMENT` | The log stream is empty, changes job or attempt, or contains a chunk whose end offset overflows or exceeds `2^53` bytes; or the result manifest or outcome is invalid. | Classify as a `FAILED` outcome. |
 | `NOT_FOUND` | `ResolveInputs` could not find the scheduled source revision or an indexed dependency. The scheduled buildinfo cannot be built. | Upload the log and submit `FAILED`, not `BADHOST`. |
 | `RESOURCE_EXHAUSTED` | A `StreamLog` chunk exceeds 1 MiB. | Classify as a `FAILED` outcome. |
 | `INTERNAL` | The dispatcher encountered invalid buildinfo or an out-of-range capability timestamp. | Classify as a `FAILED` outcome. |
