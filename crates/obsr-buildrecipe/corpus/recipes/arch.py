@@ -14,12 +14,7 @@ def project_slug(pkgbase):
     return "unix-tree" if name == "tree" else name
 
 
-def collect(settings, cache: Cache, limit):
-    base, ref = settings["packaging"], settings["commit"]
-    state_url = f"{base}/state/-/archive/{ref}/state-{ref}.tar.gz"
-    repositories = set(settings["repositories"])
-    counts = dict.fromkeys(repositories, 0)
-    packages = []
+def _state_rows(state_url, ref, repositories):
     with tar_stream(state_url, 8 << 20, 64 << 20) as archive:
         for member in archive:
             path = PurePosixPath(member.name)
@@ -28,15 +23,27 @@ def collect(settings, cache: Cache, limit):
             if not member.isfile() or path.parts[0] != f"state-{ref}":
                 raise ValueError(f"{state_url}: unexpected archive member {path}")
             pkgbase, version, _tag, commit = archive.extractfile(member).read(1024).decode().split()
-            if not re.fullmatch(r"[A-Za-z0-9@._+-]+", pkgbase) or not re.fullmatch(r"[0-9a-f]{40}", commit):
-                raise ValueError(f"invalid {state_url} record for {path}")
             if pkgbase != path.name:
                 raise ValueError(f"{state_url}: pkgbase {pkgbase!r} differs from {path}")
-            repo = path.parts[1]
-            counts[repo] += 1
-            packages.append((repo, pkgbase, version, commit))
-    if not all(counts.values()):
+            yield path.parts[1], pkgbase, version, commit
+
+
+def collect(settings, cache: Cache, limit):
+    base, ref = settings["packaging"], settings["commit"]
+    state_url = f"{base}/state/-/archive/{ref}/state-{ref}.tar.gz"
+    counts = dict.fromkeys(settings["repositories"], 0)
+    cached = cache.index(state_url)
+    packages = list(_state_rows(state_url, ref, counts)) if cached is None else cached
+    for repo, pkgbase, _version, commit in packages:
+        if repo not in counts:
+            raise ValueError(f"{state_url}: unexpected repository {repo!r}")
+        if not re.fullmatch(r"[A-Za-z0-9@._+-]+", pkgbase) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise ValueError(f"invalid {state_url} record for {repo}/{pkgbase}")
+        counts[repo] += 1
+    if not counts or not all(counts.values()):
         raise ValueError(f"{state_url}: empty repository in {counts}")
+    if cached is None:
+        cache.write_index(state_url, packages)
 
     def fetch(row):
         repo, pkgbase, version, commit = row
@@ -44,4 +51,4 @@ def collect(settings, cache: Cache, limit):
         path, reason = cache.resolve(url, lambda: read_bytes(url, RECIPE_LIMIT))
         return Recipe(f"{repo}/{pkgbase}", "PKGBUILD", path, url, version, reason)
 
-    return parallel(fetch, sorted(packages)[:limit])
+    return parallel(fetch, sorted(packages)[:limit], workers=settings["workers"])

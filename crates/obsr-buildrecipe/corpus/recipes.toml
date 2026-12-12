@@ -21,6 +21,8 @@ non-free-firmware = "9d6b8d3331864d9d19bba4151371c90fc8b162d4851f15576c9073d7df3
 packaging = "https://gitlab.archlinux.org/archlinux/packaging"
 commit = "9b97430f5d3e75154b59ae7001c7a34274afe1a7"
 repositories = ["core-x86_64", "core-any", "extra-x86_64", "extra-any"]
+requests_per_minute = 50
+workers = 4
 shards = 32
 
 [alpine]
