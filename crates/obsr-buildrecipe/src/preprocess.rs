@@ -7,7 +7,9 @@ use thiserror::Error;
 
 use crate::{
     expr::{self, ExprError},
-    macros::{ExpansionBudget, IncludeResolver, MacroError, MacroTable, first_diagnostic},
+    macros::{
+        BareArgs, ExpansionBudget, IncludeResolver, MacroError, MacroTable, first_diagnostic,
+    },
     perl::{is_space, split_ws},
 };
 
@@ -583,10 +585,15 @@ impl<'input> Preprocessor<'input> {
     fn expand(&mut self, input: &[u8], source: &Source) -> BString {
         let warnings = &mut self.spec_warnings;
         let mode = self.mode;
+        let bare_args = match mode {
+            Mode::Config => BareArgs::FirstLine,
+            Mode::Spec => BareArgs::Spec,
+        };
         let mut retain_first = first_diagnostic();
         let expanded = self.macros.expand_recovering(
             input,
             self.resolver,
+            bare_args,
             &mut self.budget,
             |error| match mode {
                 Mode::Config => retain_first(error),
