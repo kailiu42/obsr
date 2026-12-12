@@ -24,8 +24,9 @@ obsr-model.workspace = true
 obsr-proto.workspace = true
 obsr-repostore.workspace = true
 obsr-scheduler.workspace = true
+obsr-signer.workspace = true
 obsr-source.workspace = true
-obsr-storage-client = { workspace = true, features = ["server"] }
+obsr-storage-client = { workspace = true, features = ["server", "sign"] }
 obsr-telemetry.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["fs", "signal"] }
@@ -33,9 +34,18 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+md-5.workspace = true
 metrics-exporter-prometheus.workspace = true
+obsr-db = { workspace = true, features = ["testing"] }
+rcgen.workspace = true
+rustls.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
+testcontainers-modules.workspace = true
+tokio-rustls.workspace = true
+tonic.workspace = true
 tower.workspace = true
 
 [lints]
