@@ -1,0 +1,270 @@
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+
+use obsr_model::xml::{self, BuildInfo};
+use obsr_proto::worker::v1::{CancelMode, CommitResultStatus, JobOutcome, ResolveInputsRequest};
+use tokio::{
+    fs,
+    sync::{mpsc, watch},
+    time::{sleep, timeout},
+};
+
+use super::{
+    Failure, Job,
+    state::{Effect, Event, Publication},
+};
+use crate::{
+    executor::{self, BuildResult, Executor, ObsBuildExecutor},
+    inputs, logs, upload,
+};
+
+const RETRY: Duration = Duration::from_millis(250);
+struct Superseded;
+
+impl Job {
+    pub(super) async fn run(
+        &self,
+        xml: Vec<u8>,
+        stop: watch::Sender<CancelMode>,
+        sysrq: mpsc::Receiver<String>,
+        events: mpsc::UnboundedSender<super::Event>,
+    ) -> (JobOutcome, bool) {
+        if self.initialize().await.is_err() {
+            tracing::error!(job_id = self.id, "could not create private job directory");
+            let _ = events.send(super::Event::Drain);
+            return (JobOutcome::Badhost, false);
+        }
+        let result = self.follow_build(xml, &stop, sysrq).await;
+        let report = match result {
+            Ok(result) => {
+                if result.drain {
+                    let _ = events.send(super::Event::Drain);
+                    // The tool may have left a VM running. Retain its control
+                    // files for startup cleanup instead of deleting a live root.
+                    return self.publish(result).await;
+                }
+                self.publish(result).await
+            }
+            Err(Superseded) => (JobOutcome::Failed, false),
+        };
+        if executor::clear_root(&self.root).await.is_err() {
+            tracing::error!(job_id = self.id, "slot cleanup failed; draining host");
+            let _ = events.send(super::Event::Drain);
+        }
+        report
+    }
+
+    async fn follow_build(
+        &self,
+        xml: Vec<u8>,
+        stop: &watch::Sender<CancelMode>,
+        sysrq: mpsc::Receiver<String>,
+    ) -> Result<BuildResult, Superseded> {
+        let (done, finished) = watch::channel(false);
+        let follow = logs::stream(self, finished, stop);
+        tokio::pin!(follow);
+        let build = self.build(xml, sysrq);
+        tokio::pin!(build);
+        tokio::select! {
+            result = &mut build => {
+                done.send_replace(true);
+                if result.is_ok() && *self.cancel.borrow() != CancelMode::Discard {
+                    // Never let a stuck live stream prevent archival.
+                    let _ = timeout(Duration::from_secs(3), follow).await;
+                }
+                result
+            },
+            () = &mut follow => build.await,
+        }
+    }
+
+    async fn initialize(&self) -> std::io::Result<()> {
+        fs::DirBuilder::new().mode(0o700).create(&self.root).await?;
+        for name in [super::OWNER, ".build.log", ".build.meta"] {
+            fs::File::create_new(self.root.join(name)).await?;
+        }
+        Ok(())
+    }
+
+    async fn failed(&self, outcome: JobOutcome, reason: &str) -> BuildResult {
+        let mut result = BuildResult {
+            outcome,
+            files: BTreeMap::new(),
+            drain: false,
+        };
+        if executor::note(&self.root, reason).await.is_err() {
+            result.outcome = JobOutcome::Badhost;
+        }
+        result
+    }
+
+    async fn build(
+        &self,
+        bytes: Vec<u8>,
+        sysrq: mpsc::Receiver<String>,
+    ) -> Result<BuildResult, Superseded> {
+        let Some(info) = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|s| xml::from_str::<BuildInfo>(s).ok())
+        else {
+            return Ok(self
+                .failed(JobOutcome::Failed, "invalid buildinfo XML")
+                .await);
+        };
+        drop(bytes);
+        let meta = match executor::validate(&self.runtime.config, &info)
+            .and_then(|()| executor::meta::render(&info))
+        {
+            Ok(meta) => meta,
+            Err(err) => return Ok(self.failed(JobOutcome::Failed, &err.to_string()).await),
+        };
+        if fs::write(self.root.join(".build.meta"), meta)
+            .await
+            .is_err()
+        {
+            return Ok(self
+                .failed(JobOutcome::Badhost, "cannot write build metadata")
+                .await);
+        }
+        let mut cancel = self.cancel.clone();
+        let packages = tokio::select! {
+            biased;
+            _ = cancel.wait_for(|mode| *mode != CancelMode::Unspecified) => None,
+            result = self.prepare(&info) => Some(result),
+        };
+        let packages = match packages {
+            None => {
+                return Ok(self
+                    .failed(JobOutcome::Failed, "job cancelled during preparation")
+                    .await);
+            }
+            Some(Err(Failure::Outcome(outcome))) => {
+                return Ok(self.failed(outcome, "input preparation failed").await);
+            }
+            Some(Err(Failure::Retry)) => {
+                return Ok(self
+                    .failed(JobOutcome::Badhost, "cannot resolve inputs")
+                    .await);
+            }
+            Some(Err(Failure::Fenced)) => return Err(Superseded),
+            Some(Ok(packages)) => packages,
+        };
+        Ok(
+            match ObsBuildExecutor
+                .execute(
+                    &self.runtime.config,
+                    &self.root,
+                    &info,
+                    &packages,
+                    self.cancel.clone(),
+                    sysrq,
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    self.failed(JobOutcome::Badhost, "obs-build execution failed")
+                        .await
+                }
+            },
+        )
+    }
+
+    async fn prepare(&self, info: &BuildInfo) -> Result<BTreeMap<String, PathBuf>, Failure> {
+        let mut retries = 0;
+        let resolved = loop {
+            match self
+                .rpc(
+                    |_| {
+                        Ok(ResolveInputsRequest {
+                            job_id: self.id,
+                            attempt: self.attempt,
+                        })
+                    },
+                    |mut client, request| async move { client.resolve_inputs(request).await },
+                )
+                .await
+            {
+                Err(Failure::Retry) if retries < 4 => {
+                    retries += 1;
+                    sleep(RETRY * retries).await;
+                }
+                other => break other?,
+            }
+        };
+        let mut renewed = false;
+        loop {
+            self.connected().await?;
+            let previous = self.cap.borrow().clone();
+            match inputs::prepare(&self.runtime, &self.root, info, &resolved, &self.cap).await {
+                Ok(packages) => return Ok(packages),
+                Err(err) if err.unauthorized() && !renewed => {
+                    self.refreshed(&previous).await?;
+                    renewed = true;
+                }
+                Err(err) => return Err(err.outcome().map_or(Failure::Fenced, Failure::Outcome)),
+            }
+        }
+    }
+
+    async fn publish(&self, result: BuildResult) -> (JobOutcome, bool) {
+        let mut state = Publication::new(result.outcome);
+        let mut cancel = self.cancel.clone();
+        let mut manifest = Vec::new();
+        let mut retries = 0;
+        loop {
+            state.step(Event::Cancel(*cancel.borrow_and_update()));
+            let outcome = match state.effect {
+                Effect::Report(outcome, committed) => return (outcome, committed),
+                Effect::Commit(outcome) | Effect::Stage(outcome) => outcome,
+            };
+            let action = match state.effect {
+                Effect::Stage(_) => tokio::select! {
+                    biased;
+                    _ = cancel.changed() => continue,
+                    result = upload::stage(self, outcome, &result.files) => result.map(|files| {
+                        manifest = files;
+                        Event::Staged
+                    }),
+                },
+                Effect::Commit(_) => {
+                    // Check cancellation at dispatch; never abort an issued commit.
+                    upload::commit(self, outcome, &manifest)
+                        .await
+                        .map(|status| match status {
+                            CommitResultStatus::Accepted | CommitResultStatus::AlreadyCommitted => {
+                                Event::Accepted
+                            }
+                            CommitResultStatus::Mismatch => Event::Mismatch,
+                            CommitResultStatus::Unspecified => Event::Fenced,
+                        })
+                }
+                Effect::Report(..) => unreachable!(),
+            };
+            match action {
+                Ok(event) => {
+                    state.step(event);
+                    retries = 0;
+                }
+                Err(Failure::Retry) if retries < 8 => {
+                    retries += 1;
+                    tokio::select! {
+                        _ = sleep(RETRY * retries) => (),
+                        _ = cancel.changed() => (),
+                    }
+                }
+                Err(err) => {
+                    let mode = *cancel.borrow();
+                    if !super::allowed(mode, outcome) && err == Failure::Fenced {
+                        state.step(Event::Cancel(mode));
+                        continue;
+                    }
+                    match err {
+                        Failure::Outcome(failure) => return (failure, false),
+                        Failure::Retry => return (JobOutcome::Badhost, false),
+                        Failure::Fenced => state.step(Event::Fenced),
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,184 @@
+//! A slot remains occupied through the last result RPC and local teardown.
+
+mod runner;
+mod state;
+pub(crate) use state::allowed;
+
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+use obsr_proto::{
+    capability::CapabilityToken,
+    worker::v1::{AssignJob, CancelMode, JobFinished, JobOutcome},
+};
+use tokio::{
+    sync::{mpsc, watch},
+    time::timeout,
+};
+use tonic::{Code, Request, Response, Status};
+
+use crate::{Runtime, gateway};
+
+pub(crate) const OWNER: &str = ".obsr-slot";
+
+pub(crate) enum Event {
+    Finished(u32, JobFinished),
+    Drain,
+}
+
+pub(crate) struct Handle {
+    pub cap: watch::Sender<CapabilityToken>,
+    pub lease: watch::Sender<Option<u64>>,
+    pub cancel: watch::Sender<CancelMode>,
+    pub sysrq: mpsc::Sender<String>,
+}
+
+impl Handle {
+    pub fn stop(&self, mode: CancelMode) {
+        self.cancel
+            .send_if_modified(|current| state::strengthen(current, mode));
+    }
+}
+
+pub(crate) fn spawn(
+    runtime: Arc<Runtime>,
+    slot: u32,
+    assign: AssignJob,
+    cap: CapabilityToken,
+    events: mpsc::UnboundedSender<Event>,
+) -> Handle {
+    let (cap, cap_rx) = watch::channel(cap);
+    let (lease, lease_rx) = watch::channel(Some(assign.lease_id));
+    let (cancel, cancel_rx) = watch::channel(CancelMode::Unspecified);
+    let (sysrq, sysrq_rx) = mpsc::channel(8);
+    let job = Job {
+        id: assign.job_id,
+        attempt: assign.attempt,
+        root: runtime.config.build.root_dir.join(slot.to_string()),
+        runtime,
+        cap: cap_rx,
+        lease: lease_rx,
+        cancel: cancel_rx,
+    };
+    let mut report = JobFinished {
+        job_id: job.id,
+        attempt: job.attempt,
+        outcome: JobOutcome::Badhost.into(),
+        committed: false,
+    };
+    let control = cancel.clone();
+    let notifications = events.clone();
+    let worker = tokio::spawn(async move {
+        job.run(assign.buildinfo, control, sysrq_rx, notifications)
+            .await
+    });
+    tokio::spawn(async move {
+        match worker.await {
+            Ok((outcome, committed)) => {
+                report.outcome = outcome.into();
+                report.committed = committed;
+            }
+            Err(_) => {
+                tracing::error!(slot, "worker task stopped unexpectedly; quarantining host");
+                let _ = events.send(Event::Drain);
+            }
+        }
+        metrics::counter!("obsr_worker_builds_total", "outcome" => report.outcome().as_str_name())
+            .increment(1);
+        let _ = events.send(Event::Finished(slot, report));
+    });
+    Handle {
+        cap,
+        lease,
+        cancel,
+        sysrq,
+    }
+}
+
+pub(crate) struct Job {
+    pub id: u64,
+    pub attempt: u32,
+    pub root: PathBuf,
+    pub runtime: Arc<Runtime>,
+    pub cap: watch::Receiver<CapabilityToken>,
+    pub lease: watch::Receiver<Option<u64>>,
+    pub cancel: watch::Receiver<CancelMode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    Fenced,
+    Retry,
+    Outcome(JobOutcome),
+}
+
+impl Job {
+    pub async fn connected(&self) -> Result<u64, Failure> {
+        let mut lease = self.lease.clone();
+        let current = lease
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| Failure::Fenced)?;
+        current.ok_or(Failure::Fenced)
+    }
+
+    // The supervisor publishes None before changing generation and installs the
+    // new capability before the grant. Snapshot both under the generation lock.
+    pub async fn rpc<B, T, F>(
+        &self,
+        body: impl FnOnce(u64) -> Result<B, Failure>,
+        send: impl FnOnce(gateway::Client, Request<B>) -> F,
+    ) -> Result<T, Failure>
+    where
+        F: Future<Output = Result<Response<T>, Status>>,
+    {
+        if self.lease.borrow().is_none() {
+            let mut cancellation = self.cancel.clone();
+            tokio::select! {
+                _=cancellation.wait_for(|mode|*mode==CancelMode::Discard)=>return Err(Failure::Fenced),
+                result=self.connected()=>{result?;}
+            }
+        }
+        let client = self
+            .runtime
+            .gateway
+            .client()
+            .await
+            .map_err(|_| Failure::Retry)?;
+        let (generation, req) = {
+            let lease = self.lease.borrow();
+            let id = lease.ok_or(Failure::Retry)?;
+            let request =
+                gateway::job_request(body(id)?, &self.cap.borrow()).map_err(|_| Failure::Fenced)?;
+            (id, request)
+        };
+        // The longest live-log segment lasts sixty seconds.
+        let response = timeout(Duration::from_secs(75), send(client, req))
+            .await
+            .map_err(|_| Failure::Retry)?;
+        match response {
+            Ok(response) => Ok(response.into_inner()),
+            Err(_) if *self.lease.borrow() != Some(generation) => Err(Failure::Retry),
+            Err(status) => Err(match status.code() {
+                Code::FailedPrecondition | Code::PermissionDenied => Failure::Fenced,
+                Code::Unavailable
+                | Code::DeadlineExceeded
+                | Code::Unknown
+                | Code::Cancelled
+                | Code::Unauthenticated => Failure::Retry,
+                _ => Failure::Outcome(JobOutcome::Failed),
+            }),
+        }
+    }
+
+    pub async fn refreshed(&self, previous: &CapabilityToken) -> Result<(), Failure> {
+        let mut cap = self.cap.clone();
+        timeout(
+            Duration::from_secs(60),
+            cap.wait_for(|token| token != previous),
+        )
+        .await
+        .map_err(|_| Failure::Fenced)?
+        .map(|_| ())
+        .map_err(|_| Failure::Fenced)
+    }
+}
