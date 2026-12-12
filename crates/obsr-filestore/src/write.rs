@@ -1,4 +1,11 @@
-use std::{fmt, fs::File, io::Write, os::fd::OwnedFd, os::unix::fs::MetadataExt, time::SystemTime};
+use std::{
+    fmt,
+    fs::{File, FileTimes},
+    io::Write,
+    os::fd::OwnedFd,
+    os::unix::fs::MetadataExt,
+    time::SystemTime,
+};
 
 use bytes::Bytes;
 use md5::{Digest, Md5};
@@ -30,7 +37,7 @@ pub struct ObjectInfo {
 pub enum WriteOutcome {
     /// The object was published at a previously unused address.
     Created,
-    /// An identical object already occupied the address; its age was renewed.
+    /// An identical object had its GC grace period renewed without changing its mtime.
     Deduplicated,
 }
 
@@ -78,6 +85,8 @@ impl Volume {
     ///
     /// Both directories use the same `<md5>-<name>` basename. The expected
     /// size and SHA-256 are checked, and existing content is never replaced.
+    /// Publication renews the destination's GC grace period and preserves
+    /// the content mtime, including on the shared source inode.
     ///
     /// # Errors
     ///
@@ -218,7 +227,8 @@ impl ObjectWriter {
             let parent = volume.ensure_parent(&path)?;
             let name = path.split_parent().1;
             check_destination(&parent, name, volume.0.device, FileType::RegularFile)?;
-            refresh(&staged.file)?;
+            staged.file.set_modified(SystemTime::now())?;
+            staged.file.sync_all()?;
             staged.entry.publish(&parent, name, RenameFlags::empty())
         })
         .await
@@ -279,7 +289,7 @@ fn publish_content_address(
     let existing = match open_regular(parent, name, volume.0.device) {
         Ok(existing) => existing,
         Err(StoreError::NotFound) => {
-            refresh(&staged.file)?;
+            renew(&staged.file)?;
             match fs::linkat(
                 &volume.0.stage,
                 &staged.entry.name,
@@ -303,13 +313,15 @@ fn publish_content_address(
     if metadata.len() != info.size || (!same_inode && hash_file(&existing)? != info.sha256) {
         return Err(StoreError::Collision);
     }
-    refresh(&existing)?;
+    renew(&existing)?;
     fs::fsync(parent)?;
     Ok(WriteOutcome::Deduplicated)
 }
 
-fn refresh(file: &File) -> Result<(), StoreError> {
-    file.set_modified(SystemTime::now())?;
+fn renew(file: &File) -> Result<(), StoreError> {
+    // Explicitly setting atime advances ctime but leaves the mtime exposed
+    // in every revision listing that shares this inode untouched.
+    file.set_times(FileTimes::new().set_accessed(SystemTime::now()))?;
     file.sync_all()?;
     Ok(())
 }

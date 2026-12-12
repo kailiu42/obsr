@@ -349,6 +349,11 @@ async fn authenticated_source_routes_preserve_blob_and_tree_boundaries() {
     .await;
     assert_eq!(unsatisfiable.status(), StatusCode::RANGE_NOT_SATISFIABLE);
     assert_eq!(unsatisfiable.headers()[CONTENT_RANGE], "bytes */11");
+    // A deduplicated upload that stamps the current time must differ even at second precision.
+    File::open(&object)
+        .expect("open canonical object to set its mtime")
+        .set_modified(UNIX_EPOCH + Duration::from_millis(1_000_250))
+        .expect("backdate canonical object mtime");
     let head = send(
         &app,
         Method::HEAD,
@@ -360,19 +365,44 @@ async fn authenticated_source_routes_preserve_blob_and_tree_boundaries() {
     .await;
     assert_eq!(head.status(), StatusCode::OK);
     assert_eq!(head.headers()[CONTENT_LENGTH], "11");
-    let mtime = std::fs::metadata(
-        temp.path()
-            .join("sources")
-            .join(PACKAGE)
-            .join(format!("{MD5}-{NAME}")),
+    let mtime = std::fs::metadata(&object)
+        .expect("stat published file")
+        .modified()
+        .expect("read file mtime");
+    let mtime_seconds = mtime
+        .duration_since(UNIX_EPOCH)
+        .expect("post-epoch fixture mtime")
+        .as_secs();
+    assert_eq!(
+        head.headers()[SOURCE_MTIME],
+        mtime_seconds.to_string().as_str()
+    );
+
+    let duplicate = put(&app, PUT_PATH, &[], Body::from(PAYLOAD)).await;
+    assert_eq!(duplicate.status(), StatusCode::OK);
+    assert_eq!(
+        std::fs::metadata(&object)
+            .expect("stat deduplicated file")
+            .modified()
+            .expect("read file mtime after deduplication"),
+        mtime,
+        "deduplication must preserve the full file mtime"
+    );
+    let deduplicated_head = send(
+        &app,
+        Method::HEAD,
+        &service_read,
+        Some(SERVICE_TOKEN),
+        &[],
+        Body::empty(),
     )
-    .expect("stat published file")
-    .modified()
-    .expect("read file mtime")
-    .duration_since(UNIX_EPOCH)
-    .expect("post-epoch fixture mtime")
-    .as_secs();
-    assert_eq!(head.headers()[SOURCE_MTIME], mtime.to_string().as_str());
+    .await;
+    assert_eq!(deduplicated_head.status(), StatusCode::OK);
+    assert_eq!(
+        deduplicated_head.headers()[SOURCE_MTIME],
+        head.headers()[SOURCE_MTIME],
+        "deduplication must preserve the advertised source mtime"
+    );
     assert!(body(head).await.is_empty());
 
     let empty = put(
