@@ -119,13 +119,29 @@ body = { kind = "ignore" }
 [[steps]]
 kind = "http"
 name = "repository-binaries"
-pending = { refs = ["OBSR-151", "OBSR-153"], reason = "Repository lists shortened RPM filenames", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-base/standard/x86_64/_repository" }
 expect = { status = 200 }
 # Wait for the full pool. Filenames are part of the comparison, not readiness.
 until = [{ selector = "/binarylist/binary[7]", equals = "" }]
 body = { kind = "xml", mask = ["/binarylist/binary/@mtime"] }
+
+[[steps]]
+kind = "http"
+name = "repository-binary-download"
+identity = "alice"
+request = { method = "GET", path = "/build/home:alice:compat-base/standard/x86_64/_repository/compat-alt-b-1-1.noarch.rpm" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "repository-binary-short-name"
+identity = "alice"
+request = { method = "GET", path = "/build/home:alice:compat-base/standard/x86_64/_repository/compat-alt-b.rpm", headers = { Accept = "application/xml" } }
+expect = { status = 404, schema = "status.rng" }
+body = { kind = "xml" }
+headers = ["x-opensuse-errorcode"]
 
 [[steps]]
 kind = "http"
