@@ -413,18 +413,16 @@ async fn binary_lists_do_not_require_download_permission_and_reject_unsupported_
             .await
             .assert_error(StatusCode::BAD_REQUEST, code);
     }
-    for method in [Method::GET, Method::POST] {
-        api.call(method.clone(), BUILDINFO, Some(BOB), "")
-            .await
-            .assert_error(StatusCode::BAD_REQUEST, "unsupported");
-        api.call(
-            method,
-            &format!("{RESTRICTED}/app/_buildinfo"),
-            Some(BOB),
-            "",
-        )
-        .await
-        .assert_error(StatusCode::FORBIDDEN, "download_binary_no_permission");
-    }
+    api.call(
+        Method::GET,
+        &RPM.replace("standard", "missing"),
+        Some(BOB),
+        "",
+    )
+    .await
+    .assert_backend_error(
+        StatusCode::NOT_FOUND,
+        "project 'Core' has no repository 'missing'",
+    );
     api.close().await;
 }

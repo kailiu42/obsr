@@ -35,10 +35,10 @@ use crate::{
 
 #[derive(Deserialize)]
 pub(crate) struct ListPath {
-    project: ProjectName,
-    repository: RepoName,
-    arch: Arch,
-    package: String,
+    pub(super) project: ProjectName,
+    pub(super) repository: RepoName,
+    pub(super) arch: Arch,
+    pub(super) package: String,
 }
 
 impl ListPath {
@@ -150,18 +150,34 @@ pub(super) async fn download(
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    // The wildcard also matches percent-encoded spellings of the static route.
+    if let Ok(Path(file)) = path.as_ref()
+        && file.file == "_buildinfo"
+    {
+        return super::buildinfo::get(
+            State(state),
+            Extension(subject),
+            path.map(|Path(file)| {
+                Path(ListPath {
+                    project: file.project,
+                    repository: file.repository,
+                    arch: file.arch,
+                    package: file.package,
+                })
+            }),
+            RawQuery(raw),
+            headers,
+        )
+        .await;
+    }
     let file = BuildFile::parse(path)?;
     let id = file.authorize(&state, &subject, |_| Ok(())).await?;
     let name = file.file.as_str();
-    if name == "_buildinfo" {
-        // Percent-encoded spelling can bypass the static route.
-        return Err(unsupported("_buildinfo"));
-    }
     let query = Query::parse(raw.as_deref(), &["view"], &[], &[])?;
     if query.one("view").is_some() {
         return Err(unsupported("view"));
     }
-    file.preflight(&state, id).await?;
+    super::repository::check_target(&state, id, &file.target).await?;
     let backend = reads(&state)?;
     let range = byte_range(&headers);
     let download = if let Some(package) = &file.package {
@@ -178,20 +194,6 @@ pub(super) async fn download(
         _ => package_content_type(name),
     };
     stream_download(download, content_type)
-}
-
-pub(crate) async fn buildinfo(
-    State(state): State<AppState>,
-    Extension(subject): Extension<Subject>,
-    path: Result<Path<ListPath>, PathRejection>,
-) -> Result<Response, ApiError> {
-    let (target, package) = ListPath::parse(path)?;
-    with_visible_project(&state, &subject, &target, package.as_ref(), |scope| {
-        scope.download_binaries(Some(target.repository()), Some(target.arch()))?;
-        Ok(())
-    })
-    .await?;
-    Err(unsupported("_buildinfo"))
 }
 
 pub(crate) fn package_content_type(name: &str) -> &'static str {

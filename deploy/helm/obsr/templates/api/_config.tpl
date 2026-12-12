@@ -9,6 +9,11 @@ public:
 signer:
   endpoint: {{ include "obsr.signer.endpoint" . | quote }}
 {{- end }}
+{{- with (include "obsr.scheduler.buildinfoEndpoints" .root | fromYaml) }}
+buildinfo:
+  endpoints:
+    {{- toYaml . | nindent 4 }}
+{{- end }}
 oidc:
   audiences: [obsr-api]
   clock_skew: 30s
@@ -22,6 +27,23 @@ oidc:
     client_secret_file: /etc/obsr/secrets/oidc-introspection/client-secret
     {{- end }}
   {{- end }}
+{{- end -}}
+
+{{- define "obsr.api.buildinfoTokenVolume" -}}
+- name: buildinfo-client-token
+  projected:
+    defaultMode: 288 # 0440
+    sources:
+      - serviceAccountToken:
+          audience: {{ include "obsr.scheduler.buildinfoAudience" .root | quote }}
+          path: token
+          expirationSeconds: 3600
+{{- end -}}
+
+{{- define "obsr.api.buildinfoTokenMount" -}}
+- name: buildinfo-client-token
+  mountPath: /var/run/secrets/obsr/buildinfo
+  readOnly: true
 {{- end -}}
 
 {{- define "obsr.api.setWebClientSecrets" -}}

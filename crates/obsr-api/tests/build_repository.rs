@@ -235,8 +235,7 @@ async fn visibility_and_permissions_precede_operation_and_parameter_checks() {
         ),
     ] {
         let response = api.call(method, &uri, Some(ADMIN), "").await;
-        response.assert_error(StatusCode::NOT_FOUND, "not_found");
-        assert!(response.text().contains(summary), "{}", response.text());
+        response.assert_backend_error(StatusCode::NOT_FOUND, summary);
     }
     assert!(fake.writes.lock().expect("writes").is_empty());
     api.close().await;

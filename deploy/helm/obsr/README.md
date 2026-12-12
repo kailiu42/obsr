@@ -220,17 +220,24 @@ DNS peers (and any external storage peers) in
 
 With `scheduler.buildinfo.enabled: true` (the default), each architecture
 gets an internal h2c Service on TCP 9444. Both leader and standby replicas
-can answer on-demand `_buildinfo` requests. The chart authorizes only the
-release's API ServiceAccount by default. If you run the API separately,
-set `scheduler.buildinfo.serviceAuth.allowedServiceAccounts` and allow its
-pods to reach the scheduler on port 9444 in NetworkPolicy. If no API needs
-this service, set `scheduler.buildinfo.enabled: false`.
+can answer on-demand `_buildinfo` requests. The chart configures the API in
+the same release to use these Services and authorizes its ServiceAccount.
+If no API needs this service, set `scheduler.buildinfo.enabled: false`.
 
-The calling API must use a separate projected token for
-`scheduler.buildinfo.serviceAuth.audience` (`obsr-buildinfo` by default).
-It must differ from the storage and signer audiences. With restricted
-egress, also allow the scheduler to reach the Kubernetes API for TokenReview;
-the chart adds API-to-scheduler traffic for the API in the same release.
+For a scheduler in another release, set `api.config.buildinfo.endpoints`
+to a map from architecture names to scheduler URLs. On the scheduler
+release, add the API ServiceAccount to
+`scheduler.buildinfo.serviceAuth.allowedServiceAccounts`. Allow the API
+pods to reach the scheduler on port 9444 in NetworkPolicy; the chart adds
+this access automatically for the API in the same release.
+
+When buildinfo endpoints are configured, the chart mounts a dedicated
+projected token in the API pods. Set
+`scheduler.buildinfo.serviceAuth.audience` to the same value on the API and
+scheduler releases (`obsr-buildinfo` by default). The audience must differ
+from the storage and signer audiences. With restricted egress, also allow
+the scheduler to reach the Kubernetes API for TokenReview.
+
 Size `scheduler.resources` for one scheduling check plus up to
 `scheduler.buildinfo.maxConcurrency` (default 2) simultaneous buildinfo
 computations per replica.

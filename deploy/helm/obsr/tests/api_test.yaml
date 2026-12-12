@@ -227,6 +227,103 @@ tests:
           value: http://signer.signing.svc:9443/
         template: templates/api/configmap.yaml
 
+  - it: routes buildinfo to each same-release scheduler with a dedicated read-only token
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    asserts:
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: buildinfo.endpoints
+          value:
+            aarch64: http://check-scheduler-aarch64.obsr.svc:9444/
+            x86_64: http://check-scheduler-x86-64-7520b5a1.obsr.svc:9444/
+        template: templates/api/configmap.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: buildinfo-client-token
+            projected:
+              defaultMode: 288
+              sources:
+                - serviceAccountToken:
+                    audience: obsr-buildinfo
+                    path: token
+                    expirationSeconds: 3600
+        template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: buildinfo-client-token
+            mountPath: /var/run/secrets/obsr/buildinfo
+            readOnly: true
+        template: templates/api/deployment.yaml
+
+  - it: omits the API buildinfo configuration and token when scheduler buildinfo is disabled
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      scheduler.buildinfo.enabled: false
+    asserts:
+      - notExists:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: buildinfo
+        template: templates/api/configmap.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          any: true
+          content: {name: buildinfo-client-token}
+        template: templates/api/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          any: true
+          content: {name: buildinfo-client-token}
+        template: templates/api/deployment.yaml
+
+  - it: uses the configured scheduler buildinfo audience in the API token
+    values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      scheduler.buildinfo.serviceAuth.audience: ci-buildinfo
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: buildinfo-client-token
+            projected:
+              defaultMode: 288
+              sources:
+                - serviceAccountToken:
+                    audience: ci-buildinfo
+                    path: token
+                    expirationSeconds: 3600
+        template: templates/api/deployment.yaml
+
+  - it: projects a buildinfo token for explicit endpoints without a same-release scheduler
+    set:
+      api.enabled: true
+      global.domain: ci.example.test
+      scheduler.enabled: false
+      api.config.buildinfo.endpoints.aarch64: http://scheduler-aarch64.build.svc:9444/
+    asserts:
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: buildinfo.endpoints
+          value:
+            aarch64: http://scheduler-aarch64.build.svc:9444/
+        template: templates/api/configmap.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          any: true
+          content: {name: buildinfo-client-token}
+        template: templates/api/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: buildinfo-client-token
+            mountPath: /var/run/secrets/obsr/buildinfo
+            readOnly: true
+        template: templates/api/deployment.yaml
+
   - it: keeps XML and UI API paths separate on the shared Ingress host
     values: [../ci/gateway-values.yaml, ../ci/single-values.yaml, ../ci/ingress-generic-values.yaml]
     documentSelector:
