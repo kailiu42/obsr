@@ -114,25 +114,19 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
         if line.is_empty() {
             break;
         }
-        let Some((tag, first)) = line.split_once_str(b":") else {
+        let Some((tag, first)) = split_tag(line) else {
             continue;
         };
         let tag = tag.to_ascii_uppercase();
         let mut data = first.to_vec();
-        while let Some(next) = control.next_if(|next| next.first().copied().is_some_and(is_space)) {
+        while let Some(rest) = control.peek().copied().and_then(continuation) {
+            control.next();
             data.push(b'\n');
-            data.extend_from_slice(&next[1..]);
+            data.extend_from_slice(rest);
         }
         let data = trim_space(&data);
         match tag.as_slice() {
-            b"VERSION" => {
-                let end = data
-                    .iter()
-                    .rposition(|&b| b == b'-')
-                    .filter(|&index| index + 1 < data.len())
-                    .unwrap_or(data.len());
-                info.version = Some(data[..end].into());
-            }
+            b"VERSION" => info.version = Some(upstream_version(data).into()),
             b"ARCHITECTURE" => {
                 let os_prefix = [target.os, b"-"].concat();
                 let archs: Vec<Vec<u8>> = split(&WHITESPACE, data)
@@ -162,6 +156,25 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
     }
     info.exclarch = (!exclarch.is_empty()).then_some(exclarch);
     Ok(info)
+}
+
+pub(super) fn split_tag(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let index = line.iter().position(|&byte| byte == b':')?;
+    Some((&line[..index], &line[index + 1..]))
+}
+
+pub(super) fn continuation(line: &[u8]) -> Option<&[u8]> {
+    let (&first, rest) = line.split_first()?;
+    is_space(first).then_some(rest)
+}
+
+pub(super) fn upstream_version(data: &[u8]) -> &[u8] {
+    let end = data
+        .iter()
+        .rposition(|&byte| byte == b'-')
+        .filter(|&index| index + 1 < data.len())
+        .unwrap_or(data.len());
+    &data[..end]
 }
 
 fn dependencies<'a>(

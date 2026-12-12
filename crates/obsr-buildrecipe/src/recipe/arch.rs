@@ -13,6 +13,7 @@ use regex::bytes::{Captures, Regex};
 
 use super::{
     RecipeError, RecipeInfo, RemoteAsset,
+    ifs::IfStack,
     text::{Budget, check_size, escape_percent, lines, percent_decode, push_percent, regex, split},
 };
 use crate::prjconf::{BuildConfig, get_target_arch_os};
@@ -46,7 +47,7 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
     check_size(input)?;
     let mut budget = Budget::new();
     let mut vars = Vars::new();
-    let mut ifs: Vec<u32> = Vec::new();
+    let mut ifs = IfStack::default();
     let mut lines = lines(input).into_iter();
     while let Some(line) = lines.next() {
         if BLANK.is_match(line) || COMMENT.is_match(line) {
@@ -57,20 +58,13 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
             .position(|&b| !crate::perl::is_space(b))
             .unwrap_or(line.len())..];
         if let Some(captures) = CONDITION.captures(line) {
-            if captures.get(1).is_some() {
-                let last = ifs
-                    .last_mut()
-                    .ok_or(RecipeError::Malformed("elif without if"))?;
-                *last += 1;
-                if *last != 1 {
-                    continue;
-                }
-                ifs.pop();
+            if captures.get(1).is_some() && !ifs.elif()? {
+                continue;
             }
             let empty_test = captures.get(2).is_some_and(|flag| flag.as_bytes() == b"-z");
             let words = unquotesplit(group(&captures, 3), &vars, &mut budget)?;
             let empty = words.iter().all(|word| word.is_empty());
-            ifs.push(u32::from(empty == empty_test));
+            ifs.push(empty == empty_test);
             continue;
         }
         if !ifs.is_empty() {
@@ -79,12 +73,10 @@ pub fn parse(config: &BuildConfig, input: &[u8]) -> Result<RecipeInfo, RecipeErr
                 continue;
             }
             if ELSE.is_match(line) {
-                if let Some(last) = ifs.last_mut() {
-                    *last += 1;
-                }
+                ifs.otherwise();
                 continue;
             }
-            if ifs.iter().any(|&state| state != 1) {
+            if !ifs.is_active() {
                 continue;
             }
         }
