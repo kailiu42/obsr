@@ -77,9 +77,11 @@ libsolv 0.7.41's `repo_add_solv` found these defects on malformed input:
 | zero schemata: `schemata[0]` read from a 1-byte allocation | rejected by the header check in `native.c` |
 | zero ids/keys: `read_id` bounds of 0 mean "unbounded"; zero keys later overflows `repowriter_write`'s keymap | rejected by the header check |
 | header counts far above the input size: multi-GiB up-front allocation, then `abort()` | rejected by the header check |
-| negative relation ids from `read_rel_id` pass the bounds check in `repo_integrate_rels_block` (`idmap[-1]`) | **open**: needs an upstream fix |
+| negative relation ids from `read_rel_id` pass the bounds check in `repo_integrate_rels_block` (`idmap[-1]`) | **open** in the vendored 0.7.41; fixed upstream in `a54f5b1`, not in a release yet |
 
-Until the open defects are fixed upstream, do not load `.solv` data from
-another server in-process. Either rebuild it from package headers or parse it
-in an isolated process. The `solv_read` fuzz target runs nightly as a
-report-only job.
+Only load `.solv` data in-process that OBSR wrote itself, such as the
+repositories the repository store generates and the `:full.solv` the
+scheduler fetches from it. `.solv` data from a remote OBS (interconnect,
+download on demand) must be rebuilt from package headers or parsed in an
+isolated process. The `solv_read` fuzz target runs nightly as a report-only
+job until a libsolv release includes the fix.
