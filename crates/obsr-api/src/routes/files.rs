@@ -354,11 +354,10 @@ pub(crate) async fn package_command(
         }
         PackageWriteCommand::CommitFileList => {
             let entries = params::file_list(body)?;
-            for entry in &entries {
-                if entry.name.as_str() == "_link" {
-                    links::authorize_stored_link(state, subject, target, &entry.name, &entry.md5)
-                        .await?;
-                }
+            // file_list rejects duplicate names, so at most one _link needs authorization.
+            if let Some(entry) = entries.iter().find(|entry| entry.name.as_str() == "_link") {
+                links::authorize_stored_link(state, subject, target, &entry.name, &entry.md5)
+                    .await?;
             }
             let validate = query.withvalidate.unwrap_or_default();
             if validate {

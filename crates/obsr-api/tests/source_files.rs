@@ -781,10 +781,8 @@ async fn assert_no_source_revisions(api: &SourceApi) {
     assert!(upload.items.is_empty(), "request must not stage files");
 }
 
-#[tokio::test]
-async fn commitfilelist_cannot_reuse_a_link_blob_whose_target_is_hidden() {
-    let api = fixture().await;
-    create_hidden_target(&api).await;
+async fn seed_hidden_link(api: &SourceApi) -> String {
+    create_hidden_target(api).await;
     api.call(
         Method::PUT,
         "/source/Hidden/simple/_meta",
@@ -807,10 +805,63 @@ async fn commitfilelist_cannot_reuse_a_link_blob_whose_target_is_hidden() {
         .await;
     let listed = directory(&listed);
     assert_eq!(entry_names(&listed), ["_link"]);
-    let md5 = entries(&listed)
+    entries(&listed)
         .next()
         .and_then(|entry| entry.md5.as_ref())
-        .expect("hidden package link checksum");
+        .expect("hidden package link checksum")
+        .to_string()
+}
+
+#[tokio::test]
+async fn commitfilelist_rejects_duplicate_entries_before_reading_links() {
+    let api = fixture().await;
+    let md5 = seed_hidden_link(&api).await;
+    // Authorizing this blob first would return unknown_project instead.
+    let entry = format!(r#"<entry name="_link" md5="{md5}"/>"#);
+    let filelist = Bytes::from(format!("<directory>{entry}{entry}</directory>"));
+    for options in ["", "&withvalidate=1", "&rev=upload"] {
+        let response = api
+            .call(
+                Method::POST,
+                &format!("{PACKAGE}?cmd=commitfilelist{options}"),
+                Some(ALICE),
+                filelist.clone(),
+            )
+            .await;
+        response.assert_error(StatusCode::BAD_REQUEST, "duplicate_file");
+        assert!(
+            response
+                .text()
+                .contains("<summary>duplicate file: _link</summary>")
+        );
+        assert_no_source_revisions(&api).await;
+    }
+
+    let response = api
+        .call(
+            Method::POST,
+            &format!("{PACKAGE}?cmd=commitfilelist"),
+            Some(ALICE),
+            r#"<directory>
+                <entry name="foo" md5="00000000000000000000000000000000"/>
+                <entry name="foo" md5="11111111111111111111111111111111"/>
+            </directory>"#,
+        )
+        .await;
+    response.assert_error(StatusCode::BAD_REQUEST, "duplicate_file");
+    assert!(
+        response
+            .text()
+            .contains("<summary>duplicate file: foo</summary>")
+    );
+    assert_no_source_revisions(&api).await;
+    api.close().await;
+}
+
+#[tokio::test]
+async fn commitfilelist_cannot_reuse_a_link_blob_whose_target_is_hidden() {
+    let api = fixture().await;
+    let md5 = seed_hidden_link(&api).await;
     let filelist = Bytes::from(format!(
         r#"<directory><entry name="_link" md5="{md5}"/></directory>"#
     ));

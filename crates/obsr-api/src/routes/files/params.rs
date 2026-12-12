@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use axum::{
     extract::Query,
     http::{HeaderMap, StatusCode, Uri, header},
@@ -5,7 +7,7 @@ use axum::{
 use obsr_backend::source::{
     ByteRange, CommitEntry, CommitOptions, CommitTarget, DeferredOptions, ReadOptions,
 };
-use obsr_model::types::{LinkRev, RevSpec, Sha256};
+use obsr_model::types::{FileName, LinkRev, RevSpec, Sha256};
 use obsr_model::xml::{Directory, directory::DirectoryItem};
 use serde::{Deserialize, Deserializer, de};
 
@@ -131,7 +133,7 @@ fn binary_flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool
 
 pub(super) fn file_list(body: &[u8]) -> Result<Vec<CommitEntry>, ApiError> {
     let directory: Directory = parse_xml(xml_input(body)?)?;
-    directory
+    let entries = directory
         .items
         .into_iter()
         .map(|item| {
@@ -160,7 +162,23 @@ pub(super) fn file_list(body: &[u8]) -> Result<Vec<CommitEntry>, ApiError> {
                 hash: entry.hash,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut names = HashSet::with_capacity(entries.len());
+    for entry in &entries {
+        if !names.insert(&entry.name) {
+            return Err(duplicate_file(&entry.name));
+        }
+    }
+    Ok(entries)
+}
+
+fn duplicate_file(name: &FileName) -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "duplicate_file",
+        format!("duplicate file: {name}"),
+    )
 }
 
 /// Only syntactically valid single byte ranges are served. Other range requests
@@ -205,6 +223,47 @@ fn decimal(value: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{body::to_bytes, response::IntoResponse};
+
+    #[tokio::test]
+    async fn file_list_rejects_duplicate_names() {
+        for name in ["_link", "foo"] {
+            let body = format!(
+                r#"<directory>
+                    <entry name="{name}" md5="00000000000000000000000000000000"/>
+                    <entry name="{name}" md5="11111111111111111111111111111111"/>
+                </directory>"#
+            );
+            let error = file_list(body.as_bytes()).expect_err("duplicate name");
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(error.code(), "duplicate_file");
+            let xml = to_bytes(error.into_response().into_body(), 4096)
+                .await
+                .expect("error body");
+            assert!(
+                str::from_utf8(&xml)
+                    .expect("UTF-8 status")
+                    .contains(&format!("<summary>duplicate file: {name}</summary>"))
+            );
+        }
+    }
+
+    #[test]
+    fn file_list_keeps_unique_entries_in_order() {
+        let entries = file_list(
+            br#"<directory>
+                <entry name="foo" md5="00000000000000000000000000000000"/>
+                <entry name="_link" md5="00000000000000000000000000000000"/>
+            </directory>"#,
+        )
+        .expect("unique names");
+        assert!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .eq(["foo", "_link"])
+        );
+    }
 
     #[test]
     fn encoded_boolean_queries_keep_their_wire_semantics() {
