@@ -1,8 +1,11 @@
 use std::future::Future;
+use std::num::NonZeroUsize;
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::time::SystemTime;
 
 use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, JobAttempt, PgBuildJobs};
 use obsr_db::build::{self, BuildError};
+use obsr_db::redis::{Redis, RedisOp, best_effort};
 use obsr_model::types::{MultibuildName, Prpa};
 use obsr_storage_client::v1::{ByteRange as StorageRange, LogSelect as StorageLogSelect};
 use obsr_storage_client::{ClientError, ShardId};
@@ -10,6 +13,11 @@ use reqwest::{Response, StatusCode};
 
 use crate::download::{content_length, last_modified};
 use crate::{Backend, BackendError, ByteRange, Download};
+
+// StreamLog caps each chunk at 1 MiB. Look behind the requested byte so we can
+// serve an offset inside a retained chunk without rereading the whole stream.
+const MAX_LIVE_CHUNK_BYTES: u64 = 1024 * 1024;
+const LIVE_READ_BATCH: NonZeroUsize = NonZeroUsize::new(16).expect("nonzero live log batch size");
 
 /// Selects which build's logfile to read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,8 +37,33 @@ pub struct LogEntry {
     pub last_modified: Option<SystemTime>,
 }
 
-/// Reads completed build logs, including committed logs still waiting for import.
+/// A contiguous range of bytes from the current attempt's ephemeral log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LiveLog {
+    /// Attempt that produced these bytes; offsets restart on a new attempt.
+    pub job: JobAttempt,
+    /// Byte offset of the first available byte, which may follow a gap.
+    pub offset: u64,
+    /// Live bytes, at most the requested maximum.
+    pub data: Vec<u8>,
+}
+
+/// Reads live and completed build logs, including committed logs waiting for import.
 pub trait LogService: Send + Sync {
+    /// Reads up to `max_bytes` from the active attempt at or after `start`.
+    ///
+    /// A gap before the first retained byte advances the returned offset. A
+    /// later gap ends this read without joining non-contiguous data. Returns
+    /// `None` when no live bytes are available; callers may try the archive.
+    fn live_log(
+        &self,
+        prpa: &Prpa,
+        package: &MultibuildName,
+        start: u64,
+        max_bytes: usize,
+    ) -> impl Future<Output = Option<LiveLog>> + Send;
+
     /// Opens a completed log with an optional byte range.
     ///
     /// # Errors
@@ -58,6 +91,27 @@ pub trait LogService: Send + Sync {
 }
 
 impl LogService for Backend {
+    async fn live_log(
+        &self,
+        prpa: &Prpa,
+        package: &MultibuildName,
+        start: u64,
+        max_bytes: usize,
+    ) -> Option<LiveLog> {
+        let redis = self.redis.as_ref()?;
+        if max_bytes == 0 {
+            return None;
+        }
+        let job = match self.active_log_attempt(prpa, package).await {
+            Ok(job) => job?,
+            Err(error) => {
+                tracing::warn!(%error, "could not locate active build log");
+                return None;
+            }
+        };
+        read_live_bytes(redis, job, start, max_bytes).await
+    }
+
     async fn archived_log(
         &self,
         prpa: &Prpa,
@@ -96,6 +150,20 @@ enum ReadLog {
 }
 
 impl Backend {
+    async fn active_log_attempt(
+        &self,
+        prpa: &Prpa,
+        package: &MultibuildName,
+    ) -> Result<Option<JobAttempt>, BuildError> {
+        let mut conn = self.db.pool().acquire().await?;
+        let Some(target) = build::resolve_target(&mut conn, prpa).await? else {
+            return Ok(None);
+        };
+        PgBuildJobs
+            .active_for_package(&mut conn, &target, package)
+            .await
+    }
+
     async fn read_log(
         &self,
         prpa: &Prpa,
@@ -163,4 +231,56 @@ impl Backend {
             })
             .map(|location| (ShardId(location.repo_shard_id), job)))
     }
+}
+
+async fn read_live_bytes(
+    redis: &Redis,
+    job: JobAttempt,
+    start: u64,
+    max_bytes: usize,
+) -> Option<LiveLog> {
+    let id = job.id.to_string();
+    let mut lower = Included(start.saturating_sub(MAX_LIVE_CHUNK_BYTES - 1));
+    let mut offset = start;
+    let mut data = Vec::new();
+    'pages: loop {
+        let Some(chunks) = best_effort(
+            RedisOp::ReadLog,
+            redis
+                .read_log(&id, job.attempt.get(), (lower, Unbounded), LIVE_READ_BATCH)
+                .await,
+        ) else {
+            break;
+        };
+        let Some(last) = chunks.last() else { break };
+        lower = Excluded(last.offset);
+        let final_page = chunks.len() < LIVE_READ_BATCH.get();
+        for mut chunk in chunks {
+            let next = offset + data.len() as u64;
+            let skip = next.saturating_sub(chunk.offset);
+            if skip >= chunk.data.len() as u64 {
+                continue;
+            }
+            let skip = skip as usize;
+            let count = (max_bytes - data.len()).min(chunk.data.len() - skip);
+            if data.is_empty() {
+                offset = start.max(chunk.offset);
+                chunk.data.truncate(skip + count);
+                chunk.data.drain(..skip);
+                data = chunk.data;
+            } else {
+                if chunk.offset > next {
+                    break 'pages;
+                }
+                data.extend_from_slice(&chunk.data[skip..skip + count]);
+            }
+            if data.len() == max_bytes {
+                break 'pages;
+            }
+        }
+        if final_page {
+            break;
+        }
+    }
+    (!data.is_empty()).then_some(LiveLog { job, offset, data })
 }

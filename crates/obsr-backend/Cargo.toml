@@ -16,7 +16,7 @@ bytes.workspace = true
 futures-util.workspace = true
 httpdate = "1"
 md-5.workspace = true
-obsr-db.workspace = true
+obsr-db = { workspace = true, features = ["redis"] }
 obsr-model.workspace = true
 obsr-source.workspace = true
 obsr-storage-client.workspace = true

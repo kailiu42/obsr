@@ -4,12 +4,14 @@ use std::time::{Duration, UNIX_EPOCH};
 use futures_util::TryStreamExt;
 use obsr_backend::{
     Backend, BackendErrorKind, BuildResults, ByteRange, ContentRange, Download, LogSelect,
-    LogService,
+    LogService, WorkerStatusService,
 };
 use obsr_db::build::binaries::{BinaryFile, BinaryKind, BinaryRepository, FullEntry, PgBinaries};
 use obsr_db::build::jobs::{
-    BuildJobRepository, BuildJobSelector, JobAttempt, NewBuildJob, PgBuildJobQueue, PgBuildJobs,
+    BuildJobRepository, BuildJobSelector, JobAttempt, JobLease, NewBuildJob, PgBuildJobQueue,
+    PgBuildJobs,
 };
+use obsr_db::build::workers::{PgWorkers, WorkerAvailability, WorkerHello, WorkerRepository};
 use obsr_db::build::{SchedulerEpoch, Target, resolve_target};
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::leader::LeaderElector;
@@ -18,7 +20,7 @@ use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
 use obsr_db::storage::{
     NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
 };
-use obsr_db::testing::TestDb;
+use obsr_db::testing::{TestDb, TestRedis};
 use obsr_model::types::{Attempt, BuildOutcome, FileName, JobId, MultibuildName, Prpa};
 use obsr_source::placement::PgShardCatalog;
 use obsr_storage_client::{ServiceToken, ShardRouter, StorageClient};
@@ -278,6 +280,201 @@ async fn body(download: Download) -> Vec<u8> {
         .concat()
 }
 
+#[tokio::test]
+async fn live_log_reads_byte_offsets_and_leaves_gaps_and_finished_jobs_to_the_caller() {
+    let shard = MockServer::start().await;
+    let mut fixture = Fixture::start(&shard).await;
+    let valkey = TestRedis::start().await;
+    fixture.enqueue_jobs(&[&fixture.package]).await;
+    let lease = fixture.claim_job("worker").await;
+    let job = lease.job.id.to_string();
+    for (offset, bytes) in [(0, b"abcd".as_slice()), (4, b"efgh"), (10, b"klm")] {
+        valkey
+            .redis()
+            .append_log(&job, lease.job.attempt.get(), offset, bytes)
+            .await
+            .expect("write live log chunk");
+    }
+    assert!(
+        fixture
+            .backend
+            .live_log(&fixture.prpa, &fixture.package, 0, 4)
+            .await
+            .is_none(),
+        "an unconfigured live backend must let the caller try the archive"
+    );
+    fixture.backend = fixture.backend.with_redis(valkey.redis().clone());
+
+    for (start, limit, offset, bytes) in [
+        (2, 4, 2, b"cdef".as_slice()),
+        (4, 8, 4, b"efgh"),
+        (8, 2, 10, b"kl"),
+        (11, 8, 11, b"lm"),
+    ] {
+        let log = fixture
+            .backend
+            .live_log(&fixture.prpa, &fixture.package, start, limit)
+            .await
+            .expect("read available bytes from active attempt");
+        assert_eq!(log.job, lease.job);
+        assert_eq!(log.offset, offset, "read starting at {start}");
+        assert_eq!(log.data, bytes, "read starting at {start}");
+    }
+    assert!(
+        fixture
+            .backend
+            .live_log(&fixture.prpa, &fixture.package, 13, 4)
+            .await
+            .is_none(),
+        "the exact end offset does not select any bytes"
+    );
+
+    fixture.settle_job(lease).await;
+    assert!(
+        fixture
+            .backend
+            .live_log(&fixture.prpa, &fixture.package, 0, 4)
+            .await
+            .is_none(),
+        "a retained stream for a committed attempt is not a live log"
+    );
+    valkey.close().await;
+    fixture.db.close().await;
+}
+
+#[tokio::test]
+async fn worker_status_combines_heartbeats_slots_assignments_and_queue_counts() {
+    let shard = MockServer::start().await;
+    let mut fixture = Fixture::start(&shard).await;
+    let valkey = TestRedis::start().await;
+    let mut tx = fixture
+        .db
+        .db()
+        .pool()
+        .begin()
+        .await
+        .expect("register workers");
+    for (worker_id, slots) in [
+        ("away", 1),
+        ("busy", 1),
+        ("down", 1),
+        ("idle", 1),
+        ("partial", 2),
+    ] {
+        PgWorkers
+            .register(
+                &mut tx,
+                &WorkerHello {
+                    worker_id: worker_id.to_owned(),
+                    pool: "default".to_owned(),
+                    host_arch: fixture.prpa.arch().clone(),
+                    build_arches: vec![fixture.prpa.arch().clone()],
+                    hardware: None,
+                    sandbox: "kvm".to_owned(),
+                    host_labels: Vec::new(),
+                    linux: None,
+                    worker_version: "test".to_owned(),
+                    protocol_revision: 1,
+                    slots,
+                },
+                "facade-worker-pool",
+            )
+            .await
+            .expect("store worker registration");
+    }
+    PgWorkers
+        .set_disabled(
+            &mut tx,
+            "away",
+            WorkerAvailability::Disabled { reason: None },
+        )
+        .await
+        .expect("disable a connected worker");
+    tx.commit().await.expect("publish worker registrations");
+
+    let partial = "partial:flavor".parse().expect("second build package");
+    let waiting = "waiting".parse().expect("waiting package");
+    fixture
+        .enqueue_jobs(&[&fixture.package, &partial, &waiting])
+        .await;
+    let started = fixture.claim_job("busy").await;
+    let mut tx = fixture.db.db().pool().begin().await.expect("start build");
+    PgBuildJobs
+        .mark_started(&mut tx, started)
+        .await
+        .expect("mark claimed build started");
+    tx.commit().await.expect("publish job start");
+    fixture.claim_job("partial").await;
+
+    for worker in ["away", "busy", "idle", "partial"] {
+        valkey
+            .redis()
+            .set_heartbeat(worker, "{}")
+            .await
+            .expect("mark worker present");
+    }
+
+    fixture.backend = fixture.backend.with_redis(valkey.redis().clone());
+    let status = fixture
+        .backend
+        .worker_status()
+        .await
+        .expect("read worker status");
+    assert_eq!(
+        status.clients,
+        Some(3),
+        "count a partially busy worker once"
+    );
+    assert_eq!(
+        status
+            .idle
+            .iter()
+            .map(|worker| worker.worker_id.as_str())
+            .collect::<Vec<_>>(),
+        ["idle", "partial"]
+    );
+    assert_eq!(status.building.len(), 2);
+    for (building, (worker, package)) in status
+        .building
+        .iter()
+        .zip([("busy", &fixture.package), ("partial", &partial)])
+    {
+        assert_eq!(building.worker_id, worker);
+        assert_eq!(&building.package, package);
+        assert_eq!(&building.project, fixture.prpa.project());
+        assert_eq!(&building.repository, fixture.prpa.repository());
+        assert_eq!(&building.arch, fixture.prpa.arch());
+        assert_eq!(&building.host_arch, fixture.prpa.arch());
+        assert!(building.start_time > 0, "missing assignment timestamp");
+        assert!(building.uri.is_none(), "do not expose internal worker URLs");
+    }
+    assert_eq!(
+        status
+            .down
+            .iter()
+            .map(|worker| worker.worker_id.as_str())
+            .collect::<Vec<_>>(),
+        ["down"]
+    );
+    assert_eq!(
+        status
+            .away
+            .iter()
+            .map(|worker| worker.worker_id.as_str())
+            .collect::<Vec<_>>(),
+        ["away"]
+    );
+    assert_eq!(
+        status.waiting,
+        [obsr_model::xml::worker::WorkerJobCount {
+            arch: fixture.prpa.arch().clone(),
+            jobs: 1,
+        }]
+    );
+    valkey.close().await;
+    fixture.db.close().await;
+}
+
 struct Fixture {
     db: TestDb,
     backend: Backend,
@@ -358,6 +555,13 @@ impl Fixture {
     }
 
     async fn commit_job(&self) -> JobAttempt {
+        self.enqueue_jobs(&[&self.package]).await;
+        let lease = self.claim_job("worker").await;
+        self.settle_job(lease).await;
+        lease.job
+    }
+
+    async fn enqueue_jobs(&self, packages: &[&MultibuildName]) {
         let arch = self.prpa.arch();
         let leader = LeaderElector::new(self.db.db())
             .acquire(&SchedulerEpoch::election_name(arch), "facade-test")
@@ -365,59 +569,70 @@ impl Fixture {
             .expect("start scheduler leader")
             .expect("become scheduler leader");
         let mut tx = self.db.db().pool().begin().await.expect("schedule job");
-        PgBuildJobs
-            .create(
-                &mut tx,
-                &SchedulerEpoch {
-                    arch: arch.clone(),
-                    epoch: leader.epoch(),
-                },
-                NewBuildJob {
-                    target: &self.target,
-                    package_name: &self.package,
-                    job_name: self.package.as_str(),
-                    srcmd5: &"0123456789abcdef0123456789abcdef"
-                        .parse()
-                        .expect("source checksum"),
-                    meta: "",
-                    meta_md5: &obsr_db::build::meta::meta_md5(""),
-                    verifymd5: None,
-                    rev: None,
-                    versrel: "1-1",
-                    bcnt: 1,
-                    reason: None,
-                    buildinfo: "<buildinfo/>",
-                    constraints: None,
-                    sign: false,
-                    dispatch_score: 0.0,
-                },
-            )
-            .await
-            .expect("enqueue build job");
+        let epoch = SchedulerEpoch {
+            arch: arch.clone(),
+            epoch: leader.epoch(),
+        };
+        let srcmd5 = "0123456789abcdef0123456789abcdef"
+            .parse()
+            .expect("source checksum");
+        let meta_md5 = obsr_db::build::meta::meta_md5("");
+        for &package in packages {
+            PgBuildJobs
+                .create(
+                    &mut tx,
+                    &epoch,
+                    NewBuildJob {
+                        target: &self.target,
+                        package_name: package,
+                        job_name: package.as_str(),
+                        srcmd5: &srcmd5,
+                        meta: "",
+                        meta_md5: &meta_md5,
+                        verifymd5: None,
+                        rev: None,
+                        versrel: "1-1",
+                        bcnt: 1,
+                        reason: None,
+                        buildinfo: "<buildinfo/>",
+                        constraints: None,
+                        sign: false,
+                        dispatch_score: 0.0,
+                    },
+                )
+                .await
+                .expect("enqueue build job");
+        }
         tx.commit().await.expect("publish queued job");
-        let lease = PgBuildJobQueue::new(self.db.db())
+    }
+
+    async fn claim_job(&self, worker: &str) -> JobLease {
+        let arch = self.prpa.arch();
+        PgBuildJobQueue::new(self.db.db())
             .claim(
                 &BuildJobSelector {
                     arch: arch.clone(),
                     host_arch: arch.clone(),
-                    session_id: "session".into(),
+                    session_id: format!("session-{worker}"),
                 },
                 1,
                 Duration::from_secs(30),
-                "worker",
+                worker,
             )
             .await
             .expect("claim scheduled job")
             .pop()
             .expect("ready job")
             .item
-            .lease;
+            .lease
+    }
+
+    async fn settle_job(&self, lease: JobLease) {
         let mut tx = self.db.db().pool().begin().await.expect("settle job");
         PgBuildJobs
             .commit_result(&mut tx, lease, &BuildOutcome::Failed, &[])
             .await
             .expect("record committed attempt");
         tx.commit().await.expect("publish committed attempt");
-        lease.job
     }
 }

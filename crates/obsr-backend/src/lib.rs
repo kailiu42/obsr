@@ -13,8 +13,10 @@ mod logs;
 pub mod source;
 #[cfg(feature = "testing")]
 pub mod testing;
+mod worker_status;
 
 pub use backend::{Backend, BackendError, BackendErrorKind};
 pub use build_results::BuildResults;
 pub use download::{ByteRange, ContentRange, Download, DownloadBody, ParseRangeError};
-pub use logs::{LogEntry, LogSelect, LogService};
+pub use logs::{LiveLog, LogEntry, LogSelect, LogService};
+pub use worker_status::WorkerStatusService;
