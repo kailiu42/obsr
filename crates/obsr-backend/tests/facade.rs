@@ -1,5 +1,4 @@
 use std::net::TcpListener;
-use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use futures_util::TryStreamExt;
@@ -24,8 +23,6 @@ use obsr_db::storage::{
 };
 use obsr_db::testing::{TestDb, TestRedis};
 use obsr_model::types::{Attempt, BuildOutcome, FileName, JobId, MultibuildName, Prpa};
-use obsr_source::placement::PgShardCatalog;
-use obsr_storage_client::{ServiceToken, ShardRouter, StorageClient};
 use redis::aio::MultiplexedConnection;
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
@@ -35,6 +32,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[path = "facade/build_control.rs"]
 mod build_control;
+#[cfg(feature = "testing")]
+#[path = "facade/repo_shard.rs"]
+mod repo_shard;
 
 const TARGET: &str = "Factory/standard/x86_64";
 const PACKAGE: &str = "sample:flavor";
@@ -307,8 +307,13 @@ async fn live_log_preserves_attempt_and_offsets_until_the_job_settles() {
             .await
             .expect("write live log chunk");
     }
+    let end = redis
+        .log_end(&job, lease.job.attempt.get())
+        .await
+        .expect("read end of the live stream");
+    assert_eq!(end, Some(13));
 
-    let assert_empty = async |backend: &Backend, start, limit| {
+    let assert_empty = async |backend: &Backend, start, limit, expected_end| {
         let log = backend
             .live_log(&fixture.prpa, &fixture.package, start, limit)
             .await
@@ -317,8 +322,12 @@ async fn live_log_preserves_attempt_and_offsets_until_the_job_settles() {
         assert_eq!(log.job, lease.job);
         assert_eq!(log.offset, start);
         assert!(log.data.is_empty(), "read from {start} with limit {limit}");
+        assert_eq!(
+            log.end, expected_end,
+            "read from {start} with limit {limit}"
+        );
     };
-    assert_empty(&fixture.backend, 2, 4).await;
+    assert_empty(&fixture.backend, 2, 4, None).await;
     fixture.backend = fixture.backend.with_redis(redis.clone());
 
     for (start, limit, offset, bytes) in [
@@ -336,9 +345,11 @@ async fn live_log_preserves_attempt_and_offsets_until_the_job_settles() {
         assert_eq!(log.job, lease.job);
         assert_eq!(log.offset, offset, "read starting at {start}");
         assert_eq!(log.data, bytes, "read starting at {start}");
+        assert_eq!(log.end, end, "read starting at {start}");
     }
-    assert_empty(&fixture.backend, 13, 4).await;
-    assert_empty(&fixture.backend, 2, 0).await;
+    assert_empty(&fixture.backend, 13, 4, end).await;
+    assert_empty(&fixture.backend, 15, 4, end).await;
+    assert_empty(&fixture.backend, 2, 0, end).await;
 
     // Keep the port reserved without answering any Valkey commands.
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("reserve unresponsive address");
@@ -352,7 +363,7 @@ async fn live_log_preserves_attempt_and_offsets_until_the_job_settles() {
     )
     .expect("configure unresponsive live log client");
     let offline_backend = fixture.backend.clone().with_redis(unavailable);
-    assert_empty(&offline_backend, 2, 4).await;
+    assert_empty(&offline_backend, 2, 4, None).await;
     drop(listener);
 
     let expiring = Redis::new(
@@ -382,7 +393,7 @@ async fn live_log_preserves_attempt_and_offsets_until_the_job_settles() {
     })
     .await
     .expect("live stream expires");
-    assert_empty(&fixture.backend, 2, 4).await;
+    assert_empty(&fixture.backend, 2, 4, None).await;
 
     redis
         .append_log(&job, lease.job.attempt.get(), 0, b"retained")
@@ -443,7 +454,7 @@ async fn live_log_reads_near_the_tail_with_bounded_valkey_commands() {
         .get_multiplexed_async_connection()
         .await
         .expect("connect to Valkey for commandstats");
-    for (start, limit, max_calls) in [(LOG_BYTES - 40, 4096, 2), (0, LOG_BYTES, 20)] {
+    for (start, limit, max_calls) in [(LOG_BYTES - 40, 4096, 2), (0, LOG_BYTES, 20), (0, 40, 3)] {
         let before = stream_range_calls(&mut connection).await;
         let log = fixture
             .backend
@@ -455,7 +466,13 @@ async fn live_log_reads_near_the_tail_with_bounded_valkey_commands() {
 
         assert_eq!(log.job, lease.job);
         assert_eq!(log.offset, start as u64, "read starting at {start}");
-        assert_eq!(log.data, expected[start..], "read starting at {start}");
+        let read_end = start + limit.min(LOG_BYTES - start);
+        assert_eq!(
+            log.data,
+            expected[start..read_end],
+            "read starting at {start}"
+        );
+        assert_eq!(log.end, Some(LOG_BYTES as u64), "read starting at {start}");
         assert!(
             calls <= max_calls,
             "read from {start} with limit {limit} used {calls} range commands; expected at most {max_calls}"
@@ -628,7 +645,7 @@ async fn worker_status_combines_heartbeats_slots_assignments_and_queue_counts() 
 struct Fixture {
     db: TestDb,
     backend: Backend,
-    _token: tempfile::NamedTempFile,
+    _token: Option<tempfile::NamedTempFile>,
     prpa: Prpa,
     target: Target,
     package: MultibuildName,
@@ -637,8 +654,7 @@ struct Fixture {
 impl Fixture {
     async fn start(shard: &MockServer) -> Self {
         let db = TestDb::start().await;
-        let prpa: Prpa = TARGET.parse().expect("repository target");
-        let mut tx = db.db().pool().begin().await.expect("start fixture setup");
+        let mut tx = db.db().pool().begin().await.expect("start shard setup");
         for (kind, url) in [
             (ShardKind::Src, "http://source.test".to_owned()),
             (ShardKind::Repo, shard.uri()),
@@ -657,6 +673,21 @@ impl Fixture {
                 .await
                 .expect("register fixture shard");
         }
+        tx.commit().await.expect("publish fixture shards");
+        let token = tempfile::NamedTempFile::new().expect("service token file");
+        std::fs::write(token.path(), "facade-test-token").expect("write service token");
+        let backend =
+            Backend::connect(db.db().clone(), token.path()).expect("connect fixture backend");
+        Self::with_registered_shards(db, backend, Some(token)).await
+    }
+
+    async fn with_registered_shards(
+        db: TestDb,
+        backend: Backend,
+        token: Option<tempfile::NamedTempFile>,
+    ) -> Self {
+        let prpa: Prpa = TARGET.parse().expect("repository target");
+        let mut tx = db.db().pool().begin().await.expect("start target setup");
         let project = PgProjects
             .create(&mut tx, prpa.project())
             .await
@@ -687,16 +718,9 @@ impl Fixture {
             .expect("resolve fixture target")
             .expect("configured target");
         tx.commit().await.expect("publish fixture target");
-        let token = tempfile::NamedTempFile::new().expect("service token file");
-        std::fs::write(token.path(), "facade-test-token").expect("write service token");
-        let client = StorageClient::new(
-            ShardRouter::new(Arc::new(PgShardCatalog::new(db.db().clone()))),
-            ServiceToken::new(token.path()),
-        )
-        .expect("create storage client");
         Self {
-            backend: Backend::new(db.db().clone(), client),
             db,
+            backend,
             _token: token,
             prpa,
             target,

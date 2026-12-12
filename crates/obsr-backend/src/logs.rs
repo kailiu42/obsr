@@ -43,6 +43,14 @@ pub struct LiveLog {
     pub offset: u64,
     /// Live bytes, at most the requested maximum.
     pub data: Vec<u8>,
+    /// Exclusive end offset of the latest chunk observed for this attempt.
+    /// Trimming older chunks does not change it. When data is returned, a
+    /// known end is at least `offset + data.len()`. An end below the requested
+    /// start means the cursor is ahead of the stream and should be reset.
+    ///
+    /// `None` means the end is unknown: Valkey is unconfigured or unavailable,
+    /// or the stream is missing, empty or expired. Resume at zero or `start`.
+    pub end: Option<u64>,
 }
 
 /// Reads live and completed build logs, including committed logs waiting for import.
@@ -54,6 +62,7 @@ pub trait LogService: Send + Sync {
     /// if the caller is caught up, the log was trimmed or expired, Valkey is
     /// unconfigured or unavailable, or `max_bytes` is zero. If no bytes can be
     /// returned, `log.data` is empty and `log.offset` equals `start`.
+    /// Use `max_bytes = 0` to probe [`LiveLog::end`] without reading a range.
     ///
     /// A gap before the first returned byte advances the offset. A later gap
     /// ends the read without joining non-contiguous data. Callers should track
@@ -108,11 +117,12 @@ impl LogService for Backend {
             return Ok(None);
         };
         let log = match &self.redis {
-            Some(redis) if max_bytes > 0 => read_live_bytes(redis, job, start, max_bytes).await,
-            _ => LiveLog {
+            Some(redis) => read_live_bytes(redis, job, start, max_bytes).await,
+            None => LiveLog {
                 job,
                 offset: start,
                 data: Vec::new(),
+                end: None,
             },
         };
         Ok(Some(log))
@@ -242,23 +252,30 @@ impl Backend {
 async fn read_live_bytes(redis: &Redis, job: JobAttempt, start: u64, max_bytes: usize) -> LiveLog {
     let id = job.id.to_string();
     let mut read = LiveRead::new(start, max_bytes);
-    let mut lower = Unbounded;
-    match best_effort(
+    let log_end = async || {
+        best_effort(RedisOp::LogEnd, redis.log_end(&id, job.attempt.get()).await).flatten()
+    };
+    if max_bytes == 0 {
+        return read.finish(job, log_end().await);
+    }
+    let mut tail = match best_effort(
         RedisOp::SeekLog,
         redis.seek_log(&id, job.attempt.get(), start).await,
     ) {
-        None => return read.finish(job),
+        None => return read.finish(job, None),
         Some(Some(chunk)) => {
             // Resume after the actual chunk, not start: a concurrent append
             // may still straddle start if the stream was shorter at seek time.
-            lower = Excluded(chunk.offset);
+            let position = (chunk.offset, chunk.data.len());
             if read.push(chunk).is_break() {
-                return read.finish(job);
+                return read.finish(job, log_end().await);
             }
+            Some(position)
         }
-        Some(None) => {}
-    }
+        Some(None) => None,
+    };
     loop {
+        let lower = tail.map_or(Unbounded, |(offset, _)| Excluded(offset));
         let batch = read.next_batch();
         let Some(chunks) = best_effort(
             RedisOp::ReadLog,
@@ -266,17 +283,31 @@ async fn read_live_bytes(redis: &Redis, job: JobAttempt, start: u64, max_bytes: 
                 .read_log(&id, job.attempt.get(), (lower, Unbounded), batch)
                 .await,
         ) else {
+            return read.finish(job, None);
+        };
+        // A short page reaches the tail even if the byte limit or a gap
+        // stops consumption earlier. An empty page keeps the previous tail.
+        let Some(last) = chunks.last() else {
             break;
         };
-        let Some(last) = chunks.last() else { break };
-        lower = Excluded(last.offset);
+        tail = Some((last.offset, last.data.len()));
         let final_page = chunks.len() < batch.get();
         let progress = chunks.into_iter().try_for_each(|chunk| read.push(chunk));
-        if progress.is_break() || final_page {
+        if final_page {
             break;
         }
+        if progress.is_break() {
+            return read.finish(job, log_end().await);
+        }
     }
-    read.finish(job)
+    let end = match tail {
+        None => None,
+        Some((offset, len)) => match offset.checked_add(len as u64) {
+            Some(end) => Some(end),
+            None => log_end().await,
+        },
+    };
+    read.finish(job, end)
 }
 
 struct LiveRead {
@@ -336,11 +367,12 @@ impl LiveRead {
         }
     }
 
-    fn finish(self, job: JobAttempt) -> LiveLog {
+    fn finish(self, job: JobAttempt, end: Option<u64>) -> LiveLog {
         LiveLog {
             job,
             offset: self.offset,
             data: self.data,
+            end,
         }
     }
 }

@@ -3150,6 +3150,7 @@ name = "obsr-backend"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "bytes",
  "futures-util",
  "httpdate",
@@ -3160,6 +3161,7 @@ dependencies = [
  "obsr-storage-client",
  "redis",
  "reqwest",
+ "serde",
  "serde_json",
  "sqlx",
  "tempfile",

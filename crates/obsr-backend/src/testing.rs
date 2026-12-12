@@ -1,7 +1,7 @@
-//! Test fixtures for crates that reach source storage through this facade.
+//! Loopback storage fixtures for crates that exercise this facade in tests.
 //!
-//! Enabled by the `testing` feature. The public API exposes no
-//! `obsr-source` types, so dependents only need `obsr-backend` and `obsr-db`.
+//! Enabled by the `testing` feature. Callers do not need to depend on the
+//! storage service crates.
 
 use std::path::PathBuf;
 
@@ -10,6 +10,12 @@ use obsr_db::storage::{
     NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
 };
 use obsr_source::testing::TestSrcstore;
+
+mod repo_shard;
+
+pub use repo_shard::TestRepoShard;
+
+const TEST_REPO_SHARD_NAME: &str = "test-repo";
 
 /// Runs a real srcstore on a loopback port against the test's PostgreSQL database.
 ///
@@ -28,7 +34,8 @@ impl TestSourceStore {
     ///
     /// Project creation also needs a default repository shard. If none is
     /// registered yet, this registers an unreachable placeholder as the
-    /// default; source operations never contact it.
+    /// default; source operations never contact it. Use [`TestRepoShard`] to
+    /// serve build logs and binaries from that shard.
     ///
     /// # Panics
     ///
@@ -75,7 +82,7 @@ async fn ensure_default_repo_shard(db: &Db) -> i64 {
                     &mut tx,
                     NewStorageShard {
                         kind: ShardKind::Repo,
-                        name: "test-repo",
+                        name: TEST_REPO_SHARD_NAME,
                         internal_url: "http://repo.invalid",
                         external_url: "http://repo.invalid",
                         default: ShardDefault::Promote,
