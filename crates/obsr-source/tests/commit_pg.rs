@@ -181,10 +181,18 @@ async fn commitfilelist_negotiates_and_serializes_revisions_and_outbox() {
 
     let concurrent = request(entry.clone(), false, None);
     future::join_all((0..4).map(|_| async {
-        assert!(matches!(
-            commit(&app, &concurrent).await,
-            CommitResponse::Committed { .. }
-        ));
+        // Four racing writers can exhaust the three preparation attempts.
+        // Only a stale snapshot may be retried, and all four must persist once.
+        let (status, body) = post(&app, &concurrent).await;
+        let response = if status == StatusCode::CONFLICT {
+            let error: ErrorBody = serde_json::from_slice(&body).expect("conflict response");
+            assert_eq!(error.error, "stale_revision");
+            commit(&app, &concurrent).await
+        } else {
+            assert_eq!(status, StatusCode::OK);
+            serde_json::from_slice(&body).expect("commit response")
+        };
+        assert!(matches!(response, CommitResponse::Committed { .. }));
     }))
     .await;
 

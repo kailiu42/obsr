@@ -1,0 +1,10 @@
+{
+  "package": "cicntstart",
+  "prjconf": "prjconf",
+  "commits": [
+    { "files": { "cicntstart.spec": "release-0.spec" } },
+    { "files": { "cicntstart.spec": "release-1.spec" } },
+    { "files": { "cicntstart.spec": "release-5.spec" } },
+    { "files": { "README": "README" } }
+  ]
+}

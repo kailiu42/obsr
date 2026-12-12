@@ -22,6 +22,9 @@ use crate::{
 
 use self::assets::Assets;
 
+/// Maximum raw spec size accepted by the preprocessor, in bytes.
+pub const MAX_INPUT_BYTES: usize = crate::preprocess::MAX_SPEC_BYTES;
+
 // Repeating the main name in each `%package` can amplify a small spec.
 const MAX_SUBPACKAGE_BYTES: usize = 16 * 1024 * 1024;
 

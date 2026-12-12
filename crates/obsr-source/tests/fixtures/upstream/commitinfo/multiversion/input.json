@@ -1,0 +1,9 @@
+{
+  "package": "multi",
+  "commits": [
+    { "files": { "multi.spec": "multi-v1.spec" } },
+    { "files": { "multi.spec": "multi-subpackage.spec" } },
+    { "files": { "multi.spec": "multi-v2.spec" } },
+    { "files": { "multi.spec": "multi-subpackage.spec" } }
+  ]
+}

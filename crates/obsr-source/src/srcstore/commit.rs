@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -8,6 +9,7 @@ use futures_util::TryStreamExt as _;
 use md5::{Digest as _, Md5};
 use obsr_db::events::{self, NewEvent};
 use obsr_db::source::packages::{PackageRepository, PgPackages};
+use obsr_db::source::prjconf::{PgProjectConfigs, ProjectConfigRepository};
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_db::source::revisions::{
     NewRevision, PgSources, RevisionSelector, SourceError, SourceRepository, SourceRevision,
@@ -15,7 +17,7 @@ use obsr_db::source::revisions::{
 };
 use obsr_filestore::StoreError;
 use obsr_model::events::{EventPayload, SourceChange, SourceChangedV1};
-use obsr_model::types::{FileName, PackageName, ProjectName, Rev, SrcMd5};
+use obsr_model::types::{FileName, PackageName, ProjectName, Rev, SrcMd5, VRev};
 use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::v1::{
@@ -29,8 +31,9 @@ use super::SrcstoreState;
 use super::expand::expand_tree;
 use super::routes::{PackagePath, blob_path, invalid_path, lower_hex, store_error};
 use super::state::{database_error, not_found};
+use crate::commitinfo::{self, CommitInfo};
 use crate::manifest::tree_digest;
-use crate::revision::{CommitInfoProbe, SourceCommitInfo, next_vrev};
+use crate::revision::next_vrev;
 
 pub(super) async fn commit(
     _caller: ServiceCaller,
@@ -60,6 +63,26 @@ struct Commit<'a> {
     project: &'a ProjectName,
     package: &'a PackageName,
     request: CommitRequest,
+}
+
+struct Seed {
+    info: CommitInfo,
+    expanded: Option<VRev>,
+}
+
+struct Snapshot {
+    head: Option<SourceRevision>,
+    upload: Option<SrcMd5>,
+    old: Vec<TreeEntry>,
+    staged: Vec<TreeEntry>,
+    config: Option<String>,
+}
+
+struct Prepared {
+    head: Option<Rev>,
+    upload: Option<SrcMd5>,
+    staged: Option<Seed>,
+    current: Seed,
 }
 
 impl Commit<'_> {
@@ -92,10 +115,36 @@ impl Commit<'_> {
             .ok_or_else(|| not_found("package_not_found", "source package not found"))?
             .id;
 
+        // Retry against the same package identity, even if its name is reused.
+        for attempt in 1..=3 {
+            if let Some(response) = self.attempt(project.id, package_id, listed, conn).await? {
+                return Ok(response);
+            }
+            if attempt == 3 {
+                break;
+            }
+            conn = pool.acquire().await.map_err(database_error)?;
+        }
+        Err(conflict(
+            "stale_revision",
+            "sources changed during commit preparation",
+        ))
+    }
+
+    // None means that a competing commit invalidated the prepared trees.
+    async fn attempt(
+        &self,
+        project_id: i64,
+        package_id: i64,
+        listed: &[CommitEntry],
+        mut conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    ) -> Result<Option<CommitResponse>, ApiError> {
         // Read and hash blobs without holding a package row lock or a pool connection.
         // The previous tree is also used to validate an already-present file without a SHA.
-        let snapshot = if listed.is_empty() {
-            None
+        let revision = self.request.target == CommitTarget::Revision
+            && !matches!(self.request.files, CommitFiles::DeleteUpload);
+        let (head, upload) = if listed.is_empty() && !revision {
+            (None, None)
         } else {
             let head = PgSources
                 .get_revision(&mut conn, package_id, RevisionSelector::Latest)
@@ -103,7 +152,7 @@ impl Commit<'_> {
                 .map_err(source_error)?;
             // withvalidate trusts checked-in sources (including an expanded link), not the
             // upload tree. Otherwise the upload tree can supply already-registered digests.
-            let upload = if self.request.validate {
+            let upload = if self.request.validate && !revision {
                 None
             } else {
                 PgSources
@@ -111,25 +160,42 @@ impl Commit<'_> {
                     .await
                     .map_err(source_error)?
             };
-            let digest = upload.or_else(|| head.as_ref().map(|rev| rev.srcmd5.clone()));
-            let old = read_tree(&mut conn, package_id, digest.as_ref()).await?;
-            Some((head.map(|rev| rev.rev), digest, old))
+            (head, upload)
+        };
+        let head_digest = head.as_ref().map(|rev| &rev.srcmd5);
+        let old = if revision || self.request.validate || upload.is_none() {
+            read_tree(&mut conn, package_id, head_digest).await?
+        } else {
+            Vec::new()
+        };
+        let staged = read_tree(&mut conn, package_id, upload.as_ref()).await?;
+        let config = if revision {
+            PgProjectConfigs
+                .get(&mut conn, project_id, None)
+                .await
+                .map_err(database_error)?
+                .map(|config| config.content)
+        } else {
+            None
         };
         drop(conn);
         let mut puts = Vec::with_capacity(listed.len());
         let mut missing = Vec::new();
-        if let Some((_, digest, old)) = &snapshot {
+        if !listed.is_empty() {
+            let known_tree = if self.request.validate || upload.is_none() {
+                &old
+            } else {
+                &staged
+            };
             let expanded =
                 if self.request.validate && old.iter().any(|entry| entry.name() == "_link") {
-                    let srcmd5 = digest
-                        .as_ref()
-                        .expect("a nonempty tree has a source digest");
+                    let srcmd5 = head_digest.expect("a nonempty tree has a source digest");
                     self.expanded_entries(package_id, srcmd5).await?
                 } else {
                     Vec::new()
                 };
             for entry in listed {
-                let known = find_entry(old, entry).or_else(|| find_entry(&expanded, entry));
+                let known = find_entry(known_tree, entry).or_else(|| find_entry(&expanded, entry));
                 let Some(file) = self.inspect_blob(entry, known).await? else {
                     missing.push(mark_missing(entry, self.request.validate.then_some("new")));
                     continue;
@@ -142,69 +208,73 @@ impl Commit<'_> {
             }
         }
         if !missing.is_empty() {
-            return Ok(CommitResponse::Missing { entries: missing });
+            return Ok(Some(CommitResponse::Missing { entries: missing }));
         }
 
-        let mut tx = pool.begin().await.map_err(database_error)?;
+        let prior_head = head.as_ref().map(|rev| rev.rev);
+        let (entries, prepared) = if revision {
+            self.check_expected(prior_head)?;
+            let snapshot = Snapshot {
+                head,
+                upload,
+                old,
+                staged,
+                config,
+            };
+            let (entries, prepared) = self.prepare(snapshot, puts).await?;
+            (entries, Some(prepared))
+        } else {
+            (puts, None)
+        };
+        let mut tx = self
+            .state
+            .db()
+            .pool()
+            .begin()
+            .await
+            .map_err(database_error)?;
         let mut head = PgSources
             .lock_for_commit(&mut tx, package_id)
             .await
             .map_err(source_error)?;
-        let current = head.as_ref().map_or(Rev::new(0), |rev| rev.rev);
-        if let Some(expected) = self.request.expected_rev
-            && current != expected
-        {
-            return Err(source_error(SourceError::StaleRevision {
-                expected,
-                actual: current,
-            }));
-        }
+        let locked_head = head.as_ref().map(|rev| rev.rev);
+        self.check_expected(locked_head)?;
         if matches!(self.request.files, CommitFiles::DeleteUpload) {
             PgSources
                 .clear_upload(&mut tx, package_id)
                 .await
                 .map_err(source_error)?;
             tx.commit().await.map_err(database_error)?;
-            return Ok(CommitResponse::UploadDeleted);
+            return Ok(Some(CommitResponse::UploadDeleted));
         }
         let upload = PgSources
             .get_upload(&mut tx, package_id)
             .await
             .map_err(source_error)?;
-        if self.request.validate
-            && let Some((prior_head, _, _)) = &snapshot
-            && *prior_head != head.as_ref().map(|rev| rev.rev)
-        {
-            return Err(conflict(
-                "stale_revision",
-                "sources changed during file validation",
-            ));
-        }
-
-        let base = upload
-            .as_ref()
-            .or_else(|| head.as_ref().map(|rev| &rev.srcmd5));
-        let entries = match &self.request.files {
-            CommitFiles::Delta { delete, .. } => {
-                let mut entries: BTreeMap<_, _> = read_tree(&mut tx, package_id, base)
-                    .await?
-                    .into_iter()
-                    .map(|entry| (entry.name().to_owned(), entry))
-                    .collect();
-                for name in delete {
-                    if entries.remove(name.as_str()).is_none() {
-                        return Err(not_found("file_not_found", "file not found in source tree"));
-                    }
-                }
-                for put in puts {
-                    entries.insert(put.name().to_owned(), put);
-                }
-                entries.into_values().collect()
+        let entries = if let Some(plan) = &prepared {
+            if plan.head != locked_head || plan.upload != upload {
+                tx.rollback().await.map_err(database_error)?;
+                return Ok(None);
             }
-            CommitFiles::Full(_) => puts,
-            CommitFiles::Upload => read_tree(&mut tx, package_id, base).await?,
-            CommitFiles::DeleteUpload => {
-                unreachable!("upload deletion has its own transaction path")
+            entries
+        } else {
+            if self.request.validate && !listed.is_empty() && prior_head != locked_head {
+                return Err(conflict(
+                    "stale_revision",
+                    "sources changed during file validation",
+                ));
+            }
+            let base = upload
+                .as_ref()
+                .or_else(|| head.as_ref().map(|rev| &rev.srcmd5));
+            if matches!(self.request.files, CommitFiles::Delta { .. }) {
+                compose_entries(
+                    &self.request.files,
+                    read_tree(&mut tx, package_id, base).await?,
+                    entries,
+                )?
+            } else {
+                entries
             }
         };
         let srcmd5 = tree_digest(&entries);
@@ -212,28 +282,25 @@ impl Commit<'_> {
             .put_tree(&mut tx, package_id, &srcmd5, &entries)
             .await
             .map_err(source_error)?;
-        let revision = match self.request.target {
-            CommitTarget::Upload => {
+        let revision = match prepared {
+            None => {
                 PgSources
                     .set_upload(&mut tx, package_id, &srcmd5)
                     .await
                     .map_err(source_error)?;
                 None
             }
-            CommitTarget::Revision => {
+            Some(plan) => {
                 // Only commitfilelist autocommits the old staged revision; direct PUT/DELETE
                 // already include it as the base, and cmd=commit is itself the upload commit.
-                if matches!(self.request.files, CommitFiles::Full(_))
-                    && let Some(upload) = upload
-                {
-                    let staged = read_tree(&mut tx, package_id, Some(&upload)).await?;
+                if let (Some(staged), Some(upload)) = (plan.staged, upload) {
                     head = Some(
                         self.insert(
                             &mut tx,
                             package_id,
                             head.as_ref(),
                             &upload,
-                            &staged,
+                            staged,
                             Some("autocommit update revision"),
                         )
                         .await?,
@@ -245,7 +312,7 @@ impl Commit<'_> {
                         package_id,
                         head.as_ref(),
                         &srcmd5,
-                        &entries,
+                        plan.current,
                         self.request.comment.as_deref(),
                     )
                     .await?
@@ -254,7 +321,87 @@ impl Commit<'_> {
             }
         };
         tx.commit().await.map_err(database_error)?;
-        Ok(CommitResponse::Committed { revision, srcmd5 })
+        Ok(Some(CommitResponse::Committed { revision, srcmd5 }))
+    }
+
+    fn check_expected(&self, head: Option<Rev>) -> Result<(), ApiError> {
+        let actual = head.unwrap_or(Rev::new(0));
+        if let Some(expected) = self.request.expected_rev
+            && actual != expected
+        {
+            return Err(source_error(SourceError::StaleRevision {
+                expected,
+                actual,
+            }));
+        }
+        Ok(())
+    }
+
+    async fn prepare(
+        &self,
+        snapshot: Snapshot,
+        puts: Vec<TreeEntry>,
+    ) -> Result<(Vec<TreeEntry>, Prepared), ApiError> {
+        let Snapshot {
+            head,
+            upload,
+            old,
+            staged,
+            config,
+        } = snapshot;
+        let config = Arc::new(commitinfo::config(config).await?);
+        let mut link = head
+            .as_ref()
+            .filter(|_| old.iter().any(|entry| entry.name() == "_link"));
+        // Only the first predecessor in an autocommit pair has a persisted
+        // revision to expand. The staged tree has no revision until insert.
+        let autocommit = if matches!(self.request.files, CommitFiles::Full(_)) && upload.is_some() {
+            Some(Seed {
+                info: commitinfo::probe(self.state, self.package, &staged, &config).await?,
+                expanded: self.unlink_floor(link.take(), &staged).await,
+            })
+        } else {
+            None
+        };
+        let base = if upload.is_some() { staged } else { old };
+        let entries = compose_entries(&self.request.files, base, puts)?;
+        let current = Seed {
+            info: commitinfo::probe(self.state, self.package, &entries, &config).await?,
+            expanded: self.unlink_floor(link, &entries).await,
+        };
+        Ok((
+            entries,
+            Prepared {
+                head: head.map(|rev| rev.rev),
+                upload,
+                staged: autocommit,
+                current,
+            },
+        ))
+    }
+
+    async fn unlink_floor(
+        &self,
+        link: Option<&SourceRevision>,
+        entries: &[TreeEntry],
+    ) -> Option<VRev> {
+        let link = link?;
+        if entries.iter().any(|entry| entry.name() == "_link") {
+            return None;
+        }
+        // OBS permits replacing a broken link even when it cannot be expanded.
+        let result = expand_tree(
+            self.state,
+            self.project,
+            self.package,
+            ExpandRequest {
+                srcmd5: link.srcmd5.clone(),
+                linkrev: None,
+            },
+        )
+        .await
+        .ok()?;
+        result.vrev.filter(|_| result.error.is_none())
     }
 
     async fn expanded_entries(
@@ -351,24 +498,29 @@ impl Commit<'_> {
         package_id: i64,
         head: Option<&SourceRevision>,
         srcmd5: &SrcMd5,
-        entries: &[TreeEntry],
+        seed: Seed,
         comment: Option<&str>,
     ) -> Result<SourceRevision, ApiError> {
-        let info = SourceCommitInfo.probe(entries);
-        let matching = PgSources
-            .last_revision_with_version(tx, package_id, info.version)
-            .await
-            .map_err(source_error)?;
-        let previous = head.filter(|head| {
-            head.version
-                .as_deref()
-                .is_some_and(|version| (version == "unknown") != (info.version == "unknown"))
-        });
-        let vrev = next_vrev(
-            matching.as_ref().and_then(|rev| rev.vrev.as_ref()),
-            info.release,
-            previous.and_then(|rev| rev.vrev.as_ref()),
-        );
+        let version = seed.info.version.as_deref();
+        let vrev = if let Some(version) = version {
+            let matching = PgSources
+                .last_revision_with_version(tx, package_id, version)
+                .await
+                .map_err(source_error)?;
+            let previous = head.filter(|head| {
+                head.version
+                    .as_deref()
+                    .is_some_and(|old| (old == "unknown") != (version == "unknown"))
+            });
+            Some(next_vrev(
+                matching.as_ref().and_then(|rev| rev.vrev.as_ref()),
+                seed.info.release.as_deref(),
+                previous.and_then(|rev| rev.vrev.as_ref()),
+                previous.and(seed.expanded.as_ref()).map(VRev::as_str),
+            ))
+        } else {
+            None
+        };
         let rev = head
             .map_or(0, |head| head.rev.get())
             .checked_add(1)
@@ -380,9 +532,9 @@ impl Commit<'_> {
                 package_id,
                 NewRevision {
                     rev,
-                    vrev: Some(&vrev),
+                    vrev: vrev.as_ref(),
                     srcmd5,
-                    version: Some(info.version),
+                    version,
                     user_login: &self.request.user,
                     comment,
                     request_id: self.request.request_id,
@@ -411,6 +563,33 @@ impl Commit<'_> {
         .await
         .map_err(database_error)?;
         Ok(revision)
+    }
+}
+
+fn compose_entries(
+    files: &CommitFiles,
+    base: Vec<TreeEntry>,
+    puts: Vec<TreeEntry>,
+) -> Result<Vec<TreeEntry>, ApiError> {
+    match files {
+        CommitFiles::Delta { delete, .. } => {
+            let mut entries: BTreeMap<_, _> = base
+                .into_iter()
+                .map(|entry| (entry.name().to_owned(), entry))
+                .collect();
+            for name in delete {
+                if entries.remove(name.as_str()).is_none() {
+                    return Err(not_found("file_not_found", "file not found in source tree"));
+                }
+            }
+            for put in puts {
+                entries.insert(put.name().to_owned(), put);
+            }
+            Ok(entries.into_values().collect())
+        }
+        CommitFiles::Full(_) => Ok(puts),
+        CommitFiles::Upload => Ok(base),
+        CommitFiles::DeleteUpload => unreachable!("upload deletion has its own transaction path"),
     }
 }
 

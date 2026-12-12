@@ -1,8 +1,9 @@
 //! The source shard's service and worker endpoints for `obsr.storage.v1`.
 
 mod commit;
+pub(crate) mod cpu;
 mod expand;
-mod routes;
+pub(crate) mod routes;
 mod state;
 
 pub use routes::router;
