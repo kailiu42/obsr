@@ -1,0 +1,408 @@
+#![cfg(feature = "testing")]
+
+use std::{sync::Arc, time::Duration};
+
+use anyhow::Context;
+use obsr_db::build::binaries::{
+    BinaryDeps, BinaryFile, BinaryKind, BinaryPackage, BinaryRepository, FullEntry, PgBinaries,
+};
+use obsr_db::build::jobs::{BuildJobRepository, NewBuildJob, PgBuildJobs};
+use obsr_db::build::{Target, resolve_target};
+use obsr_db::pool::Db;
+use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
+use obsr_db::source::packages::{PackageRepository, PgPackages};
+use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
+use obsr_db::source::revisions::{PgSources, PseudoEntry, SourceRepository, TreeEntry};
+use obsr_db::storage::{
+    NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
+};
+use obsr_db::testing::TestDb;
+use obsr_dispatcher::ManualClock;
+use obsr_dispatcher::testing::{
+    FakeWorker, FaultLiveness, JobFixture, Loopback, WORKER_BEARER, gateway, hello, rpc_request,
+    settings,
+};
+use obsr_model::types::{Attempt, JobId, MultibuildName, Prpa};
+use obsr_proto::worker::v1::{
+    BeginUploadRequest, Ready, ResolveInputsRequest, SourceInput, session_request, session_response,
+};
+use obsr_storage_client::v1::MAX_UPLOAD_CHUNK_BYTES;
+use time::OffsetDateTime;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+const TREE: &str = "0123456789abcdef0123456789abcdef";
+const PIN: &str = "5d41402abc4b2a76b9719d911017c592";
+const CURRENT: &str = "fedcba9876543210fedcba9876543210";
+const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PIN_SHA: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+const CURRENT_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+#[tokio::test]
+async fn resolves_pinned_and_current_inputs_through_their_external_shards() -> anyhow::Result<()> {
+    let db = TestDb::start().await;
+    let jobs = JobFixture::seed(db.db()).await?;
+    update_job_shard(db.db()).await?;
+    store_source(db.db()).await?;
+    let near = repository(db.db(), "Repo:Near", "https://near.test/cache/near/").await?;
+    let far = repository(db.db(), "Repo:Far", "https://far.test/cache/far/").await?;
+    index(
+        db.db(),
+        &near,
+        "a-unselected",
+        &[file("stale", "stale-old.rpm", OLD, PIN_SHA)?],
+        false,
+    )
+    .await?;
+    index(
+        db.db(),
+        &near,
+        "z-current",
+        &[
+            file("pinned", "pinned-current.rpm", CURRENT, CURRENT_SHA)?,
+            file("stale", "stale-current.rpm", CURRENT, CURRENT_SHA)?,
+            file("explicit", "explicit-near.rpm", PIN, PIN_SHA)?,
+        ],
+        true,
+    )
+    .await?;
+    index(
+        db.db(),
+        &far,
+        "selected",
+        &[file("pinned", "pinned-current.rpm", CURRENT, CURRENT_SHA)?],
+        true,
+    )
+    .await?;
+    index(
+        db.db(),
+        &far,
+        "producer:flavor",
+        &[
+            file("pinned", "pinned#1.rpm", PIN, PIN_SHA)?,
+            file("explicit", "explicit-far.rpm", PIN, PIN_SHA)?,
+        ],
+        false,
+    )
+    .await?;
+    let job_id = enqueue(db.db(), &jobs).await?;
+
+    let now = OffsetDateTime::now_utc();
+    let loopback = Loopback::start(
+        gateway(
+            db.db().clone(),
+            None,
+            settings(),
+            Arc::new(ManualClock::new(now)),
+            Arc::new(FaultLiveness::new()),
+            CancellationToken::new(),
+        )
+        .await?,
+    )
+    .await?;
+    let mut client = loopback.client();
+    let mut worker =
+        FakeWorker::connect(&mut client, WORKER_BEARER, hello("input-worker", 1)).await?;
+    assert!(matches!(
+        timeout(Duration::from_secs(5), worker.recv()).await??,
+        Some(session_response::Message::Welcome(_))
+    ));
+    worker
+        .send(session_request::Message::Ready(Ready { free_slots: 1 }))
+        .await?;
+    let Some(session_response::Message::AssignJob(assigned)) =
+        timeout(Duration::from_secs(5), worker.recv()).await??
+    else {
+        anyhow::bail!("expected the fixture job to be assigned");
+    };
+    assert_eq!(assigned.job_id, u64::try_from(job_id.get())?);
+    let token = Some(assigned.capability_token.as_str());
+    let resolved = client
+        .resolve_inputs(rpc_request(
+            ResolveInputsRequest {
+                job_id: assigned.job_id,
+                attempt: assigned.attempt,
+            },
+            WORKER_BEARER,
+            token,
+        )?)
+        .await?
+        .into_inner();
+    assert_eq!(
+        resolved.sources,
+        [SourceInput {
+            name: "demo#1.spec".into(),
+            md5: PIN.into(),
+            sha256: PIN_SHA.into(),
+            size: 5,
+            url: format!(
+                "https://sources.test/by-project/v1/worker/src/Source:Upstream/demo/{TREE}/demo%231.spec"
+            ),
+        }]
+    );
+    let [pinned, stale, explicit] = resolved.binaries.as_slice() else {
+        anyhow::bail!("expected one input per supported build dependency");
+    };
+    assert_eq!(
+        (
+            pinned.name.as_str(),
+            pinned.hdrmd5.as_str(),
+            pinned.sha256.as_str()
+        ),
+        ("pinned", PIN, PIN_SHA)
+    );
+    assert_eq!(pinned.size, 5);
+    assert_eq!(pinned.filename, "pinned#1.rpm");
+    assert_eq!(
+        pinned.url,
+        "https://far.test/cache/far/v1/worker/repo/Repo:Far/standard/x86_64/producer:flavor/pinned%231.rpm"
+    );
+
+    assert_eq!(
+        (
+            stale.name.as_str(),
+            stale.hdrmd5.as_str(),
+            stale.sha256.as_str()
+        ),
+        ("stale", CURRENT, CURRENT_SHA)
+    );
+    assert_eq!(
+        stale.url,
+        "https://near.test/cache/near/v1/worker/repo/Repo:Near/standard/x86_64/z-current/stale-current.rpm"
+    );
+
+    assert_eq!(explicit.project, "Repo:Far");
+    assert_eq!(explicit.repository, "standard");
+    assert_eq!(explicit.arch, "x86_64");
+    assert_eq!(explicit.package, "producer:flavor");
+    assert_eq!(explicit.filename, "explicit-far.rpm");
+
+    // Upload always targets the scheduled job's shard, never an input shard.
+    let upload = client
+        .begin_upload(rpc_request(
+            BeginUploadRequest {
+                job_id: assigned.job_id,
+                attempt: assigned.attempt,
+            },
+            WORKER_BEARER,
+            token,
+        )?)
+        .await?
+        .into_inner();
+    assert_eq!(
+        upload.upload_url,
+        format!(
+            "https://jobs.test/storage/v1/worker/incoming/{}/{}",
+            assigned.job_id, assigned.attempt
+        )
+    );
+    assert_eq!(upload.expires_at, assigned.lease_expires_at + 60);
+    assert_eq!(upload.max_chunk_bytes as usize, MAX_UPLOAD_CHUNK_BYTES);
+    drop(worker);
+    drop(loopback);
+    drop(jobs);
+    db.close().await;
+    Ok(())
+}
+
+async fn update_job_shard(db: &Db) -> anyhow::Result<()> {
+    let mut tx = db.pool().begin().await?;
+    PgStorageShards
+        .register_shard(
+            &mut tx,
+            NewStorageShard {
+                kind: ShardKind::Repo,
+                name: "repository",
+                internal_url: "http://job-storage",
+                external_url: "https://jobs.test/storage/",
+                default: ShardDefault::Keep,
+            },
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn store_source(db: &Db) -> anyhow::Result<()> {
+    let mut tx = db.pool().begin().await?;
+    PgStorageShards
+        .register_shard(
+            &mut tx,
+            NewStorageShard {
+                kind: ShardKind::Src,
+                name: "upstream",
+                internal_url: "http://src-storage",
+                external_url: "https://sources.test/by-project/",
+                default: ShardDefault::Promote,
+            },
+        )
+        .await?;
+    let project = PgProjects
+        .create(&mut tx, &"Source:Upstream".parse()?)
+        .await?;
+    let package = PgPackages
+        .create(&mut tx, project.id, &"demo".parse()?)
+        .await?;
+    PgSources
+        .put_tree(
+            &mut tx,
+            package.id,
+            &TREE.parse()?,
+            &[
+                TreeEntry::Pseudo {
+                    kind: PseudoEntry::Link,
+                    md5: CURRENT.parse()?,
+                },
+                TreeEntry::File {
+                    name: "demo#1.spec".parse()?,
+                    md5: PIN.parse()?,
+                    sha256: PIN_SHA.parse()?,
+                    size: 5,
+                },
+            ],
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn repository(db: &Db, project: &str, external_url: &str) -> anyhow::Result<Target> {
+    let mut tx = db.pool().begin().await?;
+    let prpa: Prpa = format!("{project}/standard/x86_64").parse()?;
+    PgStorageShards
+        .register_shard(
+            &mut tx,
+            NewStorageShard {
+                kind: ShardKind::Repo,
+                name: if project == "Repo:Near" {
+                    "near"
+                } else {
+                    "far"
+                },
+                internal_url: "http://repo-storage",
+                external_url,
+                default: ShardDefault::Promote,
+            },
+        )
+        .await?;
+    let row = PgProjects.create(&mut tx, prpa.project()).await?;
+    PgProjects
+        .replace_meta(
+            &mut tx,
+            row.id,
+            &ProjectMetaSpec {
+                children: ProjectMetaChildren {
+                    repositories: vec![RepositorySpec {
+                        name: prpa.repository().clone(),
+                        rebuild: None,
+                        block: None,
+                        linked_build: None,
+                        paths: Vec::new(),
+                        architectures: vec![prpa.arch().clone()],
+                    }],
+                    ..ProjectMetaChildren::default()
+                },
+                ..ProjectMetaSpec::default()
+            },
+        )
+        .await?;
+    let target = resolve_target(&mut tx, &prpa)
+        .await?
+        .context("fixture repository not found")?;
+    tx.commit().await?;
+    Ok(target)
+}
+
+fn file(name: &str, filename: &str, hdrmd5: &str, sha256: &str) -> anyhow::Result<BinaryFile> {
+    Ok(BinaryFile {
+        filename: filename.parse()?,
+        kind: BinaryKind::Package(Box::new(BinaryPackage {
+            name: name.into(),
+            epoch: 0,
+            version: "1".into(),
+            release: "1".into(),
+            arch: "noarch".parse()?,
+            hdrmd5: hdrmd5.parse()?,
+            deps: BinaryDeps::default(),
+        })),
+        sha256: sha256.parse()?,
+        size: 5,
+        mtime: OffsetDateTime::UNIX_EPOCH,
+        job_id: JobId::new(1),
+        job_attempt: Attempt::new(1),
+    })
+}
+
+async fn index(
+    db: &Db,
+    target: &Target,
+    package: &str,
+    files: &[BinaryFile],
+    select: bool,
+) -> anyhow::Result<()> {
+    let mut tx = db.pool().begin().await?;
+    let package: MultibuildName = package.parse()?;
+    let generation = PgBinaries
+        .replace_package_results(&mut tx, target, &package, files, None)
+        .await?;
+    if select {
+        let mut entries = Vec::new();
+        for binary in PgBinaries.list_package(&mut tx, target, &package).await? {
+            let BinaryKind::Package(header) = binary.file.kind else {
+                anyhow::bail!("fixture only indexes installable package files");
+            };
+            entries.push(FullEntry {
+                name: format!("{}.rpm", header.name).parse()?,
+                binary_id: binary.id,
+            });
+        }
+        PgBinaries
+            .set_full_entries(&mut tx, target, &entries, generation)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn enqueue(db: &Db, jobs: &JobFixture) -> anyhow::Result<JobId> {
+    let buildinfo = format!(
+        r#"<buildinfo project="Source:Upstream" repository="standard" package="demo:feature">
+            <arch>x86_64</arch>
+            <srcmd5>{TREE}</srcmd5>
+            <path project="_obsrepositories" repository=""/>
+            <path project="Repo:Near" repository="standard"/>
+            <path project="Repo:Far" repository="standard"/>
+            <bdep name="pinned" hdrmd5="{PIN}"/>
+            <bdep name="stale" hdrmd5="{PIN}"/>
+            <bdep name="explicit" project="Repo:Far" repository="standard" hdrmd5="{PIN}"/>
+            <bdep name="additional-source" repoarch="src"/>
+            <bdep name="container:image"/>
+        </buildinfo>"#
+    );
+    let mut tx = db.pool().begin().await?;
+    let id = PgBuildJobs
+        .create(
+            &mut tx,
+            &jobs.epoch,
+            NewBuildJob {
+                target: &jobs.target,
+                package_name: &"demo:feature".parse()?,
+                job_name: "input-resolution",
+                srcmd5: &TREE.parse()?,
+                verifymd5: None,
+                rev: None,
+                versrel: "1-1",
+                bcnt: 1,
+                reason: None,
+                buildinfo: &buildinfo,
+                meta: "abc\n",
+                meta_md5: &"900150983cd24fb0d6963f7d28e17f72".parse()?,
+                constraints: None,
+                sign: false,
+                dispatch_score: 0.0,
+            },
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(id)
+}

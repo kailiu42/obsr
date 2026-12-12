@@ -7,5 +7,46 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[features]
+testing = ["obsr-db/testing", "tonic/channel"]
+mbt = ["testing"]
+
+[dependencies]
+anyhow.workspace = true
+metrics.workspace = true
+obsr-buildrecipe.workspace = true
+obsr-config.workspace = true
+obsr-db = { workspace = true, features = ["redis"] }
+obsr-model.workspace = true
+obsr-oidc.workspace = true
+obsr-proto.workspace = true
+obsr-storage-client.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["fs", "sync"] }
+tokio-stream = { workspace = true, features = ["net"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tonic = { workspace = true, features = ["server", "router", "tls-ring"] }
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+obsr-db = { workspace = true, features = ["testing"] }
+proptest.workspace = true
+proptest-state-machine.workspace = true
+quint-connect.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tonic = { workspace = true, features = ["transport"] }
+wiremock.workspace = true
+
+[[test]]
+name = "mbt_dispatch"
+required-features = ["mbt"]
+
 [lints]
 workspace = true

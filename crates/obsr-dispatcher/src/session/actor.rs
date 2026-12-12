@@ -1,0 +1,912 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use obsr_db::build::BuildError;
+use obsr_db::build::jobs::{
+    BuildAssignment, BuildJobRepository, BuildJobState, CancelMode, JobAttempt, JobLease,
+    PgBuildJobs,
+};
+use obsr_db::build::workers::{PgWorkers, Worker, WorkerHello, WorkerRepository};
+use obsr_db::lease::Claim;
+use obsr_db::wakeup::{Topic, WakeupBus};
+use obsr_model::types::JobId;
+use obsr_proto::worker::v1::session_request::Message as Request;
+use obsr_proto::worker::v1::session_response::Message as Response;
+use obsr_proto::worker::v1::{
+    AssignJob, CancelJob, Drain, Heartbeat, JobFinished, JobStarted, LeaseRenewed, ResumeJob,
+    SessionRequest, SessionResponse, SlotState, UpgradeRequired, Welcome,
+};
+use time::OffsetDateTime;
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::{self as timer, Instant};
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
+use tonic::{Status, Streaming};
+use uuid::Uuid;
+
+use crate::auth::Identity;
+use crate::dispatch::SessionClaims;
+use crate::lease::{self, Event, Phase};
+use crate::wakeup::{self, Hint};
+use crate::{Gateway, capability, logs, matching, unavailable};
+
+const PROTOCOL_REVISION: u32 = 1;
+const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
+const REGISTRATION_INTERVAL: Duration = Duration::from_secs(60);
+const IDLE_POLL: Duration = Duration::from_secs(30);
+const OUTBOX_CAPACITY: usize = 16;
+
+type Outbox = mpsc::Sender<Result<SessionResponse, Status>>;
+
+/// Opens an authenticated control stream and starts its worker session.
+///
+/// # Errors
+///
+/// Returns an error if the dispatcher is shutting down or authentication has expired.
+/// Errors after opening the stream are sent as its terminal status.
+pub async fn open(
+    gateway: Gateway,
+    identity: Identity,
+    stream: Streaming<SessionRequest>,
+) -> Result<ReceiverStream<Result<SessionResponse, Status>>, Status> {
+    if gateway.0.shutdown.is_cancelled() {
+        return Err(Status::unavailable("dispatcher is shutting down"));
+    }
+    let now = gateway.0.clock.now();
+    if identity.expires_at <= now {
+        return Err(Status::unauthenticated("worker access token expired"));
+    }
+
+    let session = Uuid::new_v4();
+    let (expires, claim_until) = deadlines(
+        Instant::now(),
+        gateway.0.settings.max_connection_age.as_std(),
+        (identity.expires_at - now).unsigned_abs(),
+        gateway.0.settings.heartbeat_interval(),
+        session.as_bytes()[0],
+    );
+    let stop = gateway.0.shutdown.child_token();
+    let (outbox, receive) = mpsc::channel(OUTBOX_CAPACITY + 1);
+    let connection = Connection {
+        gateway,
+        identity,
+        stream,
+        session,
+        claim_until,
+    };
+    tokio::spawn(async move {
+        // Keep room for terminal status even if the peer stops reading controls.
+        let Ok(terminal) = outbox.reserve().await else {
+            return;
+        };
+        let result = tokio::select! {
+            biased;
+            () = outbox.closed() => return,
+            () = stop.cancelled() => Err(Status::unavailable("worker session superseded or dispatcher shutting down")),
+            () = timer::sleep_until(expires) => Err(Status::unavailable("worker session expired")),
+            result = connection.serve(&outbox, &stop) => result,
+        };
+        if let Err(status) = result {
+            terminal.send(Err(status));
+        }
+    });
+    Ok(ReceiverStream::new(receive))
+}
+
+fn deadlines(
+    start: Instant,
+    connection_age: Duration,
+    token_remaining: Duration,
+    heartbeat: Duration,
+    random: u8,
+) -> (Instant, Instant) {
+    let life = jitter(connection_age, random).min(token_remaining);
+    let expires = start.checked_add(life).unwrap_or(start);
+    let claim_until = start
+        .checked_add(life.saturating_sub(heartbeat))
+        .unwrap_or(start);
+    (expires, claim_until.min(expires))
+}
+
+fn jitter(duration: Duration, random: u8) -> Duration {
+    let adjustment = (duration / 1280) * u32::from(random.abs_diff(128));
+    if random < 128 {
+        duration - adjustment
+    } else {
+        duration.saturating_add(adjustment)
+    }
+}
+
+struct Connection {
+    gateway: Gateway,
+    identity: Identity,
+    stream: Streaming<SessionRequest>,
+    session: Uuid,
+    claim_until: Instant,
+}
+
+impl Connection {
+    async fn serve(mut self, outbox: &Outbox, stop: &CancellationToken) -> Result<(), Status> {
+        let first = timer::timeout(HELLO_TIMEOUT, self.stream.message())
+            .await
+            .map_err(|_| Status::deadline_exceeded("worker did not send Hello"))??;
+        let Some(Request::Hello(hello)) = first.and_then(|message| message.message) else {
+            return Err(Status::invalid_argument(
+                "expected Hello as the first worker message",
+            ));
+        };
+        if hello.protocol_revision == 0 {
+            return send(
+                outbox,
+                Response::UpgradeRequired(UpgradeRequired {
+                    minimum_worker_version: "1".into(),
+                    message: "worker protocol revision 1 or newer is required".into(),
+                }),
+            )
+            .await;
+        }
+        let profile = Arc::new(
+            matching::profile(&hello)
+                .ok_or_else(|| Status::invalid_argument("invalid worker Hello"))?,
+        );
+        let gateway = &self.gateway;
+        let hints = gateway.0.registry.subscribe();
+        let registration = gateway
+            .0
+            .registry
+            .enter(&profile.worker_id, self.session, stop.clone());
+        let mut tx = gateway.0.db.pool().begin().await.map_err(unavailable)?;
+        PgWorkers
+            .register(&mut tx, &profile, &self.identity.subject)
+            .await
+            .map_err(|error| match error {
+                BuildError::Conflict => {
+                    Status::permission_denied("worker ID belongs to another subject")
+                }
+                BuildError::InvalidInput => Status::invalid_argument("invalid worker registration"),
+                other => unavailable(other),
+            })?;
+        let worker = PgWorkers
+            .get(&mut tx, &profile.worker_id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| Status::unavailable("worker registration unavailable"))?;
+        gateway
+            .0
+            .bus
+            .notify(
+                &mut tx,
+                Topic::Dispatch,
+                &wakeup::registration(&profile.worker_id, self.session),
+            )
+            .await
+            .map_err(unavailable)?;
+        registration.before_commit();
+        tx.commit().await.map_err(unavailable)?;
+        registration.after_commit();
+
+        let session_id = self.session.to_string();
+        send(
+            outbox,
+            Response::Welcome(Welcome {
+                session_id: session_id.clone(),
+                protocol_revision: PROTOCOL_REVISION.min(hello.protocol_revision),
+                heartbeat_interval: u32::try_from(
+                    gateway.0.settings.heartbeat_interval().as_secs(),
+                )
+                .unwrap_or(u32::MAX),
+            }),
+        )
+        .await?;
+
+        let claims = SessionClaims::new(gateway, profile.clone(), &session_id, self.claim_until);
+        let mut actor = Actor {
+            gateway,
+            outbox,
+            profile,
+            session_id,
+            claims,
+            claim_until: self.claim_until,
+            auth_until: self.identity.expires_at,
+            assignments: HashMap::new(),
+            credits: 0,
+            drained: false,
+            registration_checked: gateway.0.clock.now(),
+        };
+        actor.resume(hello.resume).await?;
+        actor.availability(worker).await?;
+        actor
+            .run(self.stream, hints, self.session.as_bytes()[1])
+            .await
+    }
+}
+
+struct Actor<'session> {
+    gateway: &'session Gateway,
+    outbox: &'session Outbox,
+    profile: Arc<WorkerHello>,
+    session_id: String,
+    claims: SessionClaims,
+    claim_until: Instant,
+    auth_until: OffsetDateTime,
+    assignments: HashMap<JobId, Assignment>,
+    credits: u32,
+    drained: bool,
+    registration_checked: OffsetDateTime,
+}
+
+struct Assignment {
+    lease: JobLease,
+    deadline: OffsetDateTime,
+    grants: capability::Grants,
+    phase: Phase,
+    sent_assign: bool,
+    cancel: Option<CancelMode>,
+    last_seen: Option<i64>,
+}
+
+impl Assignment {
+    fn request_cancel(&mut self, mode: CancelMode) -> Option<CancelMode> {
+        let strongest = self.cancel.map_or(mode, |old| lease::merge(old, mode));
+        if self.cancel == Some(strongest) {
+            return None;
+        }
+        self.cancel = Some(strongest);
+        Some(strongest)
+    }
+}
+
+impl Actor<'_> {
+    async fn run(
+        &mut self,
+        mut stream: Streaming<SessionRequest>,
+        mut hints: broadcast::Receiver<Hint>,
+        poll_jitter: u8,
+    ) -> Result<(), Status> {
+        let now = Instant::now();
+        let mut registration =
+            timer::interval_at(now + REGISTRATION_INTERVAL, REGISTRATION_INTERVAL);
+        registration.set_missed_tick_behavior(timer::MissedTickBehavior::Skip);
+        let poll_delay = jitter(IDLE_POLL, poll_jitter);
+        let poll = timer::sleep(poll_delay);
+        tokio::pin!(poll);
+        let mut before_cutoff = Instant::now() < self.claim_until;
+
+        loop {
+            if self.gateway.0.clock.now() >= self.auth_until {
+                return Err(Status::unavailable("worker session expired"));
+            }
+            if self.credits > 0 && self.can_claim() {
+                self.claims.schedule(self.gateway);
+            }
+            tokio::select! {
+                () = timer::sleep_until(self.claim_until), if before_cutoff => {
+                    before_cutoff = false;
+                    self.credits = 0;
+                    self.claims.pause();
+                }
+                _ = registration.tick() => self.refresh_availability().await?,
+                () = &mut poll, if self.credits > 0 && self.can_claim() => {
+                    self.claims.wake();
+                    poll.as_mut().reset(Instant::now() + poll_delay);
+                }
+                claimed = self.claims.result() => {
+                    match claimed {
+                        Ok(Some(claim)) if self.credits > 0 && self.can_claim() => self.assign(claim).await?,
+                        Ok(_) => {}
+                        Err(error) => return Err(unavailable(error)),
+                    }
+                }
+                message = stream.message() => {
+                    let Some(message) = message? else { return Ok(()) };
+                    match message.message {
+                        Some(Request::Ready(ready)) => self.ready(ready.free_slots),
+                        Some(Request::JobStarted(started)) => self.started(started).await?,
+                        Some(Request::JobFinished(finished)) => self.finished(finished).await?,
+                        Some(Request::Heartbeat(heartbeat)) => {
+                            let elapsed = self.gateway.0.clock.now() - self.registration_checked;
+                            if Duration::try_from(elapsed).is_ok_and(|elapsed| elapsed >= REGISTRATION_INTERVAL) {
+                                self.refresh_availability().await?;
+                            }
+                            self.heartbeat(heartbeat).await?;
+                        }
+                        _ => return Err(Status::invalid_argument("unexpected worker session message")),
+                    }
+                }
+                hint = hints.recv() => match hint {
+                    Ok(Hint::Job(arch)) => {
+                        if self.claims.supports(&arch) {
+                            self.claims.wake();
+                        }
+                    }
+                    Ok(Hint::Exhausted(_)) => {}
+                    Ok(Hint::Cancel(id)) => {
+                        self.check_cancel(id).await?;
+                    }
+                    Ok(Hint::Resync) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        self.resync().await?;
+                        self.claims.wake();
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+        }
+    }
+
+    fn can_claim(&self) -> bool {
+        !self.drained && Instant::now() < self.claim_until
+    }
+
+    fn ready(&mut self, free_slots: u32) {
+        if !self.can_claim() {
+            return;
+        }
+        let pending = self
+            .assignments
+            .values()
+            .filter(|assignment| assignment.sent_assign && assignment.phase.is_pending())
+            .count();
+        let credit = available_credit(
+            self.profile.slots,
+            self.assignments.len(),
+            free_slots,
+            pending,
+        );
+        if self.credits == 0 && credit > 0 {
+            self.claims.available_since(Instant::now());
+        }
+        self.credits = credit;
+        if credit == 0 {
+            self.claims.pause();
+        } else {
+            self.claims.wake();
+        }
+    }
+
+    async fn refresh_availability(&mut self) -> Result<(), Status> {
+        let mut conn = self
+            .gateway
+            .0
+            .db
+            .pool()
+            .acquire()
+            .await
+            .map_err(unavailable)?;
+        let worker = PgWorkers
+            .get(&mut conn, &self.profile.worker_id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| Status::unavailable("worker registration unavailable"))?;
+        drop(conn);
+        self.registration_checked = self.gateway.0.clock.now();
+        self.availability(worker).await
+    }
+
+    async fn availability(&mut self, worker: Worker) -> Result<(), Status> {
+        if worker.disabled_at.is_some() && !self.drained {
+            self.drained = true;
+            self.credits = 0;
+            self.claims.pause();
+            send(
+                self.outbox,
+                Response::Drain(Drain {
+                    reason: worker
+                        .disabled_reason
+                        .unwrap_or_else(|| "worker is disabled".into()),
+                }),
+            )
+            .await?;
+        }
+        // Drain is irreversible in the worker protocol. An enabled worker can
+        // accept work again when it reconnects.
+        Ok(())
+    }
+
+    async fn resume(&mut self, resumes: Vec<ResumeJob>) -> Result<(), Status> {
+        if resumes.is_empty() {
+            return Ok(());
+        }
+        let owned: HashSet<_> = {
+            let mut conn = self
+                .gateway
+                .0
+                .db
+                .pool()
+                .acquire()
+                .await
+                .map_err(unavailable)?;
+            PgBuildJobs
+                .active_jobs(&mut conn)
+                .await
+                .map_err(unavailable)?
+                .into_iter()
+                .filter(|active| active.worker_id == self.profile.worker_id)
+                .map(|active| active.job)
+                .collect()
+        };
+        for resume in resumes {
+            let Some(previous) = lease::from_wire(resume.job_id, resume.attempt, resume.lease_id)
+            else {
+                send_cancel(
+                    self.outbox,
+                    resume.job_id,
+                    resume.attempt,
+                    CancelMode::Discard,
+                )
+                .await?;
+                continue;
+            };
+            if self.assignments.contains_key(&previous.job.id) {
+                continue;
+            }
+            let result = if owned.contains(&previous.job) {
+                self.hand_over(previous).await?
+            } else {
+                Err(CancelMode::Discard)
+            };
+            match result {
+                Ok(assignment) => {
+                    self.send_renewed(&assignment).await?;
+                    self.assignments.insert(previous.job.id, assignment);
+                }
+                Err(mode) => send_cancel(self.outbox, resume.job_id, resume.attempt, mode).await?,
+            }
+        }
+        Ok(())
+    }
+
+    async fn hand_over(
+        &self,
+        previous: JobLease,
+    ) -> Result<Result<Assignment, CancelMode>, Status> {
+        let mut tx = self
+            .gateway
+            .0
+            .db
+            .pool()
+            .begin()
+            .await
+            .map_err(unavailable)?;
+        let location = PgBuildJobs
+            .locate(&mut tx, previous.job.id)
+            .await
+            .map_err(unavailable)?;
+        let Some(location) = location.filter(|loc| loc.job == previous.job) else {
+            return Ok(Err(CancelMode::Discard));
+        };
+        let inputs = PgBuildJobs
+            .dispatch_inputs(&mut tx, previous.job.id)
+            .await
+            .map_err(unavailable)?;
+        let Some(inputs) = inputs.filter(|input| {
+            input.lease_id.is_some_and(|lease_id| {
+                lease::matches(
+                    JobLease {
+                        job: input.job,
+                        lease_id,
+                    },
+                    previous,
+                )
+            })
+        }) else {
+            return Ok(Err(CancelMode::Discard));
+        };
+        if let Some(mode) = location.cancel_mode {
+            return Ok(Err(mode));
+        }
+        let Some(phase) = Phase::from_active_state(inputs.state) else {
+            return Ok(Err(CancelMode::Discard));
+        };
+        let handed = PgBuildJobs
+            .hand_over(
+                &mut tx,
+                previous,
+                &self.session_id,
+                self.gateway.0.settings.lease_duration.as_std(),
+            )
+            .await;
+        let handed = match handed {
+            Ok(handed) => handed,
+            Err(BuildError::Fenced) => {
+                // A cancellation can race the unlocked reads above. Report it
+                // only if the presented generation still owns this attempt.
+                let current = PgBuildJobs
+                    .dispatch_inputs(&mut tx, previous.job.id)
+                    .await
+                    .map_err(unavailable)?;
+                let mode = if current.is_some_and(|input| {
+                    input.lease_id.is_some_and(|lease_id| {
+                        lease::matches(
+                            JobLease {
+                                job: input.job,
+                                lease_id,
+                            },
+                            previous,
+                        )
+                    })
+                }) {
+                    PgBuildJobs
+                        .locate(&mut tx, previous.job.id)
+                        .await
+                        .map_err(unavailable)?
+                        .filter(|loc| loc.job == previous.job)
+                        .and_then(|loc| loc.cancel_mode)
+                        .unwrap_or(CancelMode::Discard)
+                } else {
+                    CancelMode::Discard
+                };
+                return Ok(Err(mode));
+            }
+            Err(error) => return Err(unavailable(error)),
+        };
+        tx.commit().await.map_err(unavailable)?;
+        Ok(Ok(Assignment {
+            lease: handed.lease,
+            deadline: handed.lease_expires_at,
+            grants: capability::Grants::new(
+                self.gateway,
+                &self.profile.worker_id,
+                handed.lease,
+                handed.lease_expires_at,
+                &inputs.buildinfo,
+            )?,
+            phase,
+            sent_assign: false,
+            cancel: None,
+            last_seen: None,
+        }))
+    }
+
+    async fn assign(&mut self, claim: Claim<BuildAssignment>) -> Result<(), Status> {
+        let BuildAssignment {
+            lease,
+            job_name,
+            buildinfo,
+        } = claim.item;
+        let deadline = claim.lease_expires_at;
+        let grants = capability::Grants::new(
+            self.gateway,
+            &self.profile.worker_id,
+            lease,
+            deadline,
+            &buildinfo,
+        )?;
+        let capability_token = grants.issue(self.gateway)?;
+        let message = AssignJob {
+            job_id: wire_id(lease.job.id),
+            attempt: lease.job.attempt.get(),
+            lease_id: lease.lease_id.get(),
+            lease_expires_at: wire_time(deadline)?,
+            job_name,
+            buildinfo: buildinfo.into_bytes(),
+            capability_token,
+        };
+        self.assignments.insert(
+            lease.job.id,
+            Assignment {
+                lease,
+                deadline,
+                grants,
+                phase: Phase::Assigned,
+                sent_assign: true,
+                cancel: None,
+                last_seen: None,
+            },
+        );
+        self.credits -= 1;
+        send(self.outbox, Response::AssignJob(message)).await
+    }
+
+    async fn started(&mut self, message: JobStarted) -> Result<(), Status> {
+        let Some(id) = report_id(message.job_id) else {
+            return Ok(());
+        };
+        let Some(assignment) = self.assignments.get_mut(&id).filter(|assignment| {
+            assignment.lease.job.attempt.get() == message.attempt
+                && message.slot < self.profile.slots
+        }) else {
+            return Ok(());
+        };
+        let Some(phase) = assignment.phase.step(Event::Start) else {
+            return Ok(());
+        };
+        let mut tx = self
+            .gateway
+            .0
+            .db
+            .pool()
+            .begin()
+            .await
+            .map_err(unavailable)?;
+        match PgBuildJobs.mark_started(&mut tx, assignment.lease).await {
+            Ok(()) => tx.commit().await.map_err(unavailable)?,
+            Err(BuildError::Fenced | BuildError::InvalidTransition) => {
+                drop(tx);
+                let mode = assignment.request_cancel(CancelMode::Discard);
+                if let Some(mode) = mode {
+                    send_cancel(self.outbox, message.job_id, message.attempt, mode).await?;
+                }
+            }
+            Err(error) => return Err(unavailable(error)),
+        }
+        assignment.phase = phase;
+        Ok(())
+    }
+
+    async fn finished(&mut self, message: JobFinished) -> Result<(), Status> {
+        let Some(id) = report_id(message.job_id) else {
+            return Ok(());
+        };
+        let Some(assignment) = self
+            .assignments
+            .get(&id)
+            .filter(|assignment| assignment.lease.job.attempt.get() == message.attempt)
+        else {
+            return Ok(());
+        };
+        let lease = assignment.lease;
+        self.assignments.remove(&id);
+        if !message.committed {
+            let mut tx = self
+                .gateway
+                .0
+                .db
+                .pool()
+                .begin()
+                .await
+                .map_err(unavailable)?;
+            match PgBuildJobs.release(&mut tx, lease).await {
+                Ok(()) => tx.commit().await.map_err(unavailable)?,
+                // The attempt may still have logs served by a newer generation,
+                // or have been finalized by the reaper already.
+                Err(BuildError::Fenced) => return Ok(()),
+                Err(error) => return Err(unavailable(error)),
+            }
+        }
+        logs::finish(self.gateway, lease.job).await;
+        Ok(())
+    }
+
+    async fn heartbeat(&mut self, heartbeat: Heartbeat) -> Result<(), Status> {
+        let now = self.gateway.0.clock.now();
+        let mut reported = HashSet::new();
+        for slot in heartbeat.slots {
+            if slot.state != i32::from(SlotState::Busy) || slot.slot >= self.profile.slots {
+                continue;
+            }
+            let Some(id) = report_id(slot.job_id) else {
+                continue;
+            };
+            let Some(assignment) = self
+                .assignments
+                .get(&id)
+                .filter(|assignment| assignment.lease.job.attempt.get() == slot.attempt)
+            else {
+                continue;
+            };
+            if !reported.insert(id) {
+                continue;
+            }
+            let remaining = (assignment.deadline - now).try_into().unwrap_or_default();
+            let lease = assignment.lease;
+            let duration = self.gateway.0.settings.lease_duration.as_std();
+            let live = if assignment.cancel.is_none() && lease::renew_due(remaining, duration) {
+                self.renew(lease, duration).await?
+            } else {
+                self.check_cancel(id).await?
+            };
+            if live && let Some(assignment) = self.assignments.get_mut(&id) {
+                assignment.last_seen = Some(now.unix_timestamp());
+            }
+        }
+        let seen: Vec<_> = self
+            .assignments
+            .values()
+            .filter_map(|assignment| assignment.last_seen.map(|seen| (assignment.lease, seen)))
+            .collect();
+        self.gateway
+            .0
+            .live
+            .record(&self.profile.worker_id, &self.session_id, &seen)
+            .await;
+        Ok(())
+    }
+
+    async fn renew(&mut self, lease: JobLease, duration: Duration) -> Result<bool, Status> {
+        let mut tx = self
+            .gateway
+            .0
+            .db
+            .pool()
+            .begin()
+            .await
+            .map_err(unavailable)?;
+        let renewal = match PgBuildJobs.renew(&mut tx, lease, duration).await {
+            Ok(renewal) => renewal,
+            Err(BuildError::Fenced) => {
+                drop(tx);
+                self.check_cancel(lease.job.id).await?;
+                return Ok(false);
+            }
+            Err(error) => return Err(unavailable(error)),
+        };
+        tx.commit().await.map_err(unavailable)?;
+        let assignment = self
+            .assignments
+            .get_mut(&lease.job.id)
+            .expect("renewal belongs to a locally active assignment");
+        assignment.deadline = renewal.lease_expires_at;
+        if let Some(cancel) = renewal.cancel {
+            self.notify_cancel(lease.job, cancel).await?;
+            Ok(false)
+        } else {
+            assignment
+                .grants
+                .renew(self.gateway.0.clock.now(), assignment.deadline)?;
+            let assignment = &self.assignments[&lease.job.id];
+            self.send_renewed(assignment).await?;
+            Ok(true)
+        }
+    }
+
+    async fn send_renewed(&self, assignment: &Assignment) -> Result<(), Status> {
+        let lease = assignment.lease;
+        let deadline = assignment.deadline;
+        let capability_token = assignment.grants.issue(self.gateway)?;
+        send(
+            self.outbox,
+            Response::LeaseRenewed(LeaseRenewed {
+                job_id: wire_id(lease.job.id),
+                attempt: lease.job.attempt.get(),
+                lease_id: lease.lease_id.get(),
+                lease_expires_at: wire_time(deadline)?,
+                capability_token,
+            }),
+        )
+        .await
+    }
+
+    async fn notify_cancel(&mut self, job: JobAttempt, cancel: CancelMode) -> Result<(), Status> {
+        let assignment = self
+            .assignments
+            .get_mut(&job.id)
+            .expect("cancellation belongs to a locally active assignment");
+        if let Some(mode) = assignment.request_cancel(cancel) {
+            send_cancel(self.outbox, wire_id(job.id), job.attempt.get(), mode).await?;
+        }
+        Ok(())
+    }
+
+    async fn resync(&mut self) -> Result<(), Status> {
+        let ids: Vec<_> = self.assignments.keys().copied().collect();
+        for id in ids {
+            self.check_cancel(id).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_cancel(&mut self, id: JobId) -> Result<bool, Status> {
+        let Some(assignment) = self.assignments.get(&id) else {
+            return Ok(false);
+        };
+        let job = assignment.lease.job;
+        let mut conn = self
+            .gateway
+            .0
+            .db
+            .pool()
+            .acquire()
+            .await
+            .map_err(unavailable)?;
+        let location = PgBuildJobs
+            .locate(&mut conn, id)
+            .await
+            .map_err(unavailable)?;
+        drop(conn);
+        let Some(location) = location.filter(|location| location.job == job) else {
+            return Ok(false);
+        };
+        if let Some(mode) = location.cancel_mode {
+            self.notify_cancel(job, mode).await?;
+            return Ok(false);
+        }
+        Ok(assignment.cancel.is_none()
+            && matches!(
+                location.state,
+                BuildJobState::Dispatched | BuildJobState::Building
+            ))
+    }
+}
+
+fn available_credit(slots: u32, active: usize, reported: u32, pending: usize) -> u32 {
+    let active = u32::try_from(active).unwrap_or(u32::MAX);
+    let pending = u32::try_from(pending).unwrap_or(u32::MAX);
+    lease::credit(reported, pending).min(slots.saturating_sub(active))
+}
+
+fn report_id(id: u64) -> Option<JobId> {
+    i64::try_from(id).ok().filter(|id| *id > 0).map(JobId::new)
+}
+
+fn wire_id(id: JobId) -> u64 {
+    id.get().cast_unsigned()
+}
+
+fn wire_time(time: OffsetDateTime) -> Result<u64, Status> {
+    u64::try_from(time.unix_timestamp()).map_err(unavailable)
+}
+
+async fn send(outbox: &Outbox, message: Response) -> Result<(), Status> {
+    outbox
+        .send(Ok(SessionResponse {
+            message: Some(message),
+        }))
+        .await
+        .map_err(|_| Status::unavailable("worker is disconnected"))
+}
+
+async fn send_cancel(
+    outbox: &Outbox,
+    job_id: u64,
+    attempt: u32,
+    mode: CancelMode,
+) -> Result<(), Status> {
+    send(
+        outbox,
+        Response::CancelJob(CancelJob {
+            job_id,
+            attempt,
+            mode: lease::wire_cancel(mode).into(),
+        }),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_accounts_for_unacknowledged_assigns_without_double_counting() {
+        // A three-slot worker queued Ready before seeing the first AssignJob.
+        assert_eq!(available_credit(3, 1, 3, 1), 2);
+        // It now acknowledges that assignment and advertises the two free slots.
+        assert_eq!(available_credit(3, 1, 2, 0), 2);
+        // Resumed work already occupies a slot without any pending AssignJob.
+        assert_eq!(available_credit(3, 2, 9, 0), 1);
+        assert_eq!(available_credit(3, 2, 1, 2), 0);
+    }
+
+    #[test]
+    fn jitter_stays_inside_the_connection_age_window() {
+        let duration = Duration::from_secs(100);
+        for random in 0..=u8::MAX {
+            let age = jitter(duration, random);
+            assert!((Duration::from_secs(90)..=Duration::from_secs(110)).contains(&age));
+        }
+    }
+
+    #[test]
+    fn credential_expiry_caps_lifetime_and_leaves_a_heartbeat_for_reconnecting() {
+        let start = Instant::now();
+        let (expires, claim_until) = deadlines(
+            start,
+            Duration::from_secs(100),
+            Duration::from_secs(30),
+            Duration::from_secs(15),
+            u8::MAX,
+        );
+        assert_eq!(expires - start, Duration::from_secs(30));
+        assert_eq!(expires - claim_until, Duration::from_secs(15));
+
+        let (_, claim_until) = deadlines(
+            start,
+            Duration::from_secs(100),
+            Duration::from_secs(10),
+            Duration::from_secs(15),
+            0,
+        );
+        assert_eq!(claim_until, start, "a near-expiry credential cannot claim");
+    }
+}
