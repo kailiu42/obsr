@@ -146,6 +146,21 @@ fn literal(out: &mut String, byte: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn translation_bounds_expansion(
+            glob in prop::collection::vec(prop_oneof![any::<u8>(), prop::sample::select(b"[]-?*")], 0..=64),
+            lazy in any::<bool>(),
+        ) {
+            if let Ok(pattern) = translate(&glob, lazy) {
+                // A lazy `*` inside a class becomes three hex-escaped bytes.
+                prop_assert!(pattern.len() <= 12 * glob.len());
+                prop_assert!(pattern.is_ascii());
+            }
+        }
+    }
 
     fn perl(glob: &str, lazy: bool) -> String {
         String::from_utf8(perl_pattern(glob.as_bytes(), lazy)).unwrap()

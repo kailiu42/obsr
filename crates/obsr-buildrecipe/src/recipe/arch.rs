@@ -290,6 +290,23 @@ fn unquotesplit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn quote_round_trips_without_word_boundaries(
+            input in prop::collection::vec(
+                prop_oneof![prop::sample::select(&b" \t\"'$%\0"[..]), any::<u8>()],
+                0..=128,
+            ),
+        ) {
+            let escaped = escape_percent(&input);
+            let encoded = quote(&escaped, b'\'', &Vars::new(), &mut Budget::new())
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            prop_assert!(encoded.iter().all(|&byte| !matches!(byte, b' ' | b'\t' | b'"' | b'\'' | b'$')));
+            prop_assert_eq!(percent_decode(&encoded, false), input);
+        }
+    }
 
     fn words(input: &str, vars: &Vars) -> Vec<BString> {
         unquotesplit(input.as_bytes(), vars, &mut Budget::new()).unwrap()

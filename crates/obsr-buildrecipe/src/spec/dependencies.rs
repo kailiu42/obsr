@@ -54,10 +54,10 @@ pub(super) fn prerequisites(arg: &[u8], mut output: impl FnMut(Cow<'_, [u8]>)) {
     visit(arg, &PREREQ, |dep| output(dep.name));
 }
 
-struct Dependency<'input> {
-    name: Cow<'input, [u8]>,
-    version: &'input [u8],
-    qualifier: Option<&'input [u8]>,
+pub(super) struct Dependency<'input> {
+    pub(super) name: Cow<'input, [u8]>,
+    pub(super) version: &'input [u8],
+    pub(super) qualifier: Option<&'input [u8]>,
 }
 
 impl<'input> Dependency<'input> {
@@ -74,7 +74,7 @@ impl<'input> Dependency<'input> {
         }
     }
 
-    fn render(self, prefix: Option<u8>) -> BString {
+    pub(super) fn render(self, prefix: Option<u8>) -> BString {
         if prefix.is_none() && self.version.is_empty() {
             return self.name.into_owned().into();
         }
@@ -142,7 +142,8 @@ fn plain_until_rich<'input>(
     input
 }
 
-fn normalize_spaces(bytes: &[u8]) -> Cow<'_, [u8]> {
+/// Joins words with single spaces; the input must not begin with whitespace.
+pub(super) fn normalize_spaces(bytes: &[u8]) -> Cow<'_, [u8]> {
     let bytes = trim_end(bytes);
     if !bytes.iter().any(|&b| b != b' ' && is_space(b))
         && !bytes.windows(2).any(|pair| pair == b"  ")
@@ -171,7 +172,7 @@ fn separator(b: u8) -> bool {
     b == b',' || is_space(b)
 }
 
-fn keep(qualifier: &[u8], arch: &[u8], project: &[u8]) -> bool {
+pub(super) fn keep(qualifier: &[u8], arch: &[u8], project: &[u8]) -> bool {
     let qualifier = trim_start(qualifier);
     let terms = &qualifier[1..qualifier.len() - 1];
     let end = terms
@@ -202,4 +203,26 @@ fn keep(qualifier: &[u8], arch: &[u8], project: &[u8]) -> bool {
         }
     }
     keep.unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::{prelude::*, sample::select};
+
+    use super::{normalize_spaces, split_ws, trim_start};
+
+    proptest! {
+        /// U3: the rich-dependency tail joins its Perl whitespace-separated words.
+        #[test]
+        fn normalize_spaces_joins_words(input in prop::collection::vec(
+            prop_oneof![3 => any::<u8>(), 1 => select(b"\t\n\x0b\x0c\r ".as_slice())],
+            0..=128,
+        )) {
+            let input = trim_start(&input);
+            let words: Vec<_> = split_ws(input).collect();
+            let expected = words.join(&b' ');
+            let normalized = normalize_spaces(input);
+            prop_assert_eq!(normalized.as_ref(), expected.as_slice());
+        }
+    }
 }

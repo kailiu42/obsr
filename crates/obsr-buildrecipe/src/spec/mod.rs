@@ -2,6 +2,8 @@
 
 mod assets;
 mod dependencies;
+#[cfg(kani)]
+mod verification;
 
 use std::{collections::BTreeMap, sync::LazyLock};
 
