@@ -104,6 +104,14 @@ uses `heartbeat_ttl / 3` as the heartbeat interval (`15s` by default).
 `lease_duration` defaults to `300s` and must be at least twice
 `heartbeat_ttl` and no more than `23h`, inclusive.
 
+`dispatcher.secure_sandboxes` lists worker sandbox types that satisfy
+`sandbox=secure`. It defaults to `[kvm, xen, zvm]`. Each explicit list replaces
+the previous list: `OBSR__DISPATCHER__SECURE_SANDBOXES='[kvm]'` trusts only
+`kvm`, and `[]` leaves no eligible workers for secure jobs. Names must be
+unique lowercase DNS labels (1–63 letters, digits or internal hyphens) and
+match exactly. Upgrade the dispatcher binary before adding this field:
+older versions reject unknown fields.
+
 `dispatcher.tls` is optional. To terminate TLS at the dispatcher, set both
 `cert_file` and `key_file`. Set `client_ca_file` to require worker client
 certificates (mTLS). All supplied TLS paths must be nonempty.

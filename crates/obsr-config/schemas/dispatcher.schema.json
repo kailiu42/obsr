@@ -228,6 +228,20 @@
           "default": "45m",
           "description": "Maximum age of a worker connection."
         },
+        "secure_sandboxes": {
+          "default": [
+            "kvm",
+            "xen",
+            "zvm"
+          ],
+          "description": "Worker sandbox types that satisfy `<sandbox>secure</sandbox>`.\nAn explicit list replaces the defaults; an empty list allows none.",
+          "items": {
+            "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
         "tls": {
           "anyOf": [
             {
