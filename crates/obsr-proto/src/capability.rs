@@ -301,6 +301,7 @@ fn valid_kid(kid: &str) -> bool {
 fn valid_claims(claims: &CapabilityClaims) -> bool {
     claims.job_id != 0
         && claims.attempt != 0
+        && claims.lease_id != 0
         && claims.sources.len() + claims.binaries.len() <= MAX_GRANTS
         && claims
             .not_after
@@ -314,6 +315,12 @@ pub struct VerifiedCapability {
 }
 
 impl VerifiedCapability {
+    /// Signed expiry in Unix seconds, without verifier clock-skew tolerance.
+    #[must_use]
+    pub fn not_after(&self) -> u64 {
+        self.claims.not_after
+    }
+
     /// Returns the worker ID asserted by the issuer, not a live identity check.
     #[must_use]
     pub fn worker_id(&self) -> &str {

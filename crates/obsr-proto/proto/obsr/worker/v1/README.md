@@ -159,7 +159,7 @@ encoding of `obsr.worker.v1.CapabilityClaims`, encoded as unpadded base64url.
 `obsrcap.v1.<kid>.<claims>`. Verify strictly with the key selected by `kid`
 before parsing claims.
 
-- Claims bind the job ID, attempt, lease ID, worker ID, issued-at time, and
+- Claims bind the nonzero job ID, attempt and lease ID, worker ID, issued-at time, and
   expiry (`not_after`). `SourceGrant` grants a read at an exact
   `(project, package, srcmd5)` tuple. `BinaryGrant` grants a read at an exact
   `(project, repository, arch)` tuple. The job and attempt imply permission to
