@@ -32,6 +32,7 @@ api:
   config:
     oidc:
       issuer: https://id.obsr.localhost:8443/realms/obsr
+      global_roles: {admin: [obsr-admins]}
       web_client:
         client_id: obsr-webui
         scopes: [openid, profile, email]

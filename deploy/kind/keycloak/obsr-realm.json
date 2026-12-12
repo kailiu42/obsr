@@ -2,6 +2,9 @@
   "realm": "obsr",
   "enabled": true,
   "sslRequired": "all",
+  "attributes": {
+    "CreateDefaultClientScopes": "true"
+  },
   "roles": {
     "realm": [
       { "name": "obsr-worker" }
@@ -78,7 +81,7 @@
         "pkce.code.challenge.method": "S256",
         "post.logout.redirect.uris": "+"
       },
-      "defaultClientScopes": ["profile", "email", "obsr-token"]
+      "defaultClientScopes": ["basic", "profile", "email", "obsr-token"]
     },
     {
       "clientId": "obsr-osc",
@@ -92,7 +95,7 @@
       "attributes": {
         "oauth2.device.authorization.grant.enabled": "true"
       },
-      "defaultClientScopes": ["profile", "email", "obsr-token"]
+      "defaultClientScopes": ["basic", "profile", "email", "obsr-token"]
     },
     {
       "clientId": "obsr-worker-default",
@@ -104,7 +107,7 @@
       "implicitFlowEnabled": false,
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": true,
-      "defaultClientScopes": ["obsr-token"]
+      "defaultClientScopes": ["basic", "obsr-token"]
     },
     {
       "clientId": "obsr-ci",
@@ -116,11 +119,12 @@
       "implicitFlowEnabled": false,
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": true,
-      "defaultClientScopes": ["obsr-token"]
+      "defaultClientScopes": ["basic", "obsr-token"]
     }
   ],
   "users": [
     {
+      "id": "e1b45019-ce00-4f1b-b1f2-e4549baeae43",
       "username": "admin",
       "enabled": true,
       "firstName": "OBSR",
@@ -133,6 +137,7 @@
       "groups": ["/obsr-admins"]
     },
     {
+      "id": "7aafc0db-2a00-4ae8-a3a2-1f0c5f58ad2c",
       "username": "alice",
       "enabled": true,
       "firstName": "Alice",
@@ -145,6 +150,7 @@
       "groups": ["/obsr-users"]
     },
     {
+      "id": "67c6fe4f-668e-4e00-80d2-ef8335046be8",
       "username": "bob",
       "enabled": true,
       "firstName": "Bob",
@@ -157,12 +163,14 @@
       "groups": ["/obsr-users"]
     },
     {
+      "id": "30147f19-c618-4013-b37d-88306f102dd4",
       "username": "service-account-obsr-worker-default",
       "enabled": true,
       "serviceAccountClientId": "obsr-worker-default",
       "realmRoles": ["obsr-worker"]
     },
     {
+      "id": "1af048af-a510-459b-92a5-2aa4cef8601e",
       "username": "service-account-obsr-ci",
       "enabled": true,
       "serviceAccountClientId": "obsr-ci",

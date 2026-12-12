@@ -236,6 +236,8 @@ up() {
     # Keycloak imports the realm only at startup.
     local realm realm_hash
     realm=$(render "$here/keycloak/obsr-realm.json")
+    jq -e -f "$here/keycloak/realm-contract.jq" <<<"$realm" >/dev/null ||
+        die 'Keycloak realm does not satisfy the development identity contract'
     realm_hash=$(sha256sum <<<"$realm")
     printf '%s\n' "$realm" |
         k -n obsr-deps create configmap obsr-keycloak-realm \
