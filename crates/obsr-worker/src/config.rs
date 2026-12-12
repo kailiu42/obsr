@@ -1,0 +1,759 @@
+//! Worker YAML and startup validation.
+
+use std::{
+    env,
+    fs::{self, File, Metadata},
+    io::{self, Read},
+    net::SocketAddr,
+    os::unix::fs::PermissionsExt,
+    path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use obsr_storage_client::worker::{RetryPolicy, TrustedOrigins, WorkerDataPlane};
+use rustix::fs::{Mode, OFlags};
+use schemars::JsonSchema;
+use serde::{Deserialize, Deserializer, Serializer, de};
+use url::Url;
+
+use crate::{executor::VmType, hostinfo};
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkerConfig {
+    pub(crate) worker: Worker,
+    pub(crate) gateway: Gateway,
+    pub(crate) oidc: Oidc,
+    storage: Storage,
+    pub(crate) build: Build,
+    pub(crate) cache: Cache,
+    #[serde(default)]
+    pub(crate) telemetry: Telemetry,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Worker {
+    /// Stable worker ID. OBSR_WORKER_ID overrides this; otherwise defaults to the hostname.
+    #[serde(default)]
+    pub(crate) id: String,
+    pub(crate) pool: String,
+    /// Defaults to the architecture reported by the Linux kernel.
+    #[serde(default)]
+    pub(crate) hostarch: String,
+    #[serde(default)]
+    pub(crate) hostlabels: Vec<String>,
+    #[serde(default = "one")]
+    #[schemars(range(min = 1))]
+    pub(crate) slots: u32,
+    #[serde(default = "one")]
+    #[schemars(range(min = 1))]
+    pub(crate) jobs: u32,
+    #[serde(default = "one")]
+    #[schemars(range(min = 1))]
+    pub(crate) threads: u32,
+    /// How long to let builds finish after receiving a shutdown signal.
+    #[serde(default = "seconds::<300>", with = "duration_text")]
+    #[schemars(with = "String")]
+    pub(crate) shutdown_grace: Duration,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Gateway {
+    /// HTTPS origin of the gRPC worker gateway.
+    pub(crate) url: String,
+    pub(crate) ca_file: Option<PathBuf>,
+    pub(crate) cert_file: Option<PathBuf>,
+    /// mTLS private key; must have mode 0600.
+    pub(crate) key_file: Option<PathBuf>,
+    #[serde(default = "seconds::<30>", with = "duration_text")]
+    #[schemars(with = "String")]
+    pub(crate) keepalive: Duration,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Oidc {
+    /// HTTPS issuer URL, including the realm path if applicable.
+    pub(crate) issuer: String,
+    pub(crate) client_id: String,
+    #[serde(default = "openid")]
+    pub(crate) scope: String,
+    /// Client credentials secret; must have mode 0600.
+    pub(crate) client_secret_file: PathBuf,
+    pub(crate) ca_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Storage {
+    /// Allowed HTTPS storage origins, without paths, queries, or credentials.
+    #[schemars(length(min = 1))]
+    trusted_origins: Vec<String>,
+    ca_file: Option<PathBuf>,
+    /// Combined mTLS certificate and private key PEM; must have mode 0600.
+    client_identity_file: Option<PathBuf>,
+    #[serde(default)]
+    retry: Retry,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+struct Retry {
+    max_stalled_attempts: u32,
+    #[serde(with = "duration_text")]
+    #[schemars(with = "String")]
+    initial_backoff: Duration,
+    #[serde(with = "duration_text")]
+    #[schemars(with = "String")]
+    max_backoff: Duration,
+    #[serde(with = "duration_text")]
+    #[schemars(with = "String")]
+    max_retry_after: Duration,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Build {
+    /// Absolute path to the obs-build executable.
+    pub(crate) obs_build: PathBuf,
+    /// Absolute path for disposable build roots, without whitespace or shell globs.
+    pub(crate) root_dir: PathBuf,
+    pub(crate) vm_type: VmType,
+    /// Maximum logfile size, in bytes.
+    #[serde(default = "default_log_size")]
+    #[schemars(range(min = 1))]
+    pub(crate) logsizelimit: u64,
+    #[serde(default = "seconds::<28800>", with = "duration_text")]
+    #[schemars(with = "String")]
+    pub(crate) logidlelimit: Duration,
+    #[serde(default = "seconds::<86400>", with = "duration_text")]
+    #[schemars(with = "String")]
+    pub(crate) timeout: Duration,
+    #[serde(default = "seconds::<30>", with = "duration_text")]
+    #[schemars(with = "String")]
+    pub(crate) kill_grace: Duration,
+    #[serde(default)]
+    pub(crate) vm: Vm,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Vm {
+    /// VM memory in MiB.
+    pub(crate) memory: u32,
+    /// VM disk size in MiB.
+    pub(crate) disk: u32,
+    /// VM swap in MiB; the swap image also carries build results for KVM and QEMU.
+    pub(crate) swap: u32,
+    pub(crate) filesystem: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Cache {
+    /// Absolute path to the shared cache, outside the build root directory.
+    pub(crate) dir: PathBuf,
+    /// Maximum cache size, in bytes.
+    #[serde(default = "default_cache_size")]
+    #[schemars(range(min = 1))]
+    pub(crate) size: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Telemetry {
+    /// Metrics and probes bind to loopback unless explicitly configured otherwise.
+    pub(crate) listen: SocketAddr,
+}
+
+const fn one() -> u32 {
+    1
+}
+
+const fn seconds<const N: u64>() -> Duration {
+    Duration::from_secs(N)
+}
+
+fn openid() -> String {
+    "openid".to_owned()
+}
+
+const fn default_log_size() -> u64 {
+    500_000_000
+}
+
+const fn default_cache_size() -> u64 {
+    20 * 1024 * 1024 * 1024
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        let policy = RetryPolicy::default();
+        Self {
+            max_stalled_attempts: policy.max_stalled_attempts,
+            initial_backoff: policy.initial_backoff,
+            max_backoff: policy.max_backoff,
+            max_retry_after: policy.max_retry_after,
+        }
+    }
+}
+
+impl Default for Vm {
+    fn default() -> Self {
+        Self {
+            memory: 2048,
+            disk: 16 * 1024,
+            swap: 1024,
+            filesystem: "ext4".to_owned(),
+        }
+    }
+}
+
+impl Default for Telemetry {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::from(([127, 0, 0, 1], 9090)),
+        }
+    }
+}
+
+impl WorkerConfig {
+    /// Load a YAML file, resolve host defaults, and validate local settings before startup.
+    pub(crate) fn load(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("reading worker configuration {}", path.display()))?;
+        let mut config = Self::parse(&text)?;
+        config.worker.resolve()?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        let options = serde_saphyr::options! {
+            strict_booleans: true,
+            reject_unsupported_tags: true,
+        };
+        serde_saphyr::from_str_with_options(text, options).map_err(|error| {
+            // The parser's message and source snippet may contain inline credentials.
+            let hint = match &error {
+                serde_saphyr::Error::DuplicateMappingKey { .. } => "duplicate mapping key",
+                serde_saphyr::Error::MultipleDocuments { .. } => "expected one document",
+                serde_saphyr::Error::UnsupportedTag { .. } => "unsupported YAML tag",
+                _ => "check field names, value types, and required settings",
+            };
+            match error.location() {
+                Some(pos) => anyhow!(
+                    "invalid worker YAML at line {}, column {}: {hint}",
+                    pos.line(),
+                    pos.column()
+                ),
+                None => anyhow!("invalid worker YAML: {hint}"),
+            }
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        // obs-build expands derived paths such as the build root and logfile unquoted.
+        ensure!(
+            !self
+                .build
+                .root_dir
+                .as_os_str()
+                .as_encoded_bytes()
+                .iter()
+                .any(|byte| byte.is_ascii_whitespace() || matches!(*byte, b'[' | b'?' | b'*')),
+            "build.root_dir must not contain ASCII whitespace or shell glob characters"
+        );
+
+        for (field, value) in [
+            ("worker.id", self.worker.id.as_str()),
+            ("worker.pool", &self.worker.pool),
+            ("oidc.client_id", &self.oidc.client_id),
+        ] {
+            ensure!(
+                !value.is_empty()
+                    && !value
+                        .chars()
+                        .any(|ch| ch.is_whitespace() || ch.is_control()),
+                "{field} must be nonempty and contain no whitespace or control characters"
+            );
+        }
+        ensure!(
+            self.worker
+                .hostlabels
+                .iter()
+                .all(|label| !label.trim().is_empty() && !label.chars().any(char::is_control)),
+            "worker.hostlabels must not contain empty labels or control characters"
+        );
+        ensure!(
+            !self.oidc.scope.trim().is_empty() && !self.oidc.scope.chars().any(char::is_control),
+            "oidc.scope must be nonempty and contain no control characters"
+        );
+        hostinfo::validate_hostarch(&self.worker.hostarch)?;
+
+        for (field, count) in [
+            ("worker.slots", self.worker.slots),
+            ("worker.jobs", self.worker.jobs),
+            ("worker.threads", self.worker.threads),
+        ] {
+            ensure!(count > 0, "{field} must be positive");
+        }
+        let now = Instant::now();
+        for (field, duration) in [
+            ("worker.shutdown_grace", self.worker.shutdown_grace),
+            ("gateway.keepalive", self.gateway.keepalive),
+            ("build.logidlelimit", self.build.logidlelimit),
+            ("build.timeout", self.build.timeout),
+            ("build.kill_grace", self.build.kill_grace),
+            (
+                "storage.retry.initial_backoff",
+                self.storage.retry.initial_backoff,
+            ),
+            ("storage.retry.max_backoff", self.storage.retry.max_backoff),
+            (
+                "storage.retry.max_retry_after",
+                self.storage.retry.max_retry_after,
+            ),
+        ] {
+            ensure!(
+                !duration.is_zero() && now.checked_add(duration).is_some(),
+                "{field} must be a positive duration representable as a deadline"
+            );
+        }
+        ensure!(
+            self.storage.retry.initial_backoff <= self.storage.retry.max_backoff,
+            "storage.retry.initial_backoff must not exceed max_backoff"
+        );
+        ensure!(self.cache.size > 0, "cache.size must be positive");
+        ensure!(
+            self.build.logsizelimit > 0,
+            "build.logsizelimit must be positive"
+        );
+        if matches!(self.build.vm_type, VmType::Kvm | VmType::Qemu) {
+            let vm = &self.build.vm;
+            ensure!(
+                vm.memory > 0 && vm.disk > 0 && vm.swap > 0,
+                "build.vm memory, disk, and swap must be positive for a disk VM"
+            );
+            ensure!(
+                vm.filesystem
+                    .starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                    && vm
+                        .filesystem
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'-'),
+                "build.vm.filesystem must be a filesystem name"
+            );
+        }
+
+        let gateway_path = validate_https("gateway.url", &self.gateway.url)?;
+        ensure!(
+            gateway_path.is_empty() || gateway_path == "/",
+            "gateway.url must be an HTTPS origin without a path"
+        );
+        validate_https("oidc.issuer", &self.oidc.issuer)?;
+        self.storage.trusted()?;
+        ensure!(
+            self.gateway.cert_file.is_some() == self.gateway.key_file.is_some(),
+            "gateway.cert_file and gateway.key_file must be configured together"
+        );
+
+        for (field, path) in [
+            ("gateway.ca_file", self.gateway.ca_file.as_deref()),
+            ("gateway.cert_file", self.gateway.cert_file.as_deref()),
+            ("oidc.ca_file", self.oidc.ca_file.as_deref()),
+            ("storage.ca_file", self.storage.ca_file.as_deref()),
+        ] {
+            if let Some(path) = path {
+                regular_file(field, path)?;
+            }
+        }
+        for (field, path) in [
+            (
+                "oidc.client_secret_file",
+                Some(self.oidc.client_secret_file.as_path()),
+            ),
+            ("gateway.key_file", self.gateway.key_file.as_deref()),
+            (
+                "storage.client_identity_file",
+                self.storage.client_identity_file.as_deref(),
+            ),
+        ] {
+            if let Some(path) = path {
+                check_private_file(&regular_file(field, path)?)
+                    .with_context(|| format!("invalid {field}"))?;
+            }
+        }
+        let executable = regular_file("build.obs_build", &self.build.obs_build)?;
+        ensure!(
+            executable.permissions().mode() & 0o111 != 0,
+            "build.obs_build must be executable"
+        );
+        let root = prospective_directory("build.root_dir", &self.build.root_dir)?;
+        let cache = prospective_directory("cache.dir", &self.cache.dir)?;
+        ensure!(
+            !root.starts_with(&cache) && !cache.starts_with(&root),
+            "build.root_dir and cache.dir must be separate, non-overlapping directories"
+        );
+        Ok(())
+    }
+
+    /// Build the job transfer client with its own HTTPS trust and optional client identity.
+    pub(crate) fn plane(&self) -> Result<WorkerDataPlane> {
+        let mut builder =
+            WorkerDataPlane::builder(self.storage.trusted()?).retry(self.storage.retry.policy());
+        let ca = self
+            .storage
+            .ca_file
+            .as_deref()
+            .map(fs::read)
+            .transpose()
+            .context("reading storage.ca_file")?;
+        if let Some(pem) = &ca {
+            builder = builder.ca_pem(pem);
+        }
+        let identity = self
+            .storage
+            .client_identity_file
+            .as_deref()
+            .map(read_private_file)
+            .transpose()
+            .context("reading storage.client_identity_file")?;
+        if let Some(pem) = &identity {
+            builder = builder.client_identity_pem(pem);
+        }
+        builder.build().context("configuring storage TLS")
+    }
+}
+
+impl Worker {
+    fn resolve(&mut self) -> Result<()> {
+        let host = rustix::system::uname();
+        match env::var("OBSR_WORKER_ID") {
+            Ok(id) => self.id = id,
+            Err(env::VarError::NotPresent) if self.id.is_empty() => {
+                self.id = host
+                    .nodename()
+                    .to_str()
+                    .context("hostname is not UTF-8")?
+                    .to_owned();
+            }
+            Err(env::VarError::NotPresent) => {}
+            Err(env::VarError::NotUnicode(_)) => bail!("OBSR_WORKER_ID must be valid UTF-8"),
+        }
+        if self.hostarch.is_empty() {
+            self.hostarch = host
+                .machine()
+                .to_str()
+                .context("host architecture is not UTF-8")?
+                .to_owned();
+        }
+        Ok(())
+    }
+}
+
+impl Storage {
+    fn trusted(&self) -> Result<TrustedOrigins> {
+        TrustedOrigins::new(&self.trusted_origins)
+            .context("storage.trusted_origins must contain one or more HTTPS origins")
+    }
+}
+
+impl Retry {
+    fn policy(&self) -> RetryPolicy {
+        RetryPolicy {
+            max_stalled_attempts: self.max_stalled_attempts,
+            initial_backoff: self.initial_backoff,
+            max_backoff: self.max_backoff,
+            max_retry_after: self.max_retry_after,
+        }
+    }
+}
+
+fn validate_https<'a>(field: &str, raw: &'a str) -> Result<&'a str> {
+    let invalid =
+        || anyhow!("{field} must be an HTTPS URL without credentials, query, or fragment");
+    let rest = raw.strip_prefix("https://").ok_or_else(invalid)?;
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let url = Url::parse(raw).map_err(|_| invalid())?;
+    ensure!(
+        !authority.is_empty()
+            && !authority.contains('@')
+            && !raw.contains(['\\', '?', '#'])
+            && !raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+            && url.has_host(),
+        invalid()
+    );
+    Ok(path)
+}
+
+fn absolute_path(field: &str, path: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute() && !path.components().any(|part| part == Component::ParentDir),
+        "{field} must be an absolute path without parent traversal"
+    );
+    Ok(())
+}
+
+fn regular_file(field: &str, path: &Path) -> Result<Metadata> {
+    absolute_path(field, path)?;
+    let metadata = fs::metadata(path).with_context(|| format!("reading metadata for {field}"))?;
+    ensure!(metadata.is_file(), "{field} must be a regular file");
+    Ok(metadata)
+}
+
+/// Check permissions on the same file descriptor from which credentials will be read.
+pub(crate) fn check_private_file(metadata: &Metadata) -> Result<()> {
+    ensure!(metadata.is_file(), "credential file must be a regular file");
+    ensure!(
+        metadata.permissions().mode() & 0o7777 == 0o600,
+        "credential file must have mode 0600"
+    );
+    Ok(())
+}
+
+fn read_private_file(path: &Path) -> Result<Vec<u8>> {
+    // A rotated file could have changed type after startup validation. A nonblocking open
+    // allows us to validate the opened descriptor without hanging on a replacement FIFO.
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut file = File::from(fd);
+    check_private_file(&file.metadata()?)?;
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    Ok(contents)
+}
+
+fn prospective_directory(field: &str, path: &Path) -> Result<PathBuf> {
+    absolute_path(field, path)?;
+    for ancestor in path.ancestors() {
+        match fs::metadata(ancestor) {
+            Ok(metadata) => {
+                ensure!(metadata.is_dir(), "{field} must be a directory");
+                let parent = ancestor.canonicalize()?;
+                let remainder = path.strip_prefix(ancestor)?;
+                return Ok(parent.join(remainder));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("validating {field}")),
+        }
+    }
+    bail!("{field} has no existing parent directory")
+}
+
+mod duration_text {
+    use super::*;
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Duration, D::Error> {
+        struct Visitor;
+
+        impl de::Visitor<'_> for Visitor {
+            type Value = Duration;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a duration with units, such as 250ms or 5m")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Duration, E> {
+                parse(value).ok_or_else(|| E::custom("invalid duration; use a value such as 30s"))
+            }
+        }
+
+        de.deserialize_str(Visitor)
+    }
+
+    // Schemars uses the same wire representation when emitting default values.
+    pub(super) fn serialize<S: Serializer>(duration: &Duration, s: S) -> Result<S::Ok, S::Error> {
+        if duration.subsec_nanos() == 0 {
+            s.collect_str(&format_args!("{}s", duration.as_secs()))
+        } else if duration.subsec_nanos().is_multiple_of(1_000_000) {
+            s.collect_str(&format_args!("{}ms", duration.as_millis()))
+        } else {
+            s.collect_str(&format_args!("{}ns", duration.as_nanos()))
+        }
+    }
+
+    fn parse(mut input: &str) -> Option<Duration> {
+        const SECOND: u128 = 1_000_000_000;
+        const MINUTE: u128 = 60 * SECOND;
+        const HOUR: u128 = 60 * MINUTE;
+        const DAY: u128 = 24 * HOUR;
+
+        input = input.trim();
+        if input.is_empty() {
+            return None;
+        }
+        let mut total = 0_u128;
+        while !input.is_empty() {
+            let (whole, rest) = split_prefix(input, |ch| ch.is_ascii_digit());
+            let whole = whole.parse::<u64>().ok()?;
+            let (fraction, rest) = if let Some(rest) = rest.strip_prefix('.') {
+                let (digits, rest) = split_prefix(rest, |ch| ch.is_ascii_digit());
+                if digits.is_empty() {
+                    return None;
+                }
+                (digits, rest)
+            } else {
+                ("", rest)
+            };
+            let (unit, rest) = split_prefix(rest.trim_start(), |ch| {
+                ch.is_ascii_alphabetic() || ch == 'µ'
+            });
+            let nanos = match unit {
+                "nanos" | "nsec" | "ns" => 1,
+                "usec" | "us" | "µs" => 1_000,
+                "millis" | "msec" | "ms" => 1_000_000,
+                "seconds" | "second" | "secs" | "sec" | "s" => SECOND,
+                "minutes" | "minute" | "min" | "mins" | "m" => MINUTE,
+                "hours" | "hour" | "hr" | "hrs" | "h" => HOUR,
+                "days" | "day" | "d" => DAY,
+                "weeks" | "week" | "wk" | "wks" | "w" => 7 * DAY,
+                _ => return None,
+            };
+            let fractional = fraction.bytes().rev().try_fold(0, |acc, digit| {
+                let scaled = acc + u128::from(digit - b'0') * nanos;
+                scaled.is_multiple_of(10).then_some(scaled / 10)
+            })?;
+            total = total.checked_add(u128::from(whole) * nanos + fractional)?;
+            input = rest.trim_start();
+        }
+        Some(Duration::new(
+            u64::try_from(total / SECOND).ok()?,
+            u32::try_from(total % SECOND).ok()?,
+        ))
+    }
+
+    fn split_prefix(text: &str, mut allowed: impl FnMut(char) -> bool) -> (&str, &str) {
+        text.split_at(text.find(|ch| !allowed(ch)).unwrap_or(text.len()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const YAML: &str = r#"
+worker: {id: worker-1, pool: default, hostarch: x86_64, shutdown_grace: '1m 250ms'}
+gateway: {url: 'https://gateway.example'}
+oidc: {issuer: 'https://idp.example/realms/obsr', client_id: worker, client_secret_file: /secret}
+storage: {trusted_origins: ['https://storage.example']}
+build: {obs_build: /usr/bin/build, root_dir: /var/lib/obsr-worker/roots, vm_type: chroot}
+cache: {dir: /var/cache/obsr-worker}
+"#;
+
+    #[test]
+    fn duration_units_and_schema_agree() -> Result<()> {
+        let config = WorkerConfig::parse(YAML)?;
+        assert_eq!(config.worker.shutdown_grace, Duration::from_millis(60_250));
+        for invalid in ["250", "'250'", "'1.5ns'", "'18446744073709551616s'"] {
+            assert!(
+                WorkerConfig::parse(&YAML.replace("'1m 250ms'", invalid)).is_err(),
+                "accepted {invalid}"
+            );
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(WorkerConfig))?;
+        let worker = &schema["$defs"]["Worker"];
+        assert_eq!(worker["additionalProperties"], false);
+        assert_eq!(worker["properties"]["shutdown_grace"]["type"], "string");
+        assert_eq!(worker["properties"]["shutdown_grace"]["default"], "300s");
+        assert_eq!(
+            schema["$defs"]["Storage"]["properties"]["trusted_origins"]["minItems"],
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_fields_and_duplicate_keys_are_rejected_without_echoing_input() {
+        for invalid in [
+            "id: worker-1, id: second",
+            "id: worker-1, client_secret: RECOGNIZABLE_SECRET",
+        ] {
+            let error = WorkerConfig::parse(&YAML.replace("id: worker-1", invalid)).unwrap_err();
+            assert!(!format!("{error:#}").contains("RECOGNIZABLE_SECRET"));
+        }
+    }
+
+    #[test]
+    fn startup_rejects_root_paths_that_obs_build_would_split_or_expand() -> Result<()> {
+        let mut config = WorkerConfig::parse(YAML)?;
+        for path in [
+            "/build roots",
+            "/build\troots",
+            "/build/*",
+            "/build/r?",
+            "/build/[ab]",
+        ] {
+            config.build.root_dir = path.into();
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains("shell glob characters"), "{path:?}: {error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn startup_rejects_bad_tls_origins_and_incomplete_mtls() -> Result<()> {
+        let mut config = WorkerConfig::parse(YAML)?;
+        config.storage.trusted_origins[0] = "https://storage.example/path".to_owned();
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("storage.trusted_origins")
+        );
+        config.storage.trusted_origins[0] = "https://storage.example".to_owned();
+        config.gateway.cert_file = Some("/configured.crt".into());
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("configured together")
+        );
+        config.gateway.url = "https://secret@gateway.example".to_owned();
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("gateway.url"));
+        assert!(!error.contains("secret@"));
+        Ok(())
+    }
+
+    #[test]
+    fn startup_enforces_private_secret_and_disjoint_directories() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut config = WorkerConfig::parse(YAML)?;
+        let secret = dir.path().join("secret");
+        let executable = dir.path().join("build");
+        fs::write(&secret, b"test-secret")?;
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o640))?;
+        fs::write(&executable, b"#!/bin/sh\n")?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        config.oidc.client_secret_file = secret.clone();
+        config.build.obs_build = executable;
+        config.build.root_dir = dir.path().join("roots");
+        config.cache.dir = dir.path().join("cache");
+        assert!(format!("{:#}", config.validate().unwrap_err()).contains("mode 0600"));
+
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
+        config.validate()?;
+        config.plane()?;
+
+        fs::create_dir(&config.build.root_dir)?;
+        std::os::unix::fs::symlink(&config.build.root_dir, dir.path().join("alias"))?;
+        config.cache.dir = dir.path().join("alias/cache");
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("non-overlapping")
+        );
+        Ok(())
+    }
+}
