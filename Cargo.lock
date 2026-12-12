@@ -4343,8 +4343,10 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
+ "bytes",
  "hex",
  "moka",
+ "num-bigint-dig",
  "obsr-config",
  "obsr-db",
  "obsr-model",
