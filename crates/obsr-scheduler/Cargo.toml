@@ -31,6 +31,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+metrics-exporter-prometheus.workspace = true
 obsr-db = { workspace = true, features = ["testing"] }
 proptest.workspace = true
 serde-saphyr.workspace = true

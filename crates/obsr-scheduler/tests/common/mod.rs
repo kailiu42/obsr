@@ -16,11 +16,14 @@ use obsr_buildrecipe::{
 };
 use obsr_db::{
     build::{
-        SchedulerEpoch,
-        binaries::{BinaryRepository, PgBinaries},
+        SchedulerEpoch, Target,
+        binaries::{
+            BinaryDeps, BinaryFile, BinaryKind, BinaryPackage, BinaryRepository, FullChange,
+            FullEntry, PgBinaries,
+        },
         jobs::{
-            BuildJobRepository, BuildJobSelector, JobLease, MatchCursor, PgBuildJobQueue,
-            PgBuildJobs,
+            BuildJobRepository, BuildJobSelector, JobAttempt, JobLease, MatchCursor,
+            PgBuildJobQueue, PgBuildJobs,
         },
         meta::{BuildMeta, BuildMetaContents, BuildMetaRepository, PgBuildMeta, meta_md5},
         prpa_state::{PgPrpaState, PrpaStateRepository, PrpaStateUpdate},
@@ -32,7 +35,10 @@ use obsr_db::{
     testing::TestDb,
 };
 use obsr_model::{
-    types::{Arch, BuildOutcome, FileName, Md5, PackageName, ProjectName, Prpa, SrcMd5},
+    types::{
+        Arch, Attempt, BuildOutcome, FileName, JobId, Md5, MultibuildName, PackageName,
+        ProjectName, Prpa, SrcMd5,
+    },
     xml::{self, BuildInfo, buildinfo::BuildDependency},
 };
 use obsr_scheduler::{
@@ -47,8 +53,9 @@ use obsr_storage_client::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tempfile::TempDir;
+use time::OffsetDateTime;
 use wiremock::MockServer;
 
 pub(super) const ARCH: &str = "x86_64";
@@ -236,29 +243,27 @@ impl RecipeSource for TestSpecParser {
     }
 }
 
+type AfterRead = Box<
+    dyn for<'a> FnOnce(&'a mut Transaction<'_, Postgres>, &'a Target) -> BoxFuture<'a, Result<()>>
+        + Send
+        + Sync,
+>;
+
 struct SolvSnapshot {
     generation: u64,
     bytes: Arc<[u8]>,
-    advance_after_read: Option<(PgPool, obsr_db::build::Target)>,
+    after_read: Option<(PgPool, Target, AfterRead)>,
 }
 
 #[derive(Clone, Default)]
 struct SolvFixtures(Arc<RwLock<BTreeMap<String, SolvSnapshot>>>);
 
 impl SolvFixtures {
-    fn replace(&self, project: &str, generation: u64, binaries: &[BinaryInfo]) -> Result<()> {
-        let mut pool = Pool::new();
-        let repo = pool.repo_from_data(project, binaries)?;
-        let bytes = pool.solv_bytes(repo)?.into();
-        self.0.write().expect("solv fixture lock").insert(
-            project.to_owned(),
-            SolvSnapshot {
-                generation,
-                bytes,
-                advance_after_read: None,
-            },
-        );
-        Ok(())
+    fn store(&self, project: &str, snapshot: SolvSnapshot) {
+        self.0
+            .write()
+            .expect("solv fixture lock")
+            .insert(project.to_owned(), snapshot);
     }
 }
 
@@ -269,7 +274,7 @@ impl SolvProvider for SolvFixtures {
         _repository_id: i64,
     ) -> BoxFuture<'a, Result<RepositorySolv>> {
         Box::pin(async move {
-            let (snapshot, advance) = {
+            let (snapshot, after_read) = {
                 let mut repos = self.0.write().expect("solv fixture lock");
                 let repo = repos
                     .get_mut(target.project().as_str())
@@ -280,21 +285,15 @@ impl SolvProvider for SolvFixtures {
                         generation: repo.generation,
                         bytes: Arc::clone(&repo.bytes),
                     },
-                    repo.advance_after_read.take(),
+                    repo.after_read.take(),
                 )
             };
-            if let Some((pool, repo)) = advance {
+            if let Some((pool, repo, update)) = after_read {
                 let mut tx = pool.begin().await?;
-                let next = PgBinaries
-                    .update_full_entries(&mut tx, &repo, &[], snapshot.generation.try_into()?)
-                    .await?;
+                update(&mut tx, &repo).await?;
+                let next = read_solv(&mut tx, target.project().as_str(), &repo).await?;
                 tx.commit().await?;
-                self.0
-                    .write()
-                    .expect("solv fixture lock")
-                    .get_mut(target.project().as_str())
-                    .expect("snapshot")
-                    .generation = next.try_into()?;
+                self.store(target.project().as_str(), next);
             }
             Ok(snapshot)
         })
@@ -537,77 +536,7 @@ impl Fixture {
 
     pub async fn import(&self, lease: JobLease, outcome: BuildOutcome) -> Result<()> {
         let mut tx = self.pool().begin().await?;
-        PgBuildJobs
-            .commit_result(&mut tx, lease, &outcome, &[])
-            .await?;
-        let mut claims = PgBuildJobs
-            .claim_imports(&mut tx, self.repo_shard, 1)
-            .await?;
-        let import = claims.pop().context("claim committed job for import")?;
-        assert_eq!(import.job, lease.job, "import the submitted job");
-        let srcmd5 = import.verifymd5.unwrap_or(import.srcmd5);
-        let job_meta = import.meta.context("scheduled metadata missing")?;
-        let job_meta_md5 = import
-            .meta_md5
-            .context("scheduled metadata checksum missing")?;
-        assert_eq!(
-            meta_md5(&job_meta),
-            job_meta_md5,
-            "checksum of scheduled job meta"
-        );
-        assert_eq!(
-            job_meta.lines().next(),
-            Some(format!("{srcmd5}  {}", import.package_name).as_str()),
-            "source is the first line of scheduled meta"
-        );
-
-        // Same settlement contract as repostore: copy the job's metadata on
-        // success, use a fake source line on failure, and commit with job.done.
-        let metadata = if outcome == BuildOutcome::Succeeded {
-            BuildMeta {
-                srcmd5,
-                meta_md5: job_meta_md5,
-                is_fake: false,
-                contents: BuildMetaContents::Inline(job_meta),
-                job_id: import.job.id,
-                job_attempt: import.job.attempt,
-                consecutive_failures: 0,
-            }
-        } else {
-            let text = format!(
-                "{srcmd5}  {}\nfake to detect source changes...  fake\n",
-                import.package_name,
-            );
-            BuildMeta {
-                srcmd5,
-                meta_md5: meta_md5(&text),
-                is_fake: true,
-                contents: BuildMetaContents::Inline(text),
-                job_id: import.job.id,
-                job_attempt: import.job.attempt,
-                consecutive_failures: 1,
-            }
-        };
-        PgBuildMeta
-            .put(&mut tx, &import.target, &import.package_name, &metadata)
-            .await?;
-        if outcome == BuildOutcome::Succeeded {
-            PgSuccessMeta
-                .put(
-                    &mut tx,
-                    &import.target,
-                    &import.package_name,
-                    &SuccessMeta {
-                        srcmd5: metadata.srcmd5,
-                        meta_md5: metadata.meta_md5,
-                        contents: metadata.contents,
-                        job_id: metadata.job_id,
-                        job_attempt: metadata.job_attempt,
-                    },
-                )
-                .await?;
-        }
-        PgBuildJobs.mark_imported(&mut tx, import.job).await?;
+        import_job(&mut tx, self.repo_shard, lease, outcome, None).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -644,27 +573,70 @@ impl Fixture {
         .await?)
     }
 
-    /// Commit another generation just after capturing the next HTTP response.
-    pub fn race_solv(&self, project: &str) {
-        self.solv
-            .0
-            .write()
-            .expect("solv fixture lock")
-            .get_mut(project)
-            .expect("fixture project")
-            .advance_after_read = Some((self.pool().clone(), self.target(project).target.clone()));
+    /// Commit a one-shot mutation after reading the next solv snapshot.
+    fn after_solv_read(&self, project: &str, update: AfterRead) {
+        let mut repos = self.solv.0.write().expect("solv fixture lock");
+        let pending = &mut repos.get_mut(project).expect("fixture project").after_read;
+        assert!(
+            pending.is_none(),
+            "solv mutation already queued for {project}"
+        );
+        *pending = Some((
+            self.pool().clone(),
+            self.target(project).target.clone(),
+            update,
+        ));
     }
 
-    pub async fn update_solv(&self, project: &str, binaries: &[BinaryInfo]) -> Result<()> {
+    pub fn race_solv(&self, project: &str) {
+        self.after_solv_read(
+            project,
+            Box::new(|tx, target| {
+                Box::pin(async move {
+                    let generation = PgBinaries.full_generation(tx, target).await?;
+                    PgBinaries
+                        .update_full_entries(tx, target, &[], generation)
+                        .await?;
+                    Ok(())
+                })
+            }),
+        );
+    }
+
+    pub fn race_import(&self, project: &str, lease: JobLease, binary: BinaryInfo) {
+        let shard = self.repo_shard;
+        self.after_solv_read(
+            project,
+            Box::new(move |tx, _| {
+                Box::pin(import_job(
+                    tx,
+                    shard,
+                    lease,
+                    BuildOutcome::Succeeded,
+                    Some(binary),
+                ))
+            }),
+        );
+    }
+
+    pub fn race_replace_solv(&self, project: &str, binary: BinaryInfo) {
+        self.after_solv_read(
+            project,
+            Box::new(move |tx, target| Box::pin(set_binaries(tx, target, [binary]))),
+        );
+    }
+
+    pub async fn update_solv(
+        &self,
+        project: &str,
+        binaries: impl IntoIterator<Item = BinaryInfo>,
+    ) -> Result<()> {
         let mut tx = self.pool().begin().await?;
         let target = &self.target(project).target;
-        let generation = PgBinaries.full_generation(&mut tx, target).await?;
-        let generation = PgBinaries
-            .update_full_entries(&mut tx, target, &[], generation)
-            .await?;
-        self.solv
-            .replace(project, generation.try_into()?, binaries)?;
+        set_binaries(&mut tx, target, binaries).await?;
+        let snapshot = read_solv(&mut tx, project, target).await?;
         tx.commit().await?;
+        self.solv.store(project, snapshot);
         Ok(())
     }
 
@@ -675,6 +647,94 @@ impl Fixture {
     }
 }
 
+async fn import_job(
+    tx: &mut Transaction<'_, Postgres>,
+    shard: i64,
+    lease: JobLease,
+    outcome: BuildOutcome,
+    binary: Option<BinaryInfo>,
+) -> Result<()> {
+    PgBuildJobs.commit_result(tx, lease, &outcome, &[]).await?;
+    let mut claims = PgBuildJobs.claim_imports(tx, shard, 1).await?;
+    let import = claims.pop().context("claim committed job for import")?;
+    assert_eq!(import.job, lease.job, "import the submitted job");
+    let srcmd5 = import.verifymd5.unwrap_or(import.srcmd5);
+    let job_meta = import.meta.context("scheduled metadata missing")?;
+    let job_meta_md5 = import
+        .meta_md5
+        .context("scheduled metadata checksum missing")?;
+    assert_eq!(
+        meta_md5(&job_meta),
+        job_meta_md5,
+        "checksum of scheduled job meta"
+    );
+    assert_eq!(
+        job_meta.lines().next(),
+        Some(format!("{srcmd5}  {}", import.package_name).as_str()),
+        "source is the first line of scheduled meta"
+    );
+
+    // Copy metadata on success and record fake metadata on failure, in the
+    // same transaction as the binary index and build.finished outbox event.
+    let metadata = if outcome == BuildOutcome::Succeeded {
+        BuildMeta {
+            srcmd5,
+            meta_md5: job_meta_md5,
+            is_fake: false,
+            contents: BuildMetaContents::Inline(job_meta),
+            job_id: import.job.id,
+            job_attempt: import.job.attempt,
+            consecutive_failures: 0,
+        }
+    } else {
+        let text = format!(
+            "{srcmd5}  {}\nfake to detect source changes...  fake\n",
+            import.package_name,
+        );
+        BuildMeta {
+            srcmd5,
+            meta_md5: meta_md5(&text),
+            is_fake: true,
+            contents: BuildMetaContents::Inline(text),
+            job_id: import.job.id,
+            job_attempt: import.job.attempt,
+            consecutive_failures: 1,
+        }
+    };
+    PgBuildMeta
+        .put(tx, &import.target, &import.package_name, &metadata)
+        .await?;
+    if outcome == BuildOutcome::Succeeded {
+        PgSuccessMeta
+            .put(
+                tx,
+                &import.target,
+                &import.package_name,
+                &SuccessMeta {
+                    srcmd5: metadata.srcmd5,
+                    meta_md5: metadata.meta_md5,
+                    contents: metadata.contents,
+                    job_id: metadata.job_id,
+                    job_attempt: metadata.job_attempt,
+                },
+            )
+            .await?;
+    }
+    if let Some(binary) = binary {
+        let target = &import.target;
+        let generation = PgBinaries.full_generation(tx, target).await?;
+        let file = binary_file(binary, import.job)?;
+        let (generation, entries) =
+            replace_results(tx, target, &import.package_name, &[file], generation).await?;
+        let changes: Vec<_> = entries.into_iter().map(FullChange::Select).collect();
+        PgBinaries
+            .update_full_entries(tx, target, &changes, generation)
+            .await?;
+    }
+    PgBuildJobs.mark_imported(tx, import.job).await?;
+    Ok(())
+}
+
 pub(super) fn binary(name: &str, source: &str, hdrmd5: &str) -> BinaryInfo {
     BinaryInfo {
         name: name.to_owned(),
@@ -683,11 +743,141 @@ pub(super) fn binary(name: &str, source: &str, hdrmd5: &str) -> BinaryInfo {
         release: Some("2".into()),
         source: Some(source.to_owned()),
         hdrmd5: Some(hdrmd5.to_owned()),
-        path: Some(format!("{name}-1-2.{ARCH}.rpm")),
-        id: Some(hdrmd5.to_owned()),
         provides: vec![name.to_owned()],
         ..BinaryInfo::default()
     }
+}
+
+fn binary_file(binary: BinaryInfo, job: JobAttempt) -> Result<BinaryFile> {
+    let release = binary.release.context("fixture RPM release")?;
+    let filename = format!(
+        "{}-{}-{}.{}.rpm",
+        binary.name, binary.version, release, binary.arch
+    )
+    .parse()?;
+    Ok(BinaryFile {
+        filename,
+        kind: BinaryKind::Package(Box::new(BinaryPackage {
+            name: binary.name,
+            epoch: 0,
+            version: binary.version,
+            release,
+            arch: binary.arch.parse()?,
+            hdrmd5: binary
+                .hdrmd5
+                .context("fixture RPM header checksum")?
+                .parse()?,
+            deps: BinaryDeps {
+                provides: binary.provides,
+                requires: binary.requires,
+                source: binary.source,
+                ..BinaryDeps::default()
+            },
+        })),
+        sha256: "0".repeat(64).parse()?,
+        size: 1,
+        mtime: OffsetDateTime::UNIX_EPOCH,
+        job_id: job.id,
+        job_attempt: job.attempt,
+    })
+}
+
+async fn replace_results(
+    tx: &mut Transaction<'_, Postgres>,
+    target: &Target,
+    producer: &MultibuildName,
+    files: &[BinaryFile],
+    generation: i64,
+) -> Result<(i64, Vec<FullEntry>)> {
+    let generation = PgBinaries
+        .replace_package_results(tx, target, producer, files, Some(generation))
+        .await?;
+    let entries = PgBinaries
+        .list_package(tx, target, producer)
+        .await?
+        .into_iter()
+        .map(|row| match row.file.kind {
+            BinaryKind::Package(header) => Ok(FullEntry {
+                name: format!("{}.rpm", header.name).parse()?,
+                binary_id: row.id,
+            }),
+            BinaryKind::Other => anyhow::bail!("non-RPM result in fixture for {producer}"),
+        })
+        .collect::<Result<_>>()?;
+    Ok((generation, entries))
+}
+
+async fn set_binaries(
+    tx: &mut Transaction<'_, Postgres>,
+    target: &Target,
+    binaries: impl IntoIterator<Item = BinaryInfo>,
+) -> Result<()> {
+    // The schema keeps binary provenance even after a job has been purged.
+    let seed_job = JobAttempt {
+        id: JobId::new(i64::MAX),
+        attempt: Attempt::new(1),
+    };
+    let mut packages = BTreeMap::<MultibuildName, Vec<BinaryFile>>::new();
+    for binary in binaries {
+        let producer = binary
+            .source
+            .as_deref()
+            .context("fixture RPM source")?
+            .parse()?;
+        packages
+            .entry(producer)
+            .or_default()
+            .push(binary_file(binary, seed_job)?);
+    }
+    let mut generation = PgBinaries.full_generation(tx, target).await?;
+    let mut entries = Vec::new();
+    for (producer, files) in packages {
+        let (next, selected) = replace_results(tx, target, &producer, &files, generation).await?;
+        generation = next;
+        entries.extend(selected);
+    }
+    PgBinaries
+        .set_full_entries(tx, target, &entries, generation)
+        .await?;
+    Ok(())
+}
+
+async fn read_solv(
+    conn: &mut PgConnection,
+    project: &str,
+    target: &Target,
+) -> Result<SolvSnapshot> {
+    let generation = PgBinaries.full_generation(conn, target).await?.try_into()?;
+    let binaries = PgBinaries
+        .list_full(conn, target)
+        .await?
+        .into_iter()
+        .map(|entry| {
+            let BinaryKind::Package(header) = entry.binary.file.kind else {
+                anyhow::bail!("non-RPM :full entry in fixture for {project}");
+            };
+            Ok(BinaryInfo {
+                name: header.name,
+                arch: header.arch.to_string(),
+                version: header.version,
+                release: Some(header.release),
+                source: header.deps.source,
+                path: Some(entry.name.to_string()),
+                id: Some(entry.binary.id.to_string()),
+                hdrmd5: Some(header.hdrmd5.to_string()),
+                provides: header.deps.provides,
+                requires: header.deps.requires,
+                ..BinaryInfo::default()
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut pool = Pool::new();
+    let repo = pool.repo_from_data(project, &binaries)?;
+    Ok(SolvSnapshot {
+        generation,
+        bytes: pool.solv_bytes(repo)?.into(),
+        after_read: None,
+    })
 }
 
 async fn seed(
@@ -770,10 +960,12 @@ async fn seed(
             );
         }
         ids.insert(name.as_str(), (id, repo));
-        let binaries = project
-            .binaries
-            .iter()
-            .map(|(name, data)| {
+        let target = Target {
+            repository_id: repo,
+            arch: ARCH.parse()?,
+        };
+        if !project.binaries.is_empty() {
+            let binaries = project.binaries.iter().map(|(name, data)| {
                 let mut binary = binary(
                     name,
                     data.source.as_deref().unwrap_or(name),
@@ -782,9 +974,10 @@ async fn seed(
                 binary.provides.extend(data.provides.iter().cloned());
                 binary.requires.clone_from(&data.requires);
                 binary
-            })
-            .collect::<Vec<_>>();
-        solv.replace(name, 0, &binaries)?;
+            });
+            set_binaries(tx, &target, binaries).await?;
+        }
+        solv.store(name, read_solv(tx, name, &target).await?);
     }
     for (name, project) in &scenario.projects {
         let (id, repo) = ids[name.as_str()];

@@ -1,0 +1,266 @@
+#[expect(dead_code, reason = "the scenario tests use different fixture helpers")]
+mod common;
+
+use std::collections::BTreeSet;
+
+use anyhow::{Context, Result};
+use common::{ARCH, Fixture, REPO, binary};
+use obsr_db::build::{
+    binaries::{BinaryRepository, PgBinaries},
+    meta::{BuildMetaRepository, PgBuildMeta},
+};
+use obsr_model::{
+    types::{BuildOutcome, MultibuildName, PackageCode, RepoStateCode},
+    xml::{self, BuildInfo},
+};
+use obsr_scheduler::conflict::{CheckConflict, ConflictCause};
+use serde_json::json;
+
+const CHANGED_HDR: &str = "fedcba9876543210fedcba9876543210";
+const CONSUMER: &str = "consumer";
+const BUSY: &str = "Busy";
+const PROVIDERS: [&str; 5] = [
+    "provider-a",
+    "provider-b",
+    "provider-c",
+    "provider-d",
+    "provider-e",
+];
+const WORK: &str = "work";
+
+#[tokio::test]
+async fn local_import_during_check_defers_completion_until_a_clean_check() -> Result<()> {
+    let mut f = Fixture::start("first_build").await?;
+    let project = "Starter";
+    assert_eq!(f.check(project).await?.created, 1);
+    f.race_import(
+        project,
+        f.claim(project, "app").await?,
+        binary("app", "app", CHANGED_HDR),
+    );
+    let imported = f.check(project).await?;
+    assert_eq!(imported.stale, BTreeSet::from([ConflictCause::Generation]));
+    assert!(imported.state.dirty);
+    assert!(f.events("repo.finished").await?.is_empty());
+
+    // Exercise suppression when the check would otherwise publish completion.
+    f.race_solv(project);
+    let ready = f.check(project).await?;
+    assert_eq!(ready.state.state, RepoStateCode::Finished);
+    assert_eq!(ready.stale, BTreeSet::from([ConflictCause::Generation]));
+    assert!(
+        ready.state.lastcheck.context("degraded checkpoint")?["published_generation"].is_null()
+    );
+    assert!(f.events("repo.finished").await?.is_empty());
+
+    let clean = f.check(project).await?;
+    assert!(clean.stale.is_empty());
+    f.assert_expected(project, "imported").await?;
+    let generation = {
+        let mut conn = f.pool().acquire().await?;
+        PgBinaries
+            .full_generation(&mut conn, &f.target(project).target)
+            .await?
+    };
+    assert_eq!(
+        clean.state.lastcheck.context("clean checkpoint")?["published_generation"],
+        generation,
+    );
+    f.check(project).await?;
+    assert_eq!(
+        f.events("repo.finished").await?,
+        [json!({ "project": project, "repository": REPO, "arch": ARCH })]
+    );
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_imports_during_checks_never_block_job_creation() -> Result<()> {
+    let mut f = Fixture::start("busy").await?;
+    let consumer: MultibuildName = CONSUMER.parse()?;
+    let work: MultibuildName = WORK.parse()?;
+    assert_eq!(f.check(BUSY).await?.created, PROVIDERS.len() + 1);
+    f.import(f.claim(BUSY, WORK).await?, BuildOutcome::Succeeded)
+        .await?;
+
+    for provider in PROVIDERS {
+        // An independent rebuild must make progress even while one of the
+        // consumer's providers imports atomically inside every check.
+        let mut tx = f.pool().begin().await?;
+        PgBuildMeta
+            .delete_many(&mut tx, &f.target(BUSY).target, std::slice::from_ref(&work))
+            .await?;
+        tx.commit().await?;
+        f.race_import(
+            BUSY,
+            f.claim(BUSY, provider).await?,
+            binary(&format!("{provider}-lib"), provider, CHANGED_HDR),
+        );
+        let checked = f.check(BUSY).await?;
+        assert_eq!(
+            checked.stale,
+            BTreeSet::from([ConflictCause::Generation, ConflictCause::Producers]),
+            "importing {provider}",
+        );
+        assert_eq!(
+            checked.created, 1,
+            "independent job during {provider} import"
+        );
+        assert!(checked.state.dirty);
+        assert_eq!(
+            checked.state.packstatus.packages[&consumer].code,
+            PackageCode::Blocked,
+            "consumer must wait for {provider}'s new binary",
+        );
+        assert!(
+            f.events("repo.finished").await?.is_empty(),
+            "completion during {provider} import",
+        );
+        f.import(f.claim(BUSY, WORK).await?, BuildOutcome::Succeeded)
+            .await?;
+    }
+
+    let ready = f.check(BUSY).await?;
+    assert!(ready.stale.is_empty());
+    assert_eq!(
+        ready.created, 1,
+        "all providers settled; enqueue the consumer"
+    );
+    f.import(f.claim(BUSY, CONSUMER).await?, BuildOutcome::Succeeded)
+        .await?;
+    assert_eq!(f.check(BUSY).await?.created, 0);
+    f.assert_expected(BUSY, "finished").await?;
+    assert_eq!(
+        f.events("repo.finished").await?,
+        [json!({ "project": BUSY, "repository": REPO, "arch": ARCH })]
+    );
+    f.check(BUSY).await?;
+    assert_eq!(f.events("repo.finished").await?.len(), 1);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn in_flight_dependency_import_is_attributed_and_consumer_stays_blocked() -> Result<()> {
+    let mut f = Fixture::start("rebuild").await?;
+    let project = "Local";
+    let consumer: MultibuildName = CONSUMER.parse()?;
+    assert_eq!(f.check(project).await?.created, 1);
+    let lease = f.claim(project, "provider").await?;
+    f.race_import(
+        project,
+        lease,
+        binary("provider-lib", "provider", CHANGED_HDR),
+    );
+
+    let checked = f.check(project).await?;
+    assert!(checked.stale.contains(&ConflictCause::Producers));
+    let status = &checked.state.packstatus.packages[&consumer];
+    assert_eq!(status.code, PackageCode::Blocked);
+    assert_eq!(status.details.as_deref(), Some("provider-lib"));
+    assert_eq!(checked.created, 0);
+    assert_eq!(f.job_count(project).await?, 1);
+
+    let clean = f.check(project).await?;
+    assert!(clean.stale.is_empty());
+    assert_eq!(clean.created, 1);
+    assert_consumer_pins_replacement(&f, project, "provider-lib", "provider").await?;
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn replaced_binary_of_idle_producer_retries() -> Result<()> {
+    let mut f = Fixture::start("rebuild").await?;
+    let project = "Local";
+    assert_eq!(f.check(project).await?.created, 1);
+    f.import(f.claim(project, "provider").await?, BuildOutcome::Succeeded)
+        .await?;
+    f.race_replace_solv(project, binary("provider-lib", "provider", CHANGED_HDR));
+
+    assert_producer_conflict(&mut f, project).await?;
+    assert_eq!(
+        f.job_count(project).await?,
+        1,
+        "the stale consumer job was not queued"
+    );
+    let clean = f.check(project).await?;
+    assert!(clean.stale.is_empty());
+    assert_eq!(clean.created, 1);
+    assert_consumer_pins_replacement(&f, project, "provider-lib", "provider").await?;
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn new_job_using_replaced_binary_retries() -> Result<()> {
+    let mut f = Fixture::start("policies").await?;
+    let project = "Never";
+    assert_eq!(f.check(project).await?.created, 2);
+    f.import(f.claim(project, CONSUMER).await?, BuildOutcome::Succeeded)
+        .await?;
+    f.change_source(project, CONSUMER).await?;
+    let lease = f.claim(project, "producer").await?;
+    f.race_import(project, lease, binary("chain-lib", "producer", CHANGED_HDR));
+
+    assert_producer_conflict(&mut f, project).await?;
+    assert_eq!(
+        f.job_count(project).await?,
+        2,
+        "the new job would use the old binary"
+    );
+    let clean = f.check(project).await?;
+    assert!(clean.stale.is_empty());
+    assert_eq!(clean.created, 1);
+    assert_consumer_pins_replacement(&f, project, "chain-lib", "producer").await?;
+    f.close().await;
+    Ok(())
+}
+
+async fn assert_producer_conflict(f: &mut Fixture, project: &str) -> Result<()> {
+    let err = f
+        .check(project)
+        .await
+        .err()
+        .context("expected a producer conflict")?;
+    assert_eq!(
+        err.downcast_ref::<CheckConflict>()
+            .map(|conflict| conflict.cause),
+        Some(ConflictCause::Producers),
+        "{err:#}",
+    );
+    Ok(())
+}
+
+async fn assert_consumer_pins_replacement(
+    f: &Fixture,
+    project: &str,
+    name: &str,
+    producer: &str,
+) -> Result<()> {
+    let buildinfo: String = sqlx::query_scalar(
+        "SELECT buildinfo FROM build_jobs
+         WHERE repository_id = $1 AND arch = $2 AND package_name = $3 AND state = 'scheduled'",
+    )
+    .bind(f.target(project).target.repository_id)
+    .bind(ARCH)
+    .bind(CONSUMER)
+    .fetch_one(f.pool())
+    .await?;
+    let info: BuildInfo = xml::from_str(&buildinfo)?;
+    let dep = info
+        .build_dependencies
+        .iter()
+        .find(|dep| dep.name.as_deref() == Some(name))
+        .with_context(|| format!("{project}/{CONSUMER} buildinfo does not pin {name}"))?;
+    assert_eq!(
+        dep.package.as_ref().map(MultibuildName::as_str),
+        Some(producer)
+    );
+    assert_eq!(
+        dep.hdrmd5.as_ref().map(|md5| md5.as_str()),
+        Some(CHANGED_HDR)
+    );
+    Ok(())
+}

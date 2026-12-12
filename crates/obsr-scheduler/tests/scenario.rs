@@ -1,6 +1,7 @@
+#[expect(dead_code, reason = "the conflict tests use different fixture helpers")]
 mod common;
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use anyhow::{Context, Result};
 use common::{ARCH, Fixture, NEW_SOURCE, OLD_SOURCE, REPO, binary};
@@ -15,7 +16,8 @@ use obsr_db::{
     leader::LeaderElector,
     testing::terminate_advisory_lock_holder,
 };
-use obsr_model::types::{BuildOutcome, MultibuildName, PackageCode};
+use obsr_model::types::{BuildOutcome, MultibuildName, PackageCode, RepoStateCode};
+use obsr_scheduler::conflict::ConflictCause;
 use serde_json::json;
 use wiremock::{
     Mock, ResponseTemplate,
@@ -27,48 +29,55 @@ const STARTER: &str = "Starter";
 const APP: &str = "app";
 
 #[tokio::test]
-async fn a_stale_search_path_rolls_back_jobs_and_completion() -> Result<()> {
+async fn path_import_during_check_keeps_jobs_and_defers_completion() -> Result<()> {
     let mut f = Fixture::start("first_build").await?;
-    let id = f.target(STARTER).target.repository_id;
     f.race_solv("Inputs");
-    let err = f
-        .check(STARTER)
-        .await
-        .err()
-        .context("path changed before enqueue")?;
-    assert!(
-        matches!(err.downcast_ref::<BuildError>(), Some(BuildError::Conflict)),
-        "{err:#}"
+    let checked = f.check(STARTER).await?;
+    assert_eq!(
+        checked.stale,
+        BTreeSet::from([ConflictCause::PathGeneration])
     );
-    assert_eq!(f.job_count(STARTER).await?, 0);
+    assert_eq!(checked.created, 1);
+    assert_eq!(f.job_count(STARTER).await?, 1);
+    assert!(checked.state.dirty);
+    assert!(f.events("repo.finished").await?.is_empty());
+
+    f.import(f.claim(STARTER, APP).await?, BuildOutcome::Succeeded)
+        .await?;
+    let published = f.check(STARTER).await?;
+    let generation =
+        published.state.lastcheck.context("published checkpoint")?["published_generation"]
+            .as_i64()
+            .context("published generation")?;
+    assert_eq!(f.events("repo.finished").await?.len(), 1);
+
+    // A source-only rebuild changes readiness without advancing the local
+    // generation. The suppressed transition must still publish on recheck.
+    f.change_source(STARTER, APP).await?;
     assert_eq!(f.check(STARTER).await?.created, 1);
     f.import(f.claim(STARTER, APP).await?, BuildOutcome::Succeeded)
         .await?;
-
-    f.race_solv(STARTER);
-    let err = f
-        .check(STARTER)
-        .await
-        .err()
-        .context("own generation changed before publication")?;
-    assert!(
-        matches!(err.downcast_ref::<BuildError>(), Some(BuildError::Conflict)),
-        "{err:#}"
-    );
-    assert!(f.events("repo.finished").await?.is_empty());
-    let mut conn = f.pool().acquire().await?;
-    let state = PgPrpaState
-        .load(&mut conn, &f.targets[&id].target)
-        .await?
-        .context("prior snapshot")?;
-    assert_eq!(state.content, f.states[&id]);
-    drop(conn);
-    let checked = f.check(STARTER).await?;
+    f.race_solv("Inputs");
+    let stale = f.check(STARTER).await?;
+    assert_eq!(stale.stale, BTreeSet::from([ConflictCause::PathGeneration]));
+    assert!(stale.state.dirty);
+    assert_eq!(stale.state.state, RepoStateCode::Finished);
     assert_eq!(
-        checked.state.lastcheck.context("checkpoint")?["published_generation"],
-        1
+        stale.state.lastcheck.context("stale checkpoint")?["published_generation"],
+        generation,
     );
     assert_eq!(f.events("repo.finished").await?.len(), 1);
+
+    let clean = f.check(STARTER).await?;
+    assert!(clean.stale.is_empty());
+    f.assert_expected(STARTER, "imported").await?;
+    assert_eq!(
+        clean.state.lastcheck.context("clean checkpoint")?["published_generation"],
+        generation,
+    );
+    assert_eq!(f.events("repo.finished").await?.len(), 2);
+    f.check(STARTER).await?;
+    assert_eq!(f.events("repo.finished").await?.len(), 2);
     f.close().await;
     Ok(())
 }
@@ -212,7 +221,7 @@ async fn first_build_pins_inputs_and_import_does_not_loop() -> Result<()> {
         std::slice::from_ref(&event)
     );
 
-    f.update_solv(STARTER, &[]).await?;
+    f.update_solv(STARTER, []).await?;
     assert_eq!(f.check(STARTER).await?.created, 0);
     assert_eq!(f.check(STARTER).await?.created, 0);
     assert_eq!(f.events("repo.finished").await?, [event.clone(), event]);
@@ -263,7 +272,7 @@ async fn meta_change_propagates_according_to_repository_rebuild_policy() -> Resu
         assert_eq!(f.job_count(project).await?, 2);
     }
 
-    f.update_solv("Origin", &[binary("foundation", "foundation", CHANGED_HDR)])
+    f.update_solv("Origin", [binary("foundation", "foundation", CHANGED_HDR)])
         .await?;
     for project in ["Transitive", "Direct", "Local"] {
         if project == "Local" {
@@ -292,7 +301,7 @@ async fn meta_change_propagates_according_to_repository_rebuild_policy() -> Resu
         .await?;
         f.import(f.claim(project, "provider").await?, BuildOutcome::Succeeded)
             .await?;
-        f.update_solv(project, &[binary("provider-lib", "provider", CHANGED_HDR)])
+        f.update_solv(project, [binary("provider-lib", "provider", CHANGED_HDR)])
             .await?;
         let checked = f.check(project).await?;
         if project == "Transitive" {

@@ -7,6 +7,7 @@
 
 pub mod buildinfo;
 pub mod checker;
+pub mod conflict;
 pub mod core;
 mod events;
 pub mod expand;
