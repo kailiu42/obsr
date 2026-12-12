@@ -19,5 +19,8 @@ With [rustup](https://rustup.rs/), run `cargo build --workspace --locked` and
 the other checks and contribution guidelines.
 
 OBSR source code is licensed under GPL-2.0-or-later. See [LICENSE](LICENSE).
+Vendored third-party source keeps its own license, for example libsolv in
+[`crates/obsr-solv-sys/vendor/libsolv`](crates/obsr-solv-sys/vendor/libsolv)
+(BSD-3-Clause).
 Because the dependency graph includes Apache-2.0 components, distributed
 binaries are provided under GPL-3.0-or-later.

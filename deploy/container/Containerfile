@@ -34,9 +34,7 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
     && install -m644 deploy/container/licenses/GPL-3.0.txt /out/ \
     && cargo about generate --workspace --locked --fail --config deploy/container/about.toml \
          --output-file /out/THIRD-PARTY-LICENSES.html deploy/container/about.hbs \
-    && if [ -f crates/obsr-solv-sys/libsolv/LICENSE.BSD ]; then \
-         install -m644 crates/obsr-solv-sys/libsolv/LICENSE.BSD /out/libsolv-LICENSE.BSD; \
-       fi
+    && install -m644 crates/obsr-solv-sys/vendor/libsolv/LICENSE.BSD /out/libsolv-LICENSE.BSD
 
 FROM bci-base AS rootfs
 COPY --from=micro / /target/
