@@ -89,6 +89,10 @@
   color: $orange-800;
 }
 
+.build-state-neutral {
+  color: var(--bs-body-color);
+}
+
 .build-status-key {
   summary {
     color: $link-color;

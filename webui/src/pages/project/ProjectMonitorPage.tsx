@@ -5,14 +5,14 @@ import {
   useSearch,
 } from "@tanstack/react-router";
 import { useId, useMemo } from "react";
-import type { Schema } from "../../api/draft";
+import type { Schema } from "../../api/client";
 import { BuildLogBadge, BuildStatusBadge } from "../../build/BuildStatusBadge";
 import { buildCodes, buildStatuses } from "../../build/status";
 import { useResultsStream } from "../../build/useResultsStream";
 import { VirtualTable } from "../../components/VirtualTable";
 
 const from = "/project/monitor/$project";
-type Row = Schema["Results"]["rows"][number];
+type Row = Schema["ResultRow"];
 
 function Filter({
   label,
@@ -35,9 +35,13 @@ function Filter({
         onChange={(event) => onChange(event.currentTarget.value)}
       >
         <option value="">All</option>
-        {value && !options.includes(value) && <option>{value}</option>}
+        {value && !options.includes(value) && (
+          <option value={value}>{value}</option>
+        )}
         {options.map((option) => (
-          <option key={option}>{option}</option>
+          <option key={option} value={option}>
+            {option}
+          </option>
         ))}
       </select>
     </div>
@@ -48,7 +52,9 @@ export function ProjectMonitorPage() {
   const { project } = useParams({ from });
   const { status, repository, arch, package: pkg } = useSearch({ from });
   const navigate = useNavigate({ from });
-  const { targets, rows } = useResultsStream(project, undefined, "matrix");
+  const results = useResultsStream(project, undefined, "matrix");
+  if (!("rows" in results)) throw new Error("Expected a build result matrix");
+  const { targets, rows } = results;
   const id = useId();
 
   function filter(
@@ -108,6 +114,15 @@ export function ProjectMonitorPage() {
         (!status || visible.some(({ column }) => row.codes[column] === status)),
     );
   }, [rows, visible, pkg, status]);
+  const statusOptions = useMemo(() => {
+    const options = new Set<string>(buildCodes);
+    for (const row of rows) {
+      for (const code of row.codes) {
+        if (code !== null) options.add(code);
+      }
+    }
+    return [...options];
+  }, [rows]);
 
   return (
     <section>
@@ -141,7 +156,7 @@ export function ProjectMonitorPage() {
         <Filter
           label="Status"
           value={status}
-          options={buildCodes}
+          options={statusOptions}
           onChange={(v) => filter("status", v)}
         />
         <Filter

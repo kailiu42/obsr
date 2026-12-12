@@ -1,7 +1,7 @@
 import { Link } from "@tanstack/react-router";
-import type { Schema } from "../api/draft";
+import type { Schema } from "../api/client";
 import { BuildLogBadge, BuildStatusBadge } from "./BuildStatusBadge";
-import { buildCodes, buildStatuses } from "./status";
+import { buildCodes, getBuildStatus, isBuildCode } from "./status";
 import { useResultsStream } from "./useResultsStream";
 
 function TargetSummary({
@@ -9,23 +9,31 @@ function TargetSummary({
   target: { repository, arch, counts },
 }: {
   project: string;
-  target: Schema["Results"]["targets"][number];
+  target: Schema["TargetSummary"];
 }) {
-  const codes = buildCodes.filter((code) => counts?.[code]);
-  if (!codes.length) return <>No results</>;
-  return codes.map((code) => (
-    <Link
-      key={code}
-      className="build-result-link"
-      to="/project/monitor/$project"
-      params={{ project }}
-      search={{ repository, arch, status: code }}
-      aria-label={`${counts?.[code]} ${code}: ${repository} ${arch}`}
-      aria-description={buildStatuses[code].description}
-    >
-      <BuildStatusBadge code={code} count={counts?.[code]} />
-    </Link>
-  ));
+  const links = [];
+  const codes = [
+    ...buildCodes,
+    ...Object.keys(counts).filter((code) => !isBuildCode(code)),
+  ];
+  for (const code of codes) {
+    const count = counts[code];
+    if (!count) continue;
+    links.push(
+      <Link
+        key={code}
+        className="build-result-link"
+        to="/project/monitor/$project"
+        params={{ project }}
+        search={{ repository, arch, status: code }}
+        aria-label={`${count} ${code}: ${repository} ${arch}`}
+        aria-description={getBuildStatus(code).description}
+      >
+        <BuildStatusBadge code={code} count={count} />
+      </Link>,
+    );
+  }
+  return links.length ? links : <>No results</>;
 }
 
 export function BuildResultsBox({
@@ -35,7 +43,9 @@ export function BuildResultsBox({
   project: string;
   pkg?: string;
 }) {
-  const { targets, rows } = useResultsStream(project, pkg);
+  const results = useResultsStream(project, pkg);
+  const row = "rows" in results ? results.rows[0] : undefined;
+  const { targets } = results;
   return (
     <section className="build-results">
       <h2>Build Results</h2>
@@ -53,15 +63,15 @@ export function BuildResultsBox({
                 <span className="repository-state">{target.state}</span>
               </dt>
               <dd>
-                {pkg ? (
+                {"counts" in target ? (
+                  <TargetSummary project={project} target={target} />
+                ) : (
                   <BuildLogBadge
                     project={project}
-                    row={rows[0]}
+                    row={row}
                     target={target}
                     column={column}
                   />
-                ) : (
-                  <TargetSummary project={project} target={target} />
                 )}
               </dd>
             </div>

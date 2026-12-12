@@ -8,7 +8,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "gen:api": "openapi-typescript openapi/ui-api-v1.json -o src/api/schema.gen.ts && openapi-typescript openapi/ui-api-v1.p1-draft.json -o src/api/draft.gen.ts",
+    "gen:api": "openapi-typescript openapi/ui-api-v1.json -o src/api/schema.gen.ts",
     "dev": "pnpm gen:api && vite",
     "lint": "pnpm gen:api && eslint . --max-warnings 0 && prettier --check .",
     "typecheck": "pnpm gen:api && tsc -b",

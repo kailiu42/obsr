@@ -1,5 +1,5 @@
 import { queryOptions } from "@tanstack/react-query";
-import { draftApi, unwrap, type Schema } from "../draft";
+import { api, unwrap, type Schema } from "../client";
 import { keys } from "../keys";
 
 export type LogTarget = {
@@ -22,10 +22,8 @@ export async function readLog(
   path: LogTarget,
   query: { tail_bytes: number } | { offset: number },
   signal: AbortSignal,
-): Promise<Schema["Log"]> {
-  return unwrap(
-    await draftApi.GET(logPath, { params: { path, query }, signal }),
-  );
+): Promise<Schema["BuildLog"]> {
+  return unwrap(await api.GET(logPath, { params: { path, query }, signal }));
 }
 
 export function logOptions(target: LogTarget) {

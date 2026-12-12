@@ -2,22 +2,22 @@ import { http, HttpResponse } from "msw";
 import { expect, test } from "vitest";
 import { files } from "../../test/fixtures/p1";
 import { server } from "../../test/server";
-import { queryClient } from "../client";
-import type { Schema } from "../draft";
+import { queryClient, type Schema } from "../client";
 import { filesOptions } from "./packages";
 import { projectsOptions } from "./projects";
 
-test("historical files never replace the package's latest source in the cache", async () => {
+test("historical files never replace the package's latest committed source in the cache", async () => {
   server.use(
     http.get(
       "/ui-api/v1/projects/Factory/packages/hello/files",
       ({ request }) => {
         const rev = new URL(request.url).searchParams.get("rev");
-        return HttpResponse.json(
-          rev === "1"
-            ? ({ ...files, rev, files: [] } satisfies Schema["Files"])
-            : files,
-        );
+        if (rev === "latest") return HttpResponse.json(files);
+        return HttpResponse.json({
+          ...files,
+          rev: rev ?? "upload",
+          files: [],
+        } satisfies Schema["SourceFiles"]);
       },
     ),
   );
@@ -38,12 +38,12 @@ test("a project cursor is opaque and scoped to the current query and visibility"
       const params = new URL(request.url).searchParams;
       const q = params.get("q");
       const all = params.get("all") === "true";
-      const next = params.get("cursor") === "home:alice+/=";
-      const name = next ? "home:bob" : "home:alice";
+      const next = params.get("cursor") === "home:alice+tools";
+      const name = next ? "home:bob" : "home:alice+tools";
       return HttpResponse.json({
         items: all && q === "home:" ? [{ name, title: "" }] : [],
-        next_cursor: !next && all ? "home:alice+/=" : null,
-      } satisfies Schema["ProjectList"]);
+        next_cursor: all && q === "home:" && !next ? name : null,
+      } satisfies Schema["ProjectPage"]);
     }),
   );
   const limited = await queryClient.ensureInfiniteQueryData(
@@ -56,7 +56,7 @@ test("a project cursor is opaque and scoped to the current query and visibility"
   });
   expect(
     all.pages.flatMap((page) => page.items.map((item) => item.name)),
-  ).toEqual(["home:alice", "home:bob"]);
+  ).toEqual(["home:alice+tools", "home:bob"]);
   const other = await queryClient.ensureInfiniteQueryData(
     projectsOptions("base", true),
   );

@@ -1,6 +1,6 @@
-import type { Schema } from "../api/draft";
+import type { Schema } from "../api/client";
 
-type BuildCode = Schema["BuildCode"];
+type BuildCode = Schema["PackageCode"];
 type Tone =
   | "success"
   | "danger"
@@ -9,7 +9,14 @@ type Tone =
   | "building"
   | "warning"
   | "muted"
-  | "unknown";
+  | "unknown"
+  | "neutral";
+
+type BuildStatus = { tone: Tone; description: string };
+const unrecognized: BuildStatus = {
+  tone: "neutral",
+  description: "Unrecognized build status.",
+};
 
 // Keep OBS build-result order for both the summary and the monitor filter.
 export const buildStatuses = {
@@ -81,6 +88,14 @@ export const buildStatuses = {
     tone: "unknown",
     description: "The scheduler has not evaluated this package yet.",
   },
-} satisfies Record<BuildCode, { tone: Tone; description: string }>;
+} satisfies Record<BuildCode, BuildStatus>;
 
 export const buildCodes = Object.keys(buildStatuses) as BuildCode[];
+
+export function isBuildCode(code: string): code is BuildCode {
+  return Object.hasOwn(buildStatuses, code);
+}
+
+export function getBuildStatus(code: string): BuildStatus {
+  return isBuildCode(code) ? buildStatuses[code] : unrecognized;
+}

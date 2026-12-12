@@ -1,6 +1,6 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import type { Schema } from "../api/draft";
+import type { Schema } from "../api/client";
 import { logUrl, type LogTarget } from "../api/queries/logs";
 import { logLine } from "./logBuffer";
 import { useLiveLog } from "./useLiveLog";
@@ -12,10 +12,11 @@ export function LogViewer({
   snapshot,
 }: {
   target: LogTarget;
-  snapshot: Schema["Log"];
+  snapshot: Schema["BuildLog"];
 }) {
   const { buffer, job, mode, error } = useLiveLog(target, snapshot);
-  const live = mode === "live" || mode === "polling";
+  const updating =
+    mode === "live" || mode === "polling" || mode === "catching-up";
   const [following, setFollowing] = useState(true);
   const viewport = useRef<HTMLDivElement>(null);
   const { firstLine } = buffer;
@@ -50,7 +51,9 @@ export function LogViewer({
       ? mode === "archived"
         ? "Build finished"
         : "Building"
-      : `Build ${job.code}`;
+      : job.code
+        ? `Build ${job.code}`
+        : "Build status unavailable";
 
   return (
     <div className="live-build-log">
@@ -69,7 +72,7 @@ export function LogViewer({
       </div>
       {mode !== "none" && (
         <div className="page-actions log-actions">
-          {live && (
+          {updating && (
             <button
               type="button"
               className="btn btn-sm btn-secondary"
@@ -92,11 +95,16 @@ export function LogViewer({
       {buffer.truncated && (
         <p>Earlier output is hidden. Download the full log to see it.</p>
       )}
-      <div className="log-status" role="status" data-code={job.code}>
+      <div
+        className="log-status"
+        role="status"
+        data-code={job.code ?? undefined}
+      >
         <strong>{status}</strong>
         {job.details && <span>{job.details}</span>}
-        {live && !following && <span>Following paused</span>}
+        {updating && !following && <span>Following paused</span>}
         {mode === "polling" && <span>Polling every 2 seconds</span>}
+        {mode === "catching-up" && <span>Reading archived output</span>}
         {error && <span>{error}</span>}
       </div>
       {mode === "none" ? (

@@ -1,6 +1,6 @@
 import type { components } from "./schema.gen";
 
-export type Problem = components["schemas"]["Problem"] & { detail?: string };
+export type Problem = components["schemas"]["Problem"];
 
 function isProblem(value: unknown): value is Problem {
   return (

@@ -1,5 +1,5 @@
 import { infiniteQueryOptions, queryOptions } from "@tanstack/react-query";
-import { draftApi, unwrap } from "../draft";
+import { api, unwrap } from "../client";
 import { keys } from "../keys";
 
 export function projectsOptions(q = "", all = false) {
@@ -8,7 +8,7 @@ export function projectsOptions(q = "", all = false) {
     initialPageParam: undefined as string | undefined,
     async queryFn({ pageParam: cursor, signal }) {
       return unwrap(
-        await draftApi.GET("/ui-api/v1/projects", {
+        await api.GET("/ui-api/v1/projects", {
           params: { query: { q, all, cursor, limit: 100 } },
           signal,
         }),
@@ -25,7 +25,7 @@ export function projectOptions(project: string) {
     queryKey: keys.project(project),
     async queryFn({ signal }) {
       return unwrap(
-        await draftApi.GET("/ui-api/v1/projects/{project}", {
+        await api.GET("/ui-api/v1/projects/{project}", {
           params: { path: { project } },
           signal,
         }),
@@ -41,7 +41,7 @@ export function packagesOptions(project: string) {
     queryKey: keys.packages(project),
     async queryFn({ signal }) {
       return unwrap(
-        await draftApi.GET("/ui-api/v1/projects/{project}/packages", {
+        await api.GET("/ui-api/v1/projects/{project}/packages", {
           params: { path: { project } },
           signal,
         }),

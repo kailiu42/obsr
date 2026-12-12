@@ -1,12 +1,12 @@
 import { useSuspenseQuery } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
-import type { Schema } from "../../api/draft";
+import type { Schema } from "../../api/client";
 import { packagesOptions, projectOptions } from "../../api/queries/projects";
 import { BuildResultsBox } from "../../build/BuildResultsBox";
 import { VirtualTable } from "../../components/VirtualTable";
 
-type PackageItem = Schema["PackageList"]["items"][number];
+type PackageItem = Schema["SourceSummary"];
 
 function Packages({ project }: { project: string }) {
   const {

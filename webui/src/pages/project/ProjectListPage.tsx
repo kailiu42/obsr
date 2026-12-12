@@ -1,12 +1,12 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
-import type { Schema } from "../../api/draft";
+import type { Schema } from "../../api/client";
 import { projectsOptions } from "../../api/queries/projects";
 import { VirtualTable } from "../../components/VirtualTable";
 import { PageHeading } from "../PageHeading";
 
-type ProjectItem = Schema["ProjectList"]["items"][number];
+type ProjectItem = Schema["SourceSummary"];
 
 const columns = [
   {

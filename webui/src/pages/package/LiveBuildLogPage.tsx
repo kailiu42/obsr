@@ -7,14 +7,16 @@ export function LiveBuildLogPage() {
   const target = useParams({
     from: "/package/live_build_log/$project/$package/$repository/$arch",
   });
-  const { data, dataUpdatedAt } = useSuspenseQuery(logOptions(target));
+  const { data: snapshot, dataUpdatedAt } = useSuspenseQuery(
+    logOptions(target),
+  );
   return (
     <>
       <h2>Build Log</h2>
       <LogViewer
         key={`${logUrl(target)}:${dataUpdatedAt}`}
         target={target}
-        snapshot={data}
+        snapshot={snapshot}
       />
     </>
   );
