@@ -59,6 +59,9 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
+      - name: Install libsolv build dependencies
+        if: needs.plan.outputs.kani_nightly != '[]'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
       - uses: ./.github/actions/setup-kani
       - name: Check Kani installation
         run: cargo kani --version
