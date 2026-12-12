@@ -48,6 +48,45 @@ selector.field = "/noarch/requests/0"
 selector.perl_packages = ["keep"]
 selector.rust_error = "rich dependency normalization limit exceeded for ((a0 or b0 or c0) and (a1 or b1 or c1) and (a2 or b2 or c2) and (a3 or b3 or c3) and (a4 or b4 or c4) and (a5 or b5 or c5) and (a6 or b6 or c6) and (a7 or b7 or c7) and (a8 or b8 or c8) and (a9 or b9 or c9))"
 
+[[difference]]
+id = "spec-macro-expansion-budget"
+kind = "spec"
+reason = "Rust rejects a single expansion exceeding its byte budget rather than returning a partial recipe."
+upstream = "Build/Rpm.pm: luamacro rep applies Perl repetition without an expanded-size bound"
+selector.case = "macro-expansion"
+selector.field = ""
+selector.perl_spec_json = '{"noarch":{"default":{"result":{"name":[98,117,100,103,101,116],"subpacks":[[98,117,100,103,101,116]],"deps":[]},"warnings":[]}}}'
+selector.rust_spec_json = '{"error":"spec parsing resource limit exceeded"}'
+
+[[difference]]
+id = "spec-document-work-budget"
+kind = "spec"
+reason = "Rust bounds aggregate expansion work even when each line is individually within budget."
+upstream = "Build/Rpm.pm: parse invokes expandmacros with no document-wide work counter"
+selector.case = "document-work"
+selector.field = ""
+selector.perl_spec_json = '{"noarch":{"default":{"result":{"name":[98,117,100,103,101,116],"subpacks":[[98,117,100,103,101,116]],"deps":[]},"warnings":[]}}}'
+selector.rust_spec_json = '{"error":"spec parsing resource limit exceeded"}'
+
+[[difference]]
+id = "spec-nested-include-budget"
+kind = "spec"
+reason = "Rust limits the actual include chain to ten levels; the eleventh summary is never read."
+upstream = "Build/Rpm.pm: parse resets includenum when the pending line queue drains"
+selector.case = "nested-include"
+selector.field = "/noarch/default/result/summary"
+selector.perl_spec_json = "[100,101,101,112]"
+selector.rust_spec_json = "[115,104,97,108,108,111,119]"
+
+[[difference]]
+id = "spec-nested-include-warning"
+kind = "spec"
+reason = "Rust reports the ignored eleventh include at the initiating spec line."
+upstream = "Build/Rpm.pm: parse resets includenum when the pending line queue drains"
+selector.case = "nested-include"
+selector.field = "/noarch/default/warnings/0"
+selector.rust_spec_json = "[119,97,114,110,105,110,103,58,32,115,112,101,99,32,102,105,108,101,32,112,97,114,115,101,114,32,108,105,110,101,32,51,58,32,37,105,110,99,108,117,100,101,32,115,116,97,116,109,101,110,116,32,108,101,118,101,108,32,116,111,111,32,104,105,103,104,44,32,105,103,110,111,114,101,100]"
+
 # Rules for generated inputs (`recipe-gen-diff`). An `intended` rule refers to
 # a difference above with a fixture; a `tracked` rule names the issue that
 # fixes a defect. A rule matches a differing field by JSON Pointer pattern

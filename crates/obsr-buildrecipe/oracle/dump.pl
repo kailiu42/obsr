@@ -1,15 +1,30 @@
 #!/usr/bin/perl
 use strict;
 use warnings;
+use B qw(SVf_IOK SVf_POK svref_2object);
 use Build;
 use Build::Rpm;
 use Build::Deb;
 use Build::Apk;
 use Encode qw(encode_utf8);
 use JSON::PP;
-use MIME::Base64 qw(decode_base64);
+use MIME::Base64 qw(decode_base64 encode_base64);
+use POSIX qw(SIGALRM);
 
 my $json = JSON::PP->new->utf8->canonical;
+my %spec_profiles = (
+  default => [0, 0, 0],
+  backend => [1, 1, 0],
+  full => [1, 1, 1],
+  description => [0, 0, 1],
+  conflicts => [0, 1, 0],
+  'unfiltered-prereqs' => [1, 0, 0],
+);
+my $spec_case_seconds = 5;
+my $spec_cache_configs = 16;
+my $spec_max_include_bytes = 100_000;
+my %spec_configs;
+my %registered_configs;
 
 sub bytes {
   return [unpack('C*', $_[0])];
@@ -42,6 +57,231 @@ sub read_config {
     $conf = Build::read_config(encode_utf8($arch), \@lines);
   }
   return ($conf, \@warnings);
+}
+
+sub spec_error {
+  my ($error) = @_;
+  chomp $error;
+  return $error;
+}
+
+sub json_text {
+  return defined($_[0]) && !ref($_[0]) && (svref_2object(\$_[0])->FLAGS & SVf_POK);
+}
+
+sub spec_bytes {
+  my ($encoded) = @_;
+  die "invalid spec case request\n" unless json_text($encoded) && utf8::downgrade($encoded, 1);
+  my $decoded = decode_base64($encoded);
+  die "invalid spec case request\n" unless encode_base64($decoded, '') eq $encoded;
+  return $decoded;
+}
+
+sub package_filename {
+  my ($name) = @_;
+  return $name !~ m{[/\x00]} && $name ne '' && $name ne '.' && $name ne '..';
+}
+
+sub new_spec_config {
+  my ($configs) = @_;
+  die "invalid spec case request\n" unless ref($configs) eq 'ARRAY';
+  my @layers = map { spec_bytes($_) } @$configs;
+  return {input => Build::combine_configs(@layers), arches => {}};
+}
+
+sub register_spec_config {
+  my ($case) = @_;
+  my $name = $case->{config_set};
+  die "invalid spec config set declaration\n" unless keys(%$case) == 2 && json_text($name) &&
+     keys(%registered_configs) < $spec_cache_configs && !exists($registered_configs{$name});
+  $registered_configs{$name} = new_spec_config($case->{configs});
+}
+
+sub prepare_spec {
+  my ($case) = @_;
+  die "invalid spec case request\n" unless ref($case->{arches}) eq 'ARRAY' &&
+    @{$case->{arches}};
+  my %arches;
+  for my $arch (@{$case->{arches}}) {
+    die "invalid spec case request\n" unless json_text($arch);
+    die "duplicate arch $arch\n" if $arches{$arch}++;
+  }
+  my $profiles = $case->{profiles} // ['default'];
+  die "invalid spec case request\n" unless ref($profiles) eq 'ARRAY' && @$profiles;
+  my %profiles;
+  for my $profile (@$profiles) {
+    die "invalid spec case request\n" unless json_text($profile) && exists($spec_profiles{$profile});
+    die "duplicate profile $profile\n" if $profiles{$profile}++;
+  }
+  my $input = spec_bytes($case->{input});
+  my $includes = $case->{includes} // {};
+  die "invalid spec case request\n" unless ref($includes) eq 'HASH';
+  my %includes;
+  for my $name (keys %$includes) {
+    die "invalid spec case request\n" unless package_filename($name);
+    $includes{encode_utf8($name)} = spec_bytes($includes->{$name});
+  }
+  my $sizes;
+  if (defined(my $manifest = $case->{include_sizes})) {
+    die "invalid spec case request\n" unless ref($manifest) eq 'HASH';
+    $sizes = {};
+    for my $name (keys %$manifest) {
+      my $size = $manifest->{$name};
+      die "invalid spec case request\n" unless package_filename($name) &&
+        defined($size) && !ref($size) && (svref_2object(\$size)->FLAGS & SVf_IOK) && $size >= 0;
+      $sizes->{encode_utf8($name)} = $size;
+    }
+  }
+  my %metadata;
+  for my $key (qw(recipe_name obspackage buildflavor)) {
+    next unless defined $case->{$key};
+    die "invalid spec case request\n" unless json_text($case->{$key});
+    $metadata{$key} = encode_utf8($case->{$key});
+  }
+
+  # Compile identical project config inputs once in the parent, even when they
+  # are used for several profiles. Spec parsing never mutates the parent's copy.
+  local $SIG{ALRM} = sub { die "spec case timed out\n" };
+  alarm($spec_case_seconds);
+  my $configs = eval {
+    my $cached;
+    if (defined(my $set = $case->{config_set})) {
+      die "invalid spec case request\n" if !json_text($set) || defined($case->{configs}) ||
+        !exists($registered_configs{$set});
+      $cached = $registered_configs{$set};
+    } else {
+      die "invalid spec case request\n" unless ref($case->{configs}) eq 'ARRAY';
+      my $key = $json->encode($case->{configs});
+      if (!exists $spec_configs{$key}) {
+        %spec_configs = () if keys(%spec_configs) >= $spec_cache_configs;
+        $spec_configs{$key} = new_spec_config($case->{configs});
+      }
+      $cached = $spec_configs{$key};
+    }
+    for my $arch (@{$case->{arches}}) {
+      next if exists $cached->{arches}{$arch};
+      ($cached->{arches}{$arch}) = read_config($arch, $cached->{input});
+    }
+    $cached->{arches};
+  };
+  my $error = $@;
+  alarm(0);
+  die $error unless $configs;
+  return ({
+    arches => $case->{arches}, profiles => $profiles,
+    input => $input, includes => \%includes, include_sizes => $sizes, %metadata,
+  }, $configs);
+}
+
+sub canonical_spec_value {
+  my ($value) = @_;
+  return undef unless defined($value);
+  return [map { canonical_spec_value($_) } @$value] if ref($value) eq 'ARRAY';
+  return {map { $_ => canonical_spec_value($value->{$_}) } keys %$value} if ref($value) eq 'HASH';
+  die "unexpected spec value type: " . ref($value) . "\n" if ref($value);
+  return bytes($value);
+}
+
+sub canonical_spec {
+  my ($spec) = @_;
+  my %result;
+  # Preserve every upstream key so new data cannot disappear from comparisons.
+  for my $field (keys %$spec) {
+    my $value = $spec->{$field};
+    if ($field =~ /\A(?:configdependent|multiversion|nativebuild|nouseforbuild)\z/) {
+      $result{$field} = 1 if $value;
+    } elsif ($field eq 'remoteassets') {
+      $result{$field} = [map {
+        my $asset = $_;
+        +{map { $_ => canonical_spec_value($asset->{$_}) }
+          grep { defined($asset->{$_}) || !/\A(?:url|digest|file|finalfile)\z/ } keys %$asset}
+      } @$value];
+    } else {
+      $result{$field} = canonical_spec_value($value);
+    }
+  }
+  return \%result;
+}
+
+sub package_include_callback {
+  my ($includes, $sizes) = @_;
+  my $manifest = $sizes // $includes;
+  my %aliases;
+  if (exists $manifest->{_service}) {
+    for my $name (sort keys %$manifest) {
+      $aliases{$1} = $name if $name =~ /\A_service:.*:([^:]*)\z/s;
+    }
+  }
+  return sub {
+    my ($name) = @_;
+    return undef unless defined $name;
+    $name =~ s{.*/}{}s;
+    if ($name ne '_service') {
+      if (exists $aliases{$name}) {
+        $name = $aliases{$name};
+      } elsif (%aliases && $name =~ /\A_service:.*:/s) {
+        return undef;
+      }
+    }
+    return undef if $name eq '' || $name eq '0';
+    return undef if $sizes && (!exists($sizes->{$name}) || $sizes->{$name} > $spec_max_include_bytes);
+    my $data = $includes->{$name};
+    return defined($data) && length($data) <= $spec_max_include_bytes ? $data : undef;
+  };
+}
+
+sub dump_spec {
+  my ($case, $configs) = @_;
+  my %result;
+  # Resolve against the package manifest, never against the host filesystem.
+  local $Build::Rpm::includecallback =
+    package_include_callback($case->{includes}, $case->{include_sizes});
+  for my $arch (@{$case->{arches}}) {
+    my $conf = $configs->{$arch};
+    local $conf->{obspackage} = $case->{obspackage};
+    local $conf->{buildflavor} = $case->{buildflavor};
+    local $conf->{warnings} = 1;
+    for my $profile (@{$case->{profiles}}) {
+      my $description;
+      (local $Build::Rpm::unfilteredprereqs, local $Build::Rpm::conflictdeps, $description) =
+        @{$spec_profiles{$profile}};
+      my @warnings;
+      local $SIG{__WARN__} = sub {
+        my ($warning) = @_;
+        if ($warning =~ /\A(warning: .*)\n\z/s) {
+          push @warnings, bytes($1);
+        } else {
+          print STDERR $warning;
+        }
+      };
+      open my $spec, '<', \$case->{input} or die "open in-memory spec: $!\n";
+      my $parsed = Build::Rpm::parse($conf, $spec,
+        recipename => $case->{recipe_name}, withdescription => $description);
+      $result{$arch}{$profile} = {result => canonical_spec($parsed), warnings => \@warnings};
+    }
+  }
+  return \%result;
+}
+
+sub fork_spec {
+  my ($case, $configs) = @_;
+  my $pid = open(my $child, '-|');
+  die "fork spec case: $!\n" unless defined $pid;
+  if ($pid == 0) {
+    # Default signal handling interrupts a hung regex or an include loop even
+    # when Perl would not deliver a deferred exception to an alarm handler.
+    local $SIG{ALRM} = 'DEFAULT';
+    alarm($spec_case_seconds);
+    my $result = eval { dump_spec($case, $configs) };
+    print $json->encode($result ? {result => $result} : {error => spec_error($@)});
+    exit;
+  }
+  my $output = do { local $/; <$child> };
+  if (!close $child) {
+    return {error => 'spec case timed out'} if ($? & 127) == SIGALRM;
+    return {error => 'spec case subprocess failed'};
+  }
+  return $json->decode($output);
 }
 
 sub canonical_config {
@@ -194,7 +434,8 @@ sub evaluate {
   return \%result;
 }
 
-if (($ARGV[0] // '') eq '--batch') {
+my $kind = $ARGV[0] // '';
+if ($kind eq '--batch') {
   # One request per line; each answer is one line on a private copy of
   # STDOUT, so upstream prints cannot corrupt the protocol stream.
   open(my $protocol, '>&', \*STDOUT) or die "dup stdout: $!";
@@ -224,6 +465,33 @@ if (($ARGV[0] // '') eq '--batch') {
   exit 0;
 }
 
-my ($kind) = @ARGV;
+if ($kind eq '--spec-batch') {
+  $| = 1;
+  while (defined(my $line = <STDIN>)) {
+    my $case = eval { $json->decode($line) };
+    if (ref($case) eq 'HASH' && !exists($case->{id}) && exists($case->{config_set})) {
+      register_spec_config($case);
+      next;
+    }
+    my $id = ref($case) eq 'HASH' ? $case->{id} : undef;
+    $id = undef unless json_text($id);
+    my $response = eval {
+      die "invalid spec case request\n" unless defined $id;
+      my ($prepared, $configs) = prepare_spec($case);
+      fork_spec($prepared, $configs);
+    };
+    $response = {error => spec_error($@)} unless $response;
+    print $json->encode({id => $id, %$response}), "\n";
+  }
+  exit;
+}
+
 my $case = $json->decode(do { local $/; <STDIN> });
+if ($kind eq 'spec') {
+  my ($prepared, $configs) = prepare_spec($case);
+  my $response = fork_spec($prepared, $configs);
+  die "$response->{error}\n" if exists $response->{error};
+  print $json->encode($response->{result}), "\n";
+  exit;
+}
 print $json->encode(evaluate($kind, $case)), "\n";

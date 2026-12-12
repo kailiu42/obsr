@@ -2,18 +2,23 @@
 //! `recipe-gen-diff`.
 #![allow(dead_code, reason = "each target uses a different subset")]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Component, Path};
+use std::io::{BufRead, Write};
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bstr::BString;
 use obsr_buildrecipe::deps::{RichDep, parse_rich_dep, testcase_format};
 use obsr_buildrecipe::expand::{BuildExpander, ExpandRequest, IntrepoOptions, MemRepo};
 use obsr_buildrecipe::macros::{ExpansionBudget, MacroError, MacroTable};
-use obsr_buildrecipe::prjconf::{combine_configs, read_config};
+use obsr_buildrecipe::prjconf::{BuildConfig, combine_configs, read_config};
+use obsr_buildrecipe::recipe::{PackageIncludes, RecipeContext, RecipeInfo};
+use obsr_buildrecipe::spec::{SpecError, SpecOptions, SpecParser, SpecUsage};
 use obsr_buildrecipe::version::{self, VersionMode};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 #[derive(
     Clone,
@@ -35,10 +40,12 @@ pub(crate) enum Kind {
     Expand,
     Version,
     Rich,
+    Spec,
 }
 
 impl Kind {
-    pub(crate) const ALL: [Self; 5] = [
+    /// The kinds supported by the generic oracle batch protocol.
+    pub(crate) const BATCH: [Self; 5] = [
         Self::Prjconf,
         Self::Macros,
         Self::Expand,
@@ -54,21 +61,23 @@ impl Kind {
             Self::Expand => "expand",
             Self::Version => "version",
             Self::Rich => "rich",
+            Self::Spec => "spec",
         }
     }
 
-    /// The case-relative file holding the main input.
+    /// The default case-relative file holding the main input.
     pub(crate) fn input_name(self) -> &'static str {
         match self {
             Self::Prjconf => "input.conf",
             Self::Macros => "input.macros",
             Self::Expand => "input.repo",
             Self::Version | Self::Rich => "input.txt",
+            Self::Spec => "input.spec",
         }
     }
 }
 
-/// The `case.toml` manifest; see `oracle/CANONICAL.md`.
+/// A generic batch case manifest; see `oracle/CANONICAL.md`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Case {
@@ -91,17 +100,12 @@ pub(crate) struct LoadedCase {
     pub(crate) layers: Vec<Vec<u8>>,
 }
 
-/// Reads `case.toml` and the files it names from a case directory.
+/// Reads a generic batch case and the files its manifest names.
 pub(crate) fn load(kind: Kind, path: &Path) -> Result<LoadedCase> {
-    let manifest = path.join("case.toml");
-    let text = fs::read_to_string(&manifest).with_context(|| manifest.display().to_string())?;
-    let case: Case = toml::from_str(&text).with_context(|| manifest.display().to_string())?;
+    ensure!(kind != Kind::Spec, "spec uses a separate case format");
+    let case: Case = read_manifest(path)?;
     let input = read(path, kind.input_name())?;
-    let layers = case
-        .configs
-        .iter()
-        .map(|layer| read(path, layer))
-        .collect::<Result<Vec<_>>>()?;
+    let layers = read_layers(path, &case.configs)?;
     Ok(LoadedCase {
         case,
         input,
@@ -110,12 +114,16 @@ pub(crate) fn load(kind: Kind, path: &Path) -> Result<LoadedCase> {
 }
 
 pub(crate) fn dump(kind: Kind, path: &Path) -> Result<Value> {
-    let loaded = load(kind, path)?;
-    evaluate(kind, &loaded.case, &loaded.input, &loaded.layers)
-        .with_context(|| path.display().to_string())
+    if kind == Kind::Spec {
+        dump_spec_manifest(path)
+    } else {
+        let loaded = load(kind, path)?;
+        evaluate(kind, &loaded.case, &loaded.input, &loaded.layers)
+    }
+    .with_context(|| path.display().to_string())
 }
 
-/// Computes the canonical output of one case without touching the file system.
+/// Computes the canonical output of a generic batch case without file I/O.
 pub(crate) fn evaluate(kind: Kind, case: &Case, input: &[u8], layers: &[Vec<u8>]) -> Result<Value> {
     ensure!(!case.arches.is_empty(), "no arches");
     let mut parts: Vec<_> = layers.iter().map(Vec::as_slice).collect();
@@ -217,6 +225,7 @@ pub(crate) fn evaluate(kind: Kind, case: &Case, input: &[u8], layers: &[Vec<u8>]
                 });
                 json!({"deps": deps.collect::<Vec<_>>()})
             }
+            Kind::Spec => anyhow::bail!("spec uses a separate case format"),
         };
         ensure!(
             arches.insert(arch.clone(), value).is_none(),
@@ -226,16 +235,431 @@ pub(crate) fn evaluate(kind: Kind, case: &Case, input: &[u8], layers: &[Vec<u8>]
     Ok(Value::Object(arches))
 }
 
+fn read_manifest<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
+    let manifest = path.join("case.toml");
+    let text = fs::read_to_string(&manifest).with_context(|| manifest.display().to_string())?;
+    toml::from_str(&text).with_context(|| manifest.display().to_string())
+}
+
+fn read_layers(path: &Path, configs: &[String]) -> Result<Vec<Vec<u8>>> {
+    configs.iter().map(|layer| read(path, layer)).collect()
+}
+
 fn read(case_path: &Path, name: &str) -> Result<Vec<u8>> {
-    let relative = Path::new(name);
+    ensure!(package_path(name), "invalid case-relative path {name:?}");
+    let root = case_path.canonicalize()?;
+    let path = root.join(name);
+    let path = path
+        .canonicalize()
+        .with_context(|| path.display().to_string())?;
     ensure!(
-        relative
-            .components()
-            .all(|part| matches!(part, Component::Normal(_))),
-        "invalid case-relative path {name:?}"
+        path.starts_with(root),
+        "path escapes case directory: {name:?}"
     );
-    let path = case_path.join(relative);
     fs::read(&path).with_context(|| path.display().to_string())
+}
+
+fn package_path(name: &str) -> bool {
+    !name.contains(['\\', '\0']) && name.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+fn package_filename(name: &str) -> bool {
+    !name.contains(['/', '\0']) && !matches!(name, "" | "." | "..")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpecManifest {
+    arches: Vec<String>,
+    #[serde(default)]
+    configs: Vec<String>,
+    input: Option<String>,
+    profiles: Option<Vec<SpecProfile>>,
+    #[serde(default)]
+    includes: BTreeMap<String, String>,
+    recipe_name: Option<String>,
+    obspackage: Option<String>,
+    buildflavor: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum SpecProfile {
+    Default,
+    Backend,
+    Full,
+    Description,
+    Conflicts,
+    UnfilteredPrereqs,
+}
+
+impl SpecProfile {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Backend => "backend",
+            Self::Full => "full",
+            Self::Description => "description",
+            Self::Conflicts => "conflicts",
+            Self::UnfilteredPrereqs => "unfiltered-prereqs",
+        }
+    }
+
+    fn options(self) -> SpecOptions {
+        let mut options = SpecOptions::obs_build();
+        options.unfiltered_prereqs =
+            matches!(self, Self::Backend | Self::Full | Self::UnfilteredPrereqs);
+        options.conflict_deps = matches!(self, Self::Backend | Self::Full | Self::Conflicts);
+        options.with_description = matches!(self, Self::Description | Self::Full);
+        options
+    }
+}
+
+struct SpecInput<'case> {
+    input: &'case [u8],
+    arches: &'case [String],
+    profiles: &'case [SpecProfile],
+    includes: &'case BTreeMap<String, BString>,
+    include_sizes: Option<&'case BTreeMap<String, u64>>,
+    recipe_name: Option<&'case str>,
+    obspackage: Option<&'case str>,
+    buildflavor: Option<&'case str>,
+}
+
+struct SpecConfigs {
+    input: BString,
+    arches: BTreeMap<String, BuildConfig>,
+}
+
+impl SpecConfigs {
+    fn new(layers: &[Vec<u8>]) -> Self {
+        let parts: Vec<_> = layers.iter().map(Vec::as_slice).collect();
+        Self {
+            input: combine_configs(&parts),
+            arches: BTreeMap::new(),
+        }
+    }
+
+    fn get(&mut self, arch: &str) -> &BuildConfig {
+        if !self.arches.contains_key(arch) {
+            let config = read_config(arch.as_bytes(), &self.input);
+            self.arches.insert(arch.to_owned(), config);
+        }
+        &self.arches[arch]
+    }
+}
+
+fn dump_spec_manifest(path: &Path) -> Result<Value> {
+    let case: SpecManifest = read_manifest(path)?;
+    let input = read(
+        path,
+        case.input.as_deref().unwrap_or(Kind::Spec.input_name()),
+    )?;
+    let layers = read_layers(path, &case.configs)?;
+    let mut includes = BTreeMap::new();
+    for (name, file) in case.includes {
+        ensure!(package_filename(&name), "invalid include filename {name:?}");
+        includes.insert(name, read(path, &file)?.into());
+    }
+    dump_spec(
+        SpecInput {
+            input: &input,
+            arches: &case.arches,
+            profiles: case.profiles.as_deref().unwrap_or(&[SpecProfile::Default]),
+            includes: &includes,
+            include_sizes: None,
+            recipe_name: case.recipe_name.as_deref(),
+            obspackage: case.obspackage.as_deref(),
+            buildflavor: case.buildflavor.as_deref(),
+        },
+        &mut SpecConfigs::new(&layers),
+        None,
+    )
+}
+
+fn dump_spec(
+    case: SpecInput<'_>,
+    configs: &mut SpecConfigs,
+    mut usage: Option<&mut SpecUsage>,
+) -> Result<Value> {
+    ensure!(
+        !case.arches.is_empty() && !case.profiles.is_empty(),
+        "invalid spec case request"
+    );
+    let mut profiles = BTreeSet::new();
+    for &profile in case.profiles {
+        let name = profile.name();
+        ensure!(profiles.insert(name), "duplicate profile {name}");
+    }
+    let mut arches = Map::new();
+    let load = |name: &[u8]| case.includes.get(std::str::from_utf8(name).ok()?).cloned();
+    let includes = match case.include_sizes {
+        Some(sizes) => PackageIncludes::new(
+            sizes.iter().map(|(name, &size)| (name.as_bytes(), size)),
+            load,
+        ),
+        None => PackageIncludes::new(
+            case.includes
+                .iter()
+                .map(|(name, content)| (name.as_bytes(), content.len() as u64)),
+            load,
+        ),
+    };
+    let context = RecipeContext {
+        recipe_name: case.recipe_name.map(str::as_bytes),
+        obs_package: case.obspackage.map(str::as_bytes),
+        build_flavor: case.buildflavor.map(str::as_bytes),
+        includes: Some(&includes),
+    };
+    for arch in case.arches {
+        ensure!(!arches.contains_key(arch), "duplicate arch {arch}");
+        let parser = SpecParser::new(configs.get(arch));
+        let mut results = Map::new();
+        for &profile in case.profiles {
+            let options = profile.options();
+            let spec = if let Some(usage) = usage.as_deref_mut() {
+                let (result, sample) = parser.parse_measured(case.input, &context, options);
+                usage.accumulate_max(sample);
+                result
+            } else {
+                parser.parse(case.input, &context, options)
+            }?;
+            results.insert(profile.name().to_owned(), canonical_spec(&spec));
+        }
+        arches.insert(arch.clone(), Value::Object(results));
+    }
+    Ok(Value::Object(arches))
+}
+
+fn canonical_spec(spec: &RecipeInfo) -> Value {
+    let mut result = Map::new();
+    for (key, value) in [
+        ("name", &spec.name),
+        ("epoch", &spec.epoch),
+        ("version", &spec.version),
+        ("release", &spec.release),
+        ("disttag", &spec.disttag),
+        ("url", &spec.url),
+        ("summary", &spec.summary),
+        ("description", &spec.description),
+        ("buildtarget", &spec.build_target),
+        ("bcntsynctag", &spec.bcnt_sync_tag),
+    ] {
+        if let Some(value) = value {
+            result.insert(key.to_owned(), json!(value.as_slice()));
+        }
+    }
+    for (key, values) in [
+        ("prereqs", &spec.prereqs),
+        ("onlynative", &spec.onlynative),
+        ("alsonative", &spec.alsonative),
+        ("buildconstraint", &spec.build_constraints),
+        ("moveassets", &spec.move_assets),
+        ("dirassets", &spec.dir_assets),
+    ] {
+        if !values.is_empty() {
+            result.insert(key.to_owned(), json!(bytes_list(values)));
+        }
+    }
+    for (key, values) in [("exclarch", &spec.exclarch), ("badarch", &spec.badarch)] {
+        if let Some(values) = values {
+            result.insert(key.to_owned(), json!(bytes_list(values)));
+        }
+    }
+    for (key, yes) in [
+        ("configdependent", spec.config_dependent),
+        ("multiversion", spec.multiversion),
+        ("nativebuild", spec.native_build),
+        ("nouseforbuild", spec.no_use_for_build),
+    ] {
+        if yes {
+            result.insert(key.to_owned(), json!(1));
+        }
+    }
+    result.insert("deps".to_owned(), json!(bytes_list(&spec.deps)));
+    result.insert("subpacks".to_owned(), json!(bytes_list(&spec.subpacks)));
+    for (key, value) in spec.sources.iter().chain(&spec.patches) {
+        // These maps only have parser-generated ASCII tag names.
+        let key =
+            std::str::from_utf8(key.as_slice()).expect("spec source and patch tags are ASCII");
+        result.insert(key.to_owned(), json!(value.as_slice()));
+    }
+    for (index, value) in &spec.urls {
+        result.insert(format!("url{index}"), json!(value.as_slice()));
+    }
+    for (index, icons) in &spec.icons {
+        let key = if *index == 0 {
+            "icon".to_owned()
+        } else {
+            format!("icon{index}")
+        };
+        result.insert(key, json!(bytes_list(icons)));
+    }
+    if !spec.remote_assets.is_empty() {
+        let assets: Vec<Map<String, Value>> = spec
+            .remote_assets
+            .iter()
+            .map(|asset| {
+                [
+                    ("url", &asset.url),
+                    ("digest", &asset.digest),
+                    ("file", &asset.file),
+                    ("finalfile", &asset.finalfile),
+                ]
+                .into_iter()
+                .filter_map(|(key, value)| {
+                    Some((key.to_owned(), json!(value.as_ref()?.as_slice())))
+                })
+                .collect()
+            })
+            .collect();
+        result.insert("remoteassets".to_owned(), json!(assets));
+    }
+    json!({"result": result, "warnings": bytes_list(&spec.diagnostics)})
+}
+
+const SPEC_CONFIG_CACHE_SIZE: usize = 16;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigSet {
+    config_set: String,
+    configs: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct WireSpecCase {
+    input: String,
+    arches: Vec<String>,
+    configs: Option<Vec<String>>,
+    config_set: Option<String>,
+    profiles: Option<Vec<SpecProfile>>,
+    includes: Option<BTreeMap<String, String>>,
+    include_sizes: Option<BTreeMap<String, u64>>,
+    recipe_name: Option<String>,
+    obspackage: Option<String>,
+    buildflavor: Option<String>,
+}
+
+#[derive(Default)]
+struct BatchConfigs {
+    registered: BTreeMap<String, SpecConfigs>,
+    inline: BTreeMap<Vec<String>, SpecConfigs>,
+}
+
+impl BatchConfigs {
+    fn register(&mut self, set: ConfigSet) -> Result<()> {
+        ensure!(
+            self.registered.len() < SPEC_CONFIG_CACHE_SIZE
+                && !self.registered.contains_key(&set.config_set),
+            "invalid spec config set declaration"
+        );
+        self.registered
+            .insert(set.config_set, decode_configs(&set.configs)?);
+        Ok(())
+    }
+
+    fn get(&mut self, configs: Option<Vec<String>>, set: Option<&str>) -> Result<&mut SpecConfigs> {
+        match (configs, set) {
+            (None, Some(set)) => self
+                .registered
+                .get_mut(set)
+                .context("invalid spec case request"),
+            (Some(configs), None) => {
+                if self.inline.len() >= SPEC_CONFIG_CACHE_SIZE
+                    && !self.inline.contains_key(&configs)
+                {
+                    self.inline.clear();
+                }
+                let entry = match self.inline.entry(configs) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let parsed = decode_configs(entry.key())?;
+                        entry.insert(parsed)
+                    }
+                };
+                Ok(entry)
+            }
+            _ => anyhow::bail!("invalid spec case request"),
+        }
+    }
+}
+
+fn decode_bytes(input: &str) -> Result<Vec<u8>> {
+    STANDARD
+        .decode(input)
+        .map_err(|_| anyhow::anyhow!("invalid spec case request"))
+}
+
+fn decode_configs(configs: &[String]) -> Result<SpecConfigs> {
+    let layers = configs
+        .iter()
+        .map(|layer| decode_bytes(layer))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(SpecConfigs::new(&layers))
+}
+
+fn dump_wire_spec(row: Value, configs: &mut BatchConfigs, usage: &mut SpecUsage) -> Result<Value> {
+    let case: WireSpecCase =
+        serde_json::from_value(row).map_err(|_| anyhow::anyhow!("invalid spec case request"))?;
+    let input = decode_bytes(&case.input)?;
+    let mut includes = BTreeMap::new();
+    for (name, content) in case.includes.unwrap_or_default() {
+        ensure!(package_filename(&name), "invalid spec case request");
+        includes.insert(name, decode_bytes(&content)?.into());
+    }
+    if let Some(sizes) = &case.include_sizes {
+        ensure!(
+            sizes.keys().all(|name| package_filename(name)),
+            "invalid spec case request"
+        );
+    }
+    dump_spec(
+        SpecInput {
+            input: &input,
+            arches: &case.arches,
+            profiles: case.profiles.as_deref().unwrap_or(&[SpecProfile::Default]),
+            includes: &includes,
+            include_sizes: case.include_sizes.as_ref(),
+            recipe_name: case.recipe_name.as_deref(),
+            obspackage: case.obspackage.as_deref(),
+            buildflavor: case.buildflavor.as_deref(),
+        },
+        configs.get(case.configs, case.config_set.as_deref())?,
+        Some(usage),
+    )
+}
+
+pub(crate) fn spec_batch(mut input: impl BufRead, mut output: impl Write) -> Result<()> {
+    let mut configs = BatchConfigs::default();
+    let mut line = Vec::new();
+    while input.read_until(b'\n', &mut line)? != 0 {
+        let row: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
+        if row.get("id").is_none() && row.get("config_set").is_some() {
+            configs.register(
+                serde_json::from_value(row).context("invalid spec config set declaration")?,
+            )?;
+        } else {
+            let id = row.get("id").and_then(Value::as_str).map(str::to_owned);
+            let mut usage = SpecUsage::default();
+            let result = match &id {
+                Some(_) => dump_wire_spec(row, &mut configs, &mut usage),
+                None => Err(anyhow::anyhow!("invalid spec case request")),
+            };
+            let response = match result {
+                Ok(result) => json!({"id": id, "result": result, "usage": usage}),
+                Err(error) if error.is::<SpecError>() => {
+                    json!({"id": id, "error": error.to_string(), "usage": usage})
+                }
+                Err(error) => json!({"id": id, "error": error.to_string()}),
+            };
+            serde_json::to_writer(&mut output, &response)?;
+            output.write_all(b"\n")?;
+            output.flush()?;
+        }
+        line.clear();
+    }
+    Ok(())
 }
 
 fn bytes_list(bytes: &[BString]) -> Vec<&[u8]> {

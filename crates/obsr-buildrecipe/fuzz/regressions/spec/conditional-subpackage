@@ -1,0 +1,18 @@
+Name: fuzz
+Version: 1
+Release: 1
+Summary: Conditional package
+License: MIT
+%ifarch x86_64
+BuildRequires: (a if b else c)
+%else
+BuildRequires: other
+%endif
+Requires(pre,post): rpm
+%description
+Main package.
+%package -n fuzz-tools
+Summary: Tools
+Requires: %{name} = %{version}
+%description -n fuzz-tools
+Tools package.

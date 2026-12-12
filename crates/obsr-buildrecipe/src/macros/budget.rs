@@ -57,6 +57,15 @@ impl ExpansionBudget {
         self.lua_work -= limits.lua_work - remaining.lua_work;
     }
 
+    pub(crate) fn usage_since(&self, input_len: usize) -> (usize, usize, usize) {
+        let initial = Self::for_document(input_len);
+        (
+            initial.steps - self.steps,
+            initial.bytes - self.bytes,
+            initial.lua_work - self.lua_work,
+        )
+    }
+
     pub(crate) fn charge_bytes(&mut self, bytes: usize) -> Result<(), MacroError> {
         charge_materialized_bytes(&mut self.bytes, bytes)
     }

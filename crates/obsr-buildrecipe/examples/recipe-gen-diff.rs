@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use clap::Parser;
 
 use common::Kind;
@@ -70,6 +70,11 @@ fn parse_replay(text: &str) -> Result<(Kind, u64)> {
         .split_once(':')
         .ok_or_else(|| anyhow!("expected KIND:INDEX"))?;
     let kind = <Kind as clap::ValueEnum>::from_str(kind, false).map_err(|error| anyhow!(error))?;
+    ensure!(
+        generate::KINDS.contains(&kind),
+        "no generator for {} cases",
+        kind.name()
+    );
     Ok((kind, index.parse()?))
 }
 

@@ -28,6 +28,12 @@ const MAX_DEPTH: usize = 48;
 const MAX_BYTES: usize = expr::MAX_BYTES;
 const MAX_ARGUMENTS: usize = 4096;
 
+pub(crate) struct ExpansionResult {
+    pub(crate) output: BString,
+    pub(crate) diagnostic: Option<MacroError>,
+    pub(crate) exhausted: bool,
+}
+
 /// A caller-supplied source of spec includes and raw RPM macro files.
 ///
 /// No filesystem access is performed by this crate.
@@ -78,8 +84,8 @@ impl MacroTable {
         input: &[u8],
         budget: &mut ExpansionBudget,
     ) -> Result<BString, MacroError> {
-        let (output, error) = self.expand_recovering(input, None, budget);
-        error.map_or(Ok(output), Err)
+        let result = self.expand_recovering(input, None, budget);
+        result.diagnostic.map_or(Ok(result.output), Err)
     }
 
     pub(crate) fn expand_recovering(
@@ -87,29 +93,30 @@ impl MacroTable {
         input: &[u8],
         resolver: Option<&dyn IncludeResolver>,
         budget: &mut ExpansionBudget,
-    ) -> (BString, Option<MacroError>) {
+    ) -> ExpansionResult {
         let limits = budget.line_limits();
+        let mut work = ExpansionBudget { ..limits };
         let mut expander = Expansion {
             table: self,
             resolver,
             scopes: Vec::new(),
             diagnostic: None,
-            steps: limits.steps,
-            bytes: limits.bytes,
-            lua_work: limits.lua_work,
+            work: &mut work,
         };
         let result = expander.fragment(input, Settings::default());
-        budget.settle(
-            &limits,
-            &ExpansionBudget {
-                steps: expander.steps,
-                bytes: expander.bytes,
-                lua_work: expander.lua_work,
-            },
-        );
+        let diagnostic = expander.diagnostic;
+        budget.settle(&limits, &work);
         match result {
-            Ok(result) => (result, expander.diagnostic),
-            Err(error) => (BString::from(b"MACRO"), expander.diagnostic.or(Some(error))),
+            Ok(output) => ExpansionResult {
+                output,
+                diagnostic,
+                exhausted: false,
+            },
+            Err(error) => ExpansionResult {
+                output: BString::from(b"MACRO"),
+                exhausted: error == MacroError::ResourceLimit,
+                diagnostic: diagnostic.or(Some(error)),
+            },
         }
     }
 }
@@ -121,14 +128,12 @@ struct Settings {
     quote: bool,
 }
 
-struct Expansion<'a> {
+struct Expansion<'a, 'work> {
     table: &'a mut MacroTable,
     resolver: Option<&'a dyn IncludeResolver>,
     scopes: Vec<Scope>,
     diagnostic: Option<MacroError>,
-    steps: usize,
-    bytes: usize,
-    lua_work: usize,
+    work: &'work mut ExpansionBudget,
 }
 
 enum Input<'a> {
@@ -186,7 +191,7 @@ enum Test {
     Absent,
 }
 
-impl Expansion<'_> {
+impl Expansion<'_, '_> {
     fn fragment(&mut self, input: &[u8], settings: Settings) -> Result<BString, MacroError> {
         let depth = self.scopes.len();
         let result = self.fragment_inner(input, settings);
@@ -230,7 +235,11 @@ impl Expansion<'_> {
                 continue;
             };
 
-            self.steps = self.steps.checked_sub(1).ok_or(MacroError::ResourceLimit)?;
+            self.work.steps = self
+                .work
+                .steps
+                .checked_sub(1)
+                .ok_or(MacroError::ResourceLimit)?;
             self.charge(length)?;
             if settings.local_steps >= LOCAL_STEPS {
                 self.warn(MacroError::StepLimit);
@@ -416,7 +425,8 @@ impl Expansion<'_> {
     }
 
     fn charge(&mut self, bytes: usize) -> Result<(), MacroError> {
-        self.bytes = self
+        self.work.bytes = self
+            .work
             .bytes
             .checked_sub(bytes)
             .ok_or(MacroError::ResourceLimit)?;
@@ -424,7 +434,7 @@ impl Expansion<'_> {
     }
 
     fn charge_materialized_bytes(&mut self, bytes: usize) -> Result<(), MacroError> {
-        budget::charge_materialized_bytes(&mut self.bytes, bytes)
+        self.work.charge_bytes(bytes)
     }
 
     fn append(&mut self, output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), MacroError> {
@@ -437,12 +447,12 @@ impl Expansion<'_> {
     }
 }
 
-struct ExpressionContext<'expansion, 'table> {
-    expansion: &'expansion mut Expansion<'table>,
+struct ExpressionContext<'expansion, 'table, 'work> {
+    expansion: &'expansion mut Expansion<'table, 'work>,
     settings: Option<Settings>,
 }
 
-impl expr::Context for ExpressionContext<'_, '_> {
+impl expr::Context for ExpressionContext<'_, '_, '_> {
     fn interpolate(&mut self, bytes: &[u8], expression_depth: usize) -> Result<BString, ExprError> {
         // A single depth limit covers alternating expression and macro recursion.
         let mut settings = self.settings.unwrap_or_default();
@@ -458,7 +468,7 @@ impl expr::Context for ExpressionContext<'_, '_> {
     }
 
     fn lua(&mut self, name: &[u8], args: &[BString]) -> Result<BString, ExprError> {
-        let result = lua::call(name, args, &mut self.expansion.lua_work)?;
+        let result = lua::call(name, args, &mut self.expansion.work.lua_work)?;
         // Charge intermediate values even when only a small final value is emitted.
         self.expansion
             .charge_materialized_bytes(result.len())

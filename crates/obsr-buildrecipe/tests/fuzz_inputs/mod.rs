@@ -1,11 +1,18 @@
 //! Run the same byte input through a fuzz target and its regression replay.
 
+use bstr::BString;
 use obsr_buildrecipe::deps::parse_rich_dep;
 use obsr_buildrecipe::expand::{BuildExpander, ExpandRequest, IntrepoOptions, MemRepo};
 use obsr_buildrecipe::expr::evaluate;
-use obsr_buildrecipe::macros::{ExpansionBudget, MacroTable};
+use obsr_buildrecipe::macros::{ExpansionBudget, IncludeResolver, MacroTable};
 use obsr_buildrecipe::prjconf::{combine_configs, read_config};
+use obsr_buildrecipe::recipe::RecipeContext;
+use obsr_buildrecipe::spec::{SpecOptions, SpecParser};
 use obsr_buildrecipe::version::{VersionMode, apk, deb, rpm};
+
+// Bound input work separately from the parser's expanded-document limits.
+const MAX_CONFIG_BYTES: usize = 16 * 1024;
+const MAX_SPEC_INPUT_BYTES: usize = 64 * 1024;
 
 pub(crate) fn run(target: &str, input: &[u8]) {
     match target {
@@ -23,6 +30,9 @@ pub(crate) fn run(target: &str, input: &[u8]) {
             }
         }
         "prjconf" => {
+            if input.len() > MAX_CONFIG_BYTES {
+                return;
+            }
             let layers = input.splitn(4, |&byte| byte == b'\0').collect::<Vec<_>>();
             let combined = combine_configs(&layers);
             let _ = read_config(b"x86_64", &combined);
@@ -49,7 +59,59 @@ pub(crate) fn run(target: &str, input: &[u8]) {
             let config = read_config(b"noarch", b"Type: spec");
             let _ = BuildExpander::new(&config, &repo).expand(&request);
         }
+        "spec" => run_spec(input),
         _ => panic!("unknown fuzz target {target:?}"),
+    }
+}
+
+fn run_spec(input: &[u8]) {
+    if input.len() > MAX_SPEC_INPUT_BYTES {
+        return;
+    }
+    // spec NUL include.inc NUL macros NUL prjconf; omitted files are unresolved.
+    let mut documents = input.splitn(4, |&byte| byte == b'\0');
+    let spec = documents.next().unwrap_or_default();
+    let includes = SpecIncludes {
+        include: documents.next(),
+        macros: documents.next(),
+    };
+    let prjconf = documents.next().unwrap_or_default();
+    if prjconf.len() > MAX_CONFIG_BYTES {
+        return;
+    }
+    let config = read_config(b"x86_64", prjconf);
+    let parser = SpecParser::new(&config);
+    let context = RecipeContext {
+        obs_package: Some(b"fuzz"),
+        build_flavor: Some(b"tools"),
+        recipe_name: Some(b"fuzz.spec"),
+        includes: Some(&includes),
+    };
+    let options = SpecOptions {
+        unfiltered_prereqs: true,
+        conflict_deps: true,
+        with_description: true,
+    };
+    assert_eq!(
+        parser.parse(spec, &context, options),
+        parser.parse(spec, &context, options),
+        "repeated spec parses must return identical results"
+    );
+}
+
+struct SpecIncludes<'a> {
+    include: Option<&'a [u8]>,
+    macros: Option<&'a [u8]>,
+}
+
+impl IncludeResolver for SpecIncludes<'_> {
+    fn resolve(&self, name: &[u8]) -> Option<BString> {
+        match name {
+            b"include.inc" => self.include,
+            b"macros" => self.macros,
+            _ => None,
+        }
+        .map(BString::from)
     }
 }
 

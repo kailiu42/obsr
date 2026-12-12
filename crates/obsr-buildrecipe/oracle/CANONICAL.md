@@ -20,6 +20,15 @@ parsing fails, `{"atom": bytes}`, or `{"op": OP, "args": [...]}` where `OP` is
 `and`, `or`, `if`, `unless`, `with` or `without`; `if` and `unless` have a third
 argument for `else`. Their `arches` list is normally `["noarch"]`.
 
+A `spec` case reads `input.spec` unless `input` names a different file. Its
+`configs` are combined in order before parsing. `recipe_name` supplies the
+fallback filename; `obspackage` and `buildflavor` supply the values for
+`@OBS_PACKAGE@` and `@BUILD_FLAVOR@`. The optional `[includes]` map associates
+real package manifest filenames with case-relative files. Both `%include`
+and `%{load:...}` resolve a directive's basename against this package manifest.
+When `_service` is present, service-generated outputs are looked up through
+their aliases. Include files larger than 100,000 bytes are ignored.
+
 The output is an object keyed by architecture. Configuration keys use the
 upstream spelling where possible. All arbitrary byte strings, including valid
 UTF-8, use JSON arrays of unsigned bytes; no replacement characters are
@@ -32,6 +41,17 @@ otherwise. Config scalars absent upstream are omitted. Unknown-directive
 warnings are recorded as bytes without the terminal LF. Macro probe names are
 ASCII object keys; their results and entries of `lines` have exactly one of
 `output` or `error`.
+
+For specs, each architecture maps to the requested `profiles`, defaulting to
+`["default"]`. `default` uses obs-build's default spec flags; `backend` keeps all
+file prerequisites and treats conflicts as `!` dependencies; `full` adds the main
+description to `backend`. The `description`, `conflicts`, and
+`unfiltered-prereqs` profiles enable just the named behavior. Each profile
+returns `{"result": {...}, "warnings": [...]}`. Spec warnings retain the upstream
+warning prefix but omit the terminal LF. Scalar and array values retain their
+upstream keys, including flat tags such as `source0`, `patch`, `url1`, and
+`icon`. Absent fields are omitted, true flags are `1`, and `deps` and `subpacks`
+are present even when empty.
 
 Test output preserves directive, macro definition, input line, diagnostic,
 request and native dependency order. Package sets and upstream module names are
@@ -46,10 +66,47 @@ GPL-2.0-only OR GPL-3.0-only). The parameterized and conditional macro fixtures
 adapt cases from `t/macros.t` at the same revision and license. The other inputs
 are minimal behavior examples authored for this suite.
 
+`run.sh --spec-batch` and `recipe-dump --spec-batch` read one JSON request per
+line. Each request has a string `id`, `arches`, `input` and one config source:
+`configs` (an ordered array of layers) or `config_set` (a registered name).
+Optional profiles and metadata are the same as for spec cases. `input`, config
+layers and values of `includes` contain standard padded base64; include keys
+are real package manifest filenames and contents are sent inline, never as
+host paths. Optional `include_sizes` maps all real manifest filenames to byte
+counts, including files whose contents were not sent. The manifest controls
+service alias resolution before the size limit and content lookup; otherwise
+the manifest is inferred from `includes`. To reuse layers, precede requests
+with a line containing only `config_set` and `configs`; there is no response for
+this registration. Up to 16 distinct names may be registered in a batch. Parsed
+project configuration is cached for each layer input and architecture without
+sharing per-spec macros or metadata.
+
+A response is `{"id": "...", "result": {...}}` or `{"id": "...", "error": "..."}`;
+results use the same architecture/profile structure as directory cases. The
+Perl oracle parses each spec in a child with a five-second alarm
+(`spec case timed out`). `ORACLE_BATCH_TIMEOUT` controls the enclosing container
+timeout (default one hour). Run corpus inputs only in the container, which
+cannot mount package inputs or access the network. To regenerate only spec
+fixtures, run `oracle/regen-golden.sh spec` from the crate directory.
+
+`oracle/corpus-diff.sh --kind spec --shard INDEX/TOTAL --jobs N` compares a spec
+corpus in the container. Shard indices are one-based and selection is by hash;
+OBS fetch concurrency is capped at four. The run writes `run.*/spec-lock.json`
+with the inputs used. Without `--kind spec`, the driver retains the
+`prjconf`, `macros`, and `expand` checks.
+
 `recipe-diff` compares matching `KIND/CASE.json` paths in two directories.
 Known differences use an exact case stem, an RFC 6901 JSON Pointer, and the
 exact old and new outcomes. An expansion request and a macro outcome are
-compared as a unit. A byte string is compared as one value.
+compared as a unit. A byte string is compared as one value. For specs,
+`selector.perl_spec_json` and `selector.rust_spec_json` store the literal JSON
+values at the selected pointer. Omitting one of those fields requires the
+selected value to be absent on that side; at least one expected side must be
+specified. An empty pointer compares the whole architecture map or a runner
+error such as `{"error":"..."}`.
+The Rust batch envelope also carries `usage`, the per-field high-water mark
+across parses in that case. It is reported separately and is not part of the
+Perl/Rust comparison.
 
 ## Batch protocol
 

@@ -59,7 +59,7 @@ modules = [
     "src/prjconf",
     "src/version",
 ]
-fuzz-targets = ["expand", "expr", "macro_expand", "prjconf", "rich_dep", "verscmp"]
+fuzz-targets = ["expand", "expr", "macro_expand", "prjconf", "rich_dep", "spec", "verscmp"]
 
 [crates.obsr-filestore]
 domain = "obsr-backend-core"
