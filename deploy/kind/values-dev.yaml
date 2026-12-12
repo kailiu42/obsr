@@ -30,6 +30,10 @@ api:
   session:
     existingSecret: obsr-api-session
   config:
+    api:
+      # Match networking.podSubnet in kind-config.yaml so Traefik Pod IPs are trusted.
+      # NetworkPolicy allows only Traefik to reach the API on port 8080.
+      trusted_proxies: [10.244.0.0/16]
     oidc:
       issuer: https://id.obsr.localhost:8443/realms/obsr
       global_roles: {admin: [obsr-admins]}

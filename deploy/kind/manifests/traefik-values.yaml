@@ -41,6 +41,10 @@ ports:
     asDefault: true
     hostPort: 8443
     exposedPort: 8443
+    # Traefik is the first hop and must discard incoming X-Forwarded-For.
+    forwardedHeaders:
+      trustedIPs: []
+      insecure: false
   obsr-grpc:
     port: 9443
     hostPort: 9443

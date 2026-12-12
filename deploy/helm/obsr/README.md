@@ -537,8 +537,16 @@ for a nonstandard external HTTPS port, or override `api.config.public`
 when the external URLs differ (for example, a non-root path). Configure
 `api.config.api.trusted_proxies` with the actual proxy CIDRs when using
 forwarded client IPs; otherwise unauthenticated traffic through the same
-gateway shares that gateway's IP rate limit. Identity changes may take up
-to `oidc.identity_cache_ttl` (60 seconds by default) to take effect.
+gateway shares that gateway's IP rate limit. Trust an entire Pod CIDR only
+if the cluster enforces `networkPolicy.enabled: true` and the Gateway is
+the only peer allowed to reach the API's HTTP port. Keep
+`networkPolicy.allow.api.components: []`, set
+`networkPolicy.allow.api.gateway: true`, and restrict
+`networkPolicy.gatewayFrom` to the trusted Gateway pods. Do not grant
+other peers direct access to the API port.
+
+Identity changes may take up to `oidc.identity_cache_ttl` (60 seconds by
+default) to take effect.
 Positive introspection results are cached for at most
 `oidc.introspection.cache_ttl` (60 seconds by default), and no longer than
 the token's remaining lifetime when it has an expiry.

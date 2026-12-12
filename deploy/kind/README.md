@@ -102,6 +102,22 @@ development CA. Choose **Log In**, sign in as `alice` or `bob`, then choose
 **Log Out** from the user menu. Replace `obsr.localhost` if you chose a
 different domain.
 
+## Client IPs and anonymous quotas
+
+The kind configuration pins `podSubnet` to `10.244.0.0/16`, and the API
+trusts that same CIDR in `api.config.api.trusted_proxies`. NetworkPolicy
+allows only Traefik to reach the API's HTTP port. Traefik discards incoming
+`X-Forwarded-For` and forwards the client IP it sees. The API uses that IP
+in audit logs and to enforce per-IP anonymous quotas.
+
+Requests to the host's published loopback port still share the kind bridge
+gateway IP after NAT. This includes requests through an SSH tunnel and
+host-side end-to-end tests, so they share one anonymous quota. For a
+separate source IP, send requests through the Gateway from an in-cluster
+Pod or from a container started with `docker run --network kind` that
+connects to the kind node IP on port `8443`. Keep the API hostname in the
+HTTPS URL for routing and TLS verification.
+
 ## Smoke-test the admin image
 
 After `up`, load a locally built admin image and use its exact tag:
@@ -215,3 +231,6 @@ logins and token claims for `admin`, `alice` and `bob`. Before `deploy`,
 it skips authenticated API checks. Once `obsr-api` is deployed, it also
 checks that `/source` rejects anonymous requests and accepts all three
 users, and that browser sessions grant Admin to `admin` but not `alice`.
+It verifies that the API audit logs show the distinct IPs of two source
+Pods, that forged forwarding headers do not change those IPs, and that
+direct requests to the API from a non-Gateway Pod are blocked.

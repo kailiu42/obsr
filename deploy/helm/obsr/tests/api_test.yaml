@@ -239,6 +239,18 @@ tests:
           innerPath: public.ui_url
           value: https://build.obsr.localhost:8443
         template: templates/api/configmap.yaml
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: api.trusted_proxies
+          value: [10.244.0.0/16]
+        template: templates/api/configmap.yaml
+      - equal:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: api.listen
+          value: "0.0.0.0:8080"
+        template: templates/api/configmap.yaml
       - isSubset:
           path: data["api.yaml"]
           parse: yaml
