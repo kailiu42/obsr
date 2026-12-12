@@ -39,6 +39,11 @@ client. `obsr-webui` uses Authorization Code with PKCE S256;
 `obsr-worker-default` and `obsr-ci` use client credentials. Do not publish
 the output, the kubeconfig or any `.state/` files.
 
+After a realm change, `up` restarts Keycloak to import the new settings.
+Sessions expire, but users and service accounts keep their `sub` across
+restarts. If an older cluster has bindings to random subjects, run
+`down --purge` and start over. This deletes cluster data and local keys.
+
 The script writes its own kubeconfig and never changes the current context
 in your usual kubeconfig. To access dependencies from the host:
 
@@ -198,6 +203,9 @@ its volumes; use `--purge` to also delete local credentials and CA. Repeated
 `up` reuses both the cluster and the stored credentials. If a command
 fails, run `status` and use the isolated kubeconfig to inspect the
 `kube-system`, `cnpg-system`, and `obsr-deps` workloads, Gateway conditions,
-and namespace events. `check` exercises the dependencies, OIDC flows,
-filesystem operations and default-deny policy independently of OBSR
-application Pods.
+and namespace events. `check` always exercises the dependencies, filesystem
+operations, default-deny policy, osc device authorization and real PKCE
+logins and token claims for `admin`, `alice` and `bob`. Before `deploy`,
+it skips authenticated API checks. Once `obsr-api` is deployed, it also
+checks that `/source` rejects anonymous requests and accepts all three
+users, and that browser sessions grant Admin to `admin` but not `alice`.

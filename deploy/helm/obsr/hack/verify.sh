@@ -14,6 +14,8 @@ export HELM_PLUGINS="$tools_dir/plugins"
 
 "$tools_dir/bin/shellcheck" -x -P SCRIPTDIR "$chart_dir"/hack/*.sh \
   "$chart_dir"/../../kind/*.sh "$chart_dir"/../../container/*.sh
+keycloak="$chart_dir/../../kind/keycloak"
+jq -e -f "$keycloak/realm-contract.jq" "$keycloak/obsr-realm.json" >/dev/null
 "$helm" unittest --strict "$chart_dir"
 
 tmp_dir=$(mktemp -d)
