@@ -95,9 +95,9 @@ impl Publisher {
     ///
     /// # Errors
     /// Returns an error for an uninitialized or unknown volume, database failure or invalid endpoint.
-    pub async fn open(db: Db, settings: PublisherSettings) -> Result<Self> {
-        let area =
-            tokio::task::spawn_blocking(move || PublishArea::open(&settings.data_dir)).await??;
+    pub async fn open(db: Db, settings: &PublisherSettings) -> Result<Self> {
+        let data_dir = settings.data_dir.clone();
+        let area = tokio::task::spawn_blocking(move || PublishArea::open(&data_dir)).await??;
         let shard_id = PgStorageShards
             .list(&mut *db.pool().acquire().await?)
             .await?
@@ -109,30 +109,50 @@ impl Publisher {
             settings.signer_endpoint.as_str(),
             DEFAULT_SIGNER_TOKEN_PATH.into(),
         )?;
-        Ok(Self::new(db, area, signer, settings.createrepo_c, shard_id))
+        Ok(Self::new(
+            db,
+            area,
+            signer,
+            settings.createrepo_c.clone(),
+            shard_id,
+        ))
     }
 
     /// Runs the outbox, bounded task runner and independent link recovery loop.
+    /// On shutdown, allow `drain` for in-flight rounds before returning them for retry.
     ///
     /// # Errors
     /// Returns an error if the durable consumer or wakeup subscription cannot be initialized.
-    pub async fn run(self, concurrency: NonZeroU32, shutdown: CancellationToken) -> Result<()> {
-        let bus = PgWakeupBus::connect(&self.db).await?;
-        let mut events = bus.subscribe(&[Topic::Events]).await?;
-        let consumer = EventConsumer::register(
-            self.db.pool(),
-            &format!("publisher-{}", self.shard_id),
-            Some(&[RepoFinishedV2::TYPE.to_owned()]),
-        )
-        .await?;
-        let mut options = TaskRunnerOptions::new(
-            format!("publish:{}", self.shard_id),
-            Uuid::new_v4().to_string(),
-        );
-        options.concurrency = concurrency;
-        options.lease = Duration::from_secs(120);
-        options.poll_interval = Duration::from_secs(5);
-        let runner = TaskRunner::new(PgTaskQueue::new(&self.db), options)?;
+    pub async fn run(
+        self,
+        concurrency: NonZeroU32,
+        drain: Duration,
+        shutdown: CancellationToken,
+    ) -> Result<()> {
+        let initialize = async {
+            let bus = PgWakeupBus::connect(&self.db).await?;
+            let events = bus.subscribe(&[Topic::Events]).await?;
+            let consumer = EventConsumer::register(
+                self.db.pool(),
+                &format!("publisher-{}", self.shard_id),
+                Some(&[RepoFinishedV2::TYPE.to_owned()]),
+            )
+            .await?;
+            let mut options = TaskRunnerOptions::new(
+                format!("publish:{}", self.shard_id),
+                Uuid::new_v4().to_string(),
+            );
+            options.concurrency = concurrency;
+            options.lease = Duration::from_secs(120);
+            options.poll_interval = Duration::from_secs(5);
+            let runner = TaskRunner::new(PgTaskQueue::new(&self.db), options)?;
+            Ok::<_, anyhow::Error>((bus, events, consumer, runner))
+        };
+        let (bus, mut events, consumer, runner) = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Ok(()),
+            result = initialize => result?,
+        };
         let maintenance = async {
             let mut scan = time::interval(SCAN_INTERVAL);
             scan.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -158,13 +178,25 @@ impl Publisher {
                 }
             }
         };
-        // Dropping the runner aborts outstanding jobs. Unacknowledged claims are
-        // recovered by lease expiry and any incomplete snapshots by the next scan.
+        let abort = CancellationToken::new();
+        let handler = Interruptible {
+            publisher: self.clone(),
+            abort: abort.clone(),
+        };
+        // Stop background work immediately, but keep polling the same runner
+        // through claim, renewal and settlement, even after interrupting handlers.
+        let jobs = runner.run(&bus, handler, shutdown.clone());
+        tokio::pin!(jobs);
         tokio::select! {
+            biased;
             () = shutdown.cancelled() => {},
-            () = runner.run(&bus, self.clone(), shutdown.clone()) => {},
+            () = &mut jobs => return Ok(()),
             () = maintenance => {},
             () = outbox => {},
+        }
+        if time::timeout(drain, &mut jobs).await.is_err() {
+            abort.cancel();
+            jobs.await;
         }
         Ok(())
     }
@@ -347,6 +379,21 @@ impl Publisher {
             .await?;
         }
         Ok(())
+    }
+}
+
+struct Interruptible {
+    publisher: Publisher,
+    abort: CancellationToken,
+}
+
+impl TaskHandler for Interruptible {
+    async fn handle(&self, claim: &Claim<Task>) -> Result<(), TaskFailure> {
+        tokio::select! {
+            biased;
+            result = self.publisher.handle(claim) => result,
+            () = self.abort.cancelled() => Err(TaskFailure::Retry("publisher shutting down".into())),
+        }
     }
 }
 

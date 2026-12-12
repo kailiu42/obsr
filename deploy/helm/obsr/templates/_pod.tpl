@@ -37,10 +37,12 @@ livenessProbe:
   httpGet:
     path: /livez
     port: {{ include "obsr.adminPortName" . }}
+{{- if ne .component "publisher" }}
 readinessProbe:
   httpGet:
     path: /readyz
     port: {{ include "obsr.adminPortName" . }}
+{{- end -}}
 {{- end -}}
 
 {{- define "obsr.tokenReviewDirectory" -}}/var/run/secrets/obsr/kubernetes{{- end -}}

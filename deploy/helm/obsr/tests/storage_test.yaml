@@ -67,6 +67,11 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].volumeMounts
           content: {name: data, mountPath: /var/lib/obsr/data}
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe
+          value: {httpGet: {path: /readyz, port: admin}}
+      - notExists:
+          path: spec.template.spec.containers[1].readinessProbe
       - isSubset:
           path: spec.template.spec.containers[1]
           content:
@@ -76,7 +81,6 @@ tests:
             args: [publisher, --config, /etc/obsr/publisher.yaml]
             ports: [{name: publisher-admin, containerPort: 9465, protocol: TCP}]
             livenessProbe: {httpGet: {path: /livez, port: publisher-admin}}
-            readinessProbe: {httpGet: {path: /readyz, port: publisher-admin}}
             volumeMounts:
               - {name: publisher-config, mountPath: /etc/obsr/publisher.yaml, subPath: publisher.yaml, readOnly: true}
               - {name: database, mountPath: /etc/obsr/secrets/database, readOnly: true}
