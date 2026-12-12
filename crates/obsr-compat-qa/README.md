@@ -152,6 +152,18 @@ placeholder.
   forms of a login (for example, with spaces written as `%20`) are not decoded.
   The earliest match wins; if matches start together, the longest wins.
 
+During `replay` and `diff`, XML text and attribute values can match by
+pairing rewrites for the same identity (or both base URLs) and comparing
+the remaining decoded text literally. For example, `home:Admin: admin rights`
+matches `home:admin: admin rights` even if only one target rewrites the
+second `admin`. This does not change recorded canonical XML. If an ambiguous
+comparison exceeds its search budget, the harness reports a difference.
+
+When both targets recognize a word as the same identity, the harness cannot
+distinguish prose from a real login reference. Element `name` keys, unordered
+sorting and repeated sibling matching still use rewritten values, so a word
+that matches a login on only one side can still affect element pairing.
+
 Recording manifests use `format: 2` with
 `"rewrites": {"base_url": "http://127.0.0.1:3000", "logins": {"admin": "Admin"}}`.
 Format 1 used substring rewrites and must be re-recorded or migrated. To

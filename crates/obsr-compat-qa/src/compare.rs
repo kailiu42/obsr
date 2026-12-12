@@ -317,6 +317,43 @@ mod tests {
     }
 
     #[test]
+    fn canonical_xml_mismatch_with_no_structural_differences_passes() {
+        let mut step = step();
+        step.body = Body::Xml(xml::Options::default());
+        let mut response = response(403, "application/xml");
+        let body = b"<status><summary>admin rights are required</summary></status>";
+        response.body = Some(body.to_vec());
+        let normalize_with_login = |login: &str| {
+            normalize(
+                &step,
+                &response,
+                &Rewrites {
+                    logins: [("admin".to_owned(), login.to_owned())].into(),
+                    ..Rewrites::default()
+                },
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let left = normalize_with_login("Admin");
+        let right = normalize_with_login("admin");
+        assert_ne!(left.canonical, right.canonical);
+
+        let mut report = StepReport::new("p1/breaking", &step.name);
+        compare(
+            &mut report,
+            &step,
+            &response,
+            &response,
+            Some((&left, &right)),
+            &mut Known::parse("").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report.status, Status::Pass, "{:?}", report.xml_differences);
+        assert!(report.xml_differences.is_empty());
+    }
+
+    #[test]
     fn legacy_xml_allowance_works_but_cannot_excuse_hdrmd5() {
         let mut step = step();
         step.body = Body::Xml(xml::Options::default());

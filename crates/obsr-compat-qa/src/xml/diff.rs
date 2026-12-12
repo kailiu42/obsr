@@ -9,6 +9,7 @@ use serde::Serialize;
 use super::Normalized;
 use super::selector::{Selector, Target};
 use super::tree::{Content, Tree, is_checksum};
+use crate::rewrite::equivalent;
 
 const PREVIEW_CHARS: usize = 120;
 
@@ -107,7 +108,7 @@ impl Comparison<'_> {
                     .or_default()
                     .left
                     .push(position),
-                Content::Text(_) => left_text.push(position),
+                Content::Text(..) => left_text.push(position),
             }
         }
         for (position, child) in b.children.iter().enumerate() {
@@ -117,7 +118,7 @@ impl Comparison<'_> {
                     .or_default()
                     .right
                     .push(position),
-                Content::Text(_) => right_text.push(position),
+                Content::Text(..) => right_text.push(position),
             }
         }
         let mut pairs = Pairs::new(a.children.len(), b.children.len());
@@ -176,10 +177,10 @@ impl Comparison<'_> {
             if let Some(position) = position {
                 let strict = match child {
                     Content::Element(id) => self.left_signatures[*id].checksum,
-                    Content::Text(_) => protected,
+                    Content::Text(..) => protected,
                 } || match b.children[position] {
                     Content::Element(id) => self.right_signatures[id].checksum,
-                    Content::Text(_) => protected,
+                    Content::Text(..) => protected,
                 };
                 if position < max_position {
                     reordered = true;
@@ -191,9 +192,9 @@ impl Comparison<'_> {
                 }
                 match (child, &b.children[position]) {
                     (Content::Element(a), Content::Element(b)) => self.elements(*a, *b),
-                    (Content::Text(a), Content::Text(b)) => {
+                    (Content::Text(a, l), Content::Text(b, r)) => {
                         text_index += 1;
-                        if a != b {
+                        if !equivalent((a, l.as_deref()), (b, r.as_deref())) {
                             self.record(
                                 "text-changed",
                                 protected,
@@ -208,7 +209,7 @@ impl Comparison<'_> {
             } else {
                 match child {
                     Content::Element(node) => self.unmatched(Side::Left, *node),
-                    Content::Text(text) => {
+                    Content::Text(text, _) => {
                         text_index += 1;
                         self.record(
                             "missing-text",
@@ -223,13 +224,13 @@ impl Comparison<'_> {
         }
         let mut text_index = 0;
         for (child, is_matched) in b.children.iter().zip(pairs.right) {
-            if matches!(child, Content::Text(_)) {
+            if matches!(child, Content::Text(..)) {
                 text_index += 1;
             }
             if !is_matched {
                 match child {
                     Content::Element(node) => self.unmatched(Side::Right, *node),
-                    Content::Text(text) => self.record(
+                    Content::Text(text, _) => self.record(
                         "extra-text",
                         protected,
                         None,
@@ -274,7 +275,14 @@ impl Comparison<'_> {
                 );
             }
             let kind = match (before, after) {
-                (Some(a), Some(b)) if a.value != b.value => "attribute-changed",
+                (Some(a), Some(b))
+                    if !equivalent(
+                        (&a.value, a.origin.as_deref()),
+                        (&b.value, b.origin.as_deref()),
+                    ) =>
+                {
+                    "attribute-changed"
+                }
                 (Some(a), None) if checksum || !a.optional => "missing-attribute",
                 (None, Some(b)) if checksum || !b.optional => "extra-attribute",
                 _ => continue,
@@ -509,7 +517,7 @@ fn signatures(tree: &Tree) -> Vec<Signature> {
                     signatures[*id].hash.hash(&mut hasher);
                     checksum |= signatures[*id].checksum;
                 }
-                Content::Text(text) => {
+                Content::Text(text, _) => {
                     1u8.hash(&mut hasher);
                     text.hash(&mut hasher);
                 }
@@ -559,7 +567,7 @@ fn preview(value: &str) -> String {
 
 fn first_text(children: &[Content]) -> Option<&str> {
     children.iter().find_map(|child| match child {
-        Content::Text(text) => Some(text.as_str()),
+        Content::Text(text, _) => Some(text.as_str()),
         Content::Element(_) => None,
     })
 }

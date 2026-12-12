@@ -1,7 +1,9 @@
 //! Non-secret literals that are normalized across compatibility targets.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -47,12 +49,12 @@ impl Rewrites {
         }
         rules.extend(self.logins.iter().map(|(name, login)| Rule {
             literal: login,
-            kind: Kind::Login(name),
+            kind: Kind::Login(Arc::from(name.as_str())),
         }));
         // The stable sort keeps the lexicographically first identity for a duplicate login.
         rules.sort_by_key(|rule| (Reverse(rule.literal.len()), rule.literal));
         rules.dedup_by(|a, b| {
-            a.literal == b.literal && matches!((a.kind, b.kind), (Kind::Login(_), Kind::Login(_)))
+            a.literal == b.literal && matches!((&a.kind, &b.kind), (Kind::Login(_), Kind::Login(_)))
         });
         Rules(rules)
     }
@@ -66,15 +68,15 @@ pub(crate) fn validate_login(login: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum Kind<'a> {
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Kind {
     BaseUrl,
-    Login(&'a str),
+    Login(Arc<str>),
 }
 
 struct Rule<'a> {
     literal: &'a str,
-    kind: Kind<'a>,
+    kind: Kind,
 }
 
 impl Rule<'_> {
@@ -100,7 +102,7 @@ impl Rule<'_> {
     }
 
     fn push_placeholder(&self, output: &mut String) {
-        match self.kind {
+        match &self.kind {
             Kind::BaseUrl => output.push_str("{{base_url}}"),
             Kind::Login(name) => {
                 output.push_str("{{login:");
@@ -127,9 +129,10 @@ impl Rules<'_> {
         self.0.is_empty()
     }
 
-    pub(crate) fn apply(&self, value: &mut String) {
+    pub(crate) fn apply(&self, value: &mut String) -> Option<Box<Origin>> {
         let mut cursor = 0;
         let mut output = String::new();
+        let mut spans = Vec::new();
         while let Some((start, rule)) = self
             .0
             .iter()
@@ -139,12 +142,97 @@ impl Rules<'_> {
             output.push_str(&value[cursor..start]);
             rule.push_placeholder(&mut output);
             cursor = start + rule.literal.len();
+            spans.push(Span {
+                raw: start..cursor,
+                key: rule.kind.clone(),
+            });
         }
-        if cursor != 0 {
-            output.push_str(&value[cursor..]);
-            *value = output;
+        if spans.is_empty() {
+            return None;
+        }
+        output.push_str(&value[cursor..]);
+        Some(Box::new(Origin {
+            raw: std::mem::replace(value, output),
+            spans,
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct Span {
+    raw: Range<usize>,
+    key: Kind,
+}
+
+/// Decoded XML value before substitution, retained only for paired comparison.
+#[derive(Debug)]
+pub(crate) struct Origin {
+    raw: String,
+    spans: Vec<Span>,
+}
+
+impl Origin {
+    fn at(&self, pos: usize) -> Option<&Span> {
+        let index = self
+            .spans
+            .binary_search_by_key(&pos, |s| s.raw.start)
+            .ok()?;
+        Some(&self.spans[index])
+    }
+}
+
+pub(crate) fn equivalent(left: (&str, Option<&Origin>), right: (&str, Option<&Origin>)) -> bool {
+    let (a, l) = left;
+    let (b, r) = right;
+    if a == b {
+        return true;
+    }
+    match (l, r) {
+        (None, None) => false,
+        (Some(l), None) => l.raw == b,
+        (None, Some(r)) => a == r.raw,
+        (Some(l), Some(r)) => l.raw == r.raw || paired(l, r, 4 * (l.raw.len() + r.raw.len())),
+    }
+}
+
+// A match can be ordinary prose even when both sides recognize a login.
+// Try paired substitutions first, retaining the literal path for backtracking.
+fn paired(left: &Origin, right: &Origin, mut budget: usize) -> bool {
+    let mut pending = vec![(0, 0)];
+    let mut visited = HashSet::new();
+    while let Some((mut i, mut j)) = pending.pop() {
+        while i < left.raw.len() && j < right.raw.len() {
+            if budget == 0 {
+                return false;
+            }
+            budget -= 1;
+            let a = left.raw[i..].chars().next().expect("nonempty suffix");
+            let literal = right.raw[j..].starts_with(a);
+            if let Some(l) = left.at(i)
+                && let Some(r) = right.at(j)
+                && l.key == r.key
+            {
+                // Only paired starts can branch; literal runs need no visited entries.
+                if !visited.insert((i, j)) {
+                    break;
+                }
+                if literal {
+                    pending.push((i + a.len_utf8(), j + a.len_utf8()));
+                }
+                i = l.raw.end;
+                j = r.raw.end;
+            } else if literal {
+                i += a.len_utf8();
+                j += a.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if i == left.raw.len() && j == right.raw.len() {
+            return true;
         }
     }
+    false
 }
 
 #[cfg(test)]
@@ -164,9 +252,45 @@ mod tests {
     fn check(rules: &Rules<'_>, cases: &[(&str, &str)]) {
         for &(input, expected) in cases {
             let mut value = input.to_owned();
-            rules.apply(&mut value);
+            let _ = rules.apply(&mut value);
             assert_eq!(value, expected, "{input:?}");
         }
+    }
+
+    #[test]
+    fn comparison_pairs_only_matching_identities_and_preserves_literal_prose() {
+        let mut left = rewrites([("admin", "Admin"), ("member", "Alice")]);
+        let mut right = rewrites([("admin", "admin"), ("other", "Bob")]);
+        left.base_url = Some("https://upstream".into());
+        right.base_url = Some("https://local".into());
+        let (left, right) = (left.compile(), right.compile());
+        for (a, b, expected) in [
+            ("admin rights", "admin rights", true),
+            ("home:Admin", "home:admin", true),
+            ("用户 Admin: admin rights", "用户 admin: admin rights", true),
+            ("admin rights", "admin privileges", false),
+            ("admin rights", "Admin rights", false),
+            ("Alice: admin", "Bob: admin", false),
+            ("https://upstream/admin", "https://local/admin", true),
+        ] {
+            let (mut x, mut y) = (a.to_owned(), b.to_owned());
+            let l = left.apply(&mut x);
+            let r = right.apply(&mut y);
+            let x = (x.as_str(), l.as_deref());
+            let y = (y.as_str(), r.as_deref());
+            assert_eq!(equivalent(x, y), expected, "{a} vs {b}");
+            assert_eq!(equivalent(y, x), expected, "{b} vs {a}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_prefix_backtracks_and_exhausted_budget_fails_closed() {
+        let left = rewrites([("member", "a"), ("admin", "Admin")]);
+        let right = rewrites([("member", "a b"), ("admin", "admin")]);
+        let l = left.compile().apply(&mut "a b Admin".to_owned()).unwrap();
+        let r = right.compile().apply(&mut "a b admin".to_owned()).unwrap();
+        assert!(paired(&l, &r, 64));
+        assert!(!paired(&l, &r, 1));
     }
 
     #[test]
