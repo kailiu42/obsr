@@ -159,8 +159,8 @@ allowed-dependencies = [
 
 [crates.obsr-worker]
 domain = "obsr-worker"
-allowed-dependencies = ["obsr-proto", "obsr-model", "obsr-telemetry", "obsr-storage-client"]
-allowed-closure = ["obsr-model", "obsr-proto", "obsr-storage-client", "obsr-telemetry"]
+allowed-dependencies = ["obsr-proto", "obsr-model", "obsr-telemetry", "obsr-storage-client", "obsr-buildrecipe"]
+allowed-closure = ["obsr-model", "obsr-proto", "obsr-storage-client", "obsr-telemetry", "obsr-buildrecipe"]
 
 [crates.obsr-service-runner]
 domain = "obsr-worker"
