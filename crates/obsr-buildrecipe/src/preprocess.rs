@@ -20,7 +20,8 @@ pub(crate) const MAX_SPEC_BYTES: usize = 16 * expr::MAX_BYTES;
 const MAX_SPEC_LINES: usize = 1024 * 1024;
 const MAX_SPEC_TOKENS: usize = 1024 * 1024;
 const MAX_SPEC_EXPANSION_BYTES: usize = 64 * expr::MAX_BYTES;
-pub(crate) const MAX_SPEC_DIAGNOSTICS: usize = 256;
+const MAX_SPEC_DIAGNOSTICS: usize = 4096;
+const MAX_SPEC_DIAGNOSTIC_BYTES: usize = 1024 * 1024;
 
 /// Selects the line conventions of the enclosing input format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +88,7 @@ impl fmt::Display for Diagnostic {
 
 impl Diagnostic {
     /// Formats a spec warning without decoding any byte-string payload as UTF-8.
-    pub(crate) fn spec_bytes(&self) -> BString {
+    fn spec_bytes(&self) -> BString {
         use fmt::Write as _;
 
         let mut message = String::new();
@@ -103,11 +104,76 @@ impl Diagnostic {
     }
 }
 
-pub(crate) fn spec_warning_prefix(out: &mut impl fmt::Write, line: usize) -> fmt::Result {
+fn spec_warning_prefix(out: &mut impl fmt::Write, line: usize) -> fmt::Result {
     if line == 0 {
         out.write_str("warning: spec file parser: ")
     } else {
         write!(out, "warning: spec file parser line {line}: ")
+    }
+}
+
+/// The same retained prefix is budgeted across macro, preprocessing, and tag warnings.
+#[derive(Default)]
+pub(crate) struct SpecWarningBudget {
+    retained: usize,
+    bytes: usize,
+    suppressed: usize,
+}
+
+impl SpecWarningBudget {
+    fn reserve(&mut self, line: usize, detail_size: impl FnOnce() -> usize) -> bool {
+        if self.suppressed == 0 && self.retained < MAX_SPEC_DIAGNOSTICS {
+            let mut prefix = WarningSize::default();
+            spec_warning_prefix(&mut prefix, line).expect("counting warning bytes cannot fail");
+            let bytes = self.bytes + prefix.0 + detail_size();
+            if bytes <= MAX_SPEC_DIAGNOSTIC_BYTES {
+                self.bytes = bytes;
+                self.retained += 1;
+                return true;
+            }
+        }
+        self.suppressed += 1;
+        false
+    }
+
+    fn reserve_error(
+        &mut self,
+        line: usize,
+        payload: Option<(&str, &[u8])>,
+        display: fmt::Arguments<'_>,
+    ) -> bool {
+        self.reserve(line, || match payload {
+            Some((prefix, bytes)) => prefix.len() + bytes.len(),
+            None => {
+                let mut size = WarningSize::default();
+                fmt::write(&mut size, display).expect("counting warning bytes cannot fail");
+                size.0
+            }
+        })
+    }
+
+    pub(crate) fn render_parts(&mut self, line: usize, parts: &[&[u8]]) -> Option<BString> {
+        self.reserve(line, || parts.iter().map(|part| part.len()).sum())
+            .then(|| {
+                let mut prefix = String::new();
+                spec_warning_prefix(&mut prefix, line)
+                    .expect("formatting into a String cannot fail");
+                let mut warning = BString::from(prefix);
+                for part in parts {
+                    warning.extend_from_slice(part);
+                }
+                warning
+            })
+    }
+}
+
+#[derive(Default)]
+struct WarningSize(usize);
+
+impl fmt::Write for WarningSize {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0 += text.len();
+        Ok(())
     }
 }
 
@@ -134,21 +200,28 @@ pub enum PreprocessError {
 
 impl PreprocessError {
     fn byte_payload(&self) -> Option<(&'static str, &[u8])> {
-        let expression = match self {
-            Self::Expression(error) | Self::Macro(MacroError::Expression(error)) => error,
-            Self::Macro(MacroError::UnsupportedBuiltin(name)) => {
-                return Some(("unsupported builtin macro %", name.as_slice()));
-            }
-            _ => return None,
-        };
-        match expression {
-            ExprError::Ternary(input) => Some(("syntax error while parsing ternary in ", input)),
-            ExprError::UnsupportedFunction(name) => {
-                Some(("unsupported expression function ", name))
-            }
-            ExprError::UnsupportedLua(name) => Some(("unsupported lua macro ", name)),
+        match self {
+            Self::Macro(error) => macro_warning_payload(error),
+            Self::Expression(error) => expr_warning_payload(error),
             _ => None,
         }
+    }
+}
+
+fn macro_warning_payload(error: &MacroError) -> Option<(&'static str, &[u8])> {
+    match error {
+        MacroError::UnsupportedBuiltin(name) => Some(("unsupported builtin macro %", name)),
+        MacroError::Expression(error) => expr_warning_payload(error),
+        _ => None,
+    }
+}
+
+fn expr_warning_payload(error: &ExprError) -> Option<(&'static str, &[u8])> {
+    match error {
+        ExprError::Ternary(input) => Some(("syntax error while parsing ternary in ", input)),
+        ExprError::UnsupportedFunction(name) => Some(("unsupported expression function ", name)),
+        ExprError::UnsupportedLua(name) => Some(("unsupported lua macro ", name)),
+        _ => None,
     }
 }
 
@@ -163,6 +236,7 @@ pub struct Preprocessor<'input> {
     pending: VecDeque<Pending>,
     joining: Option<Multiline<'input>>,
     diagnostics: Vec<Diagnostic>,
+    spec_warnings: SpecWarningBudget,
     resolver: Option<&'input dyn IncludeResolver>,
     build_flavor: &'input [u8],
     obs_package: &'input [u8],
@@ -273,6 +347,7 @@ impl<'input> Preprocessor<'input> {
             pending: VecDeque::new(),
             joining: None,
             diagnostics: Vec::new(),
+            spec_warnings: SpecWarningBudget::default(),
             resolver: None,
             build_flavor: b"",
             obs_package: b"@OBS_PACKAGE@",
@@ -325,15 +400,26 @@ impl<'input> Preprocessor<'input> {
     }
 
     /// Returns the diagnostics collected so far, including EOF diagnostics once drained.
+    /// Spec diagnostics are truncated to the retained prefix at the budget limit.
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
+    }
+
+    pub(crate) fn drain_spec_diagnostics(&mut self) -> impl Iterator<Item = BString> + '_ {
+        self.diagnostics
+            .drain(..)
+            .map(|diagnostic| diagnostic.spec_bytes())
+    }
+
+    pub(crate) fn suppressed_diagnostics(&self) -> usize {
+        self.spec_warnings.suppressed
     }
 
     pub(crate) fn resource_limit_reached(&self) -> bool {
         self.spec.as_ref().is_some_and(|spec| spec.exhausted)
     }
 
-    pub(crate) fn spec_usage(&self) -> (usize, usize, usize, usize, usize) {
+    pub(crate) fn spec_usage(&self) -> (usize, usize, usize, usize, usize, usize) {
         let spec = self
             .spec
             .as_ref()
@@ -345,6 +431,7 @@ impl<'input> Preprocessor<'input> {
             tokens,
             bytes,
             lua,
+            self.spec_warnings.retained + self.spec_warnings.suppressed,
         )
     }
 
@@ -352,18 +439,15 @@ impl<'input> Preprocessor<'input> {
         &self.macros
     }
 
-    pub(crate) fn macros_mut(&mut self) -> &mut MacroTable {
-        &mut self.macros
+    pub(crate) fn spec_context(&mut self) -> (&mut MacroTable, &mut SpecWarningBudget) {
+        (&mut self.macros, &mut self.spec_warnings)
     }
 
     fn warn(&mut self, source: &Source, error: impl Into<PreprocessError>) {
-        let mut error = error.into();
+        let error = error.into();
         if let Some(spec) = &mut self.spec {
             if spec.exhausted {
                 return;
-            }
-            if self.diagnostics.len() == MAX_SPEC_DIAGNOSTICS - 1 {
-                error = PreprocessError::DocumentLimit("diagnostics");
             }
             if matches!(
                 error,
@@ -375,7 +459,15 @@ impl<'input> Preprocessor<'input> {
                 self.done = true;
             }
         }
-        self.diagnostics.push(source.diagnostic(error));
+        if self.mode == Mode::Config
+            || self.spec_warnings.reserve_error(
+                source.number,
+                error.byte_payload(),
+                format_args!("{error}"),
+            )
+        {
+            self.diagnostics.push(source.diagnostic(error));
+        }
     }
 
     fn enforce_strict_expansion_limits(&mut self, source: &Source) {
@@ -1122,7 +1214,8 @@ mod tests {
             Mode::Spec,
         )
         .with_strict_spec_limits();
-        pp.macros_mut()
+        pp.spec_context()
+            .0
             .set_body(b"release", BString::from(b"%{-x*}"));
         assert_eq!(
             pp.next().expect("release line").kind,
