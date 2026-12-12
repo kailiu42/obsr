@@ -1,5 +1,6 @@
 use obsr_db::build::BuildError;
 use obsr_db::pool::Db;
+use obsr_db::redis::Redis;
 use obsr_storage_client::v1::ContentRange;
 use obsr_storage_client::{ClientError, RoutingError, StorageClient};
 use reqwest::StatusCode;
@@ -11,13 +12,25 @@ use thiserror::Error;
 pub struct Backend {
     pub(crate) db: Db,
     pub(crate) storage: StorageClient,
+    pub(crate) redis: Option<Redis>,
 }
 
 impl Backend {
     /// Uses the supplied database and service-authenticated storage client.
     #[must_use]
     pub fn new(db: Db, storage: StorageClient) -> Self {
-        Self { db, storage }
+        Self {
+            db,
+            storage,
+            redis: None,
+        }
+    }
+
+    /// Enables best-effort live log reads and worker heartbeat lookups.
+    #[must_use]
+    pub fn with_redis(mut self, redis: Redis) -> Self {
+        self.redis = Some(redis);
+        self
     }
 }
 
