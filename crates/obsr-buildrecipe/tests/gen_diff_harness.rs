@@ -269,12 +269,12 @@ fn registry_rules() -> Result<()> {
         "status = \"intended\"\nsee = \"fixture\"\nrust_error = \"boom\"",
     ))?;
     rules(&rule(
-        "status = \"tracked\"\nissue = \"OBSR-1\"\nmatcher = \"expr_version_literal\"",
+        "status = \"tracked\"\nissue = \"OBSR-1\"\nmatcher = \"prjconf_inline_if\"",
     ))?;
 
     for (body, error) in [
         (
-            "status = \"tracked\"\nmatcher = \"expr_version_literal\"",
+            "status = \"tracked\"\nmatcher = \"prjconf_inline_if\"",
             "issue",
         ),
         (
@@ -393,18 +393,6 @@ fn named_matchers() -> Result<()> {
     let perl = json!({"noarch": {"deps": [{"tree": {"atom": b"a"}, "testcase": b"a"}]}});
     assert_eq!(
         classify("rich", "/noarch/deps/0/tree", &perl, &rust, b"(a)\n"),
-        None
-    );
-
-    let perl = json!({"x86_64": {"lines": [{"output": b"x"}, {"output": b"1"}]}});
-    let rust = json!({"x86_64": {"lines": [{"output": b"x"}, {"output": b"0"}]}});
-    let input = b"x\n%[v\"ab\" == v\"cd\"]\n";
-    assert_eq!(
-        classify("macros", "/x86_64/lines/1", &perl, &rust, input).as_deref(),
-        Some("expr-version-literal-prefix")
-    );
-    assert_eq!(
-        classify("macros", "/x86_64/lines/1", &perl, &rust, b"x\n%[1 == 2]\n"),
         None
     );
 

@@ -111,15 +111,6 @@ reason = "Rust rejects a relational operand without a version."
 matcher = "rich_empty_version"
 
 [[generated]]
-id = "expr-version-literal-prefix"
-kind = "macros"
-field = "/*/lines/*"
-status = "tracked"
-issue = "OBSR-81"
-reason = "obs-build drops the first two bytes of a v\"...\" literal inside %[...]; Rust compares the whole literal."
-matcher = "expr_version_literal"
-
-[[generated]]
 id = "prjconf-inline-if-warning"
 kind = "prjconf"
 field = "/*/config/warnings/*"
