@@ -21,6 +21,9 @@ use crate::pool::Db;
 use crate::transitions::StateMachine;
 use crate::wakeup::{self, Topic};
 
+mod reads;
+pub use reads::{ActiveJob, DispatchInputs, ExpiredLease};
+
 const MATCH_BATCH: i64 = 64;
 const MATCH_BUDGET: i64 = 4_096;
 
@@ -354,6 +357,49 @@ pub struct BuildImport {
 /// Roll back the transaction on error. Lease checks use the database clock after acquiring
 /// the row lock, so these methods do not renew or settle a lease that expired while waiting.
 pub trait BuildJobRepository: Sync {
+    /// Reads the current attempt and worker payload without locking the job.
+    /// Fence subsequent writes against the lease, including after handover.
+    ///
+    /// # Errors
+    /// Returns an error if the query or decoding fails.
+    fn dispatch_inputs(
+        &self,
+        connection: &mut PgConnection,
+        id: JobId,
+    ) -> impl Future<Output = Result<Option<DispatchInputs>, BuildError>> + Send;
+
+    /// Lists active assignments by worker and job ID. This unlocked snapshot
+    /// is for status reporting, not authorization of writes.
+    ///
+    /// # Errors
+    /// Returns an error if the query or decoding fails.
+    fn active_jobs(
+        &self,
+        connection: &mut PgConnection,
+    ) -> impl Future<Output = Result<Vec<ActiveJob>, BuildError>> + Send;
+
+    /// Locates a live log stream without locking the job. The attempt may
+    /// change before the caller reads the stream; writes still require fencing.
+    ///
+    /// # Errors
+    /// Returns an error if the query or decoding fails.
+    fn active_for_package(
+        &self,
+        connection: &mut PgConnection,
+        target: &Target,
+        package: &MultibuildName,
+    ) -> impl Future<Output = Result<Option<JobAttempt>, BuildError>> + Send;
+
+    /// Returns nonzero counts of scheduled jobs with attempts remaining, by
+    /// architecture. This unlocked snapshot does not reserve work.
+    ///
+    /// # Errors
+    /// Returns an error if the query or decoding fails.
+    fn scheduled_counts(
+        &self,
+        connection: &mut PgConnection,
+    ) -> impl Future<Output = Result<Vec<(Arch, u64)>, BuildError>> + Send;
+
     /// Reads a job without locking it. Use the write methods to fence changes.
     ///
     /// # Errors
@@ -496,6 +542,37 @@ pub trait BuildJobRepository: Sync {
 pub struct PgBuildJobs;
 
 impl BuildJobRepository for PgBuildJobs {
+    async fn dispatch_inputs(
+        &self,
+        connection: &mut PgConnection,
+        id: JobId,
+    ) -> Result<Option<DispatchInputs>, BuildError> {
+        reads::dispatch_inputs(connection, id).await
+    }
+
+    async fn active_jobs(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<Vec<ActiveJob>, BuildError> {
+        reads::active_jobs(connection).await
+    }
+
+    async fn active_for_package(
+        &self,
+        connection: &mut PgConnection,
+        target: &Target,
+        package: &MultibuildName,
+    ) -> Result<Option<JobAttempt>, BuildError> {
+        reads::active_for_package(connection, target, package).await
+    }
+
+    async fn scheduled_counts(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<Vec<(Arch, u64)>, BuildError> {
+        reads::scheduled_counts(connection).await
+    }
+
     async fn locate(
         &self,
         connection: &mut PgConnection,

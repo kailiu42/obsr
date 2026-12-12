@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, attempt, lease_id AS \"lease_id!\", worker_id AS \"worker_id!\", arch\n               FROM build_jobs\n               WHERE state IN ('dispatched', 'building') AND lease_expires_at <= clock_timestamp()\n               ORDER BY lease_expires_at, id LIMIT $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "lease_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "lease_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "worker_id!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "worker_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "arch"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "036da89505abc07b3b2d91ab9b4842d20ac1a3c31f9690614dacee6d51c7fdfa"
+}

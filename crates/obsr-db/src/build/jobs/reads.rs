@@ -1,0 +1,214 @@
+//! Unlocked dispatcher snapshots. Jobs remain visible during project deletion.
+
+use obsr_model::types::{Arch, JobId, LeaseId, MultibuildName, Prpa};
+use sqlx::PgConnection;
+use time::OffsetDateTime;
+
+use super::{
+    BuildError, BuildJobState, JobAttempt, JobLease, PgBuildJobQueue, Target, from_db_attempt,
+    from_db_lease,
+};
+
+/// Candidate for a worker heartbeat check before lease recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ExpiredLease {
+    /// Assignment observed at the time of the scan.
+    pub lease: JobLease,
+    /// Worker whose heartbeat should be checked.
+    pub worker_id: String,
+    /// Build architecture, not necessarily the worker's native architecture.
+    pub arch: Arch,
+}
+
+/// Job routing and worker payload as observed by any dispatcher replica.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DispatchInputs {
+    /// Current attempt, zero before the first dispatch.
+    pub job: JobAttempt,
+    /// Current pipeline state.
+    pub state: BuildJobState,
+    /// Assignment generation, present only while active.
+    pub lease_id: Option<LeaseId>,
+    /// Database identity of the build target.
+    pub target: Target,
+    /// Wire names of the same target.
+    pub prpa: Prpa,
+    /// Package including any multibuild flavor.
+    pub package_name: MultibuildName,
+    /// Repository storage shard for this job.
+    pub repo_shard_id: i64,
+    /// Original buildinfo XML supplied by the scheduler.
+    pub buildinfo: String,
+}
+
+/// Active assignment for the worker status view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ActiveJob {
+    /// Current attempt.
+    pub job: JobAttempt,
+    /// Assigned worker.
+    pub worker_id: String,
+    /// Native architecture of the worker.
+    pub host_arch: Arch,
+    /// Project, repository and build architecture.
+    pub prpa: Prpa,
+    /// Package including any multibuild flavor.
+    pub package_name: MultibuildName,
+    /// Scheduler-supplied job name.
+    pub job_name: String,
+    /// Dispatched or building.
+    pub state: BuildJobState,
+    /// Time the worker claimed the job.
+    pub dispatched_at: OffsetDateTime,
+    /// Time the worker started building, if reported.
+    pub started_at: Option<OffsetDateTime>,
+}
+
+impl PgBuildJobQueue {
+    /// Scans expired assignments in deadline and job ID order without locks.
+    /// Pass suspected losses to [`Self::reap`] to recheck expiry and fence
+    /// the assignment under lock.
+    ///
+    /// # Errors
+    /// Returns an error if the query or decoding fails.
+    pub async fn expired_leases(&self, limit: u32) -> Result<Vec<ExpiredLease>, BuildError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        sqlx::query!(
+            r#"SELECT id, attempt, lease_id AS "lease_id!", worker_id AS "worker_id!", arch
+               FROM build_jobs
+               WHERE state IN ('dispatched', 'building') AND lease_expires_at <= clock_timestamp()
+               ORDER BY lease_expires_at, id LIMIT $1"#,
+            i64::from(limit),
+        )
+        .fetch_all(self.db.pool())
+        .await?
+        .into_iter()
+        .map(|row| {
+            Ok(ExpiredLease {
+                lease: JobLease {
+                    job: from_db_attempt(row.id, row.attempt)?,
+                    lease_id: from_db_lease(row.lease_id)?,
+                },
+                worker_id: row.worker_id,
+                arch: row.arch.try_into()?,
+            })
+        })
+        .collect()
+    }
+}
+
+pub(super) async fn dispatch_inputs(
+    connection: &mut PgConnection,
+    id: JobId,
+) -> Result<Option<DispatchInputs>, BuildError> {
+    let row = sqlx::query!(
+        "SELECT j.attempt, j.state, j.lease_id, j.repository_id, j.arch, j.package_name,
+                j.repo_shard_id, j.buildinfo, p.name AS project_name, r.name AS repository_name
+         FROM build_jobs j
+         JOIN repositories r ON r.id = j.repository_id
+         JOIN projects p ON p.id = r.project_id
+         WHERE j.id = $1",
+        id.get(),
+    )
+    .fetch_optional(connection)
+    .await?;
+    row.map(|row| {
+        let arch: Arch = row.arch.try_into()?;
+        Ok(DispatchInputs {
+            job: from_db_attempt(id.get(), row.attempt)?,
+            state: BuildJobState::parse(&row.state)?,
+            lease_id: row.lease_id.map(from_db_lease).transpose()?,
+            target: Target {
+                repository_id: row.repository_id,
+                arch: arch.clone(),
+            },
+            prpa: Prpa::new(
+                row.project_name.try_into()?,
+                row.repository_name.try_into()?,
+                arch,
+            ),
+            package_name: row.package_name.try_into()?,
+            repo_shard_id: row.repo_shard_id,
+            buildinfo: row.buildinfo,
+        })
+    })
+    .transpose()
+}
+
+pub(super) async fn active_jobs(
+    connection: &mut PgConnection,
+) -> Result<Vec<ActiveJob>, BuildError> {
+    sqlx::query!(
+        r#"SELECT j.id, j.attempt, j.worker_id AS "worker_id!", j.host_arch AS "host_arch!",
+                  p.name AS project_name, r.name AS repository_name, j.arch, j.package_name,
+                  j.job_name, j.state, j.dispatched_at AS "dispatched_at!", j.started_at
+           FROM build_jobs j
+           JOIN repositories r ON r.id = j.repository_id
+           JOIN projects p ON p.id = r.project_id
+           WHERE j.state IN ('dispatched', 'building')
+           ORDER BY j.worker_id, j.id"#,
+    )
+    .fetch_all(connection)
+    .await?
+    .into_iter()
+    .map(|row| {
+        Ok(ActiveJob {
+            job: from_db_attempt(row.id, row.attempt)?,
+            worker_id: row.worker_id,
+            host_arch: row.host_arch.try_into()?,
+            prpa: Prpa::new(
+                row.project_name.try_into()?,
+                row.repository_name.try_into()?,
+                row.arch.try_into()?,
+            ),
+            package_name: row.package_name.try_into()?,
+            job_name: row.job_name,
+            state: BuildJobState::parse(&row.state)?,
+            dispatched_at: row.dispatched_at,
+            started_at: row.started_at,
+        })
+    })
+    .collect()
+}
+
+pub(super) async fn active_for_package(
+    connection: &mut PgConnection,
+    target: &Target,
+    package: &MultibuildName,
+) -> Result<Option<JobAttempt>, BuildError> {
+    let row = sqlx::query!(
+        "SELECT id, attempt FROM build_jobs
+         WHERE repository_id = $1 AND arch = $2 AND package_name = $3
+           AND state IN ('dispatched', 'building')",
+        target.repository_id,
+        target.arch.as_str(),
+        package.as_str(),
+    )
+    .fetch_optional(connection)
+    .await?;
+    row.map(|row| from_db_attempt(row.id, row.attempt))
+        .transpose()
+}
+
+pub(super) async fn scheduled_counts(
+    connection: &mut PgConnection,
+) -> Result<Vec<(Arch, u64)>, BuildError> {
+    sqlx::query!(
+        r#"SELECT arch, count(*) AS "jobs!" FROM build_jobs
+           WHERE state = 'scheduled' AND attempt < max_attempts
+           GROUP BY arch ORDER BY arch"#,
+    )
+    .fetch_all(connection)
+    .await?
+    .into_iter()
+    .map(|row| {
+        let count = u64::try_from(row.jobs).map_err(|_| BuildError::InvalidInput)?;
+        Ok((row.arch.try_into()?, count))
+    })
+    .collect()
+}

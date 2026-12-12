@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT arch, count(*) AS \"jobs!\" FROM build_jobs\n           WHERE state = 'scheduled' AND attempt < max_attempts\n           GROUP BY arch ORDER BY arch",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "arch"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "jobs!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "77ab21fab1e386e4a38215280ac8da39a1dd2869b5d8625592b8fb51a409a365"
+}

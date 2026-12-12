@@ -4,6 +4,8 @@
 mod build_dispatch_claims;
 #[path = "common/build_dispatch_fencing.rs"]
 mod build_dispatch_fencing;
+#[path = "common/build_dispatch_reads.rs"]
+mod build_dispatch_reads;
 #[path = "common/build_job_transitions.rs"]
 mod build_job_transitions;
 #[path = "common/transitions.rs"]
