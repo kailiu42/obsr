@@ -30,7 +30,9 @@ use crate::{
     authz::Authz,
     build::{BuildCommands, BuildReads, PublishedReads, RepositoryUploads, WorkerStatusReads},
     error::ApiError,
-    middleware as api_middleware, routes, ui,
+    middleware as api_middleware, routes,
+    signing::ProjectKeys,
+    ui,
     ui::sse::{Sse, SseOptions, hub::ResultsHub},
 };
 
@@ -60,6 +62,7 @@ pub(crate) struct AppState {
     pub(crate) published: Option<Arc<dyn PublishedReads>>,
     pub(crate) workers: Option<Arc<dyn WorkerStatusReads>>,
     pub(crate) repository_uploads: Option<Arc<dyn RepositoryUploads>>,
+    pub(crate) signing_keys: Option<Arc<dyn ProjectKeys>>,
     pub(crate) sse: Sse,
 }
 
@@ -130,6 +133,7 @@ impl Api {
             published: None,
             workers: None,
             repository_uploads: None,
+            signing_keys: None,
             sse: Sse::new(SseOptions::default(), build_shutdown.clone()),
             inner: Arc::new(StateInner {
                 log_slots: Arc::new(Semaphore::new(128)),
@@ -151,6 +155,13 @@ impl Api {
                 max_body_size: config.api.max_body_size.get(),
             }),
         }))
+    }
+
+    /// Configures public key lookup and optional signer-backed administration.
+    #[must_use]
+    pub fn with_signing_keys(mut self, keys: Arc<dyn ProjectKeys>) -> Self {
+        self.0.signing_keys = Some(keys);
+        self
     }
 
     /// Configures build and log reads before constructing the router.

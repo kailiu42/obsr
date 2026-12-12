@@ -75,10 +75,12 @@ pub(crate) fn api_ok() -> Response {
         .into_response()
 }
 
+pub(crate) const BACKEND_OK_BODY: &str = "<status code=\"ok\" />\n";
+
 pub(crate) fn backend_ok() -> Response {
     (
         [(header::CONTENT_TYPE, crate::xml::BACKEND_XML_CONTENT_TYPE)],
-        "<status code=\"ok\" />\n",
+        BACKEND_OK_BODY,
     )
         .into_response()
 }

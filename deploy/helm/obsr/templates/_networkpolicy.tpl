@@ -54,7 +54,7 @@
     {{- end -}}
   {{- end -}}
 {{- end -}}
-{{- if and $policy.egress.enabled (eq .component "repostore") .root.Values.signer.enabled -}}
+{{- if and $policy.egress.enabled (eq .component "repostore" "api") .root.Values.signer.enabled -}}
   {{- $peer := include "obsr.selectorLabels" (dict "root" .root "component" "signer") | fromYaml -}}
   {{- $rule := dict "to" (list (dict "podSelector" (dict "matchLabels" $peer))) "ports" (list (dict "protocol" "TCP" "port" (int (include "obsr.signer.port" .)))) -}}
   {{- $egress = append ($egress | default list) $rule -}}
