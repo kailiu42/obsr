@@ -1,0 +1,5 @@
+<package name="obsr-e2e-hello" project="obsr-e2e:hello">
+  <title>OBSR e2e hello</title>
+  <description>A small package for end-to-end testing.</description>
+  <person userid="obsr-e2e" role="maintainer"/>
+</package>

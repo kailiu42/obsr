@@ -6,6 +6,9 @@ live targets. The `smoke` suite reads `/about` anonymously. Commands below run
 from the repository root. Install `xmllint` (`libxml2-utils` on Ubuntu) for
 schema validation.
 
+For the full RPM lifecycle on a disposable cluster, see the
+[kind end-to-end runbook](e2e/README.md).
+
 ## Record and replay
 
 Start the [local upstream oracle](oracle/README.md) and record the smoke suite:

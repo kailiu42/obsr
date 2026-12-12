@@ -1,0 +1,34 @@
+api:
+  replicas: 1
+  config:
+    oidc:
+      client_logins:
+        obsr-ci: obsr-e2e
+      global_roles:
+        admin: [obsr-bots]
+
+webui:
+  enabled: false
+
+dispatcher:
+  replicas: 1
+
+scheduler:
+  enabled: true
+  arches: [x86_64]
+
+signer:
+  enabled: false
+publisher:
+  enabled: false
+
+repostore:
+  serviceAuth:
+    allowedServiceAccounts:
+      - system:serviceaccount:obsr:obsr-api
+
+networkPolicy:
+  allow:
+    repostore:
+      components: [api]
+      gateway: true

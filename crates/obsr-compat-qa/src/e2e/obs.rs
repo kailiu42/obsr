@@ -1,0 +1,101 @@
+use std::fs;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, ensure};
+use reqwest::{Method, RequestBuilder, StatusCode};
+use tokio::process::Command;
+
+use super::Run;
+use crate::http;
+
+impl Run {
+    pub(super) async fn refresh(&mut self) -> Result<()> {
+        let now = Instant::now();
+        if now < self.refresh_at {
+            return Ok(());
+        }
+        let response =
+            http::exchange_token(&self.client, &self.token_url, "obsr-ci", &self.secret).await?;
+        ensure!(
+            !response.access_token.is_empty()
+                && response.access_token.bytes().all(|b| b.is_ascii_graphic()),
+            "invalid access token"
+        );
+        self.token = response.access_token;
+        let lifetime = Duration::from_secs(response.expires_in.unwrap_or(60));
+        self.refresh_at = now.checked_add(lifetime / 2).unwrap_or(now);
+        self.write_configs()
+    }
+
+    pub(super) fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.client
+            .request(method, format!("{}{path}", self.api))
+            .bearer_auth(&self.token)
+    }
+
+    pub(super) async fn get(&self, path: &str) -> Result<String> {
+        let response = self.request(Method::GET, path).send().await?;
+        ensure!(
+            response.status().is_success(),
+            "GET {path}: {}",
+            response.status()
+        );
+        Ok(response.text().await?)
+    }
+
+    pub(super) async fn reset_projects(&self) -> Result<()> {
+        for project in ["obsr-e2e:hello", "obsr-e2e:base"] {
+            let status = self
+                .request(Method::DELETE, &format!("/source/{project}?force=1"))
+                .send()
+                .await?
+                .status();
+            ensure!(
+                status.is_success() || status == StatusCode::NOT_FOUND,
+                "deleting {project}: {status}"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) async fn replay(&self) -> Result<()> {
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.env("OBSR_COMPAT_OBSR_URL", &self.api)
+            .arg("--root")
+            .arg(&self.root)
+            .arg("--report-dir")
+            .arg(self.private.join("replay"))
+            .args([
+                "replay",
+                "--target",
+                "obsr-kind",
+                "--suite",
+                "smoke",
+                "--recordings",
+            ])
+            .arg(self.root.join("recordings/upstream"));
+        if let Some(ca) = &self.ca {
+            cmd.env("SSL_CERT_FILE", ca);
+        }
+        self.exec(&mut cmd).await?;
+        Ok(())
+    }
+
+    pub(super) async fn diagnose(&self) -> Result<()> {
+        let mut diagnostics = String::new();
+        if !self.token.is_empty() {
+            for path in [
+                "/build/obsr-e2e:hello/_result",
+                "/source/obsr-e2e:hello/obsr-e2e-hello",
+            ] {
+                let result = self
+                    .get(path)
+                    .await
+                    .unwrap_or_else(|error| error.to_string());
+                diagnostics.push_str(&format!("{path}: {}\n", self.scrub(&result)));
+            }
+        }
+        fs::write(self.artifacts.join("diagnostics.log"), diagnostics)?;
+        Ok(())
+    }
+}

@@ -1,0 +1,317 @@
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use roxmltree::Document;
+use serde::Deserialize;
+use tokio::process::Command;
+
+use super::Run;
+
+const PROJECT: &str = "obsr-e2e:hello";
+const PACKAGE: &str = "obsr-e2e-hello";
+const RESULT: &str =
+    "/build/obsr-e2e:hello/_result?repository=standard&arch=x86_64&package=obsr-e2e-hello";
+const BUILD: &str = "/build/obsr-e2e:hello/standard/x86_64/obsr-e2e-hello";
+const SOURCE: &str = "/source/obsr-e2e:hello/obsr-e2e-hello";
+
+#[derive(Deserialize)]
+struct Images {
+    leap: String,
+    fedora: String,
+}
+
+fn package_status(xml: &str) -> Result<Option<String>> {
+    let doc = Document::parse(xml)?;
+    let result = doc.descendants().find(|n| {
+        n.has_tag_name("result")
+            && n.attribute("project") == Some(PROJECT)
+            && n.attribute("repository") == Some("standard")
+            && n.attribute("arch") == Some("x86_64")
+    });
+    Ok(result.and_then(|result| {
+        result
+            .children()
+            .find(|n| n.has_tag_name("status") && n.attribute("package") == Some(PACKAGE))
+            .and_then(|n| n.attribute("code"))
+            .map(str::to_owned)
+    }))
+}
+
+fn is_published(xml: &str) -> Result<bool> {
+    let doc = Document::parse(xml)?;
+    Ok(doc.descendants().any(|n| {
+        n.has_tag_name("result")
+            && n.attribute("project") == Some(PROJECT)
+            && n.attribute("repository") == Some("standard")
+            && n.attribute("arch") == Some("x86_64")
+            && n.attribute("code") == Some("published")
+            && n.attribute("dirty") != Some("true")
+    }))
+}
+
+fn source_md5(xml: &str) -> Result<String> {
+    let doc = Document::parse(xml)?;
+    let root = doc.root_element();
+    ensure!(root.has_tag_name("directory"), "invalid source directory");
+    root.attribute("srcmd5")
+        .map(str::to_owned)
+        .context("source directory has no srcmd5")
+}
+
+fn latest_build_matches(xml: &str, md5: &str) -> Result<bool> {
+    let doc = Document::parse(xml)?;
+    ensure!(
+        doc.root_element().has_tag_name("buildhistory"),
+        "invalid build history"
+    );
+    Ok(doc
+        .root_element()
+        .children()
+        .rfind(|n| n.has_tag_name("entry"))
+        .and_then(|n| n.attribute("srcmd5"))
+        == Some(md5))
+}
+
+fn rpm_name(xml: &str) -> Result<String> {
+    let doc = Document::parse(xml)?;
+    ensure!(
+        doc.root_element().has_tag_name("binarylist"),
+        "invalid binary list"
+    );
+    doc.root_element()
+        .children()
+        .filter(|n| n.has_tag_name("binary"))
+        .filter_map(|n| n.attribute("filename"))
+        .find(|name| {
+            name.starts_with("obsr-e2e-hello-2.0-")
+                && name.ends_with(".noarch.rpm")
+                && !name.contains('/')
+        })
+        .map(str::to_owned)
+        .context("2.0 noarch RPM missing from binary list")
+}
+
+fn repository_url(xml: &str) -> Result<String> {
+    let doc = Document::parse(xml)?;
+    let base = doc
+        .descendants()
+        .find(|n| n.has_tag_name("download_url"))
+        .and_then(|n| n.text())
+        .context("configuration has no download_url")?
+        .trim();
+    let parsed = reqwest::Url::parse(base).context("invalid download_url")?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.host_str().is_some()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "invalid download_url"
+    );
+    Ok(format!(
+        "{}/{}/standard",
+        base.trim_end_matches('/'),
+        project_path(PROJECT)
+    ))
+}
+
+fn project_path(project: &str) -> String {
+    project.replace(':', ":/")
+}
+
+impl Run {
+    pub(super) async fn signkey(&self) -> Result<()> {
+        self.request(
+            reqwest::Method::POST,
+            "/source/obsr-e2e:hello?cmd=createkey",
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+        let key = self.get("/source/obsr-e2e:hello/_pubkey").await?;
+        ensure!(
+            key.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----"),
+            "invalid public key"
+        );
+        std::fs::write(self.private.join("pubkey.asc"), key)?;
+        Ok(())
+    }
+
+    pub(super) async fn build_wait(&mut self) -> Result<()> {
+        self.refresh().await?;
+        let source = self.get(SOURCE).await?;
+        let md5 = source_md5(&source)?;
+        tokio::time::timeout(Duration::from_secs(30 * 60), async {
+            loop {
+                self.refresh().await?;
+                let xml = self.get(RESULT).await?;
+                match package_status(&xml)?.as_deref() {
+                    Some("succeeded") => {
+                        let history = self.get(&format!("{BUILD}/_history")).await?;
+                        if latest_build_matches(&history, &md5)? {
+                            return Ok(());
+                        }
+                    }
+                    Some(status @ ("failed" | "unresolvable" | "broken")) => {
+                        let history = self.get(&format!("{BUILD}/_history")).await?;
+                        if latest_build_matches(&history, &md5)? {
+                            bail!("build failed: {status}");
+                        }
+                    }
+                    _ => {}
+                }
+                tokio::time::sleep(self.poll).await;
+            }
+        })
+        .await
+        .context("timed out waiting for latest build")?
+    }
+
+    pub(super) async fn build_binaries(&self) -> Result<()> {
+        let name = rpm_name(&self.get(BUILD).await?)?;
+        let bytes = self
+            .request(reqwest::Method::GET, &format!("{BUILD}/{name}"))
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        ensure!(!bytes.is_empty(), "downloaded RPM is empty");
+        std::fs::write(self.private.join("hello.rpm"), bytes)?;
+        Ok(())
+    }
+
+    pub(super) async fn rpm_k(&self) -> Result<()> {
+        self.container("leap", "verify-signature.sh", &["rpm"])
+            .await
+    }
+
+    pub(super) async fn publish_wait(&mut self) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(10 * 60), async {
+            loop {
+                self.refresh().await?;
+                if is_published(&self.get(RESULT).await?)? {
+                    return Ok(());
+                }
+                tokio::time::sleep(self.poll).await;
+            }
+        })
+        .await
+        .context("timed out waiting for publication")?
+    }
+
+    pub(super) async fn repomd_sig(&self) -> Result<()> {
+        let url = repository_url(&self.get("/configuration").await?)?;
+        for name in ["repomd.xml", "repomd.xml.asc", "repomd.xml.key"] {
+            let bytes = self
+                .client
+                .get(format!("{url}/repodata/{name}"))
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?;
+            ensure!(!bytes.is_empty(), "published {name} is empty");
+            std::fs::write(self.private.join(name), bytes)?;
+        }
+        std::fs::write(self.private.join("repository.url"), &url)?;
+        self.container("leap", "verify-signature.sh", &["repomd"])
+            .await
+    }
+
+    pub(super) async fn zypper(&self) -> Result<()> {
+        self.container("leap", "verify-zypper.sh", &[]).await
+    }
+
+    pub(super) async fn dnf(&self) -> Result<()> {
+        self.container("fedora", "verify-dnf.sh", &[]).await
+    }
+
+    async fn container(&self, image: &str, script: &str, args: &[&str]) -> Result<()> {
+        let images: Images =
+            toml::from_str(&std::fs::read_to_string(self.root.join("e2e/images.toml"))?)?;
+        let image = match image {
+            "leap" => &images.leap,
+            "fedora" => &images.fedora,
+            _ => bail!("unknown image"),
+        };
+        let mut command = Command::new(&self.engine);
+        command.args(["run", "--rm", "--network", "host"]);
+        let script_path = self.root.join("e2e/container").join(script);
+        mount(&mut command, &script_path, "/verify.sh")?;
+        for name in [
+            "pubkey.asc",
+            "hello.rpm",
+            "repomd.xml",
+            "repomd.xml.asc",
+            "repomd.xml.key",
+            "repository.url",
+        ] {
+            let path = self.private.join(name);
+            if path.exists() {
+                mount(&mut command, &path, &format!("/input/{name}"))?;
+            }
+        }
+        if let Some(ca) = &self.ca {
+            mount(&mut command, ca, "/input/ca.crt")?;
+        }
+        command
+            .arg(image)
+            .args(["/bin/sh", "/verify.sh"])
+            .args(args);
+        self.exec(&mut command).await?;
+        Ok(())
+    }
+}
+
+fn mount(command: &mut Command, source: &Path, destination: &str) -> Result<()> {
+    let source = source.canonicalize()?;
+    command.arg("--mount").arg(format!(
+        "type=bind,source={},target={destination},readonly",
+        source.display()
+    ));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_selects_the_correct_package_and_repository() {
+        let xml = r#"<resultlist><result project="other" repository="standard" arch="x86_64" code="published"><status package="obsr-e2e-hello" code="failed"/></result><result project="obsr-e2e:hello" repository="standard" arch="x86_64" code="building"><status package="other" code="succeeded"/><status package="obsr-e2e-hello" code="building"/></result></resultlist>"#;
+        assert_eq!(
+            package_status(xml).expect("valid result").as_deref(),
+            Some("building")
+        );
+        assert!(!is_published(xml).expect("valid result"));
+        assert!(package_status("<broken").is_err());
+    }
+
+    #[test]
+    fn latest_history_must_match_current_source() {
+        let history = r#"<buildhistory><entry srcmd5="old"/><entry srcmd5="new"/></buildhistory>"#;
+        assert!(latest_build_matches(history, "new").expect("valid history"));
+        assert!(!latest_build_matches(history, "old").expect("valid history"));
+        assert_eq!(
+            source_md5(r#"<directory srcmd5="new"/>"#).expect("valid source"),
+            "new"
+        );
+    }
+
+    #[test]
+    fn selects_only_version_two_binary() {
+        let xml = r#"<binarylist><binary filename="obsr-e2e-hello-1.0-1.noarch.rpm"/><binary filename="obsr-e2e-hello-2.0-1.src.rpm"/><binary filename="obsr-e2e-hello-2.0-1.noarch.rpm"/></binarylist>"#;
+        assert_eq!(
+            rpm_name(xml).expect("matching rpm"),
+            "obsr-e2e-hello-2.0-1.noarch.rpm"
+        );
+    }
+
+    #[test]
+    fn download_url_uses_obs_project_path() {
+        assert_eq!(project_path("a:b:c"), "a:/b:/c");
+        assert_eq!(repository_url("<configuration><download_url>https://example.test/repos/</download_url></configuration>").expect("valid repository"), "https://example.test/repos/obsr-e2e:/hello/standard");
+        assert!(repository_url("<configuration><download_url>https://example.test/?q=x</download_url></configuration>").is_err());
+    }
+}

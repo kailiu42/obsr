@@ -1,0 +1,9 @@
+<project name="obsr-e2e:hello">
+  <title>OBSR e2e hello</title>
+  <description>End-to-end build and publication test.</description>
+  <person userid="obsr-e2e" role="maintainer"/>
+  <repository name="standard">
+    <path project="obsr-e2e:base" repository="standard"/>
+    <arch>x86_64</arch>
+  </repository>
+</project>
