@@ -1,3 +1,4 @@
+pub(crate) mod build;
 pub(crate) mod files;
 mod group;
 mod instance;
@@ -17,6 +18,7 @@ pub(crate) fn router() -> Router<AppState> {
         .merge(instance::router())
         .merge(projects::router())
         .merge(files::router())
+        .merge(build::router())
         .merge(crate::source::meta::router())
         .route(cmd::PERSON, post(person::command))
         .route(

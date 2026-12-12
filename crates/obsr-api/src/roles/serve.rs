@@ -56,7 +56,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         builds = builds.with_redis(redis.clone());
     }
     let api = obsr_api::Api::new(&config, db.pool().clone(), cache, Arc::new(sources))?
-        .with_build_reads(Arc::new(builds));
+        .with_build_reads(Arc::new(builds.clone()))
+        .with_repository_uploads(Arc::new(builds));
     let (listener, admin_listener) = tokio::try_join!(
         TcpListener::bind(config.api.listen),
         TcpListener::bind(config.probes.listen),

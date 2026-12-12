@@ -27,7 +27,7 @@ use url::Url;
 use crate::{
     auth::{Bearer, well_known},
     authz::Authz,
-    build::BuildReads,
+    build::{BuildReads, RepositoryUploads},
     error::ApiError,
     middleware as api_middleware, routes, ui,
     ui::sse::{Sse, SseOptions, hub::ResultsHub},
@@ -55,6 +55,7 @@ fn meta_lock_pool(pool: &PgPool) -> PgPool {
 pub(crate) struct AppState {
     inner: Arc<StateInner>,
     pub(crate) builds: Option<Arc<dyn BuildReads>>,
+    pub(crate) repository_uploads: Option<Arc<dyn RepositoryUploads>>,
     pub(crate) sse: Sse,
 }
 
@@ -117,6 +118,7 @@ impl Api {
         let meta_locks = meta_lock_pool(&pool);
         Ok(Self(AppState {
             builds: None,
+            repository_uploads: None,
             sse: Sse::default(),
             inner: Arc::new(StateInner {
                 redis: cache,
@@ -141,6 +143,13 @@ impl Api {
     #[must_use]
     pub fn with_build_reads(mut self, reads: Arc<dyn BuildReads>) -> Self {
         self.0.builds = Some(reads);
+        self
+    }
+
+    /// Configures repository writes before constructing the router.
+    #[must_use]
+    pub fn with_repository_uploads(mut self, uploads: Arc<dyn RepositoryUploads>) -> Self {
+        self.0.repository_uploads = Some(uploads);
         self
     }
 
@@ -174,9 +183,10 @@ impl Api {
         }
 
         let access = middleware::from_fn_with_state(state.clone(), api_middleware::access);
-        // Only source file PUTs stream under srcstore's object quota instead
-        // of the XML limit. They still require the same bearer and rate checks.
+        // Source and repository PUTs stream under storage object quotas
+        // instead of the XML limit, with the same bearer and rate checks.
         let uploads = routes::files::uploads()
+            .merge(routes::build::uploads())
             .route_layer(access.clone())
             // Semantic files such as _link use the buffered XML extractor.
             // Ordinary uploads consume the request stream directly.

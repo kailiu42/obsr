@@ -36,7 +36,7 @@ use crate::{
 };
 
 use params::SourceQuery;
-pub(crate) use params::{byte_range, read_options};
+pub(crate) use params::{binary_flag, byte_range, read_options};
 
 const PACKAGE: &str = "/source/{project}/{package}";
 const FILE: &str = "/source/{project}/{package}/{file}";
@@ -462,7 +462,7 @@ fn names(project: String, package: String) -> Result<(ProjectName, PackageName),
     ))
 }
 
-fn file_name(file: String) -> Result<FileName, ApiError> {
+pub(crate) fn file_name(file: String) -> Result<FileName, ApiError> {
     FileName::try_from(file).map_err(|error| {
         ApiError::new(
             StatusCode::BAD_REQUEST,

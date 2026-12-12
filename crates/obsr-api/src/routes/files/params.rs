@@ -109,7 +109,9 @@ pub(crate) fn read_options(uri: &Uri) -> Result<ReadOptions, ApiError> {
     SourceQuery::parse(uri).map(SourceQuery::read)
 }
 
-fn binary_flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+pub(crate) fn binary_flag<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
     struct Flag;
 
     impl de::Visitor<'_> for Flag {
