@@ -23,6 +23,8 @@ dispatcher:
   max_connection_age: "45m"
   heartbeat_ttl: "45s" # Workers send a heartbeat every third of this duration.
   lease_duration: "300s"
+  # Replaces the defaults. Use [] to prevent dispatch of sandbox=secure jobs.
+  secure_sandboxes: [kvm, xen, zvm]
   capability:
     signing_kid: dispatcher-2026-12
     signing_key_file: /run/secrets/obsr/capability/signing-key.pem

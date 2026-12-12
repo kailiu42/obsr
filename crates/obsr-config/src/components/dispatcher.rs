@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, path::PathBuf, time};
+use std::{collections::HashSet, net::SocketAddr, path::PathBuf, time};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, de};
@@ -7,7 +7,7 @@ use crate::{
     Component, ComponentConfig, Validate, ValidationIssues,
     sections::{
         CapabilityIssuerConfig, DatabaseConfig, DispatcherOidcConfig, Duration, LogConfig,
-        ProbesConfig, RedisConfig,
+        ProbesConfig, RedisConfig, names,
     },
 };
 
@@ -64,6 +64,11 @@ pub struct DispatcherSettings {
     /// Lifetime of a job lease, at least twice the heartbeat TTL.
     #[serde(default = "lease_duration")]
     pub lease_duration: Duration,
+    /// Worker sandbox types that satisfy `<sandbox>secure</sandbox>`.
+    /// An explicit list replaces the defaults; an empty list allows none.
+    #[serde(default = "secure_sandboxes")]
+    #[schemars(inner(pattern(names::DNS_LABEL_PATTERN)), extend("uniqueItems" = true))]
+    pub secure_sandboxes: Vec<String>,
     /// Signing and verification keys for worker capability tokens.
     pub capability: CapabilityIssuerConfig,
     /// TLS settings for the worker listener, if it terminates TLS.
@@ -71,6 +76,9 @@ pub struct DispatcherSettings {
 }
 
 impl DispatcherSettings {
+    /// Sandbox types trusted by default for compatibility with OBS.
+    pub const DEFAULT_SECURE_SANDBOXES: [&'static str; 3] = ["kvm", "xen", "zvm"];
+
     /// Maximum job lease duration, leaving room for capability token expiry slack.
     pub const MAX_LEASE_DURATION: time::Duration = time::Duration::from_secs(23 * 60 * 60);
 
@@ -78,6 +86,12 @@ impl DispatcherSettings {
     #[must_use]
     pub fn heartbeat_interval(&self) -> time::Duration {
         self.heartbeat_ttl.as_std() / 3
+    }
+
+    /// Whether the worker's exact, case-sensitive sandbox name is trusted.
+    #[must_use]
+    pub fn is_secure_sandbox(&self, sandbox: &str) -> bool {
+        self.secure_sandboxes.iter().any(|name| name == sandbox)
     }
 }
 
@@ -94,6 +108,20 @@ impl Validate for DispatcherSettings {
                 "dispatcher.lease_duration",
                 "must be at least twice heartbeat_ttl and at most 23h",
             );
+        }
+        let mut seen = HashSet::with_capacity(self.secure_sandboxes.len());
+        for (index, name) in self.secure_sandboxes.iter().enumerate() {
+            if !names::is_dns_label(name) {
+                issues.add(
+                    format!("dispatcher.secure_sandboxes[{index}]"),
+                    "must be a lowercase DNS label",
+                );
+            } else if !seen.insert(name) {
+                issues.add(
+                    format!("dispatcher.secure_sandboxes[{index}]"),
+                    "must be unique",
+                );
+            }
         }
         self.capability.validate("dispatcher.capability", issues);
         if let Some(tls) = &self.tls {
@@ -171,4 +199,11 @@ fn heartbeat_ttl() -> Duration {
 
 fn lease_duration() -> Duration {
     Duration::from_secs(300)
+}
+
+fn secure_sandboxes() -> Vec<String> {
+    DispatcherSettings::DEFAULT_SECURE_SANDBOXES
+        .into_iter()
+        .map(String::from)
+        .collect()
 }
