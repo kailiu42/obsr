@@ -9,6 +9,10 @@ const DOCUMENT_STEPS: usize = 256 * 1024;
 const DOCUMENT_BYTES: usize = 32 * expr::MAX_BYTES;
 const STEPS_PER_INPUT_BYTE: usize = 8;
 const BYTES_PER_INPUT_BYTE: usize = 512;
+// Rawhide wine spends 923,494 steps and 38,791,715 bytes for 85,603
+// input bytes. Round eight times each ratio up to a power of two.
+const SPEC_STEPS_PER_INPUT_BYTE: usize = 128;
+const SPEC_BYTES_PER_INPUT_BYTE: usize = 4096;
 
 /// The shared allowance for macro expansion across the logical lines of one document.
 #[derive(Debug)]
@@ -24,9 +28,21 @@ impl ExpansionBudget {
     /// The document budget does not raise the limits for any individual line.
     #[must_use]
     pub fn for_document(input_len: usize) -> Self {
+        Self::scaled(input_len, STEPS_PER_INPUT_BYTE, BYTES_PER_INPUT_BYTE)
+    }
+
+    pub(crate) fn for_spec(input_len: usize) -> Self {
+        Self::scaled(
+            input_len,
+            SPEC_STEPS_PER_INPUT_BYTE,
+            SPEC_BYTES_PER_INPUT_BYTE,
+        )
+    }
+
+    fn scaled(input_len: usize, steps_per_byte: usize, bytes_per_byte: usize) -> Self {
         Self {
-            steps: DOCUMENT_STEPS.saturating_add(input_len.saturating_mul(STEPS_PER_INPUT_BYTE)),
-            bytes: DOCUMENT_BYTES.saturating_add(input_len.saturating_mul(BYTES_PER_INPUT_BYTE)),
+            steps: DOCUMENT_STEPS.saturating_add(input_len.saturating_mul(steps_per_byte)),
+            bytes: DOCUMENT_BYTES.saturating_add(input_len.saturating_mul(bytes_per_byte)),
             lua_work: lua::WORK_BUDGET,
         }
     }
@@ -57,8 +73,8 @@ impl ExpansionBudget {
         self.lua_work -= limits.lua_work - remaining.lua_work;
     }
 
-    pub(crate) fn usage_since(&self, input_len: usize) -> (usize, usize, usize) {
-        let initial = Self::for_document(input_len);
+    pub(crate) fn spec_usage(&self, input_len: usize) -> (usize, usize, usize) {
+        let initial = Self::for_spec(input_len);
         (
             initial.steps - self.steps,
             initial.bytes - self.bytes,
