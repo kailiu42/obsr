@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "machines": [
+    {
+      "machine": "sign_tasks",
+      "states": [
+        "cancelled",
+        "failed",
+        "pending",
+        "running",
+        "succeeded"
+      ],
+      "initial": [
+        "pending"
+      ],
+      "transitions": [
+        [
+          "pending",
+          "cancelled"
+        ],
+        [
+          "pending",
+          "running"
+        ],
+        [
+          "running",
+          "cancelled"
+        ],
+        [
+          "running",
+          "failed"
+        ],
+        [
+          "running",
+          "pending"
+        ],
+        [
+          "running",
+          "succeeded"
+        ]
+      ]
+    },
+    {
+      "machine": "published_repos",
+      "states": [
+        "failed",
+        "published",
+        "publishing",
+        "unpublished"
+      ],
+      "initial": [
+        "publishing"
+      ],
+      "transitions": [
+        [
+          "failed",
+          "publishing"
+        ],
+        [
+          "failed",
+          "unpublished"
+        ],
+        [
+          "published",
+          "publishing"
+        ],
+        [
+          "published",
+          "unpublished"
+        ],
+        [
+          "publishing",
+          "failed"
+        ],
+        [
+          "publishing",
+          "published"
+        ],
+        [
+          "publishing",
+          "unpublished"
+        ],
+        [
+          "unpublished",
+          "publishing"
+        ]
+      ]
+    }
+  ]
+}
