@@ -67,6 +67,19 @@ impl SourceApi {
         let store = TestSourceStore::start(db.db()).await;
         let sources = BackendSourceService::connect(db.db().clone(), store.token_path())
             .expect("connect to the real source store");
+        let (idp, config) = Self::identity().await;
+        let api = Api::new(&config, db.db().pool().clone(), None, Arc::new(sources))
+            .expect("assemble source API with test services");
+        let router = configure(api, db.db()).router();
+        Self {
+            router,
+            idp,
+            store,
+            db,
+        }
+    }
+
+    pub async fn identity() -> (MockServer, ApiConfig) {
         let idp = MockServer::start().await;
         let issuer = format!("{}/realm/", idp.uri());
         Mock::given(method("GET"))
@@ -96,20 +109,7 @@ impl SourceApi {
                 .await;
         }
 
-        let api = Api::new(
-            &config(&issuer),
-            db.db().pool().clone(),
-            None,
-            Arc::new(sources),
-        )
-        .expect("assemble source API with test services");
-        let router = configure(api, db.db()).router();
-        Self {
-            router,
-            idp,
-            store,
-            db,
-        }
+        (idp, config(&issuer))
     }
 
     pub fn db(&self) -> &Db {
@@ -142,15 +142,17 @@ impl SourceApi {
             .await
     }
 
-    pub async fn send(&self, request: Request<Body>) -> TestResponse {
-        let context = format!("{} {}", request.method(), request.uri());
-        let (parts, body) = self
-            .router
+    pub async fn send_raw(&self, request: Request<Body>) -> axum::response::Response {
+        self.router
             .clone()
             .oneshot(request)
             .await
             .expect("infallible API router")
-            .into_parts();
+    }
+
+    pub async fn send(&self, request: Request<Body>) -> TestResponse {
+        let context = format!("{} {}", request.method(), request.uri());
+        let (parts, body) = self.send_raw(request).await.into_parts();
         let body = to_bytes(body, 1 << 20)
             .await
             .expect("read API response body");

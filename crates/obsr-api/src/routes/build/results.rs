@@ -1,0 +1,458 @@
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::Duration,
+};
+
+use axum::{
+    Extension,
+    extract::{Path, RawQuery, State, rejection::PathRejection},
+    http::{StatusCode, header::CONTENT_TYPE},
+    response::{IntoResponse, Response},
+};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use obsr_backend::ResultQuery;
+use obsr_db::source::{
+    packages::{PackageRepository, PgPackages},
+    projects::{PgProjects, ProjectError, ProjectRepository},
+};
+use obsr_model::{
+    types::{Arch, Md5, MultibuildName, PackageCode, ProjectName, Prpa, RepoName},
+    xml::{
+        self, BinaryList, BuildStatus, ResultList,
+        result::{RepositoryResult, ResultEntry, ResultSummary, StatusCount},
+    },
+};
+use sha2::{Digest, Sha256};
+
+use super::{
+    binaries::binary_file,
+    query::{Query, unsupported},
+};
+use crate::{
+    app::AppState,
+    authz::{Denial, Subject},
+    build::{BuildReads, access::source_package, reads},
+    error::{ApiError, XML_CONTENT_TYPE},
+    source::invalid,
+};
+
+const OLDSTATE_WAIT: Duration = Duration::from_secs(55);
+const READ_CONCURRENCY: usize = 8;
+
+pub(crate) async fn get(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    path: Result<Path<ProjectName>, PathRejection>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    let Path(project) = path.map_err(|_| invalid("project"))?;
+    let scope = state.authz.project(&subject, &project).await?;
+    let q = Query::parse(
+        raw.as_deref(),
+        &["oldstate"],
+        &["package", "repository", "arch", "code", "view"],
+        &["lastbuild", "multibuild", "locallink"],
+    )?;
+    let oldstate = q
+        .one("oldstate")
+        .map(|value| value.parse::<Md5>().map_err(|_| invalid("oldstate")))
+        .transpose()?;
+    let filter = Filter::new(project, &q)?;
+    let reads = reads(&state)?;
+    let current = filter.render(&state, scope.id(), reads).await?;
+    let Some(oldstate) = oldstate.filter(|old| old.as_str() == current.state) else {
+        return Ok(current.into_response());
+    };
+    let Ok(_permit) = state.result_slots.try_acquire() else {
+        return Ok(current.into_response());
+    };
+
+    let updated = tokio::select! {
+        () = state.build_shutdown.cancelled() => None,
+        () = tokio::time::sleep(OLDSTATE_WAIT) => None,
+        result = wait_for_change(&state, &subject, &filter, reads, &oldstate) => result?,
+    };
+    Ok(updated.unwrap_or(current).into_response())
+}
+
+async fn wait_for_change(
+    state: &AppState,
+    subject: &Subject,
+    filter: &Filter,
+    reads: &dyn BuildReads,
+    oldstate: &Md5,
+) -> Result<Option<Rendered>, ApiError> {
+    let project = &filter.backend.project;
+    let mut subscription = state.hub.subscribe(state, project.as_str()).await?;
+    loop {
+        // Subscribe before reading again so a refresh during the initial read
+        // or subscription setup cannot leave a matching oldstate asleep.
+        let scope = state.authz.project(subject, project).await?;
+        let updated = filter.render(state, scope.id(), reads).await?;
+        if updated.state != oldstate.as_str() {
+            return Ok(Some(updated));
+        }
+        drop(updated);
+        if subscription.changed().await.is_none() {
+            return Ok(None);
+        }
+    }
+}
+
+struct Filter {
+    backend: ResultQuery,
+    repositories: Vec<RepoName>,
+    arches: Vec<Arch>,
+    expand_flavors: bool,
+    views: Views,
+}
+
+impl Filter {
+    fn new(project: ProjectName, q: &Query) -> Result<Self, ApiError> {
+        let repositories: Vec<RepoName> = names(q.many("repository"), "repository")?;
+        let arches: Vec<Arch> = names(q.many("arch"), "arch")?;
+        let mut backend = ResultQuery::new(project);
+        if let [repository] = repositories.as_slice() {
+            backend.repository = Some(repository.clone());
+        }
+        if let [arch] = arches.as_slice() {
+            backend.arch = Some(arch.clone());
+        }
+        backend.packages = names(q.many("package"), "package")?;
+        backend.codes = q
+            .many("code")
+            .iter()
+            .map(|code| PackageCode::from(code.as_str()))
+            .collect();
+        backend.lastbuild = q.flag("lastbuild");
+        // Accept locallink for osc compatibility; there is no reverse link index.
+        let expand_flavors = q.flag("multibuild") && !backend.packages.is_empty();
+        Ok(Self {
+            backend,
+            repositories,
+            arches,
+            expand_flavors,
+            views: Views::new(q.many("view"))?,
+        })
+    }
+
+    async fn render(
+        &self,
+        state: &AppState,
+        project_id: i64,
+        reads: &dyn BuildReads,
+    ) -> Result<Rendered, ApiError> {
+        if !self.preflight(state, project_id).await? {
+            return Rendered::new(ResultList::default());
+        }
+        let mut results = if self.expand_flavors {
+            self.multibuild(reads).await?
+        } else {
+            let mut results = reads.status(&self.backend).await?;
+            self.retain_targets(&mut results);
+            results
+        };
+        for result in &mut results.results {
+            self.views.apply(result, reads).await?;
+        }
+        Rendered::new(results)
+    }
+
+    async fn preflight(&self, state: &AppState, project_id: i64) -> Result<bool, ApiError> {
+        let select_targets = !self.repositories.is_empty() || !self.arches.is_empty();
+        if !select_targets && self.backend.packages.is_empty() {
+            return Ok(true);
+        }
+        let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
+        let has_targets = if select_targets {
+            let meta = PgProjects
+                .load_meta(&mut conn, project_id)
+                .await
+                .map_err(|error| match error {
+                    ProjectError::NotFound => {
+                        Denial::UnknownProject(self.backend.project.clone()).into()
+                    }
+                    other => ApiError::internal(other),
+                })?;
+            let repositories = &meta.children.repositories;
+            for name in &self.repositories {
+                if !repositories.iter().any(|repo| &repo.name == name) {
+                    return Err(ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                        format!("unknown repository '{name}'"),
+                    ));
+                }
+            }
+            repositories.iter().any(|repo| {
+                matches_filter(&self.repositories, &repo.name)
+                    && repo
+                        .architectures
+                        .iter()
+                        .any(|arch| matches_filter(&self.arches, arch))
+            })
+        } else {
+            true
+        };
+        let mut checked = BTreeSet::new();
+        for requested in &self.backend.packages {
+            let source = source_package(requested)?;
+            if checked.contains(&source) {
+                continue;
+            }
+            if PgPackages
+                .get_by_name(&mut conn, project_id, &source)
+                .await
+                .map_err(ApiError::internal)?
+                .is_none()
+            {
+                return Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "unknown_package",
+                    format!("unknown package '{requested}'"),
+                ));
+            }
+            checked.insert(source);
+        }
+        Ok(has_targets)
+    }
+
+    fn retain_targets(&self, results: &mut ResultList) {
+        results.results.retain(|result| {
+            matches_filter(&self.repositories, &result.repository)
+                && matches_filter(&self.arches, &result.arch)
+        });
+    }
+
+    async fn multibuild(&self, reads: &dyn BuildReads) -> Result<ResultList, ApiError> {
+        // Discover flavors before applying the code filter, since a filtered-out
+        // base package still selects its matching flavors on that target.
+        let mut discovery = ResultQuery::new(self.backend.project.clone());
+        discovery.repository.clone_from(&self.backend.repository);
+        discovery.arch.clone_from(&self.backend.arch);
+        let mut results = reads.status(&discovery).await?;
+        self.retain_targets(&mut results);
+        let requested: BTreeSet<&str> = self
+            .backend
+            .packages
+            .iter()
+            .map(MultibuildName::as_str)
+            .collect();
+        if self.backend.lastbuild {
+            // Use the facade to resolve historical results, including a
+            // requested package missing from the current target snapshot.
+            let targets = stream::iter(results.results.into_iter().map(|target| {
+                let selected = target.entries.iter().filter_map(|entry| {
+                    let package = status_package(entry)?;
+                    let name = package.as_str();
+                    (!requested.contains(name) && is_flavor_of(name, &requested)).then_some(package)
+                });
+                let packages = self
+                    .backend
+                    .packages
+                    .iter()
+                    .chain(selected)
+                    .cloned()
+                    .collect();
+                let codes = self.backend.codes.clone();
+                async move {
+                    let mut query = ResultQuery::new(target.project);
+                    query.repository = Some(target.repository);
+                    query.arch = Some(target.arch);
+                    query.packages = packages;
+                    query.codes = codes;
+                    query.lastbuild = true;
+                    reads.status(&query).await
+                }
+            }))
+            .buffered(READ_CONCURRENCY)
+            .try_collect::<Vec<_>>()
+            .await?;
+            results.results = targets.into_iter().flat_map(|list| list.results).collect();
+        } else {
+            for target in &mut results.results {
+                target.entries.retain(|entry| {
+                    status_package(entry).is_some_and(|package| {
+                        requested.contains(package.as_str())
+                            || is_flavor_of(package.as_str(), &requested)
+                    })
+                });
+                for package in &self.backend.packages {
+                    if !target
+                        .entries
+                        .iter()
+                        .any(|entry| status_package(entry) == Some(package))
+                    {
+                        target.entries.push(ResultEntry::Status(BuildStatus {
+                            package: Some(package.clone()),
+                            code: Some(PackageCode::Unknown),
+                            ..BuildStatus::default()
+                        }));
+                    }
+                }
+                target.entries.retain(|entry| match entry {
+                    ResultEntry::Status(status) => status
+                        .code
+                        .as_ref()
+                        .is_some_and(|code| matches_filter(&self.backend.codes, code)),
+                    _ => false,
+                });
+                target
+                    .entries
+                    .sort_unstable_by(|a, b| status_package(a).cmp(&status_package(b)));
+            }
+        }
+        Ok(results)
+    }
+}
+
+fn names<T: std::str::FromStr>(values: &[String], name: &'static str) -> Result<Vec<T>, ApiError> {
+    values
+        .iter()
+        .map(|value| value.parse().map_err(|_| invalid(name)))
+        .collect()
+}
+
+fn matches_filter<T: PartialEq>(filter: &[T], value: &T) -> bool {
+    filter.is_empty() || filter.contains(value)
+}
+
+fn status_package(entry: &ResultEntry) -> Option<&MultibuildName> {
+    match entry {
+        ResultEntry::Status(status) => status.package.as_ref(),
+        _ => None,
+    }
+}
+
+fn is_flavor_of(name: &str, requested: &BTreeSet<&str>) -> bool {
+    name.split_once(':')
+        .is_some_and(|(base, _)| requested.contains(base))
+}
+
+struct Views {
+    status: bool,
+    summary: bool,
+    binarylist: bool,
+}
+
+impl Views {
+    fn new(values: &[String]) -> Result<Self, ApiError> {
+        let mut views = Self {
+            status: values.is_empty(),
+            summary: false,
+            binarylist: false,
+        };
+        for name in values {
+            match name.as_str() {
+                "status" => views.status = true,
+                "summary" => views.summary = true,
+                "binarylist" => views.binarylist = true,
+                _ => return Err(unsupported(&format!("view '{name}'"))),
+            }
+        }
+        Ok(views)
+    }
+
+    async fn apply(
+        &self,
+        target: &mut RepositoryResult,
+        reads: &dyn BuildReads,
+    ) -> Result<(), ApiError> {
+        if target.state.is_none() {
+            target.state.clone_from(&target.code);
+        }
+        let summary = self.summary.then(|| summarize(&target.entries));
+        let binaries = if self.binarylist {
+            let prpa = Prpa::new(
+                target.project.clone(),
+                target.repository.clone(),
+                target.arch.clone(),
+            );
+            let packages = target.entries.iter().filter_map(status_package).cloned();
+            let prpa = &prpa;
+            stream::iter(packages.map(|package| async move {
+                let files = reads.list_binaries(prpa, &package).await?;
+                Ok::<_, ApiError>(ResultEntry::BinaryList(BinaryList {
+                    package: Some(package),
+                    binaries: files.into_iter().map(|row| binary_file(row.file)).collect(),
+                }))
+            }))
+            .buffered(READ_CONCURRENCY)
+            .try_collect()
+            .await?
+        } else {
+            Vec::new()
+        };
+        if self.status {
+            target
+                .entries
+                .retain(|entry| matches!(entry, ResultEntry::Status(_)));
+        } else {
+            target.entries.clear();
+        }
+        target.entries.extend(binaries);
+        target.entries.extend(summary.map(ResultEntry::Summary));
+        Ok(())
+    }
+}
+
+fn summarize(entries: &[ResultEntry]) -> ResultSummary {
+    let mut counts = HashMap::new();
+    for entry in entries {
+        if let ResultEntry::Status(status) = entry
+            && let Some(code) = &status.code
+        {
+            *counts.entry(code).or_insert(0) += 1;
+        }
+    }
+    let mut counts: Vec<_> = counts
+        .into_iter()
+        .map(|(code, count)| StatusCount {
+            code: code.clone(),
+            count,
+        })
+        .collect();
+    counts.sort_unstable_by(|a, b| summary_order(&a.code).cmp(&summary_order(&b.code)));
+    ResultSummary { counts }
+}
+
+fn summary_order(code: &PackageCode) -> (u8, &str) {
+    let rank = match code {
+        PackageCode::Succeeded => 0,
+        PackageCode::Failed => 1,
+        PackageCode::Unresolvable => 2,
+        PackageCode::Broken => 3,
+        PackageCode::Scheduled => 4,
+        _ => 5,
+    };
+    (rank, code.as_str())
+}
+
+struct Rendered {
+    state: String,
+    body: String,
+}
+
+impl Rendered {
+    fn new(mut list: ResultList) -> Result<Self, ApiError> {
+        list.state = None;
+        let mut body = xml::to_string(&list).map_err(ApiError::internal)?;
+        let digest = if list.results.is_empty() {
+            0
+        } else {
+            let bytes = Sha256::digest(body.as_bytes());
+            let mut prefix = [0; 16];
+            prefix.copy_from_slice(&bytes[..16]);
+            u128::from_be_bytes(prefix)
+        };
+        let state = format!("{digest:032x}");
+        // Hash the rendered XML without its cursor, then add the attribute in
+        // place instead of serializing the potentially large matrix twice.
+        body.insert_str("<resultlist".len(), &format!(r#" state="{state}""#));
+        Ok(Self { state, body })
+    }
+
+    fn into_response(self) -> Response {
+        ([(CONTENT_TYPE, XML_CONTENT_TYPE)], self.body).into_response()
+    }
+}

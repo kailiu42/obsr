@@ -150,7 +150,7 @@ fn visible_names<N: Eq>(
     })
 }
 
-fn entry(name: String, originproject: Option<ProjectName>) -> DirectoryItem {
+pub(crate) fn entry(name: String, originproject: Option<ProjectName>) -> DirectoryItem {
     DirectoryItem::Entry(DirectoryEntry {
         name: Some(name),
         originproject,
@@ -158,7 +158,7 @@ fn entry(name: String, originproject: Option<ProjectName>) -> DirectoryItem {
     })
 }
 
-fn directory(items: Vec<DirectoryItem>, counted: bool) -> Result<Response, ApiError> {
+pub(crate) fn directory(items: Vec<DirectoryItem>, counted: bool) -> Result<Response, ApiError> {
     let count = counted
         .then(|| u32::try_from(items.len()))
         .transpose()

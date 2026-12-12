@@ -49,11 +49,11 @@ pub const RESULTS: &str = "/ui-api/v1/projects/Factory/results";
 pub const LOG: &str = "/ui-api/v1/projects/Factory/packages/hello/repositories/standard/x86_64/log";
 
 pub struct Build {
-    db: TestDb,
+    pub db: TestDb,
     source: TestSourceStore,
-    repo: TestRepoShard,
-    prpa: Prpa,
-    package: MultibuildName,
+    pub repo: TestRepoShard,
+    pub prpa: Prpa,
+    pub package: MultibuildName,
     pub lease: JobLease,
 }
 
@@ -101,9 +101,12 @@ impl Build {
         if let Some(redis) = redis {
             backend = backend.with_redis(redis.clone());
         }
+        let backend = Arc::new(backend);
         Ok(
             Api::new(config, db.pool().clone(), redis.cloned(), Arc::new(sources))?
-                .with_build_reads(Arc::new(backend))
+                .with_build_reads(backend.clone())
+                .with_workers(backend.clone())
+                .with_build_control(backend)
                 .router(),
         )
     }

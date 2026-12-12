@@ -4,6 +4,8 @@ mod group;
 mod instance;
 mod person;
 pub(crate) mod projects;
+mod published;
+mod worker;
 
 use axum::Router;
 use axum::http::StatusCode;
@@ -19,6 +21,8 @@ pub(crate) fn router() -> Router<AppState> {
         .merge(projects::router())
         .merge(files::router())
         .merge(build::router())
+        .merge(published::router())
+        .merge(worker::router())
         .merge(crate::source::meta::router())
         .route(cmd::PERSON, post(person::command))
         .route(

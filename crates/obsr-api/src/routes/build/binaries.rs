@@ -1,0 +1,227 @@
+use axum::{
+    Extension,
+    body::Body,
+    extract::{Path, RawQuery, State, rejection::PathRejection},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::Response,
+};
+use obsr_backend::{ByteRange, Download, source};
+use obsr_db::build::binaries::BinaryFile;
+use obsr_model::{
+    types::{Arch, MultibuildName, ProjectName, Prpa, RepoName},
+    xml::{
+        WireValue,
+        binary::{Binary, BinaryList},
+    },
+};
+use serde::Deserialize;
+use time::{OffsetDateTime, format_description::well_known::Rfc2822};
+
+use super::{
+    BuildFile, FilePath,
+    query::{Query, unsupported},
+};
+use crate::{
+    app::AppState,
+    authz::{ProjectScope, Subject},
+    build::{access::source_package, reads},
+    error::ApiError,
+    routes::files,
+    source::{invalid, xml},
+};
+
+#[derive(Deserialize)]
+pub(crate) struct ListPath {
+    project: ProjectName,
+    repository: RepoName,
+    arch: Arch,
+    package: String,
+}
+
+impl ListPath {
+    fn parse(
+        path: Result<Path<Self>, PathRejection>,
+    ) -> Result<(Prpa, Option<MultibuildName>), ApiError> {
+        let Path(path) = path.map_err(|_| invalid("path"))?;
+        let package = super::build_package(&path.package)?;
+        Ok((Prpa::new(path.project, path.repository, path.arch), package))
+    }
+}
+
+pub(super) async fn with_visible_project<T>(
+    state: &AppState,
+    subject: &Subject,
+    target: &Prpa,
+    package: Option<&MultibuildName>,
+    check: impl FnOnce(&ProjectScope<'_>) -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    if let Some(package) = package {
+        let name = source_package(package)?;
+        let scope = state
+            .authz
+            .package(subject, target.project(), &name)
+            .await?;
+        check(scope.project())
+    } else {
+        let scope = state.authz.project(subject, target.project()).await?;
+        check(&scope)
+    }
+}
+
+pub(crate) async fn list(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    path: Result<Path<ListPath>, PathRejection>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    let (target, package) = ListPath::parse(path)?;
+    with_visible_project(&state, &subject, &target, package.as_ref(), |_| Ok(())).await?;
+    let query = Query::parse(raw.as_deref(), &["view"], &[], &["withmd5", "nosource"])?;
+    for parameter in ["view", "withmd5", "nosource"] {
+        if query.one(parameter).is_some() {
+            return Err(unsupported(parameter));
+        }
+    }
+    let backend = reads(&state)?;
+    let binaries = if let Some(package) = package {
+        backend
+            .list_binaries(&target, &package)
+            .await?
+            .into_iter()
+            .map(|binary| binary_file(binary.file))
+            .collect()
+    } else {
+        backend
+            .list_repository(&target)
+            .await?
+            .into_iter()
+            .map(|selected| {
+                let mut file = selected.binary.file;
+                file.filename = selected.name;
+                binary_file(file)
+            })
+            .collect()
+    };
+    xml(&BinaryList {
+        package: None,
+        binaries,
+    })
+}
+
+pub(super) fn binary_file(file: BinaryFile) -> Binary {
+    Binary {
+        filename: file.filename,
+        md5: None,
+        size: Some(WireValue::Value(file.size)),
+        mtime: Some(WireValue::Value(file.mtime.unix_timestamp().max(0) as u64)),
+    }
+}
+
+pub(super) async fn download(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    path: Result<Path<FilePath>, PathRejection>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let file = BuildFile::parse(path)?;
+    let id = file.authorize(&state, &subject, |_| Ok(())).await?;
+    let name = file.file.as_str();
+    if name == "_buildinfo" {
+        // Percent-encoded spelling can bypass the static route.
+        return Err(unsupported("_buildinfo"));
+    }
+    let query = Query::parse(raw.as_deref(), &["view"], &[], &[])?;
+    if query.one("view").is_some() {
+        return Err(unsupported("view"));
+    }
+    file.preflight(&state, id).await?;
+    let backend = reads(&state)?;
+    let range = byte_range(&headers);
+    let download = if let Some(package) = &file.package {
+        backend
+            .open_binary(&file.target, package, &file.file, range)
+            .await?
+    } else {
+        backend
+            .open_repository_binary(&file.target, &file.file, range)
+            .await?
+    };
+    let content_type = match name {
+        "_buildenv" | "_statistics" => "application/xml",
+        _ => package_content_type(name),
+    };
+    stream_download(download, content_type)
+}
+
+pub(crate) async fn buildinfo(
+    State(state): State<AppState>,
+    Extension(subject): Extension<Subject>,
+    path: Result<Path<ListPath>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let (target, package) = ListPath::parse(path)?;
+    with_visible_project(&state, &subject, &target, package.as_ref(), |scope| {
+        scope.download_binaries(Some(target.repository()), Some(target.arch()))?;
+        Ok(())
+    })
+    .await?;
+    Err(unsupported("_buildinfo"))
+}
+
+pub(crate) fn package_content_type(name: &str) -> &'static str {
+    if name.ends_with(".rpm") {
+        "application/x-rpm"
+    } else if name.ends_with(".deb") {
+        "application/x-debian-package"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+pub(crate) fn byte_range(headers: &HeaderMap) -> Option<ByteRange> {
+    // File downloads share the source endpoint's single-range and If-Range rules.
+    files::byte_range(headers).map(|range| match range {
+        source::ByteRange::Inclusive { start, end } => ByteRange::Inclusive { start, end },
+        source::ByteRange::From(start) => ByteRange::From(start),
+        source::ByteRange::Suffix(len) => ByteRange::Suffix(len),
+    })
+}
+
+pub(crate) fn stream_download(
+    download: Download,
+    content_type: &'static str,
+) -> Result<Response, ApiError> {
+    let mut response = Response::new(Body::from_stream(download.body));
+    if download.content_range.is_some() {
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+    }
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(download.len));
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(range) = download.content_range {
+        headers.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&range.to_string()).map_err(ApiError::internal)?,
+        );
+    }
+    if let Some(etag) = download.etag {
+        headers.insert(
+            header::ETAG,
+            HeaderValue::try_from(etag).map_err(ApiError::internal)?,
+        );
+    }
+    if let Some(modified) = download.last_modified {
+        let mut date = OffsetDateTime::from(modified)
+            .format(&Rfc2822)
+            .map_err(ApiError::internal)?;
+        // The date fields agree with IMF-fixdate, whose UTC marker is "GMT".
+        date.truncate(date.len() - "+0000".len());
+        date.push_str("GMT");
+        headers.insert(
+            header::LAST_MODIFIED,
+            HeaderValue::try_from(date).map_err(ApiError::internal)?,
+        );
+    }
+    Ok(response)
+}

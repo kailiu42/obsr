@@ -14,6 +14,7 @@ use obsr_config::components::ApiConfig;
 use obsr_db::redis::Redis;
 use obsr_telemetry::{Health, MetricsHandle};
 use sqlx::{Connection, PgPool, postgres::PgPoolOptions};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceBuilder;
 use tower_http::{
@@ -27,7 +28,7 @@ use url::Url;
 use crate::{
     auth::{Bearer, well_known},
     authz::Authz,
-    build::{BuildReads, RepositoryUploads},
+    build::{BuildCommands, BuildReads, PublishedReads, RepositoryUploads, WorkerStatusReads},
     error::ApiError,
     middleware as api_middleware, routes, ui,
     ui::sse::{Sse, SseOptions, hub::ResultsHub},
@@ -55,11 +56,17 @@ fn meta_lock_pool(pool: &PgPool) -> PgPool {
 pub(crate) struct AppState {
     inner: Arc<StateInner>,
     pub(crate) builds: Option<Arc<dyn BuildReads>>,
+    pub(crate) build_control: Option<Arc<dyn BuildCommands>>,
+    pub(crate) published: Option<Arc<dyn PublishedReads>>,
+    pub(crate) workers: Option<Arc<dyn WorkerStatusReads>>,
     pub(crate) repository_uploads: Option<Arc<dyn RepositoryUploads>>,
     pub(crate) sse: Sse,
 }
 
 pub(crate) struct StateInner {
+    pub(crate) log_slots: Arc<Semaphore>,
+    pub(crate) result_slots: Arc<Semaphore>,
+    pub(crate) build_shutdown: CancellationToken,
     pub(crate) redis: Option<Redis>,
     pub(crate) hub: ResultsHub,
     pub(crate) pool: PgPool,
@@ -116,11 +123,18 @@ impl Api {
         let bearer = Bearer::new(&config.oidc, pool.clone(), &authz, &metadata_url)?;
         let ui = ui::Bff::new(config, &bearer)?;
         let meta_locks = meta_lock_pool(&pool);
+        let build_shutdown = CancellationToken::new();
         Ok(Self(AppState {
             builds: None,
+            build_control: None,
+            published: None,
+            workers: None,
             repository_uploads: None,
-            sse: Sse::default(),
+            sse: Sse::new(SseOptions::default(), build_shutdown.clone()),
             inner: Arc::new(StateInner {
+                log_slots: Arc::new(Semaphore::new(128)),
+                result_slots: Arc::new(Semaphore::new(256)),
+                build_shutdown,
                 redis: cache,
                 hub: ResultsHub::new(),
                 pool,
@@ -146,6 +160,27 @@ impl Api {
         self
     }
 
+    /// Configures project build commands and unpublishing.
+    #[must_use]
+    pub fn with_build_control(mut self, control: Arc<dyn BuildCommands>) -> Self {
+        self.0.build_control = Some(control);
+        self
+    }
+
+    /// Configures published repository browsing and downloads.
+    #[must_use]
+    pub fn with_published(mut self, published: Arc<dyn PublishedReads>) -> Self {
+        self.0.published = Some(published);
+        self
+    }
+
+    /// Configures worker status snapshots.
+    #[must_use]
+    pub fn with_workers(mut self, workers: Arc<dyn WorkerStatusReads>) -> Self {
+        self.0.workers = Some(workers);
+        self
+    }
+
     /// Configures repository writes before constructing the router.
     #[must_use]
     pub fn with_repository_uploads(mut self, uploads: Arc<dyn RepositoryUploads>) -> Self {
@@ -156,7 +191,7 @@ impl Api {
     /// Sets streaming quotas and timing before constructing the router.
     #[must_use]
     pub fn with_sse_options(mut self, options: SseOptions) -> Self {
-        self.0.sse = Sse::new(options);
+        self.0.sse = Sse::new(options, self.0.build_shutdown.clone());
         self
     }
 
@@ -166,7 +201,7 @@ impl Api {
             () = shutdown.cancelled() => {},
             () = self.0.hub.run(&self.0) => {},
         }
-        self.0.sse.shutdown();
+        self.0.build_shutdown.cancel();
     }
 
     #[cfg(test)]
