@@ -1,0 +1,125 @@
+import { AxeBuilder } from "@axe-core/playwright";
+import { expect, test } from "@playwright/test";
+import { anonymous } from "../src/test/fixtures";
+
+declare global {
+  interface Window {
+    cspViolations: string[];
+  }
+}
+
+test.beforeEach(async ({ page }) => {
+  await page.route("/ui-api/v1/session", (route) =>
+    route.fulfill({ json: anonymous }),
+  );
+});
+
+test("shows the desktop sidebar and remembers that it was collapsed after a reload", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/");
+
+  const places = page.getByRole("navigation", { name: "Places", exact: true });
+  const collapse = page.getByRole("button", { name: "Collapse sidebar" });
+  const expand = page.getByRole("button", { name: "Expand sidebar" });
+  await expect(places.getByRole("link", { name: "Projects" })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Places", exact: true }),
+  ).toBeHidden();
+  await collapse.click();
+  await expect(expand).toBeVisible();
+
+  await page.reload();
+  await expect(expand).toBeVisible();
+  await expand.click();
+  await expect(collapse).toBeVisible();
+});
+
+test("replaces the sidebar with bottom navigation on a narrow screen", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+
+  await expect(
+    page.getByRole("button", { name: "Collapse sidebar" }),
+  ).toBeHidden();
+  const places = page.getByRole("navigation", { name: "Places", exact: true });
+  const projects = places.getByRole("link", { name: "Projects", exact: true });
+  await expect(projects).toBeHidden();
+  await places.getByRole("button", { name: "Places", exact: true }).click();
+  await projects.click();
+  await expect(page).toHaveURL("/project");
+});
+
+test("shows package breadcrumbs, navigates to the project, and renders all footer groups", async ({
+  page,
+}) => {
+  await page.goto("/package/show/example/widgets");
+
+  const breadcrumb = page.getByRole("navigation", { name: "Breadcrumb" });
+  await expect(breadcrumb.getByRole("link", { name: "Home" })).toHaveAttribute(
+    "href",
+    "/",
+  );
+  await expect(
+    breadcrumb.getByRole("link", { name: "Projects" }),
+  ).toHaveAttribute("href", "/project");
+  await expect(breadcrumb.locator('[aria-current="page"]')).toHaveText(
+    "widgets",
+  );
+  await breadcrumb.getByRole("link", { name: "example", exact: true }).click();
+  await expect(page).toHaveURL("/project/show/example");
+  await expect(breadcrumb.locator('[aria-current="page"]')).toHaveText(
+    "example",
+  );
+
+  const footer = page.getByRole("contentinfo");
+  for (const name of ["User", "Locations", "Help", "Contact"]) {
+    await expect(
+      footer.getByRole("heading", { name, exact: true }),
+    ).toBeVisible();
+  }
+});
+
+test("renders a not-found page when an unknown URL is opened directly", async ({
+  page,
+}) => {
+  await page.goto("/does-not-exist");
+  await expect(
+    page.getByRole("heading", { name: "Page Not Found" }),
+  ).toBeVisible();
+});
+
+test("renders under the preview CSP and has no serious or critical axe violations", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const violations: string[] = [];
+    window.cspViolations = violations;
+    document.addEventListener("securitypolicyviolation", (event) => {
+      violations.push(`${event.effectiveDirective}: ${event.blockedURI}`);
+    });
+  });
+
+  const response = await page.goto("/");
+  const policy = await response?.headerValue("Content-Security-Policy");
+  expect(policy).toContain("default-src 'self'");
+  expect(policy).not.toContain("'unsafe-inline'");
+  await expect(
+    page.getByRole("link", { name: "Log In", exact: true }),
+  ).toBeVisible();
+  expect(await page.evaluate(() => window.cspViolations)).toEqual([]);
+
+  const { violations } = await new AxeBuilder({ page }).analyze();
+  expect(
+    violations
+      .filter(({ impact }) => impact === "serious" || impact === "critical")
+      .map(({ id, impact, nodes }) => ({
+        id,
+        impact,
+        targets: nodes.map(({ target }) => target),
+      })),
+  ).toEqual([]);
+});
