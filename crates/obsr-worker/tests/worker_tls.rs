@@ -1,0 +1,700 @@
+//! Black-box worker lifecycle scenarios against loopback TLS peers.
+
+#![cfg(target_os = "linux")]
+
+mod support;
+
+use std::fs;
+use std::os::unix::process::ExitStatusExt as _;
+use std::time::Duration;
+
+use axum::http::Method;
+use obsr_proto::worker::v1::session_request::Message as FromWorker;
+use obsr_proto::worker::v1::session_response::Message as ToWorker;
+use obsr_proto::worker::v1::{
+    CancelMode, Drain, JobFinished, JobOutcome, ResumeJob, SlotState, Sysrq, UpgradeRequired,
+};
+use tokio::sync::oneshot;
+use tokio::time::interval;
+use tonic::Status;
+
+use support::{
+    BINARY, BINARY_MD5, Build, CommitReply, LOG_END, LOG_START, PatchFault, Published, Session,
+    Worker, assign, cancel, renew, revision, within,
+};
+
+const LEASE: u64 = 11;
+const RENEWED: u64 = LEASE + 1;
+
+async fn ready(worker: &mut Worker, slots: u32) -> Session {
+    let mut session = worker.connect().await;
+    assert_eq!(session.hello.worker_id, "integration-worker");
+    assert_eq!(session.hello.pool, "integration");
+    assert_eq!(session.hello.slots, slots);
+    assert!(
+        session.hello.resume.is_empty(),
+        "unexpected outstanding job"
+    );
+    session.welcome().await;
+    assert_eq!(session.ready().await.free_slots, slots);
+    session
+}
+
+async fn begin(worker: &Worker, session: &mut Session, job: u64) -> Build {
+    session.send(ToWorker::AssignJob(assign(job, LEASE))).await;
+    let started = session.started(job).await;
+    assert_eq!(started.attempt, 1);
+    worker.wait_build(started.slot).await
+}
+
+fn outcome(finished: &JobFinished, expected: JobOutcome, committed: bool) {
+    assert_eq!(finished.attempt, 1, "{finished:?}");
+    assert_eq!(finished.outcome(), expected, "{finished:?}");
+    assert_eq!(finished.committed, committed, "{finished:?}");
+}
+
+fn manifest(commit: &Published, expected_outcome: JobOutcome, names: &[&str]) {
+    assert_eq!(commit.request.attempt, 1);
+    assert_eq!(commit.request.outcome(), expected_outcome);
+    let mut actual: Vec<_> = commit
+        .request
+        .files
+        .iter()
+        .map(|file| file.name.as_str())
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(actual, names, "job {} publication", commit.request.job_id);
+}
+
+/// W3: accepted staging manifest precedes JobFinished; the log is live.
+#[tokio::test]
+async fn mtls_handshake_heartbeat_and_successful_publication() {
+    // Sysrq is supported by VM backends only.
+    let mut worker = Worker::with_sandbox(1, 120, "kvm").await;
+    worker.gateway.expire_next_upload();
+    let mut session = ready(&mut worker, 1).await;
+    let heartbeat = session.heartbeat().await;
+    let [slot] = heartbeat.slots.as_slice() else {
+        panic!("expected exactly one slot in idle heartbeat: {heartbeat:?}");
+    };
+    assert_eq!(
+        (slot.slot, slot.state(), slot.job_id, slot.attempt),
+        (0, SlotState::Idle, 0, 0)
+    );
+
+    let job = 1;
+    let build = begin(&worker, &mut session, job).await;
+    let heartbeat = session.heartbeat().await;
+    let [slot] = heartbeat.slots.as_slice() else {
+        panic!("expected exactly one slot in busy heartbeat: {heartbeat:?}");
+    };
+    assert_eq!(
+        (slot.slot, slot.state(), slot.job_id, slot.attempt),
+        (0, SlotState::Busy, job, 1)
+    );
+    session
+        .send(ToWorker::Sysrq(Sysrq {
+            job_id: job,
+            attempt: 1,
+            key: "t".into(),
+        }))
+        .await;
+    within("first log bytes while the build is still running", async {
+        let mut tick = interval(Duration::from_millis(20));
+        loop {
+            let bytes = worker.gateway.live_log(job);
+            let log = String::from_utf8_lossy(&bytes);
+            if log.contains(LOG_START) && log.contains("fixture sysrq: t") {
+                break;
+            }
+            tick.tick().await;
+        }
+    })
+    .await;
+    build.finish();
+    outcome(&session.finished(job).await, JobOutcome::Succeeded, true);
+    worker.gateway.check_publication(job, 1, |calls| {
+        manifest(
+            calls[0],
+            JobOutcome::Succeeded,
+            &["demo.rpm", "logfile", "meta"],
+        );
+    });
+    assert_eq!(
+        worker.gateway.begin_count(),
+        2,
+        "an expired upload must be reacquired"
+    );
+    assert_eq!(
+        worker.storage.staged(job, "demo.rpm"),
+        b"fake rpm contents\n"
+    );
+    let log = worker.storage.staged(job, "logfile");
+    let log = String::from_utf8_lossy(&log);
+    assert!(log.contains(LOG_START) && log.contains(LOG_END), "{log}");
+    assert_eq!(
+        worker.storage.staged(job, "meta"),
+        format!("{}  demo\n{BINARY_MD5}  toolchain\n", revision()).as_bytes(),
+    );
+}
+
+/// W4: every cancellation mode has its own publication contract.
+#[tokio::test]
+async fn cancel_modes_limit_which_results_can_be_published() {
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+    for (job, mode, result, names) in [
+        (
+            1,
+            CancelMode::Kill,
+            JobOutcome::Failed,
+            &["logfile", "meta"][..],
+        ),
+        (
+            2,
+            CancelMode::Badhost,
+            JobOutcome::Badhost,
+            &["logfile"][..],
+        ),
+        (3, CancelMode::Discard, JobOutcome::Badhost, &[][..]),
+    ] {
+        let build = begin(&worker, &mut session, job).await;
+        session.send(ToWorker::CancelJob(cancel(job, mode))).await;
+        let finished = session.finished(job).await;
+        if mode == CancelMode::Discard {
+            assert!(!finished.committed, "discarded build committed");
+            worker.gateway.check_publication(job, 0, |_| {});
+        } else {
+            outcome(&finished, result, true);
+            worker
+                .gateway
+                .check_publication(job, 1, |calls| manifest(calls[0], result, names));
+            let log = worker.storage.staged(job, "logfile");
+            let log = String::from_utf8_lossy(&log);
+            assert!(log.contains(LOG_START) && !log.contains(LOG_END), "{log}");
+        }
+        build.wait_for_kill().await;
+    }
+}
+
+/// W4: no arrival order permits KILL to supersede DISCARD.
+#[tokio::test]
+async fn discard_wins_against_kill_in_both_delivery_orders() {
+    let mut worker = Worker::start(1, 120).await;
+    worker.hold_kills();
+    let mut session = ready(&mut worker, 1).await;
+    for (job, first, second) in [
+        (1, CancelMode::Kill, CancelMode::Discard),
+        (2, CancelMode::Discard, CancelMode::Kill),
+    ] {
+        let build = begin(&worker, &mut session, job).await;
+        session.send(ToWorker::CancelJob(cancel(job, first))).await;
+        build.wait_for_kill().await;
+        session.send(ToWorker::CancelJob(cancel(job, second))).await;
+        session.barrier().await;
+        build.release_kill();
+        assert!(
+            !session.finished(job).await.committed,
+            "{first:?} followed by {second:?}"
+        );
+        worker.gateway.check_publication(job, 0, |_| {});
+    }
+}
+
+/// W1/W2: only a higher lease confirms resume, and lease replacement does not rebuild.
+#[tokio::test]
+async fn disconnected_jobs_resume_on_renewal_or_reassignment() {
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+    for (job, reassigned) in [(1, false), (2, true)] {
+        let build = begin(&worker, &mut session, job).await;
+        session.cut().await;
+        session = worker.connect().await;
+        assert_eq!(
+            session.hello.resume,
+            [ResumeJob {
+                job_id: job,
+                attempt: 1,
+                lease_id: LEASE
+            }]
+        );
+        session.welcome().await;
+        let update = if reassigned {
+            ToWorker::AssignJob(assign(job, RENEWED))
+        } else {
+            ToWorker::LeaseRenewed(renew(job, RENEWED))
+        };
+        session.send(update).await;
+        session.barrier().await;
+        build.finish();
+        outcome(&session.finished(job).await, JobOutcome::Succeeded, true);
+        assert_eq!(
+            worker.gateway.starts(job),
+            1,
+            "resume started a duplicate build"
+        );
+        worker.gateway.check_publication(job, 1, |calls| {
+            assert_eq!(calls[0].request.lease_id, RENEWED);
+            assert_eq!(calls[0].capability_generation, RENEWED);
+        });
+    }
+}
+
+/// W2: rejected and unconfirmed assignments are stopped without publication.
+#[tokio::test]
+async fn discarded_or_unconfirmed_resume_never_commits() {
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+    for (job, explicit) in [(1, true), (2, false)] {
+        let build = begin(&worker, &mut session, job).await;
+        session.cut().await;
+        session = worker.connect().await;
+        assert_eq!(
+            session.hello.resume,
+            [ResumeJob {
+                job_id: job,
+                attempt: 1,
+                lease_id: LEASE
+            }]
+        );
+        session.welcome().await;
+        let update = if explicit {
+            ToWorker::CancelJob(cancel(job, CancelMode::Discard))
+        } else {
+            // A delayed renewal from the previous session is not confirmation.
+            ToWorker::LeaseRenewed(renew(job, LEASE))
+        };
+        session.send(update).await;
+        assert!(
+            !session.finished(job).await.committed,
+            "lost attempt must be released"
+        );
+        worker.gateway.check_publication(job, 0, |_| {});
+        build.wait_for_kill().await;
+    }
+}
+
+/// W5/W8: gRPC and storage fencing, plus publication mismatch, release failed attempts.
+#[tokio::test]
+async fn fenced_and_mismatched_results_are_not_committed() {
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+
+    worker.gateway.script([CommitReply::Rejected]);
+    begin(&worker, &mut session, 1).await.finish();
+    assert!(
+        !session.finished(1).await.committed,
+        "gRPC fencing must not commit"
+    );
+    worker.gateway.check_publication(1, 1, |_| {});
+
+    worker.storage.patch_faults([PatchFault::Fenced]);
+    begin(&worker, &mut session, 2).await.finish();
+    assert!(
+        !session.finished(2).await.committed,
+        "storage fencing must not commit"
+    );
+    worker.gateway.check_publication(2, 0, |_| {});
+
+    worker.gateway.script([CommitReply::Mismatch]);
+    begin(&worker, &mut session, 3).await.finish();
+    outcome(&session.finished(3).await, JobOutcome::Badhost, false);
+    worker.gateway.check_publication(3, 1, |_| {});
+}
+
+/// W5: an authoritative cancellation changes the allowed manifest after a failed fence check.
+#[tokio::test]
+async fn fencing_reclassifies_a_racing_kill_without_losing_immutable_results() {
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+    let (enter, entered) = oneshot::channel();
+    let (send, reply) = oneshot::channel();
+    worker.gateway.script([CommitReply::Held {
+        entered: enter,
+        reply,
+    }]);
+    let job = 1;
+    begin(&worker, &mut session, job).await.finish();
+    within("first commit request", entered)
+        .await
+        .expect("held commit arrived");
+    session
+        .send(ToWorker::CancelJob(cancel(job, CancelMode::Kill)))
+        .await;
+    session.barrier().await;
+    send.send(Err(Status::failed_precondition(
+        "fixture disallows successful result after kill",
+    )))
+    .expect("return cancellation fence to client");
+    outcome(&session.finished(job).await, JobOutcome::Failed, true);
+    worker.gateway.check_publication(job, 2, |calls| {
+        manifest(
+            calls[0],
+            JobOutcome::Succeeded,
+            &["demo.rpm", "logfile", "meta"],
+        );
+        manifest(calls[1], JobOutcome::Failed, &["logfile", "meta"]);
+        for file in &calls[1].request.files {
+            assert!(
+                calls[0].request.files.contains(file),
+                "reclassification changed {file:?}"
+            );
+        }
+    });
+}
+
+/// W6: both overflow and malformed capability must be rejected before JobStarted.
+#[tokio::test]
+async fn unavailable_slots_and_malformed_capabilities_are_rejected() {
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+    let mut malformed = assign(1, LEASE);
+    malformed.capability_token = "not-a-capability".into();
+    session.send(ToWorker::AssignJob(malformed)).await;
+    outcome(&session.finished(1).await, JobOutcome::Badhost, false);
+
+    let build = begin(&worker, &mut session, 2).await;
+    session.send(ToWorker::AssignJob(assign(3, LEASE))).await;
+    outcome(&session.finished(3).await, JobOutcome::Badhost, false);
+    worker.gateway.check_publication(1, 0, |_| {});
+    worker.gateway.check_publication(3, 0, |_| {});
+    build.finish();
+    outcome(&session.finished(2).await, JobOutcome::Succeeded, true);
+}
+
+/// W7: retry an idempotent commit on UNAVAILABLE with the newest lease and capability.
+#[tokio::test]
+async fn unavailable_commit_retries_with_renewed_lease() {
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+    let (enter, entered) = oneshot::channel();
+    let (send, reply) = oneshot::channel();
+    worker.gateway.script([
+        CommitReply::Held {
+            entered: enter,
+            reply,
+        },
+        CommitReply::AlreadyCommitted,
+    ]);
+    let job = 1;
+    begin(&worker, &mut session, job).await.finish();
+    within("first commit request", entered)
+        .await
+        .expect("held commit arrived");
+    session
+        .send(ToWorker::LeaseRenewed(renew(job, RENEWED)))
+        .await;
+    session.barrier().await;
+    send.send(Err(Status::unavailable(
+        "fixture lost the first commit response",
+    )))
+    .expect("return unavailable commit response");
+    outcome(&session.finished(job).await, JobOutcome::Succeeded, true);
+    worker.gateway.check_publication(job, 2, |calls| {
+        assert_eq!(calls[0].request.lease_id, LEASE);
+        assert_eq!(calls[1].request.lease_id, RENEWED);
+        assert_eq!(calls[1].capability_generation, RENEWED);
+        assert_eq!(calls[0].request.files, calls[1].request.files);
+    });
+}
+
+#[tokio::test]
+async fn upload_resumes_after_disconnect_offset_conflict_and_capability_rotation() {
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+    let (enter, entered) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    worker.storage.patch_faults([
+        PatchFault::Disconnect(4),
+        PatchFault::OffsetMismatch(3),
+        PatchFault::Unauthorized {
+            entered: enter,
+            release: released,
+        },
+    ]);
+    let job = 1;
+    begin(&worker, &mut session, job).await.finish();
+    within("old-capability PATCH after both offset recoveries", entered)
+        .await
+        .expect("fixture upload reached unauthorized gate");
+    session
+        .send(ToWorker::LeaseRenewed(renew(job, RENEWED)))
+        .await;
+    session.barrier().await;
+    worker.storage.require_lease(RENEWED);
+    release.send(()).expect("reply 401 to old-capability PATCH");
+    outcome(&session.finished(job).await, JobOutcome::Succeeded, true);
+    worker.gateway.check_publication(job, 1, |calls| {
+        assert_eq!(calls[0].capability_generation, RENEWED);
+    });
+
+    let seen = worker.storage.take_seen();
+    let [head, cut, reconcile, conflict, expired, renewed, ..] = seen.as_slice() else {
+        panic!("missing resumable upload requests: {seen:?}");
+    };
+    assert_eq!(head.method, Method::HEAD);
+    assert_eq!(cut.method, Method::PATCH);
+    assert_eq!(cut.offset, Some(0));
+    assert_eq!(reconcile.method, Method::HEAD);
+    assert_eq!(
+        conflict.offset,
+        Some(4),
+        "resume at retained prefix after disconnect"
+    );
+    assert_eq!((expired.lease, expired.offset), (LEASE, Some(7)));
+    assert_eq!((renewed.lease, renewed.offset), (RENEWED, Some(7)));
+    assert_eq!(
+        cut.name, renewed.name,
+        "resume the affected file, not a new file"
+    );
+    assert_eq!(
+        worker.storage.staged(job, "demo.rpm"),
+        b"fake rpm contents\n"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_slots_share_verified_download_and_later_job_hits_cache() {
+    let mut worker = Worker::start(2, 120).await;
+    let mut session = ready(&mut worker, 2).await;
+    let (entered, release) = worker.storage.hold_binary();
+    session.send(ToWorker::AssignJob(assign(1, LEASE))).await;
+    let first = session.started(1).await;
+    within("first slot's binary GET", entered)
+        .await
+        .expect("binary transfer entered gate");
+    session.send(ToWorker::AssignJob(assign(2, LEASE))).await;
+    let second = session.started(2).await;
+    assert_ne!(
+        first.slot, second.slot,
+        "two concurrent assignments shared one slot"
+    );
+    within(
+        "second slot to begin input retrieval while the first GET is pending",
+        async {
+            let mut tick = interval(Duration::from_millis(10));
+            while worker.storage.source_fetches() < 2 {
+                tick.tick().await;
+            }
+        },
+    )
+    .await;
+    release.send(()).expect("unblock first binary GET");
+    let first = worker.wait_build(first.slot).await;
+    let second = worker.wait_build(second.slot).await;
+    assert_eq!(
+        worker.storage.binary_fetches(),
+        1,
+        "duplicate GET on overlapping builds"
+    );
+    assert_eq!(
+        fs::read(worker.cache_file()).expect("verified cache entry"),
+        BINARY
+    );
+    first.finish();
+    second.finish();
+    within("both jobs to finish", async {
+        let mut seen = [false; 2];
+        while seen.contains(&false) {
+            if let FromWorker::JobFinished(finished) = session.next().await {
+                outcome(&finished, JobOutcome::Succeeded, true);
+                let index = usize::try_from(finished.job_id - 1).expect("fixture job fits usize");
+                assert!(
+                    !std::mem::replace(&mut seen[index], true),
+                    "duplicate JobFinished: {finished:?}"
+                );
+            }
+        }
+    })
+    .await;
+
+    begin(&worker, &mut session, 3).await.finish();
+    outcome(&session.finished(3).await, JobOutcome::Succeeded, true);
+    assert_eq!(
+        worker.storage.binary_fetches(),
+        1,
+        "cache hit sent a new binary GET"
+    );
+}
+
+#[tokio::test]
+async fn failed_binary_download_leaves_no_cache_payload() {
+    let mut worker = Worker::start(1, 120).await;
+    worker.storage.corrupt_binary();
+    let mut session = ready(&mut worker, 1).await;
+    session.send(ToWorker::AssignJob(assign(1, LEASE))).await;
+    session.started(1).await;
+    outcome(&session.finished(1).await, JobOutcome::Badhost, true);
+    worker.gateway.check_publication(1, 1, |calls| {
+        manifest(calls[0], JobOutcome::Badhost, &["logfile"]);
+    });
+    assert_eq!(
+        worker.storage.binary_fetches(),
+        1,
+        "digest failure must be terminal"
+    );
+    assert!(
+        !worker.cache_file().exists(),
+        "unverified payload became a cache hit"
+    );
+    assert!(
+        worker.cache_temp_is_empty(),
+        "failed download left scratch files behind"
+    );
+}
+
+#[tokio::test]
+async fn untrusted_input_never_receives_attempt_credentials() {
+    let mut worker = Worker::start(1, 120).await;
+    worker.use_untrusted_input();
+    let mut session = ready(&mut worker, 1).await;
+    session.send(ToWorker::AssignJob(assign(1, LEASE))).await;
+    session.started(1).await;
+    outcome(&session.finished(1).await, JobOutcome::Badhost, true);
+    assert_eq!(
+        worker.untrusted_input_gets(),
+        0,
+        "worker contacted an untrusted HTTPS origin"
+    );
+}
+
+#[tokio::test]
+async fn oidc_refresh_reads_rotated_secret_and_resumes_active_build() {
+    let mut worker = Worker::start(1, 2).await;
+    let mut session = ready(&mut worker, 1).await;
+    let job = 1;
+    let build = begin(&worker, &mut session, job).await;
+    let original = session.access_generation;
+    worker.rotate_secret();
+    session = worker.connect().await;
+    assert!(
+        session.access_generation > original,
+        "reconnected with original OIDC token"
+    );
+    assert_eq!(
+        session.hello.resume,
+        [ResumeJob {
+            job_id: job,
+            attempt: 1,
+            lease_id: LEASE
+        }]
+    );
+    session.welcome().await;
+    session
+        .send(ToWorker::LeaseRenewed(renew(job, RENEWED)))
+        .await;
+    session.barrier().await;
+    build.finish();
+    outcome(&session.finished(job).await, JobOutcome::Succeeded, true);
+    worker.gateway.check_publication(job, 1, |calls| {
+        assert!(
+            calls[0].access_generation > original,
+            "commit used the original OIDC token"
+        );
+    });
+    assert_eq!(
+        worker.gateway.starts(job),
+        1,
+        "refresh started a duplicate build"
+    );
+    let output = worker.output();
+    for secret in [
+        "fixture-access-",
+        "obsrcap.fixture-",
+        "initial-test-secret",
+        "rotated-test-secret",
+    ] {
+        assert!(
+            !output.contains(secret),
+            "daemon output contained a credential"
+        );
+    }
+}
+
+/// W9: draining rejects assignments, withholds Ready, and allows active results to finish.
+#[tokio::test]
+async fn drain_withholds_capacity_but_allows_active_publication() {
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+    let build = begin(&worker, &mut session, 1).await;
+    session
+        .send(ToWorker::Drain(Drain {
+            reason: "fixture drain".into(),
+        }))
+        .await;
+    session.send(ToWorker::AssignJob(assign(2, LEASE))).await;
+    outcome(&session.finished(2).await, JobOutcome::Badhost, false);
+    build.finish();
+    outcome(&session.finished(1).await, JobOutcome::Succeeded, true);
+    within("idle heartbeat after draining", async {
+        loop {
+            match session.next().await {
+                FromWorker::Ready(_) => panic!("draining reported available build capacity"),
+                FromWorker::Heartbeat(heartbeat)
+                    if heartbeat
+                        .slots
+                        .iter()
+                        .all(|slot| slot.state() == SlotState::Idle) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    worker.gateway.check_publication(1, 1, |_| {});
+}
+
+#[tokio::test]
+async fn upgrade_exits_and_reports_minimum_version_after_active_publication() {
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+    let build = begin(&worker, &mut session, 1).await;
+    session
+        .send(ToWorker::UpgradeRequired(UpgradeRequired {
+            minimum_worker_version: "99.0.0".into(),
+            message: "fixture upgrade".into(),
+        }))
+        .await;
+    session.barrier().await;
+    build.finish();
+    within("attempt to finish during upgrade drain", async {
+        loop {
+            match session.next().await {
+                FromWorker::Ready(_) => panic!("draining reported available build capacity"),
+                FromWorker::JobFinished(finished) if finished.job_id == 1 => {
+                    outcome(&finished, JobOutcome::Succeeded, true);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    worker.gateway.check_publication(1, 1, |_| {});
+    let exit = worker.exited().await;
+    assert_eq!(exit.signal(), None, "upgrade should be an orderly exit");
+    assert!(!exit.success(), "upgrade-required exit must be nonzero");
+    assert!(
+        worker.stderr().contains("99.0.0"),
+        "minimum worker version absent from stderr"
+    );
+}
+
+#[tokio::test]
+async fn sigterm_drain_timeout_commits_only_badhost_log() {
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+    let build = begin(&worker, &mut session, 1).await;
+    worker.terminate();
+    outcome(&session.finished(1).await, JobOutcome::Badhost, true);
+    build.wait_for_kill().await;
+    worker.gateway.check_publication(1, 1, |calls| {
+        manifest(calls[0], JobOutcome::Badhost, &["logfile"]);
+    });
+    assert!(
+        worker.exited().await.success(),
+        "SIGTERM should drain successfully"
+    );
+}
