@@ -80,7 +80,7 @@ module dispatch {
   }
   type Worker = { route: int, session: int, online: bool, draining: bool }
   type Ghost = {
-    commitOk: bool, monotone: bool, transitionOk: bool, epochOk: bool,
+    issuanceOk: bool, commitOk: bool, monotone: bool, transitionOk: bool, epochOk: bool,
     badhostOk: bool, renewOk: bool, lastEdge: (str, str), edgesSeen: Set[(str, str)]
   }
   type State = {
@@ -113,7 +113,7 @@ module dispatch {
     faults: Map("crash" -> 0, "session" -> 0, "leader" -> 0, "redis" -> 0,
                 "loss" -> 0, "duplicate" -> 0),
     ghost: {
-      commitOk: true, monotone: true, transitionOk: true, epochOk: true,
+      issuanceOk: true, commitOk: true, monotone: true, transitionOk: true, epochOk: true,
       badhostOk: true, renewOk: true, lastEdge: NO_EDGE, edgesSeen: Set()
     }
   }
@@ -149,11 +149,15 @@ module dispatch {
     val after = nextJob.row
     val edge = (before.status, after.status)
     val changed = before.status != after.status
+    // A claim or session transfer issues a new credential. Compare the
+    // actual write with the pre-transaction sequence, not with itself.
+    val issued = active(after) and (not(active(before)) or before.session != after.session)
     val valid = if (before.status == "absent") INITIAL.contains(after.status)
                 else TRANSITIONS.contains(edge)
     val track = BOUNDS.trackEdges and changed
     s.with("jobs", s.jobs.set(j, nextJob)).with("ghost",
       s.ghost
+        .with("issuanceOk", s.ghost.issuanceOk and (not(issued) or after.lastLease > s.sequence))
         .with("monotone", s.ghost.monotone and before.attempt <= after.attempt
                          and before.lastLease <= after.lastLease)
         .with("transitionOk", s.ghost.transitionOk and (not(changed) or valid))
@@ -207,7 +211,15 @@ module dispatch {
   action Enqueue = {
     nondet j = JOBS.filter(mayEnqueue).oneOf()
     nondet sign = (if (job(j).replaces == 0) Bool else Set(row(j).sign)).oneOf()
-    enqueueAt(j, state.epoch, sign)
+    nondet e = 1.to(state.epoch).oneOf()
+    enqueueAt(j, e, sign)
+  }
+
+  // Fair subset of Enqueue: a reserved revision has already been requested.
+  // Ordinary source arrivals are external inputs and need not occur.
+  action enqueueReserved(j: int): bool = all {
+    job(j).replaces != 0,
+    enqueueAt(j, state.epoch, row(j).sign)
   }
 
   def occupied(w: int): int =
@@ -317,7 +329,8 @@ module dispatch {
   action RequestCancel = {
     nondet j = JOBS.oneOf()
     nondet mode = CANCEL_MODES.oneOf()
-    requestCancelAt(j, state.epoch, mode)
+    nondet e = 1.to(state.epoch).oneOf()
+    requestCancelAt(j, e, mode)
   }
 
   def maySupersede(old: int, replacement: int): bool = all {
@@ -350,7 +363,8 @@ module dispatch {
     nondet old = JOBS.oneOf()
     nondet replacement = JOBS.filter(j => maySupersede(old, j)).oneOf()
     nondet sign = Bool.oneOf()
-    supersedeAt(old, replacement, state.epoch, sign)
+    nondet e = 1.to(state.epoch).oneOf()
+    supersedeAt(old, replacement, e, sign)
   }
 
   // Drain -> no new claims; existing slots may still report and finish (OBSR-23).
@@ -511,7 +525,8 @@ module dispatch {
   action giveUpFor(j: int): bool = giveUpAt(j, state.epoch)
   action GiveUp = {
     nondet j = JOBS.oneOf()
-    giveUpFor(j)
+    nondet e = 1.to(state.epoch).oneOf()
+    giveUpAt(j, e)
   }
 
   // PgSignTaskQueue::complete / requeue_expired. One abstract settlement;
@@ -583,7 +598,7 @@ module dispatch {
     // The worker on inactive rows is irrelevant; avoid reading past the map.
     val w = if (active(a.row)) worker(a.row.worker)
             else { route: 0, session: 0, online: false, draining: false }
-    val lease = state.sequence + 1
+    val lease = if (BUGS.contains("handover_reuses_lease")) a.row.lastLease else state.sequence + 1
     all {
       a.accepted, lockLive(a.row, token(a.row)), a.row.cancel == "",
       w.online, a.row.session != w.session,
@@ -647,7 +662,7 @@ module dispatch {
     job(j).messages.map(m => m.token).union(if (active(row(j))) Set(token(row(j))) else Set())
 
   // D-S1: explicitly quantify the known tokens, including old in-flight tokens.
-  invariant dS1 = JOBS.forall(j =>
+  invariant dS1 = state.ghost.issuanceOk and JOBS.forall(j =>
     knownTokens(j).filter(t => lockLive(row(j), t)).map(t => (t.attempt, t.lease)).size() <= 1)
   // D-S2: validate the pre-state of every fresh accepted commit, not replays.
   invariant dS2 = state.ghost.commitOk
@@ -685,6 +700,7 @@ module dispatch {
     weakFair(Tick, state),
     WORKERS.forall(w => weakFair(connectFor(w), state)),
     JOBS.forall(j => all {
+      weakFair(enqueueReserved(j), state),
       MESSAGE_KINDS.forall(kind => weakFair(deliverFor(j, kind), state)),
       weakFair(claimFor(j), state),
       weakFair(reapFor(j), state),
@@ -711,7 +727,9 @@ module dispatch {
       eventually(row(j).status != "building"))))
   temporal dL3 = fair implies JOBS.forall(j =>
     always((active(row(j)) and row(j).leaseTicks == 0) implies eventually(not(active(row(j))))))
-  temporal liveness = all { dL1, dL2, dL3 }
+  temporal dL4 = fair implies JOBS.forall(j =>
+    always((job(j).replaces != 0) implies eventually(row(j).status != "absent")))
+  temporal liveness = all { dL1, dL2, dL3, dL4 }
 }
 
 module dispatch_tlc {
@@ -787,5 +805,15 @@ module dispatch_bug_commit_no_lease {
   import dispatch(BOUNDS = TLC, BUGS = Set("commit_no_lease")) as M
   action init = M::init
   action step = any { M::Enqueue, M::Claim, M::Deliver, M::Commit, M::Tick, M::Idle }
+  invariant safety = M::safety
+}
+
+module dispatch_bug_handover_reuses_lease {
+  import dispatch_bounds.TLC
+  import dispatch(BOUNDS = TLC, BUGS = Set("handover_reuses_lease")) as M
+  action init = M::init
+  action step = any {
+    M::Enqueue, M::Claim, M::Deliver, M::SessionDrop, M::Connect, M::Reconnect, M::Idle
+  }
   invariant safety = M::safety
 }
