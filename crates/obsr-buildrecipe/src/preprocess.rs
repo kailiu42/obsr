@@ -44,6 +44,7 @@ pub struct Line {
     /// In strict spec parsing, generated and included lines inherit the current root line.
     pub number: usize,
     /// Logical line bytes before expansion, excluding the final LF.
+    /// For a pending config join, this is just the current physical line.
     pub raw: BString,
     /// How the line was processed.
     pub kind: LineKind,
@@ -59,10 +60,11 @@ pub enum LineKind {
     Skipped,
     /// A conditional control with no directive text for the reader.
     Conditional,
-    /// A config condition whose final physical line is still read as a raw directive.
-    /// `Build/Rpm.pm:918-945` skips saving the expansion, so `Build.pm:445-552`
-    /// reads the unexpanded source bytes instead.
-    UnexpandedConditional(BString),
+    /// A physical config line read as a raw directive: the final line of an
+    /// evaluated condition, or any line still awaiting continuation (even at EOF).
+    /// `Build/Rpm.pm:844,857-875,918-945` leaves these entries unexpanded
+    /// for the config reader in `Build.pm:394-406,445-552`.
+    Unexpanded(BString),
     /// A spec condition whose argument was evaluated, regardless of its result.
     EvaluatedConditional,
 }
@@ -288,10 +290,18 @@ impl Source {
     }
 }
 
+#[derive(Clone)]
 struct InputLine<'a> {
     bytes: Cow<'a, [u8]>,
     source: Source,
     generated: bool,
+}
+
+enum Pulled<'a> {
+    Logical(InputLine<'a>),
+    NeededForBuild(InputLine<'a>),
+    MacroBlock(InputLine<'a>),
+    Verbatim(InputLine<'a>),
 }
 
 struct Pending {
@@ -544,23 +554,39 @@ impl<'input> Preprocessor<'input> {
         })
     }
 
-    fn pull_logical(&mut self) -> Option<(InputLine<'input>, bool)> {
+    fn pull_logical(&mut self) -> Option<Pulled<'input>> {
         while let Some(line) = self.pull() {
-            if self.spec.is_some() && needed_for_build(&line.bytes).is_some() {
-                return Some((line, true));
-            }
-            if let Some(mut joined) = self.joining.take() {
-                if joined.add(line) {
-                    self.joining = Some(joined);
-                } else {
-                    return Some((joined.line, false));
+            if (self.spec.is_some() || self.mode == Mode::Config)
+                && needed_for_build(&line.bytes).is_some()
+            {
+                if self.spec.is_some() {
+                    return Some(Pulled::NeededForBuild(line));
                 }
+                continue;
+            }
+            let config_source = self.mode == Mode::Config && !line.generated;
+            // Config blocks are separate entries even in the middle of a join.
+            if config_source && trim(&line.bytes).eq_ignore_ascii_case(b"macros:") {
+                return Some(Pulled::MacroBlock(line));
+            }
+            let verbatim = if let Some(mut joined) = self.joining.take() {
+                let physical = config_source.then(|| line.clone());
+                if !joined.add(line) {
+                    return Some(Pulled::Logical(joined.line));
+                }
+                self.joining = Some(joined);
+                physical
             } else if !line.generated
                 && let Some(rule) = join_rule(&line.bytes)
             {
+                let physical = config_source.then(|| line.clone());
                 self.joining = Some(Multiline { line, rule });
+                physical
             } else {
-                return Some((line, false));
+                return Some(Pulled::Logical(line));
+            };
+            if let Some(physical) = verbatim {
+                return Some(Pulled::Verbatim(physical));
             }
         }
         None
@@ -823,22 +849,26 @@ impl<'input> Preprocessor<'input> {
     }
 
     fn next_line(&mut self) -> Option<Line> {
-        while let Some((line, needed_for_build)) = self.pull_logical() {
-            if needed_for_build {
-                let expanded = BString::from(line.bytes.as_ref());
-                return Some(line.finish(LineKind::Active(expanded)));
-            }
-            if self.mode == Mode::Config
-                && !line.generated
-                && trim(&line.bytes).eq_ignore_ascii_case(b"macros:")
-            {
-                let blob = self.macro_blob();
-                return Some(line.finish(if self.skip.is_active() {
-                    LineKind::Active(blob)
-                } else {
-                    LineKind::Skipped
-                }));
-            }
+        while let Some(pulled) = self.pull_logical() {
+            let line = match pulled {
+                Pulled::Logical(line) => line,
+                Pulled::NeededForBuild(line) => {
+                    let expanded = BString::from(line.bytes.as_ref());
+                    return Some(line.finish(LineKind::Active(expanded)));
+                }
+                Pulled::MacroBlock(line) => {
+                    let blob = self.macro_blob();
+                    return Some(line.finish(if self.skip.is_active() {
+                        LineKind::Active(blob)
+                    } else {
+                        LineKind::Skipped
+                    }));
+                }
+                Pulled::Verbatim(line) => {
+                    let raw = BString::from(line.bytes.as_ref());
+                    return Some(line.finish(LineKind::Unexpanded(raw)));
+                }
+            };
             if trim_start(&line.bytes).starts_with(b"#") && !line.bytes.starts_with(b"#!") {
                 if self.mode == Mode::Spec
                     && self.spec.is_none()
@@ -921,7 +951,7 @@ impl<'input> Preprocessor<'input> {
                         .rsplit(|&b| b == b'\n')
                         .next()
                         .unwrap_or_default();
-                    LineKind::UnexpandedConditional(BString::from(raw))
+                    LineKind::Unexpanded(BString::from(raw))
                 } else {
                     self.evaluated_conditional()
                 };
@@ -1156,6 +1186,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_config_emits_physical_lines_awaiting_continuation() {
+        let input = b"%define foo a \\\nPrefer: b \\\nc\n%{?x:\nPrefer: m\n";
+        let lines = |mode| {
+            Preprocessor::new(input, MacroTable::new(), mode)
+                .map(|line| (line.number, line.kind))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines(Mode::Config),
+            [
+                (1, LineKind::Unexpanded("%define foo a \\".into())),
+                (2, LineKind::Unexpanded("Prefer: b \\".into())),
+                (3, LineKind::Active("".into())),
+                (4, LineKind::Unexpanded("%{?x:".into())),
+                (5, LineKind::Unexpanded("Prefer: m".into())),
+            ]
+        );
+        assert_eq!(lines(Mode::Spec), [(3, LineKind::Active("".into()))]);
+    }
+
+    #[test]
+    fn config_macro_block_is_one_entry_outside_the_join() {
+        let input = b"%define foo a \\\nmacros:\nX\n:macros\nb\n";
+        let mut pp = Preprocessor::new(input, MacroTable::new(), Mode::Config);
+        let lines: Vec<_> = pp.by_ref().map(|line| (line.number, line.kind)).collect();
+        assert_eq!(
+            lines,
+            [
+                (1, LineKind::Unexpanded("%define foo a \\".into())),
+                (2, LineKind::Active("macros:\nX\n".into())),
+                (3, LineKind::Active("".into())),
+            ]
+        );
+        assert_eq!(pp.macros().body(b"foo"), Some(b"a \nb".as_slice()));
+    }
+
+    #[test]
+    fn config_needed_for_build_does_not_end_the_join() {
+        let input = b"%define foo a \\\n#neededforbuild x\nb\n";
+        let mut pp = Preprocessor::new(input, MacroTable::new(), Mode::Config);
+        let lines: Vec<_> = pp.by_ref().map(|line| (line.number, line.kind)).collect();
+        assert_eq!(
+            lines,
+            [
+                (1, LineKind::Unexpanded("%define foo a \\".into())),
+                (3, LineKind::Active("".into())),
+            ]
+        );
+        assert_eq!(pp.macros().body(b"foo"), Some(b"a \nb".as_slice()));
+    }
+
+    #[test]
     fn config_keeps_source_conditions_but_not_generated_ones() {
         let input = b"  Prefer: a %if 1\n%if 0\nx\n%endif\n";
         let kinds: Vec<_> = Preprocessor::new(input, MacroTable::new(), Mode::Config)
@@ -1164,8 +1246,8 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                LineKind::UnexpandedConditional("  Prefer: a %if 1".into()),
-                LineKind::UnexpandedConditional("%if 0".into()),
+                LineKind::Unexpanded("  Prefer: a %if 1".into()),
+                LineKind::Unexpanded("%if 0".into()),
                 LineKind::Skipped,
                 LineKind::Conditional,
             ]
