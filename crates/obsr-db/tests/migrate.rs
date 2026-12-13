@@ -420,6 +420,90 @@ async fn sign_task_deferrals_preserve_existing_tasks() {
 }
 
 #[tokio::test]
+async fn served_empty_migrations_preserve_legacy_publications() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    const BEFORE_SERVED_EMPTY: i64 = 20261213130100;
+    const EXPAND_SERVED_EMPTY: i64 = 20261213140000;
+    const VALIDATE_SERVED_EMPTY: i64 = 20261213140100;
+    const SERVED_EMPTY_CHECK: &str = "SELECT convalidated FROM pg_constraint
+                                     WHERE conrelid = 'published_repos'::regclass
+                                       AND conname = 'published_repos_served_empty_check'";
+
+    let fixture = TestDb::empty().await;
+    let pool = fixture.db().pool();
+    MIGRATOR
+        .run_to(BEFORE_SERVED_EMPTY, pool)
+        .await
+        .expect("apply migrations before served_empty");
+    sqlx::query(
+        "WITH shards AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src', 'source', 'https://src.test', 'https://src.test'),
+                    ('repo', 'results', 'https://repo.test', 'https://repo.test')
+             RETURNING id, kind
+         ), project AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT 'Test', s.id, r.id FROM shards s, shards r WHERE s.kind = 'src' AND r.kind = 'repo'
+             RETURNING id
+         ), repos AS (
+             INSERT INTO repositories (project_id, name)
+             SELECT id, repo.name FROM project CROSS JOIN (VALUES ('standard'), ('updates')) repo(name)
+             RETURNING id, name
+         )
+         INSERT INTO published_repos (repository_id, current_snapshot, generation, state, published_at)
+         SELECT id, CASE name WHEN 'standard' THEN 'snapshot-1' END, 1,
+                CASE name WHEN 'standard' THEN 'published' ELSE 'publishing' END,
+                CASE name WHEN 'standard' THEN now() END
+         FROM repos",
+    )
+    .execute(pool)
+    .await
+    .expect("seed publication rows with and without a current snapshot");
+
+    MIGRATOR
+        .run_to(EXPAND_SERVED_EMPTY, pool)
+        .await
+        .expect("add served_empty without validating existing rows");
+    let validated: bool = sqlx::query_scalar(SERVED_EMPTY_CHECK)
+        .fetch_one(pool)
+        .await
+        .expect("read served-empty constraint after expansion");
+    assert!(!validated, "expansion must leave the check unvalidated");
+
+    let error = sqlx::query(
+        "UPDATE published_repos SET served_empty = true WHERE current_snapshot IS NULL",
+    )
+    .execute(pool)
+    .await
+    .expect_err("cannot mark a missing snapshot as served empty");
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.constraint()),
+        Some("published_repos_served_empty_check")
+    );
+
+    MIGRATOR
+        .run_to(VALIDATE_SERVED_EMPTY, pool)
+        .await
+        .expect("validate the served-empty constraint");
+    let validated: bool = sqlx::query_scalar(SERVED_EMPTY_CHECK)
+        .fetch_one(pool)
+        .await
+        .expect("read served-empty constraint after validation");
+    assert!(validated, "the separate migration must validate the check");
+    let publications: Vec<(Option<String>, bool)> = sqlx::query_as(
+        "SELECT current_snapshot, served_empty FROM published_repos ORDER BY current_snapshot NULLS LAST",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read migrated publication rows");
+    assert_eq!(
+        publications,
+        [(Some("snapshot-1".to_owned()), false), (None, false)]
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn schema_checks_do_not_migrate_and_allow_newer_versions() {
     let fixture = TestDb::empty().await;
     let db = fixture.db();

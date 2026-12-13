@@ -4,7 +4,8 @@ use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 
 use anyhow::Result;
-use obsr_db::publish::PublishState;
+use obsr_db::advisory;
+use obsr_db::publish::{PgPublishWithdrawals, PublishState, PublishWithdrawalRepository as _};
 use obsr_db::source::meta::FlagSpec;
 use obsr_db::source::packages::{PackageMetaSpec, PackageRepository as _, PgPackages};
 use obsr_model::types::{FlagKind, FlagState, RepoStateCode};
@@ -12,6 +13,48 @@ use obsr_publisher::Publisher;
 use obsr_storage_client::sign::testing::Fault;
 
 use common::{ARM, FIRST, Fixture, RPM1, RPM2, SECOND, X86, verify_metadata};
+
+#[tokio::test]
+async fn served_empty_tracks_artifacts_without_changing_the_published_state() -> Result<()> {
+    let f = Fixture::start().await?;
+    let target = f.target(X86)?;
+    let generation = f.replace(X86, 1, &[], RepoStateCode::Finished).await?;
+    f.publisher.publish(f.id, None).await?;
+    let empty = f.status().await?;
+    assert_eq!(empty.state, PublishState::Published);
+    assert_eq!(empty.inputs[&target.arch], generation);
+    assert!(empty.served_empty, "finished input had no RPMs");
+    verify_metadata(&f.current()?.join("tree"))?;
+
+    f.import(X86, 2).await?;
+    f.publisher.publish(f.id, Some(empty.generation)).await?;
+    let populated = f.status().await?;
+    assert_eq!(populated.state, PublishState::Published);
+    assert!(!populated.served_empty, "snapshot serves an RPM");
+    assert_eq!(
+        fs::read(f.current()?.join("tree/noarch").join(SECOND))?,
+        RPM2
+    );
+
+    let mut tx = f.db().pool().begin().await?;
+    advisory::xact_lock(&mut tx, "publish-request", &f.id.to_string()).await?;
+    PgPublishWithdrawals
+        .withdraw(&mut tx, &target, None)
+        .await?;
+    tx.commit().await?;
+    f.publisher
+        .publish(f.id, Some(populated.generation))
+        .await?;
+    let withdrawn = f.status().await?;
+    assert_eq!(withdrawn.state, PublishState::Published);
+    assert_eq!(withdrawn.inputs, populated.inputs);
+    assert!(withdrawn.served_empty, "withdrawal removed the last RPM");
+    let tree = f.current()?.join("tree");
+    assert!(!tree.join("noarch").join(SECOND).try_exists()?);
+    verify_metadata(&tree)?;
+    f.close().await;
+    Ok(())
+}
 
 #[tokio::test]
 async fn publishes_once_and_carries_over_only_the_last_finished_view() -> Result<()> {

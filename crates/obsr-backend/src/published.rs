@@ -43,7 +43,8 @@ pub enum PublishedDownload {
 
 /// Access to published snapshots after the caller has authorized the project.
 pub trait PublishedRepos: Send + Sync {
-    /// Returns the latest operation, or `None` if publishing has never begun.
+    /// Returns the latest operation, or `None` if publishing has never begun
+    /// or the latest publication succeeded without any binaries.
     ///
     /// # Errors
     ///
@@ -121,7 +122,7 @@ impl PublishedRepos for Backend {
         let (id, _) = repository(&mut tx, project.id, prp).await?;
         let row = PgPublishedRepos.get(&mut tx, id).await?;
         tx.commit().await.map_err(PublishError::from)?;
-        Ok(row)
+        Ok(row.filter(|repo| repo.state != PublishState::Published || !repo.served_empty))
     }
 
     async fn list_repositories(&self, name: &ProjectName) -> Result<Vec<RepoName>, BackendError> {

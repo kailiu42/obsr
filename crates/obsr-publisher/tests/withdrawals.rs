@@ -86,7 +86,9 @@ async fn whole_arch_withdrawal_filters_a_carry_only_snapshot() -> Result<()> {
     let tree = f.current()?.join("tree/noarch");
     assert!(!tree.join(FIRST).try_exists()?);
     assert_eq!(fs::read(tree.join(SECOND))?, RPM2);
-    assert_eq!(f.status().await?.inputs, before.inputs);
+    let row = f.status().await?;
+    assert_eq!(row.inputs, before.inputs);
+    assert!(!row.served_empty, "carried aarch64 RPM is still served");
     let rows = withdrawals(&f).await?;
     assert!(matches!(rows.as_slice(), [row] if row.applied));
     f.close().await;

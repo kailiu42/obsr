@@ -512,6 +512,7 @@ async fn status_combines_live_jobs_publication_and_latest_history() -> Result<()
             generation,
             "snapshot",
             &PublishInputs::from([(fixture.prpa.arch().clone(), 0)]),
+            true,
         )
         .await?;
     tx.commit().await?;
@@ -821,6 +822,7 @@ async fn published_requires_all_finished_architectures_even_with_an_arch_filter(
             generation,
             "first",
             &PublishInputs::from([(arch.clone(), 0)]),
+            false,
         )
         .await?;
     tx.commit().await?;
@@ -875,6 +877,7 @@ async fn published_requires_all_finished_architectures_even_with_an_arch_filter(
             generation,
             "both",
             &PublishInputs::from([(arch.clone(), 0), (other_arch.clone(), 0)]),
+            false,
         )
         .await?;
     tx.commit().await?;

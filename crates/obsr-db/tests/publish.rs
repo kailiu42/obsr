@@ -41,7 +41,7 @@ async fn publish_state_machine_matches_committed_cas_updates() {
     #[derive(Debug)]
     enum Operation {
         Begin,
-        SwitchSnapshot,
+        SwitchSnapshot(bool),
         MarkFailed,
         Unpublish,
     }
@@ -60,21 +60,23 @@ async fn publish_state_machine_matches_committed_cas_updates() {
     for (operation, expected) in [
         (Begin, Some(Publishing)),
         (Begin, Some(Publishing)),
-        (SwitchSnapshot, Some(Published)),
-        (SwitchSnapshot, None),
+        (SwitchSnapshot(true), Some(Published)),
+        (SwitchSnapshot(false), None),
         (MarkFailed, None),
+        (Begin, Some(Publishing)),
+        (SwitchSnapshot(false), Some(Published)),
         (Unpublish, Some(Unpublished)),
         (Unpublish, Some(Unpublished)),
-        (SwitchSnapshot, None),
+        (SwitchSnapshot(true), None),
         (MarkFailed, None),
         (Begin, Some(Publishing)),
         (MarkFailed, Some(Failed)),
-        (SwitchSnapshot, None),
+        (SwitchSnapshot(true), None),
         (MarkFailed, None),
         (Begin, Some(Publishing)),
         (Unpublish, Some(Unpublished)),
         (Begin, Some(Publishing)),
-        (SwitchSnapshot, Some(Published)),
+        (SwitchSnapshot(false), Some(Published)),
         (Begin, Some(Publishing)),
         (MarkFailed, Some(Failed)),
         (Unpublish, Some(Unpublished)),
@@ -82,9 +84,16 @@ async fn publish_state_machine_matches_committed_cas_updates() {
         let mut tx = pool.begin().await.expect("begin publisher transaction");
         let result = match operation {
             Begin => PgPublishedRepos.begin(&mut tx, repo).await,
-            SwitchSnapshot => {
+            SwitchSnapshot(served_empty) => {
                 PgPublishedRepos
-                    .switch_snapshot(&mut tx, repo, generation, "snapshot-1", &inputs)
+                    .switch_snapshot(
+                        &mut tx,
+                        repo,
+                        generation,
+                        "snapshot-1",
+                        &inputs,
+                        served_empty,
+                    )
                     .await
             }
             MarkFailed => {
@@ -101,17 +110,23 @@ async fn publish_state_machine_matches_committed_cas_updates() {
                 next_generation > generation,
                 "{operation:?} from {previous:?} did not advance generation {generation}"
             );
-            if previous == expected {
+            if previous == expected || matches!(operation, SwitchSnapshot(_)) {
                 let row = PgPublishedRepos
                     .get(&mut tx, repo)
                     .await
-                    .expect("load publication after a same-state operation")
+                    .expect("load updated publication")
                     .expect("publication still exists");
                 assert_eq!(row.state, next_state, "{operation:?} changed state");
                 assert_eq!(
                     row.generation, next_generation,
                     "{operation:?} did not persist the new generation"
                 );
+                if let SwitchSnapshot(served_empty) = operation {
+                    assert_eq!(
+                        row.served_empty, served_empty,
+                        "{operation:?} did not persist whether the snapshot is empty"
+                    );
+                }
             }
             generation = next_generation;
         } else {
@@ -164,7 +179,7 @@ async fn stale_publishers_cannot_switch_fail_or_unpublish_a_newer_snapshot() {
     assert!(current > old);
     assert!(matches!(
         PgPublishedRepos
-            .switch_snapshot(&mut tx, repo, old, "snapshot-old", &inputs)
+            .switch_snapshot(&mut tx, repo, old, "snapshot-old", &inputs, true)
             .await,
         Err(PublishError::StaleGeneration)
     ));
@@ -179,7 +194,7 @@ async fn stale_publishers_cannot_switch_fail_or_unpublish_a_newer_snapshot() {
         Err(PublishError::StaleGeneration)
     ));
     let published = PgPublishedRepos
-        .switch_snapshot(&mut tx, repo, current, "snapshot-2", &inputs)
+        .switch_snapshot(&mut tx, repo, current, "snapshot-2", &inputs, true)
         .await
         .expect("switch current snapshot");
     assert!(matches!(
@@ -200,11 +215,18 @@ async fn stale_publishers_cannot_switch_fail_or_unpublish_a_newer_snapshot() {
     assert_eq!(before.current_snapshot.as_deref(), Some("snapshot-2"));
     assert_eq!(before.inputs, inputs);
     assert_eq!(before.state, PublishState::Published);
+    assert!(before.served_empty);
 
     let retry = PgPublishedRepos
         .begin(&mut tx, repo)
         .await
         .expect("start next publish");
+    let publishing = PgPublishedRepos
+        .get(&mut tx, repo)
+        .await
+        .expect("load in-flight operation")
+        .expect("publication exists");
+    assert!(publishing.served_empty);
     assert!(matches!(
         PgPublishedRepos
             .mark_failed(&mut tx, repo, retry, "metadata\0write failed")
@@ -225,6 +247,7 @@ async fn stale_publishers_cannot_switch_fail_or_unpublish_a_newer_snapshot() {
     assert_eq!(failed.current_snapshot, before.current_snapshot);
     assert_eq!(failed.inputs, before.inputs);
     assert_eq!(failed.published_at, before.published_at);
+    assert!(failed.served_empty);
 
     let pending = PgPublishedRepos
         .begin(&mut tx, repo)
@@ -242,7 +265,7 @@ async fn stale_publishers_cannot_switch_fail_or_unpublish_a_newer_snapshot() {
         .expect("clear current snapshot");
     assert!(matches!(
         PgPublishedRepos
-            .switch_snapshot(&mut tx, repo, pending, "snapshot-late", &inputs)
+            .switch_snapshot(&mut tx, repo, pending, "snapshot-late", &inputs, true)
             .await,
         Err(PublishError::StaleGeneration)
     ));
@@ -259,6 +282,7 @@ async fn stale_publishers_cannot_switch_fail_or_unpublish_a_newer_snapshot() {
     assert_eq!(row.published_at, None);
     assert_eq!(row.last_error, None);
     assert!(row.inputs.is_empty());
+    assert!(!row.served_empty);
 }
 
 #[tokio::test]
@@ -283,13 +307,13 @@ async fn snapshot_pointers_must_be_safe_directory_names() {
     ] {
         assert!(matches!(
             PgPublishedRepos
-                .switch_snapshot(&mut tx, repo, generation, name, &inputs)
+                .switch_snapshot(&mut tx, repo, generation, name, &inputs, false)
                 .await,
             Err(PublishError::InvalidSnapshot)
         ));
     }
     PgPublishedRepos
-        .switch_snapshot(&mut tx, repo, generation, "snapshot-a9.1", &inputs)
+        .switch_snapshot(&mut tx, repo, generation, "snapshot-a9.1", &inputs, false)
         .await
         .expect("switch to valid snapshot after rejecting invalid names");
     tx.commit().await.expect("commit snapshot");
@@ -340,6 +364,7 @@ async fn unpublish_clears_withdrawals_only_for_the_target_repository() {
             publishing,
             "snapshot-1",
             &PublishInputs::from([(x86.clone(), 0), (arm.clone(), 0)]),
+            false,
         )
         .await
         .expect("publish snapshot");

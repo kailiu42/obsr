@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT package.id, package.name, latest.rev AS \"rev?\", latest.vrev,\n                  latest.srcmd5 AS \"srcmd5?\", latest.version, latest.time AS \"time?\",\n                  EXISTS (\n                      SELECT FROM source_tree_entries\n                      WHERE package_id = package.id AND srcmd5 = latest.srcmd5 AND name = '/LINK'\n                  ) AS \"has_link!\"\n           FROM packages package\n           LEFT JOIN LATERAL (\n               SELECT rev, vrev, srcmd5, version, time FROM source_revisions\n               WHERE package_id = package.id ORDER BY rev DESC LIMIT 1\n           ) latest ON true\n           WHERE package.project_id = $1 AND package.deleted_at IS NULL\n           ORDER BY package.id",
+  "query": "SELECT package.id, package.name, latest.rev AS \"rev?\", latest.vrev,\n                  latest.srcmd5 AS \"srcmd5?\", latest.version, latest.time AS \"time?\",\n                  EXISTS (\n                      SELECT FROM source_tree_entries\n                      WHERE package_id = package.id AND srcmd5 = latest.srcmd5 AND name = '_link'\n                  ) AS \"has_link!\"\n           FROM packages package\n           LEFT JOIN LATERAL (\n               SELECT rev, vrev, srcmd5, version, time FROM source_revisions\n               WHERE package_id = package.id ORDER BY rev DESC LIMIT 1\n           ) latest ON true\n           WHERE package.project_id = $1 AND package.deleted_at IS NULL\n           ORDER BY package.id",
   "describe": {
     "columns": [
       {
@@ -103,5 +103,5 @@
       null
     ]
   },
-  "hash": "0f119da0578f500a9ab1f46d306d056af0da94da5b9b69133ac15a5d5b28a8ca"
+  "hash": "c6128a7775efe64c29e4b566e873612b4620fce8430dc0a42744ea8a2d3c6f15"
 }
