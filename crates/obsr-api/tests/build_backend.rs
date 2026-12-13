@@ -62,7 +62,7 @@ async fn live_staged_and_imported_bytes_share_offsets_and_history() -> Result<()
     let workers = get(&router, "/worker/_status").await?;
     let snapshot: WorkerStatus = xml::from_str(std::str::from_utf8(&workers)?)?;
     assert_eq!(snapshot.building[0].worker_id, "worker");
-    assert_eq!(snapshot.building[0].package, build.package);
+    assert_eq!(snapshot.building[0].package.value(), Some(&build.package));
     let job = build.lease.job;
     redis
         .append_log(&job.id.to_string(), job.attempt.get(), 0, b"live")

@@ -616,9 +616,9 @@ async fn worker_status_combines_heartbeats_slots_assignments_and_queue_counts() 
         .zip([("busy", &fixture.package), ("partial", &partial)])
     {
         assert_eq!(building.worker_id, worker);
-        assert_eq!(&building.package, package);
-        assert_eq!(&building.project, fixture.prpa.project());
-        assert_eq!(&building.repository, fixture.prpa.repository());
+        assert_eq!(building.package.value(), Some(package));
+        assert_eq!(building.project.value(), Some(fixture.prpa.project()));
+        assert_eq!(building.repository.value(), Some(fixture.prpa.repository()));
         assert_eq!(&building.arch, fixture.prpa.arch());
         assert_eq!(&building.host_arch, fixture.prpa.arch());
         assert!(building.start_time > 0, "missing assignment timestamp");

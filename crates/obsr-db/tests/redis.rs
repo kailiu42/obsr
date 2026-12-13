@@ -7,7 +7,10 @@ use std::ops::Bound;
 use std::sync::Arc;
 use std::time::Duration;
 
-use obsr_db::redis::{LogChunk, MAX_LOG_END, Redis, RedisOp, RedisOptions, best_effort};
+use obsr_db::redis::{
+    DaemonHeartbeat, DaemonKind, DaemonState, DaemonStatus, LogChunk, MAX_LOG_END, Redis, RedisOp,
+    RedisOptions, SchedulerStats, best_effort,
+};
 use obsr_db::testing::TestRedis;
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncConnectionConfig, Client, ConnectionAddr, ConnectionInfo, RedisResult};
@@ -18,6 +21,17 @@ use tokio::time::{sleep, timeout};
 type TestResult = Result<(), Box<dyn Error>>;
 
 const WAIT: Duration = Duration::from_secs(2);
+const DAEMON_INTERVAL: Duration = Duration::from_millis(200);
+const DAEMON_RETENTION: Duration = Duration::from_secs(2);
+const SCHEDULER_STATS: SchedulerStats = SchedulerStats {
+    epoch: 17,
+    high: 3,
+    med: 5,
+    low: 7,
+    next: 11,
+    notready: 13,
+    buildavg: 2.5,
+};
 
 async fn wire(test: &TestRedis) -> RedisResult<MultiplexedConnection> {
     let config = AsyncConnectionConfig::new()
@@ -26,6 +40,319 @@ async fn wire(test: &TestRedis) -> RedisResult<MultiplexedConnection> {
     Client::open(test.url())?
         .get_multiplexed_async_connection_with_config(&config)
         .await
+}
+
+fn daemon_client(test: &TestRedis) -> RedisResult<Redis> {
+    Redis::new(
+        test.url(),
+        RedisOptions {
+            key_prefix: test.key_prefix().to_owned(),
+            heartbeat_interval: DAEMON_INTERVAL,
+            daemon_retention: DAEMON_RETENTION,
+            ..RedisOptions::default()
+        },
+    )
+}
+
+fn daemon_heartbeat(kind: DaemonKind, instance: &str) -> DaemonHeartbeat {
+    DaemonHeartbeat {
+        kind,
+        arch: None,
+        instance: instance.to_owned(),
+        started_at: 42,
+        state: DaemonState::Running,
+        scheduler: None,
+    }
+}
+
+fn only_daemon(snapshot: &[DaemonStatus]) -> &DaemonStatus {
+    let [daemon] = snapshot else {
+        panic!("expected one daemon, got {snapshot:?}");
+    };
+    daemon
+}
+
+#[tokio::test]
+async fn daemon_heartbeats_round_trip_in_snapshot_order() -> TestResult {
+    let test = TestRedis::start().await;
+    let redis = daemon_client(&test)?;
+    let mut conn = wire(&test).await?;
+    let publisher = daemon_heartbeat(DaemonKind::Publisher, "publisher-1");
+    let x86_64 = DaemonHeartbeat {
+        arch: Some("x86_64".parse()?),
+        scheduler: Some(SCHEDULER_STATS),
+        ..daemon_heartbeat(DaemonKind::Scheduler, "scheduler-x86-1")
+    };
+    let aarch64 = DaemonHeartbeat {
+        arch: Some("aarch64".parse()?),
+        ..daemon_heartbeat(DaemonKind::Scheduler, "scheduler-arm-1")
+    };
+
+    let (before, _): (u64, u64) = redis::cmd("TIME").query_async(&mut conn).await?;
+    for heartbeat in [&publisher, &x86_64, &aarch64] {
+        redis.set_daemon_heartbeat(heartbeat).await?;
+    }
+    let snapshot = redis.daemon_snapshot().await?;
+    let (after, _): (u64, u64) = redis::cmd("TIME").query_async(&mut conn).await?;
+
+    assert_eq!(snapshot.len(), 3);
+    for (status, heartbeat) in snapshot.iter().zip([aarch64, x86_64, publisher]) {
+        assert_eq!(status.kind, heartbeat.kind);
+        assert_eq!(status.arch, heartbeat.arch);
+        assert!(
+            (before..=after).contains(&status.last_seen),
+            "last_seen must be Valkey write time: {status:?}"
+        );
+        assert_eq!(status.instances, [heartbeat]);
+    }
+
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_expiration_preserves_dead_status_and_last_seen() -> TestResult {
+    let test = TestRedis::start().await;
+    let redis = daemon_client(&test)?;
+    let heartbeat = daemon_heartbeat(DaemonKind::Publisher, "publisher-1");
+    redis.set_daemon_heartbeat(&heartbeat).await?;
+    let snapshot = redis.daemon_snapshot().await?;
+    let alive = only_daemon(&snapshot);
+    assert_eq!(alive.instances, [heartbeat]);
+
+    sleep(DAEMON_INTERVAL * 3).await;
+
+    let snapshot = redis.daemon_snapshot().await?;
+    let dead = only_daemon(&snapshot);
+    assert_eq!(dead.kind, alive.kind);
+    assert_eq!(dead.arch, alive.arch);
+    assert_eq!(dead.last_seen, alive.last_seen);
+    assert!(dead.instances.is_empty(), "expired instance: {dead:?}");
+
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_snapshot_keeps_a_live_instance_when_its_sibling_expires() -> TestResult {
+    let test = TestRedis::start().await;
+    let redis = daemon_client(&test)?;
+    let mut conn = wire(&test).await?;
+    let older = daemon_heartbeat(DaemonKind::Publisher, "publisher-z");
+    let current = daemon_heartbeat(DaemonKind::Publisher, "publisher-a");
+    redis.set_daemon_heartbeat(&older).await?;
+    redis.set_daemon_heartbeat(&current).await?;
+    let snapshot = redis.daemon_snapshot().await?;
+    let alive = only_daemon(&snapshot);
+    let [first, second] = alive.instances.as_slice() else {
+        panic!("expected both publisher instances, got {alive:?}");
+    };
+    assert_eq!([first, second], [&current, &older]);
+
+    // Simulate one elapsed deadline without letting a heartbeat writer clean it up.
+    redis::cmd("ZADD")
+        .arg(format!("{}daemon:live", test.key_prefix()))
+        .arg(0)
+        .arg("publisher::publisher-z")
+        .exec_async(&mut conn)
+        .await?;
+
+    let snapshot = redis.daemon_snapshot().await?;
+    let status = only_daemon(&snapshot);
+    assert_eq!(status.kind, DaemonKind::Publisher);
+    assert_eq!(status.instances, [current]);
+
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_snapshot_filters_retention_before_the_next_write_reaps_it() -> TestResult {
+    let test = TestRedis::start().await;
+    let redis = daemon_client(&test)?;
+    let mut conn = wire(&test).await?;
+    let registry = format!("{}daemon:registry", test.key_prefix());
+    let older = daemon_heartbeat(DaemonKind::Publisher, "publisher-1");
+    let newer = daemon_heartbeat(DaemonKind::Signer, "signer-1");
+    let delay = DAEMON_RETENTION * 3 / 5;
+
+    redis.set_daemon_heartbeat(&older).await?;
+    sleep(delay).await;
+    // At 0.6R, refresh the keys without refreshing the publisher's registry score.
+    redis.set_daemon_heartbeat(&newer).await?;
+    sleep(delay).await;
+
+    // At 1.2R, the publisher is too old to report but the registry key is live.
+    let snapshot = redis.daemon_snapshot().await?;
+    assert_eq!(only_daemon(&snapshot).kind, DaemonKind::Signer);
+    let older_score: Option<f64> = redis::cmd("ZSCORE")
+        .arg(&registry)
+        .arg("publisher")
+        .query_async(&mut conn)
+        .await?;
+    assert!(
+        older_score.is_some(),
+        "snapshot must not reap stale entries"
+    );
+
+    redis.set_daemon_heartbeat(&newer).await?;
+    let (older_score, newer_score): (Option<f64>, Option<f64>) = redis::pipe()
+        .cmd("ZSCORE")
+        .arg(&registry)
+        .arg("publisher")
+        .cmd("ZSCORE")
+        .arg(&registry)
+        .arg("signer")
+        .query_async(&mut conn)
+        .await?;
+    assert!(older_score.is_none(), "write must reap stale entries");
+    assert!(newer_score.is_some(), "write must retain the fresh entry");
+
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_heartbeat_rejects_invalid_documents_without_writing_keys() -> TestResult {
+    let test = TestRedis::start().await;
+    let redis = daemon_client(&test)?;
+    let publisher = || daemon_heartbeat(DaemonKind::Publisher, "publisher-1");
+    let scheduler = || daemon_heartbeat(DaemonKind::Scheduler, "scheduler-1");
+
+    for (case, heartbeat) in [
+        (
+            "empty instance",
+            daemon_heartbeat(DaemonKind::Publisher, ""),
+        ),
+        ("scheduler without arch", scheduler()),
+        (
+            "publisher with arch",
+            DaemonHeartbeat {
+                arch: Some("x86_64".parse()?),
+                ..publisher()
+            },
+        ),
+        (
+            "publisher with scheduler stats",
+            DaemonHeartbeat {
+                scheduler: Some(SCHEDULER_STATS),
+                ..publisher()
+            },
+        ),
+    ] {
+        let error = redis
+            .set_daemon_heartbeat(&heartbeat)
+            .await
+            .expect_err(case);
+        assert_eq!(error.kind(), redis::ErrorKind::Client, "{case}");
+    }
+    for buildavg in [-1.0, f64::INFINITY, f64::NAN] {
+        let heartbeat = DaemonHeartbeat {
+            arch: Some("x86_64".parse()?),
+            scheduler: Some(SchedulerStats {
+                buildavg,
+                ..SCHEDULER_STATS
+            }),
+            ..scheduler()
+        };
+        let error = redis
+            .set_daemon_heartbeat(&heartbeat)
+            .await
+            .expect_err("invalid build average must be rejected");
+        assert_eq!(
+            error.kind(),
+            redis::ErrorKind::Client,
+            "buildavg {buildavg}"
+        );
+    }
+
+    let mut conn = wire(&test).await?;
+    let prefix = test.key_prefix();
+    let existing: usize = redis::cmd("EXISTS")
+        .arg(format!("{prefix}daemon:live"))
+        .arg(format!("{prefix}daemon:hb"))
+        .arg(format!("{prefix}daemon:registry"))
+        .query_async(&mut conn)
+        .await?;
+    assert_eq!(existing, 0, "invalid heartbeats must not write any keys");
+
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_snapshot_can_degrade_when_valkey_does_not_reply() -> TestResult {
+    // Hold the address open but never accept or respond to connections.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let redis = Redis::new(
+        format!("redis://{}/", listener.local_addr()?),
+        RedisOptions::default(),
+    )?;
+    let snapshot = timeout(WAIT, redis.daemon_snapshot()).await?;
+    assert!(snapshot.is_err(), "the strict snapshot must report failure");
+    assert!(
+        best_effort(RedisOp::DaemonSnapshot, snapshot)
+            .unwrap_or_default()
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_snapshot_skips_corrupt_wire_entries() -> TestResult {
+    let test = TestRedis::start().await;
+    let redis = daemon_client(&test)?;
+    let mut conn = wire(&test).await?;
+    let heartbeat = daemon_heartbeat(DaemonKind::Publisher, "publisher-1");
+    let prefix = test.key_prefix();
+    let docs = format!("{prefix}daemon:hb");
+    redis.set_daemon_heartbeat(&heartbeat).await?;
+
+    let valid_doc: String = redis::cmd("HGET")
+        .arg(&docs)
+        .arg("publisher::publisher-1")
+        .query_async(&mut conn)
+        .await?;
+    let (seconds, micros): (u64, u64) = redis::cmd("TIME").query_async(&mut conn).await?;
+    let now = seconds * 1000 + micros / 1000;
+    let deadline = now + u64::try_from(DAEMON_RETENTION.as_millis())?;
+    let unknown = r#"{
+        "kind":"future","arch":null,"instance":"unknown","started_at":42,
+        "state":"running","scheduler":null
+    }"#;
+
+    redis::pipe()
+        .atomic()
+        .cmd("ZADD")
+        .arg(format!("{prefix}daemon:live"))
+        .arg(deadline)
+        .arg("scheduler:x86_64:malformed")
+        .arg(deadline)
+        .arg("future::unknown")
+        .arg(deadline)
+        .arg("signer::misfiled")
+        .cmd("HSET")
+        .arg(&docs)
+        .arg("scheduler:x86_64:malformed")
+        .arg("{")
+        .arg("future::unknown")
+        .arg(unknown)
+        .arg("signer::misfiled")
+        .arg(valid_doc)
+        .cmd("ZADD")
+        .arg(format!("{prefix}daemon:registry"))
+        .arg(now)
+        .arg("future")
+        .exec_async(&mut conn)
+        .await?;
+
+    let snapshot = redis.daemon_snapshot().await?;
+    let status = only_daemon(&snapshot);
+    assert_eq!(status.kind, DaemonKind::Publisher);
+    assert_eq!(status.instances, [heartbeat]);
+
+    test.close().await;
+    Ok(())
 }
 
 #[tokio::test]

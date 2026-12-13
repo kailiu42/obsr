@@ -93,11 +93,12 @@ impl WorkerStatusService for Backend {
                     uri: None,
                     worker_id: job.worker_id,
                     host_arch: job.host_arch,
-                    project,
-                    repository,
-                    package: job.package_name,
+                    project: project.into(),
+                    repository: repository.into(),
+                    package: job.package_name.into(),
                     arch,
                     start_time: u64::try_from(start).unwrap_or_default(),
+                    hidden: false,
                 }
             })
             .collect();

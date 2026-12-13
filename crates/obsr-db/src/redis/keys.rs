@@ -4,6 +4,21 @@ use ::redis::{ErrorKind, RedisResult};
 pub(super) struct Keys(pub(super) String);
 
 impl Keys {
+    /// ZSET: `kind:arch:instance` (empty arch outside scheduler) → expiry in server ms.
+    pub(super) fn daemon_live(&self) -> String {
+        format!("{}daemon:live", self.0)
+    }
+
+    /// HASH: same members as `daemon:live` → heartbeat JSON.
+    pub(super) fn daemon_docs(&self) -> String {
+        format!("{}daemon:hb", self.0)
+    }
+
+    /// ZSET: `kind` or `scheduler:arch` → last seen in server ms.
+    pub(super) fn daemon_registry(&self) -> String {
+        format!("{}daemon:registry", self.0)
+    }
+
     pub(super) fn heartbeat(&self, worker: &str) -> String {
         format!("{}worker:{worker}:hb", self.0)
     }

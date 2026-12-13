@@ -32,19 +32,23 @@ async fn status(
     // Resolve each distinct project once. Denials other than invisibility
     // must not turn a failed policy lookup into a successful partial response.
     let mut visible = HashMap::new();
-    for job in &snapshot.building {
-        if !visible.contains_key(&job.project) {
-            let allowed = match state.authz.project(&subject, &job.project).await {
+    for project in snapshot
+        .building
+        .iter()
+        .filter_map(|job| job.project.value())
+    {
+        if !visible.contains_key(project) {
+            let allowed = match state.authz.project(&subject, project).await {
                 Ok(_) => true,
                 Err(Denial::UnknownProject(_)) => false,
                 Err(error) => return Err(error.into()),
             };
-            visible.insert(job.project.clone(), allowed);
+            visible.insert(project.clone(), allowed);
         }
     }
     snapshot.building.retain_mut(|job| {
         job.uri = None;
-        visible[&job.project]
+        job.project.value().is_none_or(|project| visible[project])
     });
     for worker in &mut snapshot.idle {
         worker.uri = None;

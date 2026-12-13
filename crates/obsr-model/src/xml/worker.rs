@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::Masked;
 use crate::types::{Arch, MultibuildName, ProjectName, RepoName};
 
 /// Status of OBS workers, scheduler queues, and daemons.
@@ -68,19 +69,36 @@ pub struct BuildingWorker {
     pub host_arch: Arch,
     /// Project of the job.
     #[serde(rename = "@project")]
-    pub project: ProjectName,
+    pub project: Masked<ProjectName>,
     /// Repository of the job.
     #[serde(rename = "@repository")]
-    pub repository: RepoName,
+    pub repository: Masked<RepoName>,
     /// Package or multibuild flavor of the job.
     #[serde(rename = "@package")]
-    pub package: MultibuildName,
+    pub package: Masked<MultibuildName>,
     /// Target architecture of the job, which may differ from the host.
     #[serde(rename = "@arch")]
     pub arch: Arch,
     /// Unix time at which the worker started the job.
     #[serde(rename = "@starttime")]
     pub start_time: u64,
+    /// Whether OBS reports the job as hidden; omitted on the wire when false.
+    #[serde(
+        rename = "@hidden",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub hidden: bool,
+}
+
+impl BuildingWorker {
+    /// Marks the job hidden and masks its project, repository, and package.
+    pub fn hide(&mut self) {
+        self.hidden = true;
+        self.project = Masked::Hidden;
+        self.repository = Masked::Hidden;
+        self.package = Masked::Hidden;
+    }
 }
 
 /// Worker reported as down, dead, or away.

@@ -25,6 +25,7 @@ pub mod revision;
 pub mod status;
 pub mod worker;
 
+mod masked;
 pub mod serde_helpers;
 mod strict;
 mod wire_value;
@@ -41,6 +42,7 @@ pub use group::Group;
 pub use history::{BuildHistory, JobHistList};
 pub use keyinfo::KeyInfo;
 pub use link::Link;
+pub use masked::Masked;
 pub use package::PackageMeta;
 pub use person::Person;
 pub use project::ProjectMeta;
