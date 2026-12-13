@@ -57,6 +57,17 @@ impl StepReport {
         {
             return;
         }
+        if let Some(path) = &pending.changed_attribute {
+            let [difference] = self.xml_differences.as_slice() else {
+                return;
+            };
+            if !self.details.is_empty()
+                || difference.kind != "attribute-changed"
+                || difference.path != *path
+            {
+                return;
+            }
+        }
         self.details.push(format!(
             "{}: {} ({})",
             self.status.label(),

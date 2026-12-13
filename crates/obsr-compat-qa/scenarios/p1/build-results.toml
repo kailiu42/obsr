@@ -90,7 +90,7 @@ body = { kind = "ignore" }
 [[steps]]
 kind = "http"
 name = "results"
-pending = { refs = ["OBSR-167"], reason = "Nameless spec is scheduled rather than broken", only = "diff", http = 200 }
+pending = { refs = ["OBSR-169"], reason = "Result cursor differs", only = "diff", http = 200, changed_attribute = "/resultlist/@state" }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/_result" }
 expect = { status = 200 }
@@ -106,8 +106,8 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "filter-package"
+pending = { refs = ["OBSR-169"], reason = "Result cursor differs", only = "diff", http = 200, changed_attribute = "/resultlist/@state" }
 until = [{ selector = "//result/@dirty", absent = true }]
-pending = { refs = ["OBSR-167"], reason = "Scheduled broken.spec keeps the repository building", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/_result?package=unresolvable" }
 expect = { status = 200 }
@@ -116,8 +116,8 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "filter-repository"
+pending = { refs = ["OBSR-169"], reason = "Result cursor differs", only = "diff", http = 200, changed_attribute = "/resultlist/@state" }
 until = [{ selector = "//result/@dirty", absent = true }]
-pending = { refs = ["OBSR-167"], reason = "Nameless spec is scheduled rather than broken", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/_result?repository=standard" }
 expect = { status = 200 }
@@ -135,8 +135,8 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "filter-lastbuild"
+pending = { refs = ["OBSR-169"], reason = "Result cursor differs", only = "diff", http = 200, changed_attribute = "/resultlist/@state" }
 until = [{ selector = "//result/@dirty", absent = true }]
-pending = { refs = ["OBSR-167"], reason = "Scheduled broken.spec keeps the repository building", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/_result?repository=standard&arch=x86_64&lastbuild=1" }
 expect = { status = 200 }
@@ -145,8 +145,8 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "filter-multibuild"
+pending = { refs = ["OBSR-169"], reason = "Result cursor differs", only = "diff", http = 200, changed_attribute = "/resultlist/@state" }
 until = [{ selector = "//result/@dirty", absent = true }]
-pending = { refs = ["OBSR-167"], reason = "Scheduled broken.spec keeps the repository building", only = "diff", http = 200 }
 identity = "alice"
 request = { method = "GET", path = "/build/home:alice:compat-build-results/_result?package=unresolvable&multibuild=1" }
 expect = { status = 200 }

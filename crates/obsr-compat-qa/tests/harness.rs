@@ -160,6 +160,23 @@ async fn serve(
         "auth" => xml("<status/>"),
         "dep" if endpoint.bearer => xml(r#"<bdep hdrmd5="b"/>"#),
         "dep" => xml(r#"<bdep hdrmd5="a"/>"#),
+        "cursor" if endpoint.bearer => {
+            xml(r#"<resultlist state="b"><result code="unpublished"/></resultlist>"#)
+        }
+        "wrong-state" if endpoint.bearer => {
+            xml(r#"<resultlist state="b"><result code="building"/></resultlist>"#)
+        }
+        "no-cursor" if endpoint.bearer => {
+            xml(r#"<resultlist><result code="unpublished"/></resultlist>"#)
+        }
+        "cursor-media" if endpoint.bearer => (
+            [(header::CONTENT_TYPE, "text/xml")],
+            r#"<resultlist state="b"><result code="unpublished"/></resultlist>"#,
+        )
+            .into_response(),
+        "cursor" | "wrong-state" | "no-cursor" | "cursor-media" => {
+            xml(r#"<resultlist state="a"><result code="unpublished"/></resultlist>"#)
+        }
         "linked" if endpoint.bearer => {
             xml(r#"<directory srcmd5="changed"><linkinfo/><entry md5="changed"/></directory>"#)
         }
@@ -427,6 +444,39 @@ async fn exact_exceptions_pending_and_oracle_drift() -> Result<()> {
     )?;
     let invalid = diff("bearer", 2)?;
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("pending.only"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_cursor_does_not_defer_other_result_changes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let basic = spawn(&Endpoint::new(false)).await?;
+    let bearer = spawn(&Endpoint::new(true)).await?;
+    make_config(root, &basic, &bearer)?;
+    for (path, code, verdict) in [
+        ("/cursor", 0, "pending"),
+        ("/wrong-state", 1, "diff"),
+        ("/no-cursor", 1, "diff"),
+        ("/cursor-media", 1, "diff"),
+    ] {
+        fs::write(
+            root.join("scenarios/smoke/example.toml"),
+            format!(
+                "{}\npending = {{ refs = ['OBSR-169'], reason = 'cursor', only = 'diff', http = 200, changed_attribute = '/resultlist/@state' }}",
+                PROBE.replace("/auth", path)
+            ),
+        )?;
+        cli(
+            root,
+            &[
+                "diff", "--left", "basic", "--right", "bearer", "--suite", "smoke",
+            ],
+            code,
+        )?;
+        let report: Value = serde_json::from_slice(&fs::read(root.join("report/report.json"))?)?;
+        assert_eq!(report["steps"][0]["status"], verdict, "{path}");
+    }
     Ok(())
 }
 

@@ -60,6 +60,7 @@ pub(crate) struct Pending {
     pub reason: String,
     pub(crate) only: Option<crate::report::Status>,
     pub(crate) http: Option<u16>,
+    pub(crate) changed_attribute: Option<String>,
 }
 
 impl Pending {
@@ -67,6 +68,13 @@ impl Pending {
         use crate::report::Status;
         if let Some(http) = self.http {
             StatusCode::from_u16(http).context("invalid pending HTTP status")?;
+        }
+        if let Some(path) = &self.changed_attribute {
+            ensure!(
+                self.only == Some(Status::Diff) && path.contains("/@"),
+                "pending.changed_attribute requires only = 'diff' and an attribute path"
+            );
+            xml::validate_selector(path)?;
         }
         ensure!(
             !matches!(
