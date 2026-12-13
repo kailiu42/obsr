@@ -65,7 +65,7 @@ projects:
     packages:
       _pattern: {}
       unuploaded: { no_revision: true }
-      service: { files: { _service_error: "service ran and failed" } }
+      service: { files: { _serviceerror: "service ran and failed" } }
       link:
         files: { _link: '<link package="does-not-exist"/>' }
       no-spec: { files: { README: "this is not a spec" } }

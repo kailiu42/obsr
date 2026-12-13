@@ -1,5 +1,6 @@
 //! Source operations used by the public API after authorizing the caller.
 
+mod build_error;
 mod error;
 mod listing;
 mod metadata;
@@ -393,6 +394,20 @@ pub trait SourceService: Send + Sync {
         package: &'a PackageName,
         options: &'a ReadOptions,
     ) -> SourceFuture<'a, Directory>;
+    /// Returns the build log text when the latest committed local source link cannot expand.
+    ///
+    /// Callers must strip any multibuild flavor from `package` first. The returned text
+    /// is the `_log` response body as-is; for `view=entry`, use its byte length as `size`.
+    /// Returns `None` if there is no local source link to expand or expansion succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Propagates database and storage failures rather than reporting them as build log text.
+    fn build_source_error<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+    ) -> SourceFuture<'a, Option<String>>;
     /// Reads committed source revisions in ascending order.
     fn history<'a>(
         &'a self,

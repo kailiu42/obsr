@@ -4,6 +4,7 @@ use obsr_db::build::binaries::{Binary, BinaryRepository, FullBinary, PgBinaries}
 use obsr_db::build::{self, BuildError};
 use obsr_model::types::{FileName, MultibuildName, Producer, Prpa};
 use obsr_model::xml::ResultList;
+use obsr_model::xml::result::BuildRepoStatus;
 
 use crate::{Backend, BackendError, ByteRange, Download};
 
@@ -23,6 +24,19 @@ pub trait BuildResults: Send + Sync {
         &self,
         query: &ResultQuery,
     ) -> impl Future<Output = Result<ResultList, BackendError>> + Send;
+
+    /// Reads the scheduler state without applying publication status.
+    ///
+    /// A target without a snapshot reports `unknown`. The scheduler does not
+    /// produce a build ID, so `build_id` is always absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the target does not exist or its state cannot be read.
+    fn repository_status(
+        &self,
+        prpa: &Prpa,
+    ) -> impl Future<Output = Result<BuildRepoStatus, BackendError>> + Send;
 
     /// Lists a package or multibuild flavor's indexed results in filename order.
     ///
@@ -80,6 +94,10 @@ pub trait BuildResults: Send + Sync {
 impl BuildResults for Backend {
     async fn status(&self, query: &ResultQuery) -> Result<ResultList, BackendError> {
         status::status(self, query).await
+    }
+
+    async fn repository_status(&self, prpa: &Prpa) -> Result<BuildRepoStatus, BackendError> {
+        status::repository_status(self, prpa).await
     }
 
     async fn list_binaries(
