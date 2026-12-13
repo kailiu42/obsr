@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH repository AS MATERIALIZED (\n                 SELECT id FROM repositories WHERE id = $1 FOR KEY SHARE\n             )\n             INSERT INTO published_withdrawals AS w (repository_id, arch, package_name, full_generation)\n             SELECT coalesce(r.id, $1), $2, p.package_name, coalesce(s.generation, 0)\n             FROM (\n                 SELECT DISTINCT package_name\n                 FROM unnest(coalesce($3::text[], ARRAY[NULL::text])) AS names(package_name)\n             ) AS p\n             LEFT JOIN repository AS r ON true\n             LEFT JOIN prpa_full_state AS s ON s.repository_id = r.id AND s.arch = $2\n             ON CONFLICT ON CONSTRAINT published_withdrawals_key DO UPDATE\n             SET full_generation = EXCLUDED.full_generation, seq = EXCLUDED.seq,\n                 applied = false, withdrawn_at = EXCLUDED.withdrawn_at\n             WHERE w.full_generation <> EXCLUDED.full_generation",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0e53673b81975a6d4d31abf9c54b13648547c35ae9f3e67bf75368fa45be01a2"
+}

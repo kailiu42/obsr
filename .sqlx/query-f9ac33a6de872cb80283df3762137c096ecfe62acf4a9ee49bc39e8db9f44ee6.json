@@ -1,0 +1,101 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT repository_id, arch, package_name, full_generation, seq, applied, withdrawn_at\n             FROM published_withdrawals\n             WHERE repository_id = $1 AND ($2::text IS NULL OR arch = $2)\n             ORDER BY arch, package_name NULLS FIRST",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "repository_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "published_withdrawals",
+            "name": "repository_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "published_withdrawals",
+            "name": "arch"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "package_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "published_withdrawals",
+            "name": "package_name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "full_generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "published_withdrawals",
+            "name": "full_generation"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "seq",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "published_withdrawals",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "applied",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "published_withdrawals",
+            "name": "applied"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "withdrawn_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "published_withdrawals",
+            "name": "withdrawn_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f9ac33a6de872cb80283df3762137c096ecfe62acf4a9ee49bc39e8db9f44ee6"
+}

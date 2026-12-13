@@ -1,10 +1,14 @@
 #![cfg(feature = "testing")]
 
+use obsr_db::advisory;
+use obsr_db::build::Target;
 use obsr_db::publish::{
-    PgPublishedRepos, PublishError, PublishInputs, PublishState, PublishedRepoRepository,
+    PgPublishWithdrawals, PgPublishedRepos, PublishError, PublishInputs, PublishState,
+    PublishWithdrawalRepository, PublishedRepoRepository,
 };
 use obsr_db::testing::TestDb;
 use obsr_db::transitions::StateMachine;
+use obsr_model::types::Arch;
 
 #[path = "common/transitions.rs"]
 mod transitions;
@@ -301,4 +305,141 @@ async fn snapshot_pointers_must_be_safe_directory_names() {
         error.as_database_error().and_then(|e| e.constraint()),
         Some("published_repos_snapshot_check")
     );
+}
+
+#[tokio::test]
+async fn unpublish_clears_withdrawals_only_for_the_target_repository() {
+    let (db, repo) = fixture().await;
+    let pool = db.db().pool();
+    let other: i64 = sqlx::query_scalar(
+        "INSERT INTO repositories (project_id, name)
+         SELECT project_id, 'updates' FROM repositories WHERE id = $1 RETURNING id",
+    )
+    .bind(repo)
+    .fetch_one(pool)
+    .await
+    .expect("create an unrelated repository");
+    let x86: Arch = "x86_64".parse().expect("valid arch");
+    let arm: Arch = "aarch64".parse().expect("valid arch");
+    let packages = ["example:flavor".parse().expect("valid build container")];
+
+    let mut tx = pool.begin().await.expect("begin publish transaction");
+    for id in [repo, other] {
+        advisory::xact_lock(&mut tx, "publish-request", &id.to_string())
+            .await
+            .expect("serialize publish requests");
+    }
+    let publishing = PgPublishedRepos
+        .begin(&mut tx, repo)
+        .await
+        .expect("begin publish");
+    let published = PgPublishedRepos
+        .switch_snapshot(
+            &mut tx,
+            repo,
+            publishing,
+            "snapshot-1",
+            &PublishInputs::from([(x86.clone(), 0), (arm.clone(), 0)]),
+        )
+        .await
+        .expect("publish snapshot");
+    for (repository_id, arch, packages) in [
+        (repo, x86.clone(), Some(packages.as_slice())),
+        (repo, arm, None),
+        (other, x86, None),
+    ] {
+        PgPublishWithdrawals
+            .withdraw(
+                &mut tx,
+                &Target {
+                    repository_id,
+                    arch,
+                },
+                packages,
+            )
+            .await
+            .expect("record withdrawal");
+    }
+    tx.commit()
+        .await
+        .expect("commit publication and withdrawals");
+
+    let mut tx = pool.begin().await.expect("begin unpublish transaction");
+    advisory::xact_lock(&mut tx, "publish-request", &repo.to_string())
+        .await
+        .expect("serialize unpublish request");
+    assert!(matches!(
+        PgPublishedRepos.unpublish(&mut tx, repo, publishing).await,
+        Err(PublishError::StaleGeneration)
+    ));
+    assert_eq!(
+        PgPublishWithdrawals
+            .list(&mut tx, repo, None)
+            .await
+            .expect("list withdrawals after stale unpublish")
+            .len(),
+        2,
+        "a rejected unpublish must not clear any withdrawals"
+    );
+    PgPublishedRepos
+        .unpublish(&mut tx, repo, published)
+        .await
+        .expect("unpublish the current generation");
+    tx.commit().await.expect("commit unpublish");
+
+    let mut reader = pool.acquire().await.expect("open reader");
+    assert!(
+        PgPublishWithdrawals
+            .list(&mut reader, repo, None)
+            .await
+            .expect("read committed unpublish")
+            .is_empty(),
+        "the committed unpublish must clear withdrawals across the whole repository"
+    );
+    assert!(
+        PgPublishWithdrawals
+            .has_pending(&mut reader, other)
+            .await
+            .expect("check the unrelated repository"),
+        "another repository's withdrawal must survive"
+    );
+    drop(reader);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn deleting_a_repository_cascades_to_its_withdrawals() {
+    let (db, repo) = fixture().await;
+    let pool = db.db().pool();
+    let target = Target {
+        repository_id: repo,
+        arch: "x86_64".parse().expect("valid arch"),
+    };
+    let mut tx = pool.begin().await.expect("begin publish request");
+    advisory::xact_lock(&mut tx, "publish-request", &repo.to_string())
+        .await
+        .expect("serialize publish requests");
+    assert_eq!(
+        PgPublishWithdrawals
+            .withdraw(&mut tx, &target, None)
+            .await
+            .expect("record an arch-wide withdrawal"),
+        1
+    );
+    tx.commit().await.expect("commit withdrawal");
+
+    sqlx::query("DELETE FROM repositories WHERE id = $1")
+        .bind(repo)
+        .execute(pool)
+        .await
+        .expect("delete repository with an existing withdrawal");
+    let remains: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM published_withdrawals WHERE repository_id = $1)",
+    )
+    .bind(repo)
+    .fetch_one(pool)
+    .await
+    .expect("look for orphaned withdrawals");
+    assert!(!remains, "repository deletion must cascade to withdrawals");
+    db.close().await;
 }

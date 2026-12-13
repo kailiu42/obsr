@@ -1,7 +1,7 @@
 use obsr_model::events::{
-    BuildCancelledV1, BuildFinishedV1, Event, EventPayload, ProjectChange, ProjectChangedV1,
-    RepoAbortV1, RepoFinishedV1, RepoFinishedV2, RepoRebuildV1, RepoScanV1, RepoWipeV1,
-    SourceChange, SourceChangedV1,
+    AbortMode, BuildCancelledV1, BuildFinishedV1, Event, EventPayload, ProjectChange,
+    ProjectChangedV1, RepoAbortV1, RepoAbortV2, RepoFinishedV1, RepoFinishedV2, RepoRebuildV1,
+    RepoScanV1, RepoWipeV1, SourceChange, SourceChangedV1,
 };
 use obsr_model::types::{
     Attempt, BuildOutcome, JobId, PackageCode, ProjectName, Prpa, PublicationGeneration,
@@ -110,6 +110,38 @@ fn repo_abort_v1() {
         include_str!("data/events/repo.abort.v1.json"),
         expected,
         Event::RepoAbortV1,
+    );
+}
+
+#[test]
+fn repo_abort_v2() {
+    let mut expected = RepoAbortV2::new(project(), AbortMode::Restart);
+    expected.package = Some("hello:extra".parse().expect("valid build flavor"));
+    expected.repository = Some("Factory".parse().expect("valid repository name"));
+    expected.arch = Some("aarch64".parse().expect("valid architecture"));
+    assert_golden(
+        "repo.abort",
+        include_str!("data/events/repo.abort.v2.json"),
+        expected,
+        Event::RepoAbortV2,
+    );
+}
+
+#[test]
+fn repo_abort_v1_converts_to_kill_and_preserves_filters() {
+    let v1: RepoAbortV1 = serde_json::from_str(include_str!("data/events/repo.abort.v1.json"))
+        .expect("valid v1 golden JSON");
+    let v2 = RepoAbortV2::from(v1);
+    assert_eq!(v2.mode, AbortMode::Kill);
+    assert_eq!(
+        serde_json::to_value(v2).expect("encode converted request"),
+        json!({
+            "project": "home:alice",
+            "package": "hello:extra",
+            "repository": "Factory",
+            "arch": "aarch64",
+            "mode": "kill"
+        })
     );
 }
 
@@ -255,6 +287,8 @@ fn repository_commands_can_target_the_entire_project() {
     let rebuild = RepoRebuildV1::new(project());
     let wipe = RepoWipeV1::new(project());
     let abort = RepoAbortV1::new(project());
+    let restart = RepoAbortV2::new(project(), AbortMode::Restart);
+    let restart_scope = json!({"project": "home:alice", "mode": "restart"});
 
     assert_eq!(
         serde_json::to_value(&rebuild).expect("encode project-wide rebuild"),
@@ -269,6 +303,10 @@ fn repository_commands_can_target_the_entire_project() {
         project_scope
     );
     assert_eq!(
+        serde_json::to_value(&restart).expect("encode project-wide restart"),
+        restart_scope
+    );
+    assert_eq!(
         Event::decode("repo.rebuild", 1, project_scope.clone())
             .expect("decode project-wide rebuild"),
         Event::RepoRebuildV1(rebuild)
@@ -280,6 +318,10 @@ fn repository_commands_can_target_the_entire_project() {
     assert_eq!(
         Event::decode("repo.abort", 1, project_scope).expect("decode project-wide abort"),
         Event::RepoAbortV1(abort)
+    );
+    assert_eq!(
+        Event::decode("repo.abort", 2, restart_scope).expect("decode project-wide restart"),
+        Event::RepoAbortV2(restart)
     );
 }
 
@@ -360,6 +402,12 @@ fn malformed_known_payloads_are_errors_not_unknown_events() {
             "repo.abort",
             1,
             json!({"project": "home:alice", "arch": ["x86_64"]}),
+        ),
+        ("repo.abort", 2, json!({"project": "home:alice"})),
+        (
+            "repo.abort",
+            2,
+            json!({"project": "home:alice", "mode": "discard"}),
         ),
         (
             "repo.scan",

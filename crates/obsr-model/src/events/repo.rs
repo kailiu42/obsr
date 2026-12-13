@@ -116,6 +116,68 @@ impl EventPayload for RepoAbortV1 {
     const VERSION: u16 = 1;
 }
 
+/// How the scheduler should cancel the selected build jobs.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AbortMode {
+    /// Like [`RepoAbortV1`]: cancel scheduled, dispatched, and building jobs
+    /// using `CancelMode::Kill`.
+    Kill,
+    /// Cancel only dispatched and building jobs using `CancelMode::Discard`.
+    /// Normal scheduling creates replacement jobs with new IDs.
+    Restart,
+}
+
+/// Requests cancellation or restart within a project, optionally narrowed by filters.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct RepoAbortV2 {
+    /// Project whose jobs should be cancelled.
+    pub project: ProjectName,
+    /// Limit the request to this package or build flavor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<MultibuildName>,
+    /// Limit the request to this repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<RepoName>,
+    /// Limit the request to this architecture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Arch>,
+    /// Required cancellation mode.
+    pub mode: AbortMode,
+}
+
+impl RepoAbortV2 {
+    /// Creates a project-wide request with no filters.
+    #[must_use]
+    pub fn new(project: ProjectName, mode: AbortMode) -> Self {
+        Self {
+            project,
+            package: None,
+            repository: None,
+            arch: None,
+            mode,
+        }
+    }
+}
+
+impl From<RepoAbortV1> for RepoAbortV2 {
+    fn from(event: RepoAbortV1) -> Self {
+        Self {
+            project: event.project,
+            package: event.package,
+            repository: event.repository,
+            arch: event.arch,
+            mode: AbortMode::Kill,
+        }
+    }
+}
+
+impl EventPayload for RepoAbortV2 {
+    const TYPE: &'static str = "repo.abort";
+    const VERSION: u16 = 2;
+}
+
 /// Requests a high-priority rescan of one repository and architecture.
 ///
 /// The repository store sends this event to the scheduler, which rescans the

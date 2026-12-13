@@ -6,6 +6,7 @@ mod name;
 mod producer;
 mod prpa;
 mod rev;
+mod sysrq;
 
 pub use enums::{
     BlockMode, BuildOutcome, FlagKind, FlagState, GlobalRole, LinkedBuildMode, LocalRole,
@@ -22,3 +23,4 @@ pub use rev::{
     Attempt, InvalidId, JobId, LeaseId, LinkRev, PublicationGeneration, RepositoryId, Rev, RevSpec,
     VRev,
 };
+pub use sysrq::{InvalidSysrqKey, SysrqKey};

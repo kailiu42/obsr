@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH inputs AS (\n                 SELECT arch, generation FROM unnest($2::text[], $3::bigint[]) AS i(arch, generation)\n             ), expired AS (\n                 DELETE FROM published_withdrawals AS w\n                 WHERE w.repository_id = $1 AND NOT EXISTS (\n                     SELECT FROM inputs AS i WHERE i.arch = w.arch AND i.generation <= w.full_generation\n                 )\n                 RETURNING 1\n             ), marked AS (\n                 UPDATE published_withdrawals AS w SET applied = true\n                 FROM unnest($4::text[], $5::text[], $6::bigint[]) AS a(arch, package_name, seq)\n                 JOIN inputs AS i ON i.arch = a.arch\n                 WHERE w.repository_id = $1 AND NOT w.applied AND w.arch = a.arch\n                   AND w.package_name IS NOT DISTINCT FROM a.package_name AND w.seq = a.seq\n                   AND i.generation <= w.full_generation\n                 RETURNING 1\n             )\n             SELECT (SELECT count(*) FROM expired) + (SELECT count(*) FROM marked) AS \"changed!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "changed!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "TextArray",
+        "Int8Array",
+        "TextArray",
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "632753c9419e9bad79f035238701beaab101670078319e103e31374ba39d8d54"
+}
