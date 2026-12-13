@@ -7,6 +7,7 @@
 //! RFC-0001 §§3–4; OBSR-10, OBSR-17, and OBSR-18.
 
 mod backend;
+mod build_config;
 mod build_control;
 mod build_results;
 mod build_targets;
@@ -22,6 +23,7 @@ pub mod testing;
 mod worker_status;
 
 pub use backend::{Backend, BackendError, BackendErrorKind};
+pub use build_config::BuildConfigs;
 pub use build_control::{BuildControl, BuildControlQuery};
 pub use build_results::{BuildResults, ResultQuery};
 pub use buildinfo::{

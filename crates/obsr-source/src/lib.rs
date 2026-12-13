@@ -5,6 +5,7 @@
 //!
 //! RFC-0001 §§4, 6; OBSR-10 and OBSR-17.
 
+pub mod buildconfig;
 mod commitinfo;
 #[cfg(test)]
 mod commitinfo_pg;

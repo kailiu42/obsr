@@ -1,0 +1,6 @@
+Distro:Staging/standard
+obs.example.test
+https://download.example.test/repositories
+Distro:Staging/standard
+Distro/base
+Toolchain/rolling

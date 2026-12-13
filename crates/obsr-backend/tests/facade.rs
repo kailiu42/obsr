@@ -31,6 +31,8 @@ use tokio::time::{sleep, timeout};
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+#[path = "facade/build_config.rs"]
+mod build_config;
 #[path = "facade/build_control.rs"]
 mod build_control;
 #[path = "facade/published.rs"]
