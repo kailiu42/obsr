@@ -5,7 +5,6 @@ use tempfile::TempPath;
 use testcontainers_modules::testcontainers::{
     ContainerAsync, CopyTargetOptions, GenericImage, ImageExt,
     core::{CmdWaitFor, ExecCommand, IntoContainerPort, WaitFor},
-    runners::AsyncRunner,
 };
 
 use super::certs::certificates;
@@ -41,21 +40,24 @@ pub(super) struct TlsPostgres {
 impl TlsPostgres {
     pub(super) async fn start() -> (String, Self) {
         let server_key = KeyPair::generate().expect("generate PostgreSQL test server key");
-        let container = GenericImage::new("postgres", "17")
-            .with_entrypoint("/bin/sh")
-            .with_exposed_port(POSTGRES_PORT.tcp())
-            .with_wait_for(WaitFor::message_on_stdout(AWAITING_CERT))
-            .with_cmd(["-ec", ENTRYPOINT, "obsr-test-postgres", AWAITING_CERT])
-            .with_env_var("POSTGRES_PASSWORD", "postgres")
-            .with_env_var("POSTGRES_INITDB_ARGS", "--auth=scram-sha-256")
-            .with_copy_to("/run/obsr-pg-hba.conf", HBA.as_bytes().to_vec())
-            .with_copy_to(
-                CopyTargetOptions::new("/run/obsr-test-server.key").with_mode(0o600),
-                server_key.serialize_pem().into_bytes(),
-            )
-            .start()
-            .await
-            .expect("start postgres:17 TLS fixture; enable Docker or set OBSR_TEST_DATABASE_URL");
+        let container = super::container::start_with_pull_retry(
+            "start postgres:17 TLS fixture; enable Docker or set OBSR_TEST_DATABASE_URL",
+            || {
+                GenericImage::new("postgres", "17")
+                    .with_entrypoint("/bin/sh")
+                    .with_exposed_port(POSTGRES_PORT.tcp())
+                    .with_wait_for(WaitFor::message_on_stdout(AWAITING_CERT))
+                    .with_cmd(["-ec", ENTRYPOINT, "obsr-test-postgres", AWAITING_CERT])
+                    .with_env_var("POSTGRES_PASSWORD", "postgres")
+                    .with_env_var("POSTGRES_INITDB_ARGS", "--auth=scram-sha-256")
+                    .with_copy_to("/run/obsr-pg-hba.conf", HBA.as_bytes().to_vec())
+                    .with_copy_to(
+                        CopyTargetOptions::new("/run/obsr-test-server.key").with_mode(0o600),
+                        server_key.serialize_pem().into_bytes(),
+                    )
+            },
+        )
+        .await;
 
         let host = container.get_host().await.expect("resolve PostgreSQL host");
         let port = container

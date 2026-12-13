@@ -8,7 +8,6 @@ use tempfile::TempPath;
 use testcontainers_modules::testcontainers::{
     ContainerAsync, GenericImage, ImageExt,
     core::{CmdWaitFor, ExecCommand, WaitFor},
-    runners::AsyncRunner,
 };
 use testcontainers_modules::valkey::VALKEY_PORT;
 use url::Host;
@@ -68,21 +67,24 @@ impl TestRedisTls {
         if env::var_os("OBSR_TEST_REDIS_URL").is_some() {
             return None;
         }
-        let container = GenericImage::new("valkey/valkey", "8.1")
-            .with_entrypoint("/bin/sh")
-            .with_exposed_port(VALKEY_PORT)
-            .with_wait_for(WaitFor::message_on_stdout(AWAITING_PEMS))
-            .with_cmd([
-                "-ec",
-                ENTRYPOINT,
-                "obsr-test-valkey",
-                AWAITING_PEMS,
-                USERNAME,
-                PASSWORD,
-            ])
-            .start()
-            .await
-            .expect("start Valkey 8.1 TLS fixture; enable Docker or set OBSR_TEST_REDIS_URL");
+        let container = super::container::start_with_pull_retry(
+            "start Valkey 8.1 TLS fixture; enable Docker or set OBSR_TEST_REDIS_URL (valkey/valkey:8.1)",
+            || {
+                GenericImage::new("valkey/valkey", "8.1")
+                    .with_entrypoint("/bin/sh")
+                    .with_exposed_port(VALKEY_PORT)
+                    .with_wait_for(WaitFor::message_on_stdout(AWAITING_PEMS))
+                    .with_cmd([
+                        "-ec",
+                        ENTRYPOINT,
+                        "obsr-test-valkey",
+                        AWAITING_PEMS,
+                        USERNAME,
+                        PASSWORD,
+                    ])
+            },
+        )
+        .await;
 
         let host = container.get_host().await.expect("resolve Valkey host");
         let port = match host {
