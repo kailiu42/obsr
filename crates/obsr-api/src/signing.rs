@@ -8,10 +8,15 @@ use obsr_model::{
     xml::{KeyInfo, keyinfo::PublicKey},
 };
 
-use crate::error::ApiError;
+use crate::{app::AppState, authz::Denial, error::ApiError};
 
 /// Public certificate lookup and project-scoped key administration.
 pub trait ProjectKeys: Send + Sync {
+    /// Whether a signer is configured. Wrap [`SigningKeys::read_only`] in [`ReadOnlyKeys`].
+    fn administrable(&self) -> bool {
+        true
+    }
+
     /// Resolve the project, parent or global key, retaining its owner.
     fn public_key<'a>(
         &'a self,
@@ -54,6 +59,84 @@ impl ProjectKeys for SigningKeys {
     ) -> BoxFuture<'a, Result<ProjectKey, SigningError>> {
         Box::pin(self.extend_key(project, days))
     }
+}
+
+/// Exposes certificate lookup without allowing key administration.
+pub struct ReadOnlyKeys<K>(pub K);
+
+impl<K: ProjectKeys> ProjectKeys for ReadOnlyKeys<K> {
+    fn administrable(&self) -> bool {
+        false
+    }
+
+    fn public_key<'a>(
+        &'a self,
+        project: &'a ProjectName,
+    ) -> BoxFuture<'a, Result<ProjectKey, SigningError>> {
+        self.0.public_key(project)
+    }
+
+    fn create_key<'a>(
+        &'a self,
+        _: &'a ProjectName,
+        _: Option<u32>,
+    ) -> BoxFuture<'a, Result<ProjectKey, SigningError>> {
+        Box::pin(async { Err(SigningError::NotConfigured) })
+    }
+
+    fn extend_key<'a>(
+        &'a self,
+        _: &'a ProjectName,
+        _: Option<u32>,
+    ) -> BoxFuture<'a, Result<ProjectKey, SigningError>> {
+        Box::pin(async { Err(SigningError::NotConfigured) })
+    }
+}
+
+/// A global fallback can sign builds but does not satisfy OBS `forceprojectkeys`.
+pub(crate) async fn project_chain_key(
+    keys: &dyn ProjectKeys,
+    scope: &ProjectName,
+) -> Result<bool, SigningError> {
+    match keys.public_key(scope).await {
+        Ok(key) => Ok(matches!(key.owner, KeyOwner::Project(_))),
+        Err(SigningError::NotFound) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) async fn require_key_admin(
+    state: &AppState,
+    enforce: bool,
+    project: &ProjectName,
+) -> Result<(), ApiError> {
+    if enforce {
+        let keys = state.signing_keys.as_deref().ok_or_else(unavailable)?;
+        if !keys.administrable() && !project_chain_key(keys, project).await? {
+            return Err(unavailable());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn ensure_project_key(
+    state: &AppState,
+    enforce: bool,
+    project: &ProjectName,
+) -> Result<(), ApiError> {
+    if !enforce {
+        return Ok(());
+    }
+    let keys = state.signing_keys.as_deref().ok_or_else(unavailable)?;
+    if !project_chain_key(keys, project).await? {
+        keys.create_key(project, None)
+            .await
+            .map_err(|error| match error {
+                SigningError::NotFound => ApiError::from(Denial::UnknownProject(project.clone())),
+                other => other.into(),
+            })?;
+    }
+    Ok(())
 }
 
 pub(crate) fn key_info(key: ProjectKey) -> Result<KeyInfo, ApiError> {
@@ -111,6 +194,82 @@ impl From<SigningError> for ApiError {
                 Self::new(StatusCode::BAD_REQUEST, "400", error.to_string())
             }
             _ => Self::internal(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use obsr_backend::PublicKeyInfo;
+
+    use super::*;
+
+    struct Lookup(Option<KeyOwner>);
+
+    impl ProjectKeys for Lookup {
+        fn public_key<'a>(
+            &'a self,
+            _: &'a ProjectName,
+        ) -> BoxFuture<'a, Result<ProjectKey, SigningError>> {
+            Box::pin(async {
+                Ok(ProjectKey {
+                    owner: self.0.clone().ok_or(SigningError::NotFound)?,
+                    armored: String::new(),
+                    info: PublicKeyInfo {
+                        algo: "RSA".into(),
+                        keysize: 4096,
+                        keyid: String::new(),
+                        fingerprint: String::new(),
+                        userid: String::new(),
+                        expires: None,
+                    },
+                })
+            })
+        }
+
+        fn create_key<'a>(
+            &'a self,
+            _: &'a ProjectName,
+            _: Option<u32>,
+        ) -> BoxFuture<'a, Result<ProjectKey, SigningError>> {
+            panic!("read-only wrapper delegated creation")
+        }
+
+        fn extend_key<'a>(
+            &'a self,
+            _: &'a ProjectName,
+            _: Option<u32>,
+        ) -> BoxFuture<'a, Result<ProjectKey, SigningError>> {
+            panic!("read-only wrapper delegated extension")
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_keys_reject_administration_locally() {
+        let project = "A".parse().expect("project");
+        let keys = ReadOnlyKeys(Lookup(None));
+        assert!(!keys.administrable());
+        assert!(matches!(
+            keys.create_key(&project, None).await,
+            Err(SigningError::NotConfigured)
+        ));
+        assert!(matches!(
+            keys.extend_key(&project, Some(1)).await,
+            Err(SigningError::NotConfigured)
+        ));
+    }
+
+    #[tokio::test]
+    async fn only_project_owners_satisfy_enforcement() {
+        let child = "A:B".parse().expect("child");
+        let parent = "A".parse().expect("parent");
+        for (owner, expected) in [
+            (Some(KeyOwner::Project(parent)), true),
+            (Some(KeyOwner::Global), false),
+            (None, false),
+        ] {
+            let keys = ReadOnlyKeys(Lookup(owner));
+            assert_eq!(project_chain_key(&keys, &child).await.unwrap(), expected);
         }
     }
 }

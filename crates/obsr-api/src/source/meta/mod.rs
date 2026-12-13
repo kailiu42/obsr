@@ -41,6 +41,7 @@ use crate::{
     },
     error::{ApiError, XML_CONTENT_TYPE},
     routes::files::{byte_range, download_response, read_options},
+    signing,
     source::{api_ok, invalid, unsupported},
     ui::events::results_changed,
 };
@@ -293,6 +294,7 @@ pub(crate) async fn write_project_meta(
         &settings,
     )?;
     spec::validate_project(state, &actor, project, &mut spec).await?;
+    signing::require_key_admin(state, settings.enforce_project_keys, project).await?;
     let xml = render::project(project, &spec)?;
     let update = metadata_update(&spec, &xml, login, edit.comment);
     if previous.is_some() {
@@ -312,6 +314,16 @@ pub(crate) async fn write_project_meta(
             })?;
     }
     finish_write(state, project, tx).await?;
+    // Key generation can take seconds; never hold the metadata lock while waiting.
+    signing::ensure_project_key(state, settings.enforce_project_keys, project)
+        .await
+        .inspect_err(|error| {
+            tracing::warn!(
+                %project,
+                code = error.code(),
+                "project metadata committed but signing key enforcement failed"
+            );
+        })?;
     Ok(xml)
 }
 
