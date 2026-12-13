@@ -8,7 +8,7 @@ use obsr_proto::dataplane::{InvalidResultName, validate_result_name};
 use thiserror::Error;
 use url::Url;
 
-use crate::v1::{BuildMetaKind, LogSelect, RepositoryUploadOptions};
+use crate::v1::{BuildMetaKind, CpioQuery, LogSelect, RepositoryUploadOptions};
 
 /// Service shard identity.
 pub const SHARD_PATH: &str = "/v1/shard";
@@ -32,6 +32,10 @@ pub const WORKER_BINARY_PATH: &str = "/v1/worker/repo/{project}/{repo}/{arch}/{p
 pub const REPO_BINARY_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}/{name}";
 /// Service-facing read by `_repository` filename, or write of a repository upload.
 pub const REPOSITORY_BINARY_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_repository/{name}";
+/// Service-facing archive of selected repository binaries.
+pub const REPOSITORY_CPIO_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/_repository";
+/// Service-facing archive of package results.
+pub const PACKAGE_CPIO_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}";
 /// Service-facing root directory of a published repository.
 pub const PUBLISHED_ROOT: &str = "/v1/published/{project}/{repo}";
 /// Service-facing file or subdirectory in a published repository.
@@ -304,6 +308,38 @@ pub fn repository_binary_url(
     name: &FileName,
 ) -> Result<Url, RouteError> {
     repo_url(base, target, ["_repository", name.as_str()])
+}
+
+/// Builds the repository archive URL, preserving package name order and duplicates.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn repository_cpio_url(
+    base: &Url,
+    target: &Prpa,
+    binaries: &[String],
+    modules: &[String],
+) -> Result<Url, RouteError> {
+    let mut url = repo_url(base, target, ["_repository"])?;
+    CpioQuery::append_to(&mut url, binaries.iter().map(String::as_str), modules);
+    Ok(url)
+}
+
+/// Builds the archive URL for a package's result files.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn package_cpio_url(
+    base: &Url,
+    target: &Prpa,
+    package: &MultibuildName,
+    binaries: &[FileName],
+) -> Result<Url, RouteError> {
+    let mut url = repo_url(base, target, [package.as_str()])?;
+    CpioQuery::append_to(&mut url, binaries.iter().map(FileName::as_str), &[]);
+    Ok(url)
 }
 
 /// Builds a published file or directory URL. An empty path selects the root.

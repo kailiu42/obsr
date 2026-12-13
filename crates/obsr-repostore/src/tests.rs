@@ -49,7 +49,8 @@ use obsr_storage_client::server::auth::{
     AuthError, CallerAuthenticator, ServiceTokenVerifier, Verification,
 };
 use obsr_storage_client::v1::{
-    CommitFile, CommitRequest, CommitResponse, OBSR_FULL_GENERATION, encode_repr_digest,
+    CommitFile, CommitRequest, CommitResponse, OBSR_BINARY_NAME, OBSR_FULL_GENERATION,
+    encode_repr_digest,
 };
 use obsr_storage_client::{ShardEndpoint, ShardId, ShardKind};
 use sha2::Sha256;
@@ -839,7 +840,9 @@ async fn rpm_import_updates_full_and_serves_consistent_ranged_representations() 
         )
         .await;
         assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(ranged.headers()[OBSR_BINARY_NAME], FULL_NAME);
         assert_eq!(bytes(ranged).await, &rpm[2..=5]);
+        assert_built_package_name_download(&fixture, rpm).await?;
         let binary_path = format!("{REPO_URL}/{PACKAGE}/payload.rpm");
         let entire = send(
             &fixture.app,
@@ -932,6 +935,69 @@ async fn rpm_import_updates_full_and_serves_consistent_ranged_representations() 
     }
     batch.rollback().await?;
     fixture.close().await;
+    Ok(())
+}
+
+async fn assert_built_package_name_download(fixture: &Fixture, rpm: &[u8]) -> anyhow::Result<()> {
+    let path = format!("{REPO_URL}/_repository/{RPM_NAME}");
+    let download = fixture.download(&path).await;
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(download.headers()[OBSR_BINARY_NAME], FULL_NAME);
+    let etag = download.headers()[header::ETAG].to_str()?.to_owned();
+    assert_eq!(bytes(download).await, rpm);
+
+    for (method, headers, status, body) in [
+        (Method::HEAD, &[][..], StatusCode::OK, &[][..]),
+        (
+            Method::GET,
+            &[("range", "bytes=2-5")][..],
+            StatusCode::PARTIAL_CONTENT,
+            &rpm[2..=5],
+        ),
+        (
+            Method::GET,
+            &[("if-none-match", etag.as_str()), ("range", "bytes=2-5")][..],
+            StatusCode::NOT_MODIFIED,
+            &[][..],
+        ),
+    ] {
+        let response = send(
+            &fixture.app,
+            method.clone(),
+            &path,
+            SERVICE,
+            headers,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), status, "{method} {headers:?}");
+        assert_eq!(response.headers()[OBSR_BINARY_NAME], FULL_NAME);
+        assert_eq!(response.headers()[header::ETAG], etag);
+        match status {
+            StatusCode::OK => {
+                assert_eq!(
+                    response.headers()[header::CONTENT_LENGTH],
+                    rpm.len().to_string()
+                );
+            }
+            StatusCode::PARTIAL_CONTENT => {
+                assert_eq!(
+                    response.headers()[header::CONTENT_RANGE],
+                    format!("bytes 2-5/{}", rpm.len())
+                );
+            }
+            _ => {}
+        }
+        assert_eq!(bytes(response).await, body);
+    }
+    assert_eq!(
+        fixture
+            .download(&format!("{REPO_URL}/{PACKAGE}/{RPM_NAME}"))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND,
+        "package downloads require the producer's exact filename"
+    );
     Ok(())
 }
 
