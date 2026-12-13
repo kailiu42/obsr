@@ -5,7 +5,11 @@ use std::time::SystemTime;
 
 use bytes::Bytes;
 use futures_util::stream::{BoxStream, StreamExt, TryStreamExt};
-use obsr_storage_client::v1::{ByteRange as StorageRange, ContentRange as StorageContentRange};
+use obsr_model::types::FileName;
+use obsr_storage_client::v1::{
+    ByteRange as StorageRange, ContentRange as StorageContentRange, OBSR_BINARY_NAME,
+    decode_binary_name,
+};
 use reqwest::header::{self, HeaderName};
 use reqwest::{Response, StatusCode};
 use thiserror::Error;
@@ -138,12 +142,41 @@ impl Download {
             content_range,
             etag: header_str(&response, header::ETAG)?.map(str::to_owned),
             last_modified: last_modified(&response)?,
-            body: response
-                .bytes_stream()
-                .map_err(|error| io::Error::other(error.without_url()))
-                .boxed(),
+            body: response_body(response),
         })
     }
+}
+
+/// A downloaded `_repository` file and the name it resolved to.
+#[derive(Debug)]
+pub struct RepositoryFile {
+    /// The resolved filename, or the requested name if an older shard did not report it.
+    pub name: FileName,
+    /// The file's content and download metadata.
+    pub download: Download,
+}
+
+impl RepositoryFile {
+    pub(crate) fn from_response(
+        response: Response,
+        requested: &FileName,
+    ) -> Result<Self, BackendError> {
+        const NAME_HEADER: HeaderName = HeaderName::from_static(OBSR_BINARY_NAME);
+        let name = match header_str(&response, NAME_HEADER)? {
+            Some(value) => decode_binary_name(value)
+                .ok_or_else(|| BackendError::invalid_header(NAME_HEADER))?,
+            None => requested.clone(),
+        };
+        let download = Download::from_response(response)?;
+        Ok(Self { name, download })
+    }
+}
+
+pub(crate) fn response_body(response: Response) -> DownloadBody {
+    response
+        .bytes_stream()
+        .map_err(|error| io::Error::other(error.without_url()))
+        .boxed()
 }
 
 pub(crate) fn content_length(response: &Response) -> Result<u64, BackendError> {

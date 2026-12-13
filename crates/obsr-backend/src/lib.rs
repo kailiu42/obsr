@@ -27,7 +27,9 @@ pub use build_results::{BuildResults, ResultQuery};
 pub use buildinfo::{
     BuildInfoRequest, BuildInfoService, BuildInfoSubject, MAX_BUILDINFO_UPLOAD_BYTES,
 };
-pub use download::{ByteRange, ContentRange, Download, DownloadBody, ParseRangeError};
+pub use download::{
+    ByteRange, ContentRange, Download, DownloadBody, ParseRangeError, RepositoryFile,
+};
 pub use logs::{LiveLog, LogEntry, LogSelect, LogService};
 pub use published::{PublishedDownload, PublishedListEntry, PublishedRepos};
 pub use repository_binaries::{

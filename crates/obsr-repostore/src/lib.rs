@@ -5,6 +5,8 @@
 //!
 //! RFC-0001 §§4, 6, 10; OBSR-10, OBSR-18, and OBSR-21.
 
+mod cpio;
+mod cpio_view;
 mod download;
 mod full;
 mod headers;
@@ -127,6 +129,7 @@ impl Repostore {
             .without_v07_checks()
             .merge(upload::routes())
             .merge(download::routes())
+            .merge(cpio_view::routes())
             .merge(published::routes())
             .merge(repository::routes())
             .merge(wipe::routes())

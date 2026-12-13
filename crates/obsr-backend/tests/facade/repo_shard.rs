@@ -9,8 +9,10 @@ use obsr_backend::{
 use obsr_db::testing::{TestDb, TestRedis};
 use obsr_model::types::FileName;
 use obsr_storage_client::ClientError;
+use obsr_storage_client::v1::CpioQuery;
 use reqwest::StatusCode;
 
+use super::repository_downloads::cpio_bytes;
 use super::{ARTIFACT, Fixture, LIVE_LOG_TEST_LOCK, REPOSITORY_NAME, body};
 
 const ARCHIVE: &[u8] = b"archived";
@@ -171,15 +173,72 @@ async fn reads_package_and_repository_binaries_with_ranges() {
         assert_download(file, artifact_bytes, selected).await;
 
         let file = backend
-            .open_repository_binary(&prpa, &repository, range)
+            .open_repository_file(&prpa, &repository, range)
             .await
             .expect("read repository selection");
+        assert_eq!(file.name, repository);
         assert_eq!(
-            file.etag.as_deref(),
+            file.download.etag.as_deref(),
             Some("\"ef7de3f485174ff47f061ad27d83d0ee\"")
         );
-        assert_download(file, repository_bytes, selected).await;
+        assert_download(file.download, repository_bytes, selected).await;
     }
+
+    let alias = "sample".parse().expect("repository alias");
+    let resolved = "café + build%.rpm"
+        .parse()
+        .expect("original upload filename");
+    repo.put_repository_alias(&prpa, &alias, &resolved, b"uploaded".as_slice());
+    let file = backend
+        .open_repository_file(&prpa, &alias, Some(ByteRange::From(3)))
+        .await
+        .expect("read repository alias");
+    assert_eq!(file.name, resolved);
+    assert_download(file.download, b"oaded", Some(partial)).await;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn serves_cpio_bytes_and_records_filters_separately_by_scope() {
+    let (fixture, repo) = start().await;
+    let Fixture {
+        db,
+        backend,
+        prpa,
+        package,
+        ..
+    } = fixture;
+    repo.put_repository_cpio(&prpa, b"repository archive".as_slice());
+    repo.put_package_cpio(&prpa, &package, b"package archive".as_slice());
+
+    let binaries = ["sample", "sample"].map(str::to_owned);
+    let modules = ["module+a", "module b"].map(str::to_owned);
+    let archive = backend
+        .open_repository_cpio(&prpa, &binaries, &modules)
+        .await
+        .expect("open repository archive");
+    assert_eq!(cpio_bytes(archive).await, b"repository archive");
+    assert_eq!(
+        repo.repository_cpio_queries(&prpa),
+        [CpioQuery {
+            binaries: binaries.into(),
+            modules: modules.into(),
+        }],
+    );
+
+    let files = [ARTIFACT.parse().expect("artifact filename")];
+    let archive = backend
+        .open_package_cpio(&prpa, &package, &files)
+        .await
+        .expect("open package archive");
+    assert_eq!(cpio_bytes(archive).await, b"package archive");
+    assert_eq!(
+        repo.package_cpio_queries(&prpa, &package),
+        [CpioQuery {
+            binaries: vec![ARTIFACT.to_owned()],
+            modules: vec![],
+        }],
+    );
     db.close().await;
 }
 
