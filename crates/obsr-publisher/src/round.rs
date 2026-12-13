@@ -24,6 +24,7 @@ struct Round {
     name: SnapshotName,
     inputs: PublishInputs,
     applied: Vec<AppliedWithdrawal>,
+    served_empty: bool,
 }
 
 /// A single-use publication step. The new directory belongs to this round
@@ -114,13 +115,19 @@ pub async fn stage(
     task::spawn_blocking(move || {
         let name = SnapshotName::new(generation)?;
         let directory = area.repository(id)?.stage(&name)?;
-        let (inputs, metadata, applied) = selection.link(&area, id, &directory)?;
+        let select::LinkedSelection {
+            inputs,
+            metadata,
+            applied,
+            served_empty,
+        } = selection.link(&area, id, &directory)?;
         Ok(Snapshot {
             round: Round {
                 repository_id: id,
                 name,
                 inputs,
                 applied,
+                served_empty,
             },
             state: Staged {
                 directory,
@@ -203,6 +210,7 @@ impl Snapshot<Sealed> {
                 self.name().generation(),
                 self.name().as_str(),
                 self.inputs(),
+                self.round.served_empty,
             )
             .await?;
         PgPublishWithdrawals

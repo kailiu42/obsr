@@ -81,6 +81,8 @@ pub struct PublishedRepo {
     pub published_at: Option<OffsetDateTime>,
     /// Source generations of the snapshot still being served.
     pub inputs: PublishInputs,
+    /// Whether the snapshot still being served was published as an empty repository.
+    pub served_empty: bool,
 }
 
 /// Failure to read or change a repository's publication state.
@@ -157,6 +159,7 @@ pub trait PublishedRepoRepository: Send + Sync {
     /// Points readers at a prepared snapshot and returns the new generation.
     ///
     /// The publisher must finish writing the snapshot directory before calling this method.
+    /// `served_empty` records that the new snapshot serves an empty repository.
     ///
     /// # Errors
     ///
@@ -169,6 +172,7 @@ pub trait PublishedRepoRepository: Send + Sync {
         expected_generation: i64,
         snapshot: &str,
         inputs: &PublishInputs,
+        served_empty: bool,
     ) -> impl Future<Output = Result<i64, PublishError>> + Send;
 
     /// Records an operation failure without altering the served snapshot.
@@ -213,7 +217,8 @@ impl PublishedRepoRepository for PgPublishedRepos {
     ) -> Result<Option<PublishedRepo>, PublishError> {
         sqlx::query_as!(
             PublishedRepoRow,
-            "SELECT repository_id, current_snapshot, generation, state, last_error, published_at, inputs
+            "SELECT repository_id, current_snapshot, generation, state, last_error, published_at,
+                    inputs, served_empty
              FROM published_repos WHERE repository_id = $1",
             repository_id,
         )
@@ -252,6 +257,7 @@ impl PublishedRepoRepository for PgPublishedRepos {
         expected_generation: i64,
         snapshot: &str,
         inputs: &PublishInputs,
+        served_empty: bool,
     ) -> Result<i64, PublishError> {
         if !valid_snapshot_name(snapshot) {
             return Err(PublishError::InvalidSnapshot);
@@ -266,13 +272,14 @@ impl PublishedRepoRepository for PgPublishedRepos {
              )
              UPDATE published_repos AS p
              SET generation = p.generation + 1, state = 'published', current_snapshot = $3,
-                 inputs = $4, published_at = clock_timestamp(), last_error = NULL
+                 inputs = $4, served_empty = $5, published_at = clock_timestamp(), last_error = NULL
              FROM repository WHERE p.repository_id = repository.id AND p.generation = $2 AND p.state = 'publishing'
              RETURNING p.generation",
             repository_id,
             expected_generation,
             snapshot,
             inputs,
+            served_empty,
         )
         .fetch_optional(&mut **tx)
         .await?
@@ -316,7 +323,8 @@ impl PublishedRepoRepository for PgPublishedRepos {
                  SELECT id FROM repositories WHERE id = $1 FOR KEY SHARE
              ), unpublished AS (
                  UPDATE published_repos AS p SET generation = p.generation + 1, state = 'unpublished',
-                     current_snapshot = NULL, published_at = NULL, inputs = '{}'::jsonb, last_error = NULL
+                     current_snapshot = NULL, published_at = NULL, inputs = '{}'::jsonb,
+                     served_empty = false, last_error = NULL
                  FROM repository WHERE p.repository_id = repository.id AND p.generation = $2
                  RETURNING p.repository_id, p.generation
              ), cleared AS (
@@ -350,6 +358,7 @@ struct PublishedRepoRow {
     last_error: Option<String>,
     published_at: Option<OffsetDateTime>,
     inputs: Value,
+    served_empty: bool,
 }
 
 impl TryFrom<PublishedRepoRow> for PublishedRepo {
@@ -365,6 +374,7 @@ impl TryFrom<PublishedRepoRow> for PublishedRepo {
             last_error: row.last_error,
             published_at: row.published_at,
             inputs: serde_json::from_value(row.inputs)?,
+            served_empty: row.served_empty,
         })
     }
 }

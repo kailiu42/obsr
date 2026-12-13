@@ -127,7 +127,7 @@ pub struct PackageBuildRevision {
     pub version: Option<String>,
     /// Timestamp of the source revision.
     pub time: OffsetDateTime,
-    /// Whether the unexpanded tree contains the `/LINK` marker.
+    /// Whether the unexpanded tree contains a `_link` declaration file.
     pub has_link: bool,
 }
 
@@ -364,7 +364,7 @@ async fn load_packages_and_flags(
                   latest.srcmd5 AS "srcmd5?", latest.version, latest.time AS "time?",
                   EXISTS (
                       SELECT FROM source_tree_entries
-                      WHERE package_id = package.id AND srcmd5 = latest.srcmd5 AND name = '/LINK'
+                      WHERE package_id = package.id AND srcmd5 = latest.srcmd5 AND name = '_link'
                   ) AS "has_link!"
            FROM packages package
            LEFT JOIN LATERAL (

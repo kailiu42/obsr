@@ -55,7 +55,14 @@ async fn selected_withdrawals_follow_configured_arches_and_only_queue_for_servin
     let mut tx = pool.begin().await?;
     let generation = PgPublishedRepos.begin(&mut tx, id).await?;
     let generation = PgPublishedRepos
-        .switch_snapshot(&mut tx, id, generation, "serving", &PublishInputs::new())
+        .switch_snapshot(
+            &mut tx,
+            id,
+            generation,
+            "serving",
+            &PublishInputs::new(),
+            false,
+        )
         .await?;
     tx.commit().await?;
     backend.unpublish_selected(prp, Some(arch), &[]).await?;
@@ -129,10 +136,32 @@ async fn status_tracks_the_served_snapshot_and_unpublish_is_atomic_with_reconcil
         .await?
         .context("fixture project")?
         .repo_shard_id;
+    let inputs = PublishInputs::new();
     let generation = PgPublishedRepos.begin(&mut tx, id).await?;
     PgPublishedRepos
-        .switch_snapshot(&mut tx, id, generation, "previous", &PublishInputs::new())
+        .switch_snapshot(&mut tx, id, generation, "empty", &inputs, true)
         .await?;
+    tx.commit().await?;
+    assert!(PublishedRepos::status(backend, prp).await?.is_none());
+    assert_eq!(
+        backend.list_repositories(prp.project()).await?,
+        [prp.repository().clone()]
+    );
+
+    let mut tx = pool.begin().await?;
+    let generation = PgPublishedRepos.begin(&mut tx, id).await?;
+    let published = PgPublishedRepos
+        .switch_snapshot(&mut tx, id, generation, "previous", &inputs, false)
+        .await?;
+    tx.commit().await?;
+    let row = PublishedRepos::status(backend, prp)
+        .await?
+        .context("nonempty publication")?;
+    assert_eq!(row.state, PublishState::Published);
+    assert_eq!(row.generation, published);
+    assert!(row.published_at.is_some());
+
+    let mut tx = pool.begin().await?;
     let generation = PgPublishedRepos.begin(&mut tx, id).await?;
     PgPublishedRepos
         .mark_failed(&mut tx, id, generation, "failed")

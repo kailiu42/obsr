@@ -235,7 +235,7 @@ async fn check_project_inputs(
     assert_eq!(revision.vrev.as_ref().map(VRev::as_str), Some("3.1"));
     assert_eq!(revision.version.as_deref(), Some("2.0"));
     assert_eq!(revision.time, stamp(2));
-    assert!(revision.has_link, "latest source tree contains /LINK");
+    assert!(revision.has_link, "latest source tree contains _link");
     assert_eq!(
         linked.flags,
         [
@@ -266,7 +266,7 @@ async fn check_project_inputs(
     assert_eq!(revision.srcmd5.as_str(), SOURCE);
     assert!(
         !revision.has_link,
-        "/SERVICE is not /LINK, even with a shared srcmd5"
+        "a pseudo-only /LINK tree is not a raw _link, even with a shared srcmd5"
     );
 
     let empty = inputs
@@ -513,11 +513,17 @@ async fn seed_project_inputs(conn: &mut PgConnection, fixture: &Fixture) -> Vec<
              SELECT id, $5 FROM pkgs WHERE name IN ('linked', 'plain')
              UNION ALL SELECT id, $6 FROM pkgs WHERE name = 'linked'
              RETURNING package_id, srcmd5
+         ), blobs AS (
+             INSERT INTO source_blobs (package_id, md5, sha256, size)
+             SELECT id, $5, repeat('0', 64), 0 FROM pkgs WHERE name = 'linked'
+             RETURNING package_id, md5, sha256, size
          ), entries AS (
-             INSERT INTO source_tree_entries (package_id, srcmd5, name, md5)
-             SELECT t.package_id, t.srcmd5,
-                    CASE p.name WHEN 'linked' THEN '/LINK' ELSE '/SERVICE' END, $5
-             FROM trees t JOIN pkgs p ON p.id = t.package_id WHERE t.srcmd5 = $5
+             INSERT INTO source_tree_entries (package_id, srcmd5, name, md5, sha256, size)
+             SELECT t.package_id, t.srcmd5, '_link', b.md5, b.sha256, b.size
+             FROM trees t JOIN blobs b ON b.package_id = t.package_id WHERE t.srcmd5 = $5
+             UNION ALL
+             SELECT t.package_id, t.srcmd5, '/LINK', $5, NULL, NULL
+             FROM trees t JOIN pkgs p ON p.id = t.package_id WHERE p.name = 'plain'
          ), revisions AS (
              INSERT INTO source_revisions (package_id, rev, vrev, srcmd5, version, time, user_login)
              SELECT t.package_id, specs.rev, specs.vrev, t.srcmd5, specs.version,

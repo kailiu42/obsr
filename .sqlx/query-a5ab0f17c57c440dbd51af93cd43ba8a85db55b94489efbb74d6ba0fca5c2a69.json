@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT repository_id, current_snapshot, generation, state, last_error, published_at, inputs\n             FROM published_repos WHERE repository_id = $1",
+  "query": "SELECT repository_id, current_snapshot, generation, state, last_error, published_at,\n                    inputs, served_empty\n             FROM published_repos WHERE repository_id = $1",
   "describe": {
     "columns": [
       {
@@ -79,6 +79,17 @@
             "name": "inputs"
           }
         }
+      },
+      {
+        "ordinal": 7,
+        "name": "served_empty",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "published_repos",
+            "name": "served_empty"
+          }
+        }
       }
     ],
     "parameters": {
@@ -93,8 +104,9 @@
       false,
       true,
       true,
+      false,
       false
     ]
   },
-  "hash": "e481e3081bed1617b4924a01cd9de1605510c2ecbb8b0085707880f63dc9f62d"
+  "hash": "a5ab0f17c57c440dbd51af93cd43ba8a85db55b94489efbb74d6ba0fca5c2a69"
 }

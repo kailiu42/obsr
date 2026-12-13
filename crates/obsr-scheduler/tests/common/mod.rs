@@ -31,7 +31,7 @@ use obsr_db::{
         success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository},
     },
     leader::{LeaderElector, Leadership},
-    source::revisions::TreeEntry,
+    source::revisions::{PgSources, SourceRepository, TreeEntry},
     testing::TestDb,
 };
 use obsr_model::{
@@ -632,14 +632,25 @@ impl Fixture {
                 .bind(package)
                 .fetch_one(&mut *tx)
                 .await?;
-        insert_revision(&mut tx, id, revision, source).await?;
         if let Some(files) = files {
-            let mut sources = self.files.write().expect("source fixture lock");
-            let tree = files
-                .iter()
-                .map(|(name, content)| sources.file(name, content.as_bytes().to_vec()))
-                .collect::<Result<_>>()?;
-            sources.insert_tree(id, source, tree);
+            let tree = {
+                let mut sources = self.files.write().expect("source fixture lock");
+                files
+                    .iter()
+                    .map(|(name, content)| sources.file(name, content.as_bytes().to_vec()))
+                    .collect::<Result<Vec<_>>>()?
+            };
+            insert_revision(&mut tx, id, revision, source, &tree).await?;
+            self.files
+                .write()
+                .expect("source fixture lock")
+                .insert_tree(id, source, tree);
+        } else {
+            let tree = PgSources
+                .get_tree(&mut tx, id, &OLD_SOURCE.parse()?)
+                .await?
+                .context("missing original fixture tree")?;
+            insert_revision(&mut tx, id, revision, source, &tree).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -1083,23 +1094,8 @@ async fn seed(
             if package.no_revision {
                 continue;
             }
-            insert_revision(tx, package_id, 1, OLD_SOURCE).await?;
             if package.unavailable_tree {
                 files.unavailable_trees.insert(package_id);
-            }
-            if package
-                .files
-                .as_ref()
-                .is_some_and(|files| files.contains_key("_link"))
-            {
-                sqlx::query(
-                    "INSERT INTO source_tree_entries (package_id, srcmd5, name, md5)
-                     VALUES ($1, $2, '/LINK', $2)",
-                )
-                .bind(package_id)
-                .bind(OLD_SOURCE)
-                .execute(&mut **tx)
-                .await?;
             }
             let mut tree = Vec::new();
             if let Some(root) = root
@@ -1116,6 +1112,7 @@ async fn seed(
                     tree.push(files.file(name, content.as_bytes().to_vec())?);
                 }
             }
+            insert_revision(tx, package_id, 1, OLD_SOURCE, &tree).await?;
             files.insert_tree(package_id, OLD_SOURCE, tree);
         }
         ids.insert(project_name.as_str(), (id, repo));
@@ -1199,11 +1196,10 @@ async fn insert_revision(
     package: i64,
     rev: i64,
     source: &str,
+    tree: &[TreeEntry],
 ) -> Result<()> {
-    sqlx::query("INSERT INTO source_trees (package_id, srcmd5) VALUES ($1, $2)")
-        .bind(package)
-        .bind(source)
-        .execute(&mut **tx)
+    PgSources
+        .put_tree(tx, package, &source.parse()?, tree)
         .await?;
     sqlx::query(
         "INSERT INTO source_revisions (package_id, rev, vrev, srcmd5, version, time, user_login)

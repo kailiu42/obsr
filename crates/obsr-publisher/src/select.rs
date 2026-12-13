@@ -195,6 +195,13 @@ struct Artifact {
     job: Option<(JobId, Attempt)>,
 }
 
+pub(super) struct LinkedSelection {
+    pub(super) inputs: PublishInputs,
+    pub(super) metadata: Metadata,
+    pub(super) applied: Vec<AppliedWithdrawal>,
+    pub(super) served_empty: bool,
+}
+
 pub(crate) struct Selection {
     manifest: Manifest,
     previous: Option<SealedSnapshot>,
@@ -460,12 +467,12 @@ fn destination(filename: &FileName) -> Result<VolumePath> {
 }
 
 impl Selection {
-    pub fn link(
+    pub(super) fn link(
         mut self,
         area: &PublishArea,
         id: i64,
         directory: &StagedSnapshot,
-    ) -> Result<(PublishInputs, Metadata, Vec<AppliedWithdrawal>)> {
+    ) -> Result<LinkedSelection> {
         merge(&mut self.manifest.files);
         for files in self
             .manifest
@@ -502,7 +509,12 @@ impl Selection {
             }
         }
         directory.write_manifest(&serde_json::to_vec(&self.manifest)?)?;
-        Ok((self.manifest.inputs, self.metadata, self.applied))
+        Ok(LinkedSelection {
+            inputs: self.manifest.inputs,
+            metadata: self.metadata,
+            applied: self.applied,
+            served_empty: self.manifest.files.is_empty(),
+        })
     }
 }
 

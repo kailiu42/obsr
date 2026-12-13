@@ -345,9 +345,13 @@ async fn cancel(
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::Path;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use anyhow::{Context as _, Result};
+    use md5::{Digest as _, Md5};
     use obsr_db::build::Target;
     use obsr_db::build::jobs::{
         BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode, MatchCursor,
@@ -357,15 +361,28 @@ mod tests {
         PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
     };
     use obsr_db::events::{EventConsumer, NewEvent, append};
+    use obsr_db::source::packages::{PackageRepository, PgPackages};
+    use obsr_db::source::revisions::{
+        NewRevision, PgSources, PseudoEntry, SourceRepository, TreeEntry,
+    };
     use obsr_db::testing::TestDb;
     use obsr_model::events::{
         AbortMode, BuildFinishedV1, Event, EventPayload, RepoAbortV1, RepoAbortV2, RepoRebuildV1,
-        RepoScanV1,
+        RepoScanV1, SourceChange, SourceChangedV1,
     };
-    use obsr_model::types::{Attempt, BuildOutcome, JobId, PackageCode, RepoStateCode};
+    use obsr_model::types::{
+        Attempt, BuildOutcome, JobId, MultibuildName, PackageCode, PackageName, ProjectName,
+        RepoStateCode, Rev,
+    };
+    use obsr_solv::Pool;
+    use obsr_storage_client::{
+        CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardEndpoint, ShardId,
+        ShardKind, ShardRouter, StorageClient, v1::OBSR_FULL_GENERATION,
+    };
     use serde_json::json;
     use sqlx::{PgConnection, PgPool};
     use time::OffsetDateTime;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
     use super::{apply, clear_exhaustion, consumer, process_batch};
     use crate::checker::Checker;
@@ -541,6 +558,213 @@ mod tests {
         })
         .await
         .context("scheduler event did not become visible")?
+    }
+
+    fn mock_storage(server: &MockServer, dir: &Path) -> Result<StorageClient> {
+        struct Catalog([ShardEndpoint; 2]);
+
+        impl ShardCatalog for Catalog {
+            fn endpoints(&self) -> CatalogFuture<'_, Vec<ShardEndpoint>> {
+                Box::pin(async { Ok(self.0.to_vec()) })
+            }
+
+            fn placement<'a>(
+                &'a self,
+                _: &'a ProjectName,
+            ) -> CatalogFuture<'a, Option<ProjectPlacement>> {
+                Box::pin(async {
+                    Ok(Some(ProjectPlacement {
+                        src: self.0[0].id,
+                        repo: self.0[1].id,
+                    }))
+                })
+            }
+        }
+
+        let url: reqwest::Url = server.uri().parse()?;
+        let endpoints =
+            [(1, ShardKind::Source), (2, ShardKind::Repository)].map(|(id, kind)| ShardEndpoint {
+                id: ShardId(id),
+                kind,
+                name: "main".into(),
+                internal_url: url.clone(),
+                external_url: url.clone(),
+            });
+        let token = dir.join("token");
+        fs::write(&token, "test-token\n")?;
+        Ok(StorageClient::new(
+            ShardRouter::new(Arc::new(Catalog(endpoints))),
+            ServiceToken::new(token),
+        )?)
+    }
+
+    #[tokio::test]
+    async fn deletion_rechecks_a_source_link_to_an_empty_package() -> Result<()> {
+        const EMPTY: &str = "d41d8cd98f00b204e9800998ecf8427e";
+        const EXPANDED: &str = "cccccccccccccccccccccccccccccccc";
+        const LINK: &str = r#"<link project="P" package="missing"/>"#;
+        const ERROR: &str = "P/missing: package 'missing' does not exist";
+
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let pool = test.db().pool();
+        let mut tx = pool.begin().await?;
+        let project_id: i64 = sqlx::query_scalar("SELECT id FROM projects WHERE name = 'Project'")
+            .fetch_one(&mut *tx)
+            .await?;
+        let target_project_id = sqlx::query_scalar(
+            "INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT 'P', src_shard_id, repo_shard_id FROM projects WHERE id = $1 RETURNING id",
+        )
+        .bind(project_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let target_name: PackageName = "missing".parse()?;
+        let target = PgPackages
+            .create(&mut tx, target_project_id, &target_name)
+            .await?;
+        let linked = PgPackages
+            .create(&mut tx, project_id, &"link".parse()?)
+            .await?;
+        sqlx::query(
+            "INSERT INTO project_config_revisions (project_id, rev, content, md5, user_login)
+             VALUES ($1, 1, 'Type: spec', md5('Type: spec'), 'tester')",
+        )
+        .bind(project_id)
+        .execute(&mut *tx)
+        .await?;
+        let md5 = format!(
+            "{:032x}",
+            u128::from_be_bytes(Md5::digest(LINK.as_bytes()).into())
+        );
+        let srcmd5 = SRCMD5.parse()?;
+        PgSources
+            .put_tree(
+                &mut tx,
+                linked.id,
+                &srcmd5,
+                &[TreeEntry::File {
+                    name: "_link".parse()?,
+                    md5: md5.parse()?,
+                    sha256: "0".repeat(64).parse()?,
+                    size: LINK.len().try_into()?,
+                }],
+            )
+            .await?;
+        PgSources
+            .insert_revision(
+                &mut tx,
+                linked.id,
+                NewRevision {
+                    rev: Rev::new(1),
+                    vrev: None,
+                    srcmd5: &srcmd5,
+                    version: None,
+                    user_login: &"tester".parse()?,
+                    comment: None,
+                    request_id: None,
+                },
+                None,
+            )
+            .await?;
+        PgSources
+            .put_tree(
+                &mut tx,
+                linked.id,
+                &EXPANDED.parse()?,
+                &[
+                    TreeEntry::Pseudo {
+                        kind: PseudoEntry::Link,
+                        md5: EMPTY.parse()?,
+                    },
+                    TreeEntry::Pseudo {
+                        kind: PseudoEntry::Local,
+                        md5: SRCMD5.parse()?,
+                    },
+                ],
+            )
+            .await?;
+        let mut state = ArchState::default();
+        state.reload(&mut tx, &fixture.epoch.arch).await?;
+        tx.commit().await?;
+
+        let server = MockServer::start().await;
+        let temp = tempfile::tempdir()?;
+        let checker = Checker::new(
+            pool.clone(),
+            mock_storage(&server, temp.path())?,
+            temp.path().join("cache"),
+        );
+        let mut solv = Pool::new();
+        let repo = solv.repo_from_data("Project", &[])?;
+        Mock::given(path("/v1/repo/Project/standard/x86_64/_full.solv"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header(OBSR_FULL_GENERATION, "0")
+                    .set_body_bytes(solv.solv_bytes(repo)?),
+            )
+            .mount(&server)
+            .await;
+        let route = "/v1/package/Project/link/expand";
+        let existing = Mock::given(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "xsrcmd5": EXPANDED, "verifymd5": EMPTY,
+                "hops": [{"project": "P", "package": "missing", "srcmd5": EMPTY, "missingok": false}],
+            })))
+            .mount_as_scoped(&server)
+            .await;
+        let id = fixture.target.repository_id;
+        let package: MultibuildName = "link".parse()?;
+        let initial = checker
+            .check(&fixture.epoch, id, &state.targets, state.states())
+            .await?;
+        let status = &initial.state.packstatus.packages[&package];
+        assert_eq!(status.code, PackageCode::Broken);
+        assert_eq!(status.details.as_deref(), Some("no recipe file"));
+        state.set_state(id, initial.state);
+        state.replace_links(id, initial.links, initial.link_projects);
+        drop(existing);
+
+        let consumer = consumer(pool, &fixture.epoch.arch).await?;
+        let mut tx = pool.begin().await?;
+        PgPackages.soft_delete(&mut tx, target.id).await?;
+        tx.commit().await?;
+        let event = SourceChangedV1::new("P".parse()?, target_name, SourceChange::Deleted);
+        append_event(pool, &consumer, &event).await?;
+        let mut queue = Lookat::default();
+        process_batch(
+            &consumer,
+            &fixture.epoch,
+            &mut state,
+            &mut queue,
+            &checker,
+            &mut BuildAverage::default(),
+        )
+        .await?;
+        let requeued = queue
+            .pop(0)
+            .context("target deletion must requeue its source link")?;
+        assert_eq!(requeued, id);
+
+        Mock::given(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "xsrcmd5": SRCMD5, "hops": [], "error": ERROR,
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(path(format!("/v1/src/Project/link/{md5}/_link")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(LINK))
+            .mount(&server)
+            .await;
+        let checked = checker
+            .check(&fixture.epoch, requeued, &state.targets, state.states())
+            .await?;
+        let status = &checked.state.packstatus.packages[&package];
+        assert_eq!(status.code, PackageCode::Broken);
+        assert_eq!(status.details.as_deref(), Some(ERROR));
+        drop(fixture);
+        test.close().await;
+        Ok(())
     }
 
     #[tokio::test]

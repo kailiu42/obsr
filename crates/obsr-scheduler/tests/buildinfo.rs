@@ -105,6 +105,11 @@ projects:
   BrokenPath:
     config: "Type: spec"
     paths: [Failures]
+  P:
+    config: "Type: spec"
+    packages:
+      link:
+        files: { _link: '<link package="missing"/>' }
   Selective:
     config: "Type: spec"
     packages:
@@ -500,7 +505,12 @@ projects:
     // The link itself is unchanged. A scheduler check must still observe
     // the newer target rather than reusing an RPC's unindexed result.
     let new = expansion(NEW_SOURCE).mount_as_scoped(&f.server).await;
-    assert_eq!(f.check("Links").await?.created, 1);
+    let checked = f.check("Links").await?;
+    assert_eq!(checked.created, 1);
+    assert_eq!(
+        checked.state.packstatus.packages[&APP.parse::<MultibuildName>()?].code,
+        PackageCode::Scheduled
+    );
     let job: String = sqlx::query_scalar("SELECT buildinfo FROM build_jobs")
         .fetch_one(f.pool())
         .await?;
@@ -538,6 +548,19 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
         })))
         .mount(&f.server)
         .await;
+
+    let missing_link_error = "P/missing: package 'missing' does not exist";
+    Mock::given(path("/v1/package/P/link/expand"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "xsrcmd5": OLD_SOURCE, "hops": [], "error": missing_link_error
+        })))
+        .mount(&f.server)
+        .await;
+    let missing_link = f.check("P").await?;
+    let link: MultibuildName = "link".parse()?;
+    let status = &missing_link.state.packstatus.packages[&link];
+    assert_eq!(status.code, PackageCode::Broken);
+    assert_eq!(status.details.as_deref(), Some(missing_link_error));
 
     for (package, message) in [
         ("missing", "no such package"),
