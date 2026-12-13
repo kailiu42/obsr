@@ -95,10 +95,7 @@ are reported as pending, not waived on the oracle. For a reproduced defect,
 set `only` and `http` to its observed verdict and response status, e.g.
 `only = "diff", http = 200`. Invalid schemas, execution errors or different
 HTTP statuses then still fail the run. Checksum mismatches always fail,
-even with an unrestricted `pending` marker. For an isolated attribute value
-change, add `changed_attribute = "/resultlist/@state"` to a `diff` marker.
-The exact reported path must be the sole change: a missing attribute, a
-second XML difference or a media type change still fails. Remove
+even with an unrestricted `pending` marker. Remove
 the marker when the report warns that the comparison passes. Offline checks require a recording
 unless a scenario explicitly declares `unrecorded = "reason"`.
 
