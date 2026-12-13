@@ -1,0 +1,158 @@
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+
+use anyhow::{Context as _, Result, ensure};
+use bstr::BString;
+use obsr_buildrecipe::prjconf::{
+    BuildConfigContext, ConfigLayer, concat_configs, merged_config, read_config,
+};
+use proptest::prelude::*;
+
+#[test]
+fn srcserver_buildconfigs_match_the_oracle() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/buildconfig");
+    let mut cases = fs::read_dir(&root)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    cases.sort_unstable();
+    ensure!(!cases.is_empty(), "{} has no fixtures", root.display());
+    for case in cases {
+        compare_case(&case).with_context(|| case.display().to_string())?;
+    }
+    Ok(())
+}
+
+fn compare_case(case: &Path) -> Result<()> {
+    let manifest = fs::read_to_string(case.join("case"))?;
+    let mut lines = manifest.lines();
+    let (project, repository) = split_prp(lines.next().context("missing target")?)?;
+    let instance_name = lines.next().context("missing instance name")?;
+    let download_url = lines.next().context("missing download URL")?;
+    let vendor_project = std::iter::successors(Some(project), |name| {
+        name.rsplit_once(':').map(|(parent, _)| parent)
+    })
+    .find(|name| {
+        case.join(format!("{name}.pkg/_signkey"))
+            .metadata()
+            .is_ok_and(|metadata| metadata.len() > 0)
+    })
+    .unwrap_or(project);
+    let ctx = BuildConfigContext {
+        project,
+        repository,
+        instance_name,
+        vendor_project,
+        download_url: (!download_url.is_empty()).then_some(download_url),
+    };
+    let configs = lines
+        .map(|line| {
+            let (project, repository) = split_prp(line)?;
+            let config = match fs::read_to_string(case.join(format!("{project}.conf"))) {
+                Ok(config) => config,
+                Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+                Err(error) => return Err(error.into()),
+            };
+            Ok((project, repository, config))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let path: Vec<_> = configs
+        .iter()
+        .map(|(project, repository, config)| ConfigLayer {
+            project,
+            repository,
+            config,
+        })
+        .collect();
+    let actual = concat_configs(&ctx, &path);
+    let expected = fs::read(case.join("expected.conf"))?;
+    assert_eq!(
+        BString::from(actual.into_bytes()),
+        BString::from(expected),
+        "{}",
+        case.display()
+    );
+    Ok(())
+}
+
+fn split_prp(prp: &str) -> Result<(&str, &str)> {
+    prp.split_once('/').context("expected project/repository")
+}
+
+#[test]
+fn config_reset_discards_ancestor_directives_and_keeps_repo_conditionals() {
+    let text = merged_config(
+        "Distro:Staging",
+        [
+            ("Distro", "base", "Type: spec\nPreinstall: obsolete\n"),
+            (
+                "Distro:Staging",
+                "staging",
+                "# reset the base\nFromScratch:\nType: spec\n\
+                 %if \"%{_repository}\" == \"staging\" && %{_is_this_project}\n\
+                 Preinstall: root\n%endif\n",
+            ),
+        ]
+        .into_iter(),
+    )
+    .expect("at least one config layer");
+    let config = read_config(b"x86_64", text.as_bytes());
+    assert_eq!(config.parse_error, None);
+    assert_eq!(config.preinstall, [BString::from("root")]);
+}
+
+fn layer_text() -> impl Strategy<Value = String> {
+    prop::collection::vec(
+        prop_oneof![
+            any::<String>(),
+            Just("FromScratch:\n".to_owned()),
+            Just("\t# café\n".to_owned()),
+            Just("\x0bvisible to Perl as leading whitespace\n".to_owned()),
+            Just("Macros:\n%_repository overwritten\n".to_owned()),
+            Just(" \t:Macros\n\n".to_owned()),
+        ],
+        0..=4,
+    )
+    .prop_map(|parts| parts.concat())
+}
+
+const PROJECTS: &[&str] = &["Distro:Staging", "Distro", "other"];
+const REPOSITORIES: &[&str] = &["standard", "base"];
+
+proptest! {
+    #[test]
+    fn concat_is_deterministic_and_skips_empty_dependency_configs(
+        layers in prop::collection::vec(
+            (
+                prop::sample::select(PROJECTS),
+                prop::sample::select(REPOSITORIES),
+                layer_text(),
+            ),
+            0..=6,
+        ),
+    ) {
+        let ctx = BuildConfigContext {
+            project: "Distro:Staging",
+            repository: "standard",
+            instance_name: "",
+            vendor_project: "Distro",
+            download_url: None,
+        };
+        let mut path: Vec<_> = layers
+            .iter()
+            .map(|(project, repository, config)| ConfigLayer {
+                project,
+                repository,
+                config,
+            })
+            .collect();
+        let actual = concat_configs(&ctx, &path);
+        prop_assert_eq!(&actual, &concat_configs(&ctx, &path));
+        path.push(ConfigLayer {
+            project: "empty",
+            repository: "standard",
+            config: "",
+        });
+        prop_assert_eq!(actual, concat_configs(&ctx, &path));
+    }
+}

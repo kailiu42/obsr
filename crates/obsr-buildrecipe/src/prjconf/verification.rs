@@ -7,9 +7,11 @@
 //!   case variant of a keyword lowercases to the same field (every keyword
 //!   and case mask; arbitrary input up to 14 bytes).
 //! - `trim_space` and `trim_space_start` return a subslice with only whitespace
-//!   removed (8 bytes); `from_scratch` does not panic (3 bytes; 6 bytes in
-//!   the deep tier), and `starts_with_ignore_case` agrees with a byte-wise
-//!   ASCII case-insensitive prefix test (6-byte input, 3-byte prefix).
+//!   removed (8 bytes); `from_scratch_prefix` does not panic (3 bytes; 6 bytes
+//!   in the deep tier), and its split point stays within the input (a directive
+//!   with an arbitrary two-byte leading line and one trailing byte).
+//!   `starts_with_ignore_case` agrees with a byte-wise ASCII case-insensitive
+//!   prefix test (6-byte input, 3-byte prefix).
 //! - The deep tier checks `update_list` against a list model (one item and
 //!   one edit of up to 2 bytes each), and that `after_last_macro_close` (6
 //!   bytes) and `last_open_macro_block` (8 bytes) return subslices of their
@@ -19,7 +21,7 @@
 //! (see the proptest properties for idempotence and layer order).
 
 use super::{
-    combine::{from_scratch, starts_with_ignore_case, trim_space},
+    combine::{from_scratch_prefix, starts_with_ignore_case, trim_space},
     directives::{ListField, ListOp},
     trim_space_start,
 };
@@ -110,7 +112,7 @@ fn trim_space_removes_only_whitespace() {
 #[kani::unwind(5)]
 fn from_scratch_does_not_panic() {
     let input: [u8; 3] = kani::any();
-    let _ = from_scratch(bytes(&input));
+    let _ = from_scratch_prefix(bytes(&input));
 }
 
 #[cfg(all(kani, obsr_kani_deep))]
@@ -118,7 +120,22 @@ fn from_scratch_does_not_panic() {
 #[kani::unwind(8)]
 fn from_scratch_does_not_panic_deep() {
     let input: [u8; 6] = kani::any();
-    let _ = from_scratch(bytes(&input));
+    let _ = from_scratch_prefix(bytes(&input));
+}
+
+#[kani::proof]
+#[kani::unwind(18)]
+fn from_scratch_prefix_split_is_in_bounds() {
+    let mut input = *b"  \nfRoMsCrAtCh:\0";
+    let leading_line: [u8; 2] = kani::any();
+    input[..2].copy_from_slice(&leading_line);
+    input[15] = kani::any();
+    let input = if kani::any() { &input[..] } else { &input[3..] };
+    if let Some(prefix) = from_scratch_prefix(input) {
+        assert!(prefix.len() <= input.len());
+        assert!(prefix.is_empty() || prefix.ends_with(b"\n"));
+        assert!(input[prefix.len()..].starts_with(b"fRoMsCrAtCh:"));
+    }
 }
 
 #[kani::proof]

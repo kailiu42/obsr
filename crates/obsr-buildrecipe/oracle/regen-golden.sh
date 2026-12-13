@@ -3,11 +3,11 @@ set -euo pipefail
 oracle=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 read -r tag commit < "$oracle/OBS_BUILD_REF"
 case ${1:-} in
-    ''|prjconf|macros|expand|spec|recipe|version|rich) ;;
+    ''|buildconfig|prjconf|macros|expand|spec|recipe|version|rich) ;;
     *) echo "Usage: $0 [KIND]" >&2; exit 2 ;;
 esac
 [[ $# -le 1 ]] || { echo "Usage: $0 [KIND]" >&2; exit 2; }
-if [[ -z ${ORACLE_IMAGE:-} ]]; then
+if [[ ${1:-} != buildconfig && -z ${ORACLE_IMAGE:-} ]]; then
     ORACLE_IMAGE=$("$oracle/run.sh" --build)
     export ORACLE_IMAGE
 fi
@@ -16,8 +16,12 @@ for case_dir in "$oracle"/../tests/golden/*/*/; do
     [[ $# == 0 || $kind == "$1" ]] || continue
     output=$(mktemp)
     trap 'rm -f -- "$output"' EXIT
-    "$oracle/run.sh" "$kind" "$case_dir" |
-        python3 -c '
+    if [[ $kind == buildconfig ]]; then
+        perl "$oracle/concatconfigs.pl" "$case_dir" > "$output"
+        expected=expected.conf
+    else
+        "$oracle/run.sh" "$kind" "$case_dir" |
+            python3 -c '
 import json, sys
 result = json.load(sys.stdin)
 print("{")
@@ -27,6 +31,8 @@ print("  \"result\": {")
 print(",\n".join(f"    {json.dumps(arch)}: {json.dumps(value, separators=(chr(44), chr(58)), sort_keys=True)}" for arch, value in sorted(result.items())))
 print("  }\n}")
 ' "$tag" "$commit" > "$output"
+        expected=expected.json
+    fi
     chmod 0644 "$output"
-    mv -- "$output" "$case_dir/expected.json"
+    mv -- "$output" "$case_dir/$expected"
 done

@@ -12,7 +12,7 @@ pub fn combine_configs(configs: &[&[u8]]) -> BString {
     let mut output = Vec::new();
     let mut macros = Vec::new();
     for mut config in configs.iter().copied().filter(|config| !config.is_empty()) {
-        if from_scratch(config) {
+        if from_scratch_prefix(config).is_some() {
             output.clear();
             macros.clear();
         }
@@ -51,19 +51,24 @@ fn append_terminated(output: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
-pub(super) fn from_scratch(config: &[u8]) -> bool {
-    for line in config.split(|&b| b == b'\n') {
-        if starts_with_ignore_case(line, b"FromScratch:") {
-            return true;
-        }
-        if let Some(&first) = line.iter().find(|&&b| !matches!(b, b' ' | b'\t'))
-            && first != b'#'
-            && !is_space(first)
-        {
-            return false;
+/// Returns the prefix before a column-zero `FromScratch:` preceded by no directives.
+pub(super) fn from_scratch_prefix(config: &[u8]) -> Option<&[u8]> {
+    let mut at_indent = true;
+    for (offset, &byte) in config.iter().enumerate() {
+        if byte == b'\n' {
+            at_indent = true;
+        } else if at_indent && !matches!(byte, b' ' | b'\t') {
+            // The directive must start in column zero. Perl skips only space
+            // and tab before testing the first byte against [^\s#].
+            if byte != b'#' && !is_space(byte) {
+                return ((offset == 0 || config[offset - 1] == b'\n')
+                    && starts_with_ignore_case(&config[offset..], b"FromScratch:"))
+                .then_some(&config[..offset]);
+            }
+            at_indent = false;
         }
     }
-    false
+    None
 }
 
 pub(super) fn after_last_macro_close(config: &[u8]) -> Option<&[u8]> {

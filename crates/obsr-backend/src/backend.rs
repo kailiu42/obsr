@@ -8,6 +8,7 @@ use obsr_db::redis::Redis;
 use obsr_db::source::projects::ProjectError;
 use obsr_db::tasks::TaskError;
 use obsr_model::xml::XmlError;
+use obsr_source::buildconfig::BuildConfigError;
 use obsr_source::placement::PgShardCatalog;
 use obsr_storage_client::v1::ContentRange;
 use obsr_storage_client::{ClientError, RoutingError, ServiceToken, ShardRouter, StorageClient};
@@ -96,6 +97,7 @@ impl BackendError {
     pub fn kind(&self) -> BackendErrorKind {
         match &self.0 {
             Failure::NotFound
+            | Failure::BuildConfig(BuildConfigError::MissingProject(_))
             | Failure::Storage(ClientError::PublishedPathKind)
             | Failure::Storage(ClientError::Routing(RoutingError::UnknownProject)) => {
                 BackendErrorKind::NotFound
@@ -188,6 +190,12 @@ impl From<BuildError> for BackendError {
     }
 }
 
+impl From<BuildConfigError> for BackendError {
+    fn from(error: BuildConfigError) -> Self {
+        Self(Failure::BuildConfig(error))
+    }
+}
+
 impl From<ProjectError> for BackendError {
     fn from(error: ProjectError) -> Self {
         match error {
@@ -218,6 +226,8 @@ enum Failure {
     NotFound,
     #[error("build database operation failed")]
     Database(#[source] BuildError),
+    #[error("build configuration lookup failed")]
+    BuildConfig(#[source] BuildConfigError),
     #[error("project metadata lookup failed")]
     Project(#[source] ProjectError),
     #[error("repository publication operation failed")]

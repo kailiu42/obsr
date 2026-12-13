@@ -1,6 +1,7 @@
 //! Byte-preserving OBS project configuration parsing and composition.
 
 mod combine;
+mod concat;
 mod directives;
 mod substitute;
 #[cfg(kani)]
@@ -12,6 +13,7 @@ use bstr::BString;
 use serde::{Serialize, Serializer};
 
 pub use combine::combine_configs;
+pub use concat::{BuildConfigContext, ConfigLayer, concat_configs, merged_config, split_reset};
 pub use directives::read_config;
 pub(crate) use substitute::default_substitute;
 
