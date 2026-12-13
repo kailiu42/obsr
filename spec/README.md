@@ -254,23 +254,32 @@ shared filesystem such as NFS requires re-evaluating those guarantees.
 
 | Step | Operation | Durable change |
 | --- | --- | --- |
-| S0 `Claim` | `PgSignTaskQueue::claim` uses `SKIP LOCKED` and issues a new attempt and lease. `Renew` extends a still-valid lease. | Running task and lease in PostgreSQL. |
+| S0 `Claim` | `PgSignTaskQueue::claim` uses `SKIP LOCKED` and issues a new, monotonically increasing attempt and lease. `Renew` extends a still-valid lease. | Running task and lease in PostgreSQL. |
 | S1 `Prepare` | Read and validate the original RPM header. | None. |
 | S2 `SignParams` | Ask `SignService` for signing parameters, then construct the hashed subpackets and compute the digest locally. | None. |
 | S3 `SignDigest` | Ask `SignService` to sign the digest and verify the signature before writeback. A backend error produces no writeback and no success. | None. |
 | S4 `WriteBack` | For each RPM, write a temporary file, fsync it, rename it over the original in the sealed job tree, and fsync the directory. Skip RPMs already bearing a valid project signature. Never modify a linked inode in place. | Valid signed RPMs on the volume. |
 | S5 `Complete` | After all files are durable, call `PgSignTaskQueue::complete`. Fence on the task attempt and lease and on the job still being `signing` on the expected job attempt. | Task success and job `signing → finished` in one transaction, with import notification. |
 | `CompleteFail` | For a permanent error such as an invalid RPM header, unsupported signing format, missing file or missing key, call `PgSignTaskQueue::complete` with a failure under the same fence. | Task failure and job `signing → finished` with a failure reason in one transaction, with import notification. |
-| `Recover` | Remove only this instance's temporary files. `Reap` (`requeue_expired`) retries expired tasks up to the attempt cap; the next claim can reuse completed writebacks. | Recovery itself does not write PostgreSQL. |
+| `Defer` | On signer unavailability or orderly shutdown, release a live claim under the attempt and lease fence. | Return to pending without changing the job; increment `deferrals`, not the retry budget. |
+| `Recover` | Remove only this instance's temporary files. | None. |
+| `Reap` | `requeue_expired` charges an expired claim against `attempt - deferrals`. The next claim can reuse completed writebacks. | Return to pending or finish the job as failed when the retry budget is exhausted. |
 
 Cancellation cancels a pending task with its job. A running task is
-settled by `Complete`, `CompleteFail`, or `Reap` after cancellation. Late writeback
-from a stale attempt must still write a valid signature, but cannot
-complete the job. A permanent error or exhausted signing attempts finish
-the job with a failed result. The importer may archive that failure, but
-must not link its binaries into `build/`, even if some files were already signed.
-Successful imports link only signed RPMs and
-request publication of the resulting inputs.
+settled by `Complete`, `CompleteFail`, `Defer`, or `Reap` after cancellation.
+`Defer` then cancels the task without incrementing `deferrals`; a stale or
+expired claim cannot defer at all. Late writeback from a stale attempt must
+still write a valid signature, but cannot complete the job.
+
+Signer unavailability leaves the job `signing` and retries indefinitely,
+with per-task backoff from 5 seconds up to 5 minutes. The shard temporarily
+pauses new claims, then probes with one task. Orderly shutdown releases
+claims immediately. A crash, unexpected signing error, or failure to
+persist a deferral leaves the claim for `Reap` to charge against the budget.
+A permanent error or exhaustion finishes the job as failed. The importer
+may archive the failure but must not link its binaries into `build/`, even
+if some files were already signed. Successful imports link only signed RPMs
+and request publication of the resulting inputs.
 
 ### Publisher (OBSR-22)
 
@@ -348,12 +357,13 @@ session rather than waiting forever for a file that cannot reappear.
 | --- | --- |
 | P-S1 | Both references, when present, target existing sealed snapshots with signed metadata and immutable contents. |
 | P-S2 | Imported RPMs have valid project signatures and do not become unsigned; every published RPM comes from the imported inputs captured at `Stage`. |
-| P-S3 | Each job attempt finishes signing at most once, task success requires complete writeback, and stale attempts can write back only valid signatures. |
+| P-S3 | Each job attempt finishes signing at most once, task success requires complete writeback, and stale attempts can write back only valid signatures and cannot defer a task. |
 | P-S4 | Each generation is fenced to the publisher that began it, and each directory is written only by its creator. |
 | P-S5 | GC removes only unreferenced, old-enough directories whose generation cannot win a CAS. |
 | P-S6 | The generation visible through `current` does not go backwards between unpublishes. |
 | P-S7 | Pointer divergence retains a pending flip or recovery; inputs newer than the committed snapshot and unapplied withdrawals retain a pending request or in-flight publication. |
 | P-S8 | Writes follow the `sign_tasks`, `published_repos`, and shared `build_jobs` transition tables. |
+| P-S9 | A signing task that fails from budget exhaustion has had exactly `SIGN_ATTEMPTS` claims ended by `Reap`. |
 | P-L1 | With fair progress, `current` eventually remains equal to the PostgreSQL pointer. |
 | P-L2 | With fair progress and a signer that eventually remains available, each imported version eventually becomes visible or an unpublish is requested. A newer visible version also satisfies the obligation. |
 | P-L3 | With fair progress and a signer that eventually remains available, all signing tasks eventually remain terminal. |
@@ -385,6 +395,8 @@ counterexample tests exercise these implementation requirements:
 | `complete_before_writeback` | Complete only after all RPMs have durable valid signatures (P-S2). |
 | `fail_open` | A signing error must not produce a writeback or a successful import of unsigned RPMs (P-S2). |
 | `ack_without_check` | Do not acknowledge new inputs or withdrawals on the strength of an older snapshot (P-S7). |
+| `defer_charges_budget` | A deferred claim must not count toward budget exhaustion (P-S9). |
+| `defer_unfenced` | A stale or expired claim must not change task state or budget on `Defer` (P-S3, P-S8). |
 
 ### Bounds and composition
 
@@ -395,10 +407,15 @@ counterexample tests exercise these implementation requirements:
 | Executors, signers, publishers | 2 of each | 2 of each |
 | `SIGN_ATTEMPTS`, `LEASE_TICKS`, `GRACE_TICKS` | 2, 2, 1 | 2, 2, 1 |
 | Total disturbances | 3 | 5 |
+| `Defer` events | Repeatable within disturbance budget | Repeatable within disturbance budget |
 
 Allow at most two crashes and one each of advisory lock loss, duplicate
 delivery, key backend error, signer outage, publish failure, cancellation
-and unpublish. Lock loss and crash can occur in the same trace. Time is
+and unpublish. Each `Defer` also spends a disturbance, not a signing
+attempt. It abstracts signer unavailability and orderly shutdown at the
+claimed, prepared, or params stage. The model does not schedule task
+backoff or the shard circuit breaker; these only delay later claims.
+Lock loss and crash can occur in the same trace. Time is
 represented by saturating lease and grace countdowns. `MAX_GEN` is
 checked as an invariant bound, not used to clip generations or suppress
 writes. The model omits the directory nonce, treats signing RPCs as
@@ -474,14 +491,17 @@ The following reductions preserve the reads of every action:
 #### Fairness transfer
 
 The system schedules action families, not individual actors. In the
-signing projection, `Claim` is bounded by attempts; `Prepare`, both RPC
+signing projection, `Claim` is bounded by attempts plus disturbances
+that defer work; `Prepare`, both RPC
 steps, `WriteBack` and `Complete` are bounded by those claims and file
 counts. `Reap`, `Import`, restarts, recoveries and signer returns are
 also finite (each needs a claim, job or budgeted fault). A continuously
 enabled instance cannot be starved by infinitely many other instances
 of its family. `Tick` is shared: a positive signing timer continuously
 enables it, and on every such tick the signing projection changes.
-No fairness is assumed for `CompleteFail`, `Renew`, backend recovery or faults.
+No fairness is assumed for `CompleteFail`, `Defer`, `Renew`, backend recovery
+or other faults. The eventual-availability assumption rules out persistent
+signer outages, and the disturbance budget also bounds orderly shutdowns.
 `CompleteFail` consumes the executor's claim, so it too is bounded by claims.
 
 Publication uses `publish_progress` for P-L1, P-L2, and P-L4. The induction

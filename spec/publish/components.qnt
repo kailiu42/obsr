@@ -16,7 +16,7 @@ module publish_sign_tlc {
   }
   invariant safety = safeSign(s)
   observation allEdgesCovered = signEdges(s).size() == 6
-  // Permanent errors may happen, but are not required for progress.
+  // Permanent errors and disturbances (including Defer) are not fair actions.
   pure val progress = signEvents.filter(e => not(crashes.contains(e.kind)) and
     not(disruptions.contains(e.kind)) and
       not(Set("BackendUp", "Renew", "CompleteFail").contains(e.kind)))
@@ -37,7 +37,7 @@ module publish_projection {
   action traceStep = {
     val publishers = pubEvents(x.pub)
     val events = signEvents.union(publishers.exclude(Set(env(1), env(2))))
-    // At most 95 choices in a safe state including Idle, below Quint's
+    // At most 97 choices in a safe state including Idle, below Quint's
     // default retry threshold. Failed guards backtrack without taking a step.
     nondet e = events.union(Set(at("Idle", 1))).oneOf()
     all {

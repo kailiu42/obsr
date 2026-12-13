@@ -10,7 +10,8 @@ module sign_mbt {
   // A claim includes resolving the project key. Reopening the shared volume
   // requires the last executor holding a handle to have dropped its task.
   // Import unlinks the sealed tree, and a newer verified write fences older
-  // writers. A stale executor can still attempt settlement, renewal or crash.
+  // writers. A stale executor can still attempt settlement (including Defer),
+  // renewal or crash. The driver abstracts backoff by making the next claim due.
   def runnable(e: Event): bool = all {
     allowed(faults, e.kind, SIM),
     canSign(state, rpc(e), SIM),

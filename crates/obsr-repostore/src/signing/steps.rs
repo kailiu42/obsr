@@ -10,7 +10,10 @@ use futures_util::TryStreamExt as _;
 use obsr_db::build::jobs::{BuildJobRepository as _, BuildJobState, PgBuildJobs};
 use obsr_db::dispatch::DispatchQueue as _;
 use obsr_db::lease::Claim;
-use obsr_db::sign::{PgSignTaskQueue, SignCompletion, SignOutcome, SignTask, SignTaskError};
+use obsr_db::sign::{
+    PgSignTaskQueue, SignCompletion, SignDeferral, SignDeferred, SignOutcome, SignTask,
+    SignTaskError,
+};
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{StoreError, VolumePath};
 #[cfg(any(test, feature = "testing"))]
@@ -30,6 +33,7 @@ use tonic::{Code, Status};
 use crate::upload::{self, ManifestError};
 use crate::{Repostore, RepostoreHandle};
 
+use super::breaker::Observation;
 use super::rpm::{self, RpmFile};
 use super::select::{self, Artifact};
 
@@ -39,13 +43,22 @@ const FUTURE_TOLERANCE: u32 = 5 * 60;
 // Batch the payload transfer so a large RPM doesn't require two blocking tasks per 4 KiB.
 const COPY_CHUNK_BYTES: usize = 256 * 1024;
 
-/// Whether a problem settles the job as failed or leaves it for lease recovery.
+/// How a signing failure affects the claim and its retry budget.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StepError {
     /// The request or sealed artifacts cannot be signed.
     #[error("{0}")]
     Permanent(String),
+    /// The signer cannot serve the request; release the claim without spending its budget.
+    #[error("signer unavailable ({code}): {}", .error.message())]
+    Unavailable {
+        /// Stable, low-cardinality label for the status code.
+        code: &'static str,
+        /// Original gRPC status.
+        #[source]
+        error: Status,
+    },
     /// Another claim may retry after the lease expires.
     #[error(transparent)]
     Retry(anyhow::Error),
@@ -63,11 +76,32 @@ impl StepError {
 
 impl From<Status> for StepError {
     fn from(error: Status) -> Self {
-        if error.code() == Code::NotFound {
-            Self::permanent("no signing key is available for the project")
-        } else {
-            Self::retry(error)
-        }
+        let code = match error.code() {
+            Code::NotFound => {
+                return Self::permanent("no signing key is available for the project");
+            }
+            Code::InvalidArgument | Code::OutOfRange => {
+                return Self::permanent(format!(
+                    "signer rejected the signing request: {:?}",
+                    error.code()
+                ));
+            }
+            Code::Unavailable => "unavailable",
+            Code::Cancelled => "cancelled",
+            Code::DeadlineExceeded => "deadline_exceeded",
+            Code::ResourceExhausted => "resource_exhausted",
+            Code::Unauthenticated => "unauthenticated",
+            Code::PermissionDenied => "permission_denied",
+            Code::Ok
+            | Code::Unknown
+            | Code::AlreadyExists
+            | Code::FailedPrecondition
+            | Code::Aborted
+            | Code::Unimplemented
+            | Code::Internal
+            | Code::DataLoss => return Self::retry(error),
+        };
+        Self::Unavailable { code, error }
     }
 }
 
@@ -130,6 +164,20 @@ pub async fn fail(
     queue
         .complete(claimed, SignOutcome::Failed { error: diagnostic })
         .await
+}
+
+/// Release a live claim without charging its retry budget.
+///
+/// # Errors
+///
+/// Returns `LeaseLost` for a stale or expired claim, `InvalidDiagnostic` for
+/// a diagnostic containing a NUL byte, or a database error.
+pub async fn defer(
+    queue: &PgSignTaskQueue,
+    claimed: &Claim<SignTask>,
+    reason: SignDeferral<'_>,
+) -> Result<SignDeferred, SignTaskError> {
+    queue.defer(claimed, reason).await
 }
 
 /// Recover a bounded batch of expired claims without fencing other replicas.
@@ -198,12 +246,23 @@ impl Task {
 ///
 /// # Errors
 ///
-/// Returns a permanent error for bad inputs or no key, and a retryable error for unavailable
-/// storage or other signer errors.
+/// Returns a permanent error for bad inputs or no key, an unavailable error
+/// when the signer cannot serve the request, or a retryable error otherwise.
+#[cfg(any(test, feature = "testing"))]
 pub async fn load(
     store: &Repostore,
     claimed: &Claim<SignTask>,
     client: &SignClient,
+) -> Result<Option<Task>, StepError> {
+    load_observed(store, claimed, client, &mut Observation::Inconclusive).await
+}
+
+/// Load the task and record whether its initial signer RPC demonstrated availability.
+pub(super) async fn load_observed(
+    store: &Repostore,
+    claimed: &Claim<SignTask>,
+    client: &SignClient,
+    observation: &mut Observation,
 ) -> Result<Option<Task>, StepError> {
     let job = claimed.item;
     let state = &store.state;
@@ -246,7 +305,12 @@ pub async fn load(
     let project = inputs.prpa.project().clone();
     let key = client
         .prepare(project.as_str(), SignatureType::Binary, None)
-        .await?;
+        .await
+        .map_err(StepError::from);
+    if !matches!(key, Err(StepError::Unavailable { .. })) {
+        *observation = Observation::Responded;
+    }
+    let key = key?;
     Ok(Some(Task {
         store: state.clone(),
         job,
@@ -294,8 +358,9 @@ impl Prepared {
     ///
     /// # Errors
     ///
-    /// Returns a permanent error if there is no key, or a retryable error if the
-    /// signer fails or the selected key has changed.
+    /// Returns a permanent error for a rejected request or no key, an
+    /// unavailable error when the signer cannot serve the request, or a
+    /// retryable error for other failures or a changed key.
     pub async fn params(
         &self,
         task: &Task,
@@ -500,8 +565,76 @@ fn unsupported(name: &str) -> StepError {
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
+    use tonic::{Code, Status};
 
-    use super::{FUTURE_TOLERANCE, expected_created, requested_time};
+    use super::{FUTURE_TOLERANCE, StepError, expected_created, requested_time};
+
+    #[test]
+    fn permanent_signer_statuses_preserve_a_useful_diagnostic() {
+        for (code, diagnostic) in [
+            (
+                Code::NotFound,
+                "no signing key is available for the project",
+            ),
+            (
+                Code::InvalidArgument,
+                "signer rejected the signing request: InvalidArgument",
+            ),
+            (
+                Code::OutOfRange,
+                "signer rejected the signing request: OutOfRange",
+            ),
+        ] {
+            let error = StepError::from(Status::new(code, "invalid signing request"));
+            let StepError::Permanent(message) = error else {
+                panic!("{code:?} should settle the claim as a permanent failure, got {error:?}");
+            };
+            assert_eq!(message, diagnostic, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn unavailable_signer_statuses_signal_deferral_and_label_the_outage() {
+        for (code, label) in [
+            (Code::Unavailable, "unavailable"),
+            (Code::Cancelled, "cancelled"),
+            (Code::DeadlineExceeded, "deadline_exceeded"),
+            (Code::ResourceExhausted, "resource_exhausted"),
+            (Code::Unauthenticated, "unauthenticated"),
+            (Code::PermissionDenied, "permission_denied"),
+        ] {
+            let error = StepError::from(Status::new(code, "signer cannot serve the request"));
+            let StepError::Unavailable {
+                code: actual_label,
+                error: status,
+            } = error
+            else {
+                panic!("{code:?} should defer the claim, got {error:?}");
+            };
+            assert_eq!(actual_label, label, "{code:?}");
+            assert_eq!(status.code(), code, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn other_signer_statuses_leave_the_claim_for_lease_recovery() {
+        for code in [
+            Code::Ok,
+            Code::Unknown,
+            Code::AlreadyExists,
+            Code::FailedPrecondition,
+            Code::Aborted,
+            Code::Unimplemented,
+            Code::Internal,
+            Code::DataLoss,
+        ] {
+            let error = StepError::from(Status::new(code, "unexpected signer status"));
+            assert!(
+                matches!(error, StepError::Retry(_)),
+                "{code:?} should abandon the claim for lease recovery, got {error:?}"
+            );
+        }
+    }
 
     proptest! {
         #[test]

@@ -7,29 +7,32 @@ module signing {
   pure val signLeaseTicks = 2
 
   // Each job starts at one fixed build attempt with a sealed tree. The sign-task
-  // attempt is a separate, monotonically increasing fencing token.
+  // attempt is a separate, monotonically increasing fencing token. Reaps are
+  // tracked independently of the retry counter to check budget exhaustion.
   type SignJob = {
-    status: str, task: str, attempt: int, lease: int,
+    status: str, task: str, attempt: int, deferrals: int, lease: int,
     files: int, signed: Set[int],
-    archive: str, linked: Set[int], importedSigned: bool, finishes: int
+    archive: str, linked: Set[int], importedSigned: bool, finishes: int,
+    reaped: int, exhausted: bool
   }
   type SignExecutor = { stage: str, job: int, attempt: int, file: int }
   type SignState = {
     jobs: int -> SignJob, executors: int -> SignExecutor,
     signers: Set[int], backend: bool,
     taskEdges: Set[(str, str)], jobEdges: Set[(str, str)],
-    lateWrite: bool, lateWriteValid: bool
+    lateWrite: bool, lateWriteValid: bool, deferFenced: bool
   }
 
   pure val signIdle: SignExecutor = { stage: "idle", job: 0, attempt: 0, file: 0 }
   pure val signInit: SignState = {
     jobs: ids.mapBy(_ => {
-      status: "signing", task: "pending", attempt: 0, lease: 0,
-      files: 1, signed: Set(), archive: "none", linked: Set(), importedSigned: true, finishes: 0
+      status: "signing", task: "pending", attempt: 0, deferrals: 0, lease: 0,
+      files: 1, signed: Set(), archive: "none", linked: Set(), importedSigned: true, finishes: 0,
+      reaped: 0, exhausted: false
     }),
     executors: ids.mapBy(_ => signIdle),
     signers: ids, backend: true,
-    taskEdges: Set(), jobEdges: Set(), lateWrite: false, lateWriteValid: true
+    taskEdges: Set(), jobEdges: Set(), lateWrite: false, lateWriteValid: true, deferFenced: true
   }
 
   pure def signerOk(s: SignState): bool = s.backend and s.signers != Set()
@@ -47,7 +50,7 @@ module signing {
     ids.forall(j => s.jobs.get(j).importedSigned)
 
   pure def ps3(s: SignState): bool =
-    s.lateWriteValid and ids.forall(j => {
+    s.lateWriteValid and s.deferFenced and ids.forall(j => {
       val row = s.jobs.get(j)
       row.finishes <= 1 and (row.task != "succeeded" or allSigned(row))
     })
@@ -57,6 +60,12 @@ module signing {
   pure def ps8Sign(s: SignState): bool =
     SIGN_INITIAL.contains("pending") and STATES.contains("signing") and
       s.taskEdges.subseteq(SIGN_TRANSITIONS) and s.jobEdges.subseteq(TRANSITIONS)
+
+  pure def ps9(s: SignState): bool =
+    ids.forall(j => {
+      val row = s.jobs.get(j)
+      not(row.exhausted) or row.reaped == signAttempts
+    })
 
   pure def setExecutor(s: SignState, i: int, executor: SignExecutor): SignState =
     s.with("executors", s.executors.set(i, executor))
@@ -100,7 +109,8 @@ module signing {
         if (executor.stage != "idle" or not(ids.contains(e.j))) false
         else {
           val row = s.jobs.get(e.j)
-          row.status == "signing" and row.task == "pending" and row.attempt < signAttempts
+          row.status == "signing" and row.task == "pending" and
+            row.attempt - row.deferrals < signAttempts
         }
       } else if (e.kind == "Renew") {
         if (executor.job == 0) false
@@ -109,6 +119,7 @@ module signing {
           not(liveSignLease(row, executor)) or row.lease < signLeaseTicks
         }
       } else if (e.kind == "Prepare") executor.stage == "claimed"
+      else if (e.kind == "Defer") Set("claimed", "prepared", "params").contains(executor.stage)
       else if (e.kind == "SignParams") executor.stage == "prepared" and signerOk(s)
       else if (e.kind == "SignDigest" or e.kind == "BackendError")
         executor.stage == "params" and signerOk(s)
@@ -144,13 +155,14 @@ module signing {
     } else if (e.kind == "Reap") {
       // PgSignTaskQueue::requeue_expired: a cancelled job never gets a new attempt.
       val row = s.jobs.get(e.j)
-      val reaped = if (row.status != "signing") row.with("task", "cancelled")
-                   else if (row.attempt == signAttempts) finishSignJob(row, "failed")
-                   else row.with("task", "pending")
-      writeSignJob(s, e.j, reaped)
+      val settled = if (row.status != "signing") row.with("task", "cancelled")
+                    else if (row.attempt - row.deferrals >= signAttempts)
+                      finishSignJob(row, "failed").with("exhausted", true)
+                    else row.with("task", "pending")
+      writeSignJob(s, e.j, settled.with("reaped", row.reaped + 1))
     } else if (e.kind == "CancelJob") {
       // PgBuildJobs::cancel cancels pending tasks atomically; a running task
-      // stays leased until Complete or Reap notices that its job was cancelled.
+      // stays leased until Complete, Defer or Reap notices the cancellation.
       val row = s.jobs.get(e.j)
       val cancelled = row.with("status", "cancelled")
       writeSignJob(s, e.j,
@@ -176,7 +188,7 @@ module signing {
       // It cannot revive the old claim or roll back a finished WriteBack.
       setExecutor(s, e.i, signIdle)
     } else if (Set("Prepare", "SignParams", "SignDigest", "BackendError",
-                   "WriteBack", "Complete", "CompleteFail", "Renew").contains(e.kind)) {
+                   "WriteBack", "Complete", "CompleteFail", "Defer", "Renew").contains(e.kind)) {
       val executor = s.executors.get(e.i)
       val j = executor.job
       if (e.kind == "SignParams") {
@@ -186,7 +198,7 @@ module signing {
         // SignService round 2: private-key operation.
         setExecutor(s, e.i, executor.with("stage", "digest"))
       } else if (e.kind == "BackendError") {
-        // Fail closed: abandon the RPC, write nothing and leave PG to Reap.
+        // An unexpected backend error (Internal) leaves the lease for Reap.
         val afterError = if (c.bugs.contains("fail_open")) executor.with("stage", "badDigest")
                          else signIdle
         setExecutor(s.with("backend", false), e.i, afterError)
@@ -208,6 +220,20 @@ module signing {
             .with("lateWrite", s.lateWrite or late)
             .with("lateWriteValid", s.lateWriteValid and (not(late) or good))
           setExecutor(written, e.i, advanceRpm(executor, row))
+        } else if (e.kind == "Defer") {
+          // Unavailability and orderly shutdown share the same fenced write.
+          val live = liveSignLease(row, executor)
+          val settled = if (not(live) and not(c.bugs.contains("defer_unfenced"))) s
+                        else if (row.status != "signing")
+                          writeSignJob(s, j, row.with("task", "cancelled").with("lease", 0))
+                        else {
+                          val count = if (c.bugs.contains("defer_charges_budget")) row.deferrals
+                                      else row.deferrals + 1
+                          writeSignJob(s, j, row.with("task", "pending")
+                            .with("lease", 0).with("deferrals", count))
+                        }
+          setExecutor(settled.with("deferFenced",
+            s.deferFenced and (live or settled.jobs.get(j) == row)), e.i, signIdle)
         } else if (e.kind == "Complete" or e.kind == "CompleteFail") {
           // PgSignTaskQueue::complete: the lease and attempt must still match.
           // Settle a cancelled build's task, but never finish the build again.
