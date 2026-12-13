@@ -311,7 +311,7 @@ async fn enforced_deletion_uses_the_real_parent_key_before_requiring_a_signer() 
 
     api.call(Method::DELETE, ROLLING_PUBKEY, Some(ADMIN), "")
         .await
-        .assert_error_summary(StatusCode::BAD_REQUEST, "400", KEY_REQUIRED);
+        .assert_rescued_backend_error(StatusCode::BAD_REQUEST, KEY_REQUIRED);
 
     seed_keys(&api, &[(Some(FACTORY), &ANCESTOR_KEY)]).await;
     api.call(Method::DELETE, ROLLING_PUBKEY, Some(ADMIN), "")
@@ -322,6 +322,6 @@ async fn enforced_deletion_uses_the_real_parent_key_before_requiring_a_signer() 
         );
     api.call(Method::DELETE, FACTORY_PUBKEY, Some(ADMIN), "")
         .await
-        .assert_error_summary(StatusCode::BAD_REQUEST, "400", KEY_REQUIRED);
+        .assert_rescued_backend_error(StatusCode::BAD_REQUEST, KEY_REQUIRED);
     api.close().await;
 }

@@ -13,6 +13,8 @@ pub(crate) const XML_CONTENT_TYPE: &str = "application/xml; charset=utf-8";
 enum Origin {
     Rails,
     Backend,
+    // Rails rescue_handler.rb:25-31 adds origin to Backend::Error before rendering XML.
+    RescuedBackend,
 }
 
 #[derive(Clone)]
@@ -46,6 +48,16 @@ impl ApiError {
         Self {
             origin: Origin::Backend,
             ..Self::new(status, status.as_u16().to_string(), summary)
+        }
+    }
+
+    pub(crate) fn rescued_backend(
+        status: StatusCode,
+        summary: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self {
+            origin: Origin::RescuedBackend,
+            ..Self::backend(status, summary)
         }
     }
 
@@ -100,7 +112,7 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(mut self) -> Response {
-        let (content_type, items) = match self.origin {
+        let (content_type, origin, items) = match self.origin {
             Origin::Rails => {
                 let Ok(code) = HeaderValue::from_str(&self.code) else {
                     return ApiError::internal("Invalid OBS error code").into_response();
@@ -108,13 +120,20 @@ impl IntoResponse for ApiError {
                 self.headers.insert(ERROR_CODE, code);
                 (
                     XML_CONTENT_TYPE,
+                    None,
                     vec![StatusItem::Summary(self.summary.into())],
                 )
             }
+            Origin::RescuedBackend => (
+                XML_CONTENT_TYPE,
+                Some("backend".into()),
+                vec![StatusItem::Summary(self.summary.into())],
+            ),
             Origin::Backend => {
                 let details = format!("{} {}", self.code, self.summary);
                 (
                     crate::xml::BACKEND_XML_CONTENT_TYPE,
+                    None,
                     vec![
                         StatusItem::Summary(self.summary.into()),
                         StatusItem::Details(details),
@@ -124,7 +143,7 @@ impl IntoResponse for ApiError {
         };
         let wire = ApiStatus {
             code: self.code.into_owned(),
-            origin: None,
+            origin,
             items,
         };
         let body =
@@ -167,6 +186,33 @@ mod tests {
         assert_eq!(
             body,
             "<status code=\"404\">\n  <summary>missing.txt: no such file</summary>\n  <details>404 missing.txt: no such file</details>\n</status>\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn rescued_backend_errors_identify_the_origin_and_keep_the_audit_code() {
+        let response =
+            ApiError::rescued_backend(StatusCode::BAD_REQUEST, "key required").into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/xml; charset=utf-8"
+        );
+        assert!(!response.headers().contains_key(ERROR_CODE));
+        assert_eq!(
+            response
+                .extensions()
+                .get::<ErrorCode>()
+                .expect("audit code")
+                .0,
+            "400"
+        );
+        let body = to_bytes(response.into_body(), 1024)
+            .await
+            .expect("status XML");
+        assert_eq!(
+            body,
+            "<status code=\"400\" origin=\"backend\">\n  <summary>key required</summary>\n</status>\n"
         );
     }
 

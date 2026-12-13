@@ -244,11 +244,38 @@ impl TestResponse {
 
     pub fn assert_error_summary(&self, status: StatusCode, code: &str, summary: &str) {
         let response = self.rails_error(status, code);
+        self.assert_only_summary(&response.items, summary);
+    }
+
+    /// Checks the API's XML wrapper for a rescued backend error.
+    pub fn assert_rescued_backend_error(&self, status: StatusCode, summary: &str) {
+        self.assert_response_type(status, API_XML);
+        assert_eq!(
+            self.headers.get("x-opensuse-errorcode"),
+            None,
+            "{}: rescued backend error must not carry X-Opensuse-Errorcode",
+            self.context
+        );
+        let response: ApiStatus =
+            model_xml::from_str_strict(self.text()).expect("strict OBS backend error status");
+        assert_eq!(
+            response.code,
+            status.as_u16().to_string(),
+            "{}",
+            self.context
+        );
+        assert_eq!(
+            response.origin.as_deref(),
+            Some("backend"),
+            "{}",
+            self.context
+        );
+        self.assert_only_summary(&response.items, summary);
+    }
+
+    fn assert_only_summary(&self, items: &[StatusItem], summary: &str) {
         assert!(
-            matches!(
-                response.items.as_slice(),
-                [StatusItem::Summary(actual)] if actual == summary
-            ),
+            matches!(items, [StatusItem::Summary(actual)] if actual == summary),
             "{}: expected only summary {summary:?}, got {}",
             self.context,
             self.text()

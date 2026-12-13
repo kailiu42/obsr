@@ -442,27 +442,17 @@ async fn enforced_deletion_requires_a_key_above_the_target_project() {
     });
     enforce_project_keys(&api).await;
 
-    let global_only_parent = api.call(Method::DELETE, LEAF_PUBKEY, Some(ADMIN), "").await;
-    expect_error(
-        &global_only_parent,
-        StatusCode::BAD_REQUEST,
-        "400",
-        ENFORCED_KEY_REQUIRED,
-    );
+    api.call(Method::DELETE, LEAF_PUBKEY, Some(ADMIN), "")
+        .await
+        .assert_rescued_backend_error(StatusCode::BAD_REQUEST, ENFORCED_KEY_REQUIRED);
 
     keys.insert(ProjectKey {
         owner: KeyOwner::Project(project("Factory")),
         ..sample_key()
     });
-    let top_level = api
-        .call(Method::DELETE, "/source/Factory/_pubkey", Some(ADMIN), "")
-        .await;
-    expect_error(
-        &top_level,
-        StatusCode::BAD_REQUEST,
-        "400",
-        ENFORCED_KEY_REQUIRED,
-    );
+    api.call(Method::DELETE, "/source/Factory/_pubkey", Some(ADMIN), "")
+        .await
+        .assert_rescued_backend_error(StatusCode::BAD_REQUEST, ENFORCED_KEY_REQUIRED);
     assert!(
         take_key_writes(&keys).is_empty(),
         "enforcement failure reached a signer write"
