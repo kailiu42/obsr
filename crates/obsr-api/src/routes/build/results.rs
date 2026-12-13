@@ -126,6 +126,8 @@ impl Filter {
             .map(|code| PackageCode::from(code.as_str()))
             .collect();
         backend.lastbuild = q.flag("lastbuild");
+        let views = Views::new(q.many("view"))?;
+        backend.versrel = views.versrel;
         // Accept locallink for osc compatibility; there is no reverse link index.
         let expand_flavors = q.flag("multibuild") && !backend.packages.is_empty();
         Ok(Self {
@@ -133,7 +135,7 @@ impl Filter {
             repositories,
             arches,
             expand_flavors,
-            views: Views::new(q.many("view"))?,
+            views,
         })
     }
 
@@ -231,6 +233,7 @@ impl Filter {
         let mut discovery = ResultQuery::new(self.backend.project.clone());
         discovery.repository.clone_from(&self.backend.repository);
         discovery.arch.clone_from(&self.backend.arch);
+        discovery.versrel = self.backend.versrel;
         let mut results = reads.status(&discovery).await?;
         self.retain_targets(&mut results);
         let requested: BTreeSet<&str> = self
@@ -263,6 +266,7 @@ impl Filter {
                     query.packages = packages;
                     query.codes = codes;
                     query.lastbuild = true;
+                    query.versrel = self.backend.versrel;
                     reads.status(&query).await
                 }
             }))
@@ -332,6 +336,7 @@ fn is_flavor_of(name: &str, requested: &BTreeSet<&str>) -> bool {
 
 struct Views {
     status: bool,
+    versrel: bool,
     summary: bool,
     binarylist: bool,
 }
@@ -340,12 +345,17 @@ impl Views {
     fn new(values: &[String]) -> Result<Self, ApiError> {
         let mut views = Self {
             status: values.is_empty(),
+            versrel: false,
             summary: false,
             binarylist: false,
         };
         for name in values {
             match name.as_str() {
                 "status" => views.status = true,
+                "versrel" => {
+                    views.versrel = true;
+                    views.status = true;
+                }
                 "summary" => views.summary = true,
                 "binarylist" => views.binarylist = true,
                 _ => return Err(unsupported(&format!("view '{name}'"))),
@@ -514,7 +524,7 @@ mod tests {
             expected,
             cursor(
                 r#"<result project="Core" repository="standard" arch="x86_64" code="building" dirty="true" details="pending">
-                    <status package="pkg" code="failed"><details>error</details></status>
+                    <status package="pkg" code="failed" versrel="1-2"><details>error</details></status>
                     <binarylist package="pkg"/><summary><statuscount code="failed" count="1"/></summary>
                 </result>"#
             )

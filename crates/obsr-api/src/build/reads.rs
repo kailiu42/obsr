@@ -11,7 +11,7 @@ use obsr_db::build::{
 };
 use obsr_model::{
     types::{FileName, MultibuildName, Prpa},
-    xml::ResultList,
+    xml::{ResultList, result::BuildRepoStatus},
 };
 
 use super::BuildReadError;
@@ -63,6 +63,12 @@ pub trait BuildReads: Send + Sync {
         &'a self,
         query: &'a ResultQuery,
     ) -> BoxFuture<'a, Result<ResultList, BuildReadError>>;
+
+    /// Read scheduler state for a single repository and architecture.
+    fn repository_status<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+    ) -> BoxFuture<'a, Result<BuildRepoStatus, BuildReadError>>;
 
     /// List the indexed files produced by a package or flavor.
     fn list_binaries<'a>(
@@ -127,6 +133,13 @@ impl<T: BuildResults + LogService> BuildReads for T {
         query: &'a ResultQuery,
     ) -> BoxFuture<'a, Result<ResultList, BuildReadError>> {
         Box::pin(async move { Ok(BuildResults::status(self, query).await?) })
+    }
+
+    fn repository_status<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+    ) -> BoxFuture<'a, Result<BuildRepoStatus, BuildReadError>> {
+        Box::pin(async move { Ok(BuildResults::repository_status(self, prpa).await?) })
     }
 
     fn list_binaries<'a>(

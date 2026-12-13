@@ -186,7 +186,7 @@ async fn validates_access_and_query_before_returning_results() {
     for project in ["Hidden", "Missing"] {
         api.call(
             Method::GET,
-            &format!("/build/{project}/_result"),
+            &format!("/build/{project}/_result?view=versrel"),
             Some(BOB),
             "",
         )
@@ -217,7 +217,8 @@ async fn validates_access_and_query_before_returning_results() {
             "400",
             "invalid boolean parameter 'locallink'",
         ),
-        ("?view=status&view=info", "unsupported", "view 'info'"),
+        ("?view=versrel&view=info", "unsupported", "view 'info'"),
+        ("?view=stats", "unsupported", "view 'stats'"),
     ] {
         let reply = response(&api, suffix).await;
         assert_error(&reply, StatusCode::BAD_REQUEST, error, message);
@@ -279,9 +280,17 @@ async fn selects_targets_packages_and_flavors_for_current_and_last_builds() {
     reads.set_results(current);
     let multiple = result(
         &api,
-        "?repository=standard&repository=backup&arch=x86_64&arch=i586&package=pkg&package=peer&code=failed&code=succeeded&multibuild=1",
+        "?repository=standard&repository=backup&arch=x86_64&arch=i586&package=pkg&package=peer&code=failed&code=succeeded&multibuild=1&view=versrel",
     )
     .await;
+    let queries = reads.queries();
+    let [discovery] = queries.as_slice() else {
+        panic!("expected one current-status discovery query");
+    };
+    assert!(
+        discovery.versrel,
+        "current multibuild discovery needs versrel"
+    );
     assert_eq!(multiple.results.len(), 2);
     assert_eq!(multiple.results[0].repository.as_str(), "standard");
     assert_eq!(
@@ -321,9 +330,23 @@ async fn selects_targets_packages_and_flavors_for_current_and_last_builds() {
     ]));
     let last = result(
         &api,
-        "?repository=standard&package=pkg&multibuild&lastbuild",
+        "?repository=standard&package=pkg&multibuild=1&lastbuild=1&view=versrel",
     )
     .await;
+    let queries = reads.queries();
+    let [.., discovery, first_target, second_target] = queries.as_slice() else {
+        panic!("expected multibuild discovery and two lastbuild queries");
+    };
+    assert!(
+        discovery.versrel && !discovery.lastbuild,
+        "lastbuild still discovers flavors from current status with versrel"
+    );
+    for query in [first_target, second_target] {
+        assert!(
+            query.lastbuild && query.versrel,
+            "lastbuild query: {query:?}"
+        );
+    }
     assert_eq!(
         statuses(&last.results[0]),
         [("pkg", "failed"), ("pkg:debug", "succeeded")]
@@ -418,6 +441,16 @@ async fn combines_summary_and_binarylist_without_emitting_unrequested_statuses()
             ("disabled", 1)
         ]
     );
+    assert_eq!(result(&api, "?view=versrel").await, status_only);
+    let versrel_summary = result(&api, "?view=versrel&view=summary").await;
+    assert_eq!(
+        statuses(&versrel_summary.results[0]),
+        statuses(&status_only.results[0])
+    );
+    assert!(matches!(
+        versrel_summary.results[0].entries.last(),
+        Some(ResultEntry::Summary(actual)) if actual == summary
+    ));
     let path = "?package=pkg&view=binarylist&view=summary&view=binarylist";
     let combined = result(&api, path).await;
     let [

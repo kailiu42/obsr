@@ -23,7 +23,7 @@ use obsr_model::{
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 
-use super::query::{Query, check_combinations, unsupported};
+use super::query::{Query, check_combinations};
 use crate::{
     app::AppState,
     authz::{Denial, Subject},
@@ -79,11 +79,13 @@ pub(crate) async fn jobs(
     configured_target(&mut conn, id, &prpa).await?;
     let rows = filters.read(&mut conn, &prpa).await?;
     drop(conn);
-    let jobs = rows
-        .into_iter()
-        .rev()
-        .map(|row| job_entry(row, None))
-        .collect::<Result<_, _>>()?;
+    let rows = rows.into_iter();
+    let entry = |row| job_entry(row, None);
+    let jobs = if filters.lastfailures {
+        rows.map(entry).collect::<Result<_, _>>()
+    } else {
+        rows.rev().map(entry).collect()
+    }?;
     backend_response(&JobHistList { jobs })
 }
 
@@ -126,7 +128,12 @@ pub(crate) async fn project_jobs(
         }
     }
     drop(conn);
-    rows.sort_unstable_by_key(|(row, _, _)| job_order(row));
+    if filters.lastfailures {
+        // OBS sorts whole seconds, keeping metadata and per-target order for ties.
+        rows.sort_by_key(|(row, _, _)| row.finished_at.unix_timestamp());
+    } else {
+        rows.sort_unstable_by_key(|(row, _, _)| job_order(row));
+    }
     let skip = filters
         .limit
         .map_or(0, |limit| rows.len().saturating_sub(limit as usize));
@@ -168,6 +175,7 @@ async fn configured_target(
 struct JobFilters {
     packages: Vec<MultibuildName>,
     outcomes: Vec<BuildOutcome>,
+    lastfailures: bool,
     limit: Option<u32>,
     since: Option<OffsetDateTime>,
     before: Option<OffsetDateTime>,
@@ -181,10 +189,10 @@ impl JobFilters {
             &["package", "code"],
             &[],
         )?;
-        let codes: BTreeSet<_> = query.many("code").iter().map(String::as_str).collect();
-        if codes.contains("lastfailures") {
-            return Err(unsupported("code=lastfailures"));
-        }
+        let (lastfailures, codes) = match query.many("code") {
+            [code] if code == "lastfailures" => (true, BTreeSet::new()),
+            codes => (false, codes.iter().map(String::as_str).collect()),
+        };
         let names: BTreeSet<_> = query.many("package").iter().map(String::as_str).collect();
         check_combinations("package/code", &[names.len(), codes.len()])?;
         let packages = names
@@ -194,19 +202,26 @@ impl JobFilters {
         Ok(Self {
             packages,
             outcomes: codes.into_iter().map(BuildOutcome::from).collect(),
+            lastfailures,
             limit: limit(&query)?,
             since: time_bound(&query, "endtime_start", 0)?,
             before: time_bound(&query, "endtime_end", 1)?,
         })
     }
 
-    // The DB reads one exact package/code pair, newest first. Take the newest
-    // `limit` across the disjoint pairs, not `limit` results per pair.
     async fn read(
         &self,
         conn: &mut PgConnection,
         prpa: &Prpa,
     ) -> Result<Vec<JobHistoryRow>, ApiError> {
+        if self.lastfailures {
+            let packages = (!self.packages.is_empty()).then_some(self.packages.as_slice());
+            return history::last_failures(conn, prpa, packages)
+                .await
+                .map_err(ApiError::internal);
+        }
+
+        // Take the newest `limit` across the disjoint package/code pairs, not per pair.
         let limit = self.limit.unwrap_or(DEFAULT_LIMIT);
         let time_filter = JobHistoryFilter {
             since: self.since,

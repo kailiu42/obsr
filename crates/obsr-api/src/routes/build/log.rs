@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::Response,
 };
-use obsr_backend::{BackendErrorKind, ByteRange, LogEntry, LogSelect};
+use obsr_backend::{BackendErrorKind, ByteRange, LogSelect};
 use obsr_model::{
     types::{Arch, MultibuildName, ProjectName, Prpa, RepoName},
     xml::directory::{Directory, DirectoryEntry, DirectoryItem},
@@ -74,6 +74,21 @@ pub(crate) async fn get(
         start: offset(&query, "start")?.unwrap_or(0),
         end: offset(&query, "end")?,
     };
+    // Source diagnostics apply only when start is omitted or literally zero.
+    if matches!(query.one("start"), None | Some("0"))
+        && let Some(message) = state
+            .sources
+            .build_source_error(target.project(), &source)
+            .await?
+    {
+        let len = message.len() as u64;
+        return if entry {
+            log_entry(len, None)
+        } else {
+            Ok(text(Body::from(message), Some(len)))
+        };
+    }
+
     let reads = state.builds.as_ref().ok_or_else(live::unavailable)?;
     let which = if query.flag("lastsucceeded") {
         LogSelect::LastSucceeded
@@ -89,10 +104,8 @@ pub(crate) async fn get(
         };
         if let Some(first) = first {
             if entry {
-                return log_entry(LogEntry {
-                    len: first.end.ok_or_else(live::unavailable)?,
-                    last_modified: None,
-                });
+                // The live facade reports only bytes; zero denotes an unknown timestamp.
+                return log_entry(first.end.ok_or_else(live::unavailable)?, Some(0));
             }
             let mode = if query.flag("nostream") {
                 Mode::Snapshot
@@ -109,7 +122,11 @@ pub(crate) async fn get(
             .archived_log_entry(&target, &package, which)
             .await
             .map_err(|error| archive_error(&package, error, entry))?;
-        return log_entry(info);
+        let mtime = info
+            .last_modified
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |elapsed| elapsed.as_secs());
+        return log_entry(info.len, Some(mtime));
     }
     archived(reads.as_ref(), &target, &package, which, offsets).await
 }
@@ -179,18 +196,12 @@ fn archive_error(package: &MultibuildName, error: BuildReadError, entry: bool) -
     }
 }
 
-fn log_entry(info: LogEntry) -> Result<Response, ApiError> {
-    // The live facade reports only bytes. Zero denotes an unknown timestamp,
-    // rather than presenting the time of the request as the modification time.
-    let mtime = info
-        .last_modified
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |elapsed| elapsed.as_secs());
+fn log_entry(len: u64, mtime: Option<u64>) -> Result<Response, ApiError> {
     backend_response(&Directory {
         items: vec![DirectoryItem::Entry(DirectoryEntry {
             name: Some("_log".into()),
-            size: Some(info.len),
-            mtime: Some(mtime),
+            size: Some(len),
+            mtime,
             ..DirectoryEntry::default()
         })],
         ..Directory::default()

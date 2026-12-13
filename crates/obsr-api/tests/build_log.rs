@@ -88,7 +88,7 @@ fn assert_summary(response: &TestResponse, expected: &str) {
     );
 }
 
-fn assert_entry(response: &TestResponse, size: u64) {
+fn log_entry_mtime(response: &TestResponse, size: u64) -> Option<u64> {
     response.assert_backend_xml(StatusCode::OK, "directory.xsd");
     let directory: Directory = xml::from_str(response.text()).expect("log entry directory");
     let [DirectoryItem::Entry(entry)] = directory.items.as_slice() else {
@@ -96,7 +96,7 @@ fn assert_entry(response: &TestResponse, size: u64) {
     };
     assert_eq!(entry.name.as_deref(), Some("_log"));
     assert_eq!(entry.size, Some(size));
-    assert!(entry.mtime.is_some());
+    entry.mtime
 }
 
 async fn next_bytes(body: &mut BodyDataStream) -> Vec<u8> {
@@ -187,6 +187,121 @@ async fn log_access_checks_package_before_download_policy() {
 }
 
 #[tokio::test]
+async fn broken_source_link_takes_precedence_for_initial_log_requests() {
+    const FLAVOR_LOG: &str = "/build/Core/standard/x86_64/app:debug/_log";
+    const TARGET: &str = "/source/Core/target";
+    const ERROR: &str = "Core/target: package 'target' does not exist\n";
+    const DIAGNOSTIC: &str = "échec du lien\n";
+
+    let fixture = Fixture::start().await;
+    let source = &fixture.source;
+    source
+        .call(Method::GET, FLAVOR_LOG, Some(BOB), "")
+        .await
+        .assert_backend_error(
+            StatusCode::NOT_FOUND,
+            "remote error: package 'app:debug' has no logfile",
+        );
+
+    // The source API authorizes the link target when it is written.
+    source
+        .call(
+            Method::PUT,
+            "/source/Core/target/_meta",
+            Some(ADMIN),
+            "<package/>",
+        )
+        .await
+        .assert_ok();
+    for (path, body) in [
+        ("/source/Core/target/file", "original source"),
+        ("/source/Core/app/_link", r#"<link package="target"/>"#),
+    ] {
+        source
+            .call(Method::PUT, path, Some(ADMIN), body)
+            .await
+            .assert_backend_wire_xml(StatusCode::OK);
+    }
+    source
+        .call(Method::DELETE, TARGET, Some(ADMIN), "")
+        .await
+        .assert_ok();
+
+    for query in ["?start=1", "?start=-1", "?start=00", "?start=-0"] {
+        fixture.get(query).await.assert_backend_error(
+            StatusCode::NOT_FOUND,
+            "remote error: package 'app' has no logfile",
+        );
+    }
+    fixture
+        .get("?view=fileinfo")
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "unsupported");
+    fixture
+        .get("?start=0&end=nope")
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "invalid_parameter");
+
+    fixture.reads.set_archive(LogSelect::Last, b"last build");
+    fixture
+        .reads
+        .set_archive(LogSelect::LastSucceeded, b"last successful build");
+    for (path, query) in [
+        (LOG, ""),
+        (LOG, "?start=0"),
+        (LOG, "?last"),
+        (LOG, "?lastsucceeded=1"),
+        (FLAVOR_LOG, ""),
+    ] {
+        let response = source
+            .call(Method::GET, &format!("{path}{query}"), Some(BOB), "")
+            .await;
+        response.assert_status(StatusCode::OK);
+        assert_eq!(response.text(), ERROR, "{path}{query}");
+        assert_eq!(response.headers[header::CONTENT_TYPE], "text/plain");
+        assert_eq!(
+            response.headers[header::CONTENT_LENGTH],
+            ERROR.len().to_string().as_str()
+        );
+        assert_eq!(response.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(response.headers[header::CONTENT_SECURITY_POLICY], "sandbox");
+    }
+
+    source
+        .call(
+            Method::PUT,
+            "/source/Core/app/_linkerror",
+            Some(ADMIN),
+            DIAGNOSTIC,
+        )
+        .await
+        .assert_backend_wire_xml(StatusCode::OK);
+    fixture.reads.set_live(1, 0, b"live log");
+    let response = fixture.get("?nostream").await;
+    response.assert_status(StatusCode::OK);
+    assert_eq!(response.text(), DIAGNOSTIC);
+    assert_eq!(
+        log_entry_mtime(&fixture.get("?view=entry").await, DIAGNOSTIC.len() as u64),
+        None
+    );
+
+    source
+        .call(
+            Method::PUT,
+            PROJECT,
+            Some(ADMIN),
+            r#"<project><access><disable/></access><repository name="standard"><arch>x86_64</arch></repository></project>"#,
+        )
+        .await
+        .assert_ok();
+    source
+        .call(Method::GET, FLAVOR_LOG, Some(BOB), "")
+        .await
+        .assert_error(StatusCode::NOT_FOUND, "unknown_project");
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn archive_selection_entry_and_exclusive_offsets() {
     let fixture = Fixture::start().await;
     // crates/obsr-compat-qa/recordings/upstream/p1/errors-backend: build-log-unbuilt
@@ -222,7 +337,7 @@ async fn archive_selection_entry_and_exclusive_offsets() {
     let raw: &[u8] = b"abc\xef\xe9xyz";
     fixture.reads.set_archive(LogSelect::Last, raw);
     fixture.reads.set_archive(LogSelect::LastSucceeded, b"ok");
-    assert_entry(&fixture.get("?view=entry").await, raw.len() as u64);
+    assert!(log_entry_mtime(&fixture.get("?view=entry").await, raw.len() as u64).is_some());
     for (query, expected) in [
         ("", raw),
         ("?start=-2", &raw[6..]),
@@ -263,7 +378,7 @@ async fn archive_selection_entry_and_exclusive_offsets() {
 async fn live_entry_and_worker_offset_rules() {
     let fixture = Fixture::start().await;
     fixture.reads.set_live(1, 0, b"abcd\xe9xyz");
-    assert_entry(&fixture.get("?view=entry").await, 8);
+    assert!(log_entry_mtime(&fixture.get("?view=entry").await, 8).is_some());
     for (query, expected) in [
         ("?nostream=1&start=-3", &b"xyz"[..]),
         ("?nostream=0&start=2&end=5", &b"cd\xe9"[..]),

@@ -7,14 +7,14 @@ use axum::{
 use obsr_backend::ResultQuery;
 use obsr_db::source::Visibility;
 use obsr_model::{
-    types::{Arch, ProjectName, RepoName},
+    types::{Arch, ProjectName, Prpa, RepoName},
     xml::{
         directory::{Directory, DirectoryItem},
         result::ResultEntry,
     },
 };
 
-use super::query::Query;
+use super::query::{Query, unsupported};
 use crate::{
     app::AppState,
     authz::Subject,
@@ -94,7 +94,14 @@ pub(super) async fn packages(
 ) -> Result<Response, ApiError> {
     let Path((project, repository, arch)) = path.map_err(|_| invalid("path"))?;
     state.authz.project(&subject, &project).await?;
-    Query::parse(raw.as_deref(), &[], &[], &[])?;
+    let params = Query::parse(raw.as_deref(), &["view"], &[], &[])?;
+    if let Some(view) = params.one("view") {
+        if view != "status" {
+            return Err(unsupported("view"));
+        }
+        let target = Prpa::new(project, repository, arch);
+        return backend_response(&build::reads(&state)?.repository_status(&target).await?);
+    }
     let mut query = ResultQuery::new(project);
     query.repository = Some(repository);
     query.arch = Some(arch);
