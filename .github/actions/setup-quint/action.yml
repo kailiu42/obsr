@@ -27,7 +27,7 @@ runs:
           = "$APALACHE_VERSION"
         test "$(node -p "require('@informalsystems/quint/dist/src/rust/binaryManager').QUINT_EVALUATOR_VERSION")" \
           = "v$QUINT_EVALUATOR_VERSION"
-    - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.quint/obsr-archives
         key: quint-${{ runner.os }}-${{ runner.arch }}-${{ env.APALACHE_VERSION }}-${{ env.QUINT_EVALUATOR_VERSION }}-${{ hashFiles('spec/package-lock.json', '.github/verify-tools.env') }}
