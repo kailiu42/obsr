@@ -299,9 +299,14 @@ module dispatch {
   pure def requested(a: Job, mode: str): Job = {
     val selected = if (BUGS.contains("cancel_mode_overwrite")) mode
                    else strongerCancel(a.row.cancel, mode)
-    val updated = a.with("row", a.row.with("cancel", selected))
-    if (active(a.row)) queued(updated, message("cancel", token(a.row), selected))
-    else retired(updated, "cancelled")
+    val isActive = active(a.row)
+    // An unchanged active cancellation does not emit a NOTIFY.
+    if (isActive and selected == a.row.cancel) a
+    else {
+      val updated = a.with("row", a.row.with("cancel", selected))
+      if (isActive) queued(updated, message("cancel", token(a.row), selected))
+      else retired(updated, "cancelled")
+    }
   }
 
   // PgBuildJobs::cancel + NOTIFY cancel:<id> -> CancelJob (OBSR-20).
