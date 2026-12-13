@@ -173,6 +173,46 @@
       ],
       "type": "object"
     },
+    "RedisConfig": {
+      "additionalProperties": false,
+      "description": "Settings for the Redis-compatible service.",
+      "properties": {
+        "password_file": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Secret"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional Redis password supplied separately from the URL."
+        },
+        "tls_ca_cert_file": {
+          "description": "PEM CA bundle for a `rediss` or `valkeys` connection.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "Redis or Valkey URL with a host and optional database index, without credentials or options.",
+          "format": "uri",
+          "type": "string"
+        },
+        "username": {
+          "description": "Optional Redis ACL username; requires a password when set.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
     "Secret": {
       "description": "Sensitive text whose debug and display representations never reveal its value.",
       "type": "string"
@@ -204,6 +244,17 @@
     "publisher": {
       "$ref": "#/$defs/PublisherSettings",
       "description": "Repository publication settings."
+    },
+    "redis": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RedisConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Redis settings for daemon status reporting only. If omitted, this role\ndoes not appear in workerstatus's `<partition>` output."
     }
   },
   "required": [

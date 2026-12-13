@@ -4,6 +4,11 @@ database:
   max_connections: 16
   min_connections: 1
   acquire_timeout: "5s"
+# Optional: omit redis to leave this role out of workerstatus's <partition> output.
+redis:
+  url: redis://valkey.example.test:6379
+  username: obsr
+  password_file: /run/secrets/obsr/redis-password
 storage:
   listen: "0.0.0.0:9445"
   shard: main

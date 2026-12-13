@@ -7,7 +7,7 @@ use url::Url;
 use crate::{
     Component, ComponentConfig, Validate, ValidationIssues,
     sections::{
-        CapabilityPublicKeyConfig, DatabaseConfig, Duration, LogConfig, ProbesConfig,
+        CapabilityPublicKeyConfig, DatabaseConfig, Duration, LogConfig, ProbesConfig, RedisConfig,
         ServiceAuthConfig, names, validate_base_url, validate_capability_keys,
         validate_http_endpoint,
     },
@@ -26,6 +26,9 @@ pub struct SrcstoreConfig {
     pub probes: ProbesConfig,
     /// PostgreSQL settings.
     pub database: DatabaseConfig,
+    /// Redis settings for daemon status reporting only. If omitted, this role
+    /// does not appear in workerstatus's `<partition>` output.
+    pub redis: Option<RedisConfig>,
     /// Source shard settings.
     pub storage: StorageConfig,
 }
@@ -37,6 +40,9 @@ impl ComponentConfig for SrcstoreConfig {
 impl Validate for SrcstoreConfig {
     fn validate(&self, issues: &mut ValidationIssues) {
         self.database.validate(issues);
+        if let Some(redis) = &self.redis {
+            redis.validate(issues);
+        }
         self.storage.validate(issues);
     }
 }
@@ -54,6 +60,9 @@ pub struct RepostoreConfig {
     pub probes: ProbesConfig,
     /// PostgreSQL settings.
     pub database: DatabaseConfig,
+    /// Redis settings for daemon status reporting only. If omitted, this role
+    /// does not appear in workerstatus's `<partition>` output.
+    pub redis: Option<RedisConfig>,
     /// Repository shard settings.
     pub storage: StorageConfig,
     /// Signer service address for artifact signing.
@@ -67,6 +76,9 @@ impl ComponentConfig for RepostoreConfig {
 impl Validate for RepostoreConfig {
     fn validate(&self, issues: &mut ValidationIssues) {
         self.database.validate(issues);
+        if let Some(redis) = &self.redis {
+            redis.validate(issues);
+        }
         self.storage.validate(issues);
         validate_http_endpoint(&self.signer_endpoint, "signer_endpoint", issues);
     }

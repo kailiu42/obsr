@@ -108,7 +108,7 @@ pub struct DaemonHeartbeat {
 }
 
 impl DaemonHeartbeat {
-    pub(super) fn validate(&self) -> RedisResult<()> {
+    pub(super) fn validate_identity(&self) -> RedisResult<()> {
         if self.instance.is_empty() {
             return Err((ErrorKind::Client, "daemon instance must be nonempty").into());
         }
@@ -119,6 +119,11 @@ impl DaemonHeartbeat {
             )
                 .into());
         }
+        Ok(())
+    }
+
+    pub(super) fn validate(&self) -> RedisResult<()> {
+        self.validate_identity()?;
         if let Some(stats) = &self.scheduler {
             if self.kind != DaemonKind::Scheduler {
                 return Err((ErrorKind::Client, "daemon statistics require a scheduler").into());
@@ -333,6 +338,9 @@ mod tests {
         ];
         for buildavg in [-0.25, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             leader.scheduler = Some(stats(buildavg));
+            leader
+                .validate_identity()
+                .expect("stats do not affect removal");
             invalid.push(leader.clone());
         }
         for hb in invalid {

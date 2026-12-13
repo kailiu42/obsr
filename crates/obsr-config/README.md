@@ -84,9 +84,14 @@ use libpq-style inputs such as `PGPASSWORD`, `.pgpass`, and `PGSSLROOTCERT`.
 
 ## Redis and Valkey
 
-`redis.url` is required for API, scheduler, and dispatcher. Use a lowercase
-`redis://` or `valkey://` URL for plaintext, or `rediss://` or `valkeys://` for
-TLS. Include a host and, optionally, one nonnegative decimal database index
+The `redis` section is required for `api`, `scheduler`, and `dispatcher`.
+For `srcstore`, `repostore`, `publisher`, and `signer` it is optional and used
+only for daemon status reporting. If omitted, the role does not appear in
+workerstatus's `<partition>` output.
+
+When configuring `redis`, set `redis.url` to a lowercase `redis://` or
+`valkey://` URL for plaintext, or `rediss://` or `valkeys://` for TLS.
+Include a host and, optionally, one nonnegative decimal database index
 (for example, `rediss://valkey.example.test:6379/0`). Do not include user
 information, a query, or a fragment.
 
@@ -381,4 +386,11 @@ let redis = Redis::with_connection(
     &RedisConnection::from(&config.redis),
     RedisOptions::default(),
 )?;
+```
+
+For a component with an optional `redis` section, convert the connection
+settings only when the section is present:
+
+```rust
+let connection = config.redis.as_ref().map(RedisConnection::from);
 ```
