@@ -1,5 +1,4 @@
-import { Link, useParams } from "@tanstack/react-router";
-import type { ComponentType } from "react";
+import { Link, type RouteComponent, useParams } from "@tanstack/react-router";
 import { PageHeading } from "../pages/PageHeading";
 
 const projectTabs = [
@@ -15,8 +14,8 @@ const packageTabs = [
   ["/projects/$project/packages/$package/meta", "Meta"],
 ] as const;
 
-export function withTabs(Page: ComponentType) {
-  return function ResourceLayout() {
+export function withTabs(Page: RouteComponent): RouteComponent {
+  function ResourceLayout() {
     const { project, package: pkg } = useParams({ strict: false });
     if (!project) throw new Error("Missing project");
     return (
@@ -53,5 +52,9 @@ export function withTabs(Page: ComponentType) {
         <Page />
       </>
     );
-  };
+  }
+
+  // Let the router load the lazy page alongside its data.
+  ResourceLayout.preload = () => Page.preload?.();
+  return ResourceLayout;
 }
