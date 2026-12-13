@@ -29,7 +29,7 @@ use obsr_db::{
     testing::TestRedis,
 };
 use obsr_model::{
-    events::{EventPayload, RepoAbortV1, RepoRebuildV1},
+    events::{EventPayload, RepoAbortV1, RepoAbortV2, RepoRebuildV1},
     types::{Attempt, BuildOutcome, JobId, Producer},
     xml::{self, ResultList, WorkerStatus, result::ResultEntry},
 };
@@ -247,10 +247,17 @@ async fn commands_append_scoped_scheduler_events() -> Result<()> {
     let build = Build::start().await?;
     let (_idp, config) = SourceApi::identity().await;
     let router = build.replica(&config, None)?;
-    for (cmd, kind) in [
-        ("rebuild", RepoRebuildV1::TYPE),
-        ("abortbuild", RepoAbortV1::TYPE),
+    for (cmd, kind, version, mode) in [
+        ("rebuild", RepoRebuildV1::TYPE, RepoRebuildV1::VERSION, None),
+        ("abortbuild", RepoAbortV1::TYPE, RepoAbortV1::VERSION, None),
+        (
+            "restartbuild",
+            RepoAbortV2::TYPE,
+            RepoAbortV2::VERSION,
+            Some("restart"),
+        ),
     ] {
+        // Abort and restart share an event kind and advance the same cursor.
         let consumer =
             EventConsumer::register(build.db.db().pool(), kind, Some(&[kind.to_owned()])).await?;
         let url = format!("/build/Factory?cmd={cmd}&package=hello");
@@ -261,18 +268,23 @@ async fn commands_append_scoped_scheduler_events() -> Result<()> {
             loop {
                 let batch = consumer.begin(NonZeroU32::MIN).await?;
                 if let Some(event) = batch.events().first() {
-                    assert_eq!(event.kind, kind);
+                    assert_eq!(event.kind, kind, "{cmd}");
+                    assert_eq!(u16::try_from(event.version), Ok(version), "{cmd}");
                     assert_eq!(event.payload["project"], "Factory");
                     assert_eq!(event.payload["package"], "hello");
                     assert_eq!(event.payload["repository"], "standard");
                     assert_eq!(event.payload["arch"], "x86_64");
+                    if let Some(mode) = mode {
+                        assert_eq!(event.payload["mode"], mode, "{cmd}");
+                    }
                     return batch.commit().await;
                 }
                 batch.commit().await?;
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
-        .await??;
+        .await
+        .with_context(|| format!("{cmd} did not emit a {kind} scheduler event"))??;
     }
     build.close().await;
     Ok(())
