@@ -10,6 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::{StreamExt, TryStreamExt, stream};
+use md5::{Digest, Md5 as Md5Hasher};
 use obsr_backend::ResultQuery;
 use obsr_db::source::{
     packages::{PackageRepository, PgPackages},
@@ -22,7 +23,6 @@ use obsr_model::{
         result::{RepositoryResult, ResultEntry, ResultSummary, StatusCount},
     },
 };
-use sha2::{Digest, Sha256};
 
 use super::{
     binaries::binary_file,
@@ -61,7 +61,7 @@ pub(crate) async fn get(
     let filter = Filter::new(project, &q)?;
     let reads = reads(&state)?;
     let current = filter.render(&state, project_id, reads).await?;
-    let Some(oldstate) = oldstate.filter(|old| old.as_str() == current.state) else {
+    let Some(oldstate) = oldstate.filter(|old| *old == current.state) else {
         return Ok(current.into_response());
     };
     let Ok(_permit) = state.result_slots.try_acquire() else {
@@ -90,7 +90,7 @@ async fn wait_for_change(
         // or subscription setup cannot leave a matching oldstate asleep.
         let project_id = access::results(state, subject, project).await?;
         let updated = filter.render(state, project_id, reads).await?;
-        if updated.state != oldstate.as_str() {
+        if updated.state != *oldstate {
             return Ok(Some(updated));
         }
         drop(updated);
@@ -143,20 +143,20 @@ impl Filter {
         project_id: i64,
         reads: &dyn BuildReads,
     ) -> Result<Rendered, ApiError> {
-        if !self.preflight(state, project_id).await? {
-            return Rendered::new(ResultList::default());
-        }
-        let mut results = if self.expand_flavors {
+        let mut results = if !self.preflight(state, project_id).await? {
+            ResultList::default()
+        } else if self.expand_flavors {
             self.multibuild(reads).await?
         } else {
             let mut results = reads.status(&self.backend).await?;
             self.retain_targets(&mut results);
             results
         };
+        let cursor = result_state(&results.results);
         for result in &mut results.results {
             self.views.apply(result, reads).await?;
         }
-        Rendered::new(results)
+        Rendered::new(results, cursor)
     }
 
     async fn preflight(&self, state: &AppState, project_id: i64) -> Result<bool, ApiError> {
@@ -429,31 +429,111 @@ fn summary_order(code: &PackageCode) -> (u8, &str) {
     (rank, code.as_str())
 }
 
+// OBS bs_repserver::getresult fingerprints filtered targets and statuses in
+// response order, before view selection. MD5 is only a polling cursor.
+fn result_state(results: &[RepositoryResult]) -> Md5 {
+    let mut hash = Md5Hasher::new();
+    for target in results {
+        hash.update(target.project.as_str());
+        hash.update(b"/");
+        hash.update(target.repository.as_str());
+        hash.update(b"/");
+        hash.update(target.arch.as_str());
+        hash.update(b"\0\0");
+        if let Some(code) = target.code.as_ref().or(target.state.as_ref()) {
+            hash.update(code.as_str());
+        }
+        hash.update(b"\0\0");
+        for entry in &target.entries {
+            if let ResultEntry::Status(status) = entry {
+                if let Some(package) = &status.package {
+                    hash.update(package.as_str());
+                }
+                hash.update(b"\0");
+                if let Some(code) = &status.code {
+                    hash.update(code.as_str());
+                }
+                hash.update(b"\0");
+            }
+        }
+    }
+    // bs_srcserver returns zeros rather than the MD5 of an empty stream.
+    let digest = if results.is_empty() {
+        0
+    } else {
+        u128::from_be_bytes(hash.finalize().into())
+    };
+    format!("{digest:032x}")
+        .try_into()
+        .expect("formatted MD5 is 32 lowercase hexadecimal digits")
+}
+
 struct Rendered {
-    state: String,
+    state: Md5,
     body: String,
 }
 
 impl Rendered {
-    fn new(mut list: ResultList) -> Result<Self, ApiError> {
-        list.state = None;
-        let mut body = xml::to_string(&list).map_err(ApiError::internal)?;
-        let digest = if list.results.is_empty() {
-            0
-        } else {
-            let bytes = Sha256::digest(body.as_bytes());
-            let mut prefix = [0; 16];
-            prefix.copy_from_slice(&bytes[..16]);
-            u128::from_be_bytes(prefix)
-        };
-        let state = format!("{digest:032x}");
-        // Hash the rendered XML without its cursor, then add the attribute in
-        // place instead of serializing the potentially large matrix twice.
-        body.insert_str("<resultlist".len(), &format!(r#" state="{state}""#));
+    fn new(mut list: ResultList, state: Md5) -> Result<Self, ApiError> {
+        list.state = Some(state);
+        let body = xml::to_string(&list).map_err(ApiError::internal)?;
+        let state = list.state.expect("cursor set before serialization");
         Ok(Self { state, body })
     }
 
     fn into_response(self) -> Response {
         ([(CONTENT_TYPE, BACKEND_XML_CONTENT_TYPE)], self.body).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cursor(result: &str) -> Md5 {
+        let list: ResultList =
+            xml::from_str(&format!("<resultlist>{result}</resultlist>")).expect("valid result XML");
+        result_state(&list.results)
+    }
+
+    const RESULT: &str = r#"<result project="Core" repository="standard" arch="x86_64" code="building"><status package="pkg" code="failed"/></result>"#;
+
+    #[test]
+    fn empty_selection_uses_zero_cursor() {
+        assert_eq!(
+            result_state(&[]).as_str(),
+            "00000000000000000000000000000000"
+        );
+    }
+
+    #[test]
+    fn cursor_ignores_presentation_and_accepts_legacy_state() {
+        let expected = cursor(RESULT);
+        assert_eq!(expected, cursor(&RESULT.replacen("code=", "state=", 1)));
+        assert_eq!(
+            expected,
+            cursor(
+                r#"<result project="Core" repository="standard" arch="x86_64" code="building" dirty="true" details="pending">
+                    <status package="pkg" code="failed"><details>error</details></status>
+                    <binarylist package="pkg"/><summary><statuscount code="failed" count="1"/></summary>
+                </result>"#
+            )
+        );
+    }
+
+    #[test]
+    fn cursor_tracks_target_and_package_states() {
+        let expected = cursor(RESULT);
+        for (from, to) in [
+            ("Core", "Other"),
+            ("standard", "backup"),
+            ("x86_64", "aarch64"),
+            ("building", "unpublished"),
+            ("failed", "succeeded"),
+            ("pkg", "other"),
+            (r#"<status package="pkg" code="failed"/>"#, ""),
+        ] {
+            assert_ne!(expected, cursor(&RESULT.replace(from, to)), "{from}");
+        }
     }
 }

@@ -2,6 +2,12 @@
 pub mod build_reads;
 #[path = "support/source.rs"]
 pub mod support;
+#[expect(
+    dead_code,
+    reason = "source revision helpers are unused in this replay"
+)]
+#[path = "support/upstream.rs"]
+mod upstream;
 
 use std::{
     sync::Arc,
@@ -23,12 +29,13 @@ use obsr_model::{
         status::StatusItem,
     },
 };
-use support::{ADMIN, BOB, SourceApi, TestResponse};
+use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse};
 use time::OffsetDateTime;
 use tokio::{
     task::{JoinSet, yield_now},
     time::{advance, pause, resume, timeout},
 };
+use upstream::{Recording, assert_xml_eq, scenario_body};
 
 const RESULTS: &str = "/build/Core/_result";
 const WAIT: Duration = Duration::from_secs(10);
@@ -389,8 +396,10 @@ async fn combines_summary_and_binarylist_without_emitting_unrequested_statuses()
     tx.commit().await.expect("commit binary index");
     reads.set_binaries(prpa, "pkg".parse().expect("fixture package"), files);
 
-    let summary = result(&api, "?view=summary").await;
-    let [ResultEntry::Summary(summary)] = summary.results[0].entries.as_slice() else {
+    let summary_only = result(&api, "?view=summary").await;
+    let status_only = result(&api, "?view=status").await;
+    assert_eq!(summary_only.state, status_only.state);
+    let [ResultEntry::Summary(summary)] = summary_only.results[0].entries.as_slice() else {
         panic!("expected summary without statuses");
     };
     assert_eq!(
@@ -432,9 +441,64 @@ async fn combines_summary_and_binarylist_without_emitting_unrequested_statuses()
     assert_eq!(summary.counts[0].count, 1);
     let with_status = result(&api, &format!("{path}&view=status")).await;
     assert_eq!(statuses(&with_status.results[0]), [("pkg", "succeeded")]);
-    assert_ne!(combined.state, with_status.state);
+    assert_eq!(combined.state, with_status.state);
     assert_eq!(combined.state, result(&api, path).await.state);
     close(api).await;
+}
+
+#[tokio::test]
+async fn replays_upstream_build_results() {
+    const SUITE: &str = "build-results";
+    const PROJECT: &str = "home:alice:compat-build-results";
+
+    let recording = Recording::load(SUITE);
+    let steps = &recording.steps[..6];
+    let bodies: [_; 6] = std::array::from_fn(|index| recording.body(index, &steps[index]));
+    let snapshot = |index: usize| {
+        let body = std::str::from_utf8(&bodies[index]).expect("UTF-8 upstream results");
+        let mut list: ResultList = xml::from_str(body).expect("upstream result list");
+        list.state = None;
+        list
+    };
+    let reads = Arc::new(FakeBuildReads::default());
+    reads.set_results(snapshot(0));
+    reads.set_lastbuild(snapshot(4));
+    let api = SourceApi::configured(Some("http://repo.test"), |api, _| {
+        api.with_build_reads(reads)
+    })
+    .await;
+    for (path, file) in [
+        ("/_meta", "project.xml"),
+        ("/broken/_meta", "broken.xml"),
+        ("/disabled/_meta", "disabled.xml"),
+        ("/excluded/_meta", "excluded.xml"),
+        ("/unresolvable/_meta", "unresolvable.xml"),
+    ] {
+        api.call(
+            Method::PUT,
+            &format!("/source/{PROJECT}{path}"),
+            Some(ALICE),
+            scenario_body(SUITE, file),
+        )
+        .await
+        .assert_ok();
+    }
+
+    for (step, body) in steps.iter().zip(&bodies) {
+        let context = format!("p1/{SUITE}/{}", step.name);
+        assert_eq!(step.identity, "alice", "{context}: replay identity");
+        let method = step.method.parse().expect("recorded HTTP method");
+        let response = api.call(method, &step.path, Some(ALICE), "").await;
+        response.assert_status(StatusCode::from_u16(step.status).expect("recorded HTTP status"));
+        assert_eq!(
+            response.headers[header::CONTENT_TYPE],
+            step.media_type.as_str(),
+            "{context}: content type"
+        );
+        assert_xml_eq(&response.body, body, &[], &[], &context);
+    }
+
+    api.close().await;
 }
 
 async fn wait_for_reads(reads: &FakeBuildReads, expected: usize) {
@@ -450,7 +514,7 @@ async fn wait_for_reads(reads: &FakeBuildReads, expected: usize) {
 }
 
 #[tokio::test]
-async fn oldstate_ignores_unselected_changes_and_wakes_for_changed_xml() {
+async fn oldstate_ignores_unselected_changes_and_metadata_but_wakes_for_code() {
     let poll_interval = Duration::from_secs(1);
     let tick = poll_interval + Duration::from_millis(10);
     let (api, reads) = fixture(poll_interval).await;
@@ -484,18 +548,38 @@ async fn oldstate_ignores_unselected_changes_and_wakes_for_changed_xml() {
         !poll.is_finished(),
         "unselected package changed the response"
     );
-    reads.set_results(polled_snapshot(
-        PackageCode::Succeeded,
-        PackageCode::Succeeded,
-    ));
+
+    let with_metadata = |code| {
+        let mut list = polled_snapshot(code, PackageCode::Succeeded);
+        let target = &mut list.results[0];
+        target.dirty = Some(true);
+        let ResultEntry::Status(status) = &mut target.entries[0] else {
+            panic!("expected selected package status");
+        };
+        status.details.push("updated details".to_owned());
+        list
+    };
+    let reads_before_update = reads.status_calls();
+    reads.set_results(with_metadata(PackageCode::Building));
+    advance(tick).await;
+    wait_for_reads(&reads, reads_before_update + 2).await;
+    assert!(!poll.is_finished(), "details or dirty flag woke oldstate");
+
+    reads.set_results(with_metadata(PackageCode::Succeeded));
     advance(tick).await;
     resume();
     let after = timeout(WAIT, poll)
         .await
-        .expect("changed response wakes oldstate")
+        .expect("code change wakes oldstate")
         .expect("request succeeds");
     assert_ne!(after.state, before.state);
-    assert_eq!(statuses(&after.results[0]), [("pkg", "succeeded")]);
+    let target = &after.results[0];
+    assert_eq!(statuses(target), [("pkg", "succeeded")]);
+    assert_eq!(target.dirty, Some(true));
+    assert!(matches!(
+        target.entries.as_slice(),
+        [ResultEntry::Status(status)] if status.details == ["updated details"]
+    ));
     close(api).await;
 }
 
