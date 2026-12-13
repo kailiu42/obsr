@@ -766,6 +766,167 @@ fn setting_flags_cannot_raise_access_without_admin() {
 }
 
 #[test]
+fn delete_signing_key_requires_an_active_admin_or_a_modifiable_ancestor() {
+    use Denial::{Forbidden, InactiveUser};
+
+    let user = alice();
+    let admin = global(GlobalRole::Admin);
+    let anonymous = Subject::public();
+    let mut suspended = global(GlobalRole::Admin);
+    Arc::get_mut(suspended.facts.as_mut().expect("admin has facts"))
+        .expect("test owns the subject facts")
+        .suspended = true;
+
+    let target = project("A:B:C");
+    let mut target_maintained = target.clone();
+    target_maintained.people.push(person(Maintainer));
+    let mut target_locked = target.clone();
+    target_locked.flags.push(rule(Lock, Enable));
+
+    let mut parent = project("A:B");
+    parent.id = 41;
+    let mut parent_maintained = parent.clone();
+    parent_maintained.people.push(person(Maintainer));
+    let mut parent_locked = parent_maintained.clone();
+    parent_locked.flags.push(rule(Lock, Enable));
+    let mut parent_hidden = parent.clone();
+    parent_hidden.flags.push(rule(Access, Disable));
+    let mut parent_hidden_maintained = parent_hidden.clone();
+    parent_hidden_maintained.people.push(person(Maintainer));
+
+    let mut root_maintained = project("A");
+    root_maintained.id = 40;
+    root_maintained.people.push(person(Maintainer));
+    let mut root_locked = root_maintained.clone();
+    root_locked.flags.push(rule(Lock, Enable));
+    let home_subproject = project("home:alice:sub");
+    let mut own_home = project("home:alice");
+    own_home.id = 43;
+    let home_namespace = project("home");
+
+    let cases: [(_, _, &[_], _); 17] = [
+        (
+            "target maintainer only",
+            &user,
+            &[&target_maintained, &parent],
+            Some(Forbidden),
+        ),
+        (
+            "parent maintainer",
+            &user,
+            &[&target, &parent_maintained],
+            None,
+        ),
+        (
+            "target lock is ignored",
+            &user,
+            &[&target_locked, &parent_maintained],
+            None,
+        ),
+        (
+            "grandparent maintainer",
+            &user,
+            &[&target, &parent, &root_maintained],
+            None,
+        ),
+        (
+            "missing immediate parent",
+            &user,
+            &[&target, &root_maintained],
+            None,
+        ),
+        (
+            "locked parent does not block grandparent",
+            &user,
+            &[&target, &parent_locked, &root_maintained],
+            None,
+        ),
+        (
+            "only locked parent is maintained",
+            &user,
+            &[&target, &parent_locked],
+            Some(Forbidden),
+        ),
+        (
+            "hidden parent does not block grandparent",
+            &user,
+            &[&target, &parent_hidden, &root_maintained],
+            None,
+        ),
+        (
+            "hidden parent cannot use its inherited grant",
+            &user,
+            &[&target, &parent_hidden, &root_locked],
+            Some(Forbidden),
+        ),
+        (
+            "hidden parent is visible to its own maintainer",
+            &user,
+            &[&target, &parent_hidden_maintained],
+            None,
+        ),
+        (
+            "visible unlocked parent inherits grant from locked grandparent",
+            &user,
+            &[&target, &parent, &root_locked],
+            None,
+        ),
+        (
+            "home subproject",
+            &user,
+            &[&home_subproject, &own_home],
+            None,
+        ),
+        (
+            "own home only",
+            &user,
+            &[&own_home, &home_namespace],
+            Some(Forbidden),
+        ),
+        (
+            "admin on a top-level project",
+            &admin,
+            &[&root_locked],
+            None,
+        ),
+        (
+            "admin with all ancestors locked",
+            &admin,
+            &[&target, &parent_locked, &root_locked],
+            None,
+        ),
+        (
+            "anonymous",
+            &anonymous,
+            &[&target, &parent_maintained],
+            Some(Forbidden),
+        ),
+        (
+            "suspended admin",
+            &suspended,
+            &[&target, &parent_maintained],
+            Some(InactiveUser),
+        ),
+    ];
+    for (case, subject, chain, expected_denial) in cases {
+        let target = chain[0];
+        let projects = chain.iter().copied().cloned().collect();
+        let decision = ProjectScope::new(subject, projects).delete_signing_key();
+        if let Some(denial) = expected_denial {
+            denied(decision, denial, case);
+        } else {
+            let proof = decision.expect(case);
+            let binding = proof.target();
+            assert_eq!(
+                (binding.id, &binding.name),
+                (target.id, &target.name),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
 fn write_proofs_name_the_authorized_object() {
     let user = global(GlobalRole::Admin);
     let prj = project("Parent:Target");

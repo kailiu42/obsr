@@ -34,6 +34,11 @@ pub trait ProjectKeys: Send + Sync {
         project: &'a ProjectName,
         days: Option<u32>,
     ) -> BoxFuture<'a, Result<ProjectKey, SigningError>>;
+    /// Retire only the project's own key, returning whether it existed.
+    fn delete_key<'a>(
+        &'a self,
+        project: &'a ProjectName,
+    ) -> BoxFuture<'a, Result<bool, SigningError>>;
 }
 
 impl ProjectKeys for SigningKeys {
@@ -58,6 +63,13 @@ impl ProjectKeys for SigningKeys {
         days: Option<u32>,
     ) -> BoxFuture<'a, Result<ProjectKey, SigningError>> {
         Box::pin(self.extend_key(project, days))
+    }
+
+    fn delete_key<'a>(
+        &'a self,
+        project: &'a ProjectName,
+    ) -> BoxFuture<'a, Result<bool, SigningError>> {
+        Box::pin(self.delete_key(project))
     }
 }
 
@@ -89,6 +101,10 @@ impl<K: ProjectKeys> ProjectKeys for ReadOnlyKeys<K> {
         _: &'a ProjectName,
         _: Option<u32>,
     ) -> BoxFuture<'a, Result<ProjectKey, SigningError>> {
+        Box::pin(async { Err(SigningError::NotConfigured) })
+    }
+
+    fn delete_key<'a>(&'a self, _: &'a ProjectName) -> BoxFuture<'a, Result<bool, SigningError>> {
         Box::pin(async { Err(SigningError::NotConfigured) })
     }
 }
@@ -242,6 +258,13 @@ mod tests {
         ) -> BoxFuture<'a, Result<ProjectKey, SigningError>> {
             panic!("read-only wrapper delegated extension")
         }
+
+        fn delete_key<'a>(
+            &'a self,
+            _: &'a ProjectName,
+        ) -> BoxFuture<'a, Result<bool, SigningError>> {
+            panic!("read-only wrapper delegated deletion")
+        }
     }
 
     #[tokio::test]
@@ -255,6 +278,10 @@ mod tests {
         ));
         assert!(matches!(
             keys.extend_key(&project, Some(1)).await,
+            Err(SigningError::NotConfigured)
+        ));
+        assert!(matches!(
+            keys.delete_key(&project).await,
             Err(SigningError::NotConfigured)
         ));
     }

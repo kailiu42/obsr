@@ -6,7 +6,9 @@ use obsr_model::types::{Arch, FlagKind, FlagState, LocalRole, PackageName, Proje
 
 use super::{
     Denial, Subject,
-    authorized::{Authorized, CreatePackage, CreateProject, ModifyPackage, ModifyProject},
+    authorized::{
+        Authorized, CreatePackage, CreateProject, DeleteProjectKey, ModifyPackage, ModifyProject,
+    },
     facts::{PackageFacts, ProjectFacts, SubjectFacts},
     flags::{self, FlagRules},
     permission::{self, Permission},
@@ -45,6 +47,30 @@ impl<'subject> ProjectScope<'subject> {
         self.check_lock(lock)?;
         self.require(user, Permission::ChangeProject)?;
         Ok(Authorized::new(ModifyProject {
+            id: project.id,
+            name: project.name.clone(),
+        }))
+    }
+
+    /// Authorizes deleting this project's signing key, regardless of its own lock.
+    ///
+    /// # Errors
+    ///
+    /// Denies inactive or anonymous subjects and non-admins who cannot modify
+    /// any visible, unlocked ancestor.
+    pub fn delete_signing_key(&self) -> Result<Authorized<DeleteProjectKey>, Denial> {
+        let user = self.subject.authenticated_facts()?;
+        let permitted = permission::is_admin(user)
+            || self.chain.iter().enumerate().skip(1).any(|(i, ancestor)| {
+                visible(self.subject, ancestor)
+                    && !FlagRules(&ancestor.flags).locked()
+                    && allows(user, Permission::ChangeProject, &self.chain[i..], None)
+            });
+        if !permitted {
+            return Err(Denial::Forbidden);
+        }
+        let project = self.project();
+        Ok(Authorized::new(DeleteProjectKey {
             id: project.id,
             name: project.name.clone(),
         }))
