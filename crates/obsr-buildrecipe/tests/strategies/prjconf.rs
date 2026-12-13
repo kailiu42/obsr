@@ -263,8 +263,32 @@ impl Model {
     }
 }
 
-/// Config text that mixes directives, conditionals and macro blocks.
+/// Config text that mixes directives, conditionals, macro blocks and multiline joins.
 pub fn config_text() -> impl Strategy<Value = String> {
+    let join = (
+        prop::sample::select(
+            &[
+                ("%{?_target_cpu:", "", "}"),
+                ("%{!?_target_cpu:", "", "}"),
+                ("%define obsr_join x \\", " \\", "last"),
+            ][..],
+        ),
+        prop::collection::vec(directive(true), 0..3),
+        any::<bool>(),
+    )
+        .prop_map(|((opener, continuation, closer), body, close)| {
+            let mut text = opener.to_owned();
+            for directive in body {
+                text.push('\n');
+                text.push_str(&directive.render());
+                text.push_str(continuation);
+            }
+            if close {
+                text.push('\n');
+                text.push_str(closer);
+            }
+            text
+        });
     let item = prop_oneof![
         6 => directive(true).prop_map(|d| d.render()),
         1 => (0_u8..2, prop::collection::vec(directive(true), 0..3)).prop_map(|(c, body)| {
@@ -273,6 +297,7 @@ pub fn config_text() -> impl Strategy<Value = String> {
         }),
         1 => (super::name(), "[a-z0-9]{0,4}")
             .prop_map(|(name, body)| format!("Macros:\n%define {name} {body}\n:Macros")),
+        1 => join,
         1 => Just("# comment".to_owned()),
         1 => Just(String::new()),
     ];

@@ -53,7 +53,7 @@ fn read_directives(result: &mut BuildConfig, config: &[u8]) {
     let mut seen_directive = false;
     for line in lines.by_ref() {
         match line.kind {
-            LineKind::Active(bytes) | LineKind::UnexpandedConditional(bytes) => {
+            LineKind::Active(bytes) | LineKind::Unexpanded(bytes) => {
                 read_directive(result, bytes.as_ref(), &mut seen_directive);
             }
             LineKind::Skipped | LineKind::Conditional | LineKind::EvaluatedConditional => {}
