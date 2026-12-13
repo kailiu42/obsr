@@ -40,6 +40,8 @@ mod published;
 mod repo_shard;
 #[path = "facade/repository_binaries.rs"]
 mod repository_binaries;
+#[path = "facade/repository_downloads.rs"]
+mod repository_downloads;
 #[path = "facade/worker_status.rs"]
 mod worker_status;
 

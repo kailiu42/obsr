@@ -1,3 +1,4 @@
+mod cpio_view;
 mod meta;
 mod published;
 #[path = "../tests/repository.rs"]

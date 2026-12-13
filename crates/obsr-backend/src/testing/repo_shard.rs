@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -7,12 +8,13 @@ use std::time::SystemTime;
 use axum::body::Body;
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use bytes::Bytes;
+use futures_util::stream;
 use md5::{Digest as _, Md5};
 use obsr_db::build::jobs::JobAttempt;
 use obsr_db::pool::Db;
@@ -23,12 +25,15 @@ use obsr_model::types::{
     Arch, Attempt, FileName, JobId, MultibuildName, ProjectName, Prp, Prpa, RepoName,
 };
 use obsr_storage_client::routes::{
-    JOB_LOG_PATH, PACKAGE_LOG_PATH, PUBLISHED_PATH, PUBLISHED_ROOT, REPO_BINARY_PATH,
-    REPOSITORY_BINARY_PATH,
+    JOB_LOG_PATH, PACKAGE_CPIO_PATH, PACKAGE_LOG_PATH, PUBLISHED_PATH, PUBLISHED_ROOT,
+    REPO_BINARY_PATH, REPOSITORY_BINARY_PATH, REPOSITORY_CPIO_PATH,
 };
 use obsr_storage_client::server::auth::AuthError;
 use obsr_storage_client::server::response::{ApiError, BlobRead, ReadMethod, ReadSelection};
-use obsr_storage_client::v1::{LogSelect as StorageLogSelect, PublishedListEntry};
+use obsr_storage_client::v1::{
+    CpioQuery, LogSelect as StorageLogSelect, OBSR_BINARY_NAME, PublishedListEntry,
+    encode_binary_name,
+};
 use serde::Deserialize;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -40,9 +45,15 @@ use crate::LogSelect;
 const SERVICE_TOKEN: &str = "repo-loopback-fixture";
 const TOKEN_FILE: &str = "token";
 
-type Files = Arc<Mutex<HashMap<Key, Blob>>>;
+type Files = HashMap<Key, Blob>;
 
-/// Serves preloaded build logs, binaries and published files over loopback.
+#[derive(Debug, Default)]
+struct ShardData {
+    files: Mutex<Files>,
+    archives: Mutex<HashMap<CpioKey, CpioFixture>>,
+}
+
+/// Serves preloaded build logs, binaries, cpio archives, and published files over loopback.
 ///
 /// This fixture serves bytes only: it does not check PostgreSQL job state or
 /// simulate misdirected requests (421) or unavailable repository views (503).
@@ -51,7 +62,7 @@ type Files = Arc<Mutex<HashMap<Key, Blob>>>;
 #[derive(Debug)]
 pub struct TestRepoShard {
     server: JoinHandle<()>,
-    files: Files,
+    data: Arc<ShardData>,
     temp: TempDir,
     shard: i64,
 }
@@ -100,7 +111,7 @@ impl TestRepoShard {
             .await
             .expect("commit repository shard registration");
 
-        let files = Files::default();
+        let data = Arc::new(ShardData::default());
         let app = Router::new()
             .route(PACKAGE_LOG_PATH, get(package_log).head(package_log))
             .route(JOB_LOG_PATH, get(job_log).head(job_log))
@@ -111,8 +122,10 @@ impl TestRepoShard {
                 REPOSITORY_BINARY_PATH,
                 get(repository_binary).head(repository_binary),
             )
+            .route(REPOSITORY_CPIO_PATH, get(repository_cpio))
+            .route(PACKAGE_CPIO_PATH, get(package_cpio))
             .route_layer(middleware::from_fn(authorize))
-            .with_state(Arc::clone(&files));
+            .with_state(Arc::clone(&data));
         let server = tokio::spawn(async move {
             axum::serve(listener, app)
                 .await
@@ -120,7 +133,7 @@ impl TestRepoShard {
         });
         Self {
             server,
-            files,
+            data,
             temp,
             shard: shard.id,
         }
@@ -153,8 +166,7 @@ impl TestRepoShard {
     ) {
         self.put(
             Key::package_log(prpa.clone(), package.clone(), which),
-            bytes.into(),
-            Some(modified),
+            Blob::new(bytes.into(), Some(modified)),
         );
     }
 
@@ -169,7 +181,7 @@ impl TestRepoShard {
     ///
     /// Panics if `modified` cannot be represented as an HTTP date.
     pub fn put_job_log(&self, job: JobAttempt, bytes: impl Into<Bytes>, modified: SystemTime) {
-        self.put(Key::JobLog(job), bytes.into(), Some(modified));
+        self.put(Key::JobLog(job), Blob::new(bytes.into(), Some(modified)));
     }
 
     /// Removes a staged log, as happens when the importer reclaims it.
@@ -187,18 +199,52 @@ impl TestRepoShard {
     ) {
         self.put(
             Key::PackageBinary(prpa.clone(), package.clone(), name.clone()),
-            bytes.into(),
-            None,
+            Blob::new(bytes.into(), None),
         );
     }
 
     /// Sets or replaces a repository-wide binary independently of package binaries.
     pub fn put_repository_binary(&self, prpa: &Prpa, name: &FileName, bytes: impl Into<Bytes>) {
-        self.put(
-            Key::RepositoryBinary(prpa.clone(), name.clone()),
-            bytes.into(),
-            None,
+        self.put_repository_alias(prpa, name, name, bytes);
+    }
+
+    /// Serves a repository binary by `requested` and reports `resolved` in download responses.
+    pub fn put_repository_alias(
+        &self,
+        prpa: &Prpa,
+        requested: &FileName,
+        resolved: &FileName,
+        bytes: impl Into<Bytes>,
+    ) {
+        let mut blob = Blob::new(bytes.into(), None);
+        blob.binary_name = Some(
+            HeaderValue::try_from(encode_binary_name(resolved))
+                .expect("encoded filenames are ASCII"),
         );
+        self.put(Key::RepositoryBinary(prpa.clone(), requested.clone()), blob);
+    }
+
+    /// Sets the cpio bytes returned for a repository target, independent of requested filters.
+    pub fn put_repository_cpio(&self, prpa: &Prpa, bytes: impl Into<Bytes>) {
+        self.put_cpio(CpioKey::Repository(prpa.clone()), bytes.into());
+    }
+
+    /// Sets the cpio bytes returned for a package or flavor, independent of requested filters.
+    pub fn put_package_cpio(&self, prpa: &Prpa, package: &MultibuildName, bytes: impl Into<Bytes>) {
+        self.put_cpio(
+            CpioKey::Package(prpa.clone(), package.clone()),
+            bytes.into(),
+        );
+    }
+
+    /// Returns the repository cpio queries received so far, in arrival order.
+    pub fn repository_cpio_queries(&self, prpa: &Prpa) -> Vec<CpioQuery> {
+        self.cpio_queries(&CpioKey::Repository(prpa.clone()))
+    }
+
+    /// Returns the package or flavor's cpio queries received so far, in arrival order.
+    pub fn package_cpio_queries(&self, prpa: &Prpa, package: &MultibuildName) -> Vec<CpioQuery> {
+        self.cpio_queries(&CpioKey::Package(prpa.clone(), package.clone()))
     }
 
     /// Adds a published file and makes its parent directories listable.
@@ -216,34 +262,43 @@ impl TestRepoShard {
         assert!(!path.is_empty(), "a published file needs a name");
         self.put(
             Key::Published(prp.clone(), path.to_vec()),
-            bytes.into(),
-            Some(modified),
+            Blob::new(bytes.into(), Some(modified)),
         );
     }
 
-    fn put(&self, key: Key, bytes: Bytes, modified: Option<SystemTime>) {
-        let digest = u128::from_be_bytes(Md5::digest(&bytes).into());
-        let etag =
-            HeaderValue::try_from(format!("\"{digest:032x}\"")).expect("MD5 ETags are ASCII");
-        let last_modified = modified.map(|time| {
-            HeaderValue::try_from(httpdate::fmt_http_date(time)).expect("HTTP dates are ASCII")
-        });
-        let blob = Blob {
-            bytes,
-            etag,
-            last_modified,
-        };
-        self.files
+    fn put(&self, key: Key, blob: Blob) {
+        self.data
+            .files
             .lock()
             .expect("repository fixture files lock poisoned")
             .insert(key, blob);
     }
 
     fn remove(&self, key: &Key) {
-        self.files
+        self.data
+            .files
             .lock()
             .expect("repository fixture files lock poisoned")
             .remove(key);
+    }
+
+    fn put_cpio(&self, key: CpioKey, bytes: Bytes) {
+        self.data
+            .archives
+            .lock()
+            .expect("repository fixture archives lock poisoned")
+            .entry(key)
+            .or_default()
+            .bytes = Some(bytes);
+    }
+
+    fn cpio_queries(&self, key: &CpioKey) -> Vec<CpioQuery> {
+        self.data
+            .archives
+            .lock()
+            .expect("repository fixture archives lock poisoned")
+            .get(key)
+            .map_or_else(Vec::new, |archive| archive.queries.clone())
     }
 }
 
@@ -277,6 +332,36 @@ struct Blob {
     bytes: Bytes,
     etag: HeaderValue,
     last_modified: Option<HeaderValue>,
+    binary_name: Option<HeaderValue>,
+}
+
+impl Blob {
+    fn new(bytes: Bytes, modified: Option<SystemTime>) -> Self {
+        let digest = u128::from_be_bytes(Md5::digest(&bytes).into());
+        let etag =
+            HeaderValue::try_from(format!("\"{digest:032x}\"")).expect("MD5 ETags are ASCII");
+        let last_modified = modified.map(|time| {
+            HeaderValue::try_from(httpdate::fmt_http_date(time)).expect("HTTP dates are ASCII")
+        });
+        Self {
+            bytes,
+            etag,
+            last_modified,
+            binary_name: None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum CpioKey {
+    Repository(Prpa),
+    Package(Prpa, MultibuildName),
+}
+
+#[derive(Debug, Default)]
+struct CpioFixture {
+    bytes: Option<Bytes>,
+    queries: Vec<CpioQuery>,
 }
 
 async fn authorize(request: Request, next: Next) -> Result<Response, AuthError> {
@@ -307,7 +392,7 @@ struct LogQuery {
 }
 
 async fn package_log(
-    State(files): State<Files>,
+    State(data): State<Arc<ShardData>>,
     path: CheckedPath<PackagePath>,
     query: Result<Query<LogQuery>, QueryRejection>,
     method: Method,
@@ -326,18 +411,18 @@ async fn package_log(
         StorageLogSelect::LastSucceeded => LogSelect::LastSucceeded,
     };
     let key = Key::package_log(Prpa::new(project, repo, arch), package, which);
-    read(&files, &key, method, &headers)
+    read(&data.files, &key, method, &headers)
 }
 
 async fn job_log(
-    State(files): State<Files>,
+    State(data): State<Arc<ShardData>>,
     path: CheckedPath<(JobId, Attempt)>,
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let Path((id, attempt)) = path.map_err(invalid_path)?;
     read(
-        &files,
+        &data.files,
         &Key::JobLog(JobAttempt { id, attempt }),
         method,
         &headers,
@@ -345,25 +430,67 @@ async fn job_log(
 }
 
 async fn package_binary(
-    State(files): State<Files>,
+    State(data): State<Arc<ShardData>>,
     path: CheckedPath<BinaryPath>,
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let Path((project, repo, arch, package, name)) = path.map_err(invalid_path)?;
     let key = Key::PackageBinary(Prpa::new(project, repo, arch), package, name);
-    read(&files, &key, method, &headers)
+    read(&data.files, &key, method, &headers)
 }
 
 async fn repository_binary(
-    State(files): State<Files>,
+    State(data): State<Arc<ShardData>>,
     path: CheckedPath<RepositoryBinaryPath>,
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let Path((project, repo, arch, name)) = path.map_err(invalid_path)?;
     let key = Key::RepositoryBinary(Prpa::new(project, repo, arch), name);
-    read(&files, &key, method, &headers)
+    read(&data.files, &key, method, &headers)
+}
+
+async fn repository_cpio(
+    State(data): State<Arc<ShardData>>,
+    path: CheckedPath<(ProjectName, RepoName, Arch)>,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    let Path((project, repo, arch)) = path.map_err(invalid_path)?;
+    let key = CpioKey::Repository(Prpa::new(project, repo, arch));
+    read_cpio(&data, key, &uri)
+}
+
+async fn package_cpio(
+    State(data): State<Arc<ShardData>>,
+    path: CheckedPath<PackagePath>,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    let Path((project, repo, arch, package)) = path.map_err(invalid_path)?;
+    let key = CpioKey::Package(Prpa::new(project, repo, arch), package);
+    read_cpio(&data, key, &uri)
+}
+
+fn read_cpio(data: &ShardData, key: CpioKey, uri: &Uri) -> Result<Response, ApiError> {
+    let query = CpioQuery::parse(uri.query().unwrap_or_default()).map_err(|code| {
+        let message = match code {
+            "unsupported_view" => "expected view=cpio",
+            _ => "invalid cpio query",
+        };
+        ApiError::new(StatusCode::BAD_REQUEST, code, message)
+    })?;
+    let bytes = {
+        let mut archives = data
+            .archives
+            .lock()
+            .expect("repository fixture archives lock poisoned");
+        let archive = archives.entry(key).or_default();
+        archive.queries.push(query);
+        archive.bytes.clone()
+    }
+    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "cpio archive not found"))?;
+    let body = Body::from_stream(stream::iter([Ok::<_, Infallible>(bytes)]));
+    Ok(([(header::CONTENT_TYPE, "application/x-cpio")], body).into_response())
 }
 
 #[derive(Deserialize)]
@@ -375,7 +502,7 @@ struct PublishedPath {
 }
 
 async fn published(
-    State(files): State<Files>,
+    State(data): State<Arc<ShardData>>,
     path: CheckedPath<PublishedPath>,
     method: Method,
     headers: HeaderMap,
@@ -391,10 +518,10 @@ async fn published(
         .collect::<Result<Vec<FileName>, _>>()
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_path", "invalid path"))?;
     let key = Key::Published(Prp::new(project, repo), path);
-    read(&files, &key, method, &headers)
+    read(&data.files, &key, method, &headers)
 }
 
-fn listing(files: &HashMap<Key, Blob>, prp: &Prp, path: &[FileName]) -> Option<Response> {
+fn listing(files: &Files, prp: &Prp, path: &[FileName]) -> Option<Response> {
     let mut children = BTreeMap::new();
     for (key, blob) in files {
         let Key::Published(repo, file) = key else {
@@ -428,7 +555,7 @@ fn invalid_path(_: PathRejection) -> ApiError {
 }
 
 fn read(
-    files: &Files,
+    files: &Mutex<Files>,
     key: &Key,
     method: Method,
     headers: &HeaderMap,
@@ -438,7 +565,7 @@ fn read(
     } else {
         ReadMethod::Get
     };
-    let (read, body, last_modified) = {
+    let (read, body, last_modified, binary_name) = {
         let files = files
             .lock()
             .expect("repository fixture files lock poisoned");
@@ -477,13 +604,21 @@ fn read(
                     .slice(offset as usize..(offset + length) as usize),
             ),
         };
-        (read, body, blob.last_modified.clone())
+        (
+            read,
+            body,
+            blob.last_modified.clone(),
+            blob.binary_name.clone(),
+        )
     };
     let mut response = read.into_response(body);
     if let Some(last_modified) = last_modified {
         response
             .headers_mut()
             .insert(header::LAST_MODIFIED, last_modified);
+    }
+    if let Some(binary_name) = binary_name {
+        response.headers_mut().insert(OBSR_BINARY_NAME, binary_name);
     }
     Ok(response)
 }
