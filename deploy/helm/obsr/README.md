@@ -280,8 +280,9 @@ release's repostore and API pods. Specify `networkPolicy.allow.signer.egress`
 rules for the PostgreSQL endpoint, the Kubernetes API, and DNS. These
 rules apply to both signer and bootstrap pods even when chart-wide
 `networkPolicy.egress.enabled` is false. Select the actual peers and ports
-used by your cluster; the API Service address or its backend address may
-be needed depending on your CNI. Do not allow arbitrary egress or create
+used by your cluster. If your CNI evaluates egress after Service DNAT,
+allow the addresses and ports in the `default/kubernetes` EndpointSlices
+rather than the API Service IP. Do not allow arbitrary egress or create
 a Gateway route. If enabling default-deny egress for other roles, the
 chart allows repostore and API Pods to reach the same release's signer
 Pods on TCP 9443.

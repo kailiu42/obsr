@@ -5,6 +5,7 @@ umask 077
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 state=$here/.state
 cluster=obsr-dev
+app_release=obsr
 context=kind-$cluster
 export KUBECONFIG=$state/kubeconfig
 export KIND_EXPERIMENTAL_PROVIDER=${KIND_EXPERIMENTAL_PROVIDER:-docker}
@@ -270,9 +271,15 @@ down() {
         rm -rf -- "$state"
     fi
 }
+signer_api_policy() {
+    k -n default get endpointslices -l kubernetes.io/service-name=kubernetes -o json |
+        jq -e --arg release "$app_release" -f "$here/manifests/signer-kube-api-policy.jq"
+}
 deploy() {
+    need kubectl helm jq
     require_cluster
-    h upgrade --install obsr "$here/../helm/obsr" --namespace obsr \
+    signer_api_policy | k apply -f - || die 'cannot configure signer egress to the Kubernetes API'
+    h upgrade --install "$app_release" "$here/../helm/obsr" --namespace obsr \
         -f "$here/values-dev.yaml" --set-string "global.domain=$domain" \
         --set-string "api.config.oidc.issuer=$issuer" \
         --set-string "dispatcher.config.oidc.issuer=$issuer" \
