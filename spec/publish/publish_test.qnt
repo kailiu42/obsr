@@ -3,6 +3,7 @@ module publish_test {
   import publish_bounds.* from "./publish"
   import schedules.* from "./publish"
   import publish_schema.* from "./schema"
+  import signing_view.* from "./view"
 
   pure def good(t: Trace): bool = t.legal and safe(t.last)
   pure val publishedOne = signedImport(1).concat(flipAt(1)).append(at("Ack", 1))
@@ -140,6 +141,27 @@ module publish_test {
       and good(after) and spent.archive == "failure" and spent.exhausted
       and spent.attempt == 5 and spent.deferrals == 3 and spent.reaped == signAttempts
       and requested(after.last.pub) == 0)
+  }
+  run erasedLeaseBreaksViewTest = {
+    val t = replay(TLC, [at("Claim", 1)])
+    val s = t.last.sign
+    val v = liveView(s)
+    val bad = v.with("jobs", v.jobs.set(1, v.jobs.get(1).with("lease", 0)))
+    assert(good(t) and viewPreserved(s, v) and liveView(bad) == bad
+      and not(viewPreserved(s, bad)))
+  }
+  run deferredClaimsShareViewTest = {
+    val release = seqFor(1, ["Claim", "Defer"])
+    val three = release.concat(release).concat(release)
+    // Keep a stale executor alongside the owner of the new claim.
+    val a = replay(TLC, reassignedClaim)
+    val b = replay(TLC, release.concat(reassignedClaim))
+    val c = replay(TLC, three.concat(reassignedClaim))
+    val v = liveView(a.last.sign)
+    assert(good(a) and good(b) and good(c)
+      and v == liveView(b.last.sign) and v == liveView(c.last.sign)
+      and v.executors.get(1).attempt == -1
+      and liveSignLease(v.jobs.get(1), v.executors.get(2)))
   }
   run deferFencesTest = {
     val expired = replay(TLC, seqFor(1, ["Claim", "Tick", "Tick", "Defer"]))

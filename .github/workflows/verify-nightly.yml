@@ -57,7 +57,11 @@ jobs:
           printf 'models=%s\n' "$models" >> "$GITHUB_OUTPUT"
           # RFC-0002 §8.3: key measured overrides by model/property/pass.
           spec/scripts/quint-ci.sh tlc-cells --json | jq -cr '
-            {default: {job: 60, tlc: 50}} as $budgets
+            {
+              default: {job: 60, tlc: 50},
+              "publish/safety/sign": {job: 165, tlc: 155},
+              "publish/liveness/sign": {job: 120, tlc: 110}
+            } as $budgets
             | map(([.model, .property, .pass] | join("/")) as $key
                 | ($budgets[$key] // $budgets.default) as $budget
                 | . + {job_timeout: $budget.job, tlc_timeout: $budget.tlc})
