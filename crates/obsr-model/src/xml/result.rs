@@ -157,6 +157,29 @@ pub struct BuildStatus {
     pub legacy_arch: Option<Arch>,
 }
 
+/// Build status of a repository for one architecture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename = "status")]
+pub struct BuildRepoStatus {
+    /// State reported by the scheduler.
+    #[serde(rename = "@code")]
+    pub code: RepoStateCode,
+    /// Whether the scheduler has marked the repository for recalculation.
+    #[serde(
+        rename = "@dirty",
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "booltf"
+    )]
+    pub dirty: Option<bool>,
+    /// Explanation supplied by the scheduler.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+    /// Identifier of the reported build, which may end in `-inprogress`.
+    #[serde(rename = "buildid", skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+}
+
 /// Package build metadata included in the `withinfo` result view.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildResultInfo {

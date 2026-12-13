@@ -4,7 +4,9 @@ use obsr_db::build::history::{self, JobHistoryFilter};
 use obsr_db::build::jobs::{
     BuildJobRepository, BuildJobState, FailureStage, JobAttempt, PgBuildJobs,
 };
-use obsr_db::build::{BuildError, SchedulerEpoch, resolve_target};
+use obsr_db::build::meta::{BuildMetaContents, meta_md5};
+use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository};
+use obsr_db::build::{BuildError, SchedulerEpoch, Target, resolve_target};
 use obsr_db::leader::LeaderElector;
 use obsr_db::testing::TestDb;
 use obsr_model::events::BuildFinishedV1;
@@ -191,6 +193,198 @@ async fn lastbuild_results_select_latest_eligible_attempt_per_requested_package(
 }
 
 #[tokio::test]
+async fn last_failures_returns_the_last_success_and_first_subsequent_failure() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    sqlx::query(
+        "INSERT INTO build_job_history (
+            project_name, repository_name, arch, package_name, job_id, attempt,
+            srcmd5, versrel, bcnt, ready_at, finished_at, code
+         ) SELECT project, repo, arch, package, job, attempt,
+                  '0123456789abcdef0123456789abcdef', '1-1', 1,
+                  now() - hours_ago * interval '1 hour', now() - hours_ago * interval '1 hour', code
+           FROM (VALUES ('A', 'repo',  'x86_64', 'Zeta',         23, 1, 5, 'failed'),
+                        ('A', 'repo',  'x86_64', 'Zeta',         20, 1, 4, 'succeeded'),
+                        ('A', 'repo',  'x86_64', 'Zeta',         24, 1, 3, 'genbuildreqs'),
+                        ('A', 'repo',  'x86_64', 'Zeta',         22, 1, 2, 'failed'),
+                        ('A', 'repo',  'x86_64', 'Zeta',         21, 1, 1, 'failed'),
+                        ('A', 'repo',  'x86_64', 'alpha',         1, 1, 2, 'failed'),
+                        ('A', 'repo',  'x86_64', 'alpha',         2, 1, 1, 'succeeded'),
+                        ('A', 'repo',  'x86_64', 'generated',     3, 1, 1, 'genbuildreqs'),
+                        ('A', 'repo',  'x86_64', 'never',         5, 1, 2, 'failed'),
+                        ('A', 'repo',  'x86_64', 'never',         4, 1, 1, 'failed'),
+                        ('A', 'repo',  'x86_64', 'only-success',  6, 1, 2, 'succeeded'),
+                        ('A', 'repo',  'x86_64', 'only-success',  7, 1, 1, 'unchanged'),
+                        ('A', 'repo',  'x86_64', 'pkg',           8, 1, 2, 'failed'),
+                        ('A', 'repo',  'x86_64', 'pkg:flavor',    9, 1, 1, 'succeeded'),
+                        ('A', 'repo',  'x86_64', 'tie',          32, 1, 1, 'failed'),
+                        ('A', 'repo',  'x86_64', 'tie',          31, 4, 1, 'failed'),
+                        ('A', 'repo',  'x86_64', 'tie',          31, 3, 1, 'failed'),
+                        ('A', 'repo',  'x86_64', 'tie',          31, 2, 1, 'succeeded'),
+                        ('A', 'repo',  'x86_64', 'tie',          31, 1, 1, 'failed'),
+                        ('A', 'repo',  'x86_64', 'tie',          30, 3, 1, 'succeeded'),
+                        ('B', 'repo',  'x86_64', 'Zeta',         40, 1, 0, 'succeeded'),
+                        ('A', 'other', 'x86_64', 'Zeta',         41, 1, 0, 'succeeded'),
+                        ('A', 'repo',  'aarch64', 'Zeta',        42, 1, 0, 'succeeded')
+           ) AS fixtures(project, repo, arch, package, job, attempt, hours_ago, code)",
+    )
+    .execute(pool)
+    .await
+    .expect("insert completed attempts across packages and targets");
+
+    let mut conn = pool.acquire().await.expect("history reader");
+    let prpa = "A/repo/x86_64".parse().expect("valid build target");
+    let all = history::last_failures(&mut conn, &prpa, None)
+        .await
+        .expect("read last failures for all packages");
+    assert_eq!(
+        all.iter()
+            .map(|row| (
+                row.package_name.as_str(),
+                row.job_id,
+                row.attempt,
+                row.code.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("Zeta", 20, 1, "succeeded"),
+            ("Zeta", 22, 1, "failed"),
+            ("alpha", 2, 1, "succeeded"),
+            ("never", 5, 1, "failed"),
+            ("only-success", 7, 1, "unchanged"),
+            ("pkg", 8, 1, "failed"),
+            ("pkg:flavor", 9, 1, "succeeded"),
+            ("tie", 31, 2, "succeeded"),
+            ("tie", 31, 3, "failed"),
+        ],
+        "packages are ordered by C collation, with success before failure"
+    );
+
+    let requested = ["never", "missing"].map(|name| name.parse().expect("valid package"));
+    let filtered = history::last_failures(&mut conn, &prpa, Some(&requested))
+        .await
+        .expect("read last failures for known and missing requested packages");
+    assert_eq!(
+        filtered
+            .iter()
+            .map(|row| (row.package_name.as_str(), row.job_id))
+            .collect::<Vec<_>>(),
+        [("never", 5)]
+    );
+    let empty = history::last_failures(&mut conn, &prpa, Some(&[]))
+        .await
+        .expect("read last failures for an empty selection");
+    assert!(empty.is_empty(), "empty selection returned {empty:?}");
+    drop(conn);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn latest_versrels_reads_only_requested_packages_with_surviving_successes() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let (prpa, shard) = seed_target(pool).await;
+    let mut conn = pool.acquire().await.expect("history reader");
+    let target = resolve_target(&mut conn, &prpa)
+        .await
+        .expect("resolve target")
+        .expect("configured target");
+    let other_arch = Target {
+        repository_id: target.repository_id,
+        arch: "aarch64".parse().expect("valid architecture"),
+    };
+    let [package, empty] = [SUCCESSFUL_JOB.package_name, "empty"]
+        .map(|name| name.parse::<MultibuildName>().expect("valid package"));
+
+    for fixture in [
+        SUCCESSFUL_JOB,
+        FinishedJob {
+            versrel: "2-1",
+            finished_ago: "2 months",
+            ..FAILED_JOB
+        },
+        FinishedJob {
+            package_name: empty.as_str(),
+            ..SUCCESSFUL_JOB
+        },
+        FinishedJob {
+            package_name: empty.as_str(),
+            versrel: "",
+            finished_ago: "1 month",
+            ..SUCCESSFUL_JOB
+        },
+        FinishedJob {
+            package_name: "unrequested",
+            ..SUCCESSFUL_JOB
+        },
+    ] {
+        import_job(pool, &target, shard, &fixture).await;
+    }
+    import_job(
+        pool,
+        &other_arch,
+        shard,
+        &FinishedJob {
+            versrel: "3-1",
+            finished_ago: "0 seconds",
+            ..SUCCESSFUL_JOB
+        },
+    )
+    .await;
+
+    let results = history::latest_versrels(&mut conn, &target, [&package, &empty, &package])
+        .await
+        .expect("read versions after a failure and an empty-version success");
+    assert_eq!(
+        results
+            .iter()
+            .map(|row| (row.package_name.as_str(), row.versrel.as_str()))
+            .collect::<Vec<_>>(),
+        [("pkg:flavor", "1-1")],
+        "the failed build does not replace success, and an empty latest versrel has no fallback"
+    );
+
+    import_job(
+        pool,
+        &target,
+        shard,
+        &FinishedJob {
+            versrel: "0.9-1",
+            finished_ago: "1 month",
+            ..SUCCESSFUL_JOB
+        },
+    )
+    .await;
+    let results = history::latest_versrels(&mut conn, &target, [&package])
+        .await
+        .expect("read the newer success");
+    let [latest] = results.as_slice() else {
+        panic!("expected one version after a new success, got {results:?}");
+    };
+    assert_eq!(latest.package_name, package.as_str());
+    assert_eq!(
+        latest.versrel, "0.9-1",
+        "latest is by build time, not version"
+    );
+
+    let mut wipe = pool.begin().await.expect("begin wipe");
+    PgSuccessMeta
+        .delete_many(&mut wipe, &target, std::slice::from_ref(&package))
+        .await
+        .expect("remove the target's last successful metadata as wipe does");
+    wipe.commit().await.expect("commit wipe");
+    let wiped = history::latest_versrels(&mut conn, &target, [&package])
+        .await
+        .expect("read after deleting successful metadata");
+    assert!(
+        wiped.is_empty(),
+        "wipe should hide retained history even with success on another architecture: {wiped:?}"
+    );
+    drop(conn);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn import_records_history_and_event_atomically_and_preserves_counts() {
     let db = TestDb::start().await;
     let pool = db.db().pool();
@@ -207,8 +401,8 @@ async fn import_records_history_and_event_atomically_and_preserves_counts() {
             .expect("initial counter"),
         1
     );
-    let success = seed_job(pool, target.repository_id, shard, "succeeded", 4, 1).await;
-    let failure = seed_job(pool, target.repository_id, shard, "failed", 5, 2).await;
+    let success = seed_job(pool, &target, shard, &SUCCESSFUL_JOB).await;
+    let failure = seed_job(pool, &target, shard, &FAILED_JOB).await;
 
     let mut tx = pool.begin().await.expect("begin rolled back import");
     PgBuildJobs
@@ -326,7 +520,7 @@ async fn unrecoverable_import_failure_records_only_failed_attempt_history_and_ev
         .await
         .expect("resolve target")
         .expect("configured target");
-    let job = seed_job(pool, target.repository_id, shard, "succeeded", 4, 1).await;
+    let job = seed_job(pool, &target, shard, &SUCCESSFUL_JOB).await;
     let package = "pkg:flavor".parse().expect("valid package");
     let initial_bcnt = history::next_bcnt(&mut conn, &target, &package, "1-1")
         .await
@@ -476,7 +670,8 @@ async fn seed_target(pool: &PgPool) -> (Prpa, i64) {
              INSERT INTO repositories (project_id, name) SELECT id, 'repo' FROM p RETURNING id
          ), a AS (
              INSERT INTO repository_architectures (repository_id, arch, position)
-             SELECT id, 'x86_64', 0 FROM r
+             SELECT r.id, arch, position
+             FROM r CROSS JOIN (VALUES ('x86_64', 0), ('aarch64', 1)) AS arches(arch, position)
          ) SELECT id FROM s WHERE kind = 'repo'",
     )
     .fetch_one(pool)
@@ -485,38 +680,96 @@ async fn seed_target(pool: &PgPool) -> (Prpa, i64) {
     ("A/repo/x86_64".parse().expect("valid build target"), shard)
 }
 
+const SRCMD5: &str = "0123456789abcdef0123456789abcdef";
+
+struct FinishedJob<'a> {
+    package_name: &'a str,
+    versrel: &'a str,
+    outcome: &'a str,
+    bcnt: i32,
+    attempt: u32,
+    finished_ago: &'a str,
+}
+
+const SUCCESSFUL_JOB: FinishedJob<'static> = FinishedJob {
+    package_name: "pkg:flavor",
+    versrel: "1-1",
+    outcome: "succeeded",
+    bcnt: 4,
+    attempt: 1,
+    finished_ago: "3 months",
+};
+
+const FAILED_JOB: FinishedJob<'static> = FinishedJob {
+    outcome: "failed",
+    bcnt: 5,
+    attempt: 2,
+    finished_ago: "0 seconds",
+    ..SUCCESSFUL_JOB
+};
+
 async fn seed_job(
     pool: &PgPool,
-    repository: i64,
+    target: &Target,
     shard: i64,
-    outcome: &str,
-    count: i32,
-    attempt: u32,
+    fixture: &FinishedJob<'_>,
 ) -> JobAttempt {
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO build_jobs (
              repository_id, arch, package_name, repo_shard_id, job_name, srcmd5, versrel,
              bcnt, buildinfo, epoch, state, attempt, result, finished_at,
              manifest, manifest_digest, committed_lease_id, committed_at
-         ) VALUES ($1, 'x86_64', 'pkg:flavor', $2, 'job',
-                   '0123456789abcdef0123456789abcdef', '1-1', $3, '<buildinfo/>',
-                   1, 'finished', $5, $4,
-                   CASE WHEN $4 = 'succeeded' THEN now() - interval '3 months' ELSE now() END,
+         ) VALUES ($1, $2, $3, $4, 'job', $5, $6, $7, '<buildinfo/>',
+                   1, 'finished', $8, $9, now() - $10::text::interval,
                    '[]', sha256('fixture'::bytea), nextval('build_job_lease_seq'), now())
          RETURNING id",
     )
-    .bind(repository)
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(fixture.package_name)
     .bind(shard)
-    .bind(count)
-    .bind(outcome)
-    .bind(i32::try_from(attempt).expect("valid attempt number"))
+    .bind(SRCMD5)
+    .bind(fixture.versrel)
+    .bind(fixture.bcnt)
+    .bind(i32::try_from(fixture.attempt).expect("valid attempt number"))
+    .bind(fixture.outcome)
+    .bind(fixture.finished_ago)
     .fetch_one(pool)
     .await
     .expect("seed finished job");
     JobAttempt {
         id: JobId::new(id),
-        attempt: Attempt::new(attempt),
+        attempt: Attempt::new(fixture.attempt),
     }
+}
+
+async fn import_job(pool: &PgPool, target: &Target, shard: i64, fixture: &FinishedJob<'_>) {
+    let job = seed_job(pool, target, shard, fixture).await;
+    let mut tx = pool.begin().await.expect("begin import");
+    if fixture.outcome == "succeeded" {
+        let package = fixture.package_name.parse().expect("valid package");
+        let text = format!("{SRCMD5}  {package}\n");
+        PgSuccessMeta
+            .put(
+                &mut tx,
+                target,
+                &package,
+                &SuccessMeta {
+                    srcmd5: SRCMD5.parse().expect("valid source checksum"),
+                    meta_md5: meta_md5(&text),
+                    contents: BuildMetaContents::Inline(text),
+                    job_id: job.id,
+                    job_attempt: job.attempt,
+                },
+            )
+            .await
+            .expect("store successful import metadata");
+    }
+    PgBuildJobs
+        .mark_imported(&mut tx, job)
+        .await
+        .expect("record imported attempt");
+    tx.commit().await.expect("commit import");
 }
 
 async fn assert_completion(pool: &PgPool, job: JobAttempt, committed: bool) {

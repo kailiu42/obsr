@@ -210,6 +210,20 @@ open_enum!(
 );
 
 open_enum!(
+    /// Status of a repository publication.
+    ///
+    /// Map publisher states `publishing` to `building`, `published` to
+    /// `succeeded`, and `failed` to `failed`. Use `unknown` for `unpublished`
+    /// or a missing record: OBS removes `:repoinfo` on unpublish.
+    PublishCode {
+        Building = "building",
+        Succeeded = "succeeded",
+        Failed = "failed",
+        Unknown = "unknown",
+    }
+);
+
+open_enum!(
     /// The outcome of a completed build attempt.
     BuildOutcome {
         Succeeded = "succeeded",

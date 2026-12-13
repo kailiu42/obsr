@@ -1,4 +1,4 @@
-//! Job history and successful builds used by release synchronization.
+//! Job history and successful builds for result views and release synchronization.
 
 use std::collections::BTreeSet;
 
@@ -122,6 +122,59 @@ pub async fn job_history(
     .await
 }
 
+/// Returns the last `succeeded` or `unchanged` attempt and the first failure after it.
+///
+/// Packages that never succeeded contribute only their first failure. Results are
+/// ordered by package name (C collation), success first. `None` selects all packages;
+/// an empty selection selects none. Intermediate `genbuildreqs` attempts are ignored.
+///
+/// After [`maintain_partitions`] prunes history, results can differ from upstream's
+/// incremental `:lastfailures` cache, which survives job history pruning.
+///
+/// # Errors
+///
+/// Returns a database error if reading the history fails.
+pub async fn last_failures(
+    connection: &mut PgConnection,
+    prpa: &Prpa,
+    packages: Option<&[MultibuildName]>,
+) -> Result<Vec<JobHistoryRow>, sqlx::Error> {
+    if let Some([]) = packages {
+        return Ok(Vec::new());
+    }
+    let names = packages.map(|items| items.iter().map(MultibuildName::as_str).collect::<Vec<_>>());
+    sqlx::query_as!(
+        JobHistoryRow,
+        "WITH history AS (
+             SELECT job_id, attempt, package_name, rev, srcmd5, verifymd5, versrel, bcnt,
+                    reason, ready_at, started_at, finished_at, code, worker_id, host_arch,
+                    code IN ('succeeded', 'unchanged') AS ok,
+                    count(*) FILTER (WHERE code IN ('succeeded', 'unchanged')) OVER (
+                        PARTITION BY package_name ORDER BY finished_at DESC, job_id DESC, attempt DESC
+                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                    ) AS successes
+             FROM build_job_history
+             WHERE project_name = $1 AND repository_name = $2 AND arch = $3
+               AND ($4::text[] IS NULL OR package_name = ANY($4))
+               AND code IN ('succeeded', 'unchanged', 'failed')
+         ), candidates AS (
+             SELECT *, row_number() OVER (
+                 PARTITION BY package_name, ok ORDER BY finished_at, job_id, attempt
+             ) AS position
+             FROM history WHERE (ok AND successes = 1) OR (NOT ok AND successes = 0)
+         )
+         SELECT job_id, attempt, package_name, rev, srcmd5, verifymd5, versrel, bcnt,
+                reason, ready_at, started_at, finished_at, code, worker_id, host_arch
+         FROM candidates WHERE position = 1 ORDER BY package_name, ok DESC",
+        prpa.project().as_str(),
+        prpa.repository().as_str(),
+        prpa.arch().as_str(),
+        names.as_deref() as _,
+    )
+    .fetch_all(connection)
+    .await
+}
+
 fn distinct_packages<'a>(
     packages: impl IntoIterator<Item = &'a MultibuildName>,
 ) -> BTreeSet<&'a str> {
@@ -165,6 +218,57 @@ pub async fn lastbuild_results<'a>(
         prpa.project().as_str(),
         prpa.repository().as_str(),
         prpa.arch().as_str(),
+        &names as _,
+    )
+    .fetch_all(connection)
+    .await
+}
+
+/// Version and release of a package's latest successful build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PackageVersrel {
+    /// Package or build flavor.
+    pub package_name: String,
+    /// Non-empty version and release.
+    pub versrel: String,
+}
+
+/// Reads the latest successful version and release once per requested package.
+///
+/// Omits wiped packages and packages whose latest success has no version and release.
+///
+/// # Errors
+///
+/// Returns a database error if reading the history or success metadata fails.
+pub async fn latest_versrels<'a>(
+    connection: &mut PgConnection,
+    target: &Target,
+    packages: impl IntoIterator<Item = &'a MultibuildName>,
+) -> Result<Vec<PackageVersrel>, sqlx::Error> {
+    let names = distinct_packages(packages);
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names: Vec<_> = names.into_iter().collect();
+    sqlx::query_as!(
+        PackageVersrel,
+        r#"SELECT h.package_name, h.versrel
+           FROM unnest($3::text[]) AS requested(package_name)
+           CROSS JOIN LATERAL (
+               SELECT package_name, versrel FROM build_history
+               WHERE repository_id = $1 AND arch = $2
+                 AND package_name = requested.package_name COLLATE "C"
+               ORDER BY finished_at DESC, job_id DESC, attempt DESC
+               LIMIT 1
+           ) AS h
+           WHERE h.versrel <> '' AND EXISTS (
+               SELECT FROM build_success_meta
+               WHERE repository_id = $1 AND arch = $2 AND package_name = h.package_name
+           )
+           ORDER BY h.package_name"#,
+        target.repository_id,
+        target.arch.as_str(),
         &names as _,
     )
     .fetch_all(connection)

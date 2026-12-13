@@ -9,7 +9,7 @@ mod rev;
 
 pub use enums::{
     BlockMode, BuildOutcome, FlagKind, FlagState, GlobalRole, LinkedBuildMode, LocalRole,
-    PackageCode, ProjectKind, RebuildMode, RepoStateCode,
+    PackageCode, ProjectKind, PublishCode, RebuildMode, RepoStateCode,
 };
 pub use hash::{Md5, Sha256, SrcMd5};
 pub use name::{
