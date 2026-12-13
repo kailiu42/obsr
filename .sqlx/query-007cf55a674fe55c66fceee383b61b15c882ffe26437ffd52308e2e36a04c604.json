@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT repo.id FROM repositories repo JOIN projects project ON project.id = repo.project_id\n                 WHERE project.name = $1 AND project.deleted_at IS NULL AND repo.name = $2\n                 FOR KEY SHARE OF project",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "007cf55a674fe55c66fceee383b61b15c882ffe26437ffd52308e2e36a04c604"
+}

@@ -1,5 +1,6 @@
 //! Project identity, fixed shard placement, metadata, and soft deletion.
 
+use std::collections::HashMap;
 use std::future::Future;
 
 use obsr_model::types::{Login, NameError, ProjectKind, ProjectName};
@@ -8,6 +9,7 @@ use time::OffsetDateTime;
 
 use super::Visibility;
 use super::meta::{self, MetaError, ProjectMetaChildren};
+use super::references::{self, DetachedReferrers, ProjectReferrers};
 use crate::error::{constraint, sqlstate};
 use crate::storage::{ShardError, resolve_project_shards};
 
@@ -205,6 +207,9 @@ pub enum ProjectError {
     /// The requested live or deleted record was not found.
     #[error("project not found")]
     NotFound,
+    /// Reverse-reference operations require a fresh snapshot after locking.
+    #[error("project reference checks and detach require a read committed transaction")]
+    RequiresReadCommitted,
     /// The referenced project does not exist.
     #[error("unknown project {0}")]
     UnknownProject(ProjectName),
@@ -372,7 +377,38 @@ pub trait ProjectRepository: Sync {
         id: i64,
     ) -> impl Future<Output = Result<ProjectMetaSpec, ProjectError>> + Send;
 
+    /// Locks a live project and lists the references relevant to deletion policy.
+    ///
+    /// Hold the transaction open through any subsequent detach and archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProjectError::RequiresReadCommitted`] outside READ COMMITTED,
+    /// [`ProjectError::NotFound`] if the project is not live, or a query error.
+    fn deletion_referrers(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: i64,
+    ) -> impl Future<Output = Result<ProjectReferrers, ProjectError>> + Send;
+
+    /// Locks a live project and rewrites external references before archiving it.
+    ///
+    /// Does not apply deletion policy. References within the project are retained.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProjectError::RequiresReadCommitted`] outside READ COMMITTED,
+    /// [`ProjectError::NotFound`] if the project is not live, or a write error.
+    /// Concurrent deletes can deadlock; retry the whole transaction on SQLSTATE `40P01`.
+    fn detach_referrers(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: i64,
+    ) -> impl Future<Output = Result<DetachedReferrers, ProjectError>> + Send;
+
     /// Archives a project and its currently live packages, preserving history.
+    ///
+    /// Does not check or detach external references.
     fn soft_delete(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -588,18 +624,33 @@ impl ProjectRepository for PgProjects {
         id: i64,
         spec: &ProjectMetaSpec,
     ) -> Result<(), ProjectError> {
-        self.lock(tx, id).await?;
+        // Lock reference targets before the owner so detach can lock the owner
+        // while a competing replacement waits to resolve a target.
         let devel_id = match &spec.fields.devel_project {
-            Some(name) => Some(live_project_id(tx, name).await?),
+            Some(name) => Some(lock_live_project_id(tx, name).await?),
             None => None,
         };
         let mut links = Vec::with_capacity(spec.links.len());
         for (position, link) in spec.links.iter().enumerate() {
             let position = i32::try_from(position).map_err(|_| ProjectError::InvalidMetadata)?;
-            let target_id = live_project_id(tx, &link.project).await?;
+            let target_id = lock_live_project_id(tx, &link.project).await?;
             links.push((position, target_id, link.vrevmode.as_str()));
         }
-        meta::replace_project_children(tx, id, &spec.children).await?;
+        let repositories = &spec.children.repositories;
+        let external_paths = if repositories.iter().any(|repo| !repo.paths.is_empty()) {
+            let name = sqlx::query_scalar!(
+                "SELECT name FROM projects WHERE id = $1 AND deleted_at IS NULL",
+                id,
+            )
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(ProjectError::NotFound)?;
+            meta::lock_external_paths(tx, &name, repositories).await?
+        } else {
+            HashMap::new()
+        };
+        self.lock(tx, id).await?;
+        meta::replace_project_children(tx, id, &spec.children, &external_paths).await?;
         sqlx::query!("DELETE FROM project_links WHERE project_id = $1", id)
             .execute(&mut **tx)
             .await?;
@@ -687,8 +738,24 @@ impl ProjectRepository for PgProjects {
         })
     }
 
+    async fn deletion_referrers(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: i64,
+    ) -> Result<ProjectReferrers, ProjectError> {
+        references::deletion_referrers(tx, id).await
+    }
+
+    async fn detach_referrers(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: i64,
+    ) -> Result<DetachedReferrers, ProjectError> {
+        references::detach_referrers(self, tx, id).await
+    }
+
     async fn soft_delete(&self, tx: &mut PgTransaction<'_>, id: i64) -> Result<(), ProjectError> {
-        self.lock(tx, id).await?;
+        references::lock_project_target(tx, id).await?;
         sqlx::query!(
             "UPDATE projects SET deleted_at = now(), updated_at = now() WHERE id = $1",
             id
@@ -732,12 +799,15 @@ impl ProjectRepository for PgProjects {
     }
 }
 
-async fn live_project_id(conn: &mut PgConnection, name: &ProjectName) -> Result<i64, ProjectError> {
+async fn lock_live_project_id(
+    tx: &mut PgTransaction<'_>,
+    name: &ProjectName,
+) -> Result<i64, ProjectError> {
     sqlx::query_scalar!(
-        "SELECT id FROM projects WHERE name = $1 AND deleted_at IS NULL",
+        "SELECT id FROM projects WHERE name = $1 AND deleted_at IS NULL FOR KEY SHARE",
         name.as_str()
     )
-    .fetch_optional(conn)
+    .fetch_optional(&mut **tx)
     .await?
     .ok_or_else(|| ProjectError::UnknownProject(name.clone()))
 }

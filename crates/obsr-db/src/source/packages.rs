@@ -8,6 +8,7 @@ use time::OffsetDateTime;
 
 use super::Visibility;
 use super::meta::{self, MetaError, PackageMetaChildren};
+use super::references::{self, DevelReferrer, PackageRef};
 use crate::error::constraint;
 
 /// A stored package; an ID never changes or identifies a recreated package.
@@ -97,6 +98,9 @@ pub enum PackageError {
     /// The requested state of the package or its live project was not found.
     #[error("package or live owning project not found")]
     NotFound,
+    /// Reverse-reference operations require a fresh snapshot after locking.
+    #[error("package reference checks and detach require a read committed transaction")]
+    RequiresReadCommitted,
     /// The named development target could not be resolved.
     #[error("development package {project}/{package} not found")]
     UnknownDevelopmentPackage {
@@ -201,7 +205,38 @@ pub trait PackageRepository: Sync {
         id: i64,
     ) -> impl Future<Output = Result<PackageMetaSpec, PackageError>> + Send;
 
+    /// Locks a live package and lists its live development referrers, excluding itself.
+    ///
+    /// Hold the transaction open through any subsequent detach and archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackageError::RequiresReadCommitted`] outside READ COMMITTED,
+    /// [`PackageError::NotFound`] if the package or project is not live, or a query error.
+    fn devel_referrers(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: i64,
+    ) -> impl Future<Output = Result<Vec<DevelReferrer>, PackageError>> + Send;
+
+    /// Clears incoming development references other than the package's own and reports live changes.
+    ///
+    /// Locks the live target until the transaction ends. Does not apply deletion policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackageError::RequiresReadCommitted`] outside READ COMMITTED,
+    /// [`PackageError::NotFound`] if the package or project is not live, or a write error.
+    /// Concurrent deletes can deadlock; retry the whole transaction on SQLSTATE `40P01`.
+    fn detach_devel_referrers(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: i64,
+    ) -> impl Future<Output = Result<Vec<PackageRef>, PackageError>> + Send;
+
     /// Archives a package without discarding its source history.
+    ///
+    /// Does not check or detach development references.
     fn soft_delete(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -334,13 +369,15 @@ impl PackageRepository for PgPackages {
         id: i64,
         spec: &PackageMetaSpec,
     ) -> Result<(), PackageError> {
-        let package = self.lock(tx, id).await?;
+        // Lock the target before the owner so detach can update the owner while
+        // a competing replacement waits to resolve the development package.
         let fields = &spec.fields;
         let target = match &fields.devel_package {
             Some(target) => Some(
                 sqlx::query_scalar!(
                     "SELECT p.id FROM packages p JOIN projects j ON j.id = p.project_id
-                     WHERE j.name = $1 AND p.name = $2 AND p.deleted_at IS NULL AND j.deleted_at IS NULL",
+                     WHERE j.name = $1 AND p.name = $2 AND p.deleted_at IS NULL AND j.deleted_at IS NULL
+                     FOR KEY SHARE OF p, j",
                     target.project.as_str(),
                     target.package.as_str(),
                 )
@@ -353,6 +390,7 @@ impl PackageRepository for PgPackages {
             ),
             None => None,
         };
+        let package = self.lock(tx, id).await?;
         meta::replace_package_children(tx, package.project_id, id, &spec.children).await?;
         sqlx::query!(
             "UPDATE packages SET title = $2, description = $3, url = $4, releasename = $5,
@@ -409,8 +447,24 @@ impl PackageRepository for PgPackages {
         })
     }
 
+    async fn devel_referrers(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: i64,
+    ) -> Result<Vec<DevelReferrer>, PackageError> {
+        references::devel_referrers(tx, id).await
+    }
+
+    async fn detach_devel_referrers(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: i64,
+    ) -> Result<Vec<PackageRef>, PackageError> {
+        references::detach_devel_referrers(tx, id).await
+    }
+
     async fn soft_delete(&self, tx: &mut PgTransaction<'_>, id: i64) -> Result<(), PackageError> {
-        self.lock(tx, id).await?;
+        references::lock_package_target(tx, id).await?;
         sqlx::query!(
             "UPDATE packages SET deleted_at = now(), updated_at = now() WHERE id = $1",
             id
@@ -436,7 +490,10 @@ impl PackageRepository for PgPackages {
     }
 }
 
-async fn lock_parent(tx: &mut PgTransaction<'_>, package_id: i64) -> Result<(), PackageError> {
+pub(super) async fn lock_parent(
+    tx: &mut PgTransaction<'_>,
+    package_id: i64,
+) -> Result<(), PackageError> {
     sqlx::query_scalar!(
         "SELECT j.id FROM projects j JOIN packages p ON p.project_id = j.id
          WHERE p.id = $1 AND j.deleted_at IS NULL FOR SHARE OF j",

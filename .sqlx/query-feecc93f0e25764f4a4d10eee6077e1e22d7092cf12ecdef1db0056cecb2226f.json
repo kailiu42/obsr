@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "MERGE INTO repository_paths p USING (\n             SELECT x.repository_id, x.kind, x.position,\n                    row_number() OVER (PARTITION BY x.repository_id ORDER BY x.kind DESC, x.position) = 1\n                    AND NOT EXISTS (SELECT FROM repository_paths old\n                                    WHERE old.repository_id = x.repository_id AND old.target_repository_id = $2) AS redirect\n             FROM repository_paths x JOIN repositories t ON t.id = x.target_repository_id\n             JOIN repositories r ON r.id = x.repository_id\n             WHERE t.project_id = $1 AND r.project_id <> $1 AND t.id <> $2\n         ) c ON (p.repository_id, p.kind, p.position) = (c.repository_id, c.kind, c.position)\n         WHEN MATCHED AND c.redirect THEN UPDATE SET target_repository_id = $2\n         WHEN MATCHED THEN DELETE",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "feecc93f0e25764f4a4d10eee6077e1e22d7092cf12ecdef1db0056cecb2226f"
+}
