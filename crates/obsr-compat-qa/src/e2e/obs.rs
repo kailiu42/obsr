@@ -33,6 +33,12 @@ impl Run {
             .bearer_auth(&self.token)
     }
 
+    pub(super) fn admin_request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.client
+            .request(method, format!("{}{path}", self.api))
+            .bearer_auth(&self.admin_token)
+    }
+
     pub(super) async fn get(&self, path: &str) -> Result<String> {
         let response = self.request(Method::GET, path).send().await?;
         ensure!(
@@ -52,7 +58,7 @@ impl Run {
             .trim_end_matches('/')
             .replace('&', "&amp;");
         let status = self
-            .request(Method::PUT, "/configuration")
+            .admin_request(Method::PUT, "/configuration")
             .header("Content-Type", "application/xml")
             .body(format!(
                 "<configuration><download_url>{root}</download_url></configuration>"
@@ -63,7 +69,7 @@ impl Run {
         ensure!(status.is_success(), "setting download_url: {status}");
         for project in ["obsr-e2e:hello", "obsr-e2e:base"] {
             let status = self
-                .request(Method::DELETE, &format!("/source/{project}?force=1"))
+                .admin_request(Method::DELETE, &format!("/source/{project}?force=1"))
                 .send()
                 .await?
                 .status();
@@ -103,6 +109,8 @@ impl Run {
         if !self.token.is_empty() {
             for path in [
                 "/build/obsr-e2e:hello/_result",
+                "/build/obsr-e2e:hello/standard/x86_64/_jobhistory?package=obsr-e2e-hello",
+                "/build/obsr-e2e:hello/standard/x86_64/obsr-e2e-hello/_log?nostream=1",
                 "/source/obsr-e2e:hello/obsr-e2e-hello",
             ] {
                 let result = self

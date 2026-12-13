@@ -15,7 +15,6 @@ const BUILD_PATH: &str = "/build/obsr-e2e:base/standard/x86_64/_repository";
 struct Package {
     path: String,
     sha256: String,
-    repository_name: String,
 }
 
 impl Package {
@@ -59,7 +58,7 @@ fn read_lock(root: &Path) -> Result<Vec<Package>> {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "invalid sha256 for {path}"
         );
-        // The _repository listing exposes :full names, not upload filenames.
+        // Only one version per package can be selected for the build root.
         let name = nevra
             .strip_suffix(&format!(".{arch}"))
             .and_then(|value| value.rsplit_once('-'))
@@ -72,7 +71,6 @@ fn read_lock(root: &Path) -> Result<Vec<Package>> {
         packages.push(Package {
             path: path.into(),
             sha256: sha256.into(),
-            repository_name: format!("{name}.rpm"),
         });
     }
     ensure!(!packages.is_empty(), "base package lock is empty");
@@ -154,9 +152,10 @@ impl Run {
                 .current_dir(&self.cache),
         )
         .await?;
-        self.refresh().await?;
+        // A cold cache can take longer than the initial login's lifetime.
+        self.login_admin().await?;
         let response = self
-            .request(Method::PUT, &format!("{BUILD_PATH}/base.cpio"))
+            .admin_request(Method::PUT, &format!("{BUILD_PATH}/base.cpio"))
             .body(fs::read(&archive)?)
             .send()
             .await?;
@@ -167,8 +166,7 @@ impl Run {
                 | StatusCode::NOT_IMPLEMENTED
         ) {
             for package in &packages {
-                self.refresh().await?;
-                self.request(Method::PUT, &format!("{BUILD_PATH}/{}", package.filename()))
+                self.admin_request(Method::PUT, &format!("{BUILD_PATH}/{}", package.filename()))
                     .body(fs::read(self.cache.join(package.filename()))?)
                     .send()
                     .await?
@@ -218,7 +216,7 @@ impl Run {
                 .collect();
             let missing: Vec<_> = packages
                 .iter()
-                .map(|package| package.repository_name.as_str())
+                .map(Package::filename)
                 .filter(|name| !present.contains(name))
                 .collect();
             if missing.is_empty() {

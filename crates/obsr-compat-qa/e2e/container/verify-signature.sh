@@ -18,7 +18,6 @@ case "$1" in
         grep -Eiq 'signature.*: OK' /tmp/rpm-check
         ;;
     repomd)
-        zypper --non-interactive install gpg2
         export GNUPGHOME
         GNUPGHOME=$(mktemp -d)
         chmod 700 "$GNUPGHOME"

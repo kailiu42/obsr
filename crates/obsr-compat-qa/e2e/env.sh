@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck source-path=SCRIPTDIR
 set -Eeuo pipefail
 umask 077
 
@@ -79,8 +80,43 @@ owned_cluster() {
     fi
 }
 
+admin_login() (
+    # Only the harness consumes this pipe. Never print the token to a terminal.
+    [[ -p /dev/stdout && -s $state/kubeconfig ]] && owned_cluster || exit 1
+    domain=$(<"$state/domain")
+    [[ $1 == "https://api.$domain:8443" ]] || exit 1
+    local scratch
+    scratch=$(mktemp -d "$work/private/login.XXXXXXXX")
+    trap 'rm -rf "$scratch"' EXIT
+    # shellcheck source=/dev/null
+    source "$state/credentials.env"
+    # shellcheck source=../scripts/kind-login.sh
+    source "$here/../scripts/kind-login.sh"
+    login admin "$OBSR_ADMIN_PASSWORD" "$state" "$domain" "$scratch"
+)
+
 deploy() {
     owned_cluster || { printf '%s\n' 'Not an e2e-owned cluster.' >&2; return 1; }
+    export KUBECONFIG=$state/kubeconfig
+    # kind's API server uses host networking. TokenReview reaches the node
+    # address after service DNAT, not a Pod selected by the chart policy.
+    local kube_ip
+    kube_ip=$(kubectl -n default get endpointslices -l kubernetes.io/service-name=kubernetes -o json |
+        jq -er '.items[] | select(.addressType=="IPv4") | .endpoints[0].addresses[0]')
+    kubectl -n obsr apply -f - <<EOF
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: e2e-signer-tokenreview
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: signer
+  policyTypes: [Egress]
+  egress:
+    - to: [{ipBlock: {cidr: $kube_ip/32}}]
+      ports: [{protocol: TCP, port: 6443}]
+EOF
     "$kind_script" load-image obsr-admin:smoke obsr-backend:smoke obsr-api:smoke obsr-publisher:smoke obsr-worker:smoke
     "$kind_script" deploy -f "$repo/deploy/kind/values-storage.yaml" -f "$here/values-e2e.yaml" \
         --set-string global.image.registry= \
@@ -91,7 +127,6 @@ deploy() {
         --set-string "srcstore.shards[0].externalOrigin=https://storage.$domain:8443" \
         --set-string "repostore.shards[0].externalOrigin=https://storage.$domain:8443"
     "$kind_script" deploy-worker --set-string global.image.registry= --set-string worker.image.tag=smoke
-    export KUBECONFIG=$state/kubeconfig
     kubectl -n obsr rollout status statefulset --timeout=300s
     kubectl -n obsr rollout status deployment --timeout=300s
     kubectl -n obsr-workers rollout status daemonset/obsr-worker --timeout=300s
@@ -122,12 +157,13 @@ collect() {
 }
 
 case ${1:-} in
+    admin-login) admin_login "$2" ;;
     tools|images|up|deploy) "$1" ;;
     collect) shift; collect "$@" ;;
     down)
         if owned_cluster; then
             "$kind_script" down --purge
-            rm -f "$work/private/cluster-owner"
+            rm -f "$work/private/cluster-owner" "$work/private/client-secret"
         else
             printf '%s\n' 'No e2e-owned cluster to remove.' >&2
         fi

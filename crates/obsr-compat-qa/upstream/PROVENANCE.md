@@ -24,7 +24,7 @@ resolved from the [Leap 16.0 OSS repository][leap-oss] with zypper in the
 digest-pinned Leap 16.0 container. Its columns are NEVRA, repository-relative
 path, and SHA-256. Packages are signed by the openSUSE or SUSE keys in
 `e2e/fixtures/base/keys/`, taken from that container's rpm keyring. The lock
-was resolved on 2026-12-12; the repository can remove superseded RPMs.
+was resolved on 2026-12-13; the repository can remove superseded RPMs.
 Refresh it with `e2e/scripts/refresh-base-lock.sh` and review package and
 signing-key changes. The refresh resolves against the current repository, not
 a historical snapshot.

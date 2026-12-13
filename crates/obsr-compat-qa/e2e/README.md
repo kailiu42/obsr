@@ -2,10 +2,11 @@
 
 Use a disposable Linux x86_64 runner. **The run deletes `obsr-e2e:hello` and
 `obsr-e2e:base` before recreating them.** The test-only Helm overlay maps the
-`obsr-ci` client to `obsr-e2e`. The `obsr-bots` group mapping does **not** grant
-Admin to machine identities: they retain their local roles. A fresh instance
-without a provisioned Admin role for the test account will reject the
-`/configuration` update and repository upload. Never install this overlay on
+`obsr-ci` client to `obsr-e2e`. The runner signs in as the kind test user
+`admin` with Authorization Code + PKCE only for instance setup, project
+creation with `obsr-e2e` as maintainer, and build-root import. The machine
+identity runs `whois`, package and source operations, and publication checks.
+It does not receive Admin privileges. Never install this overlay on
 a shared cluster. The worker uses nested Podman in a privileged pod; the
 storage shards use the kind local-path provisioner.
 
