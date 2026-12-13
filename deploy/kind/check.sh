@@ -3,12 +3,12 @@
 check_environment() (
     set +x
     set -euo pipefail
-    : "${domain:?}" "${issuer:?}" "${state:?}" "${here:?}"
+    : "${domain:?}" "${issuer:?}" "${state:?}" "${here:?}" "${app_release:?}"
     : "${POSTGRES_IMAGE:?}" "${VALKEY_IMAGE:?}" "${CHECK_CURL_IMAGE:?}" "${CHECK_FS_IMAGE:?}"
     : "${OBSR_WORKER_SECRET:?}" "${OBSR_CI_SECRET:?}"
     : "${OBSR_WEBUI_SECRET:?}" "${OBSR_ADMIN_PASSWORD:?}" "${OBSR_ALICE_PASSWORD:?}" "${OBSR_BOB_PASSWORD:?}"
 
-    local namespace='' probe='' claim=''
+    local namespace='' probe='' claim='' signer_probe=''
     local issuer_host=${issuer#https://}
     issuer_host=${issuer_host%%:*}
     local gateway_host=rke2-traefik.kube-system.svc.cluster.local
@@ -33,6 +33,9 @@ check_environment() (
         fi
         if [[ -n $probe ]]; then
             k -n obsr-deps delete "$probe" --ignore-not-found --timeout=30s >/dev/null || status=1
+        fi
+        if [[ -n $signer_probe ]]; then
+            k -n obsr delete "$signer_probe" --ignore-not-found --timeout=30s >/dev/null || status=1
         fi
         if [[ -n $claim ]]; then
             k -n obsr-deps delete "$claim" --ignore-not-found --timeout=30s >/dev/null || status=1
@@ -99,14 +102,14 @@ check_environment() (
             jq -er 'first(.items[] | select(.metadata.deletionTimestamp == null)
                 | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))
                 | .status.podIP)') || check_fail 'no ready API Pod'
-        check_blocked "$api_ip" 1
+        check_blocked obsr-deps "$probe" "http://$api_ip:8080/" 1
         printf '  ok API client IP: host -> %s, in-cluster -> %s; forged X-Forwarded-For ignored; direct API access blocked\n' \
             "$host_ip" "$observed"
     }
 
     check_blocked() {
-        local result
-        result=$(k -n obsr-deps exec -i "$probe" -c curl -- sh -s -- "http://$1:8080/" "$2" <<'SH'
+        local ns=$1 pod=$2 url=$3 attempts=$4 result
+        result=$(k -n "$ns" exec -i "$pod" -c curl -- sh -s -- "$url" "$attempts" <<'SH'
 attempt=0
 while :; do
     status=0
@@ -114,14 +117,91 @@ while :; do
         --connect-timeout 2 --max-time 3 "$1") || status=$?
     attempt=$((attempt + 1))
     # Pod Ready does not mean the CNI has programmed its policy yet.
-    [ "$status" = 0 ] && [ "$attempt" -lt "$2" ] || break
+    [ "$status:$time" != 28:0.000000 ] && [ "$attempt" -lt "$2" ] || break
     sleep 1
 done
 printf "%s:%s\n" "$status" "$time"
 SH
-        ) || check_fail "could not probe $1:8080"
+        ) || check_fail "could not probe $url from $ns/$pod"
         [[ $result == 28:0.000000 ]] ||
-            check_fail "$1:8080 must time out before connecting from obsr-deps (curl exit:connect time = $result)"
+            check_fail "$url must time out before connecting from $ns/$pod (curl exit:connect time = $result)"
+    }
+
+    check_signer_api_egress() {
+        local expected actual api_ip status
+        expected=$(signer_api_policy | jq -eS '.spec') ||
+            check_fail 'cannot generate signer API egress from current Kubernetes endpoints'
+        actual=$(k -n obsr get networkpolicy/obsr-kind-signer-kube-api -o json | jq -eS '
+            .spec | if all(.egress[]?.to[]? | .ipBlock // empty;
+                (has("except") | not) and
+                (.cidr | if contains(":") then endswith("/128") else endswith("/32") end))
+            then . else error("signer API egress requires host CIDRs without exceptions") end
+        ') || check_fail 'cannot read a valid signer API egress policy; rerun deploy'
+        [[ $actual == "$expected" ]] ||
+            check_fail 'signer API egress policy differs from current Kubernetes endpoints; rerun deploy'
+
+        signer_probe=$(k -n obsr create -f - -o name <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  generateName: signer-egress-
+  labels:
+    app.kubernetes.io/instance: $app_release
+    app.kubernetes.io/part-of: obsr
+    app.kubernetes.io/component: signer-key
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 1
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 100
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: curl
+      image: $CHECK_CURL_IMAGE
+      command: [sleep, "3600"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      volumeMounts:
+        - {name: kube-ca, mountPath: /check/kube, readOnly: true}
+  volumes:
+    - name: kube-ca
+      configMap:
+        name: kube-root-ca.crt
+YAML
+        ) || check_fail 'could not create signer egress probe'
+        k -n obsr wait --for=condition=Ready "$signer_probe" --timeout=90s ||
+            check_fail 'signer egress probe is not ready'
+
+        api_ip=$(jq -r '.egress[0].to[0].ipBlock.cidr | split("/")[0]' <<<"$expected")
+        if [[ $api_ip == *:* ]]; then
+            api_ip="[$api_ip]"
+        fi
+        # Kindnet also evaluates Pod egress to the local node. Wait for the
+        # deny before testing the allow, so unprogrammed policy cannot pass.
+        check_blocked obsr "$signer_probe" "https://$api_ip:10250/" 8
+        status=$(k -n obsr exec -i "$signer_probe" -c curl -- sh -s <<'SH'
+attempt=1
+while :; do
+    if status=$(curl --disable --noproxy "*" --silent --show-error --output /dev/null \
+        --write-out "%{http_code}" --connect-timeout 2 --max-time 3 \
+        --cacert /check/kube/ca.crt https://kubernetes.default.svc/livez); then
+        printf '%s\n' "$status"
+        exit 0
+    fi
+    [ "$attempt" -lt 8 ] || exit 1
+    attempt=$((attempt + 1))
+    sleep 1
+done
+SH
+        ) || check_fail 'signer probe cannot reach the Kubernetes API over verified TLS'
+        [[ $status =~ ^[1-5][0-9]{2}$ ]] ||
+            check_fail "signer probe did not receive an HTTP response from the Kubernetes API ($status)"
+        printf '  ok signer API egress: verified TLS (HTTP %s); kubelet TCP/10250 blocked\n' "$status"
     }
 
     # Keep redirect URLs (including authorization codes) out of argv.
@@ -533,6 +613,14 @@ SH
     else
         printf '  skip authenticated API smoke: obsr/obsr-api is not deployed (run deploy first)\n'
     fi
+    local signer_deployed
+    signer_deployed=$(k -n obsr get deployment/obsr-signer --ignore-not-found -o name) ||
+        check_fail 'cannot determine signer deployment status'
+    if [[ -n $signer_deployed ]]; then
+        check_signer_api_egress
+    else
+        printf '  skip signer API egress smoke: obsr/obsr-signer is not deployed\n'
+    fi
     check_user admin "$OBSR_ADMIN_PASSWORD"
     check_user alice "$OBSR_ALICE_PASSWORD"
     check_user bob "$OBSR_BOB_PASSWORD"
@@ -594,7 +682,7 @@ YAML
         --show-error --fail --connect-timeout 2 --max-time 3 "http://$control_ip:8080/") ||
         check_fail 'unselected NetworkPolicy control target is unreachable'
     [[ $result == ready ]] || check_fail 'unselected NetworkPolicy control did not serve the expected response'
-    check_blocked "$selected_ip" 8
+    check_blocked obsr-deps "$probe" "http://$selected_ip:8080/" 8
     printf '  ok chart default-deny blocks the selected Pod; unselected control is reachable\n'
 
     k -n "$namespace" wait \

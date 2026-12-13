@@ -102,6 +102,26 @@ development CA. Choose **Log In**, sign in as `alice` or `bob`, then choose
 **Log Out** from the user menu. Replace `obsr.localhost` if you chose a
 different domain.
 
+## Signer access to the Kubernetes API
+
+The signer needs the Kubernetes API for TokenReview. In kind, the API server
+uses `hostNetwork` and kindnet evaluates egress after Service DNAT. The
+destination is the node IP and backend port, not the Service IP, and a
+Pod selector does not match this traffic.
+
+Before installing or upgrading the chart, `obsr-kind.sh deploy` reads the
+`default/kubernetes` EndpointSlices and applies `obsr-kind-signer-kube-api`.
+This policy allows signer and signer-key Pods to reach only the ready API
+addresses (`/32` or `/128`) on their advertised ports, in addition to the
+chart's PostgreSQL and DNS rules. If node addresses change, run `deploy`
+again with the same options. `obsr-kind.sh check` detects stale rules and
+tests both API access and isolation from the kubelet port.
+
+This policy is separate from the Helm release. Installing `values-dev.yaml`
+directly skips it; `helm uninstall` leaves it in place until the cluster is
+deleted with `down`. Production chart defaults are unchanged. OBSR-34
+environments using this deploy script can remove `e2e-signer-tokenreview`.
+
 ## Client IPs and anonymous quotas
 
 The kind configuration pins `podSubnet` to `10.244.0.0/16`, and the API

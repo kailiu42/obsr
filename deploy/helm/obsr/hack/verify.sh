@@ -42,6 +42,65 @@ expect_realm_contract_error 'obsr-osc with default offline_access' \
 tmp_dir=$(mktemp -d)
 trap 'rm -rf -- "$tmp_dir"' EXIT
 
+signer_policy_filter="$chart_dir/../../kind/manifests/signer-kube-api-policy.jq"
+endpoint_slices="$tmp_dir/kube-api-endpoint-slices.json"
+signer_policy="$tmp_dir/kind-signer-kube-api.yaml"
+jq -n '
+  {apiVersion: "discovery.k8s.io/v1", kind: "EndpointSliceList", items: [
+    {
+      addressType: "IPv4",
+      ports: [{name: "https", protocol: "TCP", port: 6443}],
+      endpoints: [
+        {addresses: ["172.18.0.3"]},
+        {addresses: ["172.18.0.2"], conditions: {ready: true}},
+        {addresses: ["172.18.0.4"], conditions: {ready: false}}
+      ]
+    },
+    {
+      addressType: "IPv6",
+      ports: [{name: "https", protocol: "TCP", port: 7443}],
+      endpoints: [{addresses: ["2001:db8::2"], conditions: {ready: true}}]
+    },
+    {
+      addressType: "FQDN",
+      ports: [{name: "https", protocol: "TCP", port: 6443}],
+      endpoints: [{addresses: ["control-plane.example.test"], conditions: {ready: true}}]
+    }
+  ]}
+' > "$endpoint_slices"
+jq -e --arg release check -f "$signer_policy_filter" "$endpoint_slices" > "$signer_policy"
+jq -e '
+  .spec.egress as $egress
+  | if $egress == [
+      {
+        to: [{ipBlock: {cidr: "172.18.0.2/32"}}, {ipBlock: {cidr: "172.18.0.3/32"}}],
+        ports: [{protocol: "TCP", port: 6443}]
+      },
+      {
+        to: [{ipBlock: {cidr: "2001:db8::2/128"}}],
+        ports: [{protocol: "TCP", port: 7443}]
+      }
+    ] then true else error("Unexpected kind signer Kubernetes API egress: \($egress)") end
+' "$signer_policy" >/dev/null
+
+expect_signer_policy_error() {
+  local mutation rejected="$tmp_dir/rejected-signer-policy"
+  mutation=$(jq -e "$2" "$endpoint_slices")
+  if jq -e --arg release check -f "$signer_policy_filter" <<<"$mutation" >"$rejected" 2>/dev/null ||
+      [[ -s "$rejected" ]]; then
+    printf 'Expected signer policy generator to reject %s without producing a policy.\n' "$1" >&2
+    return 1
+  fi
+}
+expect_signer_policy_error 'an empty EndpointSliceList' '.items = []'
+expect_signer_policy_error 'no ready IP endpoints' \
+  '(.items[] | select(.addressType != "FQDN") | .endpoints[].conditions.ready) = false'
+expect_signer_policy_error 'missing ports' 'del(.items[0].ports)'
+expect_signer_policy_error 'null ports' '.items[0].ports = null'
+expect_signer_policy_error 'empty ports' '.items[0].ports = []'
+expect_signer_policy_error 'a missing port number' 'del(.items[0].ports[0].port)'
+expect_signer_policy_error 'a null port number' '.items[0].ports[0].port = null'
+
 schema_error="$tmp_dir/schema-error"
 expect_schema_error_args() {
   local path=$1
@@ -163,6 +222,31 @@ render_case() {
     > "$render_dir/$name.yaml"
 }
 
+validate_signer_policy_selector() {
+  python3 - "$1" "$2" <<'PY'
+import json
+import sys
+
+import yaml
+
+rendered, policy = sys.argv[1:]
+with open(rendered, encoding="utf-8") as manifests:
+    chart_selector, = (
+        doc["spec"]["podSelector"]
+        for doc in yaml.safe_load_all(manifests)
+        if doc and doc["kind"] == "NetworkPolicy" and doc["metadata"]["name"] == "check-signer"
+    )
+with open(policy, encoding="utf-8") as manifest:
+    kind_selector = json.load(manifest)["spec"]["podSelector"]
+
+if chart_selector != kind_selector:
+    raise SystemExit(
+        "kind signer Kubernetes API policy must select the same pods as the chart signer policy:"
+        f"\n  chart: {chart_selector}\n  kind:  {kind_selector}"
+    )
+PY
+}
+
 validate_config() {
   local rendered=$1 component=$2 config_map=$3
   local filename="$component.yaml" config_file="$tmp_dir/$component.yaml"
@@ -215,6 +299,8 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" dev-storage --values "$chart_dir/../../kind/values-dev.yaml" \
     --values "$chart_dir/../../kind/values-storage.yaml"
   render_case "$version" "$render_dir" dev-worker --values "$chart_dir/../../kind/values-worker.yaml"
+  validate_signer_policy_selector "$render_dir/dev.yaml" "$signer_policy"
+  cp "$signer_policy" "$render_dir/"
 
   if [[ -n ${OBSR_ADMIN_BIN:-} ]]; then
     printf '\n==> Validate migration and API configuration (Kubernetes %s)\n' "$version"
