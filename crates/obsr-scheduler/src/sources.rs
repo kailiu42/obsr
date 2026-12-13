@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,7 +13,7 @@ use futures_util::future::BoxFuture;
 use md5::{Digest as _, Md5 as HashMd5};
 use moka::future::Cache;
 use obsr_buildrecipe::expand::{IntrepoOptions, MemRepo};
-use obsr_buildrecipe::prjconf::{BuildConfig, combine_configs, read_config};
+use obsr_buildrecipe::prjconf::{BuildConfig, merged_config, read_config};
 use obsr_buildrecipe::recipe::{
     PackageIncludes, RecipeContext, RecipeError, RecipeInfo, RecipeParser, RecipeType,
 };
@@ -1153,9 +1153,9 @@ impl ProjectSnapshot {
             .project;
         let layers = path.iter().rev().filter_map(|repo| {
             let config = self.configs.get(&repo.project_id)?.as_deref()?;
-            Some((&repo.project, &repo.repository, config))
+            Some((repo.project.as_str(), repo.repository.as_str(), config))
         });
-        let text = merged_config(target.project(), layers)
+        let text = merged_config(target.project().as_str(), layers)
             .ok_or_else(|| SetupError::MissingConfig(last_project.clone()))?;
         let config = read_config(target.arch().as_str().as_bytes(), text.as_bytes());
         if let Some(error) = &config.parse_error {
@@ -1199,59 +1199,6 @@ fn to_prpa(target: &SchedulingTarget) -> Prpa {
         target.repository.clone(),
         target.target.arch.clone(),
     )
-}
-
-fn merged_config<'a>(
-    target: &ProjectName,
-    layers: impl Iterator<Item = (&'a ProjectName, &'a RepoName, &'a str)>,
-) -> Option<String> {
-    let layers: Vec<String> = layers
-        .map(|(project, repository, contents)| {
-            let same = project == target;
-            let ancestor = target
-                .as_str()
-                .strip_prefix(project.as_str())
-                .is_some_and(|tail| tail.starts_with(':'));
-            // Keep a leading reset before the synthesized macros so combine_configs
-            // treats it as the first non-comment in this layer.
-            let (reset, contents) = split_reset(contents).unwrap_or(("", contents));
-            format!(
-                "{reset}\n### from {project}\n%define _repository {repository}\n\
-                 %define _is_this_project {}\n%define _is_in_project {}\n\
-                 #!!line {project}:{}\n{contents}",
-                u8::from(same),
-                u8::from(same || ancestor),
-                reset.lines().count(),
-            )
-        })
-        .collect();
-    if layers.is_empty() {
-        return None;
-    }
-    let slices: Vec<_> = layers.iter().map(|layer| layer.as_bytes()).collect();
-    let combined = combine_configs(&slices);
-    let mut text =
-        format!("%define _project {target}\n%define _obs_feature_exclude_cpu_constraints 1\n");
-    write!(text, "{combined}").expect("formatting into a String is infallible");
-    Some(text)
-}
-
-fn split_reset(contents: &str) -> Option<(&str, &str)> {
-    let mut offset = 0;
-    for line in contents.split_inclusive('\n') {
-        if line
-            .as_bytes()
-            .get(..b"FromScratch:".len())
-            .is_some_and(|directive| directive.eq_ignore_ascii_case(b"FromScratch:"))
-        {
-            return Some(contents.split_at(offset + line.len()));
-        }
-        if !line.trim().is_empty() && !line.trim_start().starts_with('#') {
-            return None;
-        }
-        offset += line.len();
-    }
-    None
 }
 
 fn apply_revision_modes(
@@ -1433,33 +1380,6 @@ mod tests {
                 Some(entry.name())
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn config_reset_discards_ancestor_directives_and_keeps_repo_conditionals() -> Result<()> {
-        let base = "Distro".parse()?;
-        let target = "Distro:Staging".parse()?;
-        let old_repo = "base".parse()?;
-        let new_repo = "staging".parse()?;
-        let text = merged_config(
-            &target,
-            [
-                (&base, &old_repo, "Type: spec\nPreinstall: obsolete\n"),
-                (
-                    &target,
-                    &new_repo,
-                    "# reset the base\nFromScratch:\nType: spec\n\
-                    %if \"%{_repository}\" == \"staging\" && %{_is_this_project}\n\
-                    Preinstall: root\n%endif\n",
-                ),
-            ]
-            .into_iter(),
-        )
-        .context("at least one config layer")?;
-        let config = read_config(b"x86_64", text.as_bytes());
-        assert_eq!(config.parse_error, None);
-        assert_eq!(config.preinstall, [BString::from("root")]);
         Ok(())
     }
 

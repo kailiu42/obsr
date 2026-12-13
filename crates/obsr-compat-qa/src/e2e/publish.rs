@@ -59,18 +59,17 @@ fn source_md5(xml: &str) -> Result<String> {
         .context("source directory has no srcmd5")
 }
 
-fn latest_build_matches(xml: &str, md5: &str) -> Result<bool> {
+fn latest_job_matches(xml: &str, md5: &str, status: &str) -> Result<bool> {
     let doc = Document::parse(xml)?;
     ensure!(
-        doc.root_element().has_tag_name("buildhistory"),
-        "invalid build history"
+        doc.root_element().has_tag_name("jobhistlist"),
+        "invalid job history"
     );
     Ok(doc
         .root_element()
         .children()
-        .rfind(|n| n.has_tag_name("entry"))
-        .and_then(|n| n.attribute("srcmd5"))
-        == Some(md5))
+        .rfind(|n| n.has_tag_name("jobhist") && n.attribute("package") == Some(PACKAGE))
+        .is_some_and(|n| n.attribute("srcmd5") == Some(md5) && n.attribute("code") == Some(status)))
 }
 
 fn rpm_name(xml: &str) -> Result<String> {
@@ -145,20 +144,20 @@ impl Run {
             loop {
                 self.refresh().await?;
                 let xml = self.get(RESULT).await?;
-                match package_status(&xml)?.as_deref() {
-                    Some("succeeded") => {
-                        let history = self.get(&format!("{BUILD}/_history")).await?;
-                        if latest_build_matches(&history, &md5)? {
+                if let Some(status @ ("failed" | "succeeded")) = package_status(&xml)?.as_deref() {
+                    // Package history omits failed builds. Job history binds
+                    // both outcomes to the source revision that actually ran.
+                    let history = self
+                        .get(&format!(
+                            "/build/{PROJECT}/standard/x86_64/_jobhistory?package={PACKAGE}"
+                        ))
+                        .await?;
+                    if latest_job_matches(&history, &md5, status)? {
+                        if status == "succeeded" {
                             return Ok(());
                         }
+                        bail!("build failed: {status}");
                     }
-                    Some(status @ ("failed" | "unresolvable" | "broken")) => {
-                        let history = self.get(&format!("{BUILD}/_history")).await?;
-                        if latest_build_matches(&history, &md5)? {
-                            bail!("build failed: {status}");
-                        }
-                    }
-                    _ => {}
                 }
                 tokio::time::sleep(self.poll).await;
             }
@@ -236,7 +235,14 @@ impl Run {
             _ => bail!("unknown image"),
         };
         let mut command = Command::new(&self.engine);
-        command.args(["run", "--rm", "--network", "host"]);
+        command.args([
+            "run",
+            "--rm",
+            "--network",
+            "host",
+            "--add-host",
+            "download.obsr.localhost:127.0.0.1",
+        ]);
         let script_path = self.root.join("e2e/container").join(script);
         mount(&mut command, &script_path, "/verify.sh")?;
         for name in [
@@ -290,9 +296,10 @@ mod tests {
 
     #[test]
     fn latest_history_must_match_current_source() {
-        let history = r#"<buildhistory><entry srcmd5="old"/><entry srcmd5="new"/></buildhistory>"#;
-        assert!(latest_build_matches(history, "new").expect("valid history"));
-        assert!(!latest_build_matches(history, "old").expect("valid history"));
+        let history = r#"<jobhistlist><jobhist package="obsr-e2e-hello" srcmd5="old" code="succeeded"/><jobhist package="obsr-e2e-hello" srcmd5="new" code="failed"/></jobhistlist>"#;
+        assert!(latest_job_matches(history, "new", "failed").expect("valid history"));
+        assert!(!latest_job_matches(history, "old", "succeeded").expect("valid history"));
+        assert!(!latest_job_matches(history, "new", "succeeded").expect("valid history"));
         assert_eq!(
             source_md5(r#"<directory srcmd5="new"/>"#).expect("valid source"),
             "new"

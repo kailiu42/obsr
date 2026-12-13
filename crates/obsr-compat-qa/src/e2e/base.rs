@@ -58,7 +58,16 @@ fn read_lock(root: &Path) -> Result<Vec<Package>> {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "invalid sha256 for {path}"
         );
-        ensure!(names.insert(file.to_owned()), "duplicate package {file}");
+        // Only one version per package can be selected for the build root.
+        let name = nevra
+            .strip_suffix(&format!(".{arch}"))
+            .and_then(|value| value.rsplit_once('-'))
+            .and_then(|(value, release)| (!release.is_empty()).then_some(value))
+            .and_then(|value| value.rsplit_once('-'))
+            .filter(|(name, version)| !name.is_empty() && !version.is_empty())
+            .map(|(name, _)| name)
+            .with_context(|| format!("invalid NEVRA: {nevra}"))?;
+        ensure!(names.insert(name), "duplicate package {name}");
         packages.push(Package {
             path: path.into(),
             sha256: sha256.into(),
@@ -95,45 +104,32 @@ impl Run {
         let mirrors = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
             .build()?;
+        let repository =
+            std::env::var("OBSR_E2E_BASE_REPOSITORY").unwrap_or_else(|_| REPOSITORY.to_owned());
         for package in &packages {
             let cached = self.cache.join(package.filename());
-            if !cached.exists() {
-                let url = format!("{REPOSITORY}{}", package.path);
-                let response = mirrors
-                    .get(&url)
-                    .send()
-                    .await
-                    .context("downloading base RPM")?;
-                if response.status() == StatusCode::NOT_FOUND {
-                    bail!(
-                        "base environment baseline expired ({url}); run e2e/scripts/refresh-base-lock.sh"
-                    );
+            if cached.exists() {
+                if self.verify_base_rpm(package, &cached, &rpmdb).await.is_ok() {
+                    continue;
                 }
-                let bytes = response.error_for_status()?.bytes().await?;
-                let tmp = tempfile::NamedTempFile::new_in(&self.cache)?;
-                fs::write(tmp.path(), bytes)?;
-                tmp.persist(&cached)?;
+                fs::remove_file(&cached)?;
             }
-            let digest = self.exec(Command::new("sha256sum").arg(&cached)).await?;
-            ensure!(
-                digest.split_whitespace().next() == Some(package.sha256.as_str()),
-                "sha256 mismatch for {}",
-                package.filename()
-            );
-            let signature = self
-                .exec(
-                    Command::new("rpmkeys")
-                        .arg("--dbpath")
-                        .arg(&rpmdb)
-                        .arg("--checksig")
-                        .arg(&cached),
-                )
-                .await?;
-            ensure!(
-                signature.to_ascii_lowercase().contains("signature"),
-                "RPM is not signed: {}",
-                package.filename()
-            );
+            let url = format!("{repository}{}", package.path);
+            let response = mirrors
+                .get(&url)
+                .send()
+                .await
+                .context("downloading base RPM")?;
+            if response.status() == StatusCode::NOT_FOUND {
+                bail!(
+                    "base environment baseline expired ({url}); run e2e/scripts/refresh-base-lock.sh"
+                );
+            }
+            let bytes = response.error_for_status()?.bytes().await?;
+            let tmp = tempfile::NamedTempFile::new_in(&self.cache)?;
+            fs::write(tmp.path(), bytes)?;
+            self.verify_base_rpm(package, tmp.path(), &rpmdb).await?;
+            tmp.persist(&cached)?;
         }
         let names = self.private.join("base-files");
         fs::write(
@@ -156,9 +152,10 @@ impl Run {
                 .current_dir(&self.cache),
         )
         .await?;
-        self.refresh().await?;
+        // A cold cache can take longer than the initial login's lifetime.
+        self.login_admin().await?;
         let response = self
-            .request(Method::PUT, &format!("{BUILD_PATH}/base.cpio"))
+            .admin_request(Method::PUT, &format!("{BUILD_PATH}/base.cpio"))
             .body(fs::read(&archive)?)
             .send()
             .await?;
@@ -169,8 +166,7 @@ impl Run {
                 | StatusCode::NOT_IMPLEMENTED
         ) {
             for package in &packages {
-                self.refresh().await?;
-                self.request(Method::PUT, &format!("{BUILD_PATH}/{}", package.filename()))
+                self.admin_request(Method::PUT, &format!("{BUILD_PATH}/{}", package.filename()))
                     .body(fs::read(self.cache.join(package.filename()))?)
                     .send()
                     .await?
@@ -179,6 +175,30 @@ impl Run {
         } else {
             response.error_for_status()?;
         }
+        Ok(())
+    }
+
+    async fn verify_base_rpm(&self, package: &Package, path: &Path, rpmdb: &Path) -> Result<()> {
+        let digest = self.exec(Command::new("sha256sum").arg(path)).await?;
+        ensure!(
+            digest.split_whitespace().next() == Some(package.sha256.as_str()),
+            "sha256 mismatch for {}",
+            package.filename()
+        );
+        let signature = self
+            .exec(
+                Command::new("rpmkeys")
+                    .arg("--dbpath")
+                    .arg(rpmdb)
+                    .arg("--checksig")
+                    .arg(path),
+            )
+            .await?;
+        ensure!(
+            signature.to_ascii_lowercase().contains("signature"),
+            "RPM is not signed: {}",
+            package.filename()
+        );
         Ok(())
     }
 
@@ -226,6 +246,7 @@ mod tests {
         let valid = format!("pkg-1-1.x86_64\tx86_64/pkg-1-1.x86_64.rpm\t{hash}\n");
         for invalid in [
             format!("{valid}{valid}"),
+            format!("{valid}pkg-2-1.noarch\tnoarch/pkg-2-1.noarch.rpm\t{hash}\n"),
             format!("pkg-1-1.aarch64\taarch64/pkg-1-1.aarch64.rpm\t{hash}\n"),
             "pkg-1-1.x86_64\tx86_64/pkg-1-1.x86_64.rpm\tbad\n".to_owned(),
         ] {

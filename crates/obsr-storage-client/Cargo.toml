@@ -45,6 +45,7 @@ futures-util.workspace = true
 md-5.workspace = true
 obsr-model.workspace = true
 obsr-proto.workspace = true
+percent-encoding.workspace = true
 pgp = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }

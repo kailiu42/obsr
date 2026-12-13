@@ -10,6 +10,7 @@ use obsr_model::types::{
     Sha256, SrcMd5, VRev,
 };
 use obsr_proto::dataplane::MAX_RESULT_NAME_BYTES;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
@@ -28,6 +29,114 @@ pub(crate) const MAX_COMMIT_RESPONSE_BYTES: usize = br#"{"status":"mismatch","mi
 
 /// Current `:full` index generation on a solver cache response.
 pub const OBSR_FULL_GENERATION: &str = "obsr-full-generation";
+
+/// Percent-encoded filename selected by a `_repository` read.
+pub const OBSR_BINARY_NAME: &str = "obsr-binary-name";
+
+const ENCODE_NAME: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// Encode all but RFC 3986 unreserved bytes, including literal percent signs.
+#[must_use]
+pub fn encode_binary_name(name: &FileName) -> String {
+    utf8_percent_encode(name.as_str(), ENCODE_NAME).to_string()
+}
+
+/// Decode a resolved name, rejecting malformed escapes, UTF-8 or filenames.
+#[must_use]
+pub fn decode_binary_name(value: &str) -> Option<FileName> {
+    for escape in value.split('%').skip(1) {
+        if !escape
+            .as_bytes()
+            .get(..2)?
+            .iter()
+            .all(u8::is_ascii_hexdigit)
+        {
+            return None;
+        }
+    }
+    let name = percent_decode_str(value).decode_utf8().ok()?;
+    FileName::try_from(name.into_owned()).ok()
+}
+
+/// Ordered, repeatable selectors for a newc archive. Repository binaries are
+/// package names; package result binaries are exact filenames. Non-modular
+/// packages remain visible for every module selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpioQuery {
+    /// Empty selects all members.
+    pub binaries: Vec<String>,
+    /// Repository-only module selectors.
+    pub modules: Vec<String>,
+}
+
+impl CpioQuery {
+    /// Parse the raw query without collapsing repeated parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns the storage error code for an unsupported view or invalid selector.
+    pub fn parse(raw: &str) -> Result<Self, &'static str> {
+        let mut binaries = Vec::new();
+        let mut modules = Vec::new();
+        let mut cpio = false;
+        let mut invalid = false;
+        for (key, value) in url::form_urlencoded::parse(raw.as_bytes()) {
+            let selectors = match key.as_ref() {
+                "view" if !cpio && value == "cpio" => {
+                    cpio = true;
+                    continue;
+                }
+                "view" => return Err("unsupported_view"),
+                "binary" => &mut binaries,
+                "module" => &mut modules,
+                _ => {
+                    invalid = true;
+                    continue;
+                }
+            };
+            match FileName::try_from(value.into_owned()) {
+                Ok(name) => selectors.push(String::from(name)),
+                Err(_) => invalid = true,
+            }
+        }
+        if !cpio {
+            return Err("unsupported_view");
+        }
+        if invalid {
+            return Err("invalid_query");
+        }
+        // Form decoding replaces invalid UTF-8. Disambiguate that from a
+        // genuine U+FFFD before using the selectors for exact lookups.
+        if binaries
+            .iter()
+            .chain(&modules)
+            .any(|s| s.contains('\u{fffd}'))
+            && percent_decode_str(raw).decode_utf8().is_err()
+        {
+            return Err("invalid_query");
+        }
+        Ok(Self { binaries, modules })
+    }
+
+    pub(crate) fn append_to<'a>(
+        url: &mut Url,
+        binaries: impl Iterator<Item = &'a str>,
+        modules: &[String],
+    ) {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("view", "cpio");
+        for binary in binaries {
+            query.append_pair("binary", binary);
+        }
+        for module in modules {
+            query.append_pair("module", module);
+        }
+    }
+}
 
 /// A direct child of a directory in the current published snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

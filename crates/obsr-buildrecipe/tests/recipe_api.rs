@@ -222,6 +222,17 @@ fn expansion_limit_errors_retain_consumed_bytes_and_peak_depth() {
     );
 
     let usage = resource_limit_usage(
+        "APKBUILD replayed condition capture work",
+        apk::parse_measured,
+        &config,
+        include_bytes!("../oracle/limits/recipe/apk-capture-work/APKBUILD"),
+    );
+    assert!(
+        (EXPANSION_LIMIT - (1 << 20)..=EXPANSION_LIMIT).contains(&usage.expansion_bytes),
+        "{usage:?}"
+    );
+
+    let usage = resource_limit_usage(
         "APKBUILD expansion depth",
         apk::parse_measured,
         &config,

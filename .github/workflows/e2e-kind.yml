@@ -42,6 +42,11 @@ jobs:
           key: e2e-rpms-${{ runner.os }}-${{ hashFiles('crates/obsr-compat-qa/e2e/fixtures/base/rpms.lock') }}
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # target/compat/e2e contains a venv, private state and a separate RPM cache.
+          # Restoring a pruned target can leave Python packages without bin scripts.
+          prefix-key: e2e-registry-v1
+          cache-targets: false
       - name: Install cluster tools and upstream osc
         run: |
           bash "$COMPAT_ROOT/e2e/env.sh" tools
@@ -66,6 +71,12 @@ jobs:
           target: api
           arch: amd64
           version: e2e
+      - name: Build publisher image
+        uses: ./.github/actions/build-image
+        with:
+          target: publisher
+          arch: amd64
+          version: e2e
       - name: Build worker image
         uses: ./.github/actions/build-image
         with:
@@ -87,6 +98,7 @@ jobs:
           target/debug/obsr-compat-qa \
             --root "$GITHUB_WORKSPACE/$COMPAT_ROOT" --report-dir "$GITHUB_WORKSPACE/target/compat/e2e/report" \
             e2e run --api https://api.obsr.localhost:8443 \
+            --download-url https://download.obsr.localhost:8443/repositories \
             --token-url https://id.obsr.localhost:8443/realms/obsr/protocol/openid-connect/token \
             --secret-file "$GITHUB_WORKSPACE/target/compat/e2e/private/client-secret" \
             --ca "$GITHUB_WORKSPACE/deploy/kind/.state/ca.crt" \

@@ -23,17 +23,9 @@ use crate::{
 };
 
 static WORD_SEPARATOR: LazyLock<Regex> = LazyLock::new(|| regex(r"[ \t\n]+"));
-static ARITHMETIC: LazyLock<Regex> = LazyLock::new(|| regex(r"\A\((.*)\)\z"));
 static PRINTF_FORMAT: LazyLock<Regex> = LazyLock::new(|| regex(r"\A%([0-9]*)d(\n?)\z"));
-static SUBSTRING_LENGTH: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([^/#%]+):(\d+):(\d+)\n?\z"));
-static SUBSTRING: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([^/#%]+):(\d+)\n?\z"));
 static REPLACE_ALL: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([^/#%]+)//(.*)/(.*)\n?\z"));
 static REPLACE_FIRST: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([^/#%]+)/(.*)/(.*)\n?\z"));
-static SUFFIX_LONG: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([^/#%]+)%%(.*)\n?\z"));
-static SUFFIX_SHORT: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([^/#%]+)%(.*)\n?\z"));
-static PREFIX_LONG: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([^/#%]+)##(.*)\n?\z"));
-static PREFIX_SHORT: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([^/#%]+)#(.*)\n?\z"));
-static DEFAULT: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([^:]+):-(.*)\n?\z"));
 
 /// Largest `printf` field width evaluated; Perl would allocate the padding.
 const MAX_PRINTF_WIDTH: usize = 1 << 20;
@@ -50,6 +42,112 @@ fn read_var<'a>(
 
 fn group<'h>(captures: &Captures<'h>, index: usize) -> &'h [u8] {
     captures.get(index).map_or(&b""[..], |m| m.as_bytes())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ParamOp<'a> {
+    SubstrLen {
+        offset: &'a [u8],
+        length: &'a [u8],
+    },
+    Substr {
+        offset: &'a [u8],
+    },
+    Replace {
+        all: bool,
+        pattern: &'a [u8],
+        replacement: &'a [u8],
+    },
+    Suffix {
+        long: bool,
+        pattern: &'a [u8],
+    },
+    Prefix {
+        long: bool,
+        pattern: &'a [u8],
+    },
+    Default {
+        fallback: &'a [u8],
+    },
+}
+
+impl<'a> ParamOp<'a> {
+    fn parse(body: &'a [u8]) -> Option<(&'a [u8], Self)> {
+        // Perl's `$` also matches before a final newline.
+        let body = body.strip_suffix(b"\n").unwrap_or(body);
+        let delimiter = body.find_byteset(b"/#%");
+        if delimiter.is_none()
+            && let Some((name, last)) = split_decimal(body)
+        {
+            // The greedy name leaves the last one or two decimal fields.
+            return Some(if let Some((name, offset)) = split_decimal(name) {
+                (
+                    name,
+                    Self::SubstrLen {
+                        offset,
+                        length: last,
+                    },
+                )
+            } else {
+                (name, Self::Substr { offset: last })
+            });
+        }
+
+        if let Some(index) = delimiter.filter(|&index| index != 0) {
+            let name = &body[..index];
+            let marker = body[index];
+            let rest = &body[index + 1..];
+            // Unlike the name, captures matched by `.*` cannot contain LF.
+            if rest.find_byte(b'\n').is_none() {
+                if marker == b'/' {
+                    if let Some(slash) = rest.rfind_byte(b'/') {
+                        // `//` takes precedence only when another slash follows.
+                        let all = slash > 0 && rest.starts_with(b"/");
+                        return Some((
+                            name,
+                            Self::Replace {
+                                all,
+                                pattern: &rest[usize::from(all)..slash],
+                                replacement: &rest[slash + 1..],
+                            },
+                        ));
+                    }
+                } else {
+                    let long = rest.first() == Some(&marker);
+                    let pattern = &rest[usize::from(long)..];
+                    let op = if marker == b'%' {
+                        Self::Suffix { long, pattern }
+                    } else {
+                        Self::Prefix { long, pattern }
+                    };
+                    return Some((name, op));
+                }
+            }
+        }
+
+        // The default operator alone allows `/#%` in its name and uses the
+        // first colon, not the last.
+        let colon = body.find_byte(b':').filter(|&colon| colon != 0)?;
+        let fallback = body[colon + 1..].strip_prefix(b"-")?;
+        fallback
+            .find_byte(b'\n')
+            .is_none()
+            .then_some((&body[..colon], Self::Default { fallback }))
+    }
+}
+
+fn split_decimal(input: &[u8]) -> Option<(&[u8], &[u8])> {
+    let colon = input.rfind_byte(b':').filter(|&colon| colon != 0)?;
+    let digits = &input[colon + 1..];
+    (!digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
+        .then_some((&input[..colon], digits))
+}
+
+fn arithmetic_body(body: &[u8]) -> Option<&[u8]> {
+    let [b'(', inner @ .., b')'] = body else {
+        return None;
+    };
+    inner.find_byte(b'\n').is_none().then_some(inner)
 }
 
 /// The variable form at a `$`, as matched by upstream's expansion regex.
@@ -221,45 +319,47 @@ impl Shell {
             return Ok(value.to_vec());
         }
         if body.contains(&b'$') {
+            // The expansion already charges for its input and interpolated
+            // output, covering a linear scan of the resulting body.
             body = self.expandvars(&body)?;
+        } else {
+            self.budget.charge(body.len())?;
         }
-        let var =
-            |budget: &mut Budget, c: &Captures<'_>| read_var(budget, self.vars.get(group(c, 1)));
-        if let Some(c) = SUBSTRING_LENGTH.captures(&body) {
-            let Some(value) = var(&mut self.budget, &c)? else {
-                return Ok(Vec::new());
-            };
-            return Ok(substr(value, group(&c, 2), Some(group(&c, 3))));
-        }
-        if let Some(c) = SUBSTRING.captures(&body) {
-            let Some(value) = var(&mut self.budget, &c)? else {
-                return Ok(Vec::new());
-            };
-            return Ok(substr(value, group(&c, 2), None));
-        }
-        for (pattern, all) in [(&*REPLACE_ALL, true), (&*REPLACE_FIRST, false)] {
-            if let Some(c) = pattern.captures(&body) {
-                let Some(value) = var(&mut self.budget, &c)? else {
-                    return Ok(Vec::new());
-                };
-                let replacement = group(&c, 3);
-                if group(&c, 2).is_empty() {
+        let Some((name, op)) = ParamOp::parse(&body) else {
+            return Ok(Vec::new());
+        };
+        let value = read_var(&mut self.budget, self.vars.get(name))?;
+        match (op, value) {
+            (ParamOp::Default { fallback }, value) => {
+                Ok(value.filter(|v| !v.is_empty()).unwrap_or(fallback).to_vec())
+            }
+            (_, None) => Ok(Vec::new()),
+            (ParamOp::SubstrLen { offset, length }, Some(value)) => {
+                Ok(substr(value, offset, Some(length)))
+            }
+            (ParamOp::Substr { offset }, Some(value)) => Ok(substr(value, offset, None)),
+            (
+                ParamOp::Replace {
+                    all,
+                    pattern,
+                    replacement,
+                },
+                Some(value),
+            ) => {
+                if pattern.is_empty() {
                     // Perl reuses the last successful pattern for an empty one:
                     // here the anchored operator pattern that just matched.
-                    return Ok(match pattern.find(value) {
-                        Some(_) => {
-                            let mut out = replacement.to_vec();
-                            if value.ends_with(b"\n") {
-                                out.push(b'\n');
-                            }
-                            out
-                        }
-                        None => value.to_vec(),
-                    });
+                    let operator_pattern = if all { &*REPLACE_ALL } else { &*REPLACE_FIRST };
+                    if !operator_pattern.is_match(value) {
+                        return Ok(value.to_vec());
+                    }
+                    let newline: &[u8] = if value.ends_with(b"\n") { b"\n" } else { b"" };
+                    self.budget.charge(replacement.len() + newline.len())?;
+                    return Ok([replacement, newline].concat());
                 }
-                let re =
-                    self.globs
-                        .get(&mut self.budget, group(&c, 2), false, "", "", value.len())?;
+                let re = self
+                    .globs
+                    .get(&mut self.budget, pattern, false, "", "", value.len())?;
                 let mut out = Vec::new();
                 let mut start = 0;
                 for m in re.find_iter(value) {
@@ -274,82 +374,51 @@ impl Shell {
                 }
                 self.budget.charge(value.len() - start)?;
                 out.extend_from_slice(&value[start..]);
-                return Ok(out);
+                Ok(out)
             }
-        }
-        if let Some(c) = SUFFIX_LONG.captures(&body) {
-            let Some(value) = var(&mut self.budget, &c)? else {
-                return Ok(Vec::new());
-            };
-            // `s/$re$//`, where `$` may also match before a final newline.
-            let re = self.globs.get(
-                &mut self.budget,
-                group(&c, 2),
-                false,
-                "",
-                r"(\n?)\z",
-                value.len(),
-            )?;
-            return Ok(match re.captures(value) {
-                Some(m) => {
-                    let whole = m.get(0).expect("group 0 always participates");
-                    let end = whole.end() - group(&m, 1).len();
-                    [&value[..whole.start()], &value[end..]].concat()
-                }
-                None => value.to_vec(),
-            });
-        }
-        if let Some(c) = SUFFIX_SHORT.captures(&body) {
-            let Some(value) = var(&mut self.budget, &c)? else {
-                return Ok(Vec::new());
-            };
-            // `s/(.*)$re$/$1/` with a lazy glob.
-            let re = self.globs.get(
-                &mut self.budget,
-                group(&c, 2),
-                true,
-                "(.*)",
-                r"(\n?)\z",
-                value.len(),
-            )?;
-            return Ok(match re.captures(value) {
-                Some(m) => {
-                    let whole = m.get(0).expect("group 0 always participates");
-                    let keep = m.get(1).map_or(whole.start(), |g| g.end());
-                    let end = whole.end() - group(&m, 2).len();
-                    [&value[..keep], &value[end..]].concat()
-                }
-                None => value.to_vec(),
-            });
-        }
-        for (pattern, lazy) in [(&*PREFIX_LONG, false), (&*PREFIX_SHORT, true)] {
-            if let Some(c) = pattern.captures(&body) {
-                let Some(value) = var(&mut self.budget, &c)? else {
-                    return Ok(Vec::new());
-                };
+            (ParamOp::Suffix { long, pattern }, Some(value)) => {
+                // `s/$re$//` for long matches, `s/(.*)$re$/$1/` with a lazy
+                // glob for short ones. In both cases keep any final newline.
+                let prefix = if long { "" } else { "(.*)" };
+                let re = self.globs.get(
+                    &mut self.budget,
+                    pattern,
+                    !long,
+                    prefix,
+                    r"(\n?)\z",
+                    value.len(),
+                )?;
+                Ok(match re.captures(value) {
+                    Some(m) => {
+                        let whole = m.get(0).expect("group 0 always participates");
+                        let (keep, newline_group) = if long {
+                            (whole.start(), 1)
+                        } else {
+                            (m.get(1).map_or(whole.start(), |g| g.end()), 2)
+                        };
+                        let end = whole.end() - group(&m, newline_group).len();
+                        [&value[..keep], &value[end..]].concat()
+                    }
+                    None => value.to_vec(),
+                })
+            }
+            (ParamOp::Prefix { long, pattern }, Some(value)) => {
                 let re =
                     self.globs
-                        .get(&mut self.budget, group(&c, 2), lazy, r"\A", "", value.len())?;
-                return Ok(match re.find(value) {
+                        .get(&mut self.budget, pattern, !long, r"\A", "", value.len())?;
+                Ok(match re.find(value) {
                     Some(m) => value[m.end()..].to_vec(),
                     None => value.to_vec(),
-                });
+                })
             }
         }
-        if let Some(c) = DEFAULT.captures(&body) {
-            return Ok(match var(&mut self.budget, &c)? {
-                Some(value) if !value.is_empty() => value.to_vec(),
-                _ => group(&c, 2).to_vec(),
-            });
-        }
-        Ok(Vec::new())
     }
 
     /// Upstream `expandvars_sh`: `$((..))` arithmetic and `$(printf %Nd ..)`.
     fn expandvars_sh(&mut self, body: &[u8]) -> Result<Vec<u8>, RecipeError> {
         let body = body.replace("%25", "%");
-        if let Some(c) = ARITHMETIC.captures(&body) {
-            return Ok(self.arithmetic(group(&c, 1))?.to_string().into_bytes());
+        if let Some(inner) = arithmetic_body(&body) {
+            return Ok(self.arithmetic(inner)?.to_string().into_bytes());
         }
         let words = self.unquotesplit(&body)?;
         if words.first().is_some_and(|word| word == "printf")
@@ -550,6 +619,74 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    fn old_param_op(body: &[u8]) -> Option<(&[u8], ParamOp<'_>)> {
+        static OLD_SUBSTRING_LENGTH: LazyLock<Regex> =
+            LazyLock::new(|| regex(r"\A([^/#%]+):(\d+):(\d+)\n?\z"));
+        static OLD_SUBSTRING: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([^/#%]+):(\d+)\n?\z"));
+        static OLD_SUFFIX_LONG: LazyLock<Regex> =
+            LazyLock::new(|| regex(r"\A([^/#%]+)%%(.*)\n?\z"));
+        static OLD_SUFFIX_SHORT: LazyLock<Regex> =
+            LazyLock::new(|| regex(r"\A([^/#%]+)%(.*)\n?\z"));
+        static OLD_PREFIX_LONG: LazyLock<Regex> =
+            LazyLock::new(|| regex(r"\A([^/#%]+)##(.*)\n?\z"));
+        static OLD_PREFIX_SHORT: LazyLock<Regex> =
+            LazyLock::new(|| regex(r"\A([^/#%]+)#(.*)\n?\z"));
+        static OLD_DEFAULT: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([^:]+):-(.*)\n?\z"));
+
+        if let Some(c) = OLD_SUBSTRING_LENGTH.captures(body) {
+            return Some((
+                group(&c, 1),
+                ParamOp::SubstrLen {
+                    offset: group(&c, 2),
+                    length: group(&c, 3),
+                },
+            ));
+        }
+        if let Some(c) = OLD_SUBSTRING.captures(body) {
+            return Some((
+                group(&c, 1),
+                ParamOp::Substr {
+                    offset: group(&c, 2),
+                },
+            ));
+        }
+        for (re, all) in [(&*REPLACE_ALL, true), (&*REPLACE_FIRST, false)] {
+            if let Some(c) = re.captures(body) {
+                return Some((
+                    group(&c, 1),
+                    ParamOp::Replace {
+                        all,
+                        pattern: group(&c, 2),
+                        replacement: group(&c, 3),
+                    },
+                ));
+            }
+        }
+        for (re, long, suffix) in [
+            (&*OLD_SUFFIX_LONG, true, true),
+            (&*OLD_SUFFIX_SHORT, false, true),
+            (&*OLD_PREFIX_LONG, true, false),
+            (&*OLD_PREFIX_SHORT, false, false),
+        ] {
+            if let Some(c) = re.captures(body) {
+                let pattern = group(&c, 2);
+                let op = if suffix {
+                    ParamOp::Suffix { long, pattern }
+                } else {
+                    ParamOp::Prefix { long, pattern }
+                };
+                return Some((group(&c, 1), op));
+            }
+        }
+        let c = OLD_DEFAULT.captures(body)?;
+        Some((
+            group(&c, 1),
+            ParamOp::Default {
+                fallback: group(&c, 2),
+            },
+        ))
+    }
+
     fn old_reference(input: &[u8]) -> Option<(Reference<'_>, usize)> {
         let rest = &input[1..];
         let name = rest
@@ -630,7 +767,62 @@ mod tests {
         ))
     }
 
+    const PARAM_NAMES: &[&[u8]] = &[b"a", b"", b"a:123", b"a\nb", b"/a", b":-a"];
+
     proptest! {
+        #[test]
+        fn param_op_matches_old_regex_dispatch(
+            input in prop::collection::vec(
+                prop_oneof![1 => any::<u8>(), 4 => prop::sample::select(b"/#%:-\n0123456789a")],
+                0..=64,
+            ),
+            name in prop::sample::select(PARAM_NAMES),
+            trailing_newline in any::<bool>(),
+        ) {
+            prop_assert_eq!(
+                ParamOp::parse(&input),
+                old_param_op(&input),
+                "body {:?}",
+                input,
+            );
+            let ending: &[u8] = if trailing_newline { b"\n" } else { b"" };
+            let arg = input.as_slice();
+            let bodies: &[[&[u8]; 5]] = &[
+                [name, b":1:2", b"", b"", ending],
+                [name, b":2", b"", b"", ending],
+                [name, b"//", arg, b"/", ending],
+                [name, b"//", arg, b"", ending],
+                [name, b"/", arg, b"/", ending],
+                [name, b"%%", arg, b"", ending],
+                [name, b"%", arg, b"", ending],
+                [name, b"##", arg, b"", ending],
+                [name, b"#", arg, b"", ending],
+                [name, b":-", arg, b"", ending],
+            ];
+            for parts in bodies {
+                let body = parts.concat();
+                prop_assert_eq!(ParamOp::parse(&body), old_param_op(&body), "body {:?}", body);
+            }
+        }
+
+        #[test]
+        fn arithmetic_body_matches_old_regex(
+            input in prop::collection::vec(
+                prop_oneof![1 => any::<u8>(), 4 => prop::sample::select(b"()\n\r+-0123456789a")],
+                0..=64,
+            ),
+        ) {
+            static OLD_ARITHMETIC: LazyLock<Regex> = LazyLock::new(|| regex(r"\A\((.*)\)\z"));
+
+            let inner = input.as_slice();
+            let enclosed = [&b"("[..], inner, b")"].concat();
+            let trailing_lf = [&b"("[..], inner, b")\n"].concat();
+            for body in [inner, &enclosed, &trailing_lf] {
+                let want = OLD_ARITHMETIC.captures(body).map(|c| group(&c, 1));
+                prop_assert_eq!(arithmetic_body(body), want, "body {:?}", body);
+            }
+        }
+
         #[test]
         fn sequential_references_match_old_scanner(
             input in prop::collection::vec(
@@ -719,6 +911,49 @@ mod tests {
         ];
         for (input, expected) in cases {
             assert_eq!(words(&mut sh, input).concat(), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn long_replacement_of_unset_variable_charges_linear_work() {
+        let replacement = "a".repeat(100_000);
+        let literal = format!("x//?/{replacement}");
+        let mut sh = shell(&[]);
+        assert_eq!(sh.expandvars_cplx(literal.as_bytes()), Ok(Vec::new()));
+        assert_eq!(sh.budget.bytes_used(), literal.len());
+
+        let expanded = b"x//?/$replacement";
+        let mut sh = shell(&[("replacement", &replacement)]);
+        assert_eq!(sh.expandvars_cplx(expanded), Ok(Vec::new()));
+        // The nested expansion charges its input, the variable read, and the
+        // interpolated value; dispatch needs no second charge for that output.
+        assert_eq!(
+            sh.budget.bytes_used(),
+            expanded.len() + 2 * replacement.len()
+        );
+    }
+
+    #[test]
+    fn empty_pattern_charges_output_when_the_operator_pattern_matches() {
+        let expected = b"replacement\n";
+        for (body, value) in [
+            ("var//replacement", "x//y\n"),
+            ("var///replacement", "x///y\n"),
+        ] {
+            let mut sh = shell(&[("var", value)]);
+            let total = body.len() + value.len() + expected.len();
+            sh.budget.bytes = total - 1;
+            assert_eq!(
+                sh.expandvars_cplx(body.as_bytes()),
+                Err(RecipeError::ResourceLimit),
+                "{body}",
+            );
+            sh.budget.bytes = total;
+            assert_eq!(
+                sh.expandvars_cplx(body.as_bytes()),
+                Ok(expected.to_vec()),
+                "{body}",
+            );
         }
     }
 

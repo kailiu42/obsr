@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck source-path=SCRIPTDIR
 set -Eeuo pipefail
 umask 077
 
@@ -16,11 +17,11 @@ fetch() {
     printf '%s  %s\n' "$hash" "$out" | sha256sum --check --status
 }
 
-tools() {
+tools() (
     local bin=$work/bin tmp
     mkdir -p "$bin"
     tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' RETURN
+    trap 'rm -rf "$tmp"' EXIT
     fetch https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 \
         aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d "$bin/kind"
     fetch https://dl.k8s.io/release/v1.36.0/bin/linux/amd64/kubectl \
@@ -36,11 +37,11 @@ tools() {
     local site
     site=$("$work/venv/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
     printf '%s\n' /usr/lib/python3/dist-packages >"$site/obsr-system-rpm.pth"
-}
+)
 
 images() {
     local target
-    for target in admin backend api worker; do
+    for target in admin backend api publisher worker; do
         "$engine" build -f "$repo/deploy/container/Containerfile" \
             --target "$target" -t "obsr-$target:smoke" "$repo"
     done
@@ -79,22 +80,56 @@ owned_cluster() {
     fi
 }
 
+admin_login() (
+    # Only the harness consumes this pipe. Never print the token to a terminal.
+    [[ -p /dev/stdout && -s $state/kubeconfig ]] && owned_cluster || exit 1
+    domain=$(<"$state/domain")
+    [[ $1 == "https://api.$domain:8443" ]] || exit 1
+    local scratch
+    scratch=$(mktemp -d "$work/private/login.XXXXXXXX")
+    trap 'rm -rf "$scratch"' EXIT
+    # shellcheck source=/dev/null
+    source "$state/credentials.env"
+    # shellcheck source=../scripts/kind-login.sh
+    source "$here/../scripts/kind-login.sh"
+    login admin "$OBSR_ADMIN_PASSWORD" "$state" "$domain" "$scratch"
+)
+
 deploy() {
     owned_cluster || { printf '%s\n' 'Not an e2e-owned cluster.' >&2; return 1; }
-    "$kind_script" load-image obsr-admin:smoke obsr-backend:smoke obsr-api:smoke obsr-worker:smoke
+    export KUBECONFIG=$state/kubeconfig
+    # kind's API server uses host networking. TokenReview reaches the node
+    # address after service DNAT, not a Pod selected by the chart policy.
+    local kube_ip
+    kube_ip=$(kubectl -n default get endpointslices -l kubernetes.io/service-name=kubernetes -o json |
+        jq -er '.items[] | select(.addressType=="IPv4") | .endpoints[0].addresses[0]')
+    kubectl -n obsr apply -f - <<EOF
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: e2e-signer-tokenreview
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: signer
+  policyTypes: [Egress]
+  egress:
+    - to: [{ipBlock: {cidr: $kube_ip/32}}]
+      ports: [{protocol: TCP, port: 6443}]
+EOF
+    "$kind_script" load-image obsr-admin:smoke obsr-backend:smoke obsr-api:smoke obsr-publisher:smoke obsr-worker:smoke
     "$kind_script" deploy -f "$repo/deploy/kind/values-storage.yaml" -f "$here/values-e2e.yaml" \
         --set-string global.image.registry= \
         --set-string migrations.image.tag=smoke --set-string api.image.tag=smoke \
         --set-string dispatcher.image.tag=smoke --set-string scheduler.image.tag=smoke \
+        --set-string signer.image.tag=smoke --set-string publisher.image.tag=smoke \
         --set-string srcstore.image.tag=smoke --set-string repostore.image.tag=smoke \
         --set-string "srcstore.shards[0].externalOrigin=https://storage.$domain:8443" \
         --set-string "repostore.shards[0].externalOrigin=https://storage.$domain:8443"
     "$kind_script" deploy-worker --set-string global.image.registry= --set-string worker.image.tag=smoke
-    local resource
-    export KUBECONFIG=$state/kubeconfig
-    for resource in deployment/obsr-api deployment/obsr-dispatcher statefulset/obsr-srcstore-main statefulset/obsr-repostore-main; do
-        kubectl -n obsr rollout status "$resource" --timeout=300s
-    done
+    kubectl -n obsr rollout status statefulset --timeout=300s
+    kubectl -n obsr rollout status deployment --timeout=300s
+    kubectl -n obsr-workers rollout status daemonset/obsr-worker --timeout=300s
 }
 
 collect() {
@@ -122,12 +157,13 @@ collect() {
 }
 
 case ${1:-} in
+    admin-login) admin_login "$2" ;;
     tools|images|up|deploy) "$1" ;;
     collect) shift; collect "$@" ;;
     down)
         if owned_cluster; then
             "$kind_script" down --purge
-            rm -f "$work/private/cluster-owner"
+            rm -f "$work/private/cluster-owner" "$work/private/client-secret"
         else
             printf '%s\n' 'No e2e-owned cluster to remove.' >&2
         fi

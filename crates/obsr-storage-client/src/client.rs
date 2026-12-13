@@ -403,7 +403,8 @@ impl StorageClient {
     ///
     /// Builds use canonical `:full` names and uploads use their original names
     /// (see `FullBinary::listed_name`). Older uploads and `.meta` or `.iso`
-    /// files are downloadable even when not listed.
+    /// files are downloadable even when not listed. A package name can also
+    /// resolve to the selected binary; see [`crate::v1::OBSR_BINARY_NAME`].
     ///
     /// # Errors
     ///
@@ -419,6 +420,47 @@ impl StorageClient {
             Method::GET,
             |base| routes::repository_binary_url(base, target, name),
             range,
+        )
+        .await
+    }
+
+    /// Streams selected repository binaries by package name, or all for `&[]`.
+    /// Missing entries are reported in the archive's `.errors` member.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the archive cannot be opened.
+    pub async fn get_repository_cpio(
+        &self,
+        target: &Prpa,
+        binaries: &[String],
+        modules: &[String],
+    ) -> Result<Response, ClientError> {
+        self.read_repo(
+            ReadTarget::Project(target.project(), ShardKind::Repository),
+            Method::GET,
+            |base| routes::repository_cpio_url(base, target, binaries, modules),
+            None,
+        )
+        .await
+    }
+
+    /// Streams a package's results, optionally restricted to exact filenames.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the archive cannot be opened.
+    pub async fn get_package_cpio(
+        &self,
+        target: &Prpa,
+        package: &MultibuildName,
+        binaries: &[FileName],
+    ) -> Result<Response, ClientError> {
+        self.read_repo(
+            ReadTarget::Project(target.project(), ShardKind::Repository),
+            Method::GET,
+            |base| routes::package_cpio_url(base, target, package, binaries),
+            None,
         )
         .await
     }

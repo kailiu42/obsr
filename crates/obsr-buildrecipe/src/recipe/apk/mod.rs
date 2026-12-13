@@ -23,7 +23,7 @@ use self::cond::do_test;
 use super::{
     RecipeError, RecipeInfo, RecipeUsage, RemoteAsset,
     ifs::IfStack,
-    text::{Budget, check_size, regex, split, truthy},
+    text::{Budget, captures_charged, check_size, regex, split, truthy},
 };
 use crate::{
     perl::{is_space, split_ws},
@@ -44,7 +44,7 @@ static FOR: LazyLock<Regex> =
     LazyLock::new(|| regex(r"\Afor ([a-zA-Z_][a-zA-Z0-9]*) in (.*);\s*do\s*\z"));
 static WHILE: LazyLock<Regex> = LazyLock::new(|| regex(r"\Awhile\s+\[\s(.+)\s+\]\s*;\s*do\s*\z"));
 static DONE: LazyLock<Regex> = LazyLock::new(|| regex(r"\A\s*done"));
-static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| regex(r#"\A([a-zA-Z0-9_]*)=(["']?)(.*?)\z"#));
+static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| regex(r#"\A([a-zA-Z0-9_]*)=(["']?)"#));
 static FUNCTION: LazyLock<Regex> = LazyLock::new(|| regex(r"\A[a-z]+\(\)"));
 static DIGEST: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([a-fA-F0-9]{16,})"));
 static RENAMED_SOURCE: LazyLock<Regex> = LazyLock::new(|| regex(r"\A([^/]+)::(.*)\z"));
@@ -255,6 +255,13 @@ fn group<'h>(captures: &Captures<'h>, index: usize) -> &'h [u8] {
     captures.get(index).map_or(&b""[..], |m| m.as_bytes())
 }
 
+/// Match only the prefix: the reader has already removed the line ending.
+fn assignment(line: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let captures = ASSIGNMENT.captures(line)?;
+    let rest = &line[captures.get(0)?.end()..];
+    Some((group(&captures, 1), group(&captures, 2), rest))
+}
+
 /// Parses the preamble variables of an `APKBUILD`.
 ///
 /// `subpacks`, when present, starts with the main package name; it is empty
@@ -393,7 +400,7 @@ fn parse_preamble(shell: &mut Shell, reader: &mut Reader<'_>) -> Result<RecipeIn
             .unwrap_or(line.len());
         line = &line[start..];
 
-        if preamble && let Some(captures) = CONDITION.captures(line) {
+        if preamble && let Some(captures) = captures_charged(&CONDITION, line, &mut shell.budget)? {
             if captures.get(1).is_some() && !ifs.elif()? {
                 continue;
             }
@@ -414,14 +421,14 @@ fn parse_preamble(shell: &mut Shell, reader: &mut Reader<'_>) -> Result<RecipeIn
                 continue;
             }
         }
-        if preamble && let Some(captures) = TEST_AND.captures(line) {
+        if preamble && let Some(captures) = captures_charged(&TEST_AND, line, &mut shell.budget)? {
             if !do_test(shell.unquotesplit(group(&captures, 1))?) {
                 continue;
             }
             line = group(&captures, 2);
         }
         if preamble && line.starts_with(b"case ") {
-            if let Some(captures) = CASE.captures(line) {
+            if let Some(captures) = captures_charged(&CASE, line, &mut shell.budget)? {
                 case = shell
                     .unquotesplit(group(&captures, 1))?
                     .into_iter()
@@ -463,23 +470,21 @@ fn parse_preamble(shell: &mut Shell, reader: &mut Reader<'_>) -> Result<RecipeIn
             }
         }
 
-        let Some(captures) = ASSIGNMENT.captures(line) else {
+        let Some((name, quote, rest)) = assignment(line) else {
             if FUNCTION.is_match(line) {
                 preamble = false;
             }
             continue;
         };
-        let name = group(&captures, 1);
         if !preamble && name != b"sha256sums" && name != b"sha512sums" {
             continue;
         }
-        let quote = group(&captures, 2);
         if quote.is_empty() {
-            let words = shell.unquotesplit(group(&captures, 3))?;
+            let words = shell.unquotesplit(rest)?;
             shell.set(name, words.into_iter().next());
             continue;
         }
-        let mut value = [quote, group(&captures, 3)].concat();
+        let mut value = [quote, rest].concat();
         // Upstream rewrites this construct to something its expander supports.
         let construct = b"${_pyname%${_pyname#?}}";
         if let Some(at) = value
@@ -597,4 +602,25 @@ fn assets(shell: &Shell) -> Vec<RemoteAsset> {
         });
     }
     assets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn assignment_matches_full_line_capture(
+            prefix in r#"[a-zA-Z0-9_!]{0,12}=?["']?"#,
+            tail in prop::collection::vec(any::<u8>(), 0..128),
+        ) {
+            static OLD: LazyLock<Regex> =
+                LazyLock::new(|| regex(r#"\A([a-zA-Z0-9_]*)=(["']?)(.*?)\z"#));
+            let mut line = prefix.into_bytes();
+            line.extend(tail.into_iter().take_while(|&b| b != b'\n'));
+            let expected = OLD.captures(&line).map(|c| (group(&c, 1), group(&c, 2), group(&c, 3)));
+            prop_assert_eq!(assignment(&line), expected);
+        }
+    }
 }

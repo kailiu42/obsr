@@ -6,7 +6,8 @@ use obsr_model::types::{FileName, MultibuildName, Producer, Prpa};
 use obsr_model::xml::ResultList;
 use obsr_model::xml::result::BuildRepoStatus;
 
-use crate::{Backend, BackendError, ByteRange, Download};
+use crate::download::response_body;
+use crate::{Backend, BackendError, ByteRange, Download, DownloadBody, RepositoryFile};
 
 mod overlay;
 mod status;
@@ -75,11 +76,9 @@ pub trait BuildResults: Send + Sync {
         range: Option<ByteRange>,
     ) -> impl Future<Output = Result<Download, BackendError>> + Send;
 
-    /// Opens a file by its OBS `_repository` filename.
+    /// Opens a repository file without returning its resolved name.
     ///
-    /// Builds use canonical `:full` names and uploads use their original names
-    /// (see [`FullBinary::listed_name`]). Older uploads and `.meta` or `.iso`
-    /// files are downloadable even when not listed.
+    /// See [`BuildResults::open_repository_file`] for name resolution.
     ///
     /// # Errors
     ///
@@ -90,6 +89,52 @@ pub trait BuildResults: Send + Sync {
         name: &FileName,
         range: Option<ByteRange>,
     ) -> impl Future<Output = Result<Download, BackendError>> + Send;
+
+    /// Opens a file by its OBS `_repository` filename or selected binary package name.
+    ///
+    /// Builds use canonical `:full` filenames and uploads use their original names
+    /// (see [`FullBinary::listed_name`]). If no filename matches, storage tries the
+    /// package name in `:full`. Older uploads and `.meta` or `.iso` files remain
+    /// downloadable even when not listed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file is absent, the range is unsatisfiable, or storage fails.
+    fn open_repository_file(
+        &self,
+        prpa: &Prpa,
+        name: &FileName,
+        range: Option<ByteRange>,
+    ) -> impl Future<Output = Result<RepositoryFile, BackendError>> + Send;
+
+    /// Streams a cpio archive of selected binaries in request order, including duplicates.
+    ///
+    /// An empty `binaries` list selects the entire `:full` view. Module filters
+    /// are accepted but do not narrow results until OBSR stores module metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the target is absent or storage cannot open the archive.
+    fn open_repository_cpio(
+        &self,
+        prpa: &Prpa,
+        binaries: &[String],
+        modules: &[String],
+    ) -> impl Future<Output = Result<DownloadBody, BackendError>> + Send;
+
+    /// Streams a cpio archive of a package or flavor's artifacts in filename order.
+    ///
+    /// An empty `binaries` list selects all artifacts except `_ccache.tar`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the target is absent or storage cannot open the archive.
+    fn open_package_cpio(
+        &self,
+        prpa: &Prpa,
+        package: &MultibuildName,
+        binaries: &[FileName],
+    ) -> impl Future<Output = Result<DownloadBody, BackendError>> + Send;
 }
 
 impl BuildResults for Backend {
@@ -145,11 +190,46 @@ impl BuildResults for Backend {
         name: &FileName,
         range: Option<ByteRange>,
     ) -> Result<Download, BackendError> {
+        Ok(self.open_repository_file(prpa, name, range).await?.download)
+    }
+
+    async fn open_repository_file(
+        &self,
+        prpa: &Prpa,
+        name: &FileName,
+        range: Option<ByteRange>,
+    ) -> Result<RepositoryFile, BackendError> {
         let response = self
             .storage
             .get_repository_binary(prpa, name, range.map(ByteRange::into_storage))
             .await
             .map_err(BackendError::storage)?;
-        Download::from_response(response)
+        RepositoryFile::from_response(response, name)
+    }
+
+    async fn open_repository_cpio(
+        &self,
+        prpa: &Prpa,
+        binaries: &[String],
+        modules: &[String],
+    ) -> Result<DownloadBody, BackendError> {
+        self.storage
+            .get_repository_cpio(prpa, binaries, modules)
+            .await
+            .map(response_body)
+            .map_err(BackendError::storage)
+    }
+
+    async fn open_package_cpio(
+        &self,
+        prpa: &Prpa,
+        package: &MultibuildName,
+        binaries: &[FileName],
+    ) -> Result<DownloadBody, BackendError> {
+        self.storage
+            .get_package_cpio(prpa, package, binaries)
+            .await
+            .map(response_body)
+            .map_err(BackendError::storage)
     }
 }

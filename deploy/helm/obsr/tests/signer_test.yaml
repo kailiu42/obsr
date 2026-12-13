@@ -208,7 +208,7 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: runs kind's explicit bootstrap after migration without a signing listener or service credentials
+  - it: runs kind's explicit bootstrap after migration without a signing listener or token reviewer
     templates: [templates/signer/global-key-job.yaml]
     values: [../../../kind/values-dev.yaml]
     asserts:
@@ -228,7 +228,59 @@ tests:
           content:
             name: reviewer
           any: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: redis
+            secret:
+              secretName: obsr-valkey
+              defaultMode: 288
+              items: [{key: password, path: password}]
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: redis, mountPath: /etc/obsr/secrets/redis, readOnly: true}
+
+  - it: keeps database and KEK but omits Redis secrets when bootstrap has no Redis URL
+    templates: [templates/signer/global-key-job.yaml]
+    values: [../ci/signer-values.yaml]
+    set:
+      signer.globalKey.enabled: true
+      signer.globalKey.userId: CI signer
+      redis.existingSecret: unused-valkey-secret
+      redis.tls.caSecret: unused-valkey-ca
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: database}
+          any: true
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: signer-kek}
+          any: true
       - notContains:
           path: spec.template.spec.volumes
           content: {name: redis}
           any: true
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: redis-ca}
+          any: true
+
+  - it: mounts the Redis CA for both bootstrap and the signer service
+    templates: [templates/signer/global-key-job.yaml, templates/signer/deployment.yaml]
+    values: [../../../kind/values-dev.yaml]
+    set:
+      redis.url: rediss://obsr-valkey.obsr-deps.svc.cluster.local:6379/0
+      redis.tls.caSecret: ci-redis-ca
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: redis-ca
+            secret:
+              secretName: ci-redis-ca
+              defaultMode: 288
+              items: [{key: ca.crt, path: ca.crt}]
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: redis-ca, mountPath: /etc/obsr/secrets/redis-ca, readOnly: true}

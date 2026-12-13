@@ -1,5 +1,6 @@
 {{- if and .Values.signer.enabled .Values.signer.globalKey.enabled -}}
-{{- $context := dict "root" . "component" "signer" "imageName" "backend" "dependencies" (list "database") -}}
+{{- $dependencies := include "obsr.signer.dependencies" (dict "root" .) | fromYamlArray -}}
+{{- $context := dict "root" . "component" "signer" "imageName" "backend" "dependencies" $dependencies -}}
 {{- $job := dict "root" . "component" "signer-key" -}}
 apiVersion: batch/v1
 kind: Job

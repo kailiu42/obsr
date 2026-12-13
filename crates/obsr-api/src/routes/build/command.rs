@@ -14,7 +14,7 @@ use obsr_db::source::{
     packages::{PackageRepository, PgPackages},
     projects::{PgProjects, ProjectRepository},
 };
-use obsr_model::types::{MultibuildName, PackageCode, ProjectName, Prp, RepoName};
+use obsr_model::types::{Arch, MultibuildName, PackageCode, ProjectName, Prp, RepoName, SysrqKey};
 use url::form_urlencoded;
 
 use crate::{
@@ -29,24 +29,27 @@ use crate::{
 
 enum Command {
     Build(BuildAction),
+    Sysrq,
     Unpublish,
 }
 
 enum BuildAction {
     Rebuild,
     Abort,
+    Restart,
     Wipe,
+    Sysrq(SysrqKey),
 }
 
 impl Command {
-    // Recognized but unsupported commands still go through OBS permission checks.
-    fn parse(value: &str, uri: &Uri) -> Result<Option<Self>, ApiError> {
+    fn parse(value: &str, uri: &Uri) -> Result<Self, ApiError> {
         match value {
-            "rebuild" => Ok(Some(Self::Build(BuildAction::Rebuild))),
-            "abortbuild" | "killbuild" => Ok(Some(Self::Build(BuildAction::Abort))),
-            "wipe" => Ok(Some(Self::Build(BuildAction::Wipe))),
-            "unpublish" => Ok(Some(Self::Unpublish)),
-            "restartbuild" | "sendsysrq" => Ok(None),
+            "rebuild" => Ok(Self::Build(BuildAction::Rebuild)),
+            "abortbuild" | "killbuild" => Ok(Self::Build(BuildAction::Abort)),
+            "restartbuild" => Ok(Self::Build(BuildAction::Restart)),
+            "wipe" => Ok(Self::Build(BuildAction::Wipe)),
+            "unpublish" => Ok(Self::Unpublish),
+            "sendsysrq" => Ok(Self::Sysrq),
             _ => Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "illegal_request",
@@ -56,6 +59,9 @@ impl Command {
     }
 }
 
+/// Restart schedules a replacement with a new job id. Unlike upstream Perl,
+/// we forward `0` as well as space (which the worker's `valid_sysrq` rejects).
+/// Delivery is best effort per job; facade infrastructure errors still return 5xx.
 pub(crate) async fn post(
     State(state): State<AppState>,
     Extension(subject): Extension<Subject>,
@@ -99,57 +105,59 @@ pub(crate) async fn post(
         &["repository", "arch", "package", "code", "wipe"],
         &["lastbuild"],
     )?;
-    let action = action.ok_or_else(|| unsupported(&command))?;
-    for name in ["lastbuild", "comment", "sysrq"] {
-        if query.one(name).is_some() {
-            return Err(unsupported(name));
-        }
-    }
     if !query.many("wipe").is_empty() {
         return Err(unsupported("wipe options"));
     }
     let target = authorized.target();
     let project = &target.name;
+    if matches!(action, Command::Unpublish) && !query.many("code").is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "400",
+            "code filter not supported for unpublish",
+        ));
+    }
+    let repositories = typed_values(&query, "repository")?;
+    let arches = typed_values(&query, "arch")?;
+    let packages = typed_values(&query, "package")?;
     match action {
-        Command::Build(action) => {
-            let repositories = typed_values(&query, "repository")?;
-            let arches = typed_values(&query, "arch")?;
-            let packages = typed_values(&query, "package")?;
+        Command::Unpublish => {
+            let publications = publication_repos(&state, target.id, repositories, &arches).await?;
+            check_packages(&state, target.id, &packages).await?;
+            let commands = commands(&state)?;
+            for (repository, selected) in publications {
+                let prp = Prp::new(project.clone(), repository);
+                if arches.is_empty() {
+                    commands.unpublish(&prp, None, &packages).await?;
+                } else {
+                    for arch in &selected {
+                        commands.unpublish(&prp, Some(arch), &packages).await?;
+                    }
+                }
+            }
+        }
+        Command::Build(_) | Command::Sysrq => {
             let codes: Vec<_> = unique(query.many("code")).map(PackageCode::from).collect();
             check_combinations(
                 "repository/arch/code",
                 &[repositories.len(), arches.len(), codes.len()],
             )?;
             check_packages(&state, target.id, &packages).await?;
-
-            let commands = commands(&state)?;
+            let action = if let Command::Build(action) = action {
+                action
+            } else if let Some(key) = query.one("sysrq").and_then(|key| key.parse().ok()) {
+                BuildAction::Sysrq(key)
+            } else {
+                return Ok(backend_ok());
+            };
             let mut selection = BuildControlQuery::new(project.clone());
             selection.packages = packages;
-            for repository in choices(&repositories) {
-                selection.repository = repository.cloned();
-                for arch in choices(&arches) {
-                    selection.arch = arch.cloned();
-                    for code in choices(&codes) {
-                        selection.code = code.cloned();
-                        action.run(commands, &selection).await?;
-                    }
-                }
-            }
-        }
-        Command::Unpublish => {
-            if ["arch", "package", "code"]
-                .iter()
-                .any(|name| !query.many(name).is_empty())
-            {
-                return Err(unsupported("filtered unpublish"));
-            }
-            let repositories = typed_values(&query, "repository")?;
-            let repositories = publication_repos(&state, target.id, repositories).await?;
-            let commands = commands(&state)?;
-            for repository in repositories {
-                commands
-                    .unpublish(&Prp::new(project.clone(), repository))
-                    .await?;
+            selection.lastbuild = query.flag("lastbuild");
+            action
+                .run(commands(&state)?, selection, &repositories, &arches, &codes)
+                .await?;
+            if matches!(action, BuildAction::Sysrq(_)) {
+                return Ok(backend_ok());
             }
         }
     }
@@ -169,13 +177,28 @@ impl BuildAction {
     async fn run(
         &self,
         commands: &dyn BuildCommands,
-        query: &BuildControlQuery,
+        mut selection: BuildControlQuery,
+        repositories: &[RepoName],
+        arches: &[Arch],
+        codes: &[PackageCode],
     ) -> Result<(), BackendError> {
-        match self {
-            Self::Rebuild => commands.rebuild(query).await,
-            Self::Abort => commands.abort(query).await,
-            Self::Wipe => commands.wipe(query).await,
+        for repository in choices(repositories) {
+            selection.repository = repository.cloned();
+            for arch in choices(arches) {
+                selection.arch = arch.cloned();
+                for code in choices(codes) {
+                    selection.code = code.cloned();
+                    match self {
+                        Self::Rebuild => commands.rebuild(&selection).await?,
+                        Self::Abort => commands.abort(&selection).await?,
+                        Self::Restart => commands.restart(&selection).await?,
+                        Self::Wipe => commands.wipe(&selection).await?,
+                        Self::Sysrq(key) => commands.sysrq(&selection, *key).await?,
+                    }
+                }
+            }
         }
+        Ok(())
     }
 }
 
@@ -246,7 +269,8 @@ async fn publication_repos(
     state: &AppState,
     project_id: i64,
     repositories: Vec<RepoName>,
-) -> Result<Vec<RepoName>, ApiError> {
+    arches: &[Arch],
+) -> Result<Vec<(RepoName, Vec<Arch>)>, ApiError> {
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
     let meta = PgProjects
         .load_meta(&mut conn, project_id)
@@ -257,19 +281,36 @@ async fn publication_repos(
         .repositories
         .into_iter()
         .filter(|repository| !repository.architectures.is_empty())
-        .map(|repository| repository.name);
-    if repositories.is_empty() {
-        return Ok(configured.collect());
-    }
-    let configured: HashSet<_> = configured.collect();
-    for repository in &repositories {
-        if !configured.contains(repository) {
+        .map(|repository| (repository.name, repository.architectures));
+    let mut selected: Vec<_> = if repositories.is_empty() {
+        configured.collect()
+    } else {
+        let mut configured: HashMap<_, _> = configured.collect();
+        repositories
+            .into_iter()
+            .map(|repository| {
+                configured.remove_entry(&repository).ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "unknown_repository",
+                        format!("unknown repository '{repository}'"),
+                    )
+                })
+            })
+            .collect::<Result<_, _>>()?
+    };
+    if !arches.is_empty() {
+        selected.retain_mut(|(_, configured)| {
+            configured.retain(|arch| arches.contains(arch));
+            !configured.is_empty()
+        });
+        if selected.is_empty() {
             return Err(ApiError::new(
-                StatusCode::NOT_FOUND,
-                "unknown_repository",
-                format!("unknown repository '{repository}'"),
+                StatusCode::BAD_REQUEST,
+                "400",
+                "no repository defined",
             ));
         }
     }
-    Ok(repositories)
+    Ok(selected)
 }

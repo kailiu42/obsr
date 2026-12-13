@@ -9,7 +9,9 @@ use obsr_storage_client::routes::{
     source_tree_mtimes_url, worker_binary_url, worker_result_url, worker_source_url,
     worker_upload_url,
 };
-use obsr_storage_client::v1::RepositoryUploadOptions;
+use obsr_storage_client::v1::{
+    CpioQuery, RepositoryUploadOptions, decode_binary_name, encode_binary_name,
+};
 use obsr_storage_client::{
     CatalogFuture, ProjectPlacement, RoutingError, RoutingOptions, ShardCatalog, ShardEndpoint,
     ShardId, ShardKind, ShardRouter,
@@ -211,6 +213,46 @@ async fn placement_cache_evicts_when_full_and_does_not_cache_missing_projects() 
         .await
         .expect("old placement can be loaded again");
     assert_eq!(catalog.placement_reads.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn resolved_binary_header_preserves_literal_percent_and_unicode() {
+    let name: FileName = "lib++ %2F café.rpm".parse().expect("filename");
+    let header = encode_binary_name(&name);
+    assert_eq!(header, "lib%2B%2B%20%252F%20caf%C3%A9.rpm");
+    assert_eq!(decode_binary_name(&header), Some(name));
+    for invalid in ["%ff", "dir%2fname", "%0a", "%x0", "a%"] {
+        assert_eq!(decode_binary_name(invalid), None, "{invalid}");
+    }
+}
+
+#[test]
+fn cpio_selectors_preserve_order_and_reject_ambiguous_views() {
+    let query =
+        CpioQuery::parse("binary=a%2Bb&module=x&view=cpio&binary=c+d&module=y&binary=a%2Bb")
+            .expect("archive query");
+    assert_eq!(query.binaries, ["a+b", "c d", "a+b"]);
+    assert_eq!(query.modules, ["x", "y"]);
+    for raw in [
+        "",
+        "binary=&bogus=true",
+        "view=names",
+        "view=cpio&view=cpio",
+    ] {
+        assert_eq!(CpioQuery::parse(raw), Err("unsupported_view"));
+    }
+    for raw in [
+        "binary=",
+        "binary=%00",
+        "binary=%FF",
+        "module=dir%2fname",
+        "other=x",
+    ] {
+        assert_eq!(
+            CpioQuery::parse(&format!("view=cpio&{raw}")),
+            Err("invalid_query")
+        );
+    }
 }
 
 #[test]

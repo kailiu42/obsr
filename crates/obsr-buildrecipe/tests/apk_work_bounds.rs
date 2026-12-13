@@ -49,6 +49,19 @@ fn ci_unclosed_references_exhaust_work_without_deep_expansion() {
 }
 
 #[test]
+fn ci_pattern_replacement_loop_stays_linear() {
+    let (result, usage) = parse(
+        "CI pattern replacement loop",
+        include_bytes!("../fuzz/regressions/recipe_apkbuild/pattern-replacement-loop"),
+    );
+    let mut info = result.expect("replacing a pattern in an unset variable is within budget");
+    // The last arithmetic assignment yields zero; no other metadata is set.
+    assert_eq!(info.version.take(), Some("0".into()));
+    assert_eq!(info, RecipeInfo::default());
+    assert!(usage.expansion_bytes <= 22_000_000, "{usage:?}");
+}
+
+#[test]
 fn unclosed_references_stay_literal() {
     // Use the measured baseline size in release and amplify it in debug.
     let references = if cfg!(debug_assertions) {
@@ -118,18 +131,51 @@ fn arithmetic_charges_repeated_variable_reads() {
     assert_limited("arithmetic variable reads", &input);
 }
 
-#[test]
-fn chained_tests_keep_the_last_condition() {
-    let input = repeated_input(
+fn chained_test_input(repeats: usize) -> String {
+    repeated_input(
         "if [ a",
         " && [ a",
-        39_998,
+        repeats,
         " && [ -z a ]; then\npkgver=wrong\nelse\npkgname=selected\nfi\n",
-    );
+    )
+}
+
+#[test]
+fn chained_tests_keep_the_last_condition() {
+    let input = chained_test_input(29_998);
     let (result, _) = parse("chained tests", input.as_bytes());
     let info = result.expect("the long test chain is within the work budget");
     assert_eq!(info.name, Some("selected".into()));
     assert_eq!(info.version, None);
+}
+
+#[test]
+fn oversized_test_chain_exhausts_capture_work() {
+    assert_limited("oversized chained tests", &chained_test_input(39_998));
+}
+
+#[test]
+fn replayed_condition_captures_are_charged() {
+    for (case, prefix, suffix) in [
+        (
+            "replayed if condition",
+            "while [ 1 -eq 1 ]; do\nif [ -n ",
+            " ]; then\n:\nfi\ndone\n",
+        ),
+        (
+            "replayed test-and condition",
+            "while [ 1 -eq 1 ]; do\n[ -n ",
+            " ] && :\ndone\n",
+        ),
+        (
+            "replayed case header",
+            "while [ 1 -eq 1 ]; do\ncase ",
+            " in\nesac\ndone\n",
+        ),
+    ] {
+        let input = repeated_input(prefix, "a", 64 * 1024, suffix);
+        assert_limited(case, &input);
+    }
 }
 
 #[test]

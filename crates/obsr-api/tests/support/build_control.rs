@@ -3,14 +3,20 @@ use std::sync::Mutex;
 use futures_util::future::BoxFuture;
 use obsr_api::BuildCommands;
 use obsr_backend::{BackendError, BuildControlQuery};
-use obsr_model::types::Prp;
+use obsr_model::types::{Arch, MultibuildName, Prp, SysrqKey};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Call {
     Rebuild(BuildControlQuery),
     Abort(BuildControlQuery),
+    Restart(BuildControlQuery),
     Wipe(BuildControlQuery),
-    Unpublish(Prp),
+    Sysrq(BuildControlQuery, SysrqKey),
+    Unpublish {
+        prp: Prp,
+        arch: Option<Arch>,
+        packages: Vec<MultibuildName>,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -52,6 +58,16 @@ impl BuildCommands for FakeBuildControl {
         })
     }
 
+    fn restart<'a>(
+        &'a self,
+        query: &'a BuildControlQuery,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async move {
+            self.record(Call::Restart(query.clone()));
+            Ok(())
+        })
+    }
+
     fn wipe<'a>(&'a self, query: &'a BuildControlQuery) -> BoxFuture<'a, Result<(), BackendError>> {
         Box::pin(async move {
             self.record(Call::Wipe(query.clone()));
@@ -59,9 +75,29 @@ impl BuildCommands for FakeBuildControl {
         })
     }
 
-    fn unpublish<'a>(&'a self, prp: &'a Prp) -> BoxFuture<'a, Result<(), BackendError>> {
+    fn sysrq<'a>(
+        &'a self,
+        query: &'a BuildControlQuery,
+        key: SysrqKey,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
         Box::pin(async move {
-            self.record(Call::Unpublish(prp.clone()));
+            self.record(Call::Sysrq(query.clone(), key));
+            Ok(())
+        })
+    }
+
+    fn unpublish<'a>(
+        &'a self,
+        prp: &'a Prp,
+        arch: Option<&'a Arch>,
+        packages: &'a [MultibuildName],
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async move {
+            self.record(Call::Unpublish {
+                prp: prp.clone(),
+                arch: arch.cloned(),
+                packages: packages.to_vec(),
+            });
             Ok(())
         })
     }

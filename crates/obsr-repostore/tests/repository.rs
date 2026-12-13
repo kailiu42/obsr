@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::{fs, io};
 
-use obsr_db::build::binaries::{Binary, BinaryOrigin, FullBinary};
+use obsr_db::build::binaries::{Binary, BinaryOrigin, FullBinary, FullChange, FullEntry};
 use obsr_model::events::RepoScanV1;
 use obsr_model::types::Producer;
 use obsr_storage_client::v1::{ErrorBody, RepositoryChange};
@@ -72,6 +72,7 @@ async fn uploads_download_by_original_name_not_by_canonical_name() -> anyhow::Re
         let path = repository_path(name);
         let response = fixture.download(&path).await;
         assert_eq!(response.status(), StatusCode::OK, "GET {name}");
+        assert_eq!(response.headers()[OBSR_BINARY_NAME], name);
         assert_eq!(
             response.headers()[header::ETAG],
             format!("\"{}\"", file(name, rpm).sha256.as_str()),
@@ -89,6 +90,7 @@ async fn uploads_download_by_original_name_not_by_canonical_name() -> anyhow::Re
         )
         .await;
         assert_eq!(head.status(), StatusCode::OK, "HEAD {name}");
+        assert_eq!(head.headers()[OBSR_BINARY_NAME], name);
         assert_eq!(
             head.headers()[header::CONTENT_LENGTH],
             rpm.len().to_string(),
@@ -113,6 +115,7 @@ async fn uploads_download_by_original_name_not_by_canonical_name() -> anyhow::Re
             StatusCode::PARTIAL_CONTENT,
             "GET range {name}"
         );
+        assert_eq!(partial.headers()[OBSR_BINARY_NAME], name);
         assert_eq!(
             partial.headers()[header::CONTENT_RANGE],
             format!("bytes 2-5/{}", rpm.len()),
@@ -120,8 +123,48 @@ async fn uploads_download_by_original_name_not_by_canonical_name() -> anyhow::Re
         );
         assert_eq!(bytes(partial).await, &rpm[2..=5], "GET range {name}");
     }
+    let generation = fixture.generation().await?;
+    assert_missing(delete(&fixture, RPM_NAME).await, RPM_NAME).await?;
+    assert_eq!(fixture.generation().await?, generation);
+    let alias = fixture.download(&repository_path(RPM_NAME)).await;
+    assert_eq!(alias.status(), StatusCode::OK, "GET {RPM_NAME}");
+    assert_eq!(alias.headers()[OBSR_BINARY_NAME], SECOND);
+    assert_eq!(bytes(alias).await, RPM_2, "GET {RPM_NAME}");
     // `assert_selected` also verifies that the canonical name is not downloadable.
     assert_download_missing(&fixture, "missing.rpm").await;
+
+    // The percent-encoded response header must carry the full uploaded filename.
+    const ENCODED: &str = "r%C3%A9sultat%202.rpm";
+    let generation = upload(&fixture, ENCODED, RPM_2).await?;
+    let response = fixture.download(&repository_path(ENCODED)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[OBSR_BINARY_NAME], ENCODED);
+    assert_eq!(bytes(response).await, RPM_2);
+
+    // An inconsistent selection must not make the package-name fallback
+    // pick an arbitrary entry when more than one has the same package name.
+    let full = selected(&fixture).await?;
+    let [entry] = full.as_slice() else {
+        panic!("expected one selected binary, got {full:?}");
+    };
+    let mut tx = fixture.db().pool().begin().await?;
+    PgBinaries
+        .update_full_entries(
+            &mut tx,
+            &fixture.target,
+            &[FullChange::Select(FullEntry {
+                name: format!("{RPM_NAME}.deb").parse()?,
+                binary_id: entry.binary.id,
+            })],
+            generation,
+        )
+        .await?;
+    tx.commit().await?;
+    let response = fixture.download(&repository_path(RPM_NAME)).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let error: ErrorBody = serde_json::from_slice(&bytes(response).await)?;
+    assert_eq!(error.error, "download_failed");
+
     fixture.close().await;
     Ok(())
 }

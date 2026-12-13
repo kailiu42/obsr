@@ -25,7 +25,9 @@ use obsr_storage_client::routes::{
 };
 use obsr_storage_client::server::auth::{AuthError, ServiceCaller, WorkerCaller};
 use obsr_storage_client::server::response::{ApiError, BlobRead, ReadMethod, ReadSelection};
-use obsr_storage_client::v1::{BuildMetaKind, LogSelect, OBSR_FULL_GENERATION};
+use obsr_storage_client::v1::{
+    BuildMetaKind, LogSelect, OBSR_BINARY_NAME, OBSR_FULL_GENERATION, encode_binary_name,
+};
 use serde::Deserialize;
 use sqlx::PgConnection;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
@@ -126,22 +128,43 @@ enum BinaryView {
 
 /// Builds take precedence at their canonical names. Uploads remain accessible
 /// by their original filenames even when absent from the `:full` selection.
+/// A package header name is an alias for the selected binary's listed filename.
 async fn repository_binary(
     conn: &mut PgConnection,
     target: &Target,
-    name: &FileName,
-) -> Result<Option<Binary>, BuildError> {
+    name: FileName,
+) -> Result<Option<(Binary, FileName)>, ApiError> {
     let selected = PgBinaries
-        .resolve_full(conn, target, std::slice::from_ref(name))
-        .await?;
-    if let Some(entry) = selected.into_iter().next()
-        && entry.listed_name() == name
-    {
-        return Ok(Some(entry.binary));
-    }
-    PgBinaries
-        .find_file(conn, target, &Producer::Volatile, name)
+        .resolve_full(conn, target, std::slice::from_ref(&name))
         .await
+        .map_err(internal_error)?;
+    if let Some(entry) = selected.into_iter().next()
+        && entry.listed_name() == &name
+    {
+        return Ok(Some((entry.binary, name)));
+    }
+    if let Some(binary) = PgBinaries
+        .find_file(conn, target, &Producer::Volatile, &name)
+        .await
+        .map_err(internal_error)?
+    {
+        return Ok(Some((binary, name)));
+    }
+    let selected = PgBinaries
+        .resolve_full_by_package_name(conn, target, name.as_str())
+        .await
+        .map_err(|error| {
+            if matches!(error, BuildError::InvalidInput) {
+                tracing::warn!(%error, package_name = %name, "invalid :full package-name selection");
+                download_failed()
+            } else {
+                internal_error(error)
+            }
+        })?;
+    Ok(selected.map(|entry| {
+        let listed_name = entry.listed_name().clone();
+        (entry.binary, listed_name)
+    }))
 }
 
 async fn indexed_binary(
@@ -153,18 +176,19 @@ async fn indexed_binary(
     headers: &HeaderMap,
 ) -> Result<Response> {
     let target = local_target(state, prpa).await?;
-    let (binary, reader) = {
+    let (binary, listed_name, reader) = {
         let _guard = read_view(state, &target).await?;
         let mut conn = state.db.pool().acquire().await.map_err(internal_error)?;
-        let binary = match view {
-            BinaryView::Package(producer) => {
-                PgBinaries
-                    .find_file(&mut conn, &target, &producer, &name)
-                    .await
-            }
-            BinaryView::Full => repository_binary(&mut conn, &target, &name).await,
+        let (binary, listed_name) = match view {
+            BinaryView::Package(producer) => PgBinaries
+                .find_file(&mut conn, &target, &producer, &name)
+                .await
+                .map_err(internal_error)?
+                .map(|binary| (binary, None)),
+            BinaryView::Full => repository_binary(&mut conn, &target, name)
+                .await?
+                .map(|(binary, name)| (binary, Some(name))),
         }
-        .map_err(internal_error)?
         .ok_or_else(not_found)?;
         drop(conn);
         // The :full link is only a projection. Open its producer directly.
@@ -178,7 +202,7 @@ async fn indexed_binary(
             }
             result => result.map_err(store_error)?,
         };
-        (binary, reader)
+        (binary, listed_name, reader)
     };
 
     // Import verified the digest. The fd pins that immutable inode across replacements.
@@ -189,14 +213,18 @@ async fn indexed_binary(
         );
         return Err(view_unavailable().into());
     }
-    serve_file(
-        reader,
-        method,
-        headers,
-        strong_etag(&binary.file.sha256),
-        Some(&binary.file.sha256),
-    )
-    .await
+    let etag = strong_etag(&binary.file.sha256);
+    let mut response = if listed_name.is_some() && if_none_match(headers, &etag) {
+        (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response()
+    } else {
+        serve_file(reader, method, headers, etag, Some(&binary.file.sha256)).await?
+    };
+    if let Some(listed_name) = listed_name {
+        let value = HeaderValue::try_from(encode_binary_name(&listed_name))
+            .expect("percent-encoded filenames are ASCII");
+        response.headers_mut().insert(OBSR_BINARY_NAME, value);
+    }
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -468,7 +496,10 @@ async fn open_repository_file(
     Ok(state.volume.open_object(&path).await.map_err(store_error)?)
 }
 
-async fn read_view(state: &RepostoreState, target: &Target) -> Result<OwnedRwLockReadGuard<()>> {
+pub(super) async fn read_view(
+    state: &RepostoreState,
+    target: &Target,
+) -> Result<OwnedRwLockReadGuard<()>> {
     let guard = state.view_lock(target).read_owned().await;
     if !state.is_unsettled(target) {
         return Ok(guard);
@@ -638,6 +669,10 @@ fn store_error(error: StoreError) -> ApiError {
 
 pub(super) fn internal_error(error: impl Display) -> ApiError {
     tracing::error!(%error, "repository download failed");
+    download_failed()
+}
+
+fn download_failed() -> ApiError {
     ApiError::new(
         StatusCode::INTERNAL_SERVER_ERROR,
         "download_failed",
