@@ -223,18 +223,21 @@ async fn published_path_uses_project_namespace_and_configured_download_url() {
         );
     }
 
-    api.call(
-        Method::GET,
-        &format!("{PATH}&medium=install.iso"),
-        Some(ALICE),
-        "",
-    )
-    .await
-    .assert_error_summary(
-        StatusCode::BAD_REQUEST,
-        "unsupported",
-        "Unsupported: medium",
-    );
+    // OBSR-142: rejecting medium is a Rails parameter error, not a backend reply.
+    for medium in ["install.iso", "x"] {
+        api.call(
+            Method::GET,
+            &format!("{PATH}&medium={medium}"),
+            Some(ALICE),
+            "",
+        )
+        .await
+        .assert_error_summary(
+            StatusCode::BAD_REQUEST,
+            "unsupported",
+            "Unsupported: medium",
+        );
+    }
     api.close().await;
 }
 

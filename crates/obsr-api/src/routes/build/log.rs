@@ -24,8 +24,10 @@ use crate::{
     },
     error::ApiError,
     source::invalid,
-    xml::backend_response,
+    xml::{BACKEND_XML_CONTENT_TYPE, backend_response},
 };
+
+const PLAIN_TEXT_CONTENT_TYPE: &str = "text/plain";
 
 #[derive(Deserialize)]
 pub(crate) struct LogPath {
@@ -85,7 +87,12 @@ pub(crate) async fn get(
         return if entry {
             log_entry(len, None)
         } else {
-            Ok(text(Body::from(message), Some(len)))
+            // Upstream getlogfile returns the raw diagnostic via stdreply, which defaults to text/xml.
+            Ok(text(
+                Body::from(message),
+                BACKEND_XML_CONTENT_TYPE,
+                Some(len),
+            ))
         };
     }
 
@@ -99,7 +106,9 @@ pub(crate) async fn get(
         let (start, max_bytes) = if entry { (0, 0) } else { offsets.probe() };
         let first = tokio::select! {
             biased;
-            () = state.build_shutdown.cancelled() => return Ok(text(Body::empty(), Some(0))),
+            () = state.build_shutdown.cancelled() => {
+                return Ok(text(Body::empty(), PLAIN_TEXT_CONTENT_TYPE, Some(0)));
+            }
             first = reads.live_log(&target, &package, start, max_bytes) => first?,
         };
         if let Some(first) = first {
@@ -113,7 +122,7 @@ pub(crate) async fn get(
                 Mode::Follow
             };
             let body = live::body(&state, reads.clone(), target, package, offsets, first, mode)?;
-            return Ok(text(body, None));
+            return Ok(text(body, PLAIN_TEXT_CONTENT_TYPE, None));
         }
     }
 
@@ -169,7 +178,7 @@ async fn archived(
             .end
             .map_or(size, |end| u64::try_from(end).unwrap_or_default().min(size));
         if end <= start {
-            return Ok(text(Body::empty(), Some(0)));
+            return Ok(text(Body::empty(), PLAIN_TEXT_CONTENT_TYPE, Some(0)));
         }
         Some(ByteRange::Inclusive {
             start,
@@ -180,7 +189,11 @@ async fn archived(
         .archived_log(target, package, which, range)
         .await
         .map_err(|error| archive_error(package, error, false))?;
-    Ok(text(Body::from_stream(log.body), Some(log.len)))
+    Ok(text(
+        Body::from_stream(log.body),
+        PLAIN_TEXT_CONTENT_TYPE,
+        Some(log.len),
+    ))
 }
 
 fn archive_error(package: &MultibuildName, error: BuildReadError, entry: bool) -> ApiError {
@@ -208,10 +221,10 @@ fn log_entry(len: u64, mtime: Option<u64>) -> Result<Response, ApiError> {
     })
 }
 
-fn text(body: Body, len: Option<u64>) -> Response {
+fn text(body: Body, content_type: &'static str, len: Option<u64>) -> Response {
     let mut response = Response::new(body);
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),

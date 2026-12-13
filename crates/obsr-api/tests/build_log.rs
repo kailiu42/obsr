@@ -88,6 +88,18 @@ fn assert_summary(response: &TestResponse, expected: &str) {
     );
 }
 
+fn assert_source_diagnostic(response: &TestResponse, expected: &str) {
+    response.assert_status(StatusCode::OK);
+    assert_eq!(response.text(), expected);
+    assert_eq!(response.headers[header::CONTENT_TYPE], "text/xml");
+    assert_eq!(
+        response.headers[header::CONTENT_LENGTH],
+        expected.len().to_string().as_str()
+    );
+    assert_eq!(response.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(response.headers[header::CONTENT_SECURITY_POLICY], "sandbox");
+}
+
 fn log_entry_mtime(response: &TestResponse, size: u64) -> Option<u64> {
     response.assert_backend_xml(StatusCode::OK, "directory.xsd");
     let directory: Directory = xml::from_str(response.text()).expect("log entry directory");
@@ -256,15 +268,7 @@ async fn broken_source_link_takes_precedence_for_initial_log_requests() {
         let response = source
             .call(Method::GET, &format!("{path}{query}"), Some(BOB), "")
             .await;
-        response.assert_status(StatusCode::OK);
-        assert_eq!(response.text(), ERROR, "{path}{query}");
-        assert_eq!(response.headers[header::CONTENT_TYPE], "text/plain");
-        assert_eq!(
-            response.headers[header::CONTENT_LENGTH],
-            ERROR.len().to_string().as_str()
-        );
-        assert_eq!(response.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
-        assert_eq!(response.headers[header::CONTENT_SECURITY_POLICY], "sandbox");
+        assert_source_diagnostic(&response, ERROR);
     }
 
     source
@@ -277,9 +281,7 @@ async fn broken_source_link_takes_precedence_for_initial_log_requests() {
         .await
         .assert_backend_wire_xml(StatusCode::OK);
     fixture.reads.set_live(1, 0, b"live log");
-    let response = fixture.get("?nostream").await;
-    response.assert_status(StatusCode::OK);
-    assert_eq!(response.text(), DIAGNOSTIC);
+    assert_source_diagnostic(&fixture.get("?nostream").await, DIAGNOSTIC);
     assert_eq!(
         log_entry_mtime(&fixture.get("?view=entry").await, DIAGNOSTIC.len() as u64),
         None
@@ -369,6 +371,11 @@ async fn archive_selection_entry_and_exclusive_offsets() {
     ] {
         let response = fixture.get(query).await;
         response.assert_status(StatusCode::OK);
+        assert_eq!(
+            response.headers[header::CONTENT_TYPE],
+            "text/plain",
+            "{query}"
+        );
         assert_eq!(response.body.as_ref(), expected, "{query}");
     }
     fixture.close().await;

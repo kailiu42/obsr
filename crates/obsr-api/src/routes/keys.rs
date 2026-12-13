@@ -125,7 +125,8 @@ async fn delete_pubkey(
             None => false,
         };
         if !has_fallback {
-            return Err(bad_request(
+            return Err(ApiError::rescued_backend(
+                StatusCode::BAD_REQUEST,
                 "must have a key for signing in this or upper project",
             ));
         }
