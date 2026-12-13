@@ -1,0 +1,385 @@
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+if test -n yes; then
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+depends=(first-package second-package third-package)
+pkgname=deep
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi
+fi

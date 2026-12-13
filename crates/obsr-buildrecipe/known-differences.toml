@@ -132,7 +132,7 @@ selector.rust_json = '{"buildtype":"apk","error":"recipe parsing resource limit 
 [[difference]]
 id = "pkgbuild-expansion-bytes"
 kind = "recipe"
-reason = "Rust caps the total bytes produced by PKGBUILD and APKBUILD expansion at 32 MiB."
+reason = "Rust limits PKGBUILD reads, scans and expansion output to 33,554,432 work units per parse."
 upstream = "Build/Arch.pm: expandvars and unquotesplit have no output budget"
 selector.case = "pkgbuild-expansion-bytes"
 selector.field = "/x86_64"

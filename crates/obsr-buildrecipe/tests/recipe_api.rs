@@ -207,6 +207,8 @@ fn exponential_expansion_is_bounded() {
 
 #[test]
 fn expansion_limit_errors_retain_consumed_bytes_and_peak_depth() {
+    const EXPANSION_LIMIT: usize = 32 << 20;
+
     let config = read_config(b"x86_64", b"");
     let usage = resource_limit_usage(
         "PKGBUILD expansion bytes",
@@ -214,7 +216,10 @@ fn expansion_limit_errors_retain_consumed_bytes_and_peak_depth() {
         &config,
         include_bytes!("../oracle/limits/recipe/pkgbuild-expansion-bytes/PKGBUILD"),
     );
-    assert_eq!(usage.expansion_bytes, 32 << 20);
+    assert!(
+        (EXPANSION_LIMIT - 65_536 + 1..=EXPANSION_LIMIT).contains(&usage.expansion_bytes),
+        "{usage:?}"
+    );
 
     let usage = resource_limit_usage(
         "APKBUILD expansion depth",

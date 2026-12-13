@@ -5,6 +5,7 @@
 //! only the match or its captures are used; the ports never use such a pattern
 //! to delete text, so consuming the optional final newline is unobservable.
 
+use bstr::ByteSlice;
 use regex::bytes::{Regex, RegexBuilder};
 
 use super::RecipeError;
@@ -32,6 +33,21 @@ pub(super) fn lines(input: &[u8]) -> Vec<&[u8]> {
     }
     let input = input.strip_suffix(b"\n").unwrap_or(input);
     input.split(|&b| b == b'\n').collect()
+}
+
+/// Reads one chomped line, charging a separator even for a final partial line.
+pub(super) fn take_line<'a>(
+    input: &mut &'a [u8],
+    budget: &mut Budget,
+) -> Result<Option<&'a [u8]>, RecipeError> {
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let end = input.find_byte(b'\n').unwrap_or(input.len());
+    budget.charge(end + 1)?;
+    let (line, rest) = input.split_at(end);
+    *input = rest.strip_prefix(b"\n").unwrap_or(rest);
+    Ok(Some(line))
 }
 
 /// Perl `split(/re/, $s)` for a pattern that never matches the empty string.
@@ -131,8 +147,8 @@ pub(super) fn escape_percent(input: &[u8]) -> Vec<u8> {
 
 /// Work and recursion limits for one shell-style recipe evaluation.
 ///
-/// One unit covers one byte of expansion. APKBUILD also charges variable
-/// reads and weighted glob operations against the same allowance.
+/// One unit covers one byte read, scanned or produced. APKBUILD also
+/// charges weighted glob operations against the same allowance.
 ///
 /// Upstream has no such limits; inputs that exceed them would exhaust memory
 /// or time in Perl and are recorded in `known-differences.toml`.
