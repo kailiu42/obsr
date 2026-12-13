@@ -6,8 +6,8 @@ use obsr_model::types::{
     Arch, Attempt, BlockMode, BuildOutcome, FileName, FlagKind, FlagState, GlobalRole, GroupTitle,
     JobId, KNOWN_ARCHS, LinkRev, LinkedBuildMode, LocalRole, Login, Md5, MultibuildName, NameKind,
     NameReason, PackageCode, PackageName, Producer, ProjectKind, ProjectName, Prp, Prpa,
-    PublicationGeneration, RebuildMode, RepoName, RepoStateCode, RepositoryId, Rev, RevSpec,
-    SrcMd5, VRev,
+    PublicationGeneration, PublishCode, RebuildMode, RepoName, RepoStateCode, RepositoryId, Rev,
+    RevSpec, SrcMd5, VRev,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -491,6 +491,14 @@ fn status_codes_preserve_obs_extensions_and_unrecognized_values() {
     string_wire(
         &RepoStateCode::Other("new-repo-code".to_owned()),
         "new-repo-code",
+    );
+    string_wire(&PublishCode::Building, "building");
+    string_wire(&PublishCode::Succeeded, "succeeded");
+    string_wire(&PublishCode::Failed, "failed");
+    string_wire(&PublishCode::Unknown, "unknown");
+    string_wire(
+        &PublishCode::Other("new-publish-code".to_owned()),
+        "new-publish-code",
     );
     string_wire(&BuildOutcome::Unchanged, "unchanged");
     string_wire(&BuildOutcome::BadHost, "badhost");

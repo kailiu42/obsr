@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT h.package_name, h.versrel\n           FROM unnest($3::text[]) AS requested(package_name)\n           CROSS JOIN LATERAL (\n               SELECT package_name, versrel FROM build_history\n               WHERE repository_id = $1 AND arch = $2\n                 AND package_name = requested.package_name COLLATE \"C\"\n               ORDER BY finished_at DESC, job_id DESC, attempt DESC\n               LIMIT 1\n           ) AS h\n           WHERE h.versrel <> '' AND EXISTS (\n               SELECT FROM build_success_meta\n               WHERE repository_id = $1 AND arch = $2 AND package_name = h.package_name\n           )\n           ORDER BY h.package_name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "package_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_history",
+            "name": "package_name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "versrel",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_history",
+            "name": "versrel"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "0ab3a250968433cbd5e0f712d4e6ddf9e59195004291c0e4b795e8fbe88f1490"
+}

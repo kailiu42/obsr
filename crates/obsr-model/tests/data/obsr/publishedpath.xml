@@ -1,0 +1,4 @@
+<publishedpath project="tools" repository="standard" medium="install.iso">
+  <path>tools/standard/iso/install.iso</path>
+  <url>https://download.example.org/repositories/tools/standard/iso/install.iso</url>
+</publishedpath>

@@ -1,12 +1,12 @@
 mod support;
 
 use obsr_model::xml;
-use obsr_model::xml::WireValue;
 use obsr_model::xml::binary::BinaryList;
 use obsr_model::xml::history::{BuildHistory, JobHistList};
 use obsr_model::xml::keyinfo::KeyInfo;
 use obsr_model::xml::result::{BuildStatus, ResultEntry, ResultList};
 use obsr_model::xml::worker::{IdleWorker, WorkerDaemon, WorkerPartition, WorkerStatus};
+use obsr_model::xml::{BuildRepoStatus, PublishedPath, PublishedRepoStatus, WireValue};
 
 use support::{Schema, assert_contract};
 
@@ -39,6 +39,36 @@ fn package_build_status() {
         include_str!("data/upstream/samples/buildstatus.xml"),
         Some(Schema::Rng("buildstatus.rng")),
     );
+}
+
+#[test]
+fn published_path() {
+    for input in [
+        include_str!("data/obsr/publishedpath.xml"),
+        include_str!("data/obsr/publishedpath-path-only.xml"),
+    ] {
+        assert_contract::<PublishedPath>(input, None);
+    }
+}
+
+#[test]
+fn published_repo_status() {
+    for input in [
+        include_str!("data/obsr/published-repo-status.xml"),
+        include_str!("data/obsr/published-repo-status-unknown.xml"),
+    ] {
+        assert_contract::<PublishedRepoStatus>(input, None);
+    }
+}
+
+#[test]
+fn build_repo_status() {
+    for input in [
+        include_str!("data/obsr/build-repo-status.xml"),
+        include_str!("data/obsr/build-repo-status-finished.xml"),
+    ] {
+        assert_contract::<BuildRepoStatus>(input, None);
+    }
 }
 
 #[test]
