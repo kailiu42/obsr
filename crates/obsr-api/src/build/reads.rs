@@ -2,15 +2,15 @@ use std::fmt;
 
 use futures_util::future::BoxFuture;
 use obsr_backend::{
-    BackendErrorKind, BuildResults, ByteRange, ContentRange, Download, DownloadBody, LogEntry,
-    LogSelect, LogService, ResultQuery,
+    BackendErrorKind, BuildConfigs, BuildResults, ByteRange, ContentRange, Download, DownloadBody,
+    LogEntry, LogSelect, LogService, RepositoryFile, ResultQuery,
 };
 use obsr_db::build::{
     binaries::{Binary, FullBinary},
     jobs::JobAttempt,
 };
 use obsr_model::{
-    types::{FileName, MultibuildName, Prpa},
+    types::{FileName, MultibuildName, ProjectName, Prp, Prpa, RepoName},
     xml::{ResultList, result::BuildRepoStatus},
 };
 
@@ -92,13 +92,37 @@ pub trait BuildReads: Send + Sync {
         range: Option<ByteRange>,
     ) -> BoxFuture<'a, Result<Download, BuildReadError>>;
 
-    /// Open an OBS `_repository` file by [`FullBinary::listed_name`] or an unselected upload name.
-    fn open_repository_binary<'a>(
+    /// Open a repository file by filename or package name, retaining the resolved filename.
+    fn open_repository_file<'a>(
         &'a self,
         prpa: &'a Prpa,
         name: &'a FileName,
         range: Option<ByteRange>,
-    ) -> BoxFuture<'a, Result<Download, BuildReadError>>;
+    ) -> BoxFuture<'a, Result<RepositoryFile, BuildReadError>>;
+
+    /// Stream selected repository binaries in request order.
+    fn open_repository_cpio<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+        binaries: &'a [String],
+        modules: &'a [String],
+    ) -> BoxFuture<'a, Result<DownloadBody, BuildReadError>>;
+
+    /// Stream selected artifacts of a package or flavor.
+    fn open_package_cpio<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+        package: &'a MultibuildName,
+        binaries: &'a [FileName],
+    ) -> BoxFuture<'a, Result<DownloadBody, BuildReadError>>;
+
+    /// Read the composed configuration, optionally overriding the repository path.
+    fn build_config<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        repository: &'a RepoName,
+        path: Option<&'a [Prp]>,
+    ) -> BoxFuture<'a, Result<String, BuildReadError>>;
 
     /// Only `None` permits archive fallback. Use `max_bytes = 0` to probe the end.
     fn live_log<'a>(
@@ -127,7 +151,7 @@ pub trait BuildReads: Send + Sync {
     ) -> BoxFuture<'a, Result<LogEntry, BuildReadError>>;
 }
 
-impl<T: BuildResults + LogService> BuildReads for T {
+impl<T: BuildResults + BuildConfigs + LogService> BuildReads for T {
     fn status<'a>(
         &'a self,
         query: &'a ResultQuery,
@@ -169,14 +193,47 @@ impl<T: BuildResults + LogService> BuildReads for T {
         )
     }
 
-    fn open_repository_binary<'a>(
+    fn open_repository_file<'a>(
         &'a self,
         prpa: &'a Prpa,
         name: &'a FileName,
         range: Option<ByteRange>,
-    ) -> BoxFuture<'a, Result<Download, BuildReadError>> {
+    ) -> BoxFuture<'a, Result<RepositoryFile, BuildReadError>> {
         Box::pin(
-            async move { Ok(BuildResults::open_repository_binary(self, prpa, name, range).await?) },
+            async move { Ok(BuildResults::open_repository_file(self, prpa, name, range).await?) },
+        )
+    }
+
+    fn open_repository_cpio<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+        binaries: &'a [String],
+        modules: &'a [String],
+    ) -> BoxFuture<'a, Result<DownloadBody, BuildReadError>> {
+        Box::pin(async move {
+            Ok(BuildResults::open_repository_cpio(self, prpa, binaries, modules).await?)
+        })
+    }
+
+    fn open_package_cpio<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+        package: &'a MultibuildName,
+        binaries: &'a [FileName],
+    ) -> BoxFuture<'a, Result<DownloadBody, BuildReadError>> {
+        Box::pin(async move {
+            Ok(BuildResults::open_package_cpio(self, prpa, package, binaries).await?)
+        })
+    }
+
+    fn build_config<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        repository: &'a RepoName,
+        path: Option<&'a [Prp]>,
+    ) -> BoxFuture<'a, Result<String, BuildReadError>> {
+        Box::pin(
+            async move { Ok(BuildConfigs::build_config(self, project, repository, path).await?) },
         )
     }
 

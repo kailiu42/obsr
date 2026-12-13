@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
-    http::{Request, StatusCode, header, request::Builder},
+    http::{HeaderMap, Request, StatusCode, header, request::Builder},
 };
 use obsr_backend::LogSelect;
 use obsr_db::{
@@ -39,15 +39,26 @@ use time::OffsetDateTime;
 use tower::ServiceExt;
 
 const PACKAGE: &str = "/build/Factory/standard/x86_64/hello";
+const REPOSITORY: &str = "/build/Factory/standard/x86_64/_repository";
 
 async fn request(router: &Router, builder: Builder, status: StatusCode) -> Result<Bytes> {
+    let (_, bytes) = request_with_body(router, builder, Body::empty(), status).await?;
+    Ok(bytes)
+}
+
+async fn request_with_body(
+    router: &Router,
+    builder: Builder,
+    body: Body,
+    status: StatusCode,
+) -> Result<(HeaderMap, Bytes)> {
     let request = builder
         .header(header::AUTHORIZATION, format!("Bearer {ADMIN}"))
-        .body(Body::empty())?;
+        .body(body)?;
     let (parts, body) = router.clone().oneshot(request).await?.into_parts();
     let bytes = to_bytes(body, 1 << 20).await?;
     assert_eq!(parts.status, status, "{}", String::from_utf8_lossy(&bytes));
-    Ok(bytes)
+    Ok((parts.headers, bytes))
 }
 
 async fn get(router: &Router, path: &str) -> Result<Bytes> {
@@ -238,6 +249,122 @@ async fn binary_index_and_shard_ranges_agree() -> Result<()> {
     )
     .await?;
     support::xml::validate(&error, "status.rng");
+    build.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cpio_downloads_stream_shard_bytes_and_preserve_repeated_selectors() -> Result<()> {
+    let build = Build::start().await?;
+    let (_idp, config) = SourceApi::identity().await;
+    let router = build.replica(&config, None)?;
+    let repository_archive = b"repository archive\0\xff".as_slice();
+    let package_archive = b"package archive\0\x80".as_slice();
+    build
+        .repo
+        .put_repository_cpio(&build.prpa, repository_archive);
+    build
+        .repo
+        .put_package_cpio(&build.prpa, &build.package, package_archive);
+
+    for (path, archive) in [
+        (
+            format!(
+                "{REPOSITORY}?view=cpio&binary=hello&binary=world&binary=hello&module=m%2Bdebug&module=n&module=m%2Bdebug"
+            ),
+            repository_archive,
+        ),
+        (
+            format!(
+                "{PACKAGE}?view=cpio&binary=hello.rpm&binary=other.rpm&binary=hello.rpm&module=m"
+            ),
+            package_archive,
+        ),
+    ] {
+        let (headers, body) = request_with_body(
+            &router,
+            Request::get(path.as_str()).header(header::RANGE, "bytes=0-1"),
+            Body::empty(),
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "application/x-cpio",
+            "{path}"
+        );
+        assert!(!headers.contains_key(header::CONTENT_LENGTH), "{path}");
+        assert!(!headers.contains_key(header::ACCEPT_RANGES), "{path}");
+        assert_eq!(body.as_ref(), archive, "{path}");
+    }
+
+    let queries = build.repo.repository_cpio_queries(&build.prpa);
+    let [query] = queries.as_slice() else {
+        anyhow::bail!("expected one repository cpio query, got {queries:?}");
+    };
+    assert_eq!(query.binaries, ["hello", "world", "hello"]);
+    assert_eq!(query.modules, ["m+debug", "n", "m+debug"]);
+
+    let queries = build.repo.package_cpio_queries(&build.prpa, &build.package);
+    let [query] = queries.as_slice() else {
+        anyhow::bail!("expected one package cpio query, got {queries:?}");
+    };
+    assert_eq!(query.binaries, ["hello.rpm", "other.rpm", "hello.rpm"]);
+    assert!(query.modules.is_empty(), "{query:?}");
+    build.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn repository_alias_uses_resolved_filename_for_content_type() -> Result<()> {
+    let build = Build::start().await?;
+    let (_idp, config) = SourceApi::identity().await;
+    let router = build.replica(&config, None)?;
+    let rpm = b"hello rpm bytes".as_slice();
+    build
+        .repo
+        .put_repository_alias(&build.prpa, &"hello".parse()?, &"hello.rpm".parse()?, rpm);
+
+    let (headers, body) = request_with_body(
+        &router,
+        Request::get(format!("{REPOSITORY}/hello")),
+        Body::empty(),
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(headers[header::CONTENT_TYPE], "application/x-rpm");
+    assert_eq!(body.as_ref(), rpm);
+    build.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn build_config_includes_source_config_even_for_missing_repository() -> Result<()> {
+    let build = Build::start().await?;
+    let (_idp, config) = SourceApi::identity().await;
+    let router = build.replica(&config, None)?;
+    let project_config = "Prefer: obsr-e2e-buildconfig\n";
+    request_with_body(
+        &router,
+        Request::put("/source/Factory/_config"),
+        Body::from(project_config),
+        StatusCode::OK,
+    )
+    .await?;
+
+    for repository in ["standard", "missing"] {
+        let (headers, body) = request_with_body(
+            &router,
+            Request::get(format!("/build/Factory/{repository}/_buildconfig")),
+            Body::empty(),
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(headers[header::CONTENT_TYPE], "text/plain", "{repository}");
+        let config = std::str::from_utf8(&body)?;
+        assert!(config.contains(project_config), "{repository}: {config}");
+        assert!(config.contains("\nMacros:\n"), "{repository}: {config}");
+    }
     build.close().await;
     Ok(())
 }
