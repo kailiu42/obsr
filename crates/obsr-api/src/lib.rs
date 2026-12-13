@@ -24,5 +24,5 @@ pub use build::{
     BuildCommands, BuildInfoError, BuildInfoReads, BuildReads, PublishedReads,
     RepositoryUploadError, RepositoryUploads, WorkerStatusReads,
 };
-pub use signing::ProjectKeys;
+pub use signing::{ProjectKeys, ReadOnlyKeys};
 pub use ui::{openapi::ui_openapi, sse::SseOptions};

@@ -14,6 +14,7 @@ pub(super) enum Call {
 
 pub(super) struct FakeProjectKeys {
     generated: ProjectKey,
+    lookup_only: bool,
     state: Mutex<State>,
 }
 
@@ -23,14 +24,21 @@ struct State {
     global: Option<ProjectKey>,
     calls: Vec<Call>,
     next_error: Option<SigningError>,
+    create_error: Option<SigningError>,
 }
 
 impl FakeProjectKeys {
     pub(super) fn new(generated: ProjectKey) -> Self {
         Self {
             generated,
+            lookup_only: false,
             state: Mutex::default(),
         }
+    }
+
+    pub(super) fn lookup_only(mut self) -> Self {
+        self.lookup_only = true;
+        self
     }
 
     pub(super) fn insert(&self, key: ProjectKey) {
@@ -45,6 +53,10 @@ impl FakeProjectKeys {
 
     pub(super) fn fail_next(&self, error: SigningError) {
         self.state.lock().expect("signing fake state").next_error = Some(error);
+    }
+
+    pub(super) fn fail_create(&self, error: SigningError) {
+        self.state.lock().expect("signing fake state").create_error = Some(error);
     }
 
     pub(super) fn take_calls(&self) -> Vec<Call> {
@@ -66,6 +78,10 @@ impl FakeProjectKeys {
 }
 
 impl ProjectKeys for FakeProjectKeys {
+    fn administrable(&self) -> bool {
+        !self.lookup_only
+    }
+
     fn public_key<'a>(
         &'a self,
         project: &'a ProjectName,
@@ -89,6 +105,12 @@ impl ProjectKeys for FakeProjectKeys {
     ) -> BoxFuture<'a, Result<ProjectKey, SigningError>> {
         Box::pin(async move {
             self.record(Call::CreateKey(project.clone(), expire_days), |state| {
+                if self.lookup_only {
+                    return Err(SigningError::NotConfigured);
+                }
+                if let Some(error) = state.create_error.take() {
+                    return Err(error);
+                }
                 let key = ProjectKey {
                     owner: KeyOwner::Project(project.clone()),
                     ..self.generated.clone()
@@ -106,6 +128,9 @@ impl ProjectKeys for FakeProjectKeys {
     ) -> BoxFuture<'a, Result<ProjectKey, SigningError>> {
         Box::pin(async move {
             self.record(Call::ExtendKey(project.clone(), days), |state| {
+                if self.lookup_only {
+                    return Err(SigningError::NotConfigured);
+                }
                 state
                     .projects
                     .get(project)

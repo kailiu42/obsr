@@ -10,7 +10,7 @@ use obsr_backend::{KeyOwner, ProjectKey, PublicKeyInfo, SigningError};
 use obsr_db::{sign::SigningKeyError, source::projects::ProjectError};
 use obsr_model::{
     types::ProjectName,
-    xml::{self, ApiStatus, KeyInfo, status::StatusItem},
+    xml::{self, ApiStatus, KeyInfo, ProjectMeta, status::StatusItem},
 };
 use signing::{Call, FakeProjectKeys};
 use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse};
@@ -57,12 +57,16 @@ fn sample_key() -> ProjectKey {
 }
 
 async fn fixture() -> (SourceApi, Arc<FakeProjectKeys>) {
-    let keys = Arc::new(FakeProjectKeys::new(sample_key()));
+    fixture_with_keys(FakeProjectKeys::new(sample_key())).await
+}
+
+async fn fixture_with_keys(keys: FakeProjectKeys) -> (SourceApi, Arc<FakeProjectKeys>) {
+    let keys = Arc::new(keys);
     let api = SourceApi::configured(None, |api, _| api.with_signing_keys(keys.clone())).await;
     (api, keys)
 }
 
-async fn create_project(api: &SourceApi, name: &str, options: &str) {
+async fn put_project_meta(api: &SourceApi, name: &str, options: &str) {
     api.call(
         Method::PUT,
         &format!("/source/{name}/_meta"),
@@ -71,6 +75,23 @@ async fn create_project(api: &SourceApi, name: &str, options: &str) {
     )
     .await
     .assert_ok();
+}
+
+async fn enforce_project_keys(api: &SourceApi) {
+    api.call(
+        Method::PUT,
+        "/configuration",
+        Some(ADMIN),
+        "<configuration><enforce_project_keys>on</enforce_project_keys></configuration>",
+    )
+    .await
+    .assert_status(StatusCode::OK);
+}
+
+fn take_key_writes(keys: &FakeProjectKeys) -> Vec<Call> {
+    let mut calls = keys.take_calls();
+    calls.retain(|call| matches!(call, Call::CreateKey(..) | Call::ExtendKey(..)));
+    calls
 }
 
 fn expect_error(response: &TestResponse, status: StatusCode, code: &str, summary: &str) {
@@ -98,7 +119,7 @@ fn keyinfo(response: &TestResponse) -> KeyInfo {
 async fn reads_own_ancestor_global_and_missing_signing_keys() {
     let (api, keys) = fixture().await;
     for name in ["home:tom", "home:tom:child", "Plain"] {
-        create_project(&api, name, "").await;
+        put_project_meta(&api, name, "").await;
     }
     let own = sample_key();
     keys.insert(own.clone());
@@ -253,7 +274,7 @@ async fn requires_bearer_auth_and_conceals_hidden_projects() {
         missing.push(response.body);
     }
 
-    create_project(&api, "Shadow", "<access><disable/></access>").await;
+    put_project_meta(&api, "Shadow", "<access><disable/></access>").await;
     keys.insert(ProjectKey {
         owner: KeyOwner::Project(project("Shadow")),
         ..sample_key()
@@ -286,8 +307,8 @@ async fn only_authorized_users_can_create_and_extend_on_unlocked_projects() {
     api.call(Method::GET, "/source", Some(ALICE), "")
         .await
         .assert_status(StatusCode::OK);
-    create_project(&api, "Example", MAINTAINER).await;
-    create_project(
+    put_project_meta(&api, "Example", MAINTAINER).await;
+    put_project_meta(
         &api,
         "Locked",
         &format!("{MAINTAINER}<lock><enable/></lock>"),
@@ -352,7 +373,7 @@ async fn only_authorized_users_can_create_and_extend_on_unlocked_projects() {
 async fn extend_checks_days_and_requires_a_project_owned_key() {
     let (api, keys) = fixture().await;
     for name in ["home:tom", "home:tom:child"] {
-        create_project(&api, name, "").await;
+        put_project_meta(&api, name, "").await;
     }
     keys.insert(sample_key());
 
@@ -423,7 +444,7 @@ async fn extend_checks_days_and_requires_a_project_owned_key() {
 #[tokio::test]
 async fn maps_signing_failures_to_xml_statuses() {
     let (api, keys) = fixture().await;
-    create_project(&api, "Example", "").await;
+    put_project_meta(&api, "Example", "").await;
     let cases = [
         (
             SigningError::NotFound,
@@ -515,7 +536,7 @@ async fn maps_signing_failures_to_xml_statuses() {
 #[tokio::test]
 async fn absent_signing_facade_returns_service_unavailable() {
     let api = SourceApi::start().await;
-    create_project(&api, "Example", "").await;
+    put_project_meta(&api, "Example", "").await;
     for (method, uri) in [
         (Method::GET, "/source/Example/_pubkey"),
         (Method::GET, "/source/Example/_keyinfo"),
@@ -526,6 +547,209 @@ async fn absent_signing_facade_returns_service_unavailable() {
         api.call(method, uri, Some(ADMIN), "").await.assert_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "signing_service_unavailable",
+        );
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn project_meta_updates_backfill_only_after_enforcement_and_never_rotate() {
+    let (api, keys) = fixture().await;
+    put_project_meta(&api, "Existing", "<title>Original</title>").await;
+    put_project_meta(&api, "Existing", "<title>Enforcement off</title>").await;
+    assert!(
+        keys.take_calls().is_empty(),
+        "signing ran with enforcement off"
+    );
+
+    enforce_project_keys(&api).await;
+    put_project_meta(&api, "Existing", "<title>Backfilled</title>").await;
+    assert_eq!(
+        take_key_writes(&keys),
+        [Call::CreateKey(project("Existing"), None)]
+    );
+    put_project_meta(&api, "Existing", "<title>Updated again</title>").await;
+    assert!(
+        take_key_writes(&keys).is_empty(),
+        "existing key was changed"
+    );
+    api.close().await;
+}
+
+#[tokio::test]
+async fn project_meta_creates_keys_when_neither_the_project_nor_an_ancestor_has_one() {
+    let (api, keys) = fixture().await;
+    enforce_project_keys(&api).await;
+    put_project_meta(&api, "A", "").await;
+    assert_eq!(
+        take_key_writes(&keys),
+        [Call::CreateKey(project("A"), None)]
+    );
+    api.call(Method::GET, "/source/A/_pubkey", Some(BOB), "")
+        .await
+        .assert_status(StatusCode::OK);
+
+    put_project_meta(&api, "A:Child", "").await;
+    let inherited = api
+        .call(Method::GET, "/source/A:Child/_keyinfo", Some(BOB), "")
+        .await;
+    assert_eq!(keyinfo(&inherited).project, Some(project("A")));
+    assert!(
+        take_key_writes(&keys).is_empty(),
+        "inherited key was replaced"
+    );
+
+    keys.insert(ProjectKey {
+        owner: KeyOwner::Global,
+        ..sample_key()
+    });
+    put_project_meta(&api, "GlobalFallback", "").await;
+    assert_eq!(
+        take_key_writes(&keys),
+        [Call::CreateKey(project("GlobalFallback"), None)]
+    );
+
+    api.call(
+        Method::PUT,
+        "/source/home:alice/_meta",
+        Some(ALICE),
+        "<project><title>Alice's home</title></project>",
+    )
+    .await
+    .assert_ok();
+    assert_eq!(
+        take_key_writes(&keys),
+        [Call::CreateKey(project("home:alice"), None)]
+    );
+    api.close().await;
+}
+
+#[tokio::test]
+async fn lookup_only_signing_rejects_missing_keys_without_writing_project_metadata() {
+    const META: &str = "/source/Missing/_meta";
+    const BODY: &str = "<project><title>Missing signing key</title></project>";
+
+    let (api, keys) = fixture_with_keys(FakeProjectKeys::new(sample_key()).lookup_only()).await;
+    put_project_meta(&api, "A", "").await;
+    enforce_project_keys(&api).await;
+
+    api.call(Method::PUT, META, Some(BOB), BODY)
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "create_project_no_permission");
+    api.call(Method::PUT, META, Some(ADMIN), "<project><title></project>")
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "validation_failed");
+    assert!(
+        keys.take_calls().is_empty(),
+        "forbidden or malformed metadata reached signing"
+    );
+
+    api.call(Method::PUT, META, Some(ADMIN), BODY)
+        .await
+        .assert_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "signing_service_unavailable",
+        );
+    api.call(Method::GET, META, Some(ADMIN), "")
+        .await
+        .assert_error(StatusCode::NOT_FOUND, "unknown_project");
+    assert!(
+        take_key_writes(&keys).is_empty(),
+        "lookup-only signer was asked to write"
+    );
+
+    keys.insert(ProjectKey {
+        owner: KeyOwner::Project(project("A")),
+        ..sample_key()
+    });
+    put_project_meta(&api, "A:Child", "").await;
+    let inherited = api
+        .call(Method::GET, "/source/A:Child/_keyinfo", Some(BOB), "")
+        .await;
+    assert_eq!(keyinfo(&inherited).project, Some(project("A")));
+    assert!(
+        take_key_writes(&keys).is_empty(),
+        "inherited key was replaced"
+    );
+    api.close().await;
+}
+
+#[tokio::test]
+async fn failed_key_creation_leaves_committed_metadata_and_a_retry_backfills() {
+    const META: &str = "/source/Retry/_meta";
+    const TITLE: &str = "Committed before key creation";
+    const BODY: &str = "<project><title>Committed before key creation</title></project>";
+
+    let (api, keys) = fixture().await;
+    enforce_project_keys(&api).await;
+    keys.fail_create(SigningError::Unavailable);
+
+    api.call(Method::PUT, META, Some(ADMIN), BODY)
+        .await
+        .assert_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "signing_service_unavailable",
+        );
+    assert_eq!(
+        take_key_writes(&keys),
+        [Call::CreateKey(project("Retry"), None)]
+    );
+
+    let stored = api.call(Method::GET, META, Some(ADMIN), "").await;
+    stored.assert_status(StatusCode::OK);
+    let stored: ProjectMeta = xml::from_str(stored.text()).expect("persisted project metadata");
+    assert_eq!(stored.title.as_deref(), Some(TITLE));
+
+    api.call(Method::PUT, META, Some(ADMIN), BODY)
+        .await
+        .assert_ok();
+    assert_eq!(
+        take_key_writes(&keys),
+        [Call::CreateKey(project("Retry"), None)]
+    );
+    api.call(Method::GET, "/source/Retry/_pubkey", Some(BOB), "")
+        .await
+        .assert_status(StatusCode::OK);
+    api.close().await;
+}
+
+#[tokio::test]
+async fn maps_key_creation_errors_from_project_meta_put() {
+    let (api, keys) = fixture().await;
+    enforce_project_keys(&api).await;
+
+    for (name, error, status, code) in [
+        (
+            "Conflict",
+            SigningError::Conflict,
+            StatusCode::CONFLICT,
+            "signing_key_conflict",
+        ),
+        (
+            "Denied",
+            SigningError::PermissionDenied,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "signing_service_unavailable",
+        ),
+        (
+            "NotFound",
+            SigningError::NotFound,
+            StatusCode::NOT_FOUND,
+            "unknown_project",
+        ),
+    ] {
+        keys.fail_create(error);
+        api.call(
+            Method::PUT,
+            &format!("/source/{name}/_meta"),
+            Some(ADMIN),
+            "<project/>",
+        )
+        .await
+        .assert_error(status, code);
+        assert_eq!(
+            take_key_writes(&keys),
+            [Call::CreateKey(project(name), None)]
         );
     }
     api.close().await;

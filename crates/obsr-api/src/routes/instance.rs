@@ -230,6 +230,14 @@ async fn update_configuration(
     }
     tx.commit().await.map_err(ApiError::internal)?;
     state.authz.invalidate_settings().await;
+    if settings.enforce_project_keys
+        && state
+            .signing_keys
+            .as_deref()
+            .is_none_or(|keys| !keys.administrable())
+    {
+        tracing::warn!("enforce_project_keys is enabled without a configured signer");
+    }
 
     Ok(StatusCode::OK.into_response())
 }

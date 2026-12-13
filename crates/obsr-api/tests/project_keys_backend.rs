@@ -6,6 +6,7 @@ pub mod support;
 use std::sync::Arc;
 
 use axum::http::{Method, StatusCode, header};
+use obsr_api::ReadOnlyKeys;
 use obsr_backend::SigningKeys;
 use obsr_db::{
     sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedSecret},
@@ -21,6 +22,7 @@ use time::OffsetDateTime;
 
 const FACTORY: &str = "Factory";
 const ROLLING: &str = "Factory:Rolling";
+const PROJECT_META: &str = "<project><title/><description/></project>";
 
 struct KeyFixture {
     armored: &'static str,
@@ -59,15 +61,11 @@ const GLOBAL_KEY: KeyFixture = KeyFixture {
     expires: None,
 };
 
-async fn seed_keys(api: &SourceApi) {
+async fn seed_keys(api: &SourceApi, keys: &[(Option<&str>, &KeyFixture)]) {
     let mut tx = api.db().pool().begin().await.expect("begin key setup");
     // The repository requires an envelope, but public lookup never reads it.
     let envelope = WrappedSecret::new("unused".into(), vec![1]);
-    for (owner, key) in [
-        (Some(FACTORY), &ANCESTOR_KEY),
-        (Some(ROLLING), &PROJECT_KEY),
-        (None, &GLOBAL_KEY),
-    ] {
+    for &(owner, key) in keys {
         let project_id = if let Some(name) = owner {
             let name = name.parse().expect("valid fixture project name");
             let project = PgProjects
@@ -106,7 +104,7 @@ async fn seed_keys(api: &SourceApi) {
 #[tokio::test]
 async fn read_only_keys_keep_scope_and_armor_without_a_signer() {
     let api = SourceApi::configured(None, |api, db| {
-        api.with_signing_keys(Arc::new(SigningKeys::read_only(db.clone())))
+        api.with_signing_keys(Arc::new(ReadOnlyKeys(SigningKeys::read_only(db.clone()))))
     })
     .await;
     let cases = [
@@ -122,12 +120,20 @@ async fn read_only_keys_keep_scope_and_armor_without_a_signer() {
             Method::PUT,
             &format!("/source/{project}/_meta"),
             Some(ADMIN),
-            "<project><title/><description/></project>",
+            PROJECT_META,
         )
         .await
         .assert_ok();
     }
-    seed_keys(&api).await;
+    seed_keys(
+        &api,
+        &[
+            (Some(FACTORY), &ANCESTOR_KEY),
+            (Some(ROLLING), &PROJECT_KEY),
+            (None, &GLOBAL_KEY),
+        ],
+    )
+    .await;
 
     api.call(
         Method::POST,
@@ -198,6 +204,68 @@ async fn read_only_keys_keep_scope_and_armor_without_a_signer() {
             );
         }
     }
+
+    api.close().await;
+}
+
+#[tokio::test]
+async fn enforced_project_creation_accepts_an_ancestor_key_but_not_a_global_key() {
+    let api = SourceApi::configured(None, |api, db| {
+        api.with_signing_keys(Arc::new(ReadOnlyKeys(SigningKeys::read_only(db.clone()))))
+    })
+    .await;
+    api.call(
+        Method::PUT,
+        &format!("/source/{FACTORY}/_meta"),
+        Some(ADMIN),
+        PROJECT_META,
+    )
+    .await
+    .assert_ok();
+    seed_keys(&api, &[(None, &GLOBAL_KEY)]).await;
+    api.call(
+        Method::PUT,
+        "/configuration",
+        Some(ADMIN),
+        "<configuration><enforce_project_keys>on</enforce_project_keys></configuration>",
+    )
+    .await
+    .assert_status(StatusCode::OK);
+
+    for project in ["Unrelated", ROLLING] {
+        api.call(
+            Method::PUT,
+            &format!("/source/{project}/_meta"),
+            Some(ADMIN),
+            PROJECT_META,
+        )
+        .await
+        .assert_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "signing_service_unavailable",
+        );
+
+        let mut conn = api.db().pool().acquire().await.expect("connect for lookup");
+        let name = project.parse().expect("valid fixture project name");
+        assert!(
+            PgProjects
+                .get_by_name(&mut conn, &name)
+                .await
+                .expect("look up rejected project")
+                .is_none(),
+            "rejected project {project} was persisted"
+        );
+    }
+
+    seed_keys(&api, &[(Some(FACTORY), &ANCESTOR_KEY)]).await;
+    api.call(
+        Method::PUT,
+        &format!("/source/{ROLLING}/_meta"),
+        Some(ADMIN),
+        PROJECT_META,
+    )
+    .await
+    .assert_ok();
 
     api.close().await;
 }
