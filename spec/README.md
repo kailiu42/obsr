@@ -73,12 +73,26 @@ over gRPC and compares durable job state after every step.
 
 For a dispatch replay failure in `mbt-random`, download the
 `mbt-failures-<run_attempt>` artifact within seven days and inspect
-`dispatch-failure.txt`. Its trace number, ordered actions and picks, and
+`dispatch-primary-failure.txt` for the initial replay or `dispatch-failure.txt`
+for the known seeds. The trace number, ordered actions and picks, and
 error are the authoritative record of what failed. To regenerate the
 same set of traces, rerun the dispatch command with the `QUINT_SEED` and
 `OBSR_MBT_TRACES` printed in CI. The runner reads trace files in filesystem
 (`read_dir`) order, so a rerun may replay them in a different order and
 report a different trace number for the same failure.
+
+To rerun in CI, select **Verify Nightly → Run workflow** and set `quint_seed`
+to `0x` followed by 1–16 lowercase hex digits. Scheduled runs and blank inputs
+use a fresh random seed. After the initial replay, dispatch also runs 500
+traces per seed in `dispatch/mbt_known_seeds.txt`, even if the initial replay
+failed. These seeds add coverage; changing Quint or the spec can change the
+traces. The exact OBSR-198 regressions live in `dispatch_mbt_regress.qnt`:
+
+- `0xfd5aa598705d`: `supersedeInit` checks that repeating a discard does
+  not enqueue a second cancellation.
+- `0x379815e77d7c`: `staleFinishInit` checks that a stale finish ends stream
+  ownership, and `reapCancelledInit` checks that reaping a cancelled job
+  frees the slot for the next claim. The original CI timeout had no trace dump.
 
 ### Signing and publishing replay against the implementation
 

@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '7 2 * * *'
   workflow_dispatch:
+    inputs:
+      quint_seed:
+        description: 'MBT seed (0x followed by 1–16 lowercase hex digits; blank for random)'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -307,11 +312,18 @@ jobs:
       - name: Prepare random MBT replay
         id: mbt-env
         env:
+          QUINT_SEED: ${{ inputs.quint_seed }}
           OBSR_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/obsr?sslmode=disable
           OBSR_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.valkey.ports['6379'] }}
         run: |
           set -euo pipefail
-          QUINT_SEED="0x$(od -An -N6 -tx1 /dev/urandom | tr -d '[:space:]')"
+          if [[ -z "$QUINT_SEED" ]]; then
+            QUINT_SEED="0x$(od -An -N6 -tx1 /dev/urandom | tr -d '[:space:]')"
+          fi
+          if [[ ! "$QUINT_SEED" =~ ^0x[0-9a-f]{1,16}$ ]]; then
+            echo '::error::Expected quint_seed to match ^0x[0-9a-f]{1,16}$'
+            exit 1
+          fi
           printf 'QUINT_SEED=%s\n' "$QUINT_SEED"
           {
             printf 'QUINT_SEED=%s\n' "$QUINT_SEED"
@@ -320,6 +332,23 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Replay random dispatch traces
         run: cargo test --locked -p obsr-dispatcher --features mbt --test mbt_dispatch -- --nocapture
+      - name: Replay known dispatch seeds
+        if: ${{ !cancelled() && steps.mbt-env.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          # Keep the first dump if both dispatch steps fail.
+          if [[ -f target/mbt/dispatch-failure.txt ]]; then
+            mv target/mbt/dispatch-failure.txt target/mbt/dispatch-primary-failure.txt
+          fi
+          while read -r seed comment || [[ -n "$seed" ]]; do
+            [[ -z "$seed" || "$seed" == \#* ]] && continue
+            if [[ ! "$seed" =~ ^0x[0-9a-f]{1,16}$ || ( -n "$comment" && "$comment" != \#* ) ]]; then
+              echo '::error::Invalid entry in mbt_known_seeds.txt'
+              exit 1
+            fi
+            QUINT_SEED="$seed" cargo test --locked -p obsr-dispatcher --features mbt \
+              --test mbt_dispatch -- --nocapture dispatch_traces
+          done < spec/dispatch/mbt_known_seeds.txt
       - name: Replay random signing traces
         if: ${{ !cancelled() && steps.mbt-env.outcome == 'success' }}
         run: cargo test --locked -p obsr-repostore --features mbt --test mbt_sign -- --nocapture
