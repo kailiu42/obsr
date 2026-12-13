@@ -60,21 +60,25 @@ fn package_file() -> BinaryFile {
 }
 
 fn named_package_file(filename: &str, name: &str) -> BinaryFile {
+    package_file_with_header(filename, name, "1.0", "noarch")
+}
+
+fn package_file_with_header(filename: &str, name: &str, version: &str, arch: &str) -> BinaryFile {
     file(
         filename,
         BinaryKind::Package(Box::new(BinaryPackage {
             name: name.to_owned(),
             epoch: 4,
-            version: "1.0".to_owned(),
+            version: version.to_owned(),
             release: "2".to_owned(),
-            arch: "noarch".parse().expect("valid binary arch"),
+            arch: arch.parse().expect("valid binary arch"),
             hdrmd5: "ab00ab00ab00ab00ab00ab00ab00ab00"
                 .parse()
                 .expect("valid hdrmd5"),
             deps: BinaryDeps {
-                provides: vec![format!("{name} = 4:1.0-2")],
+                provides: vec![format!("{name} = 4:{version}-2")],
                 requires: vec!["/bin/sh".to_owned()],
-                source: Some(format!("{name}-1.0-2.src.rpm")),
+                source: Some(format!("{name}-{version}-2.src.rpm")),
                 ..BinaryDeps::default()
             },
         })),
@@ -504,6 +508,291 @@ async fn list_by_names_matches_package_headers_across_source_packages() {
             .await,
         Err(BuildError::InvalidInput)
     ));
+    tx.rollback().await.expect("finish aborted transaction");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn resolve_full_by_package_name_returns_only_the_selected_binary() {
+    const NAME: &str = "compat-alt-b";
+    const SELECTED_FILE: &str = "compat-alt-b-1.0-2.x86_64.rpm";
+
+    let (db, target, _) = fixture().await;
+    let mut tx = db.db().pool().begin().await.expect("begin import");
+    let producer = "source".parse().expect("valid producer");
+    let builds = index_files(
+        &mut tx,
+        &target,
+        &producer,
+        &[
+            package_file_with_header("compat-alt-b-1.0-2.src.rpm", NAME, "1.0", "src"),
+            package_file_with_header("compat-alt-b-0.9-2.x86_64.rpm", NAME, "0.9", "x86_64"),
+            package_file_with_header(SELECTED_FILE, NAME, "1.0", "x86_64"),
+        ],
+    )
+    .await;
+    let other_producer = "other-source".parse().expect("valid producer");
+    index_files(
+        &mut tx,
+        &target,
+        &other_producer,
+        &[named_package_file("compat-alt-b-1.0-2.noarch.rpm", NAME)],
+    )
+    .await;
+    let mut upload =
+        package_file_with_header("compat-alt-b-3.0-2.noarch.rpm", NAME, "3.0", "noarch");
+    upload.origin = BinaryOrigin::Upload;
+    index_files(&mut tx, &target, &Producer::Volatile, &[upload]).await;
+
+    let winner = builds
+        .iter()
+        .find(|build| build.file.filename.as_str() == SELECTED_FILE)
+        .expect("find the binary chosen for :full");
+    PgBinaries
+        .set_full_entries(
+            &mut tx,
+            &target,
+            &[full_entry("compat-alt-b.rpm", winner.id)],
+            3,
+        )
+        .await
+        .expect("select one of the same-name binaries");
+
+    let resolved = PgBinaries
+        .resolve_full_by_package_name(&mut tx, &target, NAME)
+        .await
+        .expect("look up the selected binary by its header name")
+        .expect("return the single selection");
+    assert_eq!(&resolved.binary, winner);
+    assert_eq!(resolved.name.as_str(), "compat-alt-b.rpm");
+    assert_eq!(resolved.listed_name().as_str(), "compat-alt-b.rpm");
+
+    tx.rollback().await.expect("finish lookup transaction");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn resolve_full_by_package_name_lists_selected_upload_under_its_original_filename() {
+    const UPLOAD_FILENAME: &str = "compat-alt-b-1.0-2.noarch.rpm";
+
+    let (db, target, _) = fixture().await;
+    let mut tx = db.db().pool().begin().await.expect("begin import");
+    let mut upload = named_package_file(UPLOAD_FILENAME, "compat-alt-b");
+    upload.origin = BinaryOrigin::Upload;
+    let uploads = index_files(&mut tx, &target, &Producer::Volatile, &[upload]).await;
+    PgBinaries
+        .set_full_entries(
+            &mut tx,
+            &target,
+            &[full_entry("compat-alt-b.rpm", uploads[0].id)],
+            1,
+        )
+        .await
+        .expect("select the upload");
+
+    let resolved = PgBinaries
+        .resolve_full_by_package_name(&mut tx, &target, "compat-alt-b")
+        .await
+        .expect("look up the selected upload by its header name")
+        .expect("return the upload selection");
+    assert_eq!(resolved.binary, uploads[0]);
+    assert_eq!(resolved.name.as_str(), "compat-alt-b.rpm");
+    assert_eq!(resolved.listed_name().as_str(), UPLOAD_FILENAME);
+
+    tx.rollback().await.expect("finish lookup transaction");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn resolve_full_by_package_name_uses_a_separate_namespace_from_exact_lookup() {
+    let (db, target, _) = fixture().await;
+    let mut tx = db.db().pool().begin().await.expect("begin import");
+    let producer = "source".parse().expect("valid producer");
+    let builds = index_files(
+        &mut tx,
+        &target,
+        &producer,
+        &[
+            named_package_file("compat-alt-b-1.0-2.noarch.rpm", "compat-alt-b"),
+            named_package_file("other-1.0-2.noarch.rpm", "other"),
+            named_package_file("other.rpm-1.0-2.noarch.rpm", "other.rpm"),
+        ],
+    )
+    .await;
+    PgBinaries
+        .set_full_entries(
+            &mut tx,
+            &target,
+            &[
+                full_entry("compat-alt-b.rpm", builds[0].id),
+                full_entry("other.rpm", builds[1].id),
+                full_entry("other.rpm.rpm", builds[2].id),
+            ],
+            1,
+        )
+        .await
+        .expect("select distinct aliases, one of which is another package's header name");
+
+    for (name, exact_match, header_match) in [
+        ("compat-alt-b.rpm", &builds[0], None),
+        ("other.rpm", &builds[1], Some(&builds[2])),
+    ] {
+        let full_name = name.parse().expect("valid full name");
+        let exact = PgBinaries
+            .resolve_full(&mut tx, &target, &[full_name])
+            .await
+            .expect("look up the exact :full name");
+        let [exact] = exact.as_slice() else {
+            panic!("expected one exact match for {name}, got {exact:?}");
+        };
+        assert_eq!(&exact.binary, exact_match, "exact lookup of {name}");
+
+        let by_header = PgBinaries
+            .resolve_full_by_package_name(&mut tx, &target, name)
+            .await
+            .expect("look up by package header name");
+        assert_eq!(
+            by_header.as_ref().map(|resolved| &resolved.binary),
+            header_match,
+            "header lookup of {name}"
+        );
+    }
+
+    tx.rollback().await.expect("finish lookup transaction");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn resolve_full_by_package_name_ignores_files_outside_the_target_package_selections() {
+    let (db, target, other_repo) = fixture().await;
+    let mut tx = db.db().pool().begin().await.expect("begin import");
+    let producer = "source".parse().expect("valid producer");
+    let local = index_files(
+        &mut tx,
+        &target,
+        &producer,
+        &[
+            file("build.log", BinaryKind::Other),
+            package_file_with_header("source-only-1.0-2.src.rpm", "source-only", "1.0", "src"),
+            named_package_file("unselected-1.0-2.noarch.rpm", "unselected"),
+        ],
+    )
+    .await;
+    PgBinaries
+        .set_full_entries(&mut tx, &target, &[full_entry("build.log", local[0].id)], 1)
+        .await
+        .expect("select only the non-package file on the requested target");
+
+    for (other_target, name, filename) in [
+        (
+            Target {
+                repository_id: other_repo,
+                arch: target.arch.clone(),
+            },
+            "other-repository",
+            "other-repository.rpm",
+        ),
+        (
+            Target {
+                repository_id: target.repository_id,
+                arch: "aarch64".parse().expect("valid arch"),
+            },
+            "other-arch",
+            "other-arch.rpm",
+        ),
+    ] {
+        let files = index_files(
+            &mut tx,
+            &other_target,
+            &producer,
+            &[named_package_file(filename, name)],
+        )
+        .await;
+        PgBinaries
+            .set_full_entries(
+                &mut tx,
+                &other_target,
+                &[full_entry(filename, files[0].id)],
+                1,
+            )
+            .await
+            .expect("select the matching package outside the requested target");
+    }
+
+    for name in [
+        "unknown",
+        "source-only",
+        "unselected",
+        "build.log",
+        "other-repository",
+        "other-arch",
+    ] {
+        let resolved = PgBinaries
+            .resolve_full_by_package_name(&mut tx, &target, name)
+            .await
+            .expect("an absent package selection is not an error");
+        assert_eq!(resolved, None, "unexpected selection for {name}");
+    }
+
+    tx.rollback().await.expect("finish lookup transaction");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn resolve_full_by_package_name_rejects_ambiguous_selections_and_nul() {
+    let (db, target, _) = fixture().await;
+    let mut tx = db.db().pool().begin().await.expect("begin import");
+    let producer = "source".parse().expect("valid producer");
+    let builds = index_files(
+        &mut tx,
+        &target,
+        &producer,
+        &[
+            package_file(),
+            package_file_with_header("example-1.0-2.x86_64.rpm", "example", "1.0", "x86_64"),
+        ],
+    )
+    .await;
+    PgBinaries
+        .set_full_entries(
+            &mut tx,
+            &target,
+            &[
+                full_entry("example.rpm", builds[0].id),
+                full_entry("example-alt.rpm", builds[1].id),
+            ],
+            1,
+        )
+        .await
+        .expect("create two selections with the same header name");
+
+    let ambiguous = PgBinaries
+        .resolve_full_by_package_name(&mut tx, &target, "example")
+        .await;
+    assert!(
+        matches!(ambiguous, Err(BuildError::InvalidInput)),
+        "expected ambiguous selections to be rejected, got {ambiguous:?}"
+    );
+
+    sqlx::query("SELECT 1 / 0")
+        .execute(&mut *tx)
+        .await
+        .expect_err("abort the transaction to detect unexpected queries");
+    assert_eq!(
+        PgBinaries
+            .resolve_full_by_package_name(&mut tx, &target, "")
+            .await
+            .expect("an empty name must not query PostgreSQL"),
+        None
+    );
+    let nul = PgBinaries
+        .resolve_full_by_package_name(&mut tx, &target, "example\0other")
+        .await;
+    assert!(
+        matches!(nul, Err(BuildError::InvalidInput)),
+        "expected NUL to be rejected before querying PostgreSQL, got {nul:?}"
+    );
+
     tx.rollback().await.expect("finish aborted transaction");
     db.close().await;
 }

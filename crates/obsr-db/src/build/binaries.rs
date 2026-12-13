@@ -380,6 +380,32 @@ pub trait BinaryRepository: Send + Sync {
         target: &Target,
         names: &[FileName],
     ) -> impl Future<Output = Result<Vec<FullBinary>, BuildError>> + Send;
+
+    /// Resolves a package header name to its selected `:full` entry.
+    ///
+    /// This is the `pkgnames` fallback in upstream `bs_repserver:1543-1562`.
+    /// First try [`Self::resolve_full`] with a [`FullBinary::listed_name`]
+    /// match, then [`Self::find_file`] for [`Producer::Volatile`]. Use
+    /// `listed_name()` for the download name and content type: it retains
+    /// the upload filename or gives the canonical `<name>.<suffix>` for builds.
+    ///
+    /// Selection happens before lookup: `BuildResult.pm:198` excludes source
+    /// RPMs and `BuildRepo.pm:153-178,306-340` keeps one entry per name
+    /// (first producer, `volatile_cmp` within it). `obsr-repostore` mirrors
+    /// this in `full/select.rs`; this query never re-ranks versions or arches.
+    /// Empty and unknown names return `None`. Module filtering, DoD and
+    /// `container:` resolution are not supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::InvalidInput`] for NUL or multiple selected
+    /// entries for one name, or propagates database and decoding failures.
+    fn resolve_full_by_package_name(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<FullBinary>, BuildError>> + Send;
 }
 
 /// Stateless PostgreSQL implementation of [`BinaryRepository`].
@@ -721,6 +747,45 @@ impl BinaryRepository for PgBinaries {
         .map(FullBinary::try_from)
         .collect()
     }
+
+    async fn resolve_full_by_package_name(
+        &self,
+        conn: &mut PgConnection,
+        target: &Target,
+        name: &str,
+    ) -> Result<Option<FullBinary>, BuildError> {
+        let Some(name) = package_lookup_name(name)? else {
+            return Ok(None);
+        };
+        let mut rows = sqlx::query_as!(
+            BinaryRow,
+            r#"SELECT b.id, b.package_name, b.filename, b.kind, b.name, b.epoch, b.version, b.release,
+                      b.binary_arch, b.hdrmd5, b.sha256, b.size, b.mtime, b.deps, b.job_id,
+                      b.job_attempt, f.name AS "full_name?"
+               FROM binaries b
+               JOIN binary_full_entries f
+                 ON (f.binary_id, f.repository_id, f.arch) = (b.id, b.repository_id, b.arch)
+               WHERE b.repository_id = $1 AND b.arch = $2 AND b.kind = 'package' AND b.name = $3
+               ORDER BY f.name
+               LIMIT 2"#,
+            target.repository_id,
+            target.arch.as_str(),
+            name,
+        )
+        .fetch_all(conn)
+        .await?;
+        if rows.len() > 1 {
+            return Err(BuildError::InvalidInput);
+        }
+        rows.pop().map(FullBinary::try_from).transpose()
+    }
+}
+
+fn package_lookup_name(name: &str) -> Result<Option<&str>, BuildError> {
+    if name.contains('\0') {
+        return Err(BuildError::InvalidInput);
+    }
+    Ok((!name.is_empty()).then_some(name))
 }
 
 async fn advance_generation(
@@ -947,6 +1012,19 @@ impl TryFrom<BinaryRow> for Binary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_lookup_does_not_strip_filename_suffixes() {
+        assert_eq!(
+            package_lookup_name("foo.rpm").expect("valid"),
+            Some("foo.rpm")
+        );
+        assert_eq!(package_lookup_name("").expect("empty name"), None);
+        assert!(matches!(
+            package_lookup_name("foo\0.rpm"),
+            Err(BuildError::InvalidInput)
+        ));
+    }
 
     #[test]
     fn inconsistent_stored_origins_are_not_exposed_as_uploads_or_jobs() {
