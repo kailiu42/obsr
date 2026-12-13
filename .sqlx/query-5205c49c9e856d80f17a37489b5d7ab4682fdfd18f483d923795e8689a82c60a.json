@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.name, j.deleted_at FROM projects j WHERE j.id <> $1 AND j.id IN (\n             SELECT r.project_id FROM repositories t\n             JOIN repository_paths p ON p.target_repository_id = t.id\n             JOIN repositories r ON r.id = p.repository_id\n             JOIN projects target ON target.id = t.project_id\n             WHERE t.project_id = $1 AND (target.name, t.name) <> ('deleted', 'deleted')\n         )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "deleted_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "deleted_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "5205c49c9e856d80f17a37489b5d7ab4682fdfd18f483d923795e8689a82c60a"
+}

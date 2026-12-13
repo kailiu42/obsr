@@ -5,6 +5,7 @@ pub mod meta_revisions;
 pub mod packages;
 pub mod prjconf;
 pub mod projects;
+pub mod references;
 pub mod revisions;
 
 /// Selects whether listings also return soft-deleted records.

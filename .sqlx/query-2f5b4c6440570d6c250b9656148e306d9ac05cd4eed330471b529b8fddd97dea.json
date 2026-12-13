@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH changed AS (\n             UPDATE packages p SET devel_package_id = NULL, updated_at = now()\n             FROM packages t WHERE p.devel_package_id = t.id AND t.project_id = $1\n               AND p.project_id <> $1 RETURNING p.id, p.project_id, p.name, p.deleted_at\n           ) SELECT j.name AS project, p.name AS \"package!\" FROM changed p\n             JOIN projects j ON j.id = p.project_id\n             WHERE p.deleted_at IS NULL AND j.deleted_at IS NULL ORDER BY p.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "project",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "package!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "2f5b4c6440570d6c250b9656148e306d9ac05cd4eed330471b529b8fddd97dea"
+}

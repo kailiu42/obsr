@@ -1,0 +1,391 @@
+use std::fmt::Debug;
+use std::future::Future;
+use std::pin::pin;
+use std::time::Duration;
+
+use obsr_db::source::meta::{MetaError, RepositoryPathKind};
+use obsr_db::source::packages::{PackageError, PackageRepository, PgPackages};
+use obsr_db::source::projects::{PgProjects, ProjectError, ProjectMetaSpec, ProjectRepository};
+use sqlx::{PgPool, PgTransaction};
+use tokio::time::{sleep, timeout};
+
+use super::{
+    create_package, create_project, fixture, package_meta, path, project_link, project_meta,
+    repository,
+};
+
+const DEADLINE: Duration = Duration::from_secs(5);
+
+async fn backend_pid(tx: &mut PgTransaction<'_>) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut **tx)
+        .await
+        .expect("read transaction backend ID")
+}
+
+async fn finish_after_blocker_commits<T: Debug>(
+    pool: &PgPool,
+    mut blocker: PgTransaction<'_>,
+    waiters: &[i32],
+    operations: impl Future<Output = T>,
+) -> T {
+    let blocker_pid = backend_pid(&mut blocker).await;
+    timeout(DEADLINE, async {
+        let mut operations = pin!(operations);
+        tokio::select! {
+            result = &mut operations => {
+                panic!("transactions {waiters:?} finished without waiting for {blocker_pid}: {result:?}");
+            }
+            () = async {
+                for &waiter in waiters {
+                    while !sqlx::query_scalar::<_, bool>("SELECT $1 = ANY(pg_blocking_pids($2))")
+                        .bind(blocker_pid)
+                        .bind(waiter)
+                        .fetch_one(pool)
+                        .await
+                        .expect("inspect source reference lock wait")
+                    {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            } => {}
+        }
+        blocker
+            .commit()
+            .await
+            .expect("commit the blocking transaction");
+        operations.await
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("transactions {waiters:?} must wait for {blocker_pid} and resume after it commits")
+    })
+}
+
+async fn create_project_with_repo(tx: &mut PgTransaction<'_>, name: &str) -> i64 {
+    let project_id = create_project(tx, name).await;
+    PgProjects
+        .replace_meta(
+            tx,
+            project_id,
+            &project_meta(vec![repository("build", vec![])]),
+        )
+        .await
+        .expect("create the project's build repository");
+    project_id
+}
+
+fn path_meta(target: &str) -> ProjectMetaSpec {
+    project_meta(vec![repository(
+        "build",
+        vec![path(RepositoryPathKind::Path, target, "build")],
+    )])
+}
+
+async fn load_project_meta(pool: &PgPool, project_id: i64) -> ProjectMetaSpec {
+    let mut conn = pool.acquire().await.expect("acquire metadata reader");
+    PgProjects
+        .load_meta(&mut conn, project_id)
+        .await
+        .expect("load committed project metadata")
+}
+
+#[tokio::test]
+async fn project_writers_wait_for_deletion_and_reject_archived_targets() {
+    let db = fixture().await;
+    let pool = db.db().pool();
+    let mut setup = pool.begin().await.expect("begin fixture setup");
+    let path_target = create_project_with_repo(&mut setup, "PathTarget").await;
+    let link_target = create_project(&mut setup, "LinkTarget").await;
+    let devel_target = create_project(&mut setup, "DevelTarget").await;
+    let path_source = create_project(&mut setup, "PathSource").await;
+    let link_source = create_project(&mut setup, "LinkSource").await;
+    let devel_source = create_project(&mut setup, "DevelSource").await;
+    setup.commit().await.expect("commit the fixture");
+
+    let mut deletion = pool.begin().await.expect("begin project deletion");
+    // Separate target rows keep each writer directly blocked by the deletion.
+    for target in [path_target, link_target, devel_target] {
+        PgProjects
+            .soft_delete(&mut deletion, target)
+            .await
+            .expect("archive the target without committing yet");
+    }
+
+    let mut path_writer = pool.begin().await.expect("begin path replacement");
+    let mut link_writer = pool.begin().await.expect("begin link replacement");
+    let mut devel_writer = pool
+        .begin()
+        .await
+        .expect("begin development project replacement");
+    let waiters = [
+        backend_pid(&mut path_writer).await,
+        backend_pid(&mut link_writer).await,
+        backend_pid(&mut devel_writer).await,
+    ];
+    let path_spec = path_meta("PathTarget");
+    let link_spec = ProjectMetaSpec {
+        links: vec![project_link("LinkTarget")],
+        ..ProjectMetaSpec::default()
+    };
+    let mut devel_spec = ProjectMetaSpec::default();
+    devel_spec.fields.devel_project = Some("DevelTarget".parse().expect("valid project name"));
+
+    let (path_result, link_result, devel_result) =
+        finish_after_blocker_commits(pool, deletion, &waiters, async {
+            tokio::join!(
+                PgProjects.replace_meta(&mut path_writer, path_source, &path_spec),
+                PgProjects.replace_meta(&mut link_writer, link_source, &link_spec),
+                PgProjects.replace_meta(&mut devel_writer, devel_source, &devel_spec),
+            )
+        })
+        .await;
+    assert!(
+        matches!(&path_result, Err(ProjectError::Meta(MetaError::UnknownRepository(repo))) if repo.as_str() == "build"),
+        "expected the archived path target to be rejected: {path_result:?}"
+    );
+    for (target, result) in [("LinkTarget", link_result), ("DevelTarget", devel_result)] {
+        assert!(
+            matches!(&result, Err(ProjectError::UnknownProject(project)) if project.as_str() == target),
+            "expected the archived project {target} to be rejected: {result:?}"
+        );
+    }
+    path_writer
+        .rollback()
+        .await
+        .expect("roll back rejected path");
+    link_writer
+        .rollback()
+        .await
+        .expect("roll back rejected link");
+    devel_writer
+        .rollback()
+        .await
+        .expect("roll back rejected development project");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn package_writer_waits_for_deletion_and_rejects_archived_target() {
+    let db = fixture().await;
+    let pool = db.db().pool();
+    let mut setup = pool.begin().await.expect("begin fixture setup");
+    let target_project = create_project(&mut setup, "Target").await;
+    let source_project = create_project(&mut setup, "Source").await;
+    let target = create_package(&mut setup, target_project, "target").await;
+    let source = create_package(&mut setup, source_project, "source").await;
+    setup.commit().await.expect("commit the fixture");
+
+    let mut deletion = pool.begin().await.expect("begin package deletion");
+    PgPackages
+        .soft_delete(&mut deletion, target)
+        .await
+        .expect("archive the target without committing yet");
+
+    let mut writer = pool.begin().await.expect("begin package replacement");
+    let writer_pid = backend_pid(&mut writer).await;
+    let spec = package_meta("Target", "target");
+    let result = finish_after_blocker_commits(
+        pool,
+        deletion,
+        &[writer_pid],
+        PgPackages.replace_meta(&mut writer, source, &spec),
+    )
+    .await;
+    assert!(
+        matches!(&result, Err(PackageError::UnknownDevelopmentPackage { project, package })
+            if project.as_str() == "Target" && package.as_str() == "target"),
+        "expected the archived development package to be rejected: {result:?}"
+    );
+    writer
+        .rollback()
+        .await
+        .expect("roll back rejected package metadata");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn project_deletion_check_waits_for_writer_and_sees_the_committed_path() {
+    let db = fixture().await;
+    let pool = db.db().pool();
+    let mut setup = pool.begin().await.expect("begin fixture setup");
+    let target = create_project_with_repo(&mut setup, "Target").await;
+    let source = create_project(&mut setup, "Source").await;
+    setup.commit().await.expect("commit the fixture");
+
+    let mut writer = pool.begin().await.expect("begin project replacement");
+    PgProjects
+        .replace_meta(&mut writer, source, &path_meta("Target"))
+        .await
+        .expect("leave the new path uncommitted");
+
+    let mut deletion = pool.begin().await.expect("begin project deletion check");
+    let deletion_pid = backend_pid(&mut deletion).await;
+    let referrers = finish_after_blocker_commits(
+        pool,
+        writer,
+        &[deletion_pid],
+        PgProjects.deletion_referrers(&mut deletion, target),
+    )
+    .await
+    .expect("read deletion referrers after the writer commits");
+    let [referrer] = referrers.repository_paths.as_slice() else {
+        panic!("expected the committed path: {referrers:?}");
+    };
+    assert_eq!(
+        (
+            referrer.project.as_str(),
+            referrer.repository.as_str(),
+            referrer.kind,
+            referrer.target.as_str(),
+        ),
+        ("Source", "build", RepositoryPathKind::Path, "build")
+    );
+    deletion.rollback().await.expect("release deletion lock");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn project_deletion_check_waits_for_writer_and_sees_the_committed_package_reference() {
+    let db = fixture().await;
+    let pool = db.db().pool();
+    let mut setup = pool.begin().await.expect("begin fixture setup");
+    let target = create_project(&mut setup, "Target").await;
+    let source = create_project(&mut setup, "Source").await;
+    create_package(&mut setup, target, "target").await;
+    let source_package = create_package(&mut setup, source, "source").await;
+    setup.commit().await.expect("commit the fixture");
+
+    let mut writer = pool.begin().await.expect("begin package replacement");
+    PgPackages
+        .replace_meta(
+            &mut writer,
+            source_package,
+            &package_meta("Target", "target"),
+        )
+        .await
+        .expect("leave the new development package reference uncommitted");
+
+    let mut deletion = pool.begin().await.expect("begin project deletion check");
+    let deletion_pid = backend_pid(&mut deletion).await;
+    let referrers = finish_after_blocker_commits(
+        pool,
+        writer,
+        &[deletion_pid],
+        PgProjects.deletion_referrers(&mut deletion, target),
+    )
+    .await
+    .expect("read deletion referrers after the writer commits");
+    let [referrer] = referrers.devel_packages.as_slice() else {
+        panic!("expected the committed development package reference: {referrers:?}");
+    };
+    assert_eq!(
+        (
+            referrer.project.as_str(),
+            referrer.package.as_str(),
+            referrer.target.as_str(),
+        ),
+        ("Source", "source", "target")
+    );
+    deletion.rollback().await.expect("release deletion lock");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn concurrent_detaches_reuse_one_placeholder() {
+    let db = fixture().await;
+    let pool = db.db().pool();
+    let mut setup = pool.begin().await.expect("begin fixture setup");
+    let first_target = create_project_with_repo(&mut setup, "FirstTarget").await;
+    let second_target = create_project_with_repo(&mut setup, "SecondTarget").await;
+    let first_source = create_project(&mut setup, "FirstSource").await;
+    let second_source = create_project(&mut setup, "SecondSource").await;
+    PgProjects
+        .replace_meta(&mut setup, first_source, &path_meta("FirstTarget"))
+        .await
+        .expect("seed the first path");
+    PgProjects
+        .replace_meta(&mut setup, second_source, &path_meta("SecondTarget"))
+        .await
+        .expect("seed the second path");
+    setup.commit().await.expect("commit the fixture");
+
+    let mut first = pool.begin().await.expect("begin first detach");
+    let first_detached = PgProjects
+        .detach_referrers(&mut first, first_target)
+        .await
+        .expect("create the placeholder without committing yet");
+
+    let mut second = pool.begin().await.expect("begin second detach");
+    let second_pid = backend_pid(&mut second).await;
+    let second_detached = finish_after_blocker_commits(
+        pool,
+        first,
+        &[second_pid],
+        PgProjects.detach_referrers(&mut second, second_target),
+    )
+    .await
+    .expect("detach a different target after the placeholder is committed");
+    second.commit().await.expect("commit second detach");
+
+    assert!(
+        first_detached.created_placeholder,
+        "the first detach must create the placeholder"
+    );
+    assert!(
+        !second_detached.created_placeholder,
+        "the second detach must reuse the placeholder"
+    );
+    let placeholder_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM projects WHERE name = 'deleted'")
+            .fetch_one(pool)
+            .await
+            .expect("count placeholder projects");
+    assert_eq!(
+        placeholder_count, 1,
+        "both detaches must use one placeholder"
+    );
+    let expected = vec![repository(
+        "build",
+        vec![path(RepositoryPathKind::Path, "deleted", "deleted")],
+    )];
+    for source in [first_source, second_source] {
+        let meta = load_project_meta(pool, source).await;
+        assert_eq!(
+            meta.children.repositories, expected,
+            "source {source} must point to the placeholder"
+        );
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn mutual_paths_can_be_written_without_waiting_for_the_other_commit() {
+    let db = fixture().await;
+    let pool = db.db().pool();
+    let mut setup = pool.begin().await.expect("begin fixture setup");
+    let left = create_project_with_repo(&mut setup, "Left").await;
+    let right = create_project_with_repo(&mut setup, "Right").await;
+    setup.commit().await.expect("commit the fixture");
+
+    let left_spec = path_meta("Right");
+    let right_spec = path_meta("Left");
+    let mut left_writer = pool.begin().await.expect("begin left replacement");
+    let mut right_writer = pool.begin().await.expect("begin right replacement");
+    // Do not commit either transaction until both have acquired all their locks.
+    let (left_result, right_result) = timeout(DEADLINE, async {
+        tokio::join!(
+            PgProjects.replace_meta(&mut left_writer, left, &left_spec),
+            PgProjects.replace_meta(&mut right_writer, right, &right_spec),
+        )
+    })
+    .await
+    .expect("both replacements must finish without waiting for a commit");
+    left_result.expect("write the path from Left to Right");
+    right_result.expect("write the path from Right to Left");
+    left_writer.commit().await.expect("commit left path");
+    right_writer.commit().await.expect("commit right path");
+    assert_eq!(load_project_meta(pool, left).await, left_spec);
+    assert_eq!(load_project_meta(pool, right).await, right_spec);
+    db.close().await;
+}

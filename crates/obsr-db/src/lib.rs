@@ -12,7 +12,7 @@
 //! [`transitions::TransitionExport`] exposes the durable state machines for
 //! model drift checks. The `testing` feature adds hooks for isolated databases.
 //!
-//! RFC-0001 §§4–5; OBSR-5, OBSR-9, OBSR-12, and OBSR-73.
+//! RFC-0001 §§4–5; OBSR-5, OBSR-9, OBSR-12, OBSR-73, and OBSR-89.
 
 pub mod advisory;
 pub mod auth;

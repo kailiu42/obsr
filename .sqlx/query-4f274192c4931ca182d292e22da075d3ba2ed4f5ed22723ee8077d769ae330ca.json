@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id FROM projects WHERE name = $1 AND deleted_at IS NULL",
+  "query": "SELECT id FROM repositories WHERE project_id = $1 AND name = $2",
   "describe": {
     "columns": [
       {
@@ -9,7 +9,7 @@
         "type_info": "Int8",
         "origin": {
           "Table": {
-            "table": "projects",
+            "table": "repositories",
             "name": "id"
           }
         }
@@ -17,6 +17,7 @@
     ],
     "parameters": {
       "Left": [
+        "Int8",
         "Text"
       ]
     },
@@ -24,5 +25,5 @@
       false
     ]
   },
-  "hash": "b3e68edaee312b7185baeed8a07ca342b4991f4a8f0897d8bb90407d27fc4f2e"
+  "hash": "4f274192c4931ca182d292e22da075d3ba2ed4f5ed22723ee8077d769ae330ca"
 }

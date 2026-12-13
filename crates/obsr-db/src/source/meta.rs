@@ -1,6 +1,6 @@
 //! Normalized repository, flag, and role metadata for projects and packages.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::num::TryFromIntError;
 
 use obsr_model::types::{
@@ -173,8 +173,9 @@ pub(crate) async fn replace_project_children(
     tx: &mut PgTransaction<'_>,
     project_id: i64,
     children: &ProjectMetaChildren,
+    external_paths: &HashMap<&Prp, i64>,
 ) -> Result<(), MetaError> {
-    replace_repositories(tx, project_id, &children.repositories).await?;
+    replace_repositories(tx, project_id, &children.repositories, external_paths).await?;
     replace_assignments(
         tx,
         project_id,
@@ -203,10 +204,42 @@ pub(crate) async fn replace_package_children(
     .await
 }
 
+pub(super) async fn lock_external_paths<'a>(
+    tx: &mut PgTransaction<'_>,
+    project_name: &str,
+    repositories: &'a [RepositorySpec],
+) -> Result<HashMap<&'a Prp, i64>, MetaError> {
+    let mut ids = HashMap::new();
+    for repo in repositories {
+        for path in &repo.paths {
+            let target = &path.target;
+            if target.project().as_str() == project_name {
+                continue;
+            }
+            let Entry::Vacant(entry) = ids.entry(target) else {
+                continue;
+            };
+            let id = sqlx::query_scalar!(
+                "SELECT repo.id FROM repositories repo JOIN projects project ON project.id = repo.project_id
+                 WHERE project.name = $1 AND project.deleted_at IS NULL AND repo.name = $2
+                 FOR KEY SHARE OF project",
+                target.project().as_str(),
+                target.repository().as_str(),
+            )
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or_else(|| MetaError::UnknownRepository(target.repository().clone()))?;
+            entry.insert(id);
+        }
+    }
+    Ok(ids)
+}
+
 async fn replace_repositories(
     tx: &mut PgTransaction<'_>,
     project_id: i64,
     repositories: &[RepositorySpec],
+    external_paths: &HashMap<&Prp, i64>,
 ) -> Result<(), MetaError> {
     let mut seen = HashSet::with_capacity(repositories.len());
     for repository in repositories {
@@ -271,7 +304,22 @@ async fn replace_repositories(
                 .filter(|path| path.kind == kind)
                 .enumerate()
             {
-                insert_path(tx, id, i32::try_from(position)?, path).await?;
+                let position = i32::try_from(position)?;
+                let target_id = match external_paths.get(&path.target) {
+                    Some(&id) => id,
+                    // The local repository can have been created by this replacement.
+                    None => sqlx::query_scalar!(
+                        "SELECT id FROM repositories WHERE project_id = $1 AND name = $2",
+                        project_id,
+                        path.target.repository().as_str(),
+                    )
+                    .fetch_optional(&mut **tx)
+                    .await?
+                    .ok_or_else(|| {
+                        MetaError::UnknownRepository(path.target.repository().clone())
+                    })?,
+                };
+                insert_path(tx, id, position, path, target_id).await?;
             }
         }
         for (position, arch) in repository.architectures.iter().enumerate() {
@@ -299,29 +347,25 @@ async fn insert_path(
     repository_id: i64,
     position: i32,
     path: &RepositoryPathSpec,
+    target_id: i64,
 ) -> Result<(), MetaError> {
-    let target = path.target.repository();
-    let inserted = sqlx::query!(
+    sqlx::query!(
         "INSERT INTO repository_paths (repository_id, kind, position, target_repository_id)
-         SELECT $1, $2, $3, repo.id
-         FROM repositories repo JOIN projects project ON project.id = repo.project_id
-         WHERE project.name = $4 AND project.deleted_at IS NULL AND repo.name = $5",
+         VALUES ($1, $2, $3, $4)",
         repository_id,
         path.kind.as_str(),
         position,
-        path.target.project().as_str(),
-        target.as_str(),
+        target_id,
     )
     .execute(&mut **tx)
     .await
     .map_err(|error| match constraint(&error) {
-        Some("repository_paths_target_fk") => MetaError::UnknownRepository(target.clone()),
+        Some("repository_paths_target_fk") => {
+            MetaError::UnknownRepository(path.target.repository().clone())
+        }
         Some("repository_paths_target_key") => MetaError::DuplicatePath,
         _ => error.into(),
     })?;
-    if inserted.rows_affected() == 0 {
-        return Err(MetaError::UnknownRepository(target.clone()));
-    }
     Ok(())
 }
 

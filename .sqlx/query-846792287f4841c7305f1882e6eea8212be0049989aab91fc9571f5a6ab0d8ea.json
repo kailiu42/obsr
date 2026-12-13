@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE projects SET title = 'Place holder for a deleted project instance' WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "846792287f4841c7305f1882e6eea8212be0049989aab91fc9571f5a6ab0d8ea"
+}
