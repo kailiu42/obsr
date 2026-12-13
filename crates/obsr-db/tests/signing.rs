@@ -198,6 +198,294 @@ async fn signing_keys_inherit_only_from_live_projects_and_rotate_per_scope() {
 }
 
 #[tokio::test]
+async fn retiring_a_project_key_falls_back_and_purges_its_envelope() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let src = shard(pool, "src", "sources").await;
+    let repo = shard(pool, "repo", "repositories").await;
+    let solo = project(pool, "Solo", src, repo).await;
+    let solo_name = "Solo".parse().expect("valid project name");
+    let solo_key = install_key(pool, Some(solo), V4).await;
+    let keys = PgSigningKeys;
+    let secret = signing_secret();
+    let mut conn = pool.acquire().await.expect("connect for key reads");
+
+    let mut tx = begin_read_committed(pool).await;
+    let retired = keys
+        .retire_project_key(&mut tx, solo)
+        .await
+        .expect("retire standalone key")
+        .expect("standalone project has an active key");
+    assert_eq!(retired.id, solo_key.id);
+    tx.rollback().await.expect("roll back retirement");
+    assert_eq!(
+        keys.resolve(&mut conn, &solo_name)
+            .await
+            .expect("resolve after rollback")
+            .as_ref(),
+        Some(&solo_key),
+    );
+    assert_key_secret(&mut conn, solo_key.id, &secret).await;
+
+    let mut tx = begin_read_committed(pool).await;
+    assert_eq!(
+        keys.retire_project_key(&mut tx, solo)
+            .await
+            .expect("retire standalone key again")
+            .map(|key| key.id),
+        Some(solo_key.id),
+    );
+    tx.commit().await.expect("commit standalone retirement");
+    assert_eq!(
+        keys.resolve(&mut conn, &solo_name)
+            .await
+            .expect("resolve without a fallback key"),
+        None,
+    );
+
+    let a = project(pool, "A", src, repo).await;
+    let b = project(pool, "A:B", src, repo).await;
+    let empty = project(pool, "Empty", src, repo).await;
+    let a_name = "A".parse().expect("valid project name");
+    let b_name = "A:B".parse().expect("valid project name");
+    let global = install_key(pool, None, V4).await;
+    let key_a = install_key(pool, Some(a), V6).await;
+    let mut key_b = install_key(pool, Some(b), V4).await;
+
+    let mut tx = begin_read_committed(pool).await;
+    let retired = keys
+        .retire_project_key(&mut tx, b)
+        .await
+        .expect("retire child key")
+        .expect("child project has an active key");
+    tx.commit().await.expect("commit child retirement");
+    key_b.retired_at = Some(retired.retired_at.expect("returned key is marked retired"));
+    assert_eq!(retired, key_b, "only the retirement timestamp may change");
+    assert_eq!(
+        keys.public_key(&mut conn, key_b.id)
+            .await
+            .expect("read retired public key")
+            .as_ref(),
+        Some(&key_b),
+    );
+    assert!(
+        keys.load_secret(&mut conn, key_b.id)
+            .await
+            .expect("look up retired envelope")
+            .is_none(),
+        "retiring the child key must remove its envelope",
+    );
+    assert_eq!(
+        keys.resolve(&mut conn, &b_name)
+            .await
+            .expect("resolve parent fallback")
+            .as_ref(),
+        Some(&key_a),
+    );
+    assert_key_secret(&mut conn, key_a.id, &secret).await;
+    assert_key_secret(&mut conn, global.id, &secret).await;
+
+    let mut tx = begin_read_committed(pool).await;
+    let error = keys
+        .extend(&mut tx, key_b.id, &key_b.public_key, None)
+        .await
+        .expect_err("a retired key cannot be extended");
+    assert!(
+        matches!(error, SigningKeyError::ActiveKeyNotFound),
+        "unexpected extension error: {error:?}",
+    );
+    tx.rollback().await.expect("discard rejected extension");
+
+    let mut tx = begin_read_committed(pool).await;
+    for id in [b, empty] {
+        assert_eq!(
+            keys.retire_project_key(&mut tx, id)
+                .await
+                .expect("retiring a live project without an active key succeeds"),
+            None,
+            "project {id} had no active key to retire",
+        );
+    }
+    assert_eq!(
+        keys.retire_project_key(&mut tx, a)
+            .await
+            .expect("retire parent key")
+            .map(|key| key.id),
+        Some(key_a.id),
+    );
+    tx.commit().await.expect("commit parent retirement");
+    for name in [&a_name, &b_name] {
+        assert_eq!(
+            keys.resolve(&mut conn, name)
+                .await
+                .expect("resolve global fallback")
+                .as_ref(),
+            Some(&global),
+            "project {name} should inherit the global key",
+        );
+    }
+
+    let archived_key = install_key(pool, Some(empty), V6).await;
+    archive(pool, empty).await;
+    for id in [empty, i64::MAX] {
+        let mut tx = begin_read_committed(pool).await;
+        let error = keys
+            .retire_project_key(&mut tx, id)
+            .await
+            .expect_err("retirement requires a live project");
+        assert!(
+            matches!(error, SigningKeyError::ProjectNotFound),
+            "unexpected retirement error for project {id}: {error:?}",
+        );
+        tx.rollback().await.expect("discard rejected retirement");
+    }
+    assert_key_secret(&mut conn, archived_key.id, &secret).await;
+    drop(conn);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn project_key_retirement_and_rotation_serialize_in_both_orders() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let src = shard(pool, "src", "sources").await;
+    let repo = shard(pool, "repo", "repositories").await;
+    let project_id = project(pool, "Scoped", src, repo).await;
+    let name = "Scoped".parse().expect("valid project name");
+    let global = install_key(pool, None, V4).await;
+    let keys = PgSigningKeys;
+    let secret = signing_secret();
+
+    // With no old key row to lock, retirement must wait on the project row.
+    let mut rotate = begin_read_committed(pool).await;
+    let rotated = keys
+        .create_or_replace(&mut rotate, Some(project_id), &signing_key(V4), &secret)
+        .await
+        .expect("install before retirement");
+    let mut retire = begin_read_committed(pool).await;
+    let retired = after_lock_release(
+        pool,
+        backend_pid(&mut rotate).await,
+        backend_pid(&mut retire).await,
+        keys.retire_project_key(&mut retire, project_id),
+        rotate.commit(),
+    )
+    .await
+    .expect("retire after rotation commits")
+    .expect("retirement must see the newly installed key");
+    assert_eq!(retired.id, rotated.id);
+    retire.commit().await.expect("commit retirement");
+
+    let mut conn = pool.acquire().await.expect("connect for key reads");
+    assert_eq!(
+        keys.resolve(&mut conn, &name)
+            .await
+            .expect("resolve after retirement wins"),
+        Some(global),
+    );
+
+    let initial = install_key(pool, Some(project_id), V4).await;
+    let mut retire = begin_read_committed(pool).await;
+    assert_eq!(
+        keys.retire_project_key(&mut retire, project_id)
+            .await
+            .expect("retire before rotation")
+            .map(|key| key.id),
+        Some(initial.id),
+    );
+    let mut rotate = begin_read_committed(pool).await;
+    let rotated = after_lock_release(
+        pool,
+        backend_pid(&mut retire).await,
+        backend_pid(&mut rotate).await,
+        keys.create_or_replace(&mut rotate, Some(project_id), &signing_key(V6), &secret),
+        retire.commit(),
+    )
+    .await
+    .expect("rotate without a conflict after retirement commits");
+    rotate.commit().await.expect("commit rotation");
+    assert_eq!(
+        keys.resolve(&mut conn, &name)
+            .await
+            .expect("resolve after rotation wins"),
+        Some(rotated),
+    );
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM signing_keys WHERE project_id = $1 AND retired_at IS NULL",
+    )
+    .bind(project_id)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("count active project keys");
+    assert_eq!(active, 1, "only the replacement key may be active");
+    drop(conn);
+    test.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_retirements_and_rotations_never_conflict() {
+    const WORKERS: usize = 8;
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let src = shard(pool, "src", "sources").await;
+    let repo = shard(pool, "repo", "repositories").await;
+    let project_id = project(pool, "Scoped", src, repo).await;
+    let barrier = Arc::new(Barrier::new(WORKERS));
+    let mut workers = JoinSet::new();
+    for n in 0..WORKERS {
+        let pool = pool.clone();
+        let barrier = Arc::clone(&barrier);
+        workers.spawn(async move {
+            let mut tx = begin_read_committed(&pool).await;
+            let keys = PgSigningKeys;
+            barrier.wait().await;
+            if n % 2 == 0 {
+                keys.retire_project_key(&mut tx, project_id)
+                    .await
+                    .expect("retire without a conflict under contention");
+            } else {
+                let fingerprint = format!("{n:040x}");
+                keys.create_or_replace(
+                    &mut tx,
+                    Some(project_id),
+                    &signing_key(&fingerprint),
+                    &signing_secret(),
+                )
+                .await
+                .expect("rotate without a conflict under contention");
+            }
+            tx.commit().await.expect("commit contender");
+        });
+    }
+    while let Some(worker) = timeout(DEADLINE, workers.join_next())
+        .await
+        .expect("all project key contenders must finish")
+    {
+        worker.expect("project key contender task");
+    }
+
+    let (total, active, retired_envelopes): (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*),
+                count(*) FILTER (WHERE key.retired_at IS NULL),
+                count(secret.key_id) FILTER (WHERE key.retired_at IS NOT NULL)
+         FROM signing_keys AS key
+         LEFT JOIN signing_key_secrets AS secret ON secret.key_id = key.id
+         WHERE key.project_id = $1",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await
+    .expect("count active keys and retired envelopes");
+    assert_eq!(total, 4, "all rotations must persist their public keys");
+    assert!(active <= 1, "found {active} active keys for one project");
+    assert_eq!(
+        retired_envelopes, 0,
+        "retired keys must lose their envelopes"
+    );
+    test.close().await;
+}
+
+#[tokio::test]
 async fn first_global_install_is_resolvable_with_its_envelope() {
     let test = TestDb::start().await;
     let pool = test.db().pool();
@@ -378,7 +666,7 @@ async fn waiting_global_installer_observes_commit_or_takes_over_after_rollback()
                 .expect("install first candidate"),
         );
         let mut second = begin_read_committed(pool).await;
-        let result = after_global_lock_release(
+        let result = after_lock_release(
             pool,
             backend_pid(&mut first).await,
             backend_pid(&mut second).await,
@@ -479,7 +767,7 @@ async fn global_install_and_rotation_serialize_in_both_orders() {
             .expect("install before rotation"),
     );
     let mut rotate = begin_read_committed(pool).await;
-    let rotated = after_global_lock_release(
+    let rotated = after_lock_release(
         pool,
         backend_pid(&mut install).await,
         backend_pid(&mut rotate).await,
@@ -513,7 +801,7 @@ async fn global_install_and_rotation_serialize_in_both_orders() {
         .await
         .expect("rotate before install");
     let mut install = begin_read_committed(pool).await;
-    let result = after_global_lock_release(
+    let result = after_lock_release(
         pool,
         backend_pid(&mut rotate).await,
         backend_pid(&mut install).await,
@@ -562,7 +850,7 @@ async fn repeatable_read_install_loser_cannot_replace_the_winner() {
         None,
     );
     let loser_secret = WrappedSecret::new("another-kek".into(), vec![0x00, 0xff]);
-    let error = after_global_lock_release(
+    let error = after_lock_release(
         pool,
         backend_pid(&mut first).await,
         backend_pid(&mut stale).await,
@@ -1274,7 +1562,7 @@ async fn backend_pid(conn: &mut PgConnection) -> i32 {
         .expect("identify transaction backend")
 }
 
-async fn after_global_lock_release<T: Debug>(
+async fn after_lock_release<T: Debug>(
     pool: &PgPool,
     blocker: i32,
     waiter: i32,
@@ -1283,11 +1571,11 @@ async fn after_global_lock_release<T: Debug>(
 ) -> T {
     let mut contender = pin!(contender);
     tokio::select! {
-        result = &mut contender => panic!("contender returned before waiting for the global lock: {result:?}"),
+        result = &mut contender => panic!("contender returned before waiting for the lock: {result:?}"),
         observed = timeout(DEADLINE, async {
             while !sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS (
-                     SELECT FROM pg_locks WHERE pid = $1 AND locktype = 'advisory' AND NOT granted
+                     SELECT FROM pg_locks WHERE pid = $1 AND NOT granted
                        AND $2 = ANY(pg_blocking_pids(pid))
                  )",
             )
@@ -1295,11 +1583,11 @@ async fn after_global_lock_release<T: Debug>(
             .bind(blocker)
             .fetch_one(pool)
             .await
-            .expect("inspect PostgreSQL advisory lock wait")
+            .expect("inspect PostgreSQL lock wait")
             {
                 sleep(Duration::from_millis(10)).await;
             }
-        }) => observed.expect("contender must wait on the first transaction's advisory lock"),
+        }) => observed.expect("contender must wait on the first transaction's lock"),
     }
     assert!(
         timeout(Duration::from_millis(20), &mut contender)
@@ -1307,7 +1595,7 @@ async fn after_global_lock_release<T: Debug>(
             .is_err(),
         "contender must remain blocked until the first transaction finishes",
     );
-    release.await.expect("release the global lock");
+    release.await.expect("release the lock");
     timeout(DEADLINE, contender)
         .await
         .expect("contender must finish after the lock is released")
