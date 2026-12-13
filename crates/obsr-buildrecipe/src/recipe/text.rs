@@ -6,7 +6,7 @@
 //! to delete text, so consuming the optional final newline is unobservable.
 
 use bstr::ByteSlice;
-use regex::bytes::{Regex, RegexBuilder};
+use regex::bytes::{Captures, Regex, RegexBuilder};
 
 use super::RecipeError;
 use crate::perl::is_space;
@@ -17,6 +17,8 @@ pub(super) const MAX_RECIPE_BYTES: usize = 4 << 20;
 const MAX_EXPANSION_BYTES: usize = 32 << 20;
 /// Nesting limit for recursive parameter and command expansion.
 const MAX_EXPANSION_DEPTH: usize = 64;
+/// Long condition captures cost about 450 ns per byte versus 4 ns per work unit.
+const CAPTURE_WEIGHT: usize = 128;
 
 /// Compiles a static byte-oriented pattern.
 pub(super) fn regex(pattern: &str) -> Regex {
@@ -148,7 +150,7 @@ pub(super) fn escape_percent(input: &[u8]) -> Vec<u8> {
 /// Work and recursion limits for one shell-style recipe evaluation.
 ///
 /// One unit covers one byte read, scanned or produced. APKBUILD also
-/// charges weighted glob operations against the same allowance.
+/// charges weighted glob operations and captures against the same allowance.
 ///
 /// Upstream has no such limits; inputs that exceed them would exhaust memory
 /// or time in Perl and are recorded in `known-differences.toml`.
@@ -206,6 +208,19 @@ impl Budget {
     }
 }
 
+/// Reserve work for extracting groups from a match, not for unmatched lines.
+pub(super) fn captures_charged<'h>(
+    re: &Regex,
+    haystack: &'h [u8],
+    budget: &mut Budget,
+) -> Result<Option<Captures<'h>>, RecipeError> {
+    let Some(span) = re.find(haystack) else {
+        return Ok(None);
+    };
+    budget.charge_product(span.len(), CAPTURE_WEIGHT)?;
+    Ok(re.captures(haystack))
+}
+
 /// Rejects recipes larger than the parsers accept.
 pub(super) fn check_size(input: &[u8]) -> Result<(), RecipeError> {
     if input.len() > MAX_RECIPE_BYTES {
@@ -218,6 +233,21 @@ pub(super) fn check_size(input: &[u8]) -> Result<(), RecipeError> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn captures_charge_only_the_matched_span() -> Result<(), RecipeError> {
+        let re = regex(r"\Acase +(.*?) +in");
+        let mut budget = Budget::new();
+        budget.bytes = b"case x in".len() * CAPTURE_WEIGHT;
+        assert!(captures_charged(&re, b"case x", &mut budget)?.is_none());
+        let groups = captures_charged(&re, b"case x in extra", &mut budget)?.expect("case");
+        assert_eq!(&groups[1], b"x");
+        assert!(matches!(
+            captures_charged(&re, b"case y in", &mut budget),
+            Err(RecipeError::ResourceLimit)
+        ));
+        Ok(())
+    }
 
     proptest! {
         #[test]
