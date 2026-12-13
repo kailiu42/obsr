@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use axum::{Extension, Router, extract::State, response::Response, routing::get};
 use obsr_backend::BackendErrorKind;
-use obsr_model::xml::worker::WorkerPartition;
 
 use crate::{
     app::AppState,
@@ -19,6 +18,8 @@ pub(super) fn router() -> Router<AppState> {
         .route("/status/workerstatus", get(status))
 }
 
+/// Like upstream `worker_status.rb`, mask inaccessible assignments without
+/// dropping busy workers from the inventory.
 async fn status(
     State(state): State<AppState>,
     Extension(subject): Extension<Subject>,
@@ -46,13 +47,14 @@ async fn status(
             visible.insert(project.clone(), allowed);
         }
     }
-    snapshot.building.retain_mut(|job| {
+    for job in &mut snapshot.building {
         job.uri = None;
-        job.project.value().is_none_or(|project| visible[project])
-    });
+        if job.project.value().is_some_and(|project| !visible[project]) {
+            job.hide();
+        }
+    }
     for worker in &mut snapshot.idle {
         worker.uri = None;
     }
-    snapshot.partitions = vec![WorkerPartition::default()];
     xml::response(&snapshot)
 }
