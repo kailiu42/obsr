@@ -268,6 +268,8 @@ jobs:
   mbt-random:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      OBSR_MBT_TRACES: '500'
     services:
       postgres:
         image: postgres:17
@@ -300,16 +302,32 @@ jobs:
       - run: printf '%s/spec/node_modules/.bin\n' "$GITHUB_WORKSPACE" >> "$GITHUB_PATH"
       - name: Install libsolv build dependencies and metadata generator
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev createrepo-c
-      - name: Replay random dispatch, signing and publishing traces
+      - name: Prepare random MBT replay
+        id: mbt-env
         env:
           OBSR_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/obsr?sslmode=disable
           OBSR_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.valkey.ports['6379'] }}
-          OBSR_MBT_TRACES: '500'
         run: |
           set -euo pipefail
           QUINT_SEED="0x$(od -An -N6 -tx1 /dev/urandom | tr -d '[:space:]')"
-          export QUINT_SEED
           printf 'QUINT_SEED=%s\n' "$QUINT_SEED"
-          cargo test --locked -p obsr-dispatcher --features mbt --test mbt_dispatch -- --nocapture
-          cargo test --locked -p obsr-repostore --features mbt --test mbt_sign -- --nocapture
-          cargo test --locked -p obsr-publisher --features mbt --test mbt_publish -- --nocapture
+          {
+            printf 'QUINT_SEED=%s\n' "$QUINT_SEED"
+            printf 'OBSR_TEST_DATABASE_URL=%s\n' "$OBSR_TEST_DATABASE_URL"
+            printf 'OBSR_TEST_REDIS_URL=%s\n' "$OBSR_TEST_REDIS_URL"
+          } >> "$GITHUB_ENV"
+      - name: Replay random dispatch traces
+        run: cargo test --locked -p obsr-dispatcher --features mbt --test mbt_dispatch -- --nocapture
+      - name: Replay random signing traces
+        if: ${{ !cancelled() && steps.mbt-env.outcome == 'success' }}
+        run: cargo test --locked -p obsr-repostore --features mbt --test mbt_sign -- --nocapture
+      - name: Replay random publishing traces
+        if: ${{ !cancelled() && steps.mbt-env.outcome == 'success' }}
+        run: cargo test --locked -p obsr-publisher --features mbt --test mbt_publish -- --nocapture
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: mbt-failures-${{ github.run_attempt }}
+          path: target/mbt/*-failure.txt
+          if-no-files-found: ignore
+          retention-days: 7

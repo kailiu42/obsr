@@ -62,6 +62,22 @@ module dispatch_test {
     .expect(row(1).status == "cancelled" and row(2).status == "scheduled" and dS4)
     .then(importAt(1).fail())
 
+  run supersedeKeepsDeliveredCancelTest = init.then(enqueueAt(1, 1, false))
+    .then(claimAt(1, 1, 1)).then(requestCancelAt(1, 1, "discard"))
+    .then(deliverAt(1, onWire("cancel", "discard"))).then(accept)
+    .then(supersedeAt(1, 2, 1, false))
+    .expect(job(1).superseded and row(1).cancel == "discard"
+      and row(2).status == "absent" and job(2).replaces == 1
+      and not(job(1).messages.contains(onWire("cancel", "discard"))))
+
+  run staleFinishThenCancelTest = init.then(enqueueAt(1, 1, false))
+    .then(claimAt(1, 1, 1)).then(accept).then(finishAt(1))
+    .then(Tick).then(Tick).then(deliverFinish)
+    .expect(row(1).status == "dispatched" and row(1).leaseTicks == 0)
+    .then(requestCancelAt(1, 1, "kill"))
+    .expect(row(1).status == "dispatched" and row(1).cancel == "kill"
+      and job(1).messages.contains(onWire("cancel", "kill")))
+
   // Deterministic branch witnesses collectively hit every durable edge. Each
   // expect checks the actual edge from the protocol step, not just its target.
   run signingAndImport = enqueueAt(1, 1, true).expect(INITIAL.contains(row(1).status) and dS5)

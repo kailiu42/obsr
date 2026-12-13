@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -54,42 +53,75 @@ fn dispatch_traces() -> Result<()> {
         .context("invalid OBSR_MBT_TRACES")?;
     ensure!(max_samples > 0, "OBSR_MBT_TRACES must be positive");
     eprintln!("QUINT_SEED={seed} OBSR_MBT_TRACES={max_samples}");
-    let replayed = Cell::new(0);
+    replay("dispatch_mbt", "replayInit", max_samples, 64, seed)
+}
+
+#[test]
+fn dispatch_regressions() -> Result<()> {
+    for (init, steps) in [
+        ("staleFinishInit", 8),
+        ("supersedeInit", 7),
+        ("reapCancelledInit", 8),
+    ] {
+        replay("dispatch_mbt_regress", init, 1, steps, "0x1".into())?;
+    }
+    Ok(())
+}
+
+fn replay(spec: &str, init: &str, max_samples: usize, steps: usize, seed: String) -> Result<()> {
+    let mut replayed = 0;
+    let mut history = Vec::new();
     runner::run_test(
         Replay {
             runtime: Builder::new_current_thread().enable_all().build()?,
             trace: None,
-            replayed: &replayed,
+            replayed: &mut replayed,
+            history: &mut history,
         },
         runner::Config {
-            test_name: "dispatch MBT".into(),
+            test_name: format!("dispatch MBT ({init})"),
             gen_config: RunConfig {
-                spec: concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../spec/dispatch/dispatch_mbt.qnt"
-                )
-                .into(),
+                spec: format!(
+                    "{}/../../spec/dispatch/{spec}.qnt",
+                    env!("CARGO_MANIFEST_DIR")
+                ),
                 main: Some("dispatch_mbt".into()),
-                init: Some("replayInit".into()),
+                init: Some(init.into()),
                 step: Some("replayStep".into()),
                 max_samples: Some(max_samples),
-                max_steps: Some(64),
+                max_steps: Some(steps),
                 seed,
             },
         },
-    )?;
+    )
+    .map_err(|error| {
+        let context = format!("{init}, trace {replayed}:\n{}", history.join("\n"));
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/mbt");
+        if let Err(io) = std::fs::create_dir_all(&dir).and_then(|()| {
+            std::fs::write(
+                dir.join("dispatch-failure.txt"),
+                format!("{context}\n{error:#}\n"),
+            )
+        }) {
+            eprintln!("could not save dispatch failure: {io}");
+        }
+        error.context(context)
+    })?;
     ensure!(
-        replayed.get() == max_samples,
-        "expected {max_samples} traces, replayed {}",
-        replayed.get()
+        replayed == max_samples,
+        "expected {max_samples} traces, replayed {replayed}"
     );
+    if spec == "dispatch_mbt_regress" {
+        ensure!(history.len() == steps + 1, "incomplete {init}: {history:?}");
+    }
     Ok(())
 }
 
 struct Replay<'run> {
     runtime: Runtime,
     trace: Option<Trace>,
-    replayed: &'run Cell<usize>,
+    replayed: &'run mut usize,
+    history: &'run mut Vec<String>,
 }
 
 impl Drop for Replay<'_> {
@@ -111,12 +143,20 @@ impl Driver for Replay<'_> {
     }
 
     fn step(&mut self, step: &Step) -> Result<()> {
-        if matches!(step.action_taken.as_str(), "replayInit" | "init") {
+        let init = matches!(
+            step.action_taken.as_str(),
+            "replayInit" | "init" | "staleFinishInit" | "supersedeInit" | "reapCancelledInit"
+        );
+        if init {
+            self.history.clear();
+            *self.replayed += 1;
+        }
+        self.history.push(step.to_string());
+        if init {
             if let Some(trace) = self.trace.take() {
                 self.runtime.block_on(trace.close());
             }
             self.trace = Some(self.runtime.block_on(Trace::new())?);
-            self.replayed.set(self.replayed.get() + 1);
             return Ok(());
         }
         let trace = self.trace.as_mut().context("trace did not initialize")?;
@@ -269,7 +309,7 @@ struct Assignment {
     deadline: u64,
     last_renew_at: i64,
     token: Token,
-    stream: u64,
+    stream: Option<u64>,
 }
 
 #[derive(Default)]
@@ -662,7 +702,7 @@ impl Trace {
             deadline,
             last_renew_at: 0,
             token,
-            stream: self.workers[w - 1].generation,
+            stream: Some(self.workers[w - 1].generation),
         });
         let job = self.job_mut(j);
         job.last_lease = token.lease;
@@ -774,8 +814,7 @@ impl Trace {
         {
             let assignment = self.assignment(j)?;
             let w = assignment.token.worker;
-            let worker = &self.workers[w - 1];
-            if worker.connection.is_some() && worker.generation == assignment.stream {
+            if self.held_by_stream(assignment) {
                 let job = location.job;
                 loop {
                     match self.recv(w).await? {
@@ -848,10 +887,7 @@ impl Trace {
             a.token == message.token && a.lease.job.id == self.id(j)?,
             "wire token mismatch"
         );
-        let (lease, stream) = (a.lease, a.stream);
-        let w = message.token.worker;
-        let worker = &self.workers[w - 1];
-        let original_stream = worker.connection.is_some() && worker.generation == stream;
+        let original_stream = self.held_by_stream(a);
         {
             let job = self.job_mut(j);
             let existed = if keep {
@@ -866,7 +902,7 @@ impl Trace {
             MessageKind::Finish => {
                 // A stale frame from a closed stream cannot be sent using its replacement.
                 if original_stream {
-                    self.finish(w, lease, false).await?;
+                    self.finish(message.token, false).await?;
                     if !is_active(self.locate(j).await?.state) {
                         self.job_mut(j).retire();
                     }
@@ -903,7 +939,14 @@ impl Trace {
         }
     }
 
-    async fn finish(&self, w: usize, lease: JobLease, committed: bool) -> Result<()> {
+    fn held_by_stream(&self, assignment: &Assignment) -> bool {
+        let worker = &self.workers[assignment.token.worker - 1];
+        worker.connection.is_some() && assignment.stream == Some(worker.generation)
+    }
+
+    async fn finish(&mut self, token: Token, committed: bool) -> Result<()> {
+        let w = token.worker;
+        let lease = self.assignments[token.lease - 1].lease;
         self.connection(w)?
             .send(ToGateway::JobFinished(v1::JobFinished {
                 job_id: u64::try_from(lease.job.id.get())?,
@@ -912,6 +955,8 @@ impl Trace {
                 committed,
             }))
             .await?;
+        // The actor drops the assignment even when lease expiry fences the release.
+        self.assignments[token.lease - 1].stream = None;
         self.heartbeat(w, None, HeartbeatStep::Barrier).await
     }
 
@@ -973,11 +1018,8 @@ impl Trace {
                 if outcome == v1::JobOutcome::Badhost {
                     self.job_mut(j).badhosts[w - 1] = BADHOST_TICKS;
                 }
-                if self.workers[w - 1].connection.is_some()
-                    && self.workers[w - 1].generation
-                        == self.assignments[message.token.lease - 1].stream
-                {
-                    self.finish(w, lease, true).await?;
+                if self.held_by_stream(&self.assignments[message.token.lease - 1]) {
+                    self.finish(message.token, true).await?;
                 }
             }
         } else {
@@ -1051,12 +1093,10 @@ impl Trace {
         let state = self.locate(j).await?.state;
         if !is_active(state) {
             self.job_mut(j).retire();
-        }
-        if state == BuildJobState::Scheduled {
+            // Both requeue and cancellation free the modeled worker slot.
             let a = self.assignment(j)?;
-            let worker = &self.workers[a.token.worker - 1];
-            if worker.connection.is_some() && worker.generation == a.stream {
-                self.finish(a.token.worker, a.lease, false).await?;
+            if self.held_by_stream(a) {
+                self.finish(a.token, false).await?;
             }
         }
         Ok(())
