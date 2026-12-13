@@ -501,6 +501,8 @@ async fn replays_upstream_build_results() {
     api.close().await;
 }
 
+// Before pausing time, wait for every request's read after its last PG access.
+// Advancing Tokio time also advances sqlx's connection acquisition timeout.
 async fn wait_for_reads(reads: &FakeBuildReads, expected: usize) {
     // Stay runnable so a paused test clock advances only when the test asks.
     let deadline = Instant::now() + WAIT;
@@ -584,7 +586,7 @@ async fn oldstate_ignores_unselected_changes_and_metadata_but_wakes_for_code() {
 }
 
 #[tokio::test]
-async fn oldstate_limits_waiters_and_times_out_with_original_result() {
+async fn oldstate_limits_waiters_to_replica_slots() {
     const SLOTS: usize = 256;
     let (api, reads) = fixture(Duration::from_secs(60)).await;
     reads.set_results(polled_snapshot(PackageCode::Building, PackageCode::Failed));
@@ -606,13 +608,27 @@ async fn oldstate_limits_waiters_and_times_out_with_original_result() {
         .expect("request beyond the replica limit returns immediately");
     assert_eq!(excess, before);
     waiters.shutdown().await;
+    close(api).await;
+}
 
+#[tokio::test]
+async fn oldstate_times_out_with_original_result() {
+    let (api, reads) = fixture(Duration::from_secs(60)).await;
+    reads.set_results(polled_snapshot(PackageCode::Building, PackageCode::Failed));
+    let before = result(&api, "").await;
+    let path = format!("?oldstate={}", before.state.as_ref().expect("state"));
     let start = reads.status_calls();
     let poll = tokio::spawn({
         let api = api.clone();
         async move { result(&api, &path).await }
     });
-    wait_for_reads(&reads, start + 2).await;
+    // A fresh hub means three reads: initial render, hub snapshot, then
+    // the post-subscription render after rechecking project access.
+    wait_for_reads(&reads, start + 3).await;
+    for _ in 0..3 {
+        yield_now().await;
+    }
+    assert_eq!(reads.status_calls(), start + 3, "unexpected oldstate reads");
     pause();
     advance(Duration::from_secs(54)).await;
     assert!(
