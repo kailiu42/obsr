@@ -173,6 +173,13 @@ impl Fixture {
         })
     }
 
+    pub(super) async fn create_project(&self, name: &str) -> Result<()> {
+        let mut tx = self.db.db().pool().begin().await?;
+        PgProjects.create(&mut tx, &name.parse()?).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub(super) async fn signer(&self, name: &str, kek: [u8; 32]) -> Result<RunningSigner> {
         let dir = self.dir.path().join(name);
         fs::create_dir(&dir).await?;

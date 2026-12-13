@@ -12,9 +12,9 @@ use obsr_db::{
 };
 use obsr_model::types::ProjectName;
 use obsr_storage_client::sign::proto::{
-    CreateKeyRequest, CreateKeyResponse, ExtendKeyRequest, ExtendKeyResponse, HashAlgorithm,
-    PrepareSignatureRequest, PrepareSignatureResponse, PublicKeyAlgorithm, SignDigestRequest,
-    SignDigestResponse, SignatureType,
+    CreateKeyRequest, CreateKeyResponse, DeleteKeyRequest, DeleteKeyResponse, ExtendKeyRequest,
+    ExtendKeyResponse, HashAlgorithm, PrepareSignatureRequest, PrepareSignatureResponse,
+    PublicKeyAlgorithm, RetiredKey, SignDigestRequest, SignDigestResponse, SignatureType,
     sign_service_server::{SignService, SignServiceServer},
 };
 use obsr_storage_client::{ServiceTokenError, server::token_review::TokenReviewSetupError};
@@ -359,21 +359,28 @@ impl SignService for Signer {
             return Err(Status::invalid_argument("expected a SHA-256 digest"));
         }
         // The cache is not an authority for whether the key is still active.
+        let unusable = || Status::failed_precondition("signing key is no longer usable");
         let public = {
             let mut connection = self.db.pool().acquire().await.map_err(database_failure)?;
             PgSigningKeys
                 .public_key(&mut connection, request.key_id)
                 .await
                 .map_err(repository_failure)?
-                .filter(|key| {
-                    key.retired_at.is_none()
-                        && key.fingerprint.eq_ignore_ascii_case(&request.fingerprint)
-                        && key
-                            .expires_at
-                            .is_none_or(|expires| expires > OffsetDateTime::now_utc())
-                })
-                .ok_or_else(|| Status::failed_precondition("signing key is no longer usable"))?
+                .ok_or_else(unusable)?
         };
+        if public.retired_at.is_some() {
+            self.private_keys.invalidate(public.id).await;
+            return Err(unusable());
+        }
+        if !public
+            .fingerprint
+            .eq_ignore_ascii_case(&request.fingerprint)
+            || public
+                .expires_at
+                .is_some_and(|expires| expires <= OffsetDateTime::now_utc())
+        {
+            return Err(unusable());
+        }
         let unlocked = self.private_keys.unlocked(&self.db, &public).await?;
         let signature = self
             .private_keys
@@ -435,6 +442,37 @@ impl SignService for Signer {
             fingerprint: key.fingerprint,
             public_key: key.public_key,
         }))
+    }
+
+    async fn delete_key(
+        &self,
+        request: Request<DeleteKeyRequest>,
+    ) -> Result<Response<DeleteKeyResponse>, Status> {
+        let project = project_name(request.into_inner().project)?;
+        let mut tx = self.db.pool().begin().await.map_err(database_failure)?;
+        let id = project_id(&mut tx, &project).await?;
+        let key = PgSigningKeys
+            .retire_project_key(&mut tx, id)
+            .await
+            .map_err(repository_failure)?;
+        tx.commit().await.map_err(database_failure)?;
+
+        let retired = if let Some(key) = key {
+            self.private_keys.invalidate(key.id).await;
+            tracing::info!(
+                %project,
+                key_id = key.id,
+                fingerprint = %key.fingerprint,
+                "retired project signing key"
+            );
+            Some(RetiredKey {
+                key_id: key.id,
+                fingerprint: key.fingerprint,
+            })
+        } else {
+            None
+        };
+        Ok(Response::new(DeleteKeyResponse { retired }))
     }
 }
 
@@ -502,9 +540,100 @@ fn project_failure(error: ProjectError) -> Status {
 
 #[cfg(test)]
 mod tests {
+    use obsr_db::{
+        storage::{
+            NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
+        },
+        testing::TestDb,
+    };
     use proptest::prelude::*;
 
     use super::*;
+
+    #[tokio::test]
+    async fn deleting_evicts_cached_private_keys() {
+        let test = TestDb::start().await;
+        let db = test.db();
+        let mut tx = db.pool().begin().await.expect("begin fixtures");
+        for kind in [ShardKind::Src, ShardKind::Repo] {
+            PgStorageShards
+                .register_shard(
+                    &mut tx,
+                    NewStorageShard {
+                        kind,
+                        name: "default",
+                        internal_url: "http://storage/",
+                        external_url: "https://storage.example/",
+                        default: ShardDefault::Promote,
+                    },
+                )
+                .await
+                .expect("register default storage");
+        }
+        let project = "Signing";
+        PgProjects
+            .create(&mut tx, &project.parse().expect("valid project"))
+            .await
+            .expect("create project");
+        tx.commit().await.expect("commit fixtures");
+
+        let replica = || Signer {
+            db: db.clone(),
+            private_keys: PrivateKeys::new(
+                EnvelopeBackend::new(&[1; 32]).expect("test KEK"),
+                1,
+                Duration::from_secs(300),
+            ),
+        };
+        let (a, b) = (replica(), replica());
+        let key = a
+            .create_key(Request::new(CreateKeyRequest {
+                project: project.into(),
+                expire_days: None,
+            }))
+            .await
+            .expect("create signing key")
+            .into_inner();
+        let sign = SignDigestRequest {
+            key_id: key.key_id,
+            fingerprint: key.fingerprint,
+            hash: HashAlgorithm::Sha256.into(),
+            digest: vec![3; SHA256_BYTES],
+        };
+        for signer in [&a, &b] {
+            signer
+                .sign_digest(Request::new(sign.clone()))
+                .await
+                .expect("warm private key cache");
+            assert!(signer.private_keys.contains(key.key_id));
+        }
+        let mut mismatch = sign.clone();
+        mismatch.fingerprint.clear();
+        assert_eq!(
+            b.sign_digest(Request::new(mismatch))
+                .await
+                .expect_err("wrong fingerprint")
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert!(b.private_keys.contains(key.key_id));
+
+        a.delete_key(Request::new(DeleteKeyRequest {
+            project: project.into(),
+        }))
+        .await
+        .expect("retire key");
+        assert!(!a.private_keys.contains(key.key_id));
+        assert!(b.private_keys.contains(key.key_id));
+        assert_eq!(
+            b.sign_digest(Request::new(sign))
+                .await
+                .expect_err("retired key")
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert!(!b.private_keys.contains(key.key_id));
+    }
 
     proptest! {
         #[test]

@@ -8,6 +8,8 @@ service SignService {
   rpc SignDigest(SignDigestRequest) returns (SignDigestResponse);
   rpc CreateKey(CreateKeyRequest) returns (CreateKeyResponse);
   rpc ExtendKey(ExtendKeyRequest) returns (ExtendKeyResponse);
+  // Retires only the project's own key. The global key cannot be deleted.
+  rpc DeleteKey(DeleteKeyRequest) returns (DeleteKeyResponse);
 }
 
 enum SignatureType {
@@ -73,4 +75,17 @@ message ExtendKeyResponse {
   int64 key_id = 1;
   string fingerprint = 2;
   string public_key = 3;
+}
+
+message DeleteKeyRequest {
+  string project = 1;
+}
+
+message DeleteKeyResponse {
+  RetiredKey retired = 1;  // Absent when the project had no active key of its own.
+}
+
+message RetiredKey {
+  int64 key_id = 1;
+  string fingerprint = 2;
 }

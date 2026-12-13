@@ -151,7 +151,7 @@ impl SigningKeys {
 
     /// Query PostgreSQL without a signer endpoint or service token.
     ///
-    /// Both [`Self::create_key`] and [`Self::extend_key`] return
+    /// [`Self::create_key`], [`Self::extend_key`], and [`Self::delete_key`] return
     /// [`SigningError::NotConfigured`] before performing any I/O.
     #[must_use]
     pub fn read_only(db: Db) -> Self {
@@ -183,6 +183,20 @@ impl SigningKeys {
     ) -> Result<ProjectKey, SigningError> {
         let key = self.client()?.extend_key(project.as_str(), days).await?;
         ProjectKey::parse(key.public_key, KeyOwner::Project(project.clone()))
+    }
+
+    /// Idempotently retire the project's own key, leaving inherited keys untouched.
+    ///
+    /// Returns `true` if a key was retired and `false` if there was no active key of its own.
+    /// The API must check the caller's permissions and `enforce_project_keys` before calling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SigningError::NotFound`] if the project does not exist or is archived,
+    /// [`SigningError::NotConfigured`] for a read-only instance, or a signer error otherwise.
+    pub async fn delete_key(&self, project: &ProjectName) -> Result<bool, SigningError> {
+        let response = self.client()?.delete_key(project.as_str()).await?;
+        Ok(response.retired.is_some())
     }
 
     /// Resolve the nearest active project, ancestor or global key directly from PostgreSQL.

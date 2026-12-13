@@ -11,8 +11,8 @@ use crate::{ServiceToken, ServiceTokenError};
 use super::openpgp::{Detached, SigParams};
 use super::proto::sign_service_client::SignServiceClient;
 use super::proto::{
-    CreateKeyRequest, CreateKeyResponse, ExtendKeyRequest, ExtendKeyResponse,
-    PrepareSignatureRequest, SignDigestRequest, SignatureType,
+    CreateKeyRequest, CreateKeyResponse, DeleteKeyRequest, DeleteKeyResponse, ExtendKeyRequest,
+    ExtendKeyResponse, PrepareSignatureRequest, SignDigestRequest, SignatureType,
 };
 
 /// Mount path for the service-account token projected for the signer audience.
@@ -109,6 +109,22 @@ impl SignClient {
             })
             .await?;
         Ok(self.rpc.clone().extend_key(request).await?.into_inner())
+    }
+
+    /// Retires only the project's own key, leaving inherited and global keys untouched.
+    ///
+    /// An existing project with no active key of its own returns an empty response.
+    ///
+    /// # Errors
+    ///
+    /// Returns a gRPC error when the caller is not a key administrator or the operation fails.
+    pub async fn delete_key(&self, project: &str) -> Result<DeleteKeyResponse, Status> {
+        let request = self
+            .authenticated(DeleteKeyRequest {
+                project: project.to_owned(),
+            })
+            .await?;
+        Ok(self.rpc.clone().delete_key(request).await?.into_inner())
     }
 
     pub(super) async fn sign_digest(&self, request: SignDigestRequest) -> Result<Vec<u8>, Status> {

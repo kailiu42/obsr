@@ -15,8 +15,9 @@ use obsr_db::{
 };
 use obsr_signer::{GlobalKeyMode, Signer, SignerSetupError};
 use obsr_storage_client::sign::proto::{
-    CreateKeyRequest, CreateKeyResponse, ExtendKeyRequest, HashAlgorithm, PrepareSignatureRequest,
-    PrepareSignatureResponse, SignDigestRequest, SignatureType, sign_service_server::SignService,
+    CreateKeyRequest, CreateKeyResponse, DeleteKeyRequest, DeleteKeyResponse, ExtendKeyRequest,
+    HashAlgorithm, PrepareSignatureRequest, PrepareSignatureResponse, SignDigestRequest,
+    SignatureType, sign_service_server::SignService,
 };
 use pgp::{
     composed::{KeyType, SecretKeyParamsBuilder},
@@ -32,6 +33,7 @@ use zeroize::Zeroizing;
 
 const PROJECT: &str = "Signing";
 const CHILD: &str = "Signing:Child";
+const UNKEYED: &str = "Unkeyed";
 
 #[tokio::test]
 async fn project_signatures_inherit_extend_and_fail_closed_after_rotation() {
@@ -60,7 +62,7 @@ async fn project_signatures_inherit_extend_and_fail_closed_after_rotation() {
         Code::NotFound
     );
 
-    let created = create(&signer, Some(1)).await;
+    let created = create(&signer, PROJECT, Some(1)).await;
     let inherited = prepare(&signer, CHILD, Some(0))
         .await
         .expect("prepare with parent key and auto-extend");
@@ -160,7 +162,7 @@ async fn project_signatures_inherit_extend_and_fail_closed_after_rotation() {
     assert_eq!(extended.fingerprint, sign.fingerprint);
     assert_ne!(extended.public_key, inherited.public_key);
 
-    let replacement = create(&signer, None).await;
+    let replacement = create(&signer, PROJECT, None).await;
     assert_ne!(replacement.fingerprint, sign.fingerprint);
     assert_eq!(
         signer
@@ -191,7 +193,7 @@ async fn project_signatures_inherit_extend_and_fail_closed_after_rotation() {
         .expect("leaving existing global key is a successful no-op");
     assert_eq!(existing, global);
     assert_eq!(
-        prepare(&signer, "Unkeyed", None)
+        prepare(&signer, UNKEYED, None)
             .await
             .expect("global fallback")
             .key_id,
@@ -215,7 +217,7 @@ async fn project_signatures_inherit_extend_and_fail_closed_after_rotation() {
         .expect("set a past expiry");
     tx.commit().await.expect("commit expiration");
     assert_eq!(
-        prepare(&signer, "Unkeyed", None)
+        prepare(&signer, UNKEYED, None)
             .await
             .expect_err("expired key")
             .code(),
@@ -230,6 +232,152 @@ async fn project_signatures_inherit_extend_and_fail_closed_after_rotation() {
     assert!(
         !signer.is_ready().await,
         "unavailable PostgreSQL makes the signer unready"
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_project_key_falls_back_on_every_replica_and_is_idempotent() {
+    let test = TestDb::start().await;
+    let db = test.db();
+    seed_projects(db).await;
+    let dir = tempfile::tempdir().expect("temporary signer configs");
+    let a = load_signer(db, dir.path(), "a", &[1; 32]);
+    let b = load_signer(db, dir.path(), "b", &[1; 32]);
+    let replicas = [("a", &a), ("b", &b)];
+    let global = a
+        .generate_global(
+            "Global OBS Test <signer@signer.test>",
+            GlobalKeyMode::IfMissing,
+        )
+        .await
+        .expect("install global key");
+    let parent = create(&a, PROJECT, None).await;
+    let child = create(&a, CHILD, None).await;
+    let old_request = SignDigestRequest {
+        key_id: child.key_id,
+        fingerprint: child.fingerprint,
+        hash: HashAlgorithm::Sha256.into(),
+        digest: vec![7; 32],
+    };
+    for (name, signer) in replicas {
+        let signature = signer
+            .sign_digest(Request::new(old_request.clone()))
+            .await
+            .expect("sign with the child key to warm the replica cache")
+            .into_inner()
+            .signature;
+        assert_eq!(signature.len(), 4096 / 8, "replica {name}: child signature");
+    }
+
+    let retired = delete(&a, CHILD)
+        .await
+        .expect("delete the child's own key")
+        .retired
+        .expect("delete reports the retired key");
+    assert_eq!(retired.key_id, old_request.key_id);
+    assert_eq!(retired.fingerprint, old_request.fingerprint);
+    {
+        let mut conn = db.pool().acquire().await.expect("inspect retired key");
+        let public = PgSigningKeys
+            .public_key(&mut conn, retired.key_id)
+            .await
+            .expect("look up retired key")
+            .expect("retirement preserves the public key");
+        assert!(public.retired_at.is_some(), "public key is marked retired");
+        assert!(
+            PgSigningKeys
+                .load_secret(&mut conn, retired.key_id)
+                .await
+                .expect("look up retired key envelope")
+                .is_none(),
+            "retirement deletes the private key envelope"
+        );
+    }
+    for (name, signer) in replicas {
+        assert_eq!(
+            signer
+                .sign_digest(Request::new(old_request.clone()))
+                .await
+                .expect_err("retired key cannot sign even with a warm cache")
+                .code(),
+            Code::FailedPrecondition,
+            "replica {name}: reject old request"
+        );
+        let inherited = prepare(signer, CHILD, None)
+            .await
+            .expect("resolve parent key after deleting child key");
+        assert_eq!(
+            inherited.key_id, parent.key_id,
+            "replica {name}: parent key"
+        );
+        assert_eq!(inherited.fingerprint, parent.fingerprint, "replica {name}");
+        let signature = signer
+            .sign_digest(Request::new(SignDigestRequest {
+                key_id: inherited.key_id,
+                fingerprint: inherited.fingerprint,
+                hash: inherited.hash,
+                digest: vec![7; 32],
+            }))
+            .await
+            .expect("sign with the inherited parent key")
+            .into_inner()
+            .signature;
+        assert_eq!(
+            signature.len(),
+            4096 / 8,
+            "replica {name}: parent signature"
+        );
+    }
+
+    assert!(
+        delete(&b, CHILD)
+            .await
+            .expect("repeat deletion on the other replica")
+            .retired
+            .is_none(),
+        "repeated deletion does not retire the inherited parent key"
+    );
+    let retired_parent = delete(&a, PROJECT)
+        .await
+        .expect("delete parent key")
+        .retired
+        .expect("delete reports the retired parent key");
+    assert_eq!(retired_parent.key_id, parent.key_id);
+    for (name, signer) in replicas {
+        let inherited = prepare(signer, CHILD, None)
+            .await
+            .expect("resolve global key after deleting parent key");
+        assert_eq!(inherited.key_id, global.id, "replica {name}: global key");
+        assert_eq!(inherited.fingerprint, global.fingerprint, "replica {name}");
+    }
+
+    assert!(
+        delete(&a, UNKEYED)
+            .await
+            .expect("delete project key for a project with no key of its own")
+            .retired
+            .is_none(),
+        "deleting a project's own key must not delete the global fallback"
+    );
+    for (project, code) in [("Missing", Code::NotFound), ("", Code::InvalidArgument)] {
+        assert_eq!(
+            delete(&a, project)
+                .await
+                .expect_err("delete must reject an unknown or invalid project")
+                .code(),
+            code,
+            "project {project:?}"
+        );
+    }
+    let mut conn = db.pool().acquire().await.expect("inspect global key");
+    let active = PgSigningKeys
+        .active_global_key(&mut conn)
+        .await
+        .expect("look up active global key")
+        .expect("global key remains active");
+    assert_eq!(
+        active.id, global.id,
+        "deletion leaves the global key intact"
     );
 }
 
@@ -402,7 +550,7 @@ async fn seed_projects(db: &Db) {
             .await
             .expect("register default storage");
     }
-    for name in [PROJECT, CHILD, "Unkeyed"] {
+    for name in [PROJECT, CHILD, UNKEYED] {
         PgProjects
             .create(&mut tx, &name.parse().expect("valid project name"))
             .await
@@ -420,15 +568,24 @@ async fn seed_projects(db: &Db) {
     tx.commit().await.expect("commit signer fixtures");
 }
 
-async fn create(signer: &Signer, expire_days: Option<u32>) -> CreateKeyResponse {
+async fn create(signer: &Signer, project: &str, expire_days: Option<u32>) -> CreateKeyResponse {
     signer
         .create_key(Request::new(CreateKeyRequest {
-            project: PROJECT.into(),
+            project: project.into(),
             expire_days,
         }))
         .await
         .expect("generate a key")
         .into_inner()
+}
+
+async fn delete(signer: &Signer, project: &str) -> Result<DeleteKeyResponse, Status> {
+    signer
+        .delete_key(Request::new(DeleteKeyRequest {
+            project: project.into(),
+        }))
+        .await
+        .map(tonic::Response::into_inner)
 }
 
 async fn prepare(
