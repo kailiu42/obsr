@@ -4,7 +4,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use futures_util::TryStreamExt;
 use obsr_backend::{
     Backend, BackendErrorKind, BuildResults, ByteRange, ContentRange, Download, LogSelect,
-    LogService, WorkerStatusService,
+    LogService,
 };
 use obsr_db::build::binaries::{
     BinaryFile, BinaryKind, BinaryOrigin, BinaryRepository, FullEntry, PgBinaries,
@@ -13,7 +13,6 @@ use obsr_db::build::jobs::{
     BuildJobRepository, BuildJobSelector, JobAttempt, JobLease, NewBuildJob, PgBuildJobQueue,
     PgBuildJobs,
 };
-use obsr_db::build::workers::{PgWorkers, WorkerAvailability, WorkerHello, WorkerRepository};
 use obsr_db::build::{SchedulerEpoch, Target, resolve_target};
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::leader::LeaderElector;
@@ -41,6 +40,8 @@ mod published;
 mod repo_shard;
 #[path = "facade/repository_binaries.rs"]
 mod repository_binaries;
+#[path = "facade/worker_status.rs"]
+mod worker_status;
 
 const TARGET: &str = "Factory/standard/x86_64";
 const PACKAGE: &str = "sample:flavor";
@@ -516,139 +517,6 @@ async fn stream_range_calls(connection: &mut MultiplexedConnection) -> u64 {
             )
         })
         .sum()
-}
-
-#[tokio::test]
-async fn worker_status_combines_heartbeats_slots_assignments_and_queue_counts() {
-    let shard = MockServer::start().await;
-    let mut fixture = Fixture::start(&shard).await;
-    let valkey = TestRedis::start().await;
-    let mut tx = fixture
-        .db
-        .db()
-        .pool()
-        .begin()
-        .await
-        .expect("register workers");
-    for (worker_id, slots) in [
-        ("away", 1),
-        ("busy", 1),
-        ("down", 1),
-        ("idle", 1),
-        ("partial", 2),
-    ] {
-        PgWorkers
-            .register(
-                &mut tx,
-                &WorkerHello {
-                    worker_id: worker_id.to_owned(),
-                    pool: "default".to_owned(),
-                    host_arch: fixture.prpa.arch().clone(),
-                    build_arches: vec![fixture.prpa.arch().clone()],
-                    hardware: None,
-                    sandbox: "kvm".to_owned(),
-                    host_labels: Vec::new(),
-                    linux: None,
-                    worker_version: "test".to_owned(),
-                    protocol_revision: 1,
-                    slots,
-                },
-                "facade-worker-pool",
-            )
-            .await
-            .expect("store worker registration");
-    }
-    PgWorkers
-        .set_disabled(
-            &mut tx,
-            "away",
-            WorkerAvailability::Disabled { reason: None },
-        )
-        .await
-        .expect("disable a connected worker");
-    tx.commit().await.expect("publish worker registrations");
-
-    let partial = "partial:flavor".parse().expect("second build package");
-    let waiting = "waiting".parse().expect("waiting package");
-    fixture
-        .enqueue_jobs(&[&fixture.package, &partial, &waiting])
-        .await;
-    let started = fixture.claim_job("busy").await;
-    let mut tx = fixture.db.db().pool().begin().await.expect("start build");
-    PgBuildJobs
-        .mark_started(&mut tx, started)
-        .await
-        .expect("mark claimed build started");
-    tx.commit().await.expect("publish job start");
-    fixture.claim_job("partial").await;
-
-    for worker in ["away", "busy", "idle", "partial"] {
-        valkey
-            .redis()
-            .set_heartbeat(worker, "{}")
-            .await
-            .expect("mark worker present");
-    }
-
-    fixture.backend = fixture.backend.with_redis(valkey.redis().clone());
-    let status = fixture
-        .backend
-        .worker_status()
-        .await
-        .expect("read worker status");
-    assert_eq!(
-        status.clients,
-        Some(3),
-        "count a partially busy worker once"
-    );
-    assert_eq!(
-        status
-            .idle
-            .iter()
-            .map(|worker| worker.worker_id.as_str())
-            .collect::<Vec<_>>(),
-        ["idle", "partial"]
-    );
-    assert_eq!(status.building.len(), 2);
-    for (building, (worker, package)) in status
-        .building
-        .iter()
-        .zip([("busy", &fixture.package), ("partial", &partial)])
-    {
-        assert_eq!(building.worker_id, worker);
-        assert_eq!(building.package.value(), Some(package));
-        assert_eq!(building.project.value(), Some(fixture.prpa.project()));
-        assert_eq!(building.repository.value(), Some(fixture.prpa.repository()));
-        assert_eq!(&building.arch, fixture.prpa.arch());
-        assert_eq!(&building.host_arch, fixture.prpa.arch());
-        assert!(building.start_time > 0, "missing assignment timestamp");
-        assert!(building.uri.is_none(), "do not expose internal worker URLs");
-    }
-    assert_eq!(
-        status
-            .down
-            .iter()
-            .map(|worker| worker.worker_id.as_str())
-            .collect::<Vec<_>>(),
-        ["down"]
-    );
-    assert_eq!(
-        status
-            .away
-            .iter()
-            .map(|worker| worker.worker_id.as_str())
-            .collect::<Vec<_>>(),
-        ["away"]
-    );
-    assert_eq!(
-        status.waiting,
-        [obsr_model::xml::worker::WorkerJobCount {
-            arch: fixture.prpa.arch().clone(),
-            jobs: 1,
-        }]
-    );
-    valkey.close().await;
-    fixture.db.close().await;
 }
 
 struct Fixture {

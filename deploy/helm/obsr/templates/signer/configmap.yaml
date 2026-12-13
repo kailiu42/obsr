@@ -1,5 +1,9 @@
 {{- if .Values.signer.enabled -}}
-{{- $context := dict "root" . "component" "signer" "dependencies" (list "database") -}}
+{{- $dependencies := list "database" -}}
+{{- if .Values.redis.url -}}
+  {{- $dependencies = append $dependencies "redis" -}}
+{{- end -}}
+{{- $context := dict "root" . "component" "signer" "dependencies" $dependencies -}}
 {{- $_ := set $context "configData" (include "obsr.signer.configData" $context) -}}
 {{- include "obsr.configMap" $context }}
 {{- end -}}

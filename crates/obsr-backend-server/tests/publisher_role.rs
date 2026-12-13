@@ -1,9 +1,9 @@
 #![cfg(unix)]
 
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+mod role_config;
+
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -14,8 +14,7 @@ use obsr_db::storage::{
 use obsr_db::testing::TestDb;
 use obsr_filestore::{Volume, VolumeIdentity, VolumeOptions};
 use serde_json::json;
-use sqlx::ConnectOptions as _;
-use sqlx::postgres::{PgConnectOptions, PgSslMode};
+use sqlx::postgres::PgConnectOptions;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::process::{Child, Command};
@@ -93,31 +92,7 @@ impl PublisherProcess {
         let listener = TcpListener::bind(LOCAL)?;
         let admin = listener.local_addr()?;
         let config_path = dir.join("publisher.yaml");
-        let mut url = options.to_url_lossy();
-        let ssl_mode = match options.get_ssl_mode() {
-            PgSslMode::Disable | PgSslMode::Allow => "disable",
-            PgSslMode::Require => "require",
-            PgSslMode::VerifyCa => "verify-ca",
-            _ => "verify-full",
-        };
-        let mut database = json!({ "ssl_mode": ssl_mode });
-        if let Some(password) = url.password() {
-            let path = dir.join("postgres-password");
-            OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&path)?
-                .write_all(&decode_password(password)?)?;
-            url.set_password(None)
-                .map_err(|()| anyhow::anyhow!("remove password from fixture database URL"))?;
-            database["password_file"] = json!(path);
-        }
-        if let Some((_, ca)) = url.query_pairs().find(|(key, _)| key == "sslrootcert") {
-            database["ssl_root_cert_file"] = json!(ca);
-        }
-        url.set_query(None);
-        database["url"] = json!(url.as_str());
+        let database = role_config::database(dir, options)?;
         let config = json!({
             "database": database,
             "probes": { "listen": admin.to_string() },
@@ -231,19 +206,4 @@ impl PublisherProcess {
         ensure!(status.success(), "publisher failed shutdown: {status}");
         Ok(())
     }
-}
-
-// SQLx serializes the fixture password as percent-encoded URL user info.
-fn decode_password(encoded: &str) -> Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(encoded.len());
-    let mut parts = encoded.split('%');
-    bytes.extend(parts.next().unwrap_or_default().bytes());
-    for part in parts {
-        let (hex, rest) = part
-            .split_at_checked(2)
-            .context("invalid password escape")?;
-        bytes.push(u8::from_str_radix(hex, 16).context("invalid password escape")?);
-        bytes.extend(rest.bytes());
-    }
-    Ok(bytes)
 }

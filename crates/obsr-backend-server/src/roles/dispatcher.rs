@@ -5,7 +5,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use anyhow::{Context, Result};
 use obsr_config::{FileSource, LoadOptions, components::DispatcherConfig, load};
 use obsr_db::pool::{Db, DbOptions};
-use obsr_db::redis::{Redis, RedisConnection, RedisOptions};
+use obsr_db::redis::{DaemonKind, Redis, RedisConnection, RedisOptions};
 use obsr_dispatcher::{Gateway, server::WorkerServer};
 use obsr_source::placement::PgShardCatalog;
 use obsr_storage_client::{ServiceToken, ShardRouter, StorageClient};
@@ -14,6 +14,8 @@ use sqlx::Connection as _;
 use tokio::net::TcpListener;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
+
+use super::heartbeat;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const POSTGRES_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -26,6 +28,7 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
+    let started_at = super::started_at();
     let mut config = load::<DispatcherConfig>(&LoadOptions {
         file: args.config.map_or(FileSource::Default, FileSource::Path),
         ..LoadOptions::default()
@@ -65,9 +68,35 @@ pub async fn run(args: Args) -> Result<()> {
     let admin = axum::serve(admin, admin_router(health, Some(metrics)))
         .with_graceful_shutdown(admin_shutdown.clone().cancelled_owned());
 
-    let (data, admin, signal) = tokio::join!(
+    // The connection is lazy; Valkey availability does not gate readiness.
+    let interval = config.dispatcher.heartbeat_interval();
+    let redis = match Redis::with_connection(
+        &RedisConnection::from(&config.redis),
+        RedisOptions {
+            heartbeat_interval: interval,
+            ..RedisOptions::default()
+        },
+    ) {
+        Ok(redis) => Some(redis),
+        Err(error) => {
+            tracing::warn!(
+                kind = ?error.kind(),
+                %error,
+                "Valkey could not be configured; dispatcher will use PostgreSQL leases"
+            );
+            None
+        }
+    };
+    let (data, admin, signal, ()) = tokio::join!(
         async {
-            let result = serve(config, &database_ready, &listener_ready, &shutdown).await;
+            let result = serve(
+                config,
+                redis.clone(),
+                &database_ready,
+                &listener_ready,
+                &shutdown,
+            )
+            .await;
             shutdown.cancel();
             admin_shutdown.cancel();
             result
@@ -88,12 +117,20 @@ pub async fn run(args: Args) -> Result<()> {
                 }
             }
         },
+        heartbeat::run_role(
+            redis.as_ref(),
+            DaemonKind::Dispatcher,
+            started_at,
+            interval,
+            &shutdown,
+        ),
     );
     data.and(admin).and(signal)
 }
 
 async fn serve(
     config: DispatcherConfig,
+    redis: Option<Redis>,
     database_ready: &Readiness,
     listener_ready: &Readiness,
     shutdown: &CancellationToken,
@@ -101,7 +138,7 @@ async fn serve(
     let (server, db, gateway, listener) = tokio::select! {
         biased;
         () = shutdown.cancelled() => return Ok(()),
-        result = initialize(config, shutdown) => result?,
+        result = initialize(config, redis, shutdown) => result?,
     };
     database_ready.set(true);
     listener_ready.set(true);
@@ -121,30 +158,13 @@ async fn serve(
 
 async fn initialize(
     config: DispatcherConfig,
+    redis: Option<Redis>,
     shutdown: &CancellationToken,
 ) -> Result<(WorkerServer, Db, Gateway, TcpListener)> {
     let server = WorkerServer::new(&config.dispatcher).await?;
     let db = Db::connect(&DbOptions::from(&config.database).application_name("dispatcher"))
         .await
         .context("connect dispatcher to PostgreSQL")?;
-    // The connection is lazy; Valkey availability does not gate readiness.
-    let redis = match Redis::with_connection(
-        &RedisConnection::from(&config.redis),
-        RedisOptions {
-            heartbeat_interval: config.dispatcher.heartbeat_interval(),
-            ..RedisOptions::default()
-        },
-    ) {
-        Ok(redis) => Some(redis),
-        Err(error) => {
-            tracing::warn!(
-                kind = ?error.kind(),
-                %error,
-                "Valkey could not be configured; dispatcher will use PostgreSQL leases"
-            );
-            None
-        }
-    };
     let router = ShardRouter::new(Arc::new(PgShardCatalog::new(db.clone())));
     let storage = StorageClient::new(router, ServiceToken::default())
         .map_err(|error| error.without_url())

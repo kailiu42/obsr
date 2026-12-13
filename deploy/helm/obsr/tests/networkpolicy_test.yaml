@@ -135,6 +135,24 @@ tests:
                 - {protocol: UDP, port: 53}
                 - {protocol: TCP, port: 53}
 
+  - it: allows the kind signer to reach the Valkey pods on the heartbeat port
+    values: [../../../kind/values-dev.yaml]
+    documentSelector:
+      path: metadata.name
+      value: check-signer
+    asserts:
+      - contains:
+          path: spec.egress
+          content:
+            to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: obsr-deps
+                podSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: obsr-valkey
+            ports: [{protocol: TCP, port: 6379}]
+
   - it: adds only the signer Service's destination port for repostore egress
     values: [../ci/signer-values.yaml]
     set:

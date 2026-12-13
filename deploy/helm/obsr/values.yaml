@@ -137,11 +137,13 @@ networkPolicy:
       ports: [9090]
     # Scheduler and dispatcher access to storage is added when enabled.
     scheduler: {}
+    # With restricted egress and redis.url set, allow Valkey for both stores.
     srcstore: {}
     # Gateway access defaults to true only when the download route is active.
+    # Repostore egress rules also apply to the publisher sidecar.
     repostore: {}
     # Signer ingress is fixed. Supply egress rules for PostgreSQL, the API
-    # server and DNS when enabling signer.
+    # server, DNS and Valkey (when redis.url is set) when enabling signer.
     signer: {}
 
 rbac:

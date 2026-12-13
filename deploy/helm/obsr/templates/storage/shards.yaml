@@ -11,10 +11,14 @@
 {{- end -}}
 {{- $_ := set $seen $shard.name true -}}
 {{- if $role.enabled -}}
-{{- $context := dict "root" $root "component" $component "shard" $shard "imageName" "backend" "dependencies" (list "database") -}}
+{{- $dependencies := list "database" -}}
+{{- if $root.Values.redis.url -}}
+  {{- $dependencies = append $dependencies "redis" -}}
+{{- end -}}
+{{- $context := dict "root" $root "component" $component "shard" $shard "imageName" "backend" "dependencies" $dependencies -}}
 {{- $_ := set $context "configData" (include "obsr.storageConfigData" $context) -}}
 {{- if and (eq $component "repostore") $root.Values.publisher.enabled -}}
-  {{- $publisher := dict "root" $root "component" "publisher" "shard" $shard "dependencies" (list "database") "configVolume" "publisher-config" "signerEndpoint" ($context.configData | fromYaml).signer_endpoint -}}
+  {{- $publisher := dict "root" $root "component" "publisher" "shard" $shard "dependencies" $dependencies "configVolume" "publisher-config" "signerEndpoint" ($context.configData | fromYaml).signer_endpoint -}}
   {{- $_ := set $publisher "configData" (include "obsr.publisher.configData" $publisher) -}}
   {{- $_ := set $context "publisher" $publisher -}}
 {{- end -}}

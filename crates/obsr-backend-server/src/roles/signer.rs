@@ -9,11 +9,14 @@ use obsr_config::components::SignerConfig;
 use obsr_config::sections::LogFormat as ConfigLogFormat;
 use obsr_config::{FileSource, LoadOptions, load};
 use obsr_db::pool::{Db, DbOptions};
+use obsr_db::redis::DaemonKind;
 use obsr_signer::{GlobalKeyMode, Signer, SignerAuthLayer};
 use obsr_telemetry::{Health, LogFormat, LogOptions, admin_router, init_logging};
 use tokio::net::TcpListener;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
+
+use super::heartbeat;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -59,6 +62,7 @@ enum KeyCommand {
 }
 
 pub async fn run(args: Args) -> Result<()> {
+    let started_at = super::started_at();
     let config = load::<SignerConfig>(&LoadOptions {
         file: args.config.map_or(FileSource::Default, FileSource::Path),
         ..LoadOptions::default()
@@ -117,7 +121,8 @@ pub async fn run(args: Args) -> Result<()> {
     let router = admin_router(health, Some(obsr_telemetry::install_metrics()?));
     let shutdown = CancellationToken::new();
     let signal = super::shutdown_signal()?;
-    let (rpc, admin, signal) = tokio::join!(
+    let redis = heartbeat::configure(config.redis.as_ref(), DaemonKind::Signer);
+    let (rpc, admin, signal, ()) = tokio::join!(
         async {
             let result = signer
                 .serve(listener, auth, shutdown.clone().cancelled_owned())
@@ -151,6 +156,13 @@ pub async fn run(args: Args) -> Result<()> {
             shutdown.cancel();
             result
         },
+        heartbeat::run_role(
+            redis.as_ref(),
+            DaemonKind::Signer,
+            started_at,
+            heartbeat::DEFAULT_INTERVAL,
+            &shutdown,
+        ),
     );
     rpc.and(admin).and(signal)
 }

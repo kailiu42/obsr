@@ -8,6 +8,7 @@ use obsr_config::components::{PublisherConfig, PublisherSettings};
 use obsr_config::sections::LogFormat as ConfigLogFormat;
 use obsr_config::{FileSource, LoadOptions, load};
 use obsr_db::pool::{Db, DbOptions};
+use obsr_db::redis::DaemonKind;
 use obsr_publisher::Publisher;
 use obsr_telemetry::{
     Health, LogFormat, LogOptions, Readiness, admin_router, init_logging, install_metrics,
@@ -16,6 +17,8 @@ use obsr_telemetry::{
 use sqlx::Connection;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
+
+use super::heartbeat;
 
 // Leave five seconds for claim settlement and another five before Kubernetes SIGKILL.
 const DRAIN: Duration = Duration::from_secs(20);
@@ -31,6 +34,7 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
+    let started_at = super::started_at();
     let config = load::<PublisherConfig>(&LoadOptions {
         file: args.config.map_or(FileSource::Default, FileSource::Path),
         ..LoadOptions::default()
@@ -62,8 +66,9 @@ pub async fn run(args: Args) -> Result<()> {
     };
     let stop_admin = CancellationToken::new();
     let database = DbOptions::from(&config.database).application_name("obsr-publisher");
+    let redis = heartbeat::configure(config.redis.as_ref(), DaemonKind::Publisher);
     let services = async {
-        let (publisher, admin) = tokio::join!(
+        let (publisher, admin, ()) = tokio::join!(
             async {
                 let result = serve(&database, &config.publisher, &ready, &shutdown).await;
                 ready.set(false);
@@ -80,6 +85,13 @@ pub async fn run(args: Args) -> Result<()> {
                 shutdown.cancel();
                 result.context("serve publisher admin listener")
             },
+            heartbeat::run_role(
+                redis.as_ref(),
+                DaemonKind::Publisher,
+                started_at,
+                heartbeat::DEFAULT_INTERVAL,
+                &shutdown,
+            ),
         );
         publisher.and(admin)
     };

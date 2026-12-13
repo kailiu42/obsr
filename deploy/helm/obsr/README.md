@@ -149,6 +149,8 @@ networkPolicy:
   `metricsFrom` peer and `<role>.metrics: true`. With default-deny egress
   enabled, explicitly allow DNS, PostgreSQL, the Kubernetes API for
   TokenReview, and any other configured upstream such as the signer.
+  When `redis.url` is set, also allow the configured Valkey endpoint
+  in both stores' egress rules so they can publish status heartbeats.
 
 ## Repository publication and downloads
 
@@ -165,6 +167,8 @@ repostore. Provision a usable signing key before publishing. Configure
 `publisher.image`, `publisher.resources` and `publisher.config` separately;
 Pod scheduling and network policy belong to `repostore`. Enabling repostore
 metrics also allows the metrics peer to reach the publisher on TCP 9465.
+When egress is restricted, add the publisher's Valkey access to
+`networkPolicy.allow.repostore.egress` if `redis.url` is set.
 Budget PostgreSQL connections for **each shard's** publisher pool plus one
 direct session per concurrent publication. Set
 `publisher.config.publisher.max_concurrency` (default 4) within the available
@@ -208,14 +212,14 @@ stands by. The pods keep a disposable solver cache bounded by
 `scheduler.solvCacheSizeLimit` (default `1Gi`).
 
 Configure `database.url` and the existing PostgreSQL credentials. The
-scheduler configuration still requires `redis.url`, but the scheduler
-does not connect to Redis. It discovers storage shards through PostgreSQL.
+scheduler discovers storage shards through PostgreSQL and uses `redis.url`
+to publish status heartbeats to Valkey.
 For stores managed outside the release, add the scheduler's ServiceAccount
 to their allowlists and allow its traffic to reach the shard endpoints.
 
 The chart permits the scheduler to reach chart-managed stores on port
-8080. If `networkPolicy.egress.enabled` is set, configure PostgreSQL and
-DNS peers (and any external storage peers) in
+8080. If `networkPolicy.egress.enabled` is set, configure PostgreSQL, Valkey
+and DNS peers (and any external storage peers) in
 `networkPolicy.allow.scheduler.egress`.
 
 With `scheduler.buildinfo.enabled: true` (the default), each architecture
@@ -277,7 +281,9 @@ go in `signer.keyAdminServiceAccounts`, never in the signing allowlist.
 
 When `networkPolicy.enabled` is true, signer ingress is limited to the
 release's repostore and API pods. Specify `networkPolicy.allow.signer.egress`
-rules for the PostgreSQL endpoint, the Kubernetes API, and DNS. These
+rules for the PostgreSQL endpoint, the Kubernetes API, and DNS. If
+`redis.url` is set, also allow the configured Valkey endpoint for signer
+heartbeats. The key bootstrap Job does not use Valkey, but these egress
 rules apply to both signer and bootstrap pods even when chart-wide
 `networkPolicy.egress.enabled` is false. Select the actual peers and ports
 used by your cluster. If your CNI evaluates egress after Service DNAT,

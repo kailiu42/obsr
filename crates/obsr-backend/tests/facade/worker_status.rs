@@ -1,0 +1,523 @@
+use std::net::TcpListener;
+use std::time::Duration;
+
+use anyhow::Result;
+use obsr_backend::{Backend, WorkerStatusService};
+use obsr_db::build::jobs::{BuildJobRepository, PgBuildJobs};
+use obsr_db::build::workers::{PgWorkers, WorkerAvailability, WorkerHello, WorkerRepository};
+use obsr_db::redis::{
+    DaemonHeartbeat, DaemonKind, DaemonState, Redis, RedisOptions, SchedulerStats,
+};
+use obsr_db::testing::{TestDb, TestRedis};
+use obsr_model::xml::worker::{
+    WorkerBuildAverage, WorkerDaemon, WorkerJobCount, WorkerPartition, WorkerQueue,
+};
+use tokio::time::sleep;
+use wiremock::MockServer;
+
+use super::Fixture;
+
+const INITIAL_STATS: SchedulerStats = SchedulerStats {
+    epoch: 1,
+    high: 0,
+    med: 0,
+    low: 0,
+    next: 0,
+    notready: 0,
+    buildavg: 1200.0,
+};
+
+fn heartbeat(kind: DaemonKind, instance: &str, started_at: u64) -> DaemonHeartbeat {
+    DaemonHeartbeat {
+        kind,
+        arch: None,
+        instance: instance.to_owned(),
+        started_at,
+        state: DaemonState::Running,
+        scheduler: None,
+    }
+}
+
+fn scheduler(arch: &str, instance: &str, started_at: u64) -> DaemonHeartbeat {
+    DaemonHeartbeat {
+        arch: Some(arch.parse().expect("valid test architecture")),
+        ..heartbeat(DaemonKind::Scheduler, instance, started_at)
+    }
+}
+
+fn backend(db: &TestDb, redis: Redis) -> Result<Backend> {
+    // Worker status never needs storage credentials.
+    Ok(Backend::connect(db.db().clone(), "unused-status-service-token")?.with_redis(redis))
+}
+
+#[tokio::test]
+async fn worker_status_counts_building_and_idle_entries_and_keeps_jobs_without_a_scheduler()
+-> Result<()> {
+    let shard = MockServer::start().await;
+    let (fixture, valkey) = tokio::join!(Fixture::start(&shard), TestRedis::start());
+    let mut tx = fixture.db.db().pool().begin().await?;
+    for (worker_id, slots) in [
+        ("away", 1),
+        ("busy", 1),
+        ("down", 1),
+        ("idle", 1),
+        ("partial", 2),
+    ] {
+        PgWorkers
+            .register(
+                &mut tx,
+                &WorkerHello {
+                    worker_id: worker_id.to_owned(),
+                    pool: "default".to_owned(),
+                    host_arch: fixture.prpa.arch().clone(),
+                    build_arches: vec![fixture.prpa.arch().clone()],
+                    hardware: None,
+                    sandbox: "kvm".to_owned(),
+                    host_labels: Vec::new(),
+                    linux: None,
+                    worker_version: "test".to_owned(),
+                    protocol_revision: 1,
+                    slots,
+                },
+                "facade-worker-pool",
+            )
+            .await?;
+    }
+    PgWorkers
+        .set_disabled(
+            &mut tx,
+            "away",
+            WorkerAvailability::Disabled { reason: None },
+        )
+        .await?;
+    tx.commit().await?;
+
+    let partial = "partial:flavor".parse()?;
+    let waiting = "waiting".parse()?;
+    fixture
+        .enqueue_jobs(&[&fixture.package, &partial, &waiting])
+        .await;
+    let started = fixture.claim_job("busy").await;
+    let mut tx = fixture.db.db().pool().begin().await?;
+    PgBuildJobs.mark_started(&mut tx, started).await?;
+    tx.commit().await?;
+    fixture.claim_job("partial").await;
+
+    let redis = valkey.redis();
+    for worker in ["away", "busy", "idle", "partial"] {
+        redis.set_heartbeat(worker, "{}").await?;
+    }
+    redis
+        .set_daemon_heartbeat(&scheduler("aarch64", "standby", 42))
+        .await?;
+
+    let status = fixture
+        .backend
+        .with_redis(redis.clone())
+        .worker_status()
+        .await?;
+    assert_eq!(
+        status.clients,
+        Some(4),
+        "count the partially busy worker's building entry and its idle entry"
+    );
+    assert_eq!(
+        status
+            .idle
+            .iter()
+            .map(|worker| worker.worker_id.as_str())
+            .collect::<Vec<_>>(),
+        ["idle", "partial"]
+    );
+    assert!(status.idle.iter().all(|worker| worker.uri.is_none()));
+    assert_eq!(status.building.len(), 2);
+    for (building, (worker, package)) in status
+        .building
+        .iter()
+        .zip([("busy", &fixture.package), ("partial", &partial)])
+    {
+        assert_eq!(building.worker_id, worker);
+        assert_eq!(building.package.value(), Some(package));
+        assert_eq!(building.project.value(), Some(fixture.prpa.project()));
+        assert_eq!(building.repository.value(), Some(fixture.prpa.repository()));
+        assert_eq!(&building.arch, fixture.prpa.arch());
+        assert_eq!(&building.host_arch, fixture.prpa.arch());
+        assert!(building.start_time > 0, "missing assignment timestamp");
+        assert!(building.uri.is_none(), "do not expose internal worker URLs");
+    }
+    assert_eq!(
+        status
+            .down
+            .iter()
+            .map(|worker| worker.worker_id.as_str())
+            .collect::<Vec<_>>(),
+        ["down"]
+    );
+    assert_eq!(
+        status
+            .away
+            .iter()
+            .map(|worker| worker.worker_id.as_str())
+            .collect::<Vec<_>>(),
+        ["away"]
+    );
+    assert_eq!(
+        status.waiting,
+        [
+            WorkerJobCount {
+                arch: "aarch64".parse()?,
+                jobs: 0
+            },
+            WorkerJobCount {
+                arch: fixture.prpa.arch().clone(),
+                jobs: 1
+            },
+        ]
+    );
+
+    valkey.close().await;
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_status_lists_waiting_blocked_and_average_for_each_scheduler_leader() -> Result<()> {
+    let shard = MockServer::start().await;
+    let (fixture, valkey) = tokio::join!(Fixture::start(&shard), TestRedis::start());
+    fixture.enqueue_jobs(&[&fixture.package]).await;
+    let redis = valkey.redis();
+    for leader in [
+        DaemonHeartbeat {
+            scheduler: Some(SchedulerStats {
+                high: 1,
+                med: 2,
+                low: 3,
+                next: 4,
+                notready: 5,
+                buildavg: 1_140.000_000_000_000_2,
+                ..INITIAL_STATS
+            }),
+            ..scheduler("x86_64", "leader-x86", 84)
+        },
+        DaemonHeartbeat {
+            scheduler: Some(INITIAL_STATS),
+            ..scheduler("aarch64", "leader-arm", 42)
+        },
+    ] {
+        redis.set_daemon_heartbeat(&leader).await?;
+    }
+
+    let status = fixture
+        .backend
+        .with_redis(redis.clone())
+        .worker_status()
+        .await?;
+    let arm = "aarch64".parse::<obsr_model::types::Arch>()?;
+    let x86 = fixture.prpa.arch().clone();
+    assert_eq!(
+        status.waiting,
+        [
+            WorkerJobCount {
+                arch: arm.clone(),
+                jobs: 0
+            },
+            WorkerJobCount {
+                arch: x86.clone(),
+                jobs: 1
+            },
+        ]
+    );
+    assert_eq!(
+        status.blocked,
+        [
+            WorkerJobCount {
+                arch: arm.clone(),
+                jobs: 0
+            },
+            WorkerJobCount {
+                arch: x86.clone(),
+                jobs: 5
+            },
+        ]
+    );
+    assert_eq!(
+        status.build_averages,
+        [
+            WorkerBuildAverage {
+                arch: arm.clone(),
+                value: "1200".to_owned()
+            },
+            WorkerBuildAverage {
+                arch: x86.clone(),
+                value: "1140".to_owned()
+            },
+        ]
+    );
+    assert_eq!(
+        status.partitions,
+        [WorkerPartition {
+            name: None,
+            daemons: vec![
+                WorkerDaemon {
+                    kind: "scheduler".to_owned(),
+                    arch: Some(arm),
+                    state: "running".to_owned(),
+                    start_time: Some(42),
+                    queue: Some(WorkerQueue {
+                        high: Some(0),
+                        medium: Some(0),
+                        low: Some(0),
+                        next: Some(0)
+                    }),
+                },
+                WorkerDaemon {
+                    kind: "scheduler".to_owned(),
+                    arch: Some(x86),
+                    state: "running".to_owned(),
+                    start_time: Some(84),
+                    queue: Some(WorkerQueue {
+                        high: Some(1),
+                        medium: Some(2),
+                        low: Some(3),
+                        next: Some(4)
+                    }),
+                },
+            ],
+        }]
+    );
+
+    valkey.close().await;
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_status_orders_registered_daemons_and_uses_earliest_live_start() -> Result<()> {
+    let (db, valkey) = tokio::join!(TestDb::start(), TestRedis::start());
+    let redis = valkey.redis();
+    for daemon in [
+        heartbeat(DaemonKind::Signer, "signer", 50),
+        heartbeat(DaemonKind::Publisher, "publisher", 45),
+        heartbeat(DaemonKind::Dispatcher, "dispatcher", 40),
+        heartbeat(DaemonKind::Repserver, "repserver", 35),
+        scheduler("x86_64", "standby-x86", 30),
+        scheduler("aarch64", "standby-arm", 25),
+        heartbeat(DaemonKind::Service, "service", 20),
+        heartbeat(DaemonKind::Servicedispatch, "servicedispatch", 15),
+        heartbeat(DaemonKind::Srcserver, "src-a", 10),
+        DaemonHeartbeat {
+            state: DaemonState::Booting,
+            ..heartbeat(DaemonKind::Srcserver, "src-z", 5)
+        },
+    ] {
+        redis.set_daemon_heartbeat(&daemon).await?;
+    }
+    let status = backend(&db, redis.clone())?.worker_status().await?;
+    let [partition] = status.partitions.as_slice() else {
+        panic!(
+            "expected exactly one partition, got {:?}",
+            status.partitions
+        );
+    };
+    assert_eq!(partition.name, None);
+    let daemons: Vec<_> = partition
+        .daemons
+        .iter()
+        .map(|d| {
+            (
+                d.kind.as_str(),
+                d.arch.as_ref().map(obsr_model::types::Arch::as_str),
+                d.state.as_str(),
+                d.start_time,
+            )
+        })
+        .collect();
+    assert_eq!(
+        daemons,
+        [
+            ("srcserver", None, "running", Some(5)),
+            ("servicedispatch", None, "running", Some(15)),
+            ("service", None, "running", Some(20)),
+            ("scheduler", Some("aarch64"), "dead", None),
+            ("scheduler", Some("x86_64"), "dead", None),
+            ("repserver", None, "running", Some(35)),
+            ("dispatcher", None, "running", Some(40)),
+            ("publisher", None, "running", Some(45)),
+            ("signer", None, "running", Some(50)),
+        ]
+    );
+    assert!(
+        partition
+            .daemons
+            .iter()
+            .all(|daemon| daemon.queue.is_none())
+    );
+    assert!(status.blocked.is_empty());
+    assert!(status.build_averages.is_empty());
+
+    valkey.close().await;
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_status_uses_the_highest_epoch_leader_even_when_it_is_booting() -> Result<()> {
+    let (db, valkey) = tokio::join!(TestDb::start(), TestRedis::start());
+    let redis = valkey.redis();
+    for daemon in [
+        DaemonHeartbeat {
+            state: DaemonState::Booting,
+            scheduler: Some(SchedulerStats {
+                epoch: 8,
+                ..INITIAL_STATS
+            }),
+            ..scheduler("aarch64", "leader-a", 20)
+        },
+        DaemonHeartbeat {
+            scheduler: Some(SchedulerStats {
+                epoch: 7,
+                high: 9,
+                med: 8,
+                low: 7,
+                next: 6,
+                notready: 5,
+                buildavg: 433.0,
+            }),
+            ..scheduler("aarch64", "leader-z", 10)
+        },
+        scheduler("aarch64", "standby", 30),
+    ] {
+        redis.set_daemon_heartbeat(&daemon).await?;
+    }
+    let status = backend(&db, redis.clone())?.worker_status().await?;
+    let arch = "aarch64".parse::<obsr_model::types::Arch>()?;
+    assert_eq!(
+        status.blocked,
+        [WorkerJobCount {
+            arch: arch.clone(),
+            jobs: 0
+        }]
+    );
+    assert_eq!(
+        status.build_averages,
+        [WorkerBuildAverage {
+            arch: arch.clone(),
+            value: "1200".to_owned()
+        }]
+    );
+    assert_eq!(
+        status.partitions,
+        [WorkerPartition {
+            name: None,
+            daemons: vec![WorkerDaemon {
+                kind: "scheduler".to_owned(),
+                arch: Some(arch),
+                state: "booting".to_owned(),
+                start_time: Some(20),
+                queue: Some(WorkerQueue {
+                    high: Some(0),
+                    medium: Some(0),
+                    low: Some(0),
+                    next: Some(0)
+                }),
+            }],
+        }]
+    );
+
+    valkey.close().await;
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_status_keeps_expired_daemon_registrations_but_drops_leader_stats() -> Result<()> {
+    const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(300);
+    let (db, valkey) = tokio::join!(TestDb::start(), TestRedis::start());
+    let redis = Redis::new(
+        valkey.url(),
+        RedisOptions {
+            key_prefix: valkey.key_prefix().to_owned(),
+            heartbeat_interval: HEARTBEAT_INTERVAL,
+            ..RedisOptions::default()
+        },
+    )?;
+    for daemon in [
+        DaemonHeartbeat {
+            scheduler: Some(INITIAL_STATS),
+            ..scheduler("aarch64", "leader", 10)
+        },
+        heartbeat(DaemonKind::Publisher, "publisher", 20),
+    ] {
+        redis.set_daemon_heartbeat(&daemon).await?;
+    }
+    sleep(HEARTBEAT_INTERVAL * 3).await;
+
+    let status = backend(&db, redis)?.worker_status().await?;
+    let arch = "aarch64".parse::<obsr_model::types::Arch>()?;
+    assert_eq!(
+        status.waiting,
+        [WorkerJobCount {
+            arch: arch.clone(),
+            jobs: 0
+        }]
+    );
+    assert!(status.blocked.is_empty());
+    assert!(status.build_averages.is_empty());
+    assert_eq!(
+        status.partitions,
+        [WorkerPartition {
+            name: None,
+            daemons: vec![
+                WorkerDaemon {
+                    kind: "scheduler".to_owned(),
+                    arch: Some(arch),
+                    state: "dead".to_owned(),
+                    start_time: None,
+                    queue: None,
+                },
+                WorkerDaemon {
+                    kind: "publisher".to_owned(),
+                    arch: None,
+                    state: "dead".to_owned(),
+                    start_time: None,
+                    queue: None,
+                },
+            ],
+        }]
+    );
+
+    valkey.close().await;
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_status_returns_an_empty_partition_and_keeps_jobs_when_valkey_is_unavailable()
+-> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    fixture.enqueue_jobs(&[&fixture.package]).await;
+    // Keep the port reserved without answering any Valkey commands.
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let redis = Redis::new(
+        format!("redis://{}/", listener.local_addr()?),
+        RedisOptions {
+            command_timeout: Duration::from_millis(50),
+            ..RedisOptions::default()
+        },
+    )?;
+
+    let status = fixture.backend.with_redis(redis).worker_status().await?;
+    assert_eq!(status.partitions, [WorkerPartition::default()]);
+    assert!(status.blocked.is_empty());
+    assert!(status.build_averages.is_empty());
+    assert_eq!(
+        status.waiting,
+        [WorkerJobCount {
+            arch: fixture.prpa.arch().clone(),
+            jobs: 1
+        }]
+    );
+    fixture.db.close().await;
+    Ok(())
+}

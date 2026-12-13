@@ -9,10 +9,11 @@ use axum::Router;
 use obsr_config::components::{RepostoreConfig, SrcstoreConfig, StorageConfig};
 use obsr_config::sections::{
     CapabilityPublicKeyConfig, DatabaseConfig, LogConfig, LogFormat as ConfigLogFormat,
-    ProbesConfig, ServiceAuthConfig,
+    ProbesConfig, RedisConfig, ServiceAuthConfig,
 };
 use obsr_config::{FileSource, LoadOptions, load};
 use obsr_db::pool::{Db, DbOptions};
+use obsr_db::redis::DaemonKind;
 use obsr_db::storage::{
     NewStorageShard, PgStorageShards, ShardDefault, ShardKind as DbShardKind,
     StorageShardRepository,
@@ -31,8 +32,8 @@ use tokio::net::TcpListener;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
-use super::repostore;
 use super::storage_metrics::StorageMetrics;
+use super::{heartbeat, repostore};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const POSTGRES_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -48,6 +49,7 @@ struct Config {
     log: LogConfig,
     probes: ProbesConfig,
     database: DatabaseConfig,
+    redis: Option<RedisConfig>,
     storage: StorageConfig,
     role: StorageRole,
 }
@@ -80,6 +82,7 @@ impl Config {
                     log: config.log,
                     probes: config.probes,
                     database: config.database,
+                    redis: config.redis,
                     storage: config.storage,
                 }
             }
@@ -96,6 +99,7 @@ impl Config {
                     log: config.log,
                     probes: config.probes,
                     database: config.database,
+                    redis: config.redis,
                     storage: config.storage,
                 }
             }
@@ -187,10 +191,12 @@ impl Checks {
 }
 
 pub async fn run(args: Args, kind: ShardKind) -> Result<()> {
+    let started_at = super::started_at();
     let Config {
         log,
         probes,
         database,
+        redis,
         storage,
         role,
     } = Config::load(args, kind).context("load storage role configuration")?;
@@ -217,7 +223,12 @@ pub async fn run(args: Args, kind: ShardKind) -> Result<()> {
     let admin_shutdown = CancellationToken::new();
     let admin = axum::serve(admin, admin_router(health, Some(metrics)))
         .with_graceful_shutdown(admin_shutdown.clone().cancelled_owned());
-    let (data, admin, signal) = tokio::join!(
+    let daemon = match kind {
+        ShardKind::Source => DaemonKind::Srcserver,
+        ShardKind::Repository => DaemonKind::Repserver,
+    };
+    let redis = heartbeat::configure(redis.as_ref(), daemon);
+    let (data, admin, signal, ()) = tokio::join!(
         async {
             let result = serve(role, storage, database, &checks, &shutdown).await;
             checks.unready();
@@ -241,6 +252,13 @@ pub async fn run(args: Args, kind: ShardKind) -> Result<()> {
                 }
             }
         },
+        heartbeat::run_role(
+            redis.as_ref(),
+            daemon,
+            started_at,
+            heartbeat::DEFAULT_INTERVAL,
+            &shutdown,
+        ),
     );
     data.and(admin).and(signal)
 }

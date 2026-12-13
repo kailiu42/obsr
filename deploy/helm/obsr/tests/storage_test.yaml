@@ -17,8 +17,10 @@ tests:
       - failedTemplate:
           errorPattern: publisher.enabled requires repostore.enabled
 
-  - it: leaves repository storage standalone unless publication is requested
+  - it: leaves repository storage standalone without publication or a Valkey endpoint
     values: [../ci/storage-values.yaml]
+    set:
+      redis.existingSecret: unused-valkey-secret
     documentSelector:
       path: spec.template.metadata.labels["obsr.io/storage-shard"]
       value: main
@@ -26,6 +28,99 @@ tests:
       - lengthEqual:
           path: spec.template.spec.containers
           count: 1
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: redis}
+          any: true
+
+  - it: configures authenticated Valkey heartbeats for both stores and their publisher
+    values: [../ci/storage-values.yaml]
+    set:
+      publisher.enabled: true
+      redis.url: rediss://valkey.ci.example.test:6380/0
+      redis.existingSecret: ci-valkey-auth
+      redis.passwordKey: valkey-password
+      redis.tls.caSecret: ci-valkey-ca
+    asserts:
+      - equal:
+          path: data["srcstore.yaml"]
+          parse: yaml
+          innerPath: redis
+          value:
+            url: rediss://valkey.ci.example.test:6380/0
+            password_file: /etc/obsr/secrets/redis/password
+            tls_ca_cert_file: /etc/obsr/secrets/redis-ca/ca.crt
+        documentSelector:
+          path: metadata.name
+          value: check-srcstore-primary-config
+      - equal:
+          path: data["repostore.yaml"]
+          parse: yaml
+          innerPath: redis
+          value:
+            url: rediss://valkey.ci.example.test:6380/0
+            password_file: /etc/obsr/secrets/redis/password
+            tls_ca_cert_file: /etc/obsr/secrets/redis-ca/ca.crt
+        documentSelector:
+          path: metadata.name
+          value: check-repostore-main-config
+      - equal:
+          path: data["publisher.yaml"]
+          parse: yaml
+          innerPath: redis
+          value:
+            url: rediss://valkey.ci.example.test:6380/0
+            password_file: /etc/obsr/secrets/redis/password
+            tls_ca_cert_file: /etc/obsr/secrets/redis-ca/ca.crt
+        documentSelector:
+          path: metadata.name
+          value: check-publisher-main-config
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: redis
+            secret:
+              secretName: ci-valkey-auth
+              defaultMode: 288
+              items: [{key: valkey-password, path: password}]
+        documentSelector:
+          path: spec.template.metadata.labels["obsr.io/storage-shard"]
+          value: main
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: redis-ca
+            secret:
+              secretName: ci-valkey-ca
+              defaultMode: 288
+              items: [{key: ca.crt, path: ca.crt}]
+        documentSelector:
+          path: spec.template.metadata.labels["obsr.io/storage-shard"]
+          value: main
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: redis, mountPath: /etc/obsr/secrets/redis, readOnly: true}
+        documentSelector:
+          path: spec.template.metadata.labels["obsr.io/storage-shard"]
+          value: primary
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: redis, mountPath: /etc/obsr/secrets/redis, readOnly: true}
+        documentSelector:
+          path: spec.template.metadata.labels["obsr.io/storage-shard"]
+          value: main
+      - contains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content: {name: redis, mountPath: /etc/obsr/secrets/redis, readOnly: true}
+        documentSelector:
+          path: spec.template.metadata.labels["obsr.io/storage-shard"]
+          value: main
+      - contains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content: {name: redis-ca, mountPath: /etc/obsr/secrets/redis-ca, readOnly: true}
+        documentSelector:
+          path: spec.template.metadata.labels["obsr.io/storage-shard"]
+          value: main
 
   - it: never mounts source data in a publisher
     values: [../ci/storage-values.yaml]
@@ -96,6 +191,7 @@ tests:
       publisher.config.publisher.max_concurrency: 2
       publisher.config.publisher.data_dir: /wrong
       publisher.config.probes.listen: 0.0.0.0:9464
+      redis.existingSecret: unused-valkey-secret
     documentSelector:
       path: metadata.name
       value: check-publisher-main-config
@@ -120,6 +216,10 @@ tests:
           parse: yaml
           innerPath: database.password_file
           value: /etc/obsr/secrets/database/password
+      - notExists:
+          path: data["publisher.yaml"]
+          parse: yaml
+          innerPath: redis
 
   - it: resolves the managed signer without another ServiceAccount
     values: [../ci/signer-values.yaml]
