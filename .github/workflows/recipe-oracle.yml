@@ -136,7 +136,7 @@ jobs:
         env:
           CORPUS_HASH: ${{ hashFiles('crates/obsr-buildrecipe/corpus/recipes.toml', 'crates/obsr-buildrecipe/corpus/recipes/*.py', 'crates/obsr-buildrecipe/corpus/manifest.toml') }}
         run: echo "hash=$CORPUS_HASH" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: corpus-cache
         if: matrix.family != 'versions'
         with:
@@ -144,19 +144,19 @@ jobs:
           key: recipe-corpus-v1-${{ matrix.family }}-${{ steps.corpus-ref.outputs.hash }}
           restore-keys: recipe-corpus-v1-${{ matrix.family }}-
       # Versions are collected from parsed inputs; reuse the three input caches.
-      - uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.family == 'versions'
         with:
           path: target/recipe-corpus-cache/debian-dsc
           key: recipe-corpus-v1-debian-dsc-${{ steps.corpus-ref.outputs.hash }}
           restore-keys: recipe-corpus-v1-debian-dsc-
-      - uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.family == 'versions'
         with:
           path: target/recipe-corpus-cache/arch
           key: recipe-corpus-v1-arch-${{ steps.corpus-ref.outputs.hash }}
           restore-keys: recipe-corpus-v1-arch-
-      - uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.family == 'versions'
         with:
           path: target/recipe-corpus-cache/alpine
