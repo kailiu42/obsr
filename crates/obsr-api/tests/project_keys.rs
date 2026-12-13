@@ -7,7 +7,11 @@ use std::sync::Arc;
 
 use axum::http::{Method, StatusCode, header};
 use obsr_backend::{KeyOwner, ProjectKey, PublicKeyInfo, SigningError};
-use obsr_db::{sign::SigningKeyError, source::projects::ProjectError};
+use obsr_db::{
+    auth::users::{PgUsers, Suspension, UserRepository},
+    sign::SigningKeyError,
+    source::projects::ProjectError,
+};
 use obsr_model::{
     types::ProjectName,
     xml::{self, ApiStatus, KeyInfo, ProjectMeta, status::StatusItem},
@@ -25,6 +29,7 @@ const GLOBAL_ARMOR: &str = concat!(
     "-----END PGP PUBLIC KEY BLOCK-----\n",
 );
 const MAINTAINER: &str = r#"<person userid="alice" role="maintainer"/>"#;
+const ENFORCED_KEY_REQUIRED: &str = "must have a key for signing in this or upper project";
 
 fn project(name: &str) -> ProjectName {
     name.parse().expect("valid fixture project name")
@@ -90,7 +95,7 @@ async fn enforce_project_keys(api: &SourceApi) {
 
 fn take_key_writes(keys: &FakeProjectKeys) -> Vec<Call> {
     let mut calls = keys.take_calls();
-    calls.retain(|call| matches!(call, Call::CreateKey(..) | Call::ExtendKey(..)));
+    calls.retain(|call| !matches!(call, Call::Lookup(_)));
     calls
 }
 
@@ -222,9 +227,6 @@ async fn reads_own_ancestor_global_and_missing_signing_keys() {
         .await
         .assert_error(StatusCode::BAD_REQUEST, "unsupported");
     }
-    api.call(Method::DELETE, "/source/home:tom/_pubkey", Some(ADMIN), "")
-        .await
-        .assert_error(StatusCode::BAD_REQUEST, "unsupported");
     assert!(
         keys.take_calls().is_empty(),
         "unsupported requests reached signing"
@@ -263,8 +265,8 @@ async fn requires_bearer_auth_and_conceals_hidden_projects() {
         (
             Method::DELETE,
             "/source/Shadow/_pubkey",
-            "not_found",
-            "project 'Shadow' does not exist",
+            "unknown_project",
+            "Project not found: Shadow",
         ),
     ];
     let mut missing = Vec::with_capacity(endpoints.len());
@@ -298,6 +300,200 @@ async fn requires_bearer_auth_and_conceals_hidden_projects() {
         keys.take_calls().is_empty(),
         "invisible requests reached signing"
     );
+    api.close().await;
+}
+
+#[tokio::test]
+async fn deletes_keys_for_upper_project_maintainers_and_admins() {
+    const CHILD_PUBKEY: &str = "/source/Factory:Rolling/_pubkey";
+    const PARENT_PUBKEY: &str = "/source/Factory/_pubkey";
+
+    let (api, keys) = fixture().await;
+    for token in [ALICE, BOB] {
+        api.call(Method::GET, "/source", Some(token), "")
+            .await
+            .assert_status(StatusCode::OK);
+    }
+    put_project_meta(
+        &api,
+        "Factory",
+        r#"<person userid="bob" role="maintainer"/>"#,
+    )
+    .await;
+    put_project_meta(
+        &api,
+        "Factory:Rolling",
+        &format!("{MAINTAINER}<lock><enable/></lock>"),
+    )
+    .await;
+    for name in ["Factory", "Factory:Rolling"] {
+        keys.insert(ProjectKey {
+            owner: KeyOwner::Project(project(name)),
+            ..sample_key()
+        });
+    }
+    keys.insert(ProjectKey {
+        owner: KeyOwner::Global,
+        armored: GLOBAL_ARMOR.to_owned(),
+        ..sample_key()
+    });
+
+    let denied = api
+        .call(Method::DELETE, CHILD_PUBKEY, Some(ALICE), "")
+        .await;
+    expect_error(
+        &denied,
+        StatusCode::FORBIDDEN,
+        "delete_project_pubkey_no_permission",
+        "No permission to delete public key for project 'Factory:Rolling'. Either maintainer permissions by upper project or admin permissions is needed.",
+    );
+    assert!(
+        keys.take_calls().is_empty(),
+        "denied deletion reached signing"
+    );
+    api.call(Method::GET, CHILD_PUBKEY, Some(BOB), "")
+        .await
+        .assert_status(StatusCode::OK);
+
+    for (name, uri, query, token, expected_owner) in [
+        (
+            "Factory:Rolling",
+            CHILD_PUBKEY,
+            "?comment=retire%20old%20key&meta=1",
+            BOB,
+            Some(project("Factory")),
+        ),
+        ("Factory", PARENT_PUBKEY, "", ADMIN, None),
+    ] {
+        let deleted = api
+            .call(Method::DELETE, &format!("{uri}{query}"), Some(token), "")
+            .await;
+        expect_success(&deleted);
+        assert_eq!(take_key_writes(&keys), [Call::DeleteKey(project(name))]);
+
+        let pubkey = api.call(Method::GET, uri, Some(BOB), "").await;
+        expect_error(
+            &pubkey,
+            StatusCode::NOT_FOUND,
+            "not_found",
+            &format!("{name}: no pubkey available"),
+        );
+        let response = api
+            .call(
+                Method::GET,
+                &format!("/source/{name}/_keyinfo"),
+                Some(BOB),
+                "",
+            )
+            .await;
+        let info = keyinfo(&response);
+        assert_eq!(info.project, expected_owner, "{name}");
+        let fallback = info.public_key.expect("fallback public key");
+        if expected_owner.is_none() {
+            assert_eq!(fallback.content.as_deref(), Some(GLOBAL_ARMOR), "{name}");
+        }
+    }
+
+    let repeated = api
+        .call(Method::DELETE, PARENT_PUBKEY, Some(ADMIN), "")
+        .await;
+    expect_success(&repeated);
+    assert_eq!(
+        take_key_writes(&keys),
+        [Call::DeleteKey(project("Factory"))]
+    );
+
+    let mut tx = api.db().pool().begin().await.expect("begin suspension");
+    let bob = PgUsers
+        .get_by_login(&mut tx, &"bob".parse().expect("valid login"))
+        .await
+        .expect("load Bob")
+        .expect("Bob was provisioned by authentication");
+    PgUsers
+        .set_suspended(&mut tx, bob.id, Suspension::Suspend)
+        .await
+        .expect("suspend Bob");
+    tx.commit().await.expect("commit suspension");
+    api.call(Method::DELETE, CHILD_PUBKEY, Some(BOB), "")
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "inactive_user");
+    assert!(
+        keys.take_calls().is_empty(),
+        "inactive user reached signing"
+    );
+    api.close().await;
+}
+
+#[tokio::test]
+async fn enforced_deletion_requires_a_key_above_the_target_project() {
+    const LEAF_PUBKEY: &str = "/source/Factory:Rolling:Leaf/_pubkey";
+
+    let (api, keys) = fixture().await;
+    for name in ["Factory", "Factory:Rolling", "Factory:Rolling:Leaf"] {
+        put_project_meta(&api, name, "").await;
+    }
+    keys.insert(ProjectKey {
+        owner: KeyOwner::Project(project("Factory:Rolling:Leaf")),
+        ..sample_key()
+    });
+    keys.insert(ProjectKey {
+        owner: KeyOwner::Global,
+        ..sample_key()
+    });
+    enforce_project_keys(&api).await;
+
+    let global_only_parent = api.call(Method::DELETE, LEAF_PUBKEY, Some(ADMIN), "").await;
+    expect_error(
+        &global_only_parent,
+        StatusCode::BAD_REQUEST,
+        "400",
+        ENFORCED_KEY_REQUIRED,
+    );
+
+    keys.insert(ProjectKey {
+        owner: KeyOwner::Project(project("Factory")),
+        ..sample_key()
+    });
+    let top_level = api
+        .call(Method::DELETE, "/source/Factory/_pubkey", Some(ADMIN), "")
+        .await;
+    expect_error(
+        &top_level,
+        StatusCode::BAD_REQUEST,
+        "400",
+        ENFORCED_KEY_REQUIRED,
+    );
+    assert!(
+        take_key_writes(&keys).is_empty(),
+        "enforcement failure reached a signer write"
+    );
+
+    let inherited = api.call(Method::DELETE, LEAF_PUBKEY, Some(ADMIN), "").await;
+    expect_success(&inherited);
+    assert_eq!(
+        take_key_writes(&keys),
+        [Call::DeleteKey(project("Factory:Rolling:Leaf"))]
+    );
+    api.close().await;
+}
+
+#[tokio::test]
+async fn lookup_only_signing_rejects_deletion_without_removing_the_key() {
+    const PUBKEY: &str = "/source/home:tom/_pubkey";
+
+    let (api, keys) = fixture_with_keys(FakeProjectKeys::new(sample_key()).lookup_only()).await;
+    put_project_meta(&api, "home:tom", "").await;
+    keys.insert(sample_key());
+
+    api.call(Method::DELETE, PUBKEY, Some(ADMIN), "")
+        .await
+        .assert_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "signing_service_unavailable",
+        );
+    api.call(Method::GET, PUBKEY, Some(ADMIN), "")
+        .await
+        .assert_status(StatusCode::OK);
     api.close().await;
 }
 
@@ -530,6 +726,27 @@ async fn maps_signing_failures_to_xml_statuses() {
             "Internal server error",
         );
     }
+
+    for (error, status, code, summary) in [
+        (
+            SigningError::Unavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "signing_service_unavailable",
+            "Signing service unavailable",
+        ),
+        (
+            SigningError::NotFound,
+            StatusCode::NOT_FOUND,
+            "unknown_project",
+            "Project not found: Example",
+        ),
+    ] {
+        keys.fail_next(error);
+        let response = api
+            .call(Method::DELETE, "/source/Example/_pubkey", Some(ADMIN), "")
+            .await;
+        expect_error(&response, status, code, summary);
+    }
     api.close().await;
 }
 
@@ -549,6 +766,13 @@ async fn absent_signing_facade_returns_service_unavailable() {
             "signing_service_unavailable",
         );
     }
+    enforce_project_keys(&api).await;
+    api.call(Method::DELETE, "/source/Example/_pubkey", Some(ADMIN), "")
+        .await
+        .assert_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "signing_service_unavailable",
+        );
     api.close().await;
 }
 

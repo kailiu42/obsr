@@ -53,17 +53,6 @@ async fn visible<'a>(
     }
 }
 
-async fn pubkey_access<'a>(
-    state: &'a AppState,
-    subject: &Subject,
-    project: &ProjectName,
-) -> Result<&'a dyn ProjectKeys, ApiError> {
-    visible(state, subject, project, || {
-        format!("project '{project}' does not exist")
-    })
-    .await
-}
-
 #[derive(Deserialize)]
 struct PubkeyQuery {
     rev: Option<String>,
@@ -76,7 +65,10 @@ async fn pubkey(
     query: Result<Query<PubkeyQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let project = project_name(path)?;
-    let keys = pubkey_access(&state, &subject, &project).await?;
+    let keys = visible(&state, &subject, &project, || {
+        format!("project '{project}' does not exist")
+    })
+    .await?;
     if query_params(query)?.rev.is_some() {
         return Err(unsupported("rev"));
     }
@@ -93,14 +85,60 @@ async fn pubkey(
     }
 }
 
+#[derive(Deserialize)]
+struct DeleteQuery {
+    comment: Option<String>,
+    meta: Option<String>,
+}
+
 async fn delete_pubkey(
     State(state): State<AppState>,
     Extension(subject): Extension<Subject>,
     path: Result<Path<ProjectName>, PathRejection>,
+    query: Result<Query<DeleteQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let project = project_name(path)?;
-    pubkey_access(&state, &subject, &project).await?;
-    Err(unsupported("DELETE _pubkey"))
+    let scope = state.authz.project(&subject, &project).await?;
+    let authorized = match scope.delete_signing_key() {
+        Ok(authorized) => authorized,
+        Err(denial) => {
+            return Ok(denial.operation_response(
+                "delete_project_pubkey_no_permission",
+                format!(
+                    "No permission to delete public key for project '{project}'. \
+                     Either maintainer permissions by upper project or admin permissions is needed."
+                ),
+            ));
+        }
+    };
+    // Signing keys have no metadata revisions.
+    let query = query_params(query)?;
+    let _ = (query.comment, query.meta);
+    let project = &authorized.target().name;
+    let keys = keys(&state)?;
+    if state.authz.settings().await?.enforce_project_keys {
+        let has_fallback = match project.parent() {
+            Some(parent) => {
+                let parent = parent.parse().map_err(ApiError::internal)?;
+                signing::project_chain_key(keys, &parent).await?
+            }
+            None => false,
+        };
+        if !has_fallback {
+            return Err(bad_request(
+                "must have a key for signing in this or upper project",
+            ));
+        }
+    }
+    let retired = keys
+        .delete_key(project)
+        .await
+        .map_err(|error| match error {
+            SigningError::NotFound => ApiError::from(Denial::UnknownProject(project.clone())),
+            other => other.into(),
+        })?;
+    tracing::info!(%project, retired, "processed project signing key deletion");
+    Ok(([(header::CONTENT_TYPE, XML_CONTENT_TYPE)], BACKEND_OK_BODY).into_response())
 }
 
 async fn keyinfo(

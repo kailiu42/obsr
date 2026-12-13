@@ -269,3 +269,59 @@ async fn enforced_project_creation_accepts_an_ancestor_key_but_not_a_global_key(
 
     api.close().await;
 }
+
+#[tokio::test]
+async fn enforced_deletion_uses_the_real_parent_key_before_requiring_a_signer() {
+    const FACTORY_PUBKEY: &str = "/source/Factory/_pubkey";
+    const ROLLING_PUBKEY: &str = "/source/Factory:Rolling/_pubkey";
+    const KEY_REQUIRED: &str = "must have a key for signing in this or upper project";
+
+    let api = SourceApi::configured(None, |api, db| {
+        api.with_signing_keys(Arc::new(ReadOnlyKeys(SigningKeys::read_only(db.clone()))))
+    })
+    .await;
+    for project in [FACTORY, ROLLING] {
+        api.call(
+            Method::PUT,
+            &format!("/source/{project}/_meta"),
+            Some(ADMIN),
+            PROJECT_META,
+        )
+        .await
+        .assert_ok();
+    }
+    seed_keys(&api, &[(None, &GLOBAL_KEY)]).await;
+    let parent_key = api
+        .call(Method::GET, "/source/Factory/_keyinfo", Some(ADMIN), "")
+        .await;
+    parent_key.assert_status(StatusCode::OK);
+    let info: KeyInfo = xml::from_str_strict(parent_key.text()).expect("OBS keyinfo");
+    assert_eq!(info.project, None);
+    let global = info.public_key.expect("parent resolves to the global key");
+    assert_eq!(global.content.as_deref(), Some(GLOBAL_KEY.armored));
+
+    api.call(
+        Method::PUT,
+        "/configuration",
+        Some(ADMIN),
+        "<configuration><enforce_project_keys>on</enforce_project_keys></configuration>",
+    )
+    .await
+    .assert_status(StatusCode::OK);
+
+    api.call(Method::DELETE, ROLLING_PUBKEY, Some(ADMIN), "")
+        .await
+        .assert_error_summary(StatusCode::BAD_REQUEST, "400", KEY_REQUIRED);
+
+    seed_keys(&api, &[(Some(FACTORY), &ANCESTOR_KEY)]).await;
+    api.call(Method::DELETE, ROLLING_PUBKEY, Some(ADMIN), "")
+        .await
+        .assert_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "signing_service_unavailable",
+        );
+    api.call(Method::DELETE, FACTORY_PUBKEY, Some(ADMIN), "")
+        .await
+        .assert_error_summary(StatusCode::BAD_REQUEST, "400", KEY_REQUIRED);
+    api.close().await;
+}

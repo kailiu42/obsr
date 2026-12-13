@@ -34,6 +34,15 @@ pub struct ModifyProject {
     pub name: ProjectName,
 }
 
+/// Target of an authorized project signing-key deletion.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeleteProjectKey {
+    /// ID of the project whose key is to be deleted.
+    pub id: i64,
+    /// Name of the project whose key is to be deleted.
+    pub name: ProjectName,
+}
+
 /// Target of an authorized package creation.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CreatePackage {

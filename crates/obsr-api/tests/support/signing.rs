@@ -10,6 +10,7 @@ pub(super) enum Call {
     Lookup(ProjectName),
     CreateKey(ProjectName, Option<u32>),
     ExtendKey(ProjectName, Option<u32>),
+    DeleteKey(ProjectName),
 }
 
 pub(super) struct FakeProjectKeys {
@@ -63,11 +64,11 @@ impl FakeProjectKeys {
         std::mem::take(&mut self.state.lock().expect("signing fake state").calls)
     }
 
-    fn record(
+    fn record<T>(
         &self,
         call: Call,
-        action: impl FnOnce(&mut State) -> Result<ProjectKey, SigningError>,
-    ) -> Result<ProjectKey, SigningError> {
+        action: impl FnOnce(&mut State) -> Result<T, SigningError>,
+    ) -> Result<T, SigningError> {
         let mut state = self.state.lock().expect("signing fake state");
         state.calls.push(call);
         if let Some(error) = state.next_error.take() {
@@ -136,6 +137,20 @@ impl ProjectKeys for FakeProjectKeys {
                     .get(project)
                     .cloned()
                     .ok_or(SigningError::NotFound)
+            })
+        })
+    }
+
+    fn delete_key<'a>(
+        &'a self,
+        project: &'a ProjectName,
+    ) -> BoxFuture<'a, Result<bool, SigningError>> {
+        Box::pin(async move {
+            self.record(Call::DeleteKey(project.clone()), |state| {
+                if self.lookup_only {
+                    return Err(SigningError::NotConfigured);
+                }
+                Ok(state.projects.remove(project).is_some())
             })
         })
     }
