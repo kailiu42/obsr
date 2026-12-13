@@ -21,7 +21,7 @@ use ui_builds::{EVENTS, Events, build_reads::FakeBuildReads, snapshot};
 
 const REPOSITORIES: &str = r#"
     <repository name="standard"><arch>x86_64</arch><arch>aarch64</arch></repository>
-    <repository name="extra"><arch>x86_64</arch><arch>aarch64</arch></repository>
+    <repository name="extra"><arch>x86_64</arch></repository>
 "#;
 
 async fn create_project(api: &SourceApi, project: &str, options: &str) {
@@ -138,6 +138,27 @@ async fn requires_project_change_and_checks_visibility_then_command_then_permiss
             "No permission to execute command on package absent",
         ),
         (
+            "/build/Example?cmd=restartbuild",
+            BOB,
+            StatusCode::FORBIDDEN,
+            "execute_cmd_no_permission",
+            "No permission to execute command on project Example",
+        ),
+        (
+            "/build/Example?cmd=sendsysrq&sysrq=l",
+            BOB,
+            StatusCode::FORBIDDEN,
+            "execute_cmd_no_permission",
+            "No permission to execute command on project Example",
+        ),
+        (
+            "/build/Example?cmd=unpublish&package=pkg",
+            BOB,
+            StatusCode::FORBIDDEN,
+            "execute_cmd_no_permission",
+            "No permission to execute command on package pkg",
+        ),
+        (
             "/build/Locked?cmd=rebuild",
             ADMIN,
             StatusCode::FORBIDDEN,
@@ -169,32 +190,37 @@ async fn requires_project_change_and_checks_visibility_then_command_then_permiss
 #[tokio::test]
 async fn dispatches_distinct_filter_combinations_and_unpublishes_whole_repositories() {
     let (api, control, _) = fixture().await;
-    api.call(
-        Method::POST,
-        concat!(
-            "/build/Example?cmd=rebuild&repository=extra&repository=standard&repository=extra",
-            "&arch=x86_64&arch=aarch64&code=failed&code=broken&package=pkg%3Adebug"
-        ),
-        Some(ALICE),
-        "",
-    )
-    .await
-    .assert_backend_ok();
     let project: ProjectName = "Example".parse().expect("test project");
-    let mut expected = Vec::new();
-    for repo in ["extra", "standard"] {
-        for arch in ["x86_64", "aarch64"] {
-            for code in [PackageCode::Failed, PackageCode::Broken] {
-                let mut query = BuildControlQuery::new(project.clone());
-                query.repository = Some(repo.parse().expect("test repository"));
-                query.arch = Some(arch.parse().expect("test architecture"));
-                query.packages = vec!["pkg:debug".parse().expect("test package flavor")];
-                query.code = Some(code);
-                expected.push(Call::Rebuild(query));
+    for (cmd, call) in [
+        ("rebuild", Call::Rebuild as fn(BuildControlQuery) -> Call),
+        ("restartbuild", Call::Restart),
+    ] {
+        api.call(
+            Method::POST,
+            &format!(
+                "/build/Example?cmd={cmd}&repository=extra&repository=standard&repository=extra\
+                 &arch=x86_64&arch=aarch64&code=failed&code=broken&package=pkg%3Adebug"
+            ),
+            Some(ALICE),
+            "",
+        )
+        .await
+        .assert_backend_ok();
+        let mut expected = Vec::new();
+        for repo in ["extra", "standard"] {
+            for arch in ["x86_64", "aarch64"] {
+                for code in [PackageCode::Failed, PackageCode::Broken] {
+                    let mut query = BuildControlQuery::new(project.clone());
+                    query.repository = Some(repo.parse().expect("test repository"));
+                    query.arch = Some(arch.parse().expect("test architecture"));
+                    query.packages = vec!["pkg:debug".parse().expect("test package flavor")];
+                    query.code = Some(code);
+                    expected.push(call(query));
+                }
             }
         }
+        assert_eq!(control.take_calls(), expected, "{cmd}");
     }
-    assert_eq!(control.take_calls(), expected);
 
     let query = BuildControlQuery::new(project.clone());
     for cmd in ["killbuild", "abortbuild"] {
@@ -227,8 +253,10 @@ async fn dispatches_distinct_filter_combinations_and_unpublishes_whole_repositor
         .assert_backend_ok();
         let expected: Vec<_> = repositories
             .iter()
-            .map(|repo| {
-                Call::Unpublish(Prp::new(project.clone(), repo.parse().expect("repository")))
+            .map(|repo| Call::Unpublish {
+                prp: Prp::new(project.clone(), repo.parse().expect("repository")),
+                arch: None,
+                packages: Vec::new(),
             })
             .collect();
         assert_eq!(control.take_calls(), expected);
@@ -237,25 +265,167 @@ async fn dispatches_distinct_filter_combinations_and_unpublishes_whole_repositor
 }
 
 #[tokio::test]
-async fn bounds_distinct_command_combinations_before_any_dispatch() {
+async fn filters_unpublish_by_packages_and_each_repositorys_architectures() {
     let (api, control, _) = fixture().await;
-    let mut path = String::from(
-        "/build/Example?cmd=rebuild&repository=standard&repository=extra&repository=standard",
-    );
-    for n in 0..128 {
-        path.push_str(&format!("&code=c{n}"));
-    }
-    api.call(Method::POST, &path, Some(ALICE), "")
+    let project: ProjectName = "Example".parse().expect("test project");
+    let standard = Prp::new(project.clone(), "standard".parse().expect("repository"));
+    let extra = Prp::new(project, "extra".parse().expect("repository"));
+    for (query, targets) in [
+        ("arch=aarch64", &[(standard.clone(), Some("aarch64"))][..]),
+        (
+            "arch=x86_64&arch=aarch64&arch=ppc64le",
+            &[
+                (standard.clone(), Some("x86_64")),
+                (standard.clone(), Some("aarch64")),
+                (extra.clone(), Some("x86_64")),
+            ][..],
+        ),
+        ("lastbuild", &[(standard, None), (extra, None)][..]),
+    ] {
+        api.call(
+            Method::POST,
+            &format!("/build/Example?cmd=unpublish&package=pkg%3Adebug&comment=cleanup&{query}"),
+            Some(ALICE),
+            "",
+        )
         .await
         .assert_backend_ok();
-    assert_eq!(control.take_calls().len(), 256);
-
-    for extra in ["&code=failed", "&arch=x86_64&arch=aarch64"] {
-        api.call(Method::POST, &format!("{path}{extra}"), Some(ALICE), "")
-            .await
-            .assert_error(StatusCode::BAD_REQUEST, "invalid_parameter");
-        assert!(control.take_calls().is_empty());
+        let expected: Vec<_> = targets
+            .iter()
+            .map(|(prp, arch)| Call::Unpublish {
+                prp: prp.clone(),
+                arch: arch.map(|arch| arch.parse().expect("test architecture")),
+                packages: vec!["pkg:debug".parse().expect("test package flavor")],
+            })
+            .collect();
+        assert_eq!(control.take_calls(), expected, "{query}");
     }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn rejects_unpublish_without_matching_arches_or_with_code() {
+    let (api, control, _) = fixture().await;
+    for (query, summary) in [
+        ("arch=ppc64le", "no repository defined"),
+        ("code=failed", "code filter not supported for unpublish"),
+    ] {
+        let response = api
+            .call(
+                Method::POST,
+                &format!("/build/Example?cmd=unpublish&{query}"),
+                Some(ALICE),
+                "",
+            )
+            .await;
+        response.assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
+        assert!(response.text().contains(summary), "{}", response.text());
+    }
+    api.call(
+        Method::POST,
+        "/build/Example?cmd=unpublish&arch=x86_64&package=absent",
+        Some(ALICE),
+        "",
+    )
+    .await
+    .assert_error_summary(
+        StatusCode::NOT_FOUND,
+        "unknown_package",
+        "unknown package: absent",
+    );
+    assert!(control.take_calls().is_empty());
+    api.close().await;
+}
+
+#[tokio::test]
+async fn forwards_lastbuild_with_code_and_accepts_comments() {
+    let (api, control, _) = fixture().await;
+    let mut selection = BuildControlQuery::new("Example".parse().expect("test project"));
+    selection.code = Some(PackageCode::Failed);
+    let key = "l".parse().expect("valid sysrq key");
+    for (flag, enabled) in [("lastbuild", true), ("lastbuild=0", false)] {
+        selection.lastbuild = enabled;
+        for (command, expected) in [
+            ("rebuild&sysrq=s", Call::Rebuild(selection.clone())),
+            ("abortbuild", Call::Abort(selection.clone())),
+            ("wipe", Call::Wipe(selection.clone())),
+            ("restartbuild", Call::Restart(selection.clone())),
+            ("sendsysrq&sysrq=l", Call::Sysrq(selection.clone(), key)),
+        ] {
+            api.call(
+                Method::POST,
+                &format!("/build/Example?cmd={command}&code=failed&comment=testing&{flag}"),
+                Some(ALICE),
+                "",
+            )
+            .await
+            .assert_backend_ok();
+            assert_eq!(control.take_calls(), [expected], "{command}&{flag}");
+        }
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn sends_valid_sysrq_keys_and_ignores_missing_or_invalid_keys() {
+    let (api, control, _) = fixture().await;
+    let query = BuildControlQuery::new("Example".parse().expect("test project"));
+    for (wire, expected) in [("l", "l"), ("%20", " "), ("0", "0")] {
+        api.call(
+            Method::POST,
+            &format!("/build/Example?cmd=sendsysrq&sysrq={wire}"),
+            Some(ALICE),
+            "",
+        )
+        .await
+        .assert_backend_ok();
+        let key = expected.parse().expect("valid sysrq key");
+        assert_eq!(control.take_calls(), [Call::Sysrq(query.clone(), key)]);
+    }
+    for query in ["&sysrq=s", "", "&sysrq="] {
+        api.call(
+            Method::POST,
+            &format!("/build/Example?cmd=sendsysrq{query}"),
+            Some(ALICE),
+            "",
+        )
+        .await
+        .assert_backend_ok();
+        assert!(control.take_calls().is_empty(), "{query}");
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn bounds_distinct_command_combinations_before_any_dispatch() {
+    let (api, control, _) = fixture().await;
+    let mut filters = String::from("&repository=standard&repository=extra&repository=standard");
+    for n in 0..128 {
+        filters.push_str(&format!("&code=c{n}"));
+    }
+    for command in ["rebuild", "restartbuild", "sendsysrq&sysrq=l"] {
+        let path = format!("/build/Example?cmd={command}{filters}");
+        api.call(Method::POST, &path, Some(ALICE), "")
+            .await
+            .assert_backend_ok();
+        assert_eq!(control.take_calls().len(), 256, "{command}");
+
+        for extra in ["&code=failed", "&arch=x86_64&arch=aarch64"] {
+            api.call(Method::POST, &format!("{path}{extra}"), Some(ALICE), "")
+                .await
+                .assert_error(StatusCode::BAD_REQUEST, "invalid_parameter");
+            assert!(control.take_calls().is_empty(), "{command}{extra}");
+        }
+    }
+    api.call(
+        Method::POST,
+        &format!("/build/Example?cmd=sendsysrq&sysrq=s{filters}&code=failed"),
+        Some(ALICE),
+        "",
+    )
+    .await
+    .assert_error(StatusCode::BAD_REQUEST, "invalid_parameter");
+    assert!(control.take_calls().is_empty());
     api.close().await;
 }
 
@@ -263,39 +433,8 @@ async fn bounds_distinct_command_combinations_before_any_dispatch() {
 async fn rejects_invalid_parameters_and_missing_resources_before_dispatch() {
     let (api, control, _) = fixture().await;
     for (query, status, code) in [
-        ("cmd=restartbuild", StatusCode::BAD_REQUEST, "unsupported"),
-        (
-            "cmd=sendsysrq&sysrq=s",
-            StatusCode::BAD_REQUEST,
-            "unsupported",
-        ),
         (
             "cmd=wipe&wipe=build",
-            StatusCode::BAD_REQUEST,
-            "unsupported",
-        ),
-        (
-            "cmd=rebuild&lastbuild",
-            StatusCode::BAD_REQUEST,
-            "unsupported",
-        ),
-        (
-            "cmd=rebuild&lastbuild=0",
-            StatusCode::BAD_REQUEST,
-            "unsupported",
-        ),
-        (
-            "cmd=unpublish&package=pkg",
-            StatusCode::BAD_REQUEST,
-            "unsupported",
-        ),
-        (
-            "cmd=unpublish&code=failed",
-            StatusCode::BAD_REQUEST,
-            "unsupported",
-        ),
-        (
-            "cmd=unpublish&arch=x86_64",
             StatusCode::BAD_REQUEST,
             "unsupported",
         ),
@@ -332,16 +471,20 @@ async fn rejects_invalid_parameters_and_missing_resources_before_dispatch() {
             assert!(response.text().contains("unknown parameter 'other'"));
         }
     }
-    let missing = api
-        .call(
+    for command in ["rebuild", "restartbuild", "sendsysrq&sysrq=s"] {
+        api.call(
             Method::POST,
-            "/build/Example?cmd=rebuild&package=pkg&package=absent&package=missing",
+            &format!("/build/Example?cmd={command}&package=pkg&package=absent&package=missing"),
             Some(ALICE),
             "",
         )
-        .await;
-    missing.assert_error(StatusCode::NOT_FOUND, "unknown_package");
-    assert!(missing.text().contains("unknown package: absent missing"));
+        .await
+        .assert_error_summary(
+            StatusCode::NOT_FOUND,
+            "unknown_package",
+            "unknown package: absent missing",
+        );
+    }
     assert!(control.take_calls().is_empty());
     api.close().await;
 }
