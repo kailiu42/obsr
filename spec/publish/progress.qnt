@@ -38,8 +38,9 @@ module publish_progress {
   // Positive fuel always admits an Advance (choose both flags false).
   // Every control step is an Advance, so under a persistent obligation ANY
   // concrete witness firing discharges the corresponding abstract fairness.
-  // With no control step, Tick, GC, and sign-only actions preserve a witness;
-  // for SignMeta its RPC gate is enabled on the eventual-signer suffix.
+  // With no control step, Tick, GC, and sign-only actions (including Defer)
+  // preserve a witness. A signing disturbance spends no publication fuel.
+  // For SignMeta the RPC gate is enabled on the eventual-signer suffix.
   // Deliver covers both imported inputs and pending withdrawals.
   temporal pL1 = weakFair(Repair, p) implies eventually(always(not(p.dirty)))
   temporal pL2 = weakFair(Deliver, p) implies eventually(always(not(p.owed)))

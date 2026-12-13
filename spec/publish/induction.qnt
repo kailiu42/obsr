@@ -9,7 +9,7 @@ module publish_induction {
   pure def bit(b: bool): int = if (b) 1 else 0
   pure def owes(p: PubState): bool = not(withdrawn(p)) and
     (visible(p) < requested(p) or not(withdrawalsCovered(p)))
-  pure def disruptionsLeft(f: Faults): int = TLC.budget - f.count - f.seen.size()
+  pure def disruptionsLeft(f: Faults): int = TLC.budget - faultsSpent(f)
 
   pure def actorRank(a: Publisher, pending: bool, dirty: bool): int =
     if (a.phase == "down") 13

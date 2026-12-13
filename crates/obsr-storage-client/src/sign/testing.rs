@@ -15,7 +15,7 @@ use tokio::sync::OnceCell;
 use tokio::task::{self, JoinHandle};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
-use tonic::{Request, Response, Status};
+use tonic::{Code, Request, Response, Status};
 
 use super::SignClient;
 use super::proto::sign_service_server::{SignService, SignServiceServer};
@@ -38,6 +38,8 @@ pub enum Fault {
     None,
     /// Both signing RPCs return `UNAVAILABLE`.
     Unavailable,
+    /// Both signing RPCs return the supplied gRPC status code.
+    Status(Code),
     /// `SignDigest` fails before producing a signature.
     BackendError,
     /// `SignDigest` returns a valid signature for a different digest.
@@ -222,6 +224,13 @@ impl TestService {
         }
         Ok(fault)
     }
+
+    fn check_signing<T>(&self, request: &Request<T>) -> Result<Fault, Status> {
+        match self.check(request)? {
+            Fault::Status(code) => Err(Status::new(code, "injected signing RPC failure")),
+            fault => Ok(fault),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -233,7 +242,7 @@ impl SignService for TestService {
         &self,
         request: Request<PrepareSignatureRequest>,
     ) -> Result<Response<PrepareSignatureResponse>, Status> {
-        if self.check(&request)? == Fault::MissingKey {
+        if self.check_signing(&request)? == Fault::MissingKey {
             return Err(Status::not_found("no usable test signing key"));
         }
         if !matches!(
@@ -261,7 +270,7 @@ impl SignService for TestService {
         &self,
         request: Request<SignDigestRequest>,
     ) -> Result<Response<SignDigestResponse>, Status> {
-        let fault = self.check(&request)?;
+        let fault = self.check_signing(&request)?;
         let mut input = request.into_inner();
         if input.key_id != self.fixture.params.key_id
             || input.fingerprint != self.fixture.params.fingerprint

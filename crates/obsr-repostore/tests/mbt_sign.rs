@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use obsr_db::lease::Claim;
-use obsr_db::sign::{PgSignTaskQueue, SignTask, SignTaskError};
+use obsr_db::sign::{PgSignTaskQueue, SignDeferral, SignTask, SignTaskError};
 use obsr_db::testing::{TransitionRecorder, expire_sign_task_lease};
 use obsr_filestore::layout::RepoLayout;
 use obsr_repostore::signing::steps::{self, Preparation, Prepared, StepError, Task};
@@ -160,6 +160,7 @@ struct JobView {
     status: String,
     task: String,
     attempt: i32,
+    deferrals: i32,
     live: bool,
     signed: BTreeSet<usize>,
     archive: String,
@@ -171,6 +172,7 @@ struct SignJob {
     status: String,
     task: String,
     attempt: i32,
+    deferrals: i32,
     lease: u8,
     signed: BTreeSet<usize>,
     archive: String,
@@ -188,6 +190,7 @@ impl From<SignJob> for JobView {
             status: row.status,
             task: row.task,
             attempt: row.attempt,
+            deferrals: row.deferrals,
             live: row.lease != 0,
             signed: row.signed,
             archive: row.archive,
@@ -422,16 +425,30 @@ impl Trace {
                 work.write_back(&self.fixture.jobs[work.j - 1], &self.fixture)
                     .await?;
             }
-            "Complete" | "CompleteFail" => {
+            "Complete" | "CompleteFail" | "Defer" => {
                 let work = self.executors[index].work()?;
-                let result = if event.kind == "Complete" {
-                    ensure!(work.file == 0, "completion before all RPMs");
-                    steps::complete(&self.queue, &work.claim, work.task.fingerprint()).await
+                let result = if event.kind == "Defer" {
+                    // Both reasons have the same projection; Claim advances backoff.
+                    steps::defer(
+                        &self.queue,
+                        &work.claim,
+                        SignDeferral::Unavailable {
+                            diagnostic: "signer unavailable",
+                        },
+                    )
+                    .await
+                    .map(|_| ())
                 } else {
-                    steps::fail(&self.queue, &work.claim, "permanent signing failure").await
+                    let completed = if event.kind == "Complete" {
+                        ensure!(work.file == 0, "completion before all RPMs");
+                        steps::complete(&self.queue, &work.claim, work.task.fingerprint()).await
+                    } else {
+                        steps::fail(&self.queue, &work.claim, "permanent signing failure").await
+                    };
+                    completed.map(|_| ())
                 };
                 match result {
-                    Ok(_) => self.fixture.jobs[work.j - 1].ticks = 0,
+                    Ok(()) => self.fixture.jobs[work.j - 1].ticks = 0,
                     Err(SignTaskError::LeaseLost(_)) => {}
                     Err(error) => return Err(error.into()),
                 }
@@ -534,14 +551,15 @@ impl Trace {
     }
 
     async fn job_view(&self, job: &Job) -> Result<JobView> {
-        let (status, task, attempt, live, fingerprint): (
+        let (status, task, attempt, deferrals, live, fingerprint): (
             String,
             String,
+            i32,
             i32,
             bool,
             Option<String>,
         ) = sqlx::query_as(
-            "SELECT j.state, t.state, t.attempt,
+            "SELECT j.state, t.state, t.attempt, t.deferrals,
                         coalesce(t.lease_expires_at > now(), false), t.key_fingerprint
                  FROM build_jobs j JOIN sign_tasks t ON t.job_id = j.id
                  WHERE t.id = $1 AND j.id = $2 AND j.attempt = t.job_attempt",
@@ -597,6 +615,7 @@ impl Trace {
             status,
             task,
             attempt,
+            deferrals,
             live,
             signed,
             archive: archive.into(),

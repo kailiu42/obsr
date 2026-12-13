@@ -124,6 +124,40 @@ module publish_test {
     val t = replay(TLC, exhausted)
     assert(good(t) and t.last.sign.jobs.get(1).archive == "failure" and requested(t.last.pub) == 0)
   }
+  run pS9WitnessTest = {
+    // More deferrals than the entire retry budget, from all three stages.
+    val released = seqFor(1, ["Claim", "Defer", "Claim", "Prepare", "Defer",
+      "Claim", "Prepare", "SignParams", "Defer"])
+    val recovered = replay(TLC, released.concat(signedImport(1)))
+    val firstReap = released.append(at("Claim", 1)).concat(expiry)
+    val before = replay(TLC, firstReap)
+    val after = replay(TLC, firstReap.append(event("Claim", 2, 1)).concat(expiry).append(at("Import", 1)))
+    val available = before.last.sign.jobs.get(1)
+    val spent = after.last.sign.jobs.get(1)
+    assert(good(recovered) and imported(recovered.last.sign) == 1
+      and good(before) and available.task == "pending" and available.status == "signing"
+      and available.attempt == 4 and available.deferrals == 3 and available.reaped == 1
+      and good(after) and spent.archive == "failure" and spent.exhausted
+      and spent.attempt == 5 and spent.deferrals == 3 and spent.reaped == signAttempts
+      and requested(after.last.pub) == 0)
+  }
+  run deferFencesTest = {
+    val expired = replay(TLC, seqFor(1, ["Claim", "Tick", "Tick", "Defer"]))
+    val reassigned = replay(TLC, reassignedClaim.append(at("Defer", 1)))
+    val cancelled = replay(TLC, seqFor(1, ["Claim", "CancelJob", "Defer"]))
+    val released = replay(TLC, seqFor(1, ["Claim", "Defer", "CancelJob"]))
+    val old = expired.last.sign.jobs.get(1)
+    val current = reassigned.last.sign.jobs.get(1)
+    val stopped = cancelled.last.sign.jobs.get(1)
+    val stoppedPending = released.last.sign.jobs.get(1)
+    assert(good(expired) and old.task == "running" and old.lease == 0 and old.deferrals == 0
+      and good(reassigned) and current.task == "running" and current.attempt == 2
+      and current.lease == signLeaseTicks and current.deferrals == 0
+      and good(cancelled) and stopped.task == "cancelled" and stopped.deferrals == 0 and stopped.lease == 0
+      and good(released) and stoppedPending.task == "cancelled" and stoppedPending.deferrals == 1
+      and not(enabledEvent(cancelled.last, at("Import", 1), TLC))
+      and not(enabledEvent(released.last, at("Import", 1), TLC)))
+  }
 
   run switchNoCasCounterexampleTest = {
     val t = replay(broken("switch_no_cas"), noCas)
@@ -160,5 +194,17 @@ module publish_test {
   run ackWithoutWithdrawalCheckCounterexampleTest = {
     val t = replay(broken("ack_without_check"), withdrawalAck)
     assert(t.legal and not(ps7(t.last.pub)))
+  }
+  run deferChargesBudgetCounterexampleTest = {
+    val healthy = replay(TLC, chargedDefer)
+    val mutant = replay(broken("defer_charges_budget"), chargedDefer)
+    assert(good(healthy) and healthy.last.sign.jobs.get(1).task == "pending"
+      and mutant.legal and not(ps9(mutant.last.sign)))
+  }
+  run deferUnfencedCounterexampleTest = {
+    val healthy = replay(TLC, unfencedDefer)
+    val mutant = replay(broken("defer_unfenced"), unfencedDefer)
+    assert(good(healthy) and healthy.last.sign.jobs.get(1).task == "failed"
+      and mutant.legal and not(ps8Sign(mutant.last.sign)) and not(ps3(mutant.last.sign)))
   }
 }

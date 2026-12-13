@@ -1,8 +1,13 @@
 //! Compatibility checks for the production signing service and repository executor.
 
+use std::future::poll_fn;
 use std::path::Path;
+use std::pin::pin;
 
 use anyhow::{Context, Result, ensure};
+use axum::body::to_bytes;
+use axum::http::StatusCode;
+use metrics_exporter_prometheus::PrometheusBuilder;
 use obsr_storage_client::sign::{PublicKeyInfo, SignClient, proto::SignatureType};
 use testcontainers_modules::testcontainers::{
     CopyTargetOptions, GenericImage, ImageExt, core::ExecCommand, runners::AsyncRunner as _,
@@ -63,9 +68,7 @@ async fn signs_rpms_and_openpgp_messages_for_external_consumers() -> Result<()> 
     );
 
     let job = fixture.queue(&RPMS).await?;
-    let state = fixture
-        .run_executor(&signer.client, job, "succeeded")
-        .await?;
+    let state = fixture.run_executor(&signer.client, job).await?;
     assert_eq!(state.job_state, "finished", "signed job must be importable");
     assert_eq!(state.fingerprint.as_deref(), Some(key.fingerprint.as_str()));
 
@@ -102,6 +105,80 @@ async fn signs_rpms_and_openpgp_messages_for_external_consumers() -> Result<()> 
 }
 
 #[tokio::test]
+async fn signer_restart_at_the_same_address_recovers_and_imports_the_deferred_job() -> Result<()> {
+    let fixture = Fixture::start().await?;
+    let kek = [0x41; 32];
+    let signer = fixture.signer("initial", kek).await?;
+    let key = signer.admin.create_key(PROJECT, None).await?;
+    let addr = signer.addr;
+    let client = signer.client.clone();
+    signer.stop().await?;
+
+    let (name, original) = RPMS[0];
+    let job = fixture.queue(&[(name, original)]).await?;
+    let file = fixture.sealed_files(job)?.join(name);
+    let (signer, recovered) = fixture
+        .with_executor(&client, async {
+            let state = fixture
+                .wait_for_state(job, "the outage to defer the signing task", |state| {
+                    state.task_state == "pending" && state.deferrals > 0
+                })
+                .await?;
+            assert_eq!((state.attempt, state.deferrals), (1, 1), "{state:?}");
+            assert_eq!(state.job_state, "signing");
+            assert_eq!(state.fingerprint, None);
+            assert!(
+                fs::read(&file).await?.as_slice() == original,
+                "the outage must not modify the sealed RPM"
+            );
+            assert_eq!(
+                fixture.download(name).await?.status(),
+                StatusCode::NOT_FOUND
+            );
+
+            let signer = fixture.signer_at("restarted", kek, addr).await?;
+            let ready = signer
+                .client
+                .prepare(PROJECT, SignatureType::Binary, None)
+                .await?;
+            assert_eq!(ready.fingerprint(), key.fingerprint);
+            // Advance only the database backoff. The original executor and
+            // channel stay in use and wait for the real first breaker probe.
+            fixture.due(job).await?;
+            let recovered = fixture
+                .wait_for_state(job, "signing to recover after restart", |state| {
+                    state.task_state == "succeeded"
+                })
+                .await?;
+            Ok((signer, recovered))
+        })
+        .await?;
+    assert_eq!(
+        (recovered.attempt, recovered.deferrals),
+        (2, 1),
+        "{recovered:?}"
+    );
+    assert_eq!(
+        recovered.fingerprint.as_deref(),
+        Some(key.fingerprint.as_str())
+    );
+    assert_eq!(recovered.job_state, "finished");
+    let signed = fs::read(file).await?;
+    assert!(signed.as_slice() != original, "recovery must sign the RPM");
+
+    fixture.import(job).await?;
+    let downloaded = fixture.download(name).await?;
+    assert_eq!(downloaded.status(), StatusCode::OK);
+    let downloaded = to_bytes(downloaded.into_body(), signed.len()).await?;
+    assert!(
+        downloaded.as_ref() == signed.as_slice(),
+        "the repository must serve the signed RPM"
+    );
+    signer.stop().await?;
+    fixture.close().await
+}
+
+#[tokio::test]
 async fn wrong_kek_keeps_sealed_rpms_unchanged_and_leaves_the_claim_unsettled() -> Result<()> {
     let fixture = Fixture::start().await?;
     let signer = fixture.signer("correct", [0x41; 32]).await?;
@@ -132,11 +209,27 @@ async fn wrong_kek_keeps_sealed_rpms_unchanged_and_leaves_the_claim_unsettled() 
     );
 
     let job = fixture.queue(&RPMS).await?;
-    let state = fixture.run_executor(&signer.client, job, "running").await?;
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let state = {
+        // Observing `running` alone can stop the executor before the RPC
+        // fails, turning the claim into a graceful shutdown release.
+        let mut run = pin!(fixture.with_executor(
+            &signer.client,
+            fixture.wait_for_state(job, "the wrong KEK claim to be abandoned", |state| {
+                state.task_state == "running"
+                    && handle
+                        .render()
+                        .contains("obsr_repostore_sign_tasks_total{result=\"abandoned\"} 1\n")
+            }),
+        ));
+        poll_fn(|cx| metrics::with_local_recorder(&recorder, || run.as_mut().poll(cx))).await?
+    };
     assert_eq!(
         state.task_state, "running",
-        "transient failure must leave the claim for reaping"
+        "the signer's internal error must leave the claim for reaping"
     );
+    assert_eq!((state.attempt, state.deferrals), (1, 0));
     assert_eq!(
         state.job_state, "signing",
         "an unsigned job must not be importable"
@@ -224,7 +317,7 @@ async fn deleted_project_key_falls_back_on_every_replica_for_queued_jobs() -> Re
     let repeated = a.admin.delete_key(PROJECT).await?;
     assert!(repeated.retired.is_none(), "DeleteKey must be idempotent");
 
-    let state = fixture.run_executor(&a.client, job, "succeeded").await?;
+    let state = fixture.run_executor(&a.client, job).await?;
     assert_eq!(
         state.fingerprint.as_deref(),
         Some(parent.fingerprint.as_str())

@@ -18,16 +18,18 @@ module publish_core {
   pure def withdrawal(j: int): Event = event("Withdraw", 1, j)
   pure val crashes = Set("SignCrash", "CrashPub", "SignerCrash")
   pure val disruptions = Set("LockLoss", "Redeliver", "BackendError", "SignerDown",
-    "Fail", "CancelJob", "Unpublish")
-  type Faults = { count: int, seen: Set[str] }
-  pure val clean: Faults = { count: 0, seen: Set() }
+    "Fail", "CancelJob", "Unpublish", "Defer")
+  type Faults = { count: int, defers: int, seen: Set[str] }
+  pure val clean: Faults = { count: 0, defers: 0, seen: Set() }
+  pure def faultsSpent(f: Faults): int = f.count + f.defers + f.seen.size()
   pure def allowed(f: Faults, k: str, c: Config): bool =
     if (crashes.contains(k) or disruptions.contains(k))
-      f.count + f.seen.size() < c.budget and
-        (if (crashes.contains(k)) f.count < 2 else not(f.seen.contains(k)))
+      faultsSpent(f) < c.budget and
+        (if (crashes.contains(k)) f.count < 2 else k == "Defer" or not(f.seen.contains(k)))
     else true
   pure def spend(f: Faults, k: str): Faults =
     if (crashes.contains(k)) f.with("count", f.count + 1)
+    else if (k == "Defer") f.with("defers", f.defers + 1)
     else if (disruptions.contains(k)) f.with("seen", f.seen.union(Set(k)))
     else f
 
@@ -36,7 +38,7 @@ module publish_core {
   pure def rpc(e: Event): Event = if (e.kind == "SignerCrash") at("SignerDown", e.i) else e
   pure val jobActions = Set("Reap", "CancelJob", "Import")
   pure val executorActions = Set("Prepare", "SignParams", "SignDigest", "WriteBack",
-    "Complete", "CompleteFail", "Renew", "SignCrash", "SignRestart", "SignRecover", "BackendError",
+    "Complete", "CompleteFail", "Defer", "Renew", "SignCrash", "SignRestart", "SignRecover", "BackendError",
     "SignerDown", "SignerCrash", "SignerUp")
   pure val publisherActions = Set("Acquire", "RecoverPub", "Begin", "Stage", "Meta",
     "SignMeta", "Seal", "Switch", "Flip", "Ack", "LockLoss", "Fail", "Unpublish",
@@ -68,7 +70,7 @@ module publish_core {
     val p = if (canPub(x.pub, pe, c)) pubNext(x.pub, pe, c) else x.pub
     { sign: s, pub: p, faults: spend(x.faults, e.kind) }
   }
-  pure def safeSign(s: SignState): bool = ps2Sign(s) and ps3(s) and ps8Sign(s)
+  pure def safeSign(s: SignState): bool = ps2Sign(s) and ps3(s) and ps8Sign(s) and ps9(s)
   pure def safePub(p: PubState): bool = all {
     p.generation < MAX_GEN, ps1(p), ps2Pub(p), ps4(p), ps5(p), ps6(p), ps7(p), ps8Pub(p),
   }
@@ -85,8 +87,8 @@ module publish {
   action takeEvent(e: Event): bool = all { enabledEvent(x, e, C), x' = advance(x, e, C) }
 
   // S0..S5: claim -> prepare -> two RPCs -> durable rename -> attempt CAS.
-  // No partial signature is publishable. Recovery discards local work; only
-  // requeue_expired can grant a new attempt, which skips valid files.
+  // No partial signature is publishable. Defer returns a live claim without
+  // spending a retry; Reap counts expired claims. Both preserve valid files.
   action Claim = { nondet i = ids.oneOf() nondet j = ids.oneOf() takeEvent(event("Claim", i, j)) }
   action Prepare = { nondet i = ids.oneOf() takeEvent(at("Prepare", i)) }
   action SignParams = { nondet i = ids.oneOf() takeEvent(at("SignParams", i)) }
@@ -94,6 +96,7 @@ module publish {
   action WriteBack = { nondet i = ids.oneOf() takeEvent(at("WriteBack", i)) }
   action Complete = { nondet i = ids.oneOf() takeEvent(at("Complete", i)) }
   action CompleteFail = { nondet i = ids.oneOf() takeEvent(at("CompleteFail", i)) }
+  action Defer = { nondet i = ids.oneOf() takeEvent(at("Defer", i)) }
   action Renew = { nondet i = ids.oneOf() takeEvent(at("Renew", i)) }
   action Reap = { nondet j = ids.oneOf() takeEvent(event("Reap", 1, j)) }
   action Import = { nondet j = ids.oneOf() takeEvent(event("Import", 1, j)) }
@@ -132,7 +135,7 @@ module publish {
   action Tick = takeEvent(at("Tick", 1))
   action Idle = x' = x
   action step = any {
-    Claim, Prepare, SignParams, SignDigest, WriteBack, Complete, CompleteFail, Renew, Reap, Import,
+    Claim, Prepare, SignParams, SignDigest, WriteBack, Complete, CompleteFail, Defer, Renew, Reap, Import,
     SignCrash, SignRestart, SignRecover, SignerCrash, SignerUp, SignerDown,
     BackendError, BackendUp, CancelJob, Acquire, RecoverPub, Begin, Stage, Meta,
     SignMeta, Seal, Switch, Flip, Ack, GC, LockLoss, Fail, Unpublish, Withdraw, Redeliver,
@@ -201,6 +204,9 @@ module schedules {
   pure val failOpen = seqFor(1, ["Claim", "Prepare", "SignParams", "BackendError",
     "WriteBack", "Complete", "Import"])
   pure val earlyAck = signedImport(1).concat(flipAt(1)).concat(signedImport(2)).append(at("Ack", 1))
+  pure val chargedDefer = seqFor(1, ["Claim", "Defer", "Claim", "Tick", "Tick", "Reap"])
+  pure val reassignedClaim = seqFor(1, ["Claim", "Tick", "Tick", "Reap"]).append(event("Claim", 2, 1))
+  pure val unfencedDefer = reassignedClaim.concat([at("CompleteFail", 2), at("Defer", 1)])
 
   type Trace = { last: System, legal: bool }
   pure def replay(c: Config, path: List[Event]): Trace =
@@ -258,4 +264,12 @@ module publish_bug_fail_open {
 module publish_bug_ack_without_check {
   import schedules.earlyAck
   import mutation(BUG = "ack_without_check", PATH = earlyAck).*
+}
+module publish_bug_defer_charges_budget {
+  import schedules.chargedDefer
+  import mutation(BUG = "defer_charges_budget", PATH = chargedDefer).*
+}
+module publish_bug_defer_unfenced {
+  import schedules.unfencedDefer
+  import mutation(BUG = "defer_unfenced", PATH = unfencedDefer).*
 }

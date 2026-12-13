@@ -1,11 +1,16 @@
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
+use std::future::Future;
 use std::io::Write as _;
+use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use axum::body::Body;
+use axum::http::{Request, header};
+use axum::response::Response;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use md5::{Digest as _, Md5};
 use obsr_config::components::{SignerConfig, SignerSettings};
@@ -42,6 +47,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::{fs, time};
 use tokio_util::sync::CancellationToken;
+use tower::ServiceExt as _;
 
 #[path = "fixture/token_review.rs"]
 mod token_review;
@@ -56,6 +62,7 @@ const ARCH: &str = "x86_64";
 const SRCMD5: &str = "0123456789abcdef0123456789abcdef";
 const REPO_INTERNAL: &str = "http://repo.internal.test";
 const REPO_EXTERNAL: &str = "https://repo.external.test";
+const REPO_TOKEN: &str = "test-repostore-service-token";
 const DEADLINE: Duration = Duration::from_secs(20);
 
 pub(super) struct Fixture {
@@ -70,6 +77,7 @@ pub(super) struct Fixture {
 pub(super) struct RunningSigner {
     pub(super) admin: SignClient,
     pub(super) client: SignClient,
+    pub(super) addr: SocketAddr,
     server: Server,
 }
 
@@ -78,6 +86,8 @@ pub(super) struct State {
     pub(super) task_state: String,
     pub(super) job_state: String,
     pub(super) fingerprint: Option<String>,
+    pub(super) attempt: i32,
+    pub(super) deferrals: i32,
     last_error: Option<String>,
 }
 
@@ -155,7 +165,7 @@ impl Fixture {
                 external_url: REPO_EXTERNAL.parse()?,
             },
             db.db().clone(),
-            CallerAuthenticator::new(keys, DenyHttp),
+            CallerAuthenticator::new(keys, RepositoryService),
             VolumeSettings {
                 root,
                 max_object_bytes: 12 * 1024 * 1024,
@@ -181,14 +191,25 @@ impl Fixture {
     }
 
     pub(super) async fn signer(&self, name: &str, kek: [u8; 32]) -> Result<RunningSigner> {
+        self.signer_at(name, kek, SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+    }
+
+    pub(super) async fn signer_at(
+        &self,
+        name: &str,
+        kek: [u8; 32],
+        listen: SocketAddr,
+    ) -> Result<RunningSigner> {
         let dir = self.dir.path().join(name);
         fs::create_dir(&dir).await?;
-        let settings = self.signer_settings(&dir, kek).await?;
+        let settings = self.signer_settings(&dir, kek, listen).await?;
         let signer = Signer::from_settings(self.db.db().clone(), &settings)?;
         ensure!(signer.is_ready().await, "signer fixture not ready");
         let auth = SignerAuthLayer::from_settings(&settings).await?;
         let listener = TcpListener::bind(settings.listen).await?;
-        let endpoint = format!("http://{}", listener.local_addr()?);
+        let addr = listener.local_addr()?;
+        let endpoint = format!("http://{addr}");
         let admin = SignClient::new(&endpoint, self.review.admin_token.clone())?;
         let client = SignClient::new(&endpoint, self.review.signing_token.clone())?;
         let server = Server::spawn(|shutdown| async move {
@@ -200,11 +221,17 @@ impl Fixture {
         Ok(RunningSigner {
             admin,
             client,
+            addr,
             server,
         })
     }
 
-    async fn signer_settings(&self, dir: &Path, kek: [u8; 32]) -> Result<SignerSettings> {
+    async fn signer_settings(
+        &self,
+        dir: &Path,
+        kek: [u8; 32],
+        listen: SocketAddr,
+    ) -> Result<SignerSettings> {
         let kek_file = dir.join("kek");
         let mut key = OpenOptions::new()
             .write(true)
@@ -219,7 +246,7 @@ impl Fixture {
                 "\
 database: {{url: 'postgres://obsr@localhost/obsr', max_connections: 8, min_connections: 1, acquire_timeout: 5s}}
 signer:
-  listen: '127.0.0.1:0'
+  listen: '{listen}'
   key_backend: {{type: envelope, kek_file: {kek_file}}}
   max_concurrency: 4
   key_cache_ttl: 5m
@@ -304,8 +331,9 @@ signer:
 
         let dir = self.sealed_files(lease.job)?;
         fs::create_dir_all(&dir).await?;
-        let mut files = Vec::with_capacity(rpms.len() + 1);
-        for &(name, contents) in rpms.iter().chain(&[("logfile", &b"build passed\n"[..])]) {
+        let metadata = [("meta", meta.as_bytes()), ("logfile", b"build passed\n")];
+        let mut files = Vec::with_capacity(rpms.len() + metadata.len());
+        for &(name, contents) in rpms.iter().chain(&metadata) {
             fs::write(dir.join(name), contents).await?;
             files.push(CommitFile {
                 name: name.into(),
@@ -368,50 +396,111 @@ signer:
     async fn state(&self, job: JobAttempt) -> Result<State> {
         Ok(sqlx::query_as(
             "SELECT t.state AS task_state, j.state AS job_state, t.key_fingerprint AS fingerprint,
-                    t.last_error
-             FROM sign_tasks t JOIN build_jobs j ON j.id = t.job_id WHERE t.job_id = $1",
+                    t.attempt, t.deferrals, t.last_error
+             FROM sign_tasks t JOIN build_jobs j ON j.id = t.job_id
+             WHERE t.job_id = $1 AND t.job_attempt = $2",
         )
         .bind(job.id.get())
+        .bind(i32::try_from(job.attempt.get())?)
         .fetch_one(self.db.db().pool())
         .await?)
     }
 
-    pub(super) async fn run_executor(
+    pub(super) async fn due(&self, job: JobAttempt) -> Result<()> {
+        let updated = sqlx::query(
+            "UPDATE sign_tasks SET run_at = now()
+             WHERE job_id = $1 AND job_attempt = $2 AND state = 'pending' AND deferrals > 0",
+        )
+        .bind(job.id.get())
+        .bind(i32::try_from(job.attempt.get())?)
+        .execute(self.db.db().pool())
+        .await?;
+        ensure!(updated.rows_affected() == 1, "expected one deferred task");
+        Ok(())
+    }
+
+    pub(super) async fn download(&self, name: &str) -> Result<Response> {
+        let request = Request::builder()
+            .uri(format!("/v1/repo/{PROJECT}/{REPO}/{ARCH}/{PACKAGE}/{name}"))
+            .header(header::AUTHORIZATION, format!("Bearer {REPO_TOKEN}"))
+            .body(Body::empty())?;
+        Ok(self.store.router().oneshot(request).await?)
+    }
+
+    pub(super) async fn wait_for_state(
         &self,
-        client: &SignClient,
         job: JobAttempt,
         expected: &str,
+        ready: impl Fn(&State) -> bool,
     ) -> Result<State> {
+        time::timeout(DEADLINE, async {
+            loop {
+                let state = self.state(job).await?;
+                if ready(&state) {
+                    return Ok(state);
+                }
+                if matches!(state.task_state.as_str(), "failed" | "cancelled")
+                    || matches!(state.job_state.as_str(), "failed" | "cancelled")
+                {
+                    bail!(
+                        "expected {expected}, found task {} and job {}: {}",
+                        state.task_state,
+                        state.job_state,
+                        state.last_error.as_deref().unwrap_or("no diagnostic")
+                    );
+                }
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("waiting for {expected}"))?
+    }
+
+    pub(super) async fn run_executor(&self, client: &SignClient, job: JobAttempt) -> Result<State> {
+        self.with_executor(
+            client,
+            self.wait_for_state(job, "signing success", |state| {
+                state.task_state == "succeeded"
+            }),
+        )
+        .await
+    }
+
+    pub(super) async fn with_executor<T>(
+        &self,
+        client: &SignClient,
+        observe: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         let shutdown = CancellationToken::new();
         let observe = async {
-            let result = time::timeout(DEADLINE, async {
-                loop {
-                    let state = self.state(job).await?;
-                    if state.task_state == expected {
-                        break Ok(());
-                    }
-                    if !matches!(state.task_state.as_str(), "pending" | "running") {
-                        bail!(
-                            "expected signing task {expected}, found {}: {}",
-                            state.task_state,
-                            state.last_error.as_deref().unwrap_or("no diagnostic")
-                        );
-                    }
-                    time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await;
+            let result = observe.await;
             shutdown.cancel();
-            result.with_context(|| format!("waiting for signing task to reach {expected}"))?
+            result
         };
-        time::timeout(DEADLINE * 2, async {
+        let ((), result) = time::timeout(DEADLINE * 3, async {
             tokio::try_join!(self.store.run_signing(client, &shutdown), observe)
         })
         .await
         .context("drain signing executor")??;
-        // Graceful shutdown waits for the in-flight file operation, not just the
-        // claim commit. Observe the durable outcome after that operation returns.
-        self.state(job).await
+        Ok(result)
+    }
+
+    pub(super) async fn import(&self, job: JobAttempt) -> Result<()> {
+        let shutdown = CancellationToken::new();
+        let observe = async {
+            let result = self
+                .wait_for_state(job, "repository import", |state| state.job_state == "done")
+                .await;
+            shutdown.cancel();
+            result
+        };
+        let ((), state) = time::timeout(DEADLINE * 2, async {
+            tokio::join!(self.store.run(&shutdown), observe)
+        })
+        .await
+        .context("drain repository importer")?;
+        state?;
+        Ok(())
     }
 
     pub(super) async fn close(self) -> Result<()> {
@@ -428,6 +517,7 @@ impl RunningSigner {
             admin,
             client,
             server,
+            ..
         } = self;
         drop(admin);
         drop(client);
@@ -443,12 +533,16 @@ fn hex(bytes: &[u8]) -> String {
     value
 }
 
-// The test starts at the committed build boundary; the HTTP upload surface is
-// intentionally unused.
-struct DenyHttp;
+struct RepositoryService;
 
-impl ServiceTokenVerifier for DenyHttp {
-    fn verify<'a>(&'a self, _: &'a str) -> Verification<'a> {
-        Box::pin(async { Err(AuthError::Forbidden) })
+impl ServiceTokenVerifier for RepositoryService {
+    fn verify<'a>(&'a self, bearer: &'a str) -> Verification<'a> {
+        Box::pin(async move {
+            if bearer == REPO_TOKEN {
+                Ok(())
+            } else {
+                Err(AuthError::InvalidToken)
+            }
+        })
     }
 }

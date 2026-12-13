@@ -48,6 +48,7 @@ obsr-storage-client = { workspace = true, features = ["sign-testing"] }
 proptest.workspace = true
 quint-connect.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 
 [[test]]
