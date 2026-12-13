@@ -1,0 +1,7 @@
+  - role: worker
+    kubeadmConfigPatches:
+      - |
+        kind: JoinConfiguration
+        nodeRegistration:
+          taints:
+            - {key: obsr.dev/worker, value: "true", effect: NoSchedule}

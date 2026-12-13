@@ -1,0 +1,11 @@
+worker:
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+    - key: obsr.dev/worker
+      value: "true"
+      effect: NoSchedule
+  config:
+    worker:
+      slots: 1

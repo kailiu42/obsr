@@ -391,6 +391,75 @@ mod tests {
     }
 
     #[test]
+    fn workerstatus_allows_only_registered_missing_daemons() {
+        const CATALOG: &str = include_str!("../known-differences.toml");
+        const ORACLE: &[u8] =
+            include_bytes!("../recordings/upstream/p1/breaking/011-workers.body.xml");
+        const PUBLISHER: &str = r#"<daemon type="publisher" state="running" starttime="1"/>"#;
+
+        let scenario: crate::scenario::Scenario =
+            toml::from_str(include_str!("../scenarios/p1/breaking.toml")).unwrap();
+        let step = scenario
+            .steps
+            .iter()
+            .find(|step| step.name == "workers")
+            .expect("p1/breaking must probe worker status");
+        let mut left = response(200, "application/xml");
+        left.body = Some(ORACLE.to_vec());
+
+        for (case, i586_state, publisher, expected) in [
+            (
+                "only the two source service daemons are missing",
+                "running",
+                PUBLISHER,
+                Status::ExpectedDiff,
+            ),
+            ("publisher is also missing", "running", "", Status::Diff),
+            (
+                "i586 scheduler is still booting",
+                "booting",
+                PUBLISHER,
+                Status::Diff,
+            ),
+        ] {
+            let mut right = response(200, "application/xml");
+            right.body = Some(
+                format!(
+                    r#"<workerstatus clients="2">
+  <idle workerid="obsr-dev-control-plane" hostarch="x86_64"/>
+  <idle workerid="obsr-dev-worker" hostarch="x86_64"/>
+  <waiting arch="i586" jobs="0"/>
+  <waiting arch="x86_64" jobs="0"/>
+  <blocked arch="i586" jobs="0"/>
+  <blocked arch="x86_64" jobs="0"/>
+  <buildavg arch="i586" buildavg="1200"/>
+  <buildavg arch="x86_64" buildavg="1200"/>
+  <partition>
+    <daemon type="srcserver" state="running" starttime="1"/>
+    <daemon type="scheduler" arch="i586" state="{i586_state}" starttime="1">
+      <queue high="0" med="0" low="0" next="0"/>
+    </daemon>
+    <daemon type="scheduler" arch="x86_64" state="running" starttime="1">
+      <queue high="0" med="0" low="0" next="0"/>
+    </daemon>
+    <daemon type="repserver" state="running" starttime="1"/>
+    <daemon type="dispatcher" state="running" starttime="1"/>
+    {publisher}
+    <daemon type="signer" state="running" starttime="1"/>
+  </partition>
+</workerstatus>"#
+                )
+                .into_bytes(),
+            );
+            assert_eq!(
+                compare_status(step, &left, &right, CATALOG),
+                expected,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
     fn hdrmd5_mask_is_rejected() {
         let options: xml::Options = toml::from_str("mask = ['/buildinfo/bdep/@hdrmd5']").unwrap();
         let error = options.validate().unwrap_err();
