@@ -15,7 +15,9 @@ use obsr_db::events::EventConsumer;
 use obsr_db::publish::{PgPublishedRepos, PublishInputs, PublishedRepoRepository};
 use obsr_model::events::{Event, EventPayload, RepoAbortV1, RepoRebuildV1, RepoWipeV1};
 use obsr_model::types::{PackageCode, RepoStateCode};
-use obsr_model::xml::result::{RepositoryResult, ResultEntry, ResultList};
+use obsr_model::xml::result::{
+    BuildRepoStatus, BuildStatus, RepositoryResult, ResultEntry, ResultList,
+};
 use serde_json::json;
 use wiremock::matchers::body_json;
 
@@ -468,6 +470,179 @@ async fn status_combines_live_jobs_publication_and_latest_history() -> Result<()
 }
 
 #[tokio::test]
+async fn repository_status_reports_scheduler_state_without_publication_overlay() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    assert_eq!(
+        fixture.backend.repository_status(&fixture.prpa).await?,
+        BuildRepoStatus {
+            code: RepoStateCode::Unknown,
+            dirty: None,
+            details: None,
+            build_id: None,
+        },
+        "a configured target without a snapshot reports unknown"
+    );
+
+    let missing: Prpa = "Factory/standard/aarch64".parse()?;
+    let error = fixture
+        .backend
+        .repository_status(&missing)
+        .await
+        .expect_err("an unconfigured architecture has no repository status");
+    assert_eq!(error.kind(), BackendErrorKind::NotFound);
+
+    let leader = Lead::acquire(&fixture).await?;
+    let mut tx = fixture.db.db().pool().begin().await?;
+    PgPublishedRepos
+        .begin(&mut tx, fixture.target.repository_id)
+        .await?;
+    tx.commit().await?;
+    for (code, dirty, details, expected_dirty) in [
+        (
+            RepoStateCode::Finished,
+            true,
+            Some("scheduler diagnostic"),
+            Some(true),
+        ),
+        (RepoStateCode::Scheduling, false, None, Some(true)),
+        (RepoStateCode::Finished, false, None, None),
+    ] {
+        leader
+            .snapshot(&fixture, code.clone(), details, dirty, [])
+            .await?;
+        assert_eq!(
+            fixture.backend.repository_status(&fixture.prpa).await?,
+            BuildRepoStatus {
+                code,
+                dirty: expected_dirty,
+                details: details.map(str::to_owned),
+                build_id: None,
+            },
+            "scheduler snapshot has dirty={dirty}"
+        );
+    }
+    let query = ResultQuery::new(fixture.prpa.project().clone());
+    assert_eq!(
+        status(&fixture, &query).await?.code,
+        Some(RepoStateCode::Publishing),
+        "the aggregate result applies the publication overlay to the same snapshot"
+    );
+    drop(leader);
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn status_versrel_is_opt_in_and_reports_only_surviving_successes() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let leader = Lead::acquire(&fixture).await?;
+    let failed: MultibuildName = "failed".parse()?;
+    let retained: MultibuildName = "retained".parse()?;
+    leader
+        .snapshot(
+            &fixture,
+            RepoStateCode::Finished,
+            None,
+            false,
+            [
+                (&fixture.package, PackageCode::Failed, None),
+                (&failed, PackageCode::Failed, None),
+                (&retained, PackageCode::Succeeded, None),
+            ],
+        )
+        .await?;
+    let pool = fixture.db.db().pool();
+    for (package, bcnt, outcome) in [
+        (&fixture.package, 1, BuildOutcome::Succeeded),
+        (&fixture.package, 2, BuildOutcome::Failed),
+        (&failed, 1, BuildOutcome::Failed),
+        (&retained, 3, BuildOutcome::Succeeded),
+    ] {
+        leader.enqueue(&fixture, package, false, bcnt).await?;
+        let lease = claim(&fixture).await?;
+        finish(&fixture, lease, &outcome).await?;
+        let mut tx = pool.begin().await?;
+        if outcome == BuildOutcome::Succeeded {
+            let text = format!("{SOURCE}  {package}\n");
+            PgSuccessMeta
+                .put(
+                    &mut tx,
+                    &fixture.target,
+                    package,
+                    &SuccessMeta {
+                        srcmd5: SOURCE.parse()?,
+                        meta_md5: meta_md5(&text),
+                        contents: BuildMetaContents::Inline(text),
+                        job_id: lease.job.id,
+                        job_attempt: lease.job.attempt,
+                    },
+                )
+                .await?;
+        }
+        PgBuildJobs.mark_imported(&mut tx, lease.job).await?;
+        tx.commit().await?;
+    }
+
+    let mut query = ResultQuery::new(fixture.prpa.project().clone());
+    let result = status(&fixture, &query).await?;
+    for name in [PACKAGE, failed.as_str(), retained.as_str()] {
+        assert_eq!(
+            package_entry(&result, name)?.versrel,
+            None,
+            "version and release must be opt-in for {name}"
+        );
+    }
+
+    query.versrel = true;
+    let result = status(&fixture, &query).await?;
+    assert_eq!(
+        package_entry(&result, PACKAGE)?.versrel.as_deref(),
+        Some("1-1"),
+        "a newer failed build must not replace the successful version"
+    );
+    assert_eq!(
+        package_entry(&result, failed.as_str())?.versrel,
+        None,
+        "a failed-only package has no successful version"
+    );
+    assert_eq!(
+        package_entry(&result, retained.as_str())?
+            .versrel
+            .as_deref(),
+        Some("1-3")
+    );
+
+    // Wipe removes successful metadata without deleting build history.
+    let mut tx = pool.begin().await?;
+    PgSuccessMeta
+        .delete_many(
+            &mut tx,
+            &fixture.target,
+            std::slice::from_ref(&fixture.package),
+        )
+        .await?;
+    tx.commit().await?;
+    let result = status(&fixture, &query).await?;
+    assert_eq!(
+        package_entry(&result, PACKAGE)?.versrel,
+        None,
+        "wipe must hide the version from surviving history"
+    );
+    assert_eq!(
+        package_entry(&result, retained.as_str())?
+            .versrel
+            .as_deref(),
+        Some("1-3"),
+        "wipe must not hide another package's version"
+    );
+    drop(leader);
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn published_requires_all_finished_architectures_even_with_an_arch_filter() -> Result<()> {
     let shard = MockServer::start().await;
     let fixture = Fixture::start(&shard).await;
@@ -762,7 +937,7 @@ impl Lead {
                     meta_md5: &meta_md5(""),
                     verifymd5: None,
                     rev: None,
-                    versrel: "1-1",
+                    versrel: &format!("1-{bcnt}"),
                     bcnt,
                     reason: None,
                     buildinfo: "<buildinfo/>",
@@ -865,6 +1040,18 @@ fn package_status<'result>(
     result: &'result RepositoryResult,
     name: &str,
 ) -> Result<(PackageCode, &'result [String])> {
+    let status = package_entry(result, name)?;
+    let code = status
+        .code
+        .clone()
+        .with_context(|| format!("missing status code for {name}"))?;
+    Ok((code, &status.details))
+}
+
+fn package_entry<'result>(
+    result: &'result RepositoryResult,
+    name: &str,
+) -> Result<&'result BuildStatus> {
     result
         .entries
         .iter()
@@ -872,10 +1059,7 @@ fn package_status<'result>(
             let ResultEntry::Status(status) = entry else {
                 return None;
             };
-            if status.package.as_ref()?.as_str() != name {
-                return None;
-            }
-            Some((status.code.clone()?, status.details.as_slice()))
+            (status.package.as_ref()?.as_str() == name).then_some(status)
         })
         .with_context(|| format!("missing status for {name}"))
 }

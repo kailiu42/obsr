@@ -45,6 +45,158 @@ fn assert_requests(shard: &TestSrcstore, expected: &[(Method, &str)]) {
 }
 
 #[tokio::test]
+async fn build_source_error_uses_committed_links_and_prefers_local_diagnostics() {
+    const MISSING_LINK: &[u8] = br#"<link package="absent"/>"#;
+    const EXPANSION_ERROR: &str = "BuildSourceError/absent: package 'absent' does not exist\n";
+    const LINK_ERROR: &str = "local link diagnostic\nsecond line";
+    const SERVICE_ERROR: &[u8] = b"service failed: \xff";
+    const LOG_SIZE_LIMIT: usize = 1024 * 1024;
+
+    let fixture = TestDb::start().await;
+    let db = fixture.db();
+    let shard = TestSrcstore::start(db).await;
+    register_other_shards(db).await;
+    let service = source_service(db, &shard);
+    let project = "BuildSourceError".parse().expect("project");
+    let plain = "plain".parse().expect("ordinary package");
+    let linked = "linked".parse().expect("linked package");
+    let staged = "staged".parse().expect("upload-only package");
+    let absent = "absent".parse().expect("missing package");
+    let link = "_link".parse().expect("link file name");
+    let user = "tester".parse().expect("user");
+    let audit = commit(&user);
+    service
+        .create_project(
+            &project,
+            meta_update(
+                &ProjectMetaSpec::default(),
+                br#"<project name="BuildSourceError"/>"#,
+                &user,
+            ),
+        )
+        .await
+        .expect("create project");
+    for package in [&plain, &linked, &staged] {
+        let xml = format!("<package project=\"{project}\" name=\"{package}\"/>");
+        service
+            .create_package(
+                &project,
+                package,
+                meta_update(&PackageMetaSpec::default(), xml.as_bytes(), &user),
+            )
+            .await
+            .expect("create package");
+    }
+
+    for (name, contents) in [("file", FILE), ("_serviceerror", SERVICE_ERROR)] {
+        let file = name.parse().expect("file name");
+        service
+            .upload_file(
+                &project,
+                &plain,
+                upload(&file, UploadTarget::Commit, audit),
+                body([contents]),
+            )
+            .await
+            .expect("commit ordinary package file");
+        shard.clear_requests();
+        assert_eq!(
+            service
+                .build_source_error(&project, &plain)
+                .await
+                .expect("check ordinary package"),
+            None,
+            "an ordinary package must not report a build source error after committing {name}"
+        );
+        assert_requests(&shard, &[]);
+    }
+    service
+        .upload_file(
+            &project,
+            &staged,
+            upload(&link, UploadTarget::Upload, audit),
+            body([MISSING_LINK]),
+        )
+        .await
+        .expect("stage a broken link without committing it");
+    shard.clear_requests();
+    for package in [&staged, &absent] {
+        assert_eq!(
+            service
+                .build_source_error(&project, package)
+                .await
+                .expect("check package without a committed revision"),
+            None,
+            "{package} has no committed link"
+        );
+    }
+    assert_requests(&shard, &[]);
+
+    for (xml, expected) in [
+        (br#"<link package="plain"/>"#.as_slice(), None),
+        (MISSING_LINK, Some(EXPANSION_ERROR)),
+    ] {
+        service
+            .upload_file(
+                &project,
+                &linked,
+                upload(&link, UploadTarget::Commit, audit),
+                body([xml]),
+            )
+            .await
+            .expect("commit link");
+        shard.clear_requests();
+        assert_eq!(
+            service
+                .build_source_error(&project, &linked)
+                .await
+                .expect("check committed link")
+                .as_deref(),
+            expected
+        );
+        assert_requests(&shard, &[(Method::POST, SOURCE_EXPAND_PATH)]);
+    }
+
+    let oversized: SourceStream = Box::pin(stream::iter([Ok(Bytes::from(vec![
+        b'x';
+        LOG_SIZE_LIMIT + 1
+    ]))]));
+    for (name, contents, expected) in [
+        ("_linkerror", body([LINK_ERROR.as_bytes()]), LINK_ERROR),
+        (
+            "_serviceerror",
+            body([SERVICE_ERROR]),
+            "service failed: \u{fffd}",
+        ),
+        ("_serviceerror", oversized, LINK_ERROR),
+    ] {
+        let file = name.parse().expect("diagnostic file name");
+        service
+            .upload_file(
+                &project,
+                &linked,
+                upload(&file, UploadTarget::Commit, audit),
+                contents,
+            )
+            .await
+            .expect("commit local diagnostic");
+        assert_eq!(
+            service
+                .build_source_error(&project, &linked)
+                .await
+                .expect("read broken link diagnostic")
+                .as_deref(),
+            Some(expected),
+            "unexpected log after committing {name}"
+        );
+    }
+
+    drop(service);
+    drop(shard);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn read_blob_is_bounded_name_qualified_and_reports_absent_blobs() {
     let fixture = TestDb::start().await;
     let db = fixture.db();

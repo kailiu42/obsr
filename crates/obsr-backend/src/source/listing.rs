@@ -31,7 +31,7 @@ use super::{
 };
 
 const CONFIG: &str = "_config";
-const PROJECT_PACKAGE: &str = "_project";
+pub(super) const PROJECT_PACKAGE: &str = "_project";
 // This read only supplies linkinfo. Use the same input bound as srcstore's
 // expansion engine and bound concurrently buffered XML even for broken links.
 const MAX_LINK_BYTES: u64 = 64 * 1024 * 1024;
@@ -39,13 +39,13 @@ static LINK_READS: LazyLock<Semaphore> = LazyLock::new(|| {
     Semaphore::new(std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
 });
 
-struct Tree {
+pub(super) struct Tree {
     package_id: i64,
-    digest: SrcMd5,
+    pub(super) digest: SrcMd5,
     rev: Option<DirectoryRevision>,
     vrev: Option<VRev>,
     upload: bool,
-    files: Vec<TreeEntry>,
+    pub(super) files: Vec<TreeEntry>,
 }
 
 impl Tree {
@@ -107,7 +107,7 @@ impl Tree {
     }
 }
 
-enum Selection {
+pub(super) enum Selection {
     Head,
     UploadOrHead,
     Repository,
@@ -299,7 +299,7 @@ pub(super) async fn open_file(
     })
 }
 
-async fn select(
+pub(super) async fn select(
     db: &Db,
     project_name: &ProjectName,
     package_name: &PackageName,
@@ -548,7 +548,7 @@ fn expanded_origin(files: &[TreeEntry]) -> Option<(SrcMd5, SrcMd5)> {
     Some((target?.clone().into(), local?.clone().into()))
 }
 
-fn contains_link(files: &[TreeEntry]) -> bool {
+pub(super) fn contains_link(files: &[TreeEntry]) -> bool {
     files.iter().any(|entry| entry.name() == "_link")
 }
 

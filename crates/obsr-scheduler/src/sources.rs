@@ -829,7 +829,7 @@ impl Sources {
             }
             _ => None,
         });
-        if tree.iter().any(|file| file.name() == "_service_error") {
+        if tree.iter().any(|file| file.name() == "_serviceerror") {
             output.source_error = Some(SourceError::Service);
         } else if let Some(TreeEntry::File {
             name: file,

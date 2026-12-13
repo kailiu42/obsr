@@ -18,7 +18,7 @@ use obsr_storage_client::v1::{
 use super::{
     BlobInfo, BlobRead, ByteRange, CommitOptions, CommitTarget, FileDownload, FileListCommit,
     FileUpload, MetaUpdate, ReadOptions, SourceErrorKind, SourceFuture, SourceService,
-    SourceServiceError, SourceStream, UploadFile, UploadTarget, listing, metadata,
+    SourceServiceError, SourceStream, UploadFile, UploadTarget, build_error, listing, metadata,
 };
 use crate::backend::service_storage_client;
 
@@ -207,6 +207,19 @@ impl SourceService for BackendSourceService {
             project,
             package,
             options,
+        ))
+    }
+
+    fn build_source_error<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+    ) -> SourceFuture<'a, Option<String>> {
+        Box::pin(build_error::build_source_error(
+            &self.db,
+            &self.storage,
+            project,
+            package,
         ))
     }
 
