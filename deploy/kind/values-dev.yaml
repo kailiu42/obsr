@@ -79,7 +79,7 @@ networkPolicy:
   allow:
     signer:
       # obsr-kind.sh deploy adds API endpoint access separately. Installing
-      # these values directly with Helm only allows PostgreSQL and DNS.
+      # these values directly with Helm only allows PostgreSQL, Valkey and DNS.
       egress:
         - to:
             - namespaceSelector:
@@ -90,6 +90,15 @@ networkPolicy:
                   cnpg.io/cluster: obsr-pg
           ports:
             - {protocol: TCP, port: 5432}
+        - to:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: obsr-deps
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: obsr-valkey
+          ports:
+            - {protocol: TCP, port: 6379}
         - to:
             - namespaceSelector:
                 matchLabels:

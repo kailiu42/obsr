@@ -5,6 +5,7 @@ use std::num::NonZeroU32;
 
 use anyhow::{Context as _, Result};
 use obsr_db::build::SchedulerEpoch;
+use obsr_db::build::history::{JobHistoryFilter, job_history};
 use obsr_db::build::jobs::{BuildJobRepository, CancelMode, PgBuildJobs};
 use obsr_db::build::prpa_state::{PgPrpaState, PrpaStateRepository, PrpaStateUpdate};
 use obsr_db::build::scheduling::list_target_jobs;
@@ -13,12 +14,14 @@ use obsr_model::events::{
     BuildCancelledV1, BuildFinishedV1, Event, EventPayload, ProjectChangedV1, RepoAbortV1,
     RepoRebuildV1, RepoScanV1, RepoWipeV1, SourceChangedV1,
 };
-use obsr_model::types::Arch;
-use sqlx::{Connection as _, PgPool, PgTransaction};
+use obsr_model::types::{Arch, Prpa};
+use sqlx::{Connection as _, PgConnection, PgPool, PgTransaction};
+use time::OffsetDateTime;
 
 use crate::checker::Checker;
 use crate::core::lookat::{Lookat, Priority};
 use crate::state::ArchState;
+use crate::status::BuildAverage;
 
 const BATCH_SIZE: NonZeroU32 = NonZeroU32::new(64).expect("event batch size is nonzero");
 // A kind skipped by this group cannot be recovered by changing this filter.
@@ -44,12 +47,14 @@ pub(crate) async fn process_batch(
     state: &mut ArchState,
     queue: &mut Lookat,
     checker: &Checker,
+    buildavg: &mut BuildAverage,
 ) -> Result<bool> {
     let mut batch = consumer
         .begin(BATCH_SIZE)
         .await
         .context("read scheduler outbox")?;
     let mut counts = [0_u64; KINDS.len()];
+    let mut jobtimes = Vec::new();
     let has_more = batch.events().len() == BATCH_SIZE.get() as usize;
     {
         let (records, conn) = batch.parts();
@@ -76,7 +81,7 @@ pub(crate) async fn process_batch(
                 Event::SourceChangedV1(_) => links_changed = true,
                 _ => {}
             }
-            decoded.push(event);
+            decoded.push((event, record.created_at));
         }
         if links_changed {
             checker.invalidate_links();
@@ -99,16 +104,16 @@ pub(crate) async fn process_batch(
             }
         }
         for event in decoded {
-            apply(event, epoch, state, queue, &mut dirty, &mut tx).await?;
+            if let Some(seconds) = apply(event, epoch, state, queue, &mut dirty, &mut tx).await? {
+                jobtimes.push(seconds);
+            }
         }
         if !dirty.is_empty() {
             PgPrpaState
                 .mark_dirty(&mut tx, epoch, &state.durable_targets(&dirty))
                 .await?;
             for id in dirty {
-                if let Some(previous) = state.states.get_mut(&id) {
-                    previous.dirty = true;
-                }
+                state.update_state(id, |previous| previous.dirty = true);
             }
         }
         tx.commit().await?;
@@ -117,12 +122,41 @@ pub(crate) async fn process_batch(
         .commit()
         .await
         .context("acknowledge scheduler outbox")?;
+    for seconds in jobtimes {
+        buildavg.record(seconds);
+    }
     for (kind, count) in KINDS.into_iter().zip(counts) {
         if count != 0 {
             metrics::counter!("obsr_scheduler_events_total", "kind" => kind).increment(count);
         }
     }
     Ok(has_more)
+}
+
+async fn completed_jobtime(
+    conn: &mut PgConnection,
+    created_at: OffsetDateTime,
+    event: BuildFinishedV1,
+) -> Result<Option<i64>> {
+    let target = Prpa::new(event.project, event.repository, event.arch);
+    let latest = job_history(
+        conn,
+        &target,
+        JobHistoryFilter {
+            package: Some(&event.package),
+            ..JobHistoryFilter::default()
+        },
+        1,
+    )
+    .await
+    .context("read completed job history")?;
+    Ok(latest
+        .first()
+        .filter(|row| {
+            row.job_id == event.job_id.get()
+                && u32::try_from(row.attempt) == Ok(event.attempt.get())
+        })
+        .map(|row| (created_at - row.ready_at).whole_seconds().max(0)))
 }
 
 fn decode(record: &OutboxEvent) -> Option<Event> {
@@ -143,13 +177,13 @@ fn decode(record: &OutboxEvent) -> Option<Event> {
 }
 
 async fn apply(
-    event: Event,
+    (event, created_at): (Event, OffsetDateTime),
     epoch: &SchedulerEpoch,
     state: &mut ArchState,
     queue: &mut Lookat,
     dirty: &mut BTreeSet<i64>,
     tx: &mut PgTransaction<'_>,
-) -> Result<()> {
+) -> Result<Option<i64>> {
     match event {
         Event::SourceChangedV1(event) => {
             for id in state.repositories(&event.project, None) {
@@ -170,6 +204,7 @@ async fn apply(
                     queue.push(dependent, Priority::Next);
                 }
             }
+            return completed_jobtime(tx, created_at, event).await;
         }
         Event::BuildCancelledV1(event) if event.arch == epoch.arch => {
             for id in state.repositories(&event.project, Some(&event.repository)) {
@@ -183,10 +218,13 @@ async fn apply(
             for id in ids {
                 queue.push(id, Priority::High);
                 dirty.insert(id);
-                if let Some(previous) = state.states.get_mut(&id)
-                    && clear_exhaustion(previous, &event)
-                {
-                    previous.dirty = true;
+                let cleared = state.update_state(id, |previous| {
+                    let cleared = clear_exhaustion(previous, &event);
+                    previous.dirty |= cleared;
+                    cleared
+                });
+                if cleared == Some(true) {
+                    let previous = state.state(id).expect("state with cleared exhaustion");
                     PgPrpaState
                         .store_if_changed(tx, epoch, &state.targets[&id].target, previous)
                         .await?;
@@ -216,7 +254,7 @@ async fn apply(
         }
         _ => {}
     }
-    Ok(())
+    Ok(None)
 }
 
 fn matches_arch(filter: Option<&Arch>, arch: &Arch) -> bool {
@@ -284,7 +322,6 @@ async fn abort(
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::Arc;
 
     use anyhow::Result;
     use obsr_db::build::Target;
@@ -294,33 +331,155 @@ mod tests {
     };
     use obsr_db::events::{NewEvent, append};
     use obsr_db::testing::TestDb;
-    use obsr_model::events::{Event, EventPayload, RepoAbortV1, RepoRebuildV1, RepoScanV1};
-    use obsr_model::types::{PackageCode, ProjectName, RepoStateCode};
-    use obsr_storage_client::{
-        CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardEndpoint, ShardRouter,
-        StorageClient,
+    use obsr_model::events::{
+        BuildFinishedV1, Event, EventPayload, RepoAbortV1, RepoRebuildV1, RepoScanV1,
     };
+    use obsr_model::types::{Attempt, BuildOutcome, JobId, PackageCode, RepoStateCode};
     use serde_json::json;
+    use sqlx::PgConnection;
+    use time::OffsetDateTime;
 
     use super::{apply, clear_exhaustion, consumer, process_batch};
     use crate::checker::Checker;
     use crate::core::lookat::{Lookat, Priority};
-    use crate::runtime::fixtures::Fixture;
+    use crate::runtime::fixtures::{Fixture, SRCMD5, empty_storage};
     use crate::state::ArchState;
+    use crate::status::BuildAverage;
 
-    struct NoStorage;
+    async fn append_finish(conn: &mut PgConnection, job: i64, attempt: u32) -> Result<()> {
+        let event = BuildFinishedV1::new(
+            "Project/standard/x86_64".parse()?,
+            "pkg".parse()?,
+            JobId::new(job),
+            Attempt::new(attempt),
+            BuildOutcome::Succeeded,
+        );
+        append(
+            conn,
+            &NewEvent {
+                kind: BuildFinishedV1::TYPE,
+                version: i16::try_from(BuildFinishedV1::VERSION)?,
+                payload: &serde_json::to_value(event)?,
+            },
+        )
+        .await?;
+        Ok(())
+    }
 
-    impl ShardCatalog for NoStorage {
-        fn endpoints(&self) -> CatalogFuture<'_, Vec<ShardEndpoint>> {
-            Box::pin(async { Ok(Vec::new()) })
+    #[tokio::test]
+    async fn build_average_counts_only_matching_committed_completions() -> Result<()> {
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let pool = test.db().pool();
+        let temp = tempfile::tempdir()?;
+        let checker = Checker::new(
+            pool.clone(),
+            empty_storage(temp.path())?,
+            temp.path().into(),
+        );
+        let consumer = consumer(pool, &fixture.epoch.arch).await?;
+        let mut state = ArchState::default();
+        let mut queue = Lookat::default();
+        let mut average = BuildAverage::default();
+
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO build_job_history
+                (project_name, repository_name, arch, package_name, job_id, attempt,
+                 srcmd5, versrel, bcnt, ready_at, finished_at, code)
+             VALUES
+                ('Project', 'standard', 'x86_64', 'pkg', 11, 2, $1, '1-1', 1,
+                 now() - interval '700 seconds', now() - interval '1 second', 'succeeded'),
+                ('Project', 'standard', 'x86_64', 'pkg', 12, 2, $1, '1-1', 1,
+                 now() - interval '600.75 seconds', now(), 'succeeded')",
+        )
+        .bind(SRCMD5)
+        .execute(&mut *tx)
+        .await?;
+        append_finish(&mut tx, 11, 2).await?;
+        append_finish(&mut tx, 12, 1).await?;
+        tx.commit().await?;
+
+        process_batch(
+            &consumer,
+            &fixture.epoch,
+            &mut state,
+            &mut queue,
+            &checker,
+            &mut average,
+        )
+        .await?;
+        assert!(
+            (average.value() - 1200.0).abs() < 1e-9,
+            "ignored nonmatching history"
+        );
+
+        // Fail the outer commit after event handling and cursor advancement.
+        sqlx::query(
+            "CREATE FUNCTION reject_scheduler_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'reject scheduler acknowledgement'; END;
+             $$",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "CREATE CONSTRAINT TRIGGER reject_scheduler_ack
+             AFTER UPDATE ON event_consumers DEFERRABLE INITIALLY DEFERRED
+             FOR EACH ROW EXECUTE FUNCTION reject_scheduler_ack()",
+        )
+        .execute(pool)
+        .await?;
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO build_job_history
+                (project_name, repository_name, arch, package_name, job_id, attempt,
+                 srcmd5, versrel, bcnt, ready_at, finished_at, code)
+             VALUES ('Project', 'standard', 'x86_64', 'pkg', 13, 1, $1, '1-1', 1,
+                     now() - interval '600.75 seconds', now(), 'succeeded')",
+        )
+        .bind(SRCMD5)
+        .execute(&mut *tx)
+        .await?;
+        append_finish(&mut tx, 13, 1).await?;
+        tx.commit().await?;
+        let error = process_batch(
+            &consumer,
+            &fixture.epoch,
+            &mut state,
+            &mut queue,
+            &checker,
+            &mut average,
+        )
+        .await
+        .expect_err("the deferred trigger must roll back the batch");
+        assert!(format!("{error:#}").contains("reject scheduler acknowledgement"));
+        assert!(
+            (average.value() - 1200.0).abs() < 1e-9,
+            "ignored rolled-back samples"
+        );
+
+        sqlx::query("DROP TRIGGER reject_scheduler_ack ON event_consumers")
+            .execute(pool)
+            .await?;
+        for _ in 0..2 {
+            process_batch(
+                &consumer,
+                &fixture.epoch,
+                &mut state,
+                &mut queue,
+                &checker,
+                &mut average,
+            )
+            .await?;
+            assert!(
+                (average.value() - 1140.0).abs() < 1e-9,
+                "counted the retried sample once"
+            );
         }
 
-        fn placement<'a>(
-            &'a self,
-            _: &'a ProjectName,
-        ) -> CatalogFuture<'a, Option<ProjectPlacement>> {
-            Box::pin(async { Ok(None) })
-        }
+        drop(fixture);
+        test.close().await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -374,13 +533,14 @@ mod tests {
         tx.commit().await?;
 
         let temp = tempfile::tempdir()?;
-        let storage = StorageClient::new(
-            ShardRouter::new(Arc::new(NoStorage)),
-            ServiceToken::new(temp.path().join("unused-token")),
-        )?;
-        let checker = Checker::new(pool.clone(), storage, temp.path().into());
+        let checker = Checker::new(
+            pool.clone(),
+            empty_storage(temp.path())?,
+            temp.path().into(),
+        );
         let consumer = consumer(pool, &fixture.epoch.arch).await?;
         let mut queue = Lookat::default();
+        let mut average = BuildAverage::default();
         let id = fixture.target.repository_id;
         for (arch, matching) in [("aarch64", false), ("x86_64", true)] {
             let event = RepoScanV1::new(format!("Project/standard/{arch}").parse()?);
@@ -396,9 +556,22 @@ mod tests {
             )
             .await?;
             drop(conn);
-            process_batch(&consumer, &fixture.epoch, &mut state, &mut queue, &checker).await?;
-            assert_eq!(state.states[&id].dirty, matching);
-            assert!(!state.states[&dependent.repository_id].dirty);
+            process_batch(
+                &consumer,
+                &fixture.epoch,
+                &mut state,
+                &mut queue,
+                &checker,
+                &mut average,
+            )
+            .await?;
+            assert_eq!(state.state(id).expect("target state").dirty, matching);
+            assert!(
+                !state
+                    .state(dependent.repository_id)
+                    .expect("dependent state")
+                    .dirty
+            );
             if matching {
                 assert_eq!(queue.len(Priority::High), 1);
                 assert_eq!(queue.len(Priority::Next), 1);
@@ -435,7 +608,7 @@ mod tests {
         let mut abort = RepoAbortV1::new("Project".parse().expect("valid project"));
         abort.package = Some("selected".parse().expect("valid package"));
         apply(
-            Event::RepoAbortV1(abort),
+            (Event::RepoAbortV1(abort), OffsetDateTime::UNIX_EPOCH),
             &fixture.epoch,
             &mut state,
             &mut queue,

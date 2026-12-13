@@ -21,6 +21,7 @@ mod score;
 pub mod solv;
 pub mod sources;
 mod state;
+pub mod status;
 
 pub use ondemand::BuildInfoServer;
 pub use runtime::Scheduler;

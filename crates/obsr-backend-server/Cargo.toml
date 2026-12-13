@@ -30,7 +30,7 @@ obsr-source.workspace = true
 obsr-storage-client = { workspace = true, features = ["server", "sign"] }
 obsr-telemetry.workspace = true
 sqlx.workspace = true
-tokio = { workspace = true, features = ["fs", "signal"] }
+tokio = { workspace = true, features = ["fs", "signal", "sync"] }
 tokio-util.workspace = true
 tracing.workspace = true
 

@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use obsr_config::components::{SchedulerConfig, SchedulerSettings};
+use obsr_config::components::{BuildInfoServerConfig, SchedulerConfig};
 use obsr_config::sections::{DatabaseConfig, LogFormat as ConfigLogFormat};
 use obsr_config::{FileSource, LoadOptions, load};
 use obsr_db::pool::{Db, DbOptions};
+use obsr_db::redis::DaemonKind;
 use obsr_model::types::Arch;
 use obsr_scheduler::Scheduler;
 use obsr_source::placement::PgShardCatalog;
@@ -19,8 +20,11 @@ use obsr_telemetry::{
 };
 use sqlx::Connection;
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
+
+use super::heartbeat::{self, DaemonIdentity, StateSource};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const POSTGRES_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -30,7 +34,7 @@ pub struct Args {
     /// Load this YAML file instead of /etc/obsr/scheduler.yaml.
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
-    /// Scheduler instance name. Defaults to HOSTNAME.
+    /// Scheduler instance name. Defaults to HOSTNAME or the system hostname.
     #[arg(long, value_name = "NAME")]
     pod: Option<String>,
     /// Read the storage service token from this file instead of the projected token path.
@@ -39,6 +43,7 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
+    let started_at = super::started_at();
     let config = load::<SchedulerConfig>(&LoadOptions {
         file: args.config.map_or(FileSource::Default, FileSource::Path),
         ..LoadOptions::default()
@@ -49,11 +54,15 @@ pub async fn run(args: Args) -> Result<()> {
         .arch
         .parse()
         .context("invalid scheduler.arch")?;
-    let pod = args
-        .pod
-        .or_else(|| std::env::var("HOSTNAME").ok())
-        .filter(|name| !name.trim().is_empty())
-        .context("set --pod or HOSTNAME to identify this scheduler instance")?;
+    let pod = match args.pod {
+        Some(pod) => {
+            ensure!(!pod.trim().is_empty(), "--pod must not be empty");
+            pod
+        }
+        None => super::instance_name()
+            .await
+            .context("set --pod or HOSTNAME to identify this scheduler instance")?,
+    };
     let token = args
         .storage_token_file
         .map(ServiceToken::new)
@@ -86,18 +95,40 @@ pub async fn run(args: Args) -> Result<()> {
         tokio::signal::ctrl_c().await
     };
 
-    let (scheduler, admin, signal) = tokio::join!(
+    let identity = DaemonIdentity {
+        kind: DaemonKind::Scheduler,
+        arch: Some(arch.clone()),
+        instance: pod.clone(),
+        started_at,
+    };
+    let redis = heartbeat::configure(Some(&config.redis), identity.kind);
+    let (publish_status, status) = oneshot::channel();
+    let scheduler = async {
+        let prepare = initialize(
+            config.database,
+            arch,
+            config.scheduler.solv_cache_dir,
+            pod,
+            token,
+        );
+        let (scheduler, db) = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Ok(()),
+            result = prepare => result?,
+        };
+        let _ = publish_status.send(scheduler.status());
+        serve(
+            scheduler,
+            &db,
+            config.scheduler.buildinfo,
+            &ready,
+            &shutdown,
+        )
+        .await
+    };
+    let (scheduler, admin, signal, ()) = tokio::join!(
         async {
-            let result = serve(
-                config.database,
-                arch,
-                config.scheduler,
-                pod,
-                token,
-                &ready,
-                &shutdown,
-            )
-            .await;
+            let result = scheduler.await;
             ready.set(false);
             shutdown.cancel();
             result
@@ -117,47 +148,54 @@ pub async fn run(args: Args) -> Result<()> {
                 }
             }
         },
+        heartbeat::run(
+            redis.as_ref(),
+            identity,
+            StateSource::StartingScheduler(status),
+            heartbeat::DEFAULT_INTERVAL,
+            &shutdown,
+        ),
     );
     scheduler.and(admin).and(signal)
 }
 
-async fn serve(
+async fn initialize(
     database: DatabaseConfig,
     arch: Arch,
-    settings: SchedulerSettings,
+    cache: PathBuf,
     pod: String,
     token: ServiceToken,
-    ready: &Readiness,
-    shutdown: &CancellationToken,
-) -> Result<()> {
-    let cache = settings.solv_cache_dir;
-    let initialize = async {
-        token
-            .authorization()
-            .await
-            .context("read scheduler storage token")?;
-        ensure!(
-            !cache.as_os_str().is_empty(),
-            "scheduler.solv_cache_dir is empty"
-        );
-        tokio::fs::create_dir_all(&cache)
-            .await
-            .with_context(|| format!("create solver cache directory {}", cache.display()))?;
-        Db::connect(&DbOptions::from(&database).application_name("obsr-scheduler"))
-            .await
-            .context("connect scheduler to PostgreSQL")
-    };
-    let db = tokio::select! {
-        biased;
-        () = shutdown.cancelled() => return Ok(()),
-        result = initialize => result?,
-    };
+) -> Result<(Scheduler, Db)> {
+    token
+        .authorization()
+        .await
+        .context("read scheduler storage token")?;
+    ensure!(
+        !cache.as_os_str().is_empty(),
+        "scheduler.solv_cache_dir is empty"
+    );
+    tokio::fs::create_dir_all(&cache)
+        .await
+        .with_context(|| format!("create solver cache directory {}", cache.display()))?;
+    let db = Db::connect(&DbOptions::from(&database).application_name("obsr-scheduler"))
+        .await
+        .context("connect scheduler to PostgreSQL")?;
     let router = ShardRouter::new(Arc::new(PgShardCatalog::new(db.clone())));
     let storage = StorageClient::new(router, token)
         .map_err(|error| error.without_url())
         .context("initialize scheduler storage client")?;
     let scheduler = Scheduler::new(db.clone(), storage, arch, cache, pod);
-    let buildinfo = if let Some(config) = settings.buildinfo {
+    Ok((scheduler, db))
+}
+
+async fn serve(
+    scheduler: Scheduler,
+    db: &Db,
+    buildinfo: Option<BuildInfoServerConfig>,
+    ready: &Readiness,
+    shutdown: &CancellationToken,
+) -> Result<()> {
+    let buildinfo = if let Some(config) = buildinfo {
         let prepare = async {
             let listener = TcpListener::bind(config.listen).await.with_context(|| {
                 format!("bind scheduler buildinfo listener on {}", config.listen)
@@ -198,7 +236,7 @@ async fn serve(
             shutdown.cancel();
             result.context("serve scheduler buildinfo requests")
         },
-        monitor_database(&db, ready, shutdown),
+        monitor_database(db, ready, shutdown),
     );
     rpc.and(result)
 }

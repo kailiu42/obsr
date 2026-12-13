@@ -20,6 +20,8 @@ tests:
   - it: separates signing from key administration and gives neither RPC to the reviewer identity
     templates: [templates/signer/configmap.yaml]
     values: [../ci/signer-values.yaml]
+    set:
+      redis.existingSecret: unused-valkey-secret
     asserts:
       - equal:
           path: data["signer.yaml"]
@@ -37,6 +39,36 @@ tests:
           parse: yaml
           innerPath: signer.key_admin_service_accounts
           value: [system:serviceaccount:obsr:check-api]
+      - notExists:
+          path: data["signer.yaml"]
+          parse: yaml
+          innerPath: redis
+
+  - it: configures Valkey heartbeats for the signer service
+    templates: [templates/signer/configmap.yaml, templates/signer/deployment.yaml]
+    values: [../../../kind/values-dev.yaml]
+    asserts:
+      - equal:
+          path: data["signer.yaml"]
+          parse: yaml
+          innerPath: redis
+          value:
+            url: redis://obsr-valkey.obsr-deps.svc.cluster.local:6379/0
+            password_file: /etc/obsr/secrets/redis/password
+        template: templates/signer/configmap.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: redis
+            secret:
+              secretName: obsr-valkey
+              defaultMode: 288
+              items: [{key: password, path: password}]
+        template: templates/signer/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: redis, mountPath: /etc/obsr/secrets/redis, readOnly: true}
+        template: templates/signer/deployment.yaml
 
   - it: rejects key administration accounts which can also sign
     templates: [templates/signer/deployment.yaml]
@@ -176,7 +208,7 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: runs kind's explicit bootstrap after migration with no reviewer token or signing listener
+  - it: runs kind's explicit bootstrap after migration without a signing listener or service credentials
     templates: [templates/signer/global-key-job.yaml]
     values: [../../../kind/values-dev.yaml]
     asserts:
@@ -195,4 +227,8 @@ tests:
           path: spec.template.spec.volumes
           content:
             name: reviewer
+          any: true
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: redis}
           any: true
