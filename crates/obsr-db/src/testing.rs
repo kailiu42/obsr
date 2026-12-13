@@ -1,4 +1,5 @@
 //! Isolated real-service fixtures and fault-injection hooks for integration tests.
+//! Register new container images in `.github/test-images.txt` so CI pulls them with retries before tests.
 
 use std::env;
 use std::fmt;
