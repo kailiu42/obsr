@@ -229,7 +229,7 @@ impl<'config> SpecParser<'config> {
             }
             match line.kind {
                 LineKind::EvaluatedConditional => spec.has_if = true,
-                LineKind::Conditional => {}
+                LineKind::Conditional | LineKind::UnexpandedConditional(_) => {}
                 LineKind::Skipped => {
                     if restricted_tag(&line.raw).is_some_and(is_build_dep) {
                         spec.info.config_dependent = true;

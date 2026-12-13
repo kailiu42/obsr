@@ -184,7 +184,7 @@ fn config_macro_blocks_are_atomic_verbatim_and_conditional() {
     assert_eq!(
         lines,
         [
-            LineKind::Conditional,
+            LineKind::UnexpandedConditional("%if 0".into()),
             LineKind::Skipped,
             LineKind::Conditional,
             LineKind::Active(BString::from(b"macros:\n%endif\n%global x y\n\xff\n")),

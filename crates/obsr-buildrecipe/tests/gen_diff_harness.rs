@@ -269,12 +269,12 @@ fn registry_rules() -> Result<()> {
         "status = \"intended\"\nsee = \"fixture\"\nrust_error = \"boom\"",
     ))?;
     rules(&rule(
-        "status = \"tracked\"\nissue = \"OBSR-1\"\nmatcher = \"prjconf_inline_if\"",
+        "status = \"tracked\"\nissue = \"OBSR-1\"\nmatcher = \"rich_empty_version\"",
     ))?;
 
     for (body, error) in [
         (
-            "status = \"tracked\"\nmatcher = \"prjconf_inline_if\"",
+            "status = \"tracked\"\nmatcher = \"rich_empty_version\"",
             "issue",
         ),
         (
@@ -316,7 +316,6 @@ fn registry_rules() -> Result<()> {
                     rust: Some(rust),
                     perl_document: &perl,
                     rust_document: &rust_document,
-                    input: b"%x\n",
                 },
             )
             .is_some()
@@ -341,7 +340,7 @@ rust_error = "boom"
     )?;
     let perl = json!({"x86_64": {"default": {"result": {}}}});
     let rust = json!({"error": "boom"});
-    let differences = gen_diff::classify::differences(&root_rule, Target::Spec, &perl, &rust, b"")?;
+    let differences = gen_diff::classify::differences(&root_rule, Target::Spec, &perl, &rust)?;
     let [difference] = differences.as_slice() else {
         panic!("expected one difference for a spec error: {differences:?}");
     };
@@ -351,7 +350,7 @@ rust_error = "boom"
         Some("spec-error")
     );
     let rust = json!({"error": "boom!"});
-    let differences = gen_diff::classify::differences(&root_rule, Target::Spec, &perl, &rust, b"")?;
+    let differences = gen_diff::classify::differences(&root_rule, Target::Spec, &perl, &rust)?;
     assert!(matches!(
         gen_diff::classify::verdict(&differences),
         gen_diff::classify::Verdict::New(_)
@@ -362,51 +361,33 @@ rust_error = "boom"
 #[test]
 fn named_matchers() -> Result<()> {
     let registry = registry()?;
-    let classify = |kind: &str,
-                    pointer: &str,
-                    perl: &serde_json::Value,
-                    rust: &serde_json::Value,
-                    input: &[u8]| {
-        registry
-            .classify(
-                kind,
-                &Field {
-                    pointer,
-                    perl: perl.pointer(pointer),
-                    rust: rust.pointer(pointer),
-                    perl_document: perl,
-                    rust_document: rust,
-                    input,
-                },
-            )
-            .map(|rule| rule.id.clone())
-    };
+    let classify =
+        |kind: &str, pointer: &str, perl: &serde_json::Value, rust: &serde_json::Value| {
+            registry
+                .classify(
+                    kind,
+                    &Field {
+                        pointer,
+                        perl: perl.pointer(pointer),
+                        rust: rust.pointer(pointer),
+                        perl_document: perl,
+                        rust_document: rust,
+                    },
+                )
+                .map(|rule| rule.id.clone())
+        };
 
     let perl = json!({"noarch": {"deps": [{"tree": {"atom": b"a >= "}, "testcase": b"a >= "}]}});
     let rust = json!({"noarch": {"deps": [{"tree": null, "testcase": b"(a >= )"}]}});
     for pointer in ["/noarch/deps/0/tree", "/noarch/deps/0/testcase"] {
         assert_eq!(
-            classify("rich", pointer, &perl, &rust, b"(a >= )\n").as_deref(),
+            classify("rich", pointer, &perl, &rust).as_deref(),
             Some("generated-rich-empty-version")
         );
     }
     let perl = json!({"noarch": {"deps": [{"tree": {"atom": b"a"}, "testcase": b"a"}]}});
-    assert_eq!(
-        classify("rich", "/noarch/deps/0/tree", &perl, &rust, b"(a)\n"),
-        None
-    );
+    assert_eq!(classify("rich", "/noarch/deps/0/tree", &perl, &rust), None);
 
-    let error = b"line 1: syntax error in expression".as_slice();
-    let perl = json!({"x86_64": {"config": {"parse_error": error, "warnings": [b"unknown keyword in config: a"]}}});
-    let rust = json!({"x86_64": {"config": {"parse_error": error, "warnings": []}}});
-    let pointer = "/x86_64/config/warnings/0";
-    assert_eq!(
-        classify("prjconf", pointer, &perl, &rust, b"a %if\n").as_deref(),
-        Some("prjconf-inline-if-warning")
-    );
-    assert_eq!(classify("prjconf", pointer, &perl, &rust, b"%if a\n"), None);
-    let rust = json!({"x86_64": {"config": {"warnings": []}}});
-    assert_eq!(classify("prjconf", pointer, &perl, &rust, b"a %if\n"), None);
     Ok(())
 }
 

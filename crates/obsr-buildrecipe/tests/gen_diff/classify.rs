@@ -35,7 +35,6 @@ pub(crate) fn differences(
     target: Target,
     perl: &Value,
     rust: &Value,
-    input: &[u8],
 ) -> Result<Vec<Difference>> {
     let mut out = Vec::new();
     oracle_diff::compare_generated(perl, rust, &mut |pointer, left, right| {
@@ -45,7 +44,6 @@ pub(crate) fn differences(
             rust: right,
             perl_document: perl,
             rust_document: rust,
-            input,
         };
         out.push(Difference {
             pointer: pointer.to_owned(),
