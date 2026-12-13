@@ -1,3 +1,12 @@
+{{/* The ConfigMap, Deployment and global key Job must agree on secret files. */}}
+{{- define "obsr.signer.dependencies" -}}
+{{- $dependencies := list "database" -}}
+{{- if .root.Values.redis.url -}}
+  {{- $dependencies = append $dependencies "redis" -}}
+{{- end -}}
+{{- toYaml $dependencies -}}
+{{- end -}}
+
 {{- define "obsr.signer.port" -}}9443{{- end -}}
 
 {{- define "obsr.signer.endpoint" -}}
