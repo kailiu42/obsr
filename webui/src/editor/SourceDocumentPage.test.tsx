@@ -50,6 +50,7 @@ async function openDocument(path = "/projects/Factory/meta") {
   const router = createAppRouter(
     createMemoryHistory({ initialEntries: [path] }),
   );
+  await router.load();
   render(
     <QueryClientProvider client={queryClient}>
       <RouterProvider router={router} />
