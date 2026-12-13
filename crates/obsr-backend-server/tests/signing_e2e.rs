@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use obsr_storage_client::sign::{PublicKeyInfo, proto::SignatureType};
+use obsr_storage_client::sign::{PublicKeyInfo, SignClient, proto::SignatureType};
 use testcontainers_modules::testcontainers::{
     CopyTargetOptions, GenericImage, ImageExt, core::ExecCommand, runners::AsyncRunner as _,
 };
@@ -154,6 +154,84 @@ async fn wrong_kek_keeps_sealed_rpms_unchanged_and_leaves_the_claim_unsettled() 
         );
     }
     signer.stop().await?;
+    fixture.close().await
+}
+
+#[tokio::test]
+async fn deleted_project_key_falls_back_on_every_replica_for_queued_jobs() -> Result<()> {
+    const PARENT: &str = "Test";
+
+    let fixture = Fixture::start().await?;
+    fixture.create_project(PARENT).await?;
+    let kek = [0x41; 32];
+    let (a, b) = try_join!(fixture.signer("a", kek), fixture.signer("b", kek))?;
+    let parent = a.admin.create_key(PARENT, None).await?;
+    let child = a.admin.create_key(PROJECT, None).await?;
+
+    let prepare = async |client: &SignClient| {
+        client
+            .prepare(PROJECT, SignatureType::Binary, None)
+            .await?
+            .digest(REPOMD)
+    };
+    // Warm both private-key caches and retain a digest already bound to the child key on each.
+    for client in [&a.client, &b.client] {
+        let prepared = prepare(client).await?;
+        assert_eq!(prepared.fingerprint(), child.fingerprint);
+        let _ = prepared.sign(client).await?;
+    }
+    let a_in_flight = prepare(&a.client).await?;
+    let b_in_flight = prepare(&b.client).await?;
+    let job = fixture.queue(&RPMS).await?;
+
+    for (replica, client) in [("a", &a.client), ("b", &b.client)] {
+        let rejected = client.delete_key(PROJECT).await.err().with_context(|| {
+            format!("replica {replica} must not let a signing account delete keys")
+        })?;
+        assert_eq!(rejected.code(), Code::PermissionDenied, "replica {replica}");
+    }
+
+    let retired = b
+        .admin
+        .delete_key(PROJECT)
+        .await?
+        .retired
+        .context("DeleteKey must report the retired project key")?;
+    assert_eq!(retired.fingerprint, child.fingerprint);
+
+    for (replica, client, in_flight) in
+        [("a", &a.client, a_in_flight), ("b", &b.client, b_in_flight)]
+    {
+        assert_eq!(in_flight.fingerprint(), child.fingerprint);
+        let rejected =
+            in_flight.sign(client).await.err().with_context(|| {
+                format!("replica {replica} signed with the retired project key")
+            })?;
+        assert_eq!(
+            rejected.code(),
+            Code::FailedPrecondition,
+            "replica {replica} must reject the retired key"
+        );
+        let prepared = prepare(client).await?;
+        assert_eq!(
+            prepared.fingerprint(),
+            parent.fingerprint,
+            "replica {replica} must fall back to the parent project key"
+        );
+        let _ = prepared.sign(client).await?;
+    }
+
+    let repeated = a.admin.delete_key(PROJECT).await?;
+    assert!(repeated.retired.is_none(), "DeleteKey must be idempotent");
+
+    let state = fixture.run_executor(&a.client, job, "succeeded").await?;
+    assert_eq!(
+        state.fingerprint.as_deref(),
+        Some(parent.fingerprint.as_str())
+    );
+    assert_eq!(state.job_state, "finished", "signed job must be importable");
+
+    try_join!(a.stop(), b.stop())?;
     fixture.close().await
 }
 

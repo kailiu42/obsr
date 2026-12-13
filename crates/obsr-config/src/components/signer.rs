@@ -55,8 +55,8 @@ pub struct SignerSettings {
     pub key_cache_ttl: Duration,
     /// Caller authentication and signing permissions.
     pub service_auth: SignerAuthConfig,
-    /// Accounts allowed to call `CreateKey` and `ExtendKey`, separate from signing callers.
-    /// An empty list denies both RPCs. Both lists share the audience and TokenReview settings.
+    /// Accounts allowed to call `CreateKey`, `ExtendKey`, and `DeleteKey`, separate from signing callers.
+    /// An empty list denies all three RPCs. Both lists share the audience and TokenReview settings.
     #[serde(default)]
     pub key_admin_service_accounts: Vec<String>,
 }

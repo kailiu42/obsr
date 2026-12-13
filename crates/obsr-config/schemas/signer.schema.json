@@ -215,7 +215,7 @@
       "properties": {
         "key_admin_service_accounts": {
           "default": [],
-          "description": "Accounts allowed to call `CreateKey` and `ExtendKey`, separate from signing callers.\nAn empty list denies both RPCs. Both lists share the audience and TokenReview settings.",
+          "description": "Accounts allowed to call `CreateKey`, `ExtendKey`, and `DeleteKey`, separate from signing callers.\nAn empty list denies all three RPCs. Both lists share the audience and TokenReview settings.",
           "items": {
             "type": "string"
           },

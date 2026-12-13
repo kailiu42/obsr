@@ -70,6 +70,11 @@ impl PrivateKeys {
         self.cache.invalidate(&key_id).await;
     }
 
+    #[cfg(test)]
+    pub(crate) fn contains(&self, key_id: i64) -> bool {
+        self.cache.contains_key(&key_id)
+    }
+
     pub(crate) async fn run<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&dyn KeyBackend) -> Result<T, CryptoError> + Send + 'static,

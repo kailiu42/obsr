@@ -246,8 +246,8 @@ not overlap:
 
 - `signer.service_auth.allowed_service_accounts` requires at least one
   account and grants `PrepareSignature` and `SignDigest`.
-- `signer.key_admin_service_accounts` grants `CreateKey` and `ExtendKey`.
-  The default `[]` denies both operations.
+- `signer.key_admin_service_accounts` grants `CreateKey`, `ExtendKey`, and `DeleteKey`.
+  The default `[]` denies all three operations.
 
 To replace either list:
 

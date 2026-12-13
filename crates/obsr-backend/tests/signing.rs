@@ -1,3 +1,5 @@
+use std::net::Ipv4Addr;
+
 use obsr_backend::{KeyOwner, SigningError, SigningKeys};
 use obsr_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedSecret};
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
@@ -7,6 +9,7 @@ use obsr_db::storage::{
 use obsr_db::testing::TestDb;
 use obsr_storage_client::sign::PublicKeyInfo;
 use obsr_storage_client::sign::testing::TestSigner;
+use tokio::net::TcpSocket;
 
 fn fixture_key<'a>(
     armored: &'a str,
@@ -28,13 +31,19 @@ fn fixture_key<'a>(
 async fn public_lookup_is_independent_of_signer_availability() {
     let test = TestDb::start().await;
     let signer = TestSigner::new().await.expect("test signer");
-    let dir = tempfile::tempdir().expect("empty token directory");
-    let keys = SigningKeys::new(
-        test.db().clone(),
-        "http://127.0.0.1:1",
-        dir.path().join("absent"),
-    )
-    .expect("configure offline signer");
+    let dir = tempfile::tempdir().expect("token directory");
+    let token_path = dir.path().join("token");
+    tokio::fs::write(&token_path, "test-token")
+        .await
+        .expect("write projected token");
+    // Reserve the port without listening so the RPC fails at the endpoint, not at token lookup.
+    let closed = TcpSocket::new_v4().expect("create TCP socket");
+    closed
+        .bind((Ipv4Addr::LOCALHOST, 0).into())
+        .expect("reserve offline signer port");
+    let address = closed.local_addr().expect("offline signer address");
+    let keys = SigningKeys::new(test.db().clone(), &format!("http://{address}"), token_path)
+        .expect("configure offline signer");
     let project = "A:B:C".parse().expect("project");
     assert!(matches!(
         keys.public_key(&project).await,
@@ -77,7 +86,15 @@ async fn public_lookup_is_independent_of_signer_availability() {
         Err(SigningError::NotConfigured)
     ));
     assert!(matches!(
+        read_only.delete_key(&project).await,
+        Err(SigningError::NotConfigured)
+    ));
+    assert!(matches!(
         keys.create_key(&project, None).await,
+        Err(SigningError::Unavailable)
+    ));
+    assert!(matches!(
+        keys.delete_key(&project).await,
         Err(SigningError::Unavailable)
     ));
 }

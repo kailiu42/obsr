@@ -20,9 +20,10 @@ use tonic::{Request, Response, Status};
 use super::SignClient;
 use super::proto::sign_service_server::{SignService, SignServiceServer};
 use super::proto::{
-    CreateKeyRequest, CreateKeyResponse, ExtendKeyRequest, ExtendKeyResponse,
-    HashAlgorithm as WireHash, PrepareSignatureRequest, PrepareSignatureResponse,
-    PublicKeyAlgorithm, SignDigestRequest, SignDigestResponse, SignatureType,
+    CreateKeyRequest, CreateKeyResponse, DeleteKeyRequest, DeleteKeyResponse, ExtendKeyRequest,
+    ExtendKeyResponse, HashAlgorithm as WireHash, PrepareSignatureRequest,
+    PrepareSignatureResponse, PublicKeyAlgorithm, SignDigestRequest, SignDigestResponse,
+    SignatureType,
 };
 
 const TEST_KEY_ID: i64 = 1;
@@ -313,6 +314,14 @@ impl SignService for TestService {
         &self,
         request: Request<ExtendKeyRequest>,
     ) -> Result<Response<ExtendKeyResponse>, Status> {
+        self.check(&request)?;
+        Err(Status::unimplemented("test signer has a fixed fixture key"))
+    }
+
+    async fn delete_key(
+        &self,
+        request: Request<DeleteKeyRequest>,
+    ) -> Result<Response<DeleteKeyResponse>, Status> {
         self.check(&request)?;
         Err(Status::unimplemented("test signer has a fixed fixture key"))
     }
