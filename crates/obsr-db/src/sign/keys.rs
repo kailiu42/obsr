@@ -191,6 +191,11 @@ pub trait SigningKeyRepository: Sync {
     ) -> impl Future<Output = Result<Option<PublicSigningKey>, SigningKeyError>> + Send;
 
     /// Retires the previous public key, removes its envelope, and installs the new key pair.
+    ///
+    /// Use READ COMMITTED. Rotations and retirements serialize on the live project
+    /// row (`FOR NO KEY UPDATE`), or on the global advisory lock for global writes.
+    /// Stronger isolation can require retrying the transaction after a serialization
+    /// failure (SQLSTATE 40001) or an active-key conflict.
     fn create_or_replace(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -198,6 +203,33 @@ pub trait SigningKeyRepository: Sync {
         key: &NewSigningKey<'_>,
         secret: &WrappedSecret,
     ) -> impl Future<Output = Result<PublicSigningKey, SigningKeyError>> + Send;
+
+    /// Retires a live project's own key and deletes its envelope in this transaction.
+    ///
+    /// Returns the retired public row, or `None` if the project has no active key.
+    /// Missing or archived projects yield [`SigningKeyError::ProjectNotFound`].
+    ///
+    /// Use READ COMMITTED. The project row lock shared with [`Self::create_or_replace`]
+    /// orders the writes: a later rotation installs a new key; a later retirement
+    /// retires the new key. `signing_keys_active_scope_key` enforces uniqueness.
+    /// At stronger isolation, a concurrent rotation can cause a serialization
+    /// failure ([`SigningKeyError::Database`], SQLSTATE 40001); retry the transaction.
+    ///
+    /// After commit, [`Self::resolve`] falls back to the nearest live ancestor's
+    /// key, then the global key, then `None`. [`Self::public_key`] retains the row
+    /// with `retired_at` set, [`Self::load_secret`] returns `None`, and
+    /// [`Self::extend`] returns [`SigningKeyError::ActiveKeyNotFound`].
+    ///
+    /// Invalidate the returned ID in local caches after commit. Signers must
+    /// recheck `retired_at` by ID before every signature, even on cache hits.
+    /// Retirement leaves `sign_tasks` untouched: signing with the retired ID fails
+    /// with `FAILED_PRECONDITION`. Reclaimed tasks resolve again and fail
+    /// permanently if no key is available.
+    fn retire_project_key(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        project_id: i64,
+    ) -> impl Future<Output = Result<Option<PublicSigningKey>, SigningKeyError>> + Send;
 
     /// Updates the public armor and expiration of a still-active key without changing its secret.
     fn extend(
@@ -300,31 +332,18 @@ impl SigningKeyRepository for PgSigningKeys {
         key: &NewSigningKey<'_>,
         secret: &WrappedSecret,
     ) -> Result<PublicSigningKey, SigningKeyError> {
-        // Serialize rotations even when the scope doesn't have a key yet.
-        if let Some(project_id) = project_id {
-            sqlx::query_scalar!(
-                "SELECT id FROM projects WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE",
-                project_id,
-            )
-            .fetch_optional(&mut **tx)
-            .await?
-            .ok_or(SigningKeyError::ProjectNotFound)?;
-        } else {
-            lock_global_key(tx).await?;
-        }
-
-        sqlx::query!(
-            "WITH retired AS (
-                 UPDATE signing_keys SET retired_at = clock_timestamp()
-                 WHERE (project_id = $1 OR (project_id IS NULL AND $1 IS NULL)) AND retired_at IS NULL
-                 RETURNING id
-             )
-             DELETE FROM signing_key_secrets USING retired WHERE key_id = retired.id",
-            project_id,
-        )
-        .execute(&mut **tx)
-        .await?;
+        lock_scope(tx, project_id).await?;
+        retire_active(tx, project_id).await?;
         insert_key(tx, project_id, key, secret).await
+    }
+
+    async fn retire_project_key(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        project_id: i64,
+    ) -> Result<Option<PublicSigningKey>, SigningKeyError> {
+        lock_scope(tx, Some(project_id)).await?;
+        retire_active(tx, Some(project_id)).await
     }
 
     async fn extend(
@@ -362,6 +381,47 @@ impl SigningKeyRepository for PgSigningKeys {
         .fetch_optional(conn)
         .await?)
     }
+}
+
+// Serialize writes even when the scope doesn't have a key yet.
+async fn lock_scope(
+    tx: &mut PgTransaction<'_>,
+    project_id: Option<i64>,
+) -> Result<(), SigningKeyError> {
+    if let Some(project_id) = project_id {
+        sqlx::query_scalar!(
+            "SELECT id FROM projects WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE",
+            project_id,
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(SigningKeyError::ProjectNotFound)?;
+    } else {
+        lock_global_key(tx).await?;
+    }
+    Ok(())
+}
+
+async fn retire_active(
+    tx: &mut PgTransaction<'_>,
+    project_id: Option<i64>,
+) -> Result<Option<PublicSigningKey>, SigningKeyError> {
+    let retired = sqlx::query_as!(
+        PublicSigningKey,
+        "UPDATE signing_keys SET retired_at = clock_timestamp()
+         WHERE (project_id = $1 OR (project_id IS NULL AND $1 IS NULL)) AND retired_at IS NULL
+         RETURNING id, project_id, fingerprint, algorithm, key_size, user_id, public_key,
+                   ssl_certificate, created_at, expires_at, retired_at",
+        project_id,
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(key) = &retired {
+        sqlx::query!("DELETE FROM signing_key_secrets WHERE key_id = $1", key.id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(retired)
 }
 
 async fn lock_global_key(tx: &mut PgTransaction<'_>) -> Result<(), SigningKeyError> {
