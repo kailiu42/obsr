@@ -110,15 +110,6 @@ see = "rich-operand-missing-version"
 reason = "Rust rejects a relational operand without a version."
 matcher = "rich_empty_version"
 
-[[generated]]
-id = "prjconf-inline-if-warning"
-kind = "prjconf"
-field = "/*/config/warnings/*"
-status = "tracked"
-issue = "OBSR-82"
-reason = "After a syntax error from a %if that does not start a line, obs-build still warns about the line's keyword; Rust drops the line."
-matcher = "prjconf_inline_if"
-
 [[difference]]
 id = "apk-expansion-depth"
 kind = "recipe"

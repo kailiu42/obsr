@@ -222,8 +222,7 @@ impl Checker<'_> {
         if let Some(injection) = self.injection {
             inject::apply(injection, target, &generated.input, &mut rust);
         }
-        let differences =
-            classify::differences(self.registry, target, &perl, &rust, &generated.input)?;
+        let differences = classify::differences(self.registry, target, &perl, &rust)?;
         Ok(Checked::Compared {
             perl,
             rust,

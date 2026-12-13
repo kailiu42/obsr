@@ -51,13 +51,18 @@ pub struct Line {
 
 /// The information a recipe or config parser receives from the preprocessor.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LineKind {
     /// The expanded line, or one protected `macros:\n` blob in config mode.
     Active(BString),
     /// The line was in a disabled conditional branch.
     Skipped,
-    /// A conditional control, an unevaluated `elif`, or any config conditional.
+    /// A conditional control with no directive text for the reader.
     Conditional,
+    /// A config condition whose final physical line is still read as a raw directive.
+    /// `Build/Rpm.pm:918-945` skips saving the expansion, so `Build.pm:445-552`
+    /// reads the unexpanded source bytes instead.
+    UnexpandedConditional(BString),
     /// A spec condition whose argument was evaluated, regardless of its result.
     EvaluatedConditional,
 }
@@ -910,7 +915,17 @@ impl<'input> Preprocessor<'input> {
                             && self.open_conditional(keyword, args, &line.source)
                     })
             }) {
-                return Some(line.finish(self.evaluated_conditional()));
+                let kind = if self.mode == Mode::Config && !line.generated {
+                    let raw = line
+                        .bytes
+                        .rsplit(|&b| b == b'\n')
+                        .next()
+                        .unwrap_or_default();
+                    LineKind::UnexpandedConditional(BString::from(raw))
+                } else {
+                    self.evaluated_conditional()
+                };
+                return Some(line.finish(kind));
             }
             if self.mode == Mode::Config {
                 self.record_location(&expanded);
@@ -1139,6 +1154,29 @@ fn trim(input: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_keeps_source_conditions_but_not_generated_ones() {
+        let input = b"  Prefer: a %if 1\n%if 0\nx\n%endif\n";
+        let kinds: Vec<_> = Preprocessor::new(input, MacroTable::new(), Mode::Config)
+            .map(|line| line.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                LineKind::UnexpandedConditional("  Prefer: a %if 1".into()),
+                LineKind::UnexpandedConditional("%if 0".into()),
+                LineKind::Skipped,
+                LineKind::Conditional,
+            ]
+        );
+
+        let input = b"%define two Prefer: one\\\nPrefer: two %if 0\n%two\nPrefer: three\n";
+        let mut lines = Preprocessor::new(input, MacroTable::new(), Mode::Config);
+        let generated = lines.find(|line| line.raw == b"Prefer: two %if 0");
+        assert_eq!(generated.map(|line| line.kind), Some(LineKind::Conditional));
+        assert_eq!(lines.next().map(|line| line.kind), Some(LineKind::Skipped));
+    }
 
     #[test]
     fn spec_reports_only_conditions_that_were_evaluated() {

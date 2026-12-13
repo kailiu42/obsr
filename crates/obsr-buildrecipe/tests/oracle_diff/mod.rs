@@ -97,17 +97,12 @@ pub(crate) struct Field<'doc> {
     pub(crate) rust: Option<&'doc Value>,
     pub(crate) perl_document: &'doc Value,
     pub(crate) rust_document: &'doc Value,
-    /// The main input of the case.
-    pub(crate) input: &'doc [u8],
 }
 
 type Matcher = fn(&Field<'_>) -> bool;
 
 /// Named matchers for differences that an exact Rust error cannot describe.
-const MATCHERS: &[(&str, Matcher)] = &[
-    ("rich_empty_version", rich_empty_version),
-    ("prjconf_inline_if", prjconf_inline_if),
-];
+const MATCHERS: &[(&str, Matcher)] = &[("rich_empty_version", rich_empty_version)];
 
 impl Registry {
     pub(crate) fn load(path: &Path) -> Result<Self> {
@@ -289,50 +284,6 @@ fn rich_empty_version(field: &Field<'_>) -> bool {
             .is_some_and(|args| args.iter().any(empty_version))
     }
     rust.get("tree").is_some_and(Value::is_null) && perl.get("tree").is_some_and(empty_version)
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
-}
-
-/// After `syntax error in expression` for a `%if` that does not start a line,
-/// obs-build still parses the rest of the line as a directive and warns about
-/// an unknown keyword; Rust drops the line.
-///
-/// Matches a warning when both sides report that error and the input has
-/// such a line.
-fn prjconf_inline_if(field: &Field<'_>) -> bool {
-    let Some(arch) = field.pointer.split('/').nth(1) else {
-        return false;
-    };
-    let error = format!("/{arch}/config/parse_error");
-    let syntax = |document: &Value| {
-        document
-            .pointer(&error)
-            .and_then(Value::as_array)
-            .is_some_and(|bytes| {
-                let bytes: Vec<u8> = bytes
-                    .iter()
-                    .filter_map(|byte| byte.as_u64().and_then(|byte| u8::try_from(byte).ok()))
-                    .collect();
-                bytes.ends_with(b": syntax error in expression")
-            })
-    };
-    let inline_if = field.input.split(|&b| b == b'\n').any(|line| {
-        let start = line
-            .iter()
-            .position(|b| !b.is_ascii_whitespace())
-            .unwrap_or(line.len());
-        line.get(start..)
-            .and_then(|rest| rest.get(1..))
-            .is_some_and(|rest| contains(rest, b"%if"))
-    });
-    field.perl.is_some()
-        && syntax(field.perl_document)
-        && field.perl_document.pointer(&error) == field.rust_document.pointer(&error)
-        && inline_if
 }
 
 /// Calls `emit` for each differing field of two canonical documents.

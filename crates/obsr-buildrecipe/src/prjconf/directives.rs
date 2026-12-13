@@ -52,8 +52,11 @@ fn read_directives(result: &mut BuildConfig, config: &[u8]) {
     let mut lines = Preprocessor::new(config, macros, Mode::Config);
     let mut seen_directive = false;
     for line in lines.by_ref() {
-        if let LineKind::Active(expanded) = line.kind {
-            read_directive(result, expanded.as_ref(), &mut seen_directive);
+        match line.kind {
+            LineKind::Active(bytes) | LineKind::UnexpandedConditional(bytes) => {
+                read_directive(result, bytes.as_ref(), &mut seen_directive);
+            }
+            LineKind::Skipped | LineKind::Conditional | LineKind::EvaluatedConditional => {}
         }
     }
     if result.parse_error.is_none() {
