@@ -1,12 +1,14 @@
 // The halves spend separate budgets. Erasing a fault from the other half
 // only frees capacity. EnvImport may arrive in either order, or never.
-module publish_sign_tlc {
+module sign_component {
   import publish_core.* from "./publish"
   import publish_bounds.TLC from "./publish"
+  const MAX_DEFERS: int
   var s: SignState
   var f: Faults
   action init = all { s' = signInit, f' = clean }
   action move(e: Event): bool = all {
+    e.kind != "Defer" or f.defers < MAX_DEFERS,
     allowed(f, e.kind, TLC), canSign(s, rpc(e), TLC),
     s' = signNext(s, rpc(e), TLC), f' = spend(f, e.kind),
   }
@@ -15,13 +17,29 @@ module publish_sign_tlc {
     all { s' = s, f' = f },
   }
   invariant safety = safeSign(s)
-  observation allEdgesCovered = signEdges(s).size() == 6
+  observation deferredSigned = ids.exists(j => {
+    val row = s.jobs.get(j)
+    row.deferrals > 0 and row.task == "succeeded"
+  })
+  observation deferredExhausted = ids.exists(j => {
+    val row = s.jobs.get(j)
+    row.deferrals > 0 and row.exhausted
+  })
   // Permanent errors and disturbances (including Defer) are not fair actions.
   pure val progress = signEvents.filter(e => not(crashes.contains(e.kind)) and
     not(disruptions.contains(e.kind)) and
       not(Set("BackendUp", "Renew", "CompleteFail").contains(e.kind)))
   temporal fair = progress.forall(e => weakFair(move(e), (s, f)))
   temporal liveness = (fair and eventually(always(signerOk(s)))) implies eventually(always(terminal(s)))
+}
+
+module publish_sign_tlc {
+  import publish_bounds.TLC from "./publish"
+  import sign_component(MAX_DEFERS = TLC.budget).*
+}
+
+module publish_sign_live {
+  import sign_component(MAX_DEFERS = 1).*
 }
 
 module publish_projection {

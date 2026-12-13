@@ -12,7 +12,7 @@ die() {
 }
 
 usage() {
-  die 'Usage: quint-ci.sh models --json | typecheck | test | sim | sim-deep | mutants | transitions [--check | MODEL] | tlc MODEL {safety|liveness} [--full (publish only)]'
+  die 'Usage: quint-ci.sh models --json | tlc-cells --json | typecheck | test | sim | sim-deep | mutants | transitions [--check | MODEL] | tlc MODEL {safety|liveness} [--full | --pass LABEL]'
 }
 
 shopt -s nullglob
@@ -24,21 +24,6 @@ for dir in */; do
   models+=("$model")
 done
 
-command=${1:-}
-(( $# > 0 )) || usage
-shift
-if [[ "$command" == models ]]; then
-  [[ $# == 1 && $1 == --json ]] || usage
-  jq -cn '$ARGS.positional' --args "${models[@]}"
-  exit
-fi
-
-(( ${#models[@]} > 0 )) || die 'No Quint models found'
-[[ -x "$quint" ]] || die 'Install the pinned Quint CLI first: (cd spec && npm ci --ignore-scripts)'
-# shellcheck source=/dev/null
-source ../.github/verify-tools.env
-export QUINT_HOME=${QUINT_HOME:-$HOME/.quint}
-
 require_model() {
   local model
   for model in "${models[@]}"; do
@@ -46,6 +31,58 @@ require_model() {
   done
   die "Unknown Quint model: $1"
 }
+
+# Each TLC route names a file stem, a main module, and an optional log suffix.
+declare -Ar tlc_routes=(
+  [dispatch/safety]=induction:dispatch_induction
+  [dispatch/liveness]=progress:dispatch_progress
+  [publish/safety]='components:publish_sign_tlc:sign induction:publish_induction:pub'
+  [publish/liveness]='progress:publish_progress:pub components:publish_sign_live:sign'
+  [publish/full]=publish:publish_tlc:full
+)
+
+read_tlc_targets() {
+  local model=$1 route=$2
+  read -r -a "$3" <<< "${tlc_routes[$model/$route]:-$model:${model}_tlc}"
+}
+
+list_tlc_cells() {
+  local model property target label
+  local -a cells
+  {
+    for model in "${models[@]}"; do
+      for property in safety liveness; do
+        read_tlc_targets "$model" "$property" cells
+        for target in "${cells[@]}"; do
+          IFS=: read -r _ _ label <<< "$target"
+          printf '%s\t%s\t%s\n' "$model" "$property" "$label"
+        done
+      done
+    done
+  } | jq -Rnc '[inputs | split("\t") | {model: .[0], property: .[1], pass: .[2]}]'
+}
+
+command=${1:-}
+(( $# > 0 )) || usage
+shift
+case "$command" in
+  models)
+    [[ $# == 1 && $1 == --json ]] || usage
+    jq -cn '$ARGS.positional' --args "${models[@]}"
+    exit
+    ;;
+  tlc-cells)
+    [[ $# == 1 && $1 == --json ]] || usage
+    list_tlc_cells
+    exit
+    ;;
+esac
+
+(( ${#models[@]} > 0 )) || die 'No Quint models found'
+[[ -x "$quint" ]] || die 'Install the pinned Quint CLI first: (cd spec && npm ci --ignore-scripts)'
+# shellcheck source=/dev/null
+source ../.github/verify-tools.env
+export QUINT_HOME=${QUINT_HOME:-$HOME/.quint}
 
 require_evaluator() {
   [[ -x "$QUINT_HOME/rust-evaluator-v$QUINT_EVALUATOR_VERSION/quint_evaluator" ]] \
@@ -55,18 +92,10 @@ require_evaluator() {
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-# Each route names a file stem and a main module; TLC routes may also name a
-# log suffix. M1 safety checks concrete writes against its liveness relation.
+# M1 safety checks concrete writes against its liveness relation.
 declare -Ar projection_routes=(
   [dispatch]=induction:dispatch_induction
   [publish]=components:publish_projection
-)
-declare -Ar tlc_routes=(
-  [dispatch/safety]=induction:dispatch_induction
-  [dispatch/liveness]=progress:dispatch_progress
-  [publish/safety]='components:publish_sign_tlc:sign induction:publish_induction:pub'
-  [publish/liveness]='progress:publish_progress:pub components:publish_sign_tlc:sign'
-  [publish/full]=publish:publish_tlc:full
 )
 
 simulate() {
@@ -151,13 +180,15 @@ tlc_pass() {
       --verbosity 3 "${properties[@]}"
   } 2>&1 | tee -a "${logs[@]}" || status=$?
   # Require native completion of the property pass, not just a zero exit.
-  # Later searches may intentionally violate negated observations.
+  # Later searches may intentionally violate negated observations, but each
+  # observation must be witnessed.
   if (( status == 0 )) && ! awk '
-    /^Model checking completed\. No error has been found\./ { proved = 1 }
-    /^[[:space:]]*\[ok\] No violation found/ { concluded = 1; exit }
-    END { exit !(proved && concluded) }
+    /^Model checking completed\. No error has been found\./ && !concluded { proved = 1 }
+    /^[[:space:]]*\[ok\] No violation found/ { concluded = 1 }
+    /was not observed/ { missed = 1 }
+    END { exit !(proved && concluded && !missed) }
   ' "$log"; then
-    printf '%s\n' "$main: TLC did not report a completed property check" >&2
+    printf '%s\n' "$main: TLC did not report a completed property check with all observations witnessed" >&2
     status=1
   fi
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
@@ -177,16 +208,26 @@ tlc_pass() {
 }
 
 check_tlc() {
-  local model=$1 property=$2 route="$1/$2"
+  local model=$1 property=$2 route=$2
   local dist="$QUINT_HOME/apalache-dist-$APALACHE_VERSION/apalache"
   local java_settings target file main label aggregate=
   local -a targets
   [[ "$property" == safety || "$property" == liveness ]] || usage
-  if [[ $# == 3 ]]; then
-    [[ "$model" == publish && $3 == --full ]] || usage
-    route="$model/full"
+  case $# in
+    2) ;;
+    3) [[ "$model" == publish && $3 == --full ]] || usage; route=full ;;
+    4) [[ $3 == --pass && -n "$4" ]] || usage ;;
+    *) usage ;;
+  esac
+  read_tlc_targets "$model" "$route" targets
+  if (( $# == 4 )); then
+    local selected=
+    for target in "${targets[@]}"; do
+      [[ "$target" == *:*:"$4" ]] && selected=$target
+    done
+    [[ -n "$selected" ]] || die "Unknown TLC pass for $model/$property: $4"
+    targets=("$selected")
   fi
-  read -r -a targets <<< "${tlc_routes[$route]:-$model:${model}_tlc}"
 
   [[ -x "$dist/bin/apalache-mc" && -f "$dist/lib/apalache.jar" ]] \
     || die "Install the pinned Apalache v$APALACHE_VERSION in $QUINT_HOME (see spec/README.md)"
@@ -196,14 +237,13 @@ check_tlc() {
     || die "TLC requires Java $JAVA_VERSION on PATH"
 
   mkdir -p -- "out/$model"
-  # Retain the existing nightly artifact path as well as each pass's log.
+  # Local multi-pass runs also retain the combined log.
   if (( ${#targets[@]} > 1 )); then
     aggregate="out/$model/tlc-$property.log"
     : > "$aggregate"
   fi
   for target in "${targets[@]}"; do
     IFS=: read -r file main label <<< "$target"
-    # Don't start the expensive signing liveness pass after a failed progress proof.
     tlc_pass "$model" "$property" "$model/$file.qnt" "$main" "$label" "$aggregate" || return
   done
 }
@@ -249,7 +289,7 @@ case "$command" in
     fi
     ;;
   tlc)
-    [[ $# == 2 || $# == 3 ]] || usage
+    (( $# >= 2 )) || usage
     require_model "$1"
     check_tlc "$@"
     ;;

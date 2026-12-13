@@ -424,14 +424,14 @@ counterexample tests exercise these implementation requirements:
 
 ### Bounds and composition
 
-| Setting | TLC | Fixed-seed simulation |
-| --- | --- | --- |
-| Repository pairs | 1 | 1 |
-| Jobs and RPMs | 2 jobs, 1 RPM each | 2 jobs, with a second RPM in job 1 |
-| Executors, signers, publishers | 2 of each | 2 of each |
-| `SIGN_ATTEMPTS`, `LEASE_TICKS`, `GRACE_TICKS` | 2, 2, 1 | 2, 2, 1 |
-| Total disturbances | 3 | 5 |
-| `Defer` events | Repeatable within disturbance budget | Repeatable within disturbance budget |
+| Setting | TLC safety | TLC liveness (components) | Simulation |
+| --- | --- | --- | --- |
+| Repository pairs | 1 | 1 | 1 |
+| Jobs and RPMs | 2 jobs, 1 RPM each | 2 jobs, 1 RPM each | 2 jobs, with a second RPM in job 1 |
+| Executors, signers, publishers | 2 of each | 2 of each | 2 of each |
+| `SIGN_ATTEMPTS`, `LEASE_TICKS`, `GRACE_TICKS` | 2, 2, 1 | 2, 2, 1 | 2, 2, 1 |
+| Total disturbances | 3 | 3 | 5 |
+| `Defer` events | Repeatable within budget | At most 1 per trace | Repeatable within budget |
 
 Allow at most two crashes and one each of advisory lock loss, duplicate
 delivery, key backend error, signer outage, publish failure, cancellation
@@ -467,8 +467,18 @@ stutters where no countdown advances. The full model also gates
 uses only a suffix on which this gate stays open for P-L2 and P-L4; P-L1
 depends on flip and recovery, not on a signer.
 
-`publish_sign_tlc` exhausts signing safety and P-L3. A successful import
-is possible only once per job (`finished → done`); a failure archive
+`publish_sign_tlc` exhausts signing safety. `publish_sign_live` checks
+P-L3 with at most one `Defer` across both jobs. `Defer` is not fair and
+spends a disturbance. For a live, uncancelled job it returns the task to
+pending with the same `attempt - deferrals` as before `Claim`. Repeating
+this cycle shifts both counters together; retry guards use their difference
+and fencing compares attempts for equality. Revisit this bound if guards
+start reading absolute counts. P-L3 does not exhaust repeated deferrals:
+safety explores them, `pS9WitnessTest` exercises three, and `sim-deep`
+samples them under the larger budget.
+
+A successful import is possible only once per job (`finished → done`);
+a failure archive
 does not add inputs. Consequently the publisher can always take the
 corresponding `EnvImport`. The components each count just their own
 faults: deleting the other component's faults can only enable more
@@ -562,17 +572,27 @@ above. The runner's `sim` uses 5,000 samples with seed `0x5eed57` and also
 runs `publish_projection` from `publish/components.qnt` with `traceInit`
 and `traceStep`. The nightly jobs discover `publish` automatically.
 
-Each nightly `quint-tlc` job allows 60 minutes, including up to 50 minutes
-for TLC across all passes. The remaining time covers setup and log upload.
+Each entry in `spec/scripts/quint-ci.sh tlc-cells --json` runs as a separate
+nightly `quint-tlc` job: one per dispatch property and one per publish
+property and component. The default is 60 minutes per job, including 50
+for TLC. For publish jobs over 40 minutes, round 1.5 times the measured
+job duration up to 15-minute increments and reserve 10 minutes for setup
+and log upload. Record overrides in `verify-nightly.yml` (180 minutes
+maximum); runs over 120 minutes require model reduction instead.
 A TLC timeout is inconclusive: it provides neither a proof nor a
 counterexample.
 
-These commands route TLC to `publish_sign_tlc` in `components.qnt` and
-the publication checks in `induction.qnt` and `progress.qnt`:
+Without `--pass`, TLC runs both components in route order. Select `sign`
+for `publish_sign_tlc` or `publish_sign_live`, and `pub` for publication
+induction or progress. Signing safety requires witnesses for success and
+exhaustion after deferral (`deferredSigned`, `deferredExhausted`), not
+all six edges in one trace. `pS8WitnessTest` covers those edges across
+traces. An unobserved target fails the check.
 
 ```sh
 spec/scripts/quint-ci.sh tlc publish safety
 spec/scripts/quint-ci.sh tlc publish liveness
+spec/scripts/quint-ci.sh tlc publish liveness --pass sign
 spec/scripts/quint-ci.sh sim-deep
 ```
 
