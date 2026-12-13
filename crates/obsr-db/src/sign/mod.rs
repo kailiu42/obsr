@@ -8,5 +8,6 @@ pub use keys::{
     SigningKeyRepository, WrappedSecret,
 };
 pub use tasks::{
-    PgSignTaskQueue, SignCompletion, SignOutcome, SignTask, SignTaskError, SignTaskState,
+    PgSignTaskQueue, SignBacklog, SignCompletion, SignDeferral, SignDeferred, SignOutcome,
+    SignTask, SignTaskError, SignTaskState,
 };
