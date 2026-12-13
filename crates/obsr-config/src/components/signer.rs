@@ -7,8 +7,9 @@ use serde::{Deserialize, Deserializer};
 use crate::{
     Component, ComponentConfig, PrivateFileSecret, Validate, ValidationIssues,
     sections::{
-        DatabaseConfig, Duration, LogConfig, ProbesConfig, SIGNER_AUDIENCE, STORAGE_AUDIENCE,
-        TokenReviewConfig, default_cache_ttl, validate_service_accounts, validate_service_auth,
+        DatabaseConfig, Duration, LogConfig, ProbesConfig, RedisConfig, SIGNER_AUDIENCE,
+        STORAGE_AUDIENCE, TokenReviewConfig, default_cache_ttl, validate_service_accounts,
+        validate_service_auth,
     },
 };
 
@@ -25,6 +26,9 @@ pub struct SignerConfig {
     pub probes: ProbesConfig,
     /// PostgreSQL settings.
     pub database: DatabaseConfig,
+    /// Redis settings for daemon status reporting only. If omitted, this role
+    /// does not appear in workerstatus's `<partition>` output.
+    pub redis: Option<RedisConfig>,
     /// RPC and key handling settings.
     pub signer: SignerSettings,
 }
@@ -36,6 +40,9 @@ impl ComponentConfig for SignerConfig {
 impl Validate for SignerConfig {
     fn validate(&self, issues: &mut ValidationIssues) {
         self.database.validate(issues);
+        if let Some(redis) = &self.redis {
+            redis.validate(issues);
+        }
         self.signer.validate(issues);
     }
 }

@@ -222,6 +222,34 @@ impl Redis {
         .await
     }
 
+    /// Remove one instance on graceful shutdown, retaining its role and last sighting.
+    ///
+    /// Stop and await the heartbeat task first: a late write can revive the instance.
+    /// After a crash, the heartbeat TTL takes care of expiry. An absent instance
+    /// is already offline, so repeated removal succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid identities locally. Handle Valkey errors and timeouts with
+    /// [`best_effort`] and [`RedisOp::RemoveDaemonHeartbeat`].
+    pub async fn remove_daemon_heartbeat(&self, hb: &DaemonHeartbeat) -> RedisResult<()> {
+        hb.validate_identity()?;
+        let member = hb.member();
+        let keys = &self.0.keys;
+        let mut pipe = client::pipe();
+        pipe.atomic()
+            .cmd("ZREM")
+            .arg(keys.daemon_live())
+            .arg(&member)
+            .ignore()
+            .cmd("HDEL")
+            .arg(keys.daemon_docs())
+            .arg(&member)
+            .ignore();
+        let mut connection = self.0.connection.clone();
+        self.bounded(pipe.query_async(&mut connection)).await
+    }
+
     /// Read a consistent snapshot in one round trip, ordered by role and arch.
     ///
     /// A registered role without live instances is dead. Stale registrations
@@ -578,6 +606,8 @@ pub enum RedisOp {
     SetHeartbeat,
     /// Refresh a daemon instance.
     SetDaemonHeartbeat,
+    /// Remove a daemon instance on graceful shutdown.
+    RemoveDaemonHeartbeat,
     /// Read registered daemons and live instances.
     DaemonSnapshot,
     /// Read a route.
@@ -612,6 +642,7 @@ impl RedisOp {
             Self::Heartbeat => "heartbeat",
             Self::SetHeartbeat => "set_heartbeat",
             Self::SetDaemonHeartbeat => "set_daemon_heartbeat",
+            Self::RemoveDaemonHeartbeat => "remove_daemon_heartbeat",
             Self::DaemonSnapshot => "daemon_snapshot",
             Self::Route => "route",
             Self::SetRoute => "set_route",
@@ -667,4 +698,17 @@ fn parse_log_chunk((id, (field, data)): WireChunk) -> RedisResult<LogChunk> {
         .and_then(|offset| offset.parse().ok())
         .ok_or((ErrorKind::UnexpectedReturnType, "invalid log stream entry"))?;
     Ok(LogChunk { offset, data })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RedisOp;
+
+    #[test]
+    fn daemon_removal_has_a_stable_metric_label() {
+        assert_eq!(
+            RedisOp::RemoveDaemonHeartbeat.label(),
+            "remove_daemon_heartbeat"
+        );
+    }
 }

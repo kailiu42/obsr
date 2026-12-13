@@ -6,7 +6,7 @@ use url::Url;
 
 use crate::{
     Component, ComponentConfig, Validate, ValidationIssues,
-    sections::{DatabaseConfig, LogConfig, ProbesConfig, validate_http_endpoint},
+    sections::{DatabaseConfig, LogConfig, ProbesConfig, RedisConfig, validate_http_endpoint},
 };
 
 /// Configuration for a publisher service.
@@ -22,6 +22,9 @@ pub struct PublisherConfig {
     pub probes: ProbesConfig,
     /// PostgreSQL settings.
     pub database: DatabaseConfig,
+    /// Redis settings for daemon status reporting only. If omitted, this role
+    /// does not appear in workerstatus's `<partition>` output.
+    pub redis: Option<RedisConfig>,
     /// Repository publication settings.
     pub publisher: PublisherSettings,
 }
@@ -33,6 +36,9 @@ impl ComponentConfig for PublisherConfig {
 impl Validate for PublisherConfig {
     fn validate(&self, issues: &mut ValidationIssues) {
         self.database.validate(issues);
+        if let Some(redis) = &self.redis {
+            redis.validate(issues);
+        }
         validate_http_endpoint(
             &self.publisher.signer_endpoint,
             "publisher.signer_endpoint",

@@ -137,11 +137,8 @@ fn samples_load_with_mounted_secret_files() {
                 "database.password_file",
                 &document["database"]["password_file"],
             )),
-            matches!(
-                component,
-                Component::Api | Component::Dispatcher | Component::Scheduler
-            )
-            .then(|| ("redis.password_file", &document["redis"]["password_file"])),
+            (component != Component::Admin)
+                .then(|| ("redis.password_file", &document["redis"]["password_file"])),
             (component == Component::Dispatcher).then(|| {
                 (
                     "dispatcher.capability.signing_key_file",

@@ -65,6 +65,27 @@ fn daemon_heartbeat(kind: DaemonKind, instance: &str) -> DaemonHeartbeat {
     }
 }
 
+async fn daemon_key_count(test: &TestRedis) -> RedisResult<usize> {
+    let mut conn = wire(test).await?;
+    let prefix = test.key_prefix();
+    redis::cmd("EXISTS")
+        .arg(format!("{prefix}daemon:live"))
+        .arg(format!("{prefix}daemon:hb"))
+        .arg(format!("{prefix}daemon:registry"))
+        .query_async(&mut conn)
+        .await
+}
+
+async fn unresponsive_daemon_client() -> Result<(TcpListener, Redis), Box<dyn Error>> {
+    // Hold the address open but never accept or respond to connections.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let redis = Redis::new(
+        format!("redis://{}/", listener.local_addr()?),
+        RedisOptions::default(),
+    )?;
+    Ok((listener, redis))
+}
+
 fn only_daemon(snapshot: &[DaemonStatus]) -> &DaemonStatus {
     let [daemon] = snapshot else {
         panic!("expected one daemon, got {snapshot:?}");
@@ -266,28 +287,189 @@ async fn daemon_heartbeat_rejects_invalid_documents_without_writing_keys() -> Te
         );
     }
 
-    let mut conn = wire(&test).await?;
-    let prefix = test.key_prefix();
-    let existing: usize = redis::cmd("EXISTS")
-        .arg(format!("{prefix}daemon:live"))
-        .arg(format!("{prefix}daemon:hb"))
-        .arg(format!("{prefix}daemon:registry"))
-        .query_async(&mut conn)
-        .await?;
-    assert_eq!(existing, 0, "invalid heartbeats must not write any keys");
+    assert_eq!(
+        daemon_key_count(&test).await?,
+        0,
+        "invalid heartbeats must not write any keys"
+    );
 
     test.close().await;
     Ok(())
 }
 
 #[tokio::test]
+async fn daemon_heartbeat_removal_marks_the_role_dead_but_keeps_registration() -> TestResult {
+    let test = TestRedis::start().await;
+    let redis = test.redis();
+    let mut conn = wire(&test).await?;
+    let heartbeat = DaemonHeartbeat {
+        arch: Some("x86_64".parse()?),
+        ..daemon_heartbeat(DaemonKind::Scheduler, "a")
+    };
+    redis.set_daemon_heartbeat(&heartbeat).await?;
+
+    // Make a clock refresh detectable even if the write and removal run in the same second.
+    let (seconds, micros): (u64, u64) = redis::cmd("TIME").query_async(&mut conn).await?;
+    let last_seen_ms = (seconds - 1) * 1_000 + micros / 1_000;
+    let prefix = test.key_prefix();
+    let registry = format!("{prefix}daemon:registry");
+    let role = "scheduler:x86_64";
+    let member = "scheduler:x86_64:a";
+    redis::cmd("ZADD")
+        .arg(&registry)
+        .arg(last_seen_ms)
+        .arg(role)
+        .exec_async(&mut conn)
+        .await?;
+
+    let snapshot = redis.daemon_snapshot().await?;
+    let alive = only_daemon(&snapshot);
+    assert_eq!(alive.instances.as_slice(), std::slice::from_ref(&heartbeat));
+
+    // Removal uses the identity, not the validity of the accompanying stats.
+    let heartbeat = DaemonHeartbeat {
+        scheduler: Some(SchedulerStats {
+            buildavg: -1.0,
+            ..SCHEDULER_STATS
+        }),
+        ..heartbeat
+    };
+    redis.remove_daemon_heartbeat(&heartbeat).await?;
+
+    let snapshot = redis.daemon_snapshot().await?;
+    let dead = only_daemon(&snapshot);
+    assert_eq!(dead.kind, alive.kind);
+    assert_eq!(dead.arch, alive.arch);
+    assert_eq!(dead.last_seen, alive.last_seen);
+    assert!(dead.instances.is_empty(), "removed instance: {dead:?}");
+
+    let (deadline, document_exists, last_seen): (Option<u64>, usize, Option<u64>) = redis::pipe()
+        .cmd("ZSCORE")
+        .arg(format!("{prefix}daemon:live"))
+        .arg(member)
+        .cmd("HEXISTS")
+        .arg(format!("{prefix}daemon:hb"))
+        .arg(member)
+        .cmd("ZSCORE")
+        .arg(&registry)
+        .arg(role)
+        .query_async(&mut conn)
+        .await?;
+    assert_eq!(deadline, None, "removed instance still has a deadline");
+    assert_eq!(document_exists, 0, "removed instance still has a document");
+    assert_eq!(
+        last_seen,
+        Some(last_seen_ms),
+        "registration must not change"
+    );
+
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_heartbeat_removal_only_affects_its_instance() -> TestResult {
+    let test = TestRedis::start().await;
+    let redis = test.redis();
+    let publisher_a = daemon_heartbeat(DaemonKind::Publisher, "a");
+    let publisher_b = daemon_heartbeat(DaemonKind::Publisher, "b");
+    let signer = daemon_heartbeat(DaemonKind::Signer, "a");
+    let scheduler = DaemonHeartbeat {
+        arch: Some("x86_64".parse()?),
+        ..daemon_heartbeat(DaemonKind::Scheduler, "a")
+    };
+    for heartbeat in [&publisher_a, &publisher_b, &signer, &scheduler] {
+        redis.set_daemon_heartbeat(heartbeat).await?;
+    }
+
+    redis.remove_daemon_heartbeat(&publisher_a).await?;
+
+    let snapshot = redis.daemon_snapshot().await?;
+    assert_eq!(snapshot.len(), 3, "unexpected registrations: {snapshot:?}");
+    for (status, heartbeat) in snapshot.iter().zip([scheduler, publisher_b, signer]) {
+        assert_eq!(status.kind, heartbeat.kind);
+        assert_eq!(status.arch, heartbeat.arch);
+        assert_eq!(status.instances, [heartbeat]);
+    }
+
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn removing_an_absent_daemon_heartbeat_succeeds() -> TestResult {
+    let test = TestRedis::start().await;
+    let redis = daemon_client(&test)?;
+    let heartbeat = daemon_heartbeat(DaemonKind::Publisher, "a");
+
+    redis.remove_daemon_heartbeat(&heartbeat).await?;
+    assert_eq!(
+        daemon_key_count(&test).await?,
+        0,
+        "removing a missing instance must not create any daemon keys"
+    );
+
+    redis.set_daemon_heartbeat(&heartbeat).await?;
+    redis.remove_daemon_heartbeat(&heartbeat).await?;
+    redis.remove_daemon_heartbeat(&heartbeat).await?;
+
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_heartbeat_removal_rejects_invalid_identity() -> TestResult {
+    let test = TestRedis::start().await;
+    let redis = test.redis();
+    let publisher = daemon_heartbeat(DaemonKind::Publisher, "a");
+    let scheduler = DaemonHeartbeat {
+        arch: Some("x86_64".parse()?),
+        ..daemon_heartbeat(DaemonKind::Scheduler, "a")
+    };
+    for heartbeat in [&publisher, &scheduler] {
+        redis.set_daemon_heartbeat(heartbeat).await?;
+    }
+    let snapshot = redis.daemon_snapshot().await?;
+
+    for (case, heartbeat) in [
+        (
+            "empty instance",
+            daemon_heartbeat(DaemonKind::Publisher, ""),
+        ),
+        (
+            "scheduler without arch",
+            daemon_heartbeat(DaemonKind::Scheduler, "a"),
+        ),
+    ] {
+        let error = redis
+            .remove_daemon_heartbeat(&heartbeat)
+            .await
+            .expect_err(case);
+        assert_eq!(error.kind(), redis::ErrorKind::Client, "{case}");
+        assert_eq!(
+            redis.daemon_snapshot().await?,
+            snapshot,
+            "{case} must not change existing heartbeats or registrations"
+        );
+    }
+
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_heartbeat_removal_fails_when_valkey_does_not_reply() -> TestResult {
+    let (_listener, redis) = unresponsive_daemon_client().await?;
+    let heartbeat = daemon_heartbeat(DaemonKind::Publisher, "a");
+    let removal = timeout(WAIT, redis.remove_daemon_heartbeat(&heartbeat)).await?;
+    assert!(removal.is_err(), "the strict removal must report failure");
+    assert!(best_effort(RedisOp::RemoveDaemonHeartbeat, removal).is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn daemon_snapshot_can_degrade_when_valkey_does_not_reply() -> TestResult {
-    // Hold the address open but never accept or respond to connections.
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let redis = Redis::new(
-        format!("redis://{}/", listener.local_addr()?),
-        RedisOptions::default(),
-    )?;
+    let (_listener, redis) = unresponsive_daemon_client().await?;
     let snapshot = timeout(WAIT, redis.daemon_snapshot()).await?;
     assert!(snapshot.is_err(), "the strict snapshot must report failure");
     assert!(
