@@ -12,6 +12,7 @@ use support::{Schema, assert_contract};
 
 const RESULT_SCHEMA: Option<Schema> = Some(Schema::Rng("buildresult.rng"));
 const BINARY_LIST: &str = include_str!("data/obsr/binarylist.xml");
+const MASKED_WORKER_STATUS: &str = include_str!("data/obsr/workerstatus-hidden.xml");
 
 #[test]
 fn build_results() {
@@ -80,9 +81,26 @@ fn worker_status() {
         include_str!("data/upstream/samples/workerstatus.xml"),
         include_str!("data/upstream/samples/worker_status_response.xml"),
         include_str!("data/obsr/workerstatus-backend.xml"),
+        MASKED_WORKER_STATUS,
     ] {
         assert_contract::<WorkerStatus>(input, None);
     }
+}
+
+#[test]
+fn hide_building_worker_matches_upstream_xml() {
+    let input = r#"<workerstatus clients="2">
+  <building workerid="w:1" hostarch="x86_64" project="private" repository="standard" package="hammer:tests" arch="x86_64" starttime="1"/>
+  <building workerid="w:2" hostarch="x86_64" project="tools" repository="standard" package="hammer" arch="aarch64" starttime="2"/>
+</workerstatus>"#;
+    let mut status: WorkerStatus = xml::from_str(input).expect("visible workers must decode");
+
+    status.building[0].hide();
+
+    assert_eq!(
+        xml::to_string(&status).expect("masked worker status must encode"),
+        MASKED_WORKER_STATUS
+    );
 }
 
 #[test]

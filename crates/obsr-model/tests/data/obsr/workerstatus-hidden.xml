@@ -1,0 +1,4 @@
+<workerstatus clients="2">
+  <building workerid="w:1" hostarch="x86_64" project="---" repository="---" package="---" arch="x86_64" starttime="1" hidden="true"/>
+  <building workerid="w:2" hostarch="x86_64" project="tools" repository="standard" package="hammer" arch="aarch64" starttime="2"/>
+</workerstatus>

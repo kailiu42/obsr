@@ -4,8 +4,11 @@
 //! cancellations through PostgreSQL without routes, and poll/reconcile PostgreSQL
 //! when notification delivery is unavailable. Read archived logs from repostore.
 //! Do not depend on Valkey for readiness. A timed-out write may have been applied.
+//! Daemon heartbeats are for display only, never election or fencing: use
+//! PostgreSQL `leader_epochs` for those decisions.
 
 mod connection;
+mod daemon;
 mod keys;
 #[cfg(feature = "testing")]
 pub(crate) mod testing;
@@ -25,6 +28,7 @@ use futures_util::StreamExt;
 
 pub use ::redis::{RedisError, RedisResult};
 pub use connection::RedisConnection;
+pub use daemon::{DaemonHeartbeat, DaemonKind, DaemonState, DaemonStatus, SchedulerStats};
 
 use keys::Keys;
 
@@ -72,8 +76,10 @@ pub struct RedisOptions {
     pub key_prefix: String,
     /// End-to-end timeout for each operation, including any wait for reconnect.
     pub command_timeout: Duration,
-    /// Worker heartbeat interval; heartbeat and route TTLs are three times this.
+    /// Worker and daemon heartbeat interval; heartbeat and route TTLs are three times this.
     pub heartbeat_interval: Duration,
+    /// Keep offline daemon roles for seven days by default. Must exceed the heartbeat TTL.
+    pub daemon_retention: Duration,
     /// Stream TTL from the last append or finish, including abandoned streams.
     pub log_ttl: Duration,
     /// Approximate log stream cap, measured in chunks.
@@ -86,6 +92,7 @@ impl Default for RedisOptions {
             key_prefix: "obsr:".to_owned(),
             command_timeout: Duration::from_millis(500),
             heartbeat_interval: Duration::from_secs(15),
+            daemon_retention: Duration::from_secs(7 * 24 * 3600),
             log_ttl: Duration::from_secs(3600),
             log_max_chunks: NonZeroUsize::new(4096).expect("default stream cap is nonzero"),
         }
@@ -102,6 +109,7 @@ struct Inner {
     keys: Keys,
     timeout: Duration,
     worker_ttl_ms: i64,
+    daemon_retention_ms: i64,
     log_ttl_ms: i64,
     log_max_chunks: usize,
 }
@@ -156,6 +164,14 @@ impl Redis {
         }
         let worker_ttl = options.heartbeat_interval.saturating_mul(3);
         let worker_ttl_ms = ttl_ms(worker_ttl)?;
+        let daemon_retention_ms = ttl_ms(options.daemon_retention)?;
+        if daemon_retention_ms <= worker_ttl_ms {
+            return Err((
+                ErrorKind::InvalidClientConfig,
+                "daemon retention must exceed the heartbeat TTL",
+            )
+                .into());
+        }
         let log_ttl_ms = ttl_ms(options.log_ttl)?;
         connection::prepare_tls(client.get_connection_info().addr())?;
         let config = ConnectionManagerConfig::new()
@@ -168,9 +184,79 @@ impl Redis {
             keys: Keys(options.key_prefix),
             timeout: options.command_timeout,
             worker_ttl_ms,
+            daemon_retention_ms,
             log_ttl_ms,
             log_max_chunks: options.log_max_chunks.get(),
         })))
+    }
+
+    /// Refresh one instance and its role registration atomically using Valkey time.
+    ///
+    /// `daemon:live` tracks instance deadlines, `daemon:hb` stores JSON, and
+    /// `daemon:registry` retains the last sighting per role and scheduler arch.
+    /// Each write reclaims expired entries. All three keys expire after the
+    /// retention period if every writer stops.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid heartbeats locally. Valkey failures and timeouts should
+    /// be handled with [`best_effort`] and [`RedisOp::SetDaemonHeartbeat`].
+    pub async fn set_daemon_heartbeat(&self, hb: &DaemonHeartbeat) -> RedisResult<()> {
+        hb.validate()?;
+        let json = serde_json::to_vec(hb)
+            .map_err(|_| (ErrorKind::Client, "cannot encode daemon heartbeat"))?;
+        let keys = &self.0.keys;
+        self.query(
+            client::cmd("EVAL")
+                .arg(daemon::SET_HEARTBEAT)
+                .arg(3)
+                .arg(keys.daemon_live())
+                .arg(keys.daemon_docs())
+                .arg(keys.daemon_registry())
+                .arg(hb.member())
+                .arg(json)
+                .arg(hb.registry_member())
+                .arg(self.0.worker_ttl_ms)
+                .arg(self.0.daemon_retention_ms),
+        )
+        .await
+    }
+
+    /// Read a consistent snapshot in one round trip, ordered by role and arch.
+    ///
+    /// A registered role without live instances is dead. Stale registrations
+    /// are filtered even when there are no writers to reclaim them.
+    ///
+    /// # Errors
+    ///
+    /// On Valkey failure or timeout, report an empty snapshot with
+    /// `best_effort(RedisOp::DaemonSnapshot, redis.daemon_snapshot().await).unwrap_or_default()`.
+    pub async fn daemon_snapshot(&self) -> RedisResult<Vec<DaemonStatus>> {
+        let keys = &self.0.keys;
+        let mut pipe = client::pipe();
+        pipe.atomic()
+            .cmd("TIME")
+            .cmd("ZRANGE")
+            .arg(keys.daemon_live())
+            .arg(0)
+            .arg(-1)
+            .arg("WITHSCORES")
+            .cmd("HGETALL")
+            .arg(keys.daemon_docs())
+            .cmd("ZRANGE")
+            .arg(keys.daemon_registry())
+            .arg(0)
+            .arg(-1)
+            .arg("WITHSCORES");
+        let mut connection = self.0.connection.clone();
+        let (time, live, docs, registry) = self.bounded(pipe.query_async(&mut connection)).await?;
+        Ok(daemon::group_snapshot(
+            time,
+            live,
+            registry,
+            docs,
+            self.0.daemon_retention_ms.unsigned_abs(),
+        ))
     }
 
     /// Store a heartbeat JSON document using the configured worker TTL.
@@ -490,6 +576,10 @@ pub enum RedisOp {
     Heartbeat,
     /// Write a heartbeat.
     SetHeartbeat,
+    /// Refresh a daemon instance.
+    SetDaemonHeartbeat,
+    /// Read registered daemons and live instances.
+    DaemonSnapshot,
     /// Read a route.
     Route,
     /// Write a route.
@@ -521,6 +611,8 @@ impl RedisOp {
         match self {
             Self::Heartbeat => "heartbeat",
             Self::SetHeartbeat => "set_heartbeat",
+            Self::SetDaemonHeartbeat => "set_daemon_heartbeat",
+            Self::DaemonSnapshot => "daemon_snapshot",
             Self::Route => "route",
             Self::SetRoute => "set_route",
             Self::GetCache => "get_cache",
