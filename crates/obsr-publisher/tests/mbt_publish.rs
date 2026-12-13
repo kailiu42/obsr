@@ -13,9 +13,10 @@ use obsr_db::build::binaries::{BinaryRepository as _, PgBinaries};
 use obsr_db::events::{self, EventConsumer, NewEvent};
 use obsr_db::lease::Claim;
 use obsr_db::publish::{
-    PgPublishedRepos, PublishError, PublishInputs, PublishedRepoRepository as _,
+    PgPublishWithdrawals, PgPublishedRepos, PublishError, PublishInputs,
+    PublishWithdrawalRepository as _, PublishedRepoRepository as _,
 };
-use obsr_db::tasks::{PgTaskQueue, Task};
+use obsr_db::tasks::{self, NewTask, PgTaskQueue, Task};
 use obsr_db::testing::terminate_advisory_lock_holder;
 use obsr_db::transitions::StateMachine as _;
 use obsr_filestore::SnapshotName;
@@ -29,7 +30,7 @@ use serde::Deserialize;
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::timeout;
 
-use common::{ARM, FIRST, Fixture, RPM1, RPM2, SECOND, X86, verify_metadata};
+use common::{ARM, FIRST, Fixture, PACKAGE, RPM1, RPM2, SECOND, X86, verify_metadata};
 
 const LEASE: Duration = Duration::from_secs(120);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -141,9 +142,11 @@ struct Projection {
     generation: i64,
     pg: i64,
     pg_inputs: BTreeSet<i64>,
+    pg_applied: BTreeSet<i64>,
     snapshots: BTreeMap<i64, Directory>,
     current: i64,
     inputs: BTreeSet<i64>,
+    withdrawals: BTreeSet<i64>,
     pending: bool,
 }
 
@@ -156,6 +159,7 @@ struct ActorView {
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 struct Directory {
     inputs: BTreeSet<i64>,
+    withdrawals: BTreeSet<i64>,
     sealed: bool,
 }
 
@@ -266,11 +270,44 @@ impl Trace {
         .await?;
         tx.commit().await?;
         common::deliver(&f.publisher, &self.consumer, 1).await?;
-        let mut claims = self.tasks.claim(&f.queue(), 2, LEASE, "mbt").await?;
+        self.claim_request(fence).await
+    }
+
+    async fn withdraw(&mut self, arch: &str) -> Result<()> {
+        let f = &self.fixture;
+        // Replay the write side of unpublish_selected without depending on
+        // the backend façade: the withdrawal and the request commit together.
+        let mut tx = f.db().pool().begin().await?;
+        advisory::xact_lock(&mut tx, "publish-request", &f.id.to_string()).await?;
+        let row = PgPublishedRepos
+            .get(&mut tx, f.id)
+            .await?
+            .context("selective withdrawal without a publication row")?;
+        ensure!(
+            row.current_snapshot.is_some(),
+            "selective withdrawal without a served snapshot"
+        );
+        PgPublishWithdrawals
+            .withdraw(&mut tx, &f.target(arch)?, Some(&[PACKAGE.parse()?]))
+            .await?;
+        let queue = f.queue();
+        let payload = serde_json::json!({"repository_id": f.id, "fence": row.generation});
+        let mut task = NewTask::new(&queue, "publish", &payload);
+        task.max_attempts = i32::MAX;
+        tasks::enqueue(&mut tx, &task).await?;
+        tx.commit().await?;
+        self.claim_request(Some(row.generation)).await
+    }
+
+    async fn claim_request(&mut self, fence: Option<i64>) -> Result<()> {
+        let mut claims = self
+            .tasks
+            .claim(&self.fixture.queue(), 2, LEASE, "mbt")
+            .await?;
         ensure!(claims.len() == 1, "expected one new task");
         let task = &claims[0].item;
         ensure!(
-            task.kind == "publish" && task.payload["repository_id"] == f.id,
+            task.kind == "publish" && task.payload["repository_id"] == self.fixture.id,
             "wrong request"
         );
         ensure!(
@@ -298,8 +335,11 @@ impl Trace {
         let f = &self.fixture;
         let i = e.i - 1;
         match e.kind.as_str() {
-            "EnvImport" => {
+            "EnvImport" | "Withdraw" => {
                 let arch = if e.j == 1 { X86 } else { ARM };
+                if e.kind == "Withdraw" {
+                    return self.withdraw(arch).await;
+                }
                 f.import(arch, e.j.try_into()?).await?;
                 return self.request(arch).await;
             }
@@ -447,6 +487,20 @@ impl Trace {
                 inputs.insert(j);
             }
         }
+        let mut withdrawals = BTreeSet::new();
+        let mut pg_applied = BTreeSet::new();
+        for w in PgPublishWithdrawals.list(&mut conn, f.id, None).await? {
+            ensure!(
+                w.package_name.as_ref().map(|name| name.as_str()) == Some(PACKAGE)
+                    && w.full_generation == 1,
+                "unexpected withdrawal {w:?}"
+            );
+            let j = input_id(w.arch.as_str())?;
+            withdrawals.insert(j);
+            if w.applied {
+                pg_applied.insert(j);
+            }
+        }
         drop(conn);
         // A queued bit is backed by a *live* lease, not just a local request.
         for claim in &self.requests {
@@ -473,12 +527,14 @@ impl Trace {
                 serde_json::from_slice(&fs::read(root.join("manifest.json"))?)?;
             let inputs = project_inputs(&manifest.inputs)?;
             let tree = root.join("tree");
+            let mut omitted = BTreeSet::new();
             for (j, filename, rpm) in [(1, FIRST, RPM1), (2, SECOND, RPM2)] {
                 let path = tree.join("noarch").join(filename);
-                if inputs.contains(&j) {
+                if path.try_exists()? {
+                    ensure!(inputs.contains(&j), "RPM outside captured inputs");
                     ensure!(fs::read(path)? == rpm, "incorrect RPM contents");
-                } else {
-                    ensure!(!path.try_exists()?, "RPM outside captured inputs");
+                } else if inputs.contains(&j) {
+                    omitted.insert(j);
                 }
             }
             if !entry.staged {
@@ -488,6 +544,7 @@ impl Trace {
                 entry.name.generation(),
                 Directory {
                     inputs,
+                    withdrawals: omitted,
                     sealed: !entry.staged,
                 },
             );
@@ -513,9 +570,11 @@ impl Trace {
                 .map(|r| project_inputs(&r.inputs))
                 .transpose()?
                 .unwrap_or_default(),
+            pg_applied,
             current: current.as_ref().map_or(0, SnapshotName::generation),
             snapshots,
             inputs,
+            withdrawals,
             pending: !self.requests.is_empty(),
         })
     }
@@ -543,11 +602,15 @@ fn project_inputs(inputs: &PublishInputs) -> Result<BTreeSet<i64>> {
         .iter()
         .map(|(arch, &generation)| {
             ensure!(generation == 1, "unexpected index generation {generation}");
-            match arch.as_str() {
-                X86 => Ok(1),
-                ARM => Ok(2),
-                other => bail!("unexpected input {other}"),
-            }
+            input_id(arch.as_str())
         })
         .collect()
+}
+
+fn input_id(arch: &str) -> Result<i64> {
+    match arch {
+        X86 => Ok(1),
+        ARM => Ok(2),
+        other => bail!("unexpected input {other}"),
+    }
 }

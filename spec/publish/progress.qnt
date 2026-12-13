@@ -1,7 +1,17 @@
 module publish_progress_relation {
+  import protocol_types.ids from "./types"
+  import publishing.MAX_GEN from "./repo"
+  import publish_bounds.TLC from "./publish"
+
   type Progress = { fuel: int, dirty: bool, owed: bool }
 
-  pure val startProgress: Progress = { fuel: 7668, dirty: false, owed: false }
+  // Initially each input can be imported once and withdrawn once in each
+  // of two publication epochs (the extra epoch needs a whole unpublish).
+  pure val actorRankRadix = ids.size() * 13 + 1
+  pure val startProgress: Progress = {
+    fuel: ((TLC.budget + 3 * ids.size() + 1) * MAX_GEN - 1) * 4 * actorRankRadix,
+    dirty: false, owed: false
+  }
   pure def validProgress(a: Progress): bool = all {
     a.fuel >= 0 and a.fuel <= startProgress.fuel,
     a.fuel > 0 or not(a.dirty or a.owed),
@@ -30,6 +40,7 @@ module publish_progress {
   // concrete witness firing discharges the corresponding abstract fairness.
   // With no control step, Tick, GC, and sign-only actions preserve a witness;
   // for SignMeta its RPC gate is enabled on the eventual-signer suffix.
+  // Deliver covers both imported inputs and pending withdrawals.
   temporal pL1 = weakFair(Repair, p) implies eventually(always(not(p.dirty)))
   temporal pL2 = weakFair(Deliver, p) implies eventually(always(not(p.owed)))
   temporal liveness = pL1 and pL2

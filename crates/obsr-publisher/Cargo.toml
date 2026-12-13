@@ -53,6 +53,10 @@ name = "unpublish"
 required-features = ["testing"]
 
 [[test]]
+name = "withdrawals"
+required-features = ["testing"]
+
+[[test]]
 name = "requests"
 required-features = ["testing"]
 

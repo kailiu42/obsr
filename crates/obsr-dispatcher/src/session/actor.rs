@@ -15,7 +15,7 @@ use obsr_proto::worker::v1::session_request::Message as Request;
 use obsr_proto::worker::v1::session_response::Message as Response;
 use obsr_proto::worker::v1::{
     AssignJob, CancelJob, Drain, Heartbeat, JobFinished, JobStarted, LeaseRenewed, SessionRequest,
-    SessionResponse, SlotState, UpgradeRequired, Welcome,
+    SessionResponse, SlotState, Sysrq, UpgradeRequired, Welcome,
 };
 use time::OffsetDateTime;
 use tokio::sync::{broadcast, mpsc};
@@ -406,6 +406,22 @@ impl Actor<'_> {
                                 resync = true;
                                 self.defer_or_fail(error)?;
                             }
+                        }
+                    }
+                    Ok(Hint::Sysrq(hint)) => {
+                        if let Some(assignment) = self.assignments.get(&hint.job.id)
+                            && assignment.lease.job.attempt == hint.job.attempt
+                            && assignment.phase == Phase::Running
+                        {
+                            send(
+                                self.outbox,
+                                Response::Sysrq(Sysrq {
+                                    job_id: wire_id(hint.job.id),
+                                    attempt: hint.job.attempt.get(),
+                                    key: hint.key.as_str().to_owned(),
+                                }),
+                            )
+                            .await?;
                         }
                     }
                     Ok(Hint::Resync) | Err(broadcast::error::RecvError::Lagged(_)) => {

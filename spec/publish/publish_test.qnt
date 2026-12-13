@@ -10,6 +10,10 @@ module publish_test {
   pure val retry = digest(1, 1).concat(expiry).append(event("Claim", 2, 1))
   pure val exhausted = retry.concat(expiry).append(at("Import", 1))
   pure val failed = signedImport(1).concat(beginAt(1)).append(at("Fail", 1))
+  pure val publishedBoth = signedImport(1).concat(signedImport(2)).concat(flipAt(1)).append(at("Ack", 1))
+  pure val withdrawalRace = publishedBoth.append(withdrawal(1)).concat(beginAt(1))
+    .append(at("Stage", 1)).append(withdrawal(2)).concat(seqFor(1, ["Meta", "SignMeta", "Seal"]))
+  pure val withdrawalAck = withdrawalRace.concat(seqFor(1, ["Switch", "Flip", "Ack"]))
 
   run pS1WitnessTest = {
     val t = replay(TLC, publishedOne.concat(signedImport(2)).concat(sealAt(2)).append(at("Switch", 2)))
@@ -85,6 +89,20 @@ module publish_test {
     val t = replay(TLC, publishedOne.append(at("Redeliver", 1)))
     assert(good(t) and visible(t.last.pub) == 1 and t.last.pub.generation == 2)
   }
+  run withdrawalAfterStageForcesRetryTest = {
+    val first = replay(TLC, withdrawalAck)
+    val retry = replay(TLC, withdrawalAck.concat(flipAt(2)).append(at("Ack", 2)))
+    assert(good(first) and first.last.pub.pgApplied == Set(1) and first.last.pub.pending
+      and first.last.pub.snapshots.get(first.last.pub.current).withdrawals == Set(1)
+      and good(retry) and retry.last.pub.pgApplied == ids and not(retry.last.pub.pending)
+      and retry.last.pub.snapshots.get(retry.last.pub.current).withdrawals == ids)
+  }
+  run unpublishClearsWithdrawalsAndFencesStaleSwitchTest = {
+    val t = replay(TLC, withdrawalAck.concat(sealAt(1)).append(at("Unpublish", 2))
+      .append(at("Switch", 1)).append(at("Flip", 2)))
+    assert(good(t) and t.last.pub.withdrawals == Set() and t.last.pub.pgApplied == Set()
+      and not(t.last.pub.pending) and t.last.pub.pg == 0 and t.last.pub.current == 0)
+  }
   run crashAfterLockLossTest = {
     val t = replay(TLC, switchedOne.concat(seqFor(1, ["LockLoss", "CrashPub"]))
       .concat(seqFor(2, ["Acquire", "RecoverPub"])))
@@ -137,6 +155,10 @@ module publish_test {
   }
   run ackWithoutCheckCounterexampleTest = {
     val t = replay(broken("ack_without_check"), earlyAck)
+    assert(t.legal and not(ps7(t.last.pub)))
+  }
+  run ackWithoutWithdrawalCheckCounterexampleTest = {
+    val t = replay(broken("ack_without_check"), withdrawalAck)
     assert(t.legal and not(ps7(t.last.pub)))
   }
 }

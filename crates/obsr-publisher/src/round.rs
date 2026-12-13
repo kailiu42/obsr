@@ -5,7 +5,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use obsr_db::pool::Db;
-use obsr_db::publish::{PgPublishedRepos, PublishInputs, PublishedRepoRepository};
+use obsr_db::publish::{
+    AppliedWithdrawal, PgPublishWithdrawals, PgPublishedRepos, PublishInputs,
+    PublishWithdrawalRepository, PublishedRepoRepository,
+};
 use obsr_filestore::{PublishArea, SnapshotName, StagedSnapshot};
 use obsr_model::types::ProjectName;
 use obsr_storage_client::sign::SignClient;
@@ -20,6 +23,7 @@ struct Round {
     repository_id: i64,
     name: SnapshotName,
     inputs: PublishInputs,
+    applied: Vec<AppliedWithdrawal>,
 }
 
 /// A single-use publication step. The new directory belongs to this round
@@ -110,12 +114,13 @@ pub async fn stage(
     task::spawn_blocking(move || {
         let name = SnapshotName::new(generation)?;
         let directory = area.repository(id)?.stage(&name)?;
-        let (inputs, metadata) = selection.link(&area, id, &directory)?;
+        let (inputs, metadata, applied) = selection.link(&area, id, &directory)?;
         Ok(Snapshot {
             round: Round {
                 repository_id: id,
                 name,
                 inputs,
+                applied,
             },
             state: Staged {
                 directory,
@@ -181,7 +186,7 @@ impl Snapshot<Signed> {
 }
 
 impl Snapshot<Sealed> {
-    /// Commits the snapshot and its captured generations together.
+    /// Commits the snapshot, its captured generations and withdrawal settlement together.
     ///
     /// # Errors
     ///
@@ -199,6 +204,9 @@ impl Snapshot<Sealed> {
                 self.name().as_str(),
                 self.inputs(),
             )
+            .await?;
+        PgPublishWithdrawals
+            .settle(&mut tx, id, &self.round.applied, self.inputs())
             .await?;
         tx.commit().await?;
         Ok(Snapshot {

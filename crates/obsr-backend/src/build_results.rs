@@ -12,6 +12,7 @@ mod overlay;
 mod status;
 
 pub use status::ResultQuery;
+pub(crate) use status::last_outcomes;
 
 /// Reads build status and opens package or repository files.
 pub trait BuildResults: Send + Sync {

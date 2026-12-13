@@ -15,6 +15,7 @@ module publish_core {
   pure def event(k: str, i: int, j: int): Event = { kind: k, i: i, j: j }
   pure def at(k: str, i: int): Event = event(k, i, 1)
   pure def env(j: int): Event = event("EnvImport", 1, j)
+  pure def withdrawal(j: int): Event = event("Withdraw", 1, j)
   pure val crashes = Set("SignCrash", "CrashPub", "SignerCrash")
   pure val disruptions = Set("LockLoss", "Redeliver", "BackendError", "SignerDown",
     "Fail", "CancelJob", "Unpublish")
@@ -45,8 +46,10 @@ module publish_core {
     .union(jobActions.map(k => ids.map(j => event(k, 1, j))).flatten())
     .union(ids.map(i => ids.map(j => event("Claim", i, j))).flatten())
     .union(Set(at("Tick", 1), at("BackendUp", 1)))
+  pure val withdrawalEvents = ids.map(j => withdrawal(j))
   pure def pubEvents(p: PubState): Set[Event] = actors(publisherActions)
-    .union(ids.map(i => 1.to(p.generation).map(g => event("GC", i, g))).flatten())
+    .union(ids.map(i => p.snapshots.keys().map(g => event("GC", i, g))).flatten())
+    .union(withdrawalEvents)
     .union(Set(at("Tick", 1), env(1), env(2)))
 
   type System = { sign: SignState, pub: PubState, faults: Faults }
@@ -118,10 +121,11 @@ module publish {
   action Switch = { nondet i = ids.oneOf() takeEvent(at("Switch", i)) }
   action Flip = { nondet i = ids.oneOf() takeEvent(at("Flip", i)) }
   action Ack = { nondet i = ids.oneOf() takeEvent(at("Ack", i)) }
-  action GC = { nondet i = ids.oneOf() nondet g = 1.to(x.pub.generation).oneOf() takeEvent(event("GC", i, g)) }
+  action GC = { nondet i = ids.oneOf() nondet g = x.pub.snapshots.keys().oneOf() takeEvent(event("GC", i, g)) }
   action LockLoss = { nondet i = ids.oneOf() takeEvent(at("LockLoss", i)) }
   action Fail = { nondet i = ids.oneOf() takeEvent(at("Fail", i)) }
   action Unpublish = { nondet i = ids.oneOf() takeEvent(at("Unpublish", i)) }
+  action Withdraw = { nondet j = ids.oneOf() takeEvent(withdrawal(j)) }
   action Redeliver = { nondet i = ids.oneOf() takeEvent(at("Redeliver", i)) }
   action CrashPub = { nondet i = ids.oneOf() takeEvent(at("CrashPub", i)) }
   action RestartPub = { nondet i = ids.oneOf() takeEvent(at("RestartPub", i)) }
@@ -131,7 +135,7 @@ module publish {
     Claim, Prepare, SignParams, SignDigest, WriteBack, Complete, CompleteFail, Renew, Reap, Import,
     SignCrash, SignRestart, SignRecover, SignerCrash, SignerUp, SignerDown,
     BackendError, BackendUp, CancelJob, Acquire, RecoverPub, Begin, Stage, Meta,
-    SignMeta, Seal, Switch, Flip, Ack, GC, LockLoss, Fail, Unpublish, Redeliver,
+    SignMeta, Seal, Switch, Flip, Ack, GC, LockLoss, Fail, Unpublish, Withdraw, Redeliver,
     CrashPub, RestartPub, Tick, Idle,
   }
   invariant safety = safe(x)
@@ -148,7 +152,9 @@ module publish {
   temporal pL2 = (fair and eventually(always(signerOk(x.sign)))) implies ids.forall(v =>
     always((imported(x.sign) == v) implies eventually(visible(x.pub) >= v or withdrawn(x.pub))))
   temporal pL3 = (fair and eventually(always(signerOk(x.sign)))) implies eventually(always(terminal(x.sign)))
-  temporal liveness = all { pL1, pL2, pL3 }
+  temporal pL4 = (fair and eventually(always(signerOk(x.sign)))) implies ids.forall(j =>
+    always(x.pub.withdrawals.contains(j) implies eventually(x.pub.pgApplied.contains(j) or withdrawn(x.pub))))
+  temporal liveness = all { pL1, pL2, pL3, pL4 }
 }
 
 module publish_tlc {

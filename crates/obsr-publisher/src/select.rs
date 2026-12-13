@@ -1,6 +1,6 @@
 //! P3: capture scheduler state, the binary index and access rules in one PG view.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, bail, ensure};
 use obsr_db::build::binaries::{BinaryOrigin, BinaryRepository, PgBinaries};
@@ -8,7 +8,10 @@ use obsr_db::build::prpa_state::{PackStatusSnapshot, PgPrpaState, PrpaStateRepos
 use obsr_db::build::{Target, TargetInfo, describe_target};
 use obsr_db::config::{ConfigurationRepository, PgConfiguration};
 use obsr_db::pool::Db;
-use obsr_db::publish::{PgPublishedRepos, PublishInputs, PublishedRepoRepository};
+use obsr_db::publish::{
+    AppliedWithdrawal, PgPublishWithdrawals, PgPublishedRepos, PublishInputs,
+    PublishWithdrawalRepository, PublishedRepoRepository, Withdrawal,
+};
 use obsr_db::source::meta::FlagSpec;
 use obsr_db::source::packages::{PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, ProjectError, ProjectRepository};
@@ -132,6 +135,7 @@ pub(crate) async fn needed(
     id: i64,
     shard_id: i64,
     inputs: &PublishInputs,
+    serving: bool,
 ) -> Result<bool> {
     let Some(repo) = repository(conn, id, inputs).await? else {
         return Ok(false);
@@ -142,6 +146,9 @@ pub(crate) async fn needed(
         .is_none_or(|p| p.id != repo.project_id || p.repo_shard_id != shard_id)
     {
         return Ok(false);
+    }
+    if serving && PgPublishWithdrawals.has_pending(conn, id).await? {
+        return Ok(true);
     }
     let mut deferred = false;
     for arch in repo.architectures {
@@ -192,6 +199,7 @@ pub(crate) struct Selection {
     manifest: Manifest,
     previous: Option<SealedSnapshot>,
     metadata: Metadata,
+    applied: Vec<AppliedWithdrawal>,
 }
 
 pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Selection> {
@@ -207,6 +215,7 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
         .await?
         .context("repository is no longer configured")?;
     let config = PgConfiguration.get(&mut tx).await?;
+    let withdrawals = PgPublishWithdrawals.list(&mut tx, id, None).await?;
     let mut manifest = Manifest::default();
     let mut carry = PublishInputs::new();
     for arch in repo.architectures {
@@ -225,8 +234,14 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
             carry.insert(target.arch, generation);
         }
     }
+    // An absent input already excludes the requested results. Allow a round
+    // to settle that pending withdrawal even when all published inputs carry.
     ensure!(
-        !manifest.inputs.is_empty(),
+        !manifest.inputs.is_empty()
+            || (row.current_snapshot.is_some()
+                && withdrawals.iter().any(|w| {
+                    !w.applied && carry.get(&w.arch).is_none_or(|&g| g <= w.full_generation)
+                })),
         "no finished architecture ready for publication"
     );
 
@@ -255,6 +270,7 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
         manifest.inputs.append(&mut carry);
         previous = Some(snapshot);
     }
+    let applied = apply_withdrawals(&mut manifest, withdrawals);
     // Apply the *current* rules to carried results too, before resolving conflicts.
     filter_sources(
         &mut tx,
@@ -267,6 +283,7 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
     Ok(Selection {
         manifest,
         previous,
+        applied,
         metadata: Metadata {
             prp: repo.prp,
             title: repo.title,
@@ -275,6 +292,39 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
             previous_tree,
         },
     })
+}
+
+fn apply_withdrawals(
+    manifest: &mut Manifest,
+    mut withdrawals: Vec<Withdrawal>,
+) -> Vec<AppliedWithdrawal> {
+    withdrawals.retain(|w| {
+        manifest
+            .inputs
+            .get(&w.arch)
+            .is_some_and(|&g| g <= w.full_generation)
+    });
+    if withdrawals.is_empty() {
+        return Vec::new();
+    }
+
+    let excluded: HashSet<_> = withdrawals
+        .iter()
+        .map(|w| (&w.arch, w.package_name.as_ref()))
+        .collect();
+    manifest.files.retain(|file| {
+        !excluded.contains(&(&file.arch, None))
+            && !excluded.contains(&(&file.arch, Some(&file.package)))
+    });
+    withdrawals
+        .into_iter()
+        .filter(|w| !w.applied)
+        .map(|w| AppliedWithdrawal {
+            arch: w.arch,
+            package_name: w.package_name,
+            seq: w.seq,
+        })
+        .collect()
 }
 
 async fn add_results(
@@ -415,7 +465,7 @@ impl Selection {
         area: &PublishArea,
         id: i64,
         directory: &StagedSnapshot,
-    ) -> Result<(PublishInputs, Metadata)> {
+    ) -> Result<(PublishInputs, Metadata, Vec<AppliedWithdrawal>)> {
         merge(&mut self.manifest.files);
         for files in self
             .manifest
@@ -452,7 +502,7 @@ impl Selection {
             }
         }
         directory.write_manifest(&serde_json::to_vec(&self.manifest)?)?;
-        Ok((self.manifest.inputs, self.metadata))
+        Ok((self.manifest.inputs, self.metadata, self.applied))
     }
 }
 

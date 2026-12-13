@@ -1,10 +1,107 @@
 use anyhow::{Context, Result};
 use obsr_backend::{PublishedDownload, PublishedRepos};
-use obsr_db::publish::{PgPublishedRepos, PublishInputs, PublishState, PublishedRepoRepository};
+use obsr_db::publish::{
+    PgPublishWithdrawals, PgPublishedRepos, PublishInputs, PublishState,
+    PublishWithdrawalRepository, PublishedRepoRepository,
+};
 use obsr_db::tasks::PgTaskQueue;
 use serde_json::json;
 
 use super::*;
+
+#[tokio::test]
+async fn selected_withdrawals_follow_configured_arches_and_only_queue_for_serving_snapshots()
+-> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let backend = &fixture.backend;
+    let prp = fixture.prpa.prp();
+    let id = fixture.target.repository_id;
+    let arch = fixture.prpa.arch();
+    let other = "aarch64".parse()?;
+    let packages = [PACKAGE.parse()?];
+    let pool = fixture.db.db().pool();
+    assert_eq!(
+        backend
+            .unpublish_selected(prp, Some(&other), &packages)
+            .await
+            .unwrap_err()
+            .kind(),
+        BackendErrorKind::NotFound
+    );
+
+    let mut tx = pool.begin().await?;
+    let project = PgProjects
+        .get_by_name(&mut tx, prp.project())
+        .await?
+        .context("fixture project")?;
+    let mut meta = PgProjects.load_meta(&mut tx, project.id).await?;
+    meta.children.repositories[0]
+        .architectures
+        .push(other.clone());
+    PgProjects.replace_meta(&mut tx, project.id, &meta).await?;
+    tx.commit().await?;
+
+    backend.unpublish_selected(prp, None, &packages).await?;
+    let mut conn = pool.acquire().await?;
+    let rows = PgPublishWithdrawals.list(&mut conn, id, None).await?;
+    assert_eq!(rows.len(), 2);
+    for expected in [arch, &other] {
+        assert!(
+            rows.iter()
+                .any(|r| &r.arch == expected && r.package_name.as_ref() == Some(&packages[0]))
+        );
+    }
+    let mut tx = pool.begin().await?;
+    let generation = PgPublishedRepos.begin(&mut tx, id).await?;
+    let generation = PgPublishedRepos
+        .switch_snapshot(&mut tx, id, generation, "serving", &PublishInputs::new())
+        .await?;
+    tx.commit().await?;
+    backend.unpublish_selected(prp, Some(arch), &[]).await?;
+    let rows = PgPublishWithdrawals.list(&mut conn, id, None).await?;
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .any(|r| &r.arch == arch && r.package_name.is_none())
+    );
+    backend.unpublish_selected(prp, None, &[]).await?;
+    assert!(
+        PgPublishWithdrawals
+            .list(&mut conn, id, None)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        PublishedRepos::status(backend, prp)
+            .await?
+            .context("withdrawn")?
+            .state,
+        PublishState::Unpublished
+    );
+    backend
+        .unpublish_selected(prp, Some(&other), &packages)
+        .await?;
+    let rows = PgPublishWithdrawals.list(&mut conn, id, None).await?;
+    assert!(
+        matches!(&rows[..], [r] if r.arch == other && r.package_name.as_ref() == Some(&packages[0]))
+    );
+    drop(conn);
+    let tasks = PgTaskQueue::new(fixture.db.db())
+        .claim(
+            &format!("publish:{}", project.repo_shard_id),
+            4,
+            Duration::from_secs(30),
+            "test",
+        )
+        .await?;
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.iter().any(|t| t.item.kind == "reconcile"));
+    assert!(tasks.iter().any(|t| t.item.kind == "publish"
+        && t.item.payload == json!({"repository_id":id,"fence":generation})));
+    fixture.db.close().await;
+    Ok(())
+}
 
 #[tokio::test]
 async fn status_tracks_the_served_snapshot_and_unpublish_is_atomic_with_reconciliation()

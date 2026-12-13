@@ -284,13 +284,13 @@ Only `published/<repository_id>/<g>-<nonce>/tree/` is served; the sibling
 | P0 `Acquire` | Try the `publish` session lock keyed by `repository_id`. | Session-owned PostgreSQL lock; released on session loss. |
 | P1 `Recover` | Reconcile `current` to a fresh read of the PostgreSQL pointer under the volume lock. | Link only. |
 | P2 `Begin` | Check withdrawal and demand under the transaction lock below, then call `PgPublishedRepos::begin` for a fresh generation `g`. | `publishing(g)` in PostgreSQL. |
-| P3 `Stage` | Create `published/<repository_id>/.<g>-<nonce>.tmp/`. Hard-link RPMs for finished architectures from `build/` and carry other configured architectures forward from the last sealed snapshot. | Unsealed directory. |
+| P3 `Stage` | Create `published/<repository_id>/.<g>-<nonce>.tmp/`. Hard-link RPMs for finished architectures from `build/` and carry other configured architectures forward from the last sealed snapshot. Omit RPMs covered by package or architecture withdrawals. | Unsealed directory. |
 | P4 `Meta` | Generate metadata with `createrepo_c`. | Unsealed directory. |
 | P5 `SignMeta` | Sign `repomd.xml` with `SignService`. An error must not allow sealing. | Unsealed directory. |
 | P6 `Seal` | Fsync the tree, rename it to `<g>-<nonce>` and fsync the parent directory. Do not write to the snapshot again. | Sealed snapshot. |
-| P7 `Switch` | Call `switch_snapshot(expected_generation = g)`. On `StaleGeneration`, abandon this round and leave its directory to GC. A failed run can call `mark_failed` with the same fence. | On success, the new pointer and its inputs commit in PostgreSQL. |
+| P7 `Switch` | Call `switch_snapshot(expected_generation = g)`. On `StaleGeneration`, abandon this round and leave its directory to GC. A failed run can call `mark_failed` with the same fence. | On success, the new pointer, its inputs, and the settlement of captured withdrawals commit in PostgreSQL. |
 | P8 `Flip` | Under the volume lock, re-read the pointer, rename a temporary symlink over `current` (or remove `current` for a null pointer), then fsync the directory. | Link only. |
-| P9 `Ack` | Complete the task only when no finished architecture has unmet demand or the request was withdrawn. | Request acknowledgement. |
+| P9 `Ack` | Complete the task only when no finished architecture or selective withdrawal has unmet demand, or the whole request was withdrawn. | Request acknowledgement. |
 | P10 `GC` | Apply the deletion rule above under the volume lock. | Eligible directories moved out of the snapshot namespace. |
 
 **Request ordering.** The scheduler commits `repo.finished` V2 in the
@@ -320,7 +320,15 @@ enqueues the `publish` task on `publish:<shard_id>` in one transaction,
 preserving the producer's fence. `Redeliver` corresponds to task retries
 and periodic scans for uncovered, non-withdrawn work. `Ack` uses a fresh
 check: demand remains if any finished architecture's `:full` generation
-exceeds its committed input. A duplicate with no demand needs no `Begin`.
+exceeds its committed input, or if a selective withdrawal is still pending
+for a served snapshot. A duplicate with no demand needs no `Begin`.
+
+`Withdraw` records a selective withdrawal under the same request lock;
+`Stage` captures the withdrawal with the inputs it filters. A withdrawal
+applies to inputs at or below its recorded full-index generation, including
+carried inputs. `Switch` marks the exact captured request version applied,
+so a request arriving after capture still prevents `Ack`. Newer inputs
+expire older withdrawals. Whole `Unpublish` clears the withdrawal records.
 
 Restricting new inputs to finished architectures only narrows `Stage`'s
 choice of imported inputs. If an architecture leaves `finished`, the
@@ -344,17 +352,18 @@ session rather than waiting forever for a file that cannot reappear.
 | P-S4 | Each generation is fenced to the publisher that began it, and each directory is written only by its creator. |
 | P-S5 | GC removes only unreferenced, old-enough directories whose generation cannot win a CAS. |
 | P-S6 | The generation visible through `current` does not go backwards between unpublishes. |
-| P-S7 | Pointer divergence retains a pending flip or recovery; inputs newer than the committed snapshot retain a pending request or in-flight publication. |
+| P-S7 | Pointer divergence retains a pending flip or recovery; inputs newer than the committed snapshot and unapplied withdrawals retain a pending request or in-flight publication. |
 | P-S8 | Writes follow the `sign_tasks`, `published_repos`, and shared `build_jobs` transition tables. |
 | P-L1 | With fair progress, `current` eventually remains equal to the PostgreSQL pointer. |
 | P-L2 | With fair progress and a signer that eventually remains available, each imported version eventually becomes visible or an unpublish is requested. A newer visible version also satisfies the obligation. |
 | P-L3 | With fair progress and a signer that eventually remains available, all signing tasks eventually remain terminal. |
+| P-L4 | With fair progress and a signer that eventually remains available, each selective withdrawal of a published input is eventually applied or the repository is wholly unpublished. |
 
 Safety requires no fairness. Liveness uses weak fairness for protocol
 progress (including `Reap`, `Import` and `Tick`) and `Restart`, not for
 faults. `signerOk` means at least one signer is available and the key
-backend is healthy. P-L2 and P-L3 assume that condition eventually holds
-permanently; neither requires a particular signer instance to remain up.
+backend is healthy. P-L2, P-L3, and P-L4 assume that condition eventually
+holds permanently; none requires a particular signer instance to remain up.
 
 Deterministic witness tests exercise the safety properties, including
 late writeback, and cover the six `sign_tasks` and eight
@@ -375,7 +384,7 @@ counterexample tests exercise these implementation requirements:
 | `gc_ignores_inflight` | Do not remove an unreferenced snapshot that can still win `Switch` (P-S1). |
 | `complete_before_writeback` | Complete only after all RPMs have durable valid signatures (P-S2). |
 | `fail_open` | A signing error must not produce a writeback or a successful import of unsigned RPMs (P-S2). |
-| `ack_without_check` | Do not acknowledge new inputs on the strength of an older snapshot (P-S7). |
+| `ack_without_check` | Do not acknowledge new inputs or withdrawals on the strength of an older snapshot (P-S7). |
 
 ### Bounds and composition
 
@@ -397,6 +406,14 @@ synchronous, and records temporary directory contents only as far as the
 publisher needs to decide its next step. Recovery never resumes an
 unsealed directory.
 
+Each imported input represents one fixed full-index generation on a
+distinct architecture. `Withdraw` selects a committed input once per
+publication epoch; whole `Unpublish` clears both requested and applied
+withdrawals. An input generation remains recorded in the served snapshot
+even when its RPM is omitted. Re-import on the same architecture and
+expiry of its withdrawal are covered by implementation tests, not this
+abstraction.
+
 The whole `publish` model and the two components share pure transitions.
 `Import` is the only action that transfers data from signing to
 publication. The publishing component replaces successful imports with
@@ -406,8 +423,8 @@ sequence from the signing component. A step local to one half stutters
 in the other; `Tick` projects to the two local countdown updates, or
 stutters where no countdown advances. The full model also gates
 `SignMeta` on signer availability. The publication liveness argument
-uses only a suffix on which this gate stays open for P-L2; P-L1 depends on
-flip and recovery, not on a signer.
+uses only a suffix on which this gate stays open for P-L2 and P-L4; P-L1
+depends on flip and recovery, not on a signer.
 
 `publish_sign_tlc` exhausts signing safety and P-L3. A successful import
 is possible only once per job (`finished → done`); a failure archive
@@ -426,7 +443,7 @@ calls `pubNext`, checks `safePub`, the directory shape and the progress
 mapping **on the result of the write**, then keeps a representative for
 the next step. The `checked` bit carries a failed obligation into TLC
 even if two writes have the same projected successor. The generation
-bound (`< 12`) is checked on successors, never a guard on `Begin`.
+bound (`< MAX_GEN`) is checked on successors, never a guard on `Begin`.
 
 The following reductions preserve the reads of every action:
 
@@ -441,7 +458,7 @@ The following reductions preserve the reads of every action:
   and `Flip`/`RecoverPub` read PG. No action can reintroduce an omitted
   name: generations increase, and even a delayed `Stage` has reserved
   its name in the retained footprint. After the build phase, cached
-  inputs, generation and target are dead; only the phase is read.
+  inputs, withdrawals, generation and target are dead; only the phase is read.
 * A discarded directory is never written again except for its timer
   and deletion. `Tick` updates each retained timer independently. A
   `GC` of a discarded directory stutters on the representative;
@@ -467,19 +484,21 @@ enables it, and on every such tick the signing projection changes.
 No fairness is assumed for `CompleteFail`, `Renew`, backend recovery or faults.
 `CompleteFail` consumes the executor's claim, so it too is bounded by claims.
 
-Publication uses `publish_progress` for P-L1/P-L2. The induction checks
-the rank descent and enabled progress witnesses for each representative.
-The abstract state records pointer disagreement, unmet demand (not
-withdrawn and visible input count below imported count), and fuel.
-The concrete rank orders remaining disturbances plus imports, remaining
-PG writes, disagreement, pending demand and the sum of actor phase
-ranks lexicographically. Fuel starts at the initial rank and bounds it
-from above: a control step decreases rank by at least one and spends
-one fuel unit. `refines` checks that the abstract successor is allowed
+Publication uses `publish_progress` for P-L1, P-L2, and P-L4. The induction
+checks rank descent and enabled progress witnesses for each representative.
+The abstract state records pointer disagreement, unmet demand, and fuel.
+Unless the whole repository was withdrawn, demand includes both an
+imported input not yet visible and a selective withdrawal not yet applied.
+The concrete rank orders remaining disturbances, imports and withdrawals
+as one digit, followed by remaining PG writes, disagreement, pending
+demand and the sum of actor phase ranks. The first digit reserves extra
+withdrawals for the epoch a whole `Unpublish` can open. Fuel starts at the
+initial rank and bounds it from above: a control step decreases rank by at
+least one and spends one fuel unit. `refines` checks that the abstract successor is allowed
 even at the smallest such fuel. Zero fuel admits no outstanding
 obligation. Inputs only grow, so eventual permanent absence of unmet
 demand implies P-L2 for each imported version, including when a newer
-version satisfies an earlier request.
+version satisfies an earlier request, and P-L4 for each selective withdrawal.
 Local signing events and `Idle` stutter, successful `Import` advances,
 and timers and GC preserve the progress projection. Once control stops
 changing, GC can still remove files but cannot disable a phase: missing

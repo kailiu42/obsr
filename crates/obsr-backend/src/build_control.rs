@@ -1,14 +1,18 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 
+use obsr_db::build::jobs::{BuildJobRepository, PgBuildJobs, notify_sysrq};
 use obsr_db::build::meta::{BuildMetaRepository, PgBuildMeta};
 use obsr_db::build::prpa_state::{PgPrpaState, PrpaStateRepository};
 use obsr_db::build::{BuildError, Target};
 use obsr_db::events::{self, NewEvent};
-use obsr_model::events::{EventPayload, RepoAbortV1, RepoRebuildV1, RepoWipeV1};
-use obsr_model::types::{Arch, MultibuildName, PackageCode, ProjectName, Prpa, RepoName};
+use obsr_model::events::{
+    AbortMode, EventPayload, RepoAbortV1, RepoAbortV2, RepoRebuildV1, RepoWipeV1,
+};
+use obsr_model::types::{Arch, MultibuildName, PackageCode, ProjectName, Prpa, RepoName, SysrqKey};
 use sqlx::PgConnection;
 
+use crate::build_results::last_outcomes;
 use crate::{Backend, BackendError, build_targets};
 
 /// Selects the targets and packages affected by an authorized build command.
@@ -23,8 +27,11 @@ pub struct BuildControlQuery {
     pub arch: Option<Arch>,
     /// Limit the command to these packages or flavors; empty selects all packages.
     pub packages: Vec<MultibuildName>,
-    /// Limit the command to packages with this code in the scheduler snapshot.
+    /// Limit the command to packages with this code, using the scheduler snapshot by default.
     pub code: Option<PackageCode>,
+    /// Prefer the last build outcome when filtering by code, falling back to the scheduler snapshot.
+    /// Has no effect without `code`.
+    pub lastbuild: bool,
 }
 
 impl BuildControlQuery {
@@ -37,6 +44,7 @@ impl BuildControlQuery {
             arch: None,
             packages: Vec::new(),
             code: None,
+            lastbuild: false,
         }
     }
 }
@@ -73,6 +81,32 @@ pub trait BuildControl: Send + Sync {
         &self,
         query: &BuildControlQuery,
     ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    /// Requests replacement of dispatched or building jobs through the scheduler.
+    ///
+    /// Normal scheduling creates any replacement with a new job ID. Older schedulers
+    /// skip these requests during a rolling upgrade.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if target resolution or event append fails.
+    fn restart(
+        &self,
+        query: &BuildControlQuery,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
+
+    /// Sends a best-effort SysRq hint to each selected building attempt.
+    ///
+    /// No running job or listening worker is required, and delivery is not guaranteed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if target resolution, job lookup, or queuing the hints fails.
+    fn sysrq(
+        &self,
+        query: &BuildControlQuery,
+        key: SysrqKey,
+    ) -> impl Future<Output = Result<(), BackendError>> + Send;
 }
 
 impl BuildControl for Backend {
@@ -85,14 +119,17 @@ impl BuildControl for Backend {
             .await
             .map_err(BuildError::from)?;
         for (prpa, target) in targets(&mut tx, query).await? {
-            let packages = result_packages(&mut tx, &target, query).await?;
+            let packages = result_packages(&mut tx, &prpa, &target, query).await?;
             PgBuildMeta.delete_many(&mut tx, &target, &packages).await?;
             for package in event_packages(query, &packages) {
                 let mut event = RepoRebuildV1::new(prpa.project().clone());
                 event.repository = Some(prpa.repository().clone());
                 event.arch = Some(prpa.arch().clone());
                 event.package = package.cloned();
-                event.code = query.code.clone();
+                // The scheduler would reapply this filter against current packstatus.
+                if !query.lastbuild {
+                    event.code = query.code.clone();
+                }
                 append(&mut tx, &event).await?;
             }
         }
@@ -109,7 +146,7 @@ impl BuildControl for Backend {
             .map_err(BuildError::from)?;
         let mut selected = Vec::new();
         for (prpa, target) in targets(&mut tx, query).await? {
-            let packages = result_packages(&mut tx, &target, query).await?;
+            let packages = result_packages(&mut tx, &prpa, &target, query).await?;
             if query.code.is_none() || !packages.is_empty() {
                 selected.push((prpa, packages));
             }
@@ -143,17 +180,57 @@ impl BuildControl for Backend {
             .await
             .map_err(BuildError::from)?;
         for (prpa, target) in targets(&mut tx, query).await? {
-            let packages = if query.code.is_some() {
-                result_packages(&mut tx, &target, query).await?
-            } else {
-                dedup_packages(&query.packages)
-            };
+            let packages = job_packages(&mut tx, &prpa, &target, query).await?;
             for package in event_packages(query, &packages) {
                 let mut event = RepoAbortV1::new(prpa.project().clone());
                 event.repository = Some(prpa.repository().clone());
                 event.arch = Some(prpa.arch().clone());
                 event.package = package.cloned();
                 append(&mut tx, &event).await?;
+            }
+        }
+        tx.commit().await.map_err(BuildError::from)?;
+        Ok(())
+    }
+
+    async fn restart(&self, query: &BuildControlQuery) -> Result<(), BackendError> {
+        let mut tx = self
+            .db
+            .pool()
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .await
+            .map_err(BuildError::from)?;
+        for (prpa, target) in targets(&mut tx, query).await? {
+            let packages = job_packages(&mut tx, &prpa, &target, query).await?;
+            for package in event_packages(query, &packages) {
+                let mut event = RepoAbortV2::new(prpa.project().clone(), AbortMode::Restart);
+                event.repository = Some(prpa.repository().clone());
+                event.arch = Some(prpa.arch().clone());
+                event.package = package.cloned();
+                append(&mut tx, &event).await?;
+            }
+        }
+        tx.commit().await.map_err(BuildError::from)?;
+        Ok(())
+    }
+
+    async fn sysrq(&self, query: &BuildControlQuery, key: SysrqKey) -> Result<(), BackendError> {
+        let mut tx = self
+            .db
+            .pool()
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .await
+            .map_err(BuildError::from)?;
+        let whole_target = query.code.is_none() && query.packages.is_empty();
+        for (prpa, target) in targets(&mut tx, query).await? {
+            let packages = job_packages(&mut tx, &prpa, &target, query).await?;
+            if !whole_target && packages.is_empty() {
+                continue;
+            }
+            for job in PgBuildJobs.building_jobs(&mut tx, &target).await? {
+                if whole_target || packages.binary_search(&job.package_name).is_ok() {
+                    notify_sysrq(&mut tx, job.job, key).await?;
+                }
             }
         }
         tx.commit().await.map_err(BuildError::from)?;
@@ -183,8 +260,23 @@ fn dedup_packages(packages: &[MultibuildName]) -> Vec<MultibuildName> {
         .collect()
 }
 
+// Returns sorted, unique package names for events and SysRq membership checks.
+async fn job_packages(
+    conn: &mut PgConnection,
+    prpa: &Prpa,
+    target: &Target,
+    query: &BuildControlQuery,
+) -> Result<Vec<MultibuildName>, BuildError> {
+    if query.code.is_some() {
+        result_packages(conn, prpa, target, query).await
+    } else {
+        Ok(dedup_packages(&query.packages))
+    }
+}
+
 async fn result_packages(
     conn: &mut PgConnection,
+    prpa: &Prpa,
     target: &Target,
     query: &BuildControlQuery,
 ) -> Result<Vec<MultibuildName>, BuildError> {
@@ -218,13 +310,25 @@ async fn result_packages(
     let Some(code) = &query.code else {
         return Ok(candidates);
     };
+    let outcomes = if query.lastbuild {
+        Some(last_outcomes(conn, prpa, &candidates).await?)
+    } else {
+        None
+    };
     Ok(candidates
         .into_iter()
         .filter(|name| {
-            snapshot
+            outcomes
                 .as_ref()
-                .and_then(|snapshot| snapshot.packages.get(name))
-                .map_or(code == &PackageCode::Unknown, |status| &status.code == code)
+                .and_then(|outcomes| outcomes.get(name))
+                .or_else(|| {
+                    snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.packages.get(name))
+                        .map(|status| &status.code)
+                })
+                .unwrap_or(&PackageCode::Unknown)
+                == code
         })
         .collect())
 }

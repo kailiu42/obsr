@@ -3,30 +3,37 @@ module publishing {
   import protocol_types.* from "./types"
   import time.* from "../common/time"
 
-  pure val MAX_GEN = 12
+  // At most two import and four withdrawal rounds, plus faulted rounds.
+  // Six successful rounds cost two writes each; five faults can each strand
+  // one Begin, and Fail and Unpublish can each write once more.
+  pure val MAX_GEN = 20
   pure val GRACE_TICKS = 1
 
   // Zero denotes a null pointer or the absence of an advisory lock owner.
-  type Publisher = { phase: str, generation: int, inputs: Set[int], target: int }
-  type Snapshot = { owner: int, inputs: Set[int], sealed: bool, grace: int }
+  type Publisher = {
+    phase: str, generation: int, inputs: Set[int], withdrawals: Set[int], target: int
+  }
+  type Snapshot = { owner: int, inputs: Set[int], withdrawals: Set[int], sealed: bool, grace: int }
   type PubGhost = {
     sealedOk: bool, sourceOk: bool, fenceOk: bool, gcOk: bool,
     currentFloor: int, monotone: bool, edgesOk: bool, edges: Set[(str, str)]
   }
   type PubState = {
     actors: int -> Publisher, lock: int,
-    status: str, generation: int, beginOwner: int, pg: int, pgInputs: Set[int],
+    status: str, generation: int, beginOwner: int, pg: int, pgInputs: Set[int], pgApplied: Set[int],
     snapshots: int -> Snapshot, current: int,
-    inputs: Set[int], pending: bool, unpublished: bool,
+    inputs: Set[int], withdrawals: Set[int], pending: bool, unpublished: bool,
     ghost: PubGhost
   }
 
-  pure val idlePublisher: Publisher = { phase: "idle", generation: 0, inputs: Set(), target: 0 }
+  pure val idlePublisher: Publisher = {
+    phase: "idle", generation: 0, inputs: Set(), withdrawals: Set(), target: 0
+  }
   pure val pubInit: PubState = {
     actors: ids.mapBy(_ => idlePublisher), lock: 0,
-    status: "absent", generation: 0, beginOwner: 0, pg: 0, pgInputs: Set(),
+    status: "absent", generation: 0, beginOwner: 0, pg: 0, pgInputs: Set(), pgApplied: Set(),
     snapshots: Map(), current: 0,
-    inputs: Set(), pending: false, unpublished: false,
+    inputs: Set(), withdrawals: Set(), pending: false, unpublished: false,
     ghost: {
       sealedOk: true, sourceOk: true, fenceOk: true, gcOk: true,
       currentFloor: 0, monotone: true, edgesOk: true, edges: Set()
@@ -43,8 +50,9 @@ module publishing {
   pure def metaNeedsSigner(p: PubState, i: int): bool =
     p.snapshots.keys().contains(p.actors.get(i).generation)
 
-  pure def needsBuild(p: PubState): bool =
-    p.pending and not(p.inputs.subseteq(p.pgInputs))
+  pure def withdrawalsCovered(p: PubState): bool = p.withdrawals.subseteq(p.pgApplied)
+  pure def covered(p: PubState): bool = p.inputs.subseteq(p.pgInputs) and withdrawalsCovered(p)
+  pure def needsBuild(p: PubState): bool = p.pending and not(covered(p))
   pure def cas(p: PubState, a: Publisher): bool =
     p.status == "publishing" and p.generation == a.generation
   pure def building(a: Publisher): bool =
@@ -78,11 +86,13 @@ module publishing {
     val creator = if (hasDirectory) p.snapshots.get(g).owner else i
     val immutable = if (linked(p, g)) {
       val old = p.snapshots.get(g)
-      s.sealed and s.owner == old.owner and s.inputs == old.inputs
+      s.sealed and s.owner == old.owner and s.inputs == old.inputs and s.withdrawals == old.withdrawals
     } else true
     val signed = not(s.sealed) or p.actors.get(i).phase == "signed"
-    val sourced = if (hasDirectory) p.snapshots.get(g).inputs == s.inputs
-                  else s.inputs.subseteq(p.inputs)
+    val sourced = if (hasDirectory) {
+      val old = p.snapshots.get(g)
+      s.inputs == old.inputs and s.withdrawals == old.withdrawals
+    } else s.inputs.subseteq(p.inputs) and s.withdrawals == p.withdrawals
     {
       ...p, snapshots: p.snapshots.put(g, s),
       ghost: {
@@ -122,6 +132,9 @@ module publishing {
 
   pure def canPub(p: PubState, e: Event, c: Config): bool =
     if (e.kind == "EnvImport") ids.contains(e.j) and not(p.inputs.contains(e.j))
+    // Each import supplies a single generation for a distinct architecture.
+    // Withdraw one of its published inputs; same-generation repeats coalesce.
+    else if (e.kind == "Withdraw") p.pgInputs.contains(e.j) and not(p.withdrawals.contains(e.j))
     else if (e.kind == "Tick") canAge(p)
     else if (e.kind == "Redeliver") requested(p) > 0 and not(withdrawn(p)) and not(p.pending)
     else if (not(ids.contains(e.i))) false
@@ -154,6 +167,8 @@ module publishing {
   pure def pubNext(p: PubState, e: Event, c: Config): PubState =
     if (e.kind == "EnvImport")
       { ...p, inputs: p.inputs.union(Set(e.j)), pending: true, unpublished: false }
+    else if (e.kind == "Withdraw")
+      { ...p, withdrawals: p.withdrawals.union(Set(e.j)), pending: true }
     else if (e.kind == "Tick") age(p)
     // Redelivery can reopen an acknowledged demand but cannot force a rebuild
     // if PG already covers it. An unacknowledged request needs no reinsertion.
@@ -180,8 +195,10 @@ module publishing {
       } else if (e.kind == "Stage") {
         // P3: stage in this generation's unique temporary directory.
         // Generation models generation+nonce without PITR in this protocol.
-        val staged = writeSnapshot(p, i, g, { owner: i, inputs: p.inputs, sealed: false, grace: GRACE_TICKS })
-        setActor(staged, i, { ...a, phase: "staged", inputs: p.inputs })
+        val staged = writeSnapshot(p, i, g, {
+          owner: i, inputs: p.inputs, withdrawals: p.withdrawals, sealed: false, grace: GRACE_TICKS
+        })
+        setActor(staged, i, { ...a, phase: "staged", inputs: p.inputs, withdrawals: p.withdrawals })
       } else if (e.kind == "Meta")
         // P4: OBSR-22 generates repository metadata.
         // GC can remove a superseded temporary directory; release the session.
@@ -203,7 +220,7 @@ module publishing {
         // A stale process retains the directory for GC, not the request.
         if (cas(p, a) or c.bugs.contains("switch_no_cas")) {
           val switched = writeRow(p, "published", 0)
-          val after = { ...switched, pg: g, pgInputs: a.inputs,
+          val after = { ...switched, pg: g, pgInputs: a.inputs, pgApplied: a.withdrawals,
             ghost: switched.ghost.with("fenceOk", p.ghost.fenceOk and cas(p, a) and p.beginOwner == i)
           }
           val phase = if (a.phase == "preflipped") "flipped" else "switched"
@@ -218,9 +235,9 @@ module publishing {
           setActor(linkCurrent(p, target), i, a.with("phase", "flipped"))
         }
       } else if (e.kind == "Ack") {
-        // P9: do not acknowledge a newer request that arrived during the build.
-        val covered = p.inputs.subseteq(p.pgInputs) or c.bugs.contains("ack_without_check")
-        finish(p.with("pending", p.pending and not(covered)), i)
+        // P9: a newer import or withdrawal can arrive after Stage.
+        val satisfied = covered(p) or c.bugs.contains("ack_without_check")
+        finish(p.with("pending", p.pending and not(satisfied)), i)
       } else if (e.kind == "GC") {
         // P10: under the volume lock, rename into .trash before recursive
         // deletion. The rename is the modeled instant of directory removal.
@@ -241,6 +258,7 @@ module publishing {
         val unpublished = writeRow(p, "unpublished", 0)
         setActor({
           ...unpublished, pg: 0, pgInputs: Set(), pending: false, unpublished: true,
+          withdrawals: Set(), pgApplied: Set(),
           ghost: unpublished.ghost.with("currentFloor", 0)
         }, i, idlePublisher.with("phase", "switched"))
       } else if (e.kind == "LockLoss")
@@ -256,15 +274,17 @@ module publishing {
 
   pure def ps1(p: PubState): bool =
     p.ghost.sealedOk and (p.pg == 0 or linked(p, p.pg)) and (p.current == 0 or linked(p, p.current))
-  pure def ps2Pub(p: PubState): bool =
-    p.ghost.sourceOk and p.snapshots.keys().forall(g => p.snapshots.get(g).inputs.subseteq(p.inputs))
+  pure def ps2Pub(p: PubState): bool = p.ghost.sourceOk and p.snapshots.keys().forall(g => {
+    val s = p.snapshots.get(g)
+    s.inputs.subseteq(p.inputs) and s.withdrawals.subseteq(s.inputs)
+  })
   pure def ps4(p: PubState): bool = p.ghost.fenceOk
   pure def ps5(p: PubState): bool = p.ghost.gcOk
   pure def ps6(p: PubState): bool = p.ghost.monotone
   pure def ps7(p: PubState): bool = {
     val repair = ids.exists(i =>
       Set("switched", "acquired", "down", "needsRecover").contains(p.actors.get(i).phase))
-    val demand = withdrawn(p) or p.inputs.subseteq(p.pgInputs) or p.pending or
+    val demand = withdrawn(p) or covered(p) or p.pending or
       ids.exists(i => building(p.actors.get(i)))
     (converged(p) or repair) and demand
   }
