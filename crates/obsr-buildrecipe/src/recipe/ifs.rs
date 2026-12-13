@@ -25,42 +25,55 @@ impl IfBranch {
 }
 
 #[derive(Default)]
-pub(super) struct IfStack(Vec<IfBranch>);
+pub(super) struct IfStack {
+    frames: Vec<IfBranch>,
+    inactive: usize,
+}
 
 impl IfStack {
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.frames.is_empty()
     }
 
     pub(super) fn is_active(&self) -> bool {
-        self.0.iter().all(IfBranch::is_active)
+        self.inactive == 0
     }
 
     pub(super) fn push(&mut self, condition: bool) {
-        self.0.push(IfBranch::new(condition));
+        self.frames.push(IfBranch::new(condition));
+        self.inactive += usize::from(!condition);
     }
 
     /// A true result removes the old frame so the caller can push the new test result.
     pub(super) fn elif(&mut self) -> Result<bool, RecipeError> {
         let last = self
-            .0
+            .frames
             .last_mut()
             .ok_or(RecipeError::Malformed("elif without if"))?;
+        let was_active = last.is_active();
         if last.elif() {
-            self.pop();
+            // The frame was inactive before `elif` and is now removed.
+            self.frames.pop();
+            self.inactive -= 1;
             return Ok(true);
         }
+        self.inactive += usize::from(was_active);
         Ok(false)
     }
 
     pub(super) fn otherwise(&mut self) {
-        if let Some(last) = self.0.last_mut() {
+        if let Some(last) = self.frames.last_mut() {
+            let was_active = last.is_active();
             last.otherwise();
+            self.inactive =
+                self.inactive - usize::from(!was_active) + usize::from(!last.is_active());
         }
     }
 
     pub(super) fn pop(&mut self) {
-        self.0.pop();
+        if let Some(last) = self.frames.pop() {
+            self.inactive -= usize::from(!last.is_active());
+        }
     }
 }
 
@@ -93,7 +106,7 @@ mod tests {
                     Just(Event::Else),
                     Just(Event::Fi),
                 ],
-                0..=12,
+                0..=64,
             ),
         ) {
             let mut stack = IfStack::default();

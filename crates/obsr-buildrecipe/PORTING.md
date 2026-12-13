@@ -84,10 +84,16 @@ the ports return `RecipeError::Malformed`.
 
 The ports reject recipes over 4 MiB with `RecipeError::ResourceLimit`.
 PKGBUILD and APKBUILD each have a budget of 33,554,432 work units per
-parse. PKGBUILD counts expansion bytes. APKBUILD counts bytes scanned
-and produced during expansion, including variable reads and replacement
-output. Each glob search costs the translated pattern length times the
-word length (at least one byte), even on cache hits. Compilation costs
+parse. PKGBUILD charges each line read (including a separator), bytes
+scanned for quoting and variable expansion, and encoded or substituted
+bytes before writing them. Quote processing and array continuation scans
+are linear; checking whether nested branches are active takes constant
+time. Matching a long condition still takes time linear in the line
+length, up to the input limit. Assignment matching stops at the value.
+APKBUILD counts bytes scanned and produced during expansion, including
+variable reads and replacement output. Each glob search costs the
+translated pattern length times the word length (at least one byte),
+even on cache hits. Compilation costs
 another 512 units per translated pattern byte. Work beyond this budget
 or APKBUILD expansion deeper than 64 levels returns `ResourceLimit`;
 upstream has no equivalent budget. Like upstream, APKBUILD stops replaying
@@ -108,7 +114,7 @@ these per-parse peaks (excluding synthetic limit cases).
 | `.dsc` input bytes | 219407 | 4194304 | 19.1× |
 | `debian/control` input bytes | 561952 | 4194304 | 7.46× |
 | PKGBUILD input bytes | 60650 | 4194304 | 69.2× |
-| PKGBUILD expansion bytes | 57832 | 33554432 | 580.2× |
+| PKGBUILD work units | 134611 | 33554432 | 249.3× |
 | APKBUILD input bytes | 38501 | 4194304 | 108.9× |
 | APKBUILD work units | 2076242 | 33554432 | 16.2× |
 | APKBUILD nesting | 2 | 64 | 32× |
