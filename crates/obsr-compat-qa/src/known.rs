@@ -217,6 +217,13 @@ impl Known {
         })
     }
 
+    pub(crate) fn allows_selector(&self, report: &StepReport, selector: &str) -> bool {
+        self.differences.iter().any(|allowance| {
+            allowance.applies_to(&report.scenario, &report.step)
+                && matches!(&allowance.change, Change::Xml(path) if path == selector)
+        })
+    }
+
     pub(crate) fn note_expected(
         &mut self,
         report: &mut StepReport,

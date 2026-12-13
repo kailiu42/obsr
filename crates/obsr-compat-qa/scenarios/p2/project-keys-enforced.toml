@@ -1,0 +1,191 @@
+id = "p2/project-keys-enforced"
+description = "Compare project key deletion when signing requires a key on the project or an ancestor"
+tags = ["p2", "source", "stateful"]
+
+[[setup]]
+kind = "http"
+name = "capture-enforcement"
+identity = "admin"
+request = { method = "GET", path = "/configuration", headers = { Accept = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+capture = { original_enforcement = "/configuration/enforce_project_keys" }
+
+[[setup]]
+kind = "http"
+name = "disable-enforcement"
+identity = "admin"
+request = { method = "PUT", path = "/configuration", body = "<configuration><enforce_project_keys>off</enforce_project_keys></configuration>", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "reset-child"
+identity = "admin"
+request = { method = "DELETE", path = "/source/compat-keys-enforced:child?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "reset-parent"
+identity = "admin"
+request = { method = "DELETE", path = "/source/compat-keys-enforced?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "reset-top-level"
+identity = "admin"
+request = { method = "DELETE", path = "/source/compat-keys-enforced-top-level?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-parent"
+identity = "admin"
+request = { method = "PUT", path = "/source/compat-keys-enforced/_meta", body_file = "data/project-keys-enforced/parent.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-child"
+identity = "admin"
+request = { method = "PUT", path = "/source/compat-keys-enforced:child/_meta", body_file = "data/project-keys-enforced/child.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-top-level"
+identity = "admin"
+request = { method = "PUT", path = "/source/compat-keys-enforced-top-level/_meta", body_file = "data/project-keys-enforced/top-level.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-child-key"
+identity = "admin"
+request = { method = "POST", path = "/source/compat-keys-enforced:child?cmd=createkey" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+# Use a separate keyed top-level project so the child starts without an eligible ancestor key.
+[[setup]]
+kind = "http"
+name = "create-top-level-key"
+identity = "admin"
+request = { method = "POST", path = "/source/compat-keys-enforced-top-level?cmd=createkey" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "parent-has-no-own-key"
+identity = "admin"
+request = { method = "GET", path = "/source/compat-keys-enforced/_pubkey" }
+expect = { status = 404 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "enable-enforcement"
+identity = "admin"
+request = { method = "PUT", path = "/configuration", body = "<configuration><enforce_project_keys>on</enforce_project_keys></configuration>", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "child-maintainer-denied-before-enforcement"
+identity = "bob"
+request = { method = "DELETE", path = "/source/compat-keys-enforced:child/_pubkey", headers = { Accept = "application/xml" } }
+expect = { status = 403 }
+body = { kind = "xml" }
+headers = ["x-opensuse-errorcode"]
+
+[[steps]]
+kind = "http"
+name = "admin-cannot-delete-without-ancestor-key"
+identity = "admin"
+request = { method = "DELETE", path = "/source/compat-keys-enforced:child/_pubkey", headers = { Accept = "application/xml" } }
+expect = { status = 400, schema = "compat/oracle-key-constraint.rng" }
+headers = ["x-opensuse-errorcode"]
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "admin-cannot-delete-top-level-key"
+identity = "admin"
+request = { method = "DELETE", path = "/source/compat-keys-enforced-top-level/_pubkey", headers = { Accept = "application/xml" } }
+expect = { status = 400, schema = "compat/oracle-key-constraint.rng" }
+headers = ["x-opensuse-errorcode"]
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "ancestor-maintainer-creates-parent-key"
+identity = "alice"
+request = { method = "POST", path = "/source/compat-keys-enforced?cmd=createkey", headers = { Accept = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "ancestor-maintainer-deletes-child-key"
+identity = "alice"
+request = { method = "DELETE", path = "/source/compat-keys-enforced:child/_pubkey", headers = { Accept = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "ancestor-key-fallback"
+identity = "bob"
+request = { method = "GET", path = "/source/compat-keys-enforced:child/_keyinfo", headers = { Accept = "application/xml" } }
+expect = { status = 200 }
+# Compare the ancestor's project name, not the generated key material.
+body = { kind = "xml", mask = [
+    "/keyinfo/pubkey/@keyid",
+    "/keyinfo/pubkey/@fingerprint",
+    "/keyinfo/pubkey/@expires",
+    "/keyinfo/pubkey/@userid",
+    "/keyinfo/pubkey",
+] }
+
+[[teardown]]
+kind = "http"
+name = "restore-enforcement"
+identity = "admin"
+request = { method = "PUT", path = "/configuration", body = "<configuration><enforce_project_keys>{{original_enforcement}}</enforce_project_keys></configuration>", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "delete-child"
+identity = "admin"
+request = { method = "DELETE", path = "/source/compat-keys-enforced:child?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "delete-parent"
+identity = "admin"
+request = { method = "DELETE", path = "/source/compat-keys-enforced?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "delete-top-level"
+identity = "admin"
+request = { method = "DELETE", path = "/source/compat-keys-enforced-top-level?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

@@ -38,6 +38,15 @@ struct Location {
 impl Normalized {
     /// Compares XML structure, preserving known-selector locations on both sides.
     pub(crate) fn diff(&self, other: &Self) -> Vec<Difference> {
+        self.diff_with_checksum_order(other, true)
+    }
+
+    /// In an archive manifest, a reorder changes member order, not member contents.
+    pub(crate) fn diff_manifest(&self, other: &Self) -> Vec<Difference> {
+        self.diff_with_checksum_order(other, false)
+    }
+
+    fn diff_with_checksum_order(&self, other: &Self, strict_order: bool) -> Vec<Difference> {
         if self.canonical == other.canonical {
             return Vec::new();
         }
@@ -46,6 +55,7 @@ impl Normalized {
             right: other,
             left_signatures: signatures(&self.tree),
             right_signatures: signatures(&other.tree),
+            strict_order,
             differences: Vec::new(),
         };
         if self.tree.elements[0].expanded() == other.tree.elements[0].expanded() {
@@ -89,6 +99,7 @@ struct Comparison<'a> {
     right: &'a Normalized,
     left_signatures: Vec<Signature>,
     right_signatures: Vec<Signature>,
+    strict_order: bool,
     differences: Vec<Difference>,
 }
 
@@ -243,7 +254,7 @@ impl Comparison<'_> {
         if reordered && !(a.unordered && b.unordered) {
             self.record(
                 "order",
-                reorder_checksum,
+                self.strict_order && reorder_checksum,
                 Some((a_target, None)),
                 Some((b_target, None)),
                 Detail::None,

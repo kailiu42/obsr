@@ -25,6 +25,13 @@ if ! git -C "$checkout" diff --quiet HEAD --; then
     exit 1
 fi
 
+# Use the development signer's public key for the global _keyinfo fallback.
+# start_development_backend uses this same file for gpg_standard_key.
+sed 's|^#our \$keyfile = .*|our $keyfile = "/etc/ourkeyfile.asc";|' \
+    "$checkout/src/backend/BSConfig.pm.template" > "$oracle_dir/BSConfig.pm"
+# A previous backend run may have replaced the file as root.
+mv -f "$oracle_dir/BSConfig.pm" "$checkout/src/backend/BSConfig.pm"
+
 # The floating frontend image can move past Ruby 3.4, but the pinned
 # Procfile's binstubs use distro-specific Ruby 3.4 shebangs. Start the same
 # processes through Bundler and the image's Ruby without editing the checkout.
@@ -38,6 +45,10 @@ services:
     image: $project-frontend
     command: ["foreman", "start", "-p", "3000", "-f", "/obs/src/api/Procfile.oracle"]
     volumes:
+      - type: bind
+        source: "$oracle_scripts/configuration.rb"
+        target: /obs/src/api/config/initializers/compat_configuration.rb
+        read_only: true
       - type: bind
         source: "$oracle_dir/Procfile.oracle"
         target: /obs/src/api/Procfile.oracle
@@ -116,6 +127,9 @@ wait_for 'Admin GET /source?deleted=1' 120 http_ok '/source?deleted=1' --user Ad
 
 # Confirming a user can create a home project through the backend.
 "${compose[@]}" exec -T frontend bundle exec ruby bin/rails runner - <<'RUBY'
+# dev:bootstrap ran before the backend started. Sync the instance name
+# used by _buildconfig before the first request, not just after a key test.
+Configuration.first.write_to_backend
 %w[alice bob].each do |login|
   user = User.find_or_initialize_by(login: login)
   user.update!(email: "#{login}@example.test", realname: "#{login.capitalize} Developer",
@@ -134,6 +148,16 @@ workers_ready() {
     [[ $(grep -c '<idle ' <<< "$status") == 2 ]]
 }
 wait_for 'both development workers' 180 workers_ready
+
+# Restoring enforce_project_keys=on after P2 also activates it on the
+# source server. Give Alice's subprojects an ancestor key so repo setup
+# does not add an "autocreate key" revision to P1 metadata histories.
+if ! http_ok /source/home:alice/_pubkey --user Admin:opensuse; then
+    curl --disable --silent --show-error --fail --noproxy '*' --max-time 120 \
+        --user Admin:opensuse --request POST --output /dev/null \
+        'http://127.0.0.1:3000/source/home:alice?cmd=createkey'
+    http_ok /source/home:alice/_pubkey --user Admin:opensuse
+fi
 
 # Inspect the exact images used by the containers, not the mutable tags.
 image_args=()

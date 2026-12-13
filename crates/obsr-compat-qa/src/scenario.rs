@@ -154,6 +154,7 @@ pub(crate) struct Expect {
 #[serde(from = "BodyConfig")]
 pub(crate) enum Body {
     Xml(xml::Options),
+    Cpio,
     Bytes,
     Text,
     Ignore,
@@ -163,6 +164,7 @@ pub(crate) enum Body {
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 enum BodyConfig {
     Xml(xml::Options),
+    Cpio {},
     Bytes {},
     Text {},
     Ignore {},
@@ -172,6 +174,7 @@ impl From<BodyConfig> for Body {
     fn from(config: BodyConfig) -> Self {
         match config {
             BodyConfig::Xml(options) => Self::Xml(options),
+            BodyConfig::Cpio {} => Self::Cpio,
             BodyConfig::Bytes {} => Self::Bytes,
             BodyConfig::Text {} => Self::Text,
             BodyConfig::Ignore {} => Self::Ignore,
@@ -366,6 +369,11 @@ fn validate_step(step: &mut Step, directory: &Path, setup: bool) -> Result<()> {
     if let Body::Xml(options) = &step.body {
         options.validate()?;
     }
+    ensure!(
+        !matches!(step.body, Body::Cpio)
+            || (step.expect.schema.is_none() && step.expect.oracle_schema.is_none()),
+        "cpio responses cannot be validated against an XML schema"
+    );
     names.clear();
     for name in &mut step.headers {
         let header = comparable_header(name)?;

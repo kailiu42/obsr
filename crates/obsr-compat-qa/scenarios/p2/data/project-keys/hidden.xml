@@ -1,0 +1,7 @@
+<project name="compat-keys:hidden">
+  <title>Hidden project keys fixture</title>
+  <description/>
+  <access>
+    <disable/>
+  </access>
+</project>

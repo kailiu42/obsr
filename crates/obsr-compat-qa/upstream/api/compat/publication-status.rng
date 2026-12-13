@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- bs_repserver published_status emits this subset of BSXML.pm $buildstatus. -->
+<element xmlns="http://relaxng.org/ns/structure/1.0"
+         datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes"
+         name="status">
+  <attribute name="code">
+    <choice>
+      <value>unknown</value>
+      <value>building</value>
+      <value>succeeded</value>
+      <value>failed</value>
+    </choice>
+  </attribute>
+  <optional><element name="details"><text/></element></optional>
+  <optional><element name="starttime"><data type="nonNegativeInteger"/></element></optional>
+  <optional><element name="endtime"><data type="nonNegativeInteger"/></element></optional>
+  <optional><element name="buildid"><text/></element></optional>
+</element>

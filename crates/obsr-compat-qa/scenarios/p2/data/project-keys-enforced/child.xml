@@ -1,0 +1,5 @@
+<project name="compat-keys-enforced:child">
+  <title>Enforced project keys child</title>
+  <description/>
+  <person userid="bob" role="maintainer"/>
+</project>

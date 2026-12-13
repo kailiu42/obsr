@@ -1,0 +1,10 @@
+<project name="home:alice:compat-build-commands">
+  <title>Compatibility build commands</title>
+  <description>Build commands for a package that never enters the build queue.</description>
+  <publish>
+    <disable/>
+  </publish>
+  <repository name="standard">
+    <arch>x86_64</arch>
+  </repository>
+</project>

@@ -1,0 +1,14 @@
+<project name="home:alice:compat-osc-build-hidden">
+  <title>Hidden osc build downloads</title>
+  <description>Private project for testing build endpoint visibility.</description>
+  <person userid="alice" role="maintainer"/>
+  <access>
+    <disable/>
+  </access>
+  <publish>
+    <disable/>
+  </publish>
+  <repository name="standard">
+    <arch>x86_64</arch>
+  </repository>
+</project>

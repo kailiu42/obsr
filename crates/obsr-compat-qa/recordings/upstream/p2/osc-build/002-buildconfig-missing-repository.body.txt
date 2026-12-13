@@ -1,0 +1,22 @@
+%define _project home:alice:compat-osc-build
+
+### from home:alice:compat-osc-build
+%define _repository missing
+%define _is_this_project 1
+%define _is_in_project 1
+#!!line home:alice:compat-osc-build:0
+Type: spec
+Preinstall: compat-filesystem
+VMinstall: compat-libc
+Prefer: compat-alt-b
+
+Macros:
+%vendor obs://private/home:alice:compat-osc-build
+%_project home:alice:compat-osc-build
+
+%distribution home:alice:compat-osc-build / missing
+%_project home:alice:compat-osc-build
+
+### from home:alice:compat-osc-build
+%_repository missing
+%compat_osc_build 1

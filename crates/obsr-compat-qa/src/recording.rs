@@ -281,7 +281,7 @@ fn body_name(index: usize, step: &Step) -> String {
     let ext = match step.body {
         Body::Xml(_) => "xml",
         Body::Text => "txt",
-        Body::Bytes | Body::Ignore => "bin",
+        Body::Cpio | Body::Bytes | Body::Ignore => "bin",
     };
     format!("{:03}-{}.body.{ext}", index + 1, step.name)
 }

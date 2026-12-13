@@ -2,6 +2,7 @@
 
 mod checksum;
 mod compare;
+mod cpio;
 mod e2e;
 mod http;
 mod known;

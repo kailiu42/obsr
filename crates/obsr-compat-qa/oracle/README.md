@@ -26,6 +26,12 @@ and the public names and emails from the kind realm. The disposable MariaDB uses
 `READ COMMITTED` so that project cleanup sees log entries committed by the
 background job while the project is being deleted.
 
+The web process reads uncached state and runs configuration writes and project
+log inserts inline. This keeps visibility changes and teardown ordered with
+the HTTP requests. The backend exposes the development signer's global
+public key. `home:alice` has a signing key so restoring key enforcement
+after P2 does not introduce extra key revisions in P1 subprojects.
+
 From the repository root:
 
 ```sh

@@ -1,0 +1,196 @@
+{
+  "format": 2,
+  "scenario": "p2/build-views",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:dfce6b13bc813300908cd800c73a57aa9d62245edaf37b6aea85a8ebf46a67e1",
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "versrel",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-views/_result?view=versrel",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "eee0b95794b2bf4a04eee0dc8cfcc64b",
+      "size": 483,
+      "retained": true
+    },
+    {
+      "name": "project-lastfailures",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-views/_jobhistory?code=lastfailures",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "bba66d888d4d33edc28436c4cd3b3302",
+      "size": 15,
+      "retained": true
+    },
+    {
+      "name": "repo-lastfailures",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-views/standard/x86_64/_jobhistory?code=lastfailures&package=unresolvable",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "bba66d888d4d33edc28436c4cd3b3302",
+      "size": 15,
+      "retained": true
+    },
+    {
+      "name": "repo-status",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-views/standard/x86_64?view=status",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "98c4ad940e6677786a1ff5a7302b6bc4",
+      "size": 89,
+      "retained": true
+    },
+    {
+      "name": "publishedpath",
+      "method": "GET",
+      "path": "/published/home:alice:compat-build-views/standard?view=publishedpath",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "4415fc35263b528c7afcb00bb54835dc",
+      "size": 151,
+      "retained": true
+    },
+    {
+      "name": "publishedpath-medium",
+      "method": "GET",
+      "path": "/published/home:alice:compat-build-views/standard?view=publishedpath&medium=x",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "40d44a3ebc50712c0909cd0e74a5bc66",
+      "size": 169,
+      "retained": true
+    },
+    {
+      "name": "published-status",
+      "method": "GET",
+      "path": "/published/home:alice:compat-build-views/standard?view=status",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "9feca92bec6b4992fb2664c4f2fbb9b4",
+      "size": 25,
+      "retained": true
+    },
+    {
+      "name": "link-log",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-views/standard/x86_64/linked/_log",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "c17f021deb4f85faad09345520cc0f1e",
+      "size": 72,
+      "retained": true
+    },
+    {
+      "name": "link-log-entry",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-views/standard/x86_64/linked/_log?view=entry",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "96cb353ab66ad9a542c3d21a0edda8b4",
+      "size": 58,
+      "retained": true
+    },
+    {
+      "name": "link-log-offset",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-views/standard/x86_64/linked/_log?start=1",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 404,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "0f839d40102d24467d4a18bd7fc6836f",
+      "size": 168,
+      "retained": true
+    },
+    {
+      "name": "hidden-versrel",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-views-hidden/_result?view=versrel",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "5aa5c755e501d887c3c6058bfe0b82d4",
+      "size": 119,
+      "retained": true
+    },
+    {
+      "name": "hidden-lastfailures",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-views-hidden/_jobhistory?code=lastfailures",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "5aa5c755e501d887c3c6058bfe0b82d4",
+      "size": 119,
+      "retained": true
+    },
+    {
+      "name": "hidden-repo-status",
+      "method": "GET",
+      "path": "/build/home:alice:compat-build-views-hidden/standard/x86_64?view=status",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "5aa5c755e501d887c3c6058bfe0b82d4",
+      "size": 119,
+      "retained": true
+    }
+  ]
+}

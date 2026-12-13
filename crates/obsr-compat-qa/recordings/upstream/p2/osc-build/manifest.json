@@ -1,0 +1,131 @@
+{
+  "format": 2,
+  "scenario": "p2/osc-build",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:dfce6b13bc813300908cd800c73a57aa9d62245edaf37b6aea85a8ebf46a67e1",
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "buildconfig",
+      "method": "GET",
+      "path": "/build/home:alice:compat-osc-build/standard/_buildconfig",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/plain",
+      "headers": {},
+      "md5": "c3b372aa84690bce01b25c492d11a97c",
+      "size": 545,
+      "retained": true
+    },
+    {
+      "name": "buildconfig-missing-repository",
+      "method": "GET",
+      "path": "/build/home:alice:compat-osc-build/missing/_buildconfig",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/plain",
+      "headers": {},
+      "md5": "be544977c33c3ad2202ee69e2b4668bf",
+      "size": 553,
+      "retained": true
+    },
+    {
+      "name": "buildconfig-hidden-project",
+      "method": "GET",
+      "path": "/build/home:alice:compat-osc-build-hidden/standard/_buildconfig",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "2a3aacd3b25f2f1a2de5117d96ea2656",
+      "size": 117,
+      "retained": true
+    },
+    {
+      "name": "repository-binaries",
+      "method": "GET",
+      "path": "/build/home:alice:compat-osc-build/standard/x86_64/_repository",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "699e81c8cedd3fac79e048b0c5107f48",
+      "size": 277,
+      "retained": true
+    },
+    {
+      "name": "repository-cpio",
+      "method": "GET",
+      "path": "/build/home:alice:compat-osc-build/standard/x86_64/_repository?view=cpio&binary=compat-alt-b&binary=compat-libc&binary=compat-missing",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/x-cpio",
+      "headers": {},
+      "md5": "6e2d4d51c27af24ea0883f5326de8596",
+      "size": 13076,
+      "retained": true
+    },
+    {
+      "name": "repository-binary-download",
+      "method": "GET",
+      "path": "/build/home:alice:compat-osc-build/standard/x86_64/_repository/compat-alt-b",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/x-rpm",
+      "headers": {},
+      "md5": "f76894d168ae5dd5ec79355c75d0ca41",
+      "size": 6295,
+      "retained": true
+    },
+    {
+      "name": "repository-binary-missing",
+      "method": "GET",
+      "path": "/build/home:alice:compat-osc-build/standard/x86_64/_repository/compat-missing",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 404,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "7e134d17599dd08094fc552533702cdd",
+      "size": 140,
+      "retained": true
+    },
+    {
+      "name": "repository-cpio-hidden-project",
+      "method": "GET",
+      "path": "/build/home:alice:compat-osc-build-hidden/standard/x86_64/_repository?view=cpio&binary=compat-alt-b",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "2a3aacd3b25f2f1a2de5117d96ea2656",
+      "size": 117,
+      "retained": true
+    }
+  ]
+}

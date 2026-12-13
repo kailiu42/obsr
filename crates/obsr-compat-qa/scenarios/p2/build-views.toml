@@ -1,0 +1,219 @@
+id = "p2/build-views"
+description = "Compare settled build and publication views, source-link diagnostics, and hidden project reads"
+tags = ["build", "stateful"]
+
+[[setup]]
+kind = "http"
+name = "remove-old-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-build-views?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "remove-old-hidden-project"
+identity = "admin"
+request = { method = "DELETE", path = "/source/home:alice:compat-build-views-hidden?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-build-views/_meta", body_file = "data/build-views/project.xml", headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-hidden-project"
+identity = "admin"
+request = { method = "PUT", path = "/source/home:alice:compat-build-views-hidden/_meta", body_file = "data/build-views/hidden.xml", headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "set-config"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-build-views/_config", body_file = "data/build-views/prjconf", headers = { "content-type" = "text/plain" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-unresolvable"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-build-views/unresolvable/_meta", body_file = "data/build-views/unresolvable.xml", headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "upload-unresolvable"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-build-views/unresolvable/unresolvable.spec", body_file = "data/build-views/unresolvable.spec", headers = { "content-type" = "text/plain" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-link"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-build-views/linked/_meta", body_file = "data/build-views/linked.xml", headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-link-target"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-build-views/missing/_meta", body = '<package name="missing" project="home:alice:compat-build-views"><title>Temporary target</title><description>Removed after linking</description></package>', headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "upload-link"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-build-views/linked/_link", body_file = "data/build-views/_link", headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+# Rails checks that the target exists at upload time.
+[[setup]]
+kind = "http"
+name = "remove-link-target"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-build-views/missing" }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "versrel"
+identity = "alice"
+request = { method = "GET", path = "/build/home:alice:compat-build-views/_result?view=versrel" }
+expect = { status = 200 }
+until = [
+    { selector = "//result/@dirty", absent = true },
+    # The scheduler can be clean while the publisher still has work.
+    { selector = "//result[@code='finished']", absent = true },
+    { selector = "//result[@code='publishing']", absent = true },
+    { selector = "//status[@package='unresolvable']/@package", equals = "unresolvable" },
+    { selector = "//status[@package='linked']/@package", equals = "linked" },
+]
+body = { kind = "xml" }
+
+# A success followed by a failure needs real builds; the deterministic fixture has no job history.
+[[steps]]
+kind = "http"
+name = "project-lastfailures"
+identity = "alice"
+request = { method = "GET", path = "/build/home:alice:compat-build-views/_jobhistory?code=lastfailures" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "repo-lastfailures"
+identity = "alice"
+request = { method = "GET", path = "/build/home:alice:compat-build-views/standard/x86_64/_jobhistory?code=lastfailures&package=unresolvable" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "repo-status"
+identity = "alice"
+request = { method = "GET", path = "/build/home:alice:compat-build-views/standard/x86_64?view=status" }
+expect = { status = 200, schema = "compat/repository-status.rng" }
+# The upstream scheduler seeds the identifier with the clock. Its presence
+# is required on the oracle; only OBSR-142 allows the candidate to omit it.
+body = { kind = "xml", mask = ["/status/buildid"] }
+
+[[steps]]
+kind = "http"
+name = "publishedpath"
+identity = "alice"
+request = { method = "GET", path = "/published/home:alice:compat-build-views/standard?view=publishedpath" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "publishedpath-medium"
+identity = "alice"
+request = { method = "GET", path = "/published/home:alice:compat-build-views/standard?view=publishedpath&medium=x" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+# A real publication's download location and build ID require a successful build.
+[[steps]]
+kind = "http"
+name = "published-status"
+identity = "alice"
+request = { method = "GET", path = "/published/home:alice:compat-build-views/standard?view=status" }
+expect = { status = 200, schema = "compat/publication-status.rng" }
+until = [{ selector = "/status[@code='building']", absent = true }]
+body = { kind = "xml", mask = [
+    { selector = "/status/starttime", optional = true },
+    { selector = "/status/endtime", optional = true },
+] }
+
+[[steps]]
+kind = "http"
+name = "link-log"
+identity = "alice"
+request = { method = "GET", path = "/build/home:alice:compat-build-views/standard/x86_64/linked/_log" }
+expect = { status = 200 }
+body = { kind = "text" }
+
+[[steps]]
+kind = "http"
+name = "link-log-entry"
+identity = "alice"
+request = { method = "GET", path = "/build/home:alice:compat-build-views/standard/x86_64/linked/_log?view=entry" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "link-log-offset"
+identity = "alice"
+request = { method = "GET", path = "/build/home:alice:compat-build-views/standard/x86_64/linked/_log?start=1" }
+expect = { status = 404 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "hidden-versrel"
+identity = "bob"
+request = { method = "GET", path = "/build/home:alice:compat-build-views-hidden/_result?view=versrel" }
+expect = { status = 404 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "hidden-lastfailures"
+identity = "bob"
+request = { method = "GET", path = "/build/home:alice:compat-build-views-hidden/_jobhistory?code=lastfailures" }
+expect = { status = 404 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "hidden-repo-status"
+identity = "bob"
+request = { method = "GET", path = "/build/home:alice:compat-build-views-hidden/standard/x86_64?view=status" }
+expect = { status = 404 }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "remove-hidden-project"
+identity = "admin"
+request = { method = "DELETE", path = "/source/home:alice:compat-build-views-hidden?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "remove-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-build-views?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

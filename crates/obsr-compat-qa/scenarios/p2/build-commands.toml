@@ -1,0 +1,150 @@
+id = "p2/build-commands"
+description = "Compare build commands for a settled package, rejected filters, and project permissions"
+tags = ["build", "stateful"]
+
+[[setup]]
+kind = "http"
+name = "remove-old-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-build-commands?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "remove-old-hidden-project"
+identity = "admin"
+request = { method = "DELETE", path = "/source/home:alice:compat-build-commands-hidden?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-build-commands/_meta", body_file = "data/build-commands/project.xml", headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-hidden-project"
+identity = "admin"
+request = { method = "PUT", path = "/source/home:alice:compat-build-commands-hidden/_meta", body_file = "data/build-commands/hidden.xml", headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "set-config"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-build-commands/_config", body_file = "data/build-commands/prjconf", headers = { "content-type" = "text/plain" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-disabled"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-build-commands/disabled/_meta", body_file = "data/build-commands/disabled.xml", headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "upload-disabled"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-build-commands/disabled/disabled.spec", body_file = "data/build-commands/disabled.spec", headers = { "content-type" = "text/plain" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "wait-for-disabled"
+identity = "alice"
+request = { method = "GET", path = "/build/home:alice:compat-build-commands/_result" }
+expect = { status = 200 }
+until = [
+    { selector = "//result/@dirty", absent = true },
+    { selector = "//status[@package='disabled']/@code", equals = "disabled" },
+]
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "unpublish-code"
+identity = "alice"
+request = { method = "POST", path = "/build/home:alice:compat-build-commands?cmd=unpublish&code=failed" }
+expect = { status = 400 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "unpublish-package"
+identity = "alice"
+request = { method = "POST", path = "/build/home:alice:compat-build-commands?cmd=unpublish&package=disabled" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "unpublish-missing-package"
+identity = "alice"
+request = { method = "POST", path = "/build/home:alice:compat-build-commands?cmd=unpublish&package=missing" }
+expect = { status = 404 }
+body = { kind = "ignore" }
+
+# Sysrq's effect on a building job and replacement job IDs from restarting a live
+# build require real in-flight jobs. Here the package cannot enter the build queue.
+[[steps]]
+kind = "http"
+name = "sendsysrq-invalid"
+identity = "alice"
+request = { method = "POST", path = "/build/home:alice:compat-build-commands?cmd=sendsysrq&package=disabled&sysrq=x" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "restartbuild-idle"
+identity = "alice"
+request = { method = "POST", path = "/build/home:alice:compat-build-commands?cmd=restartbuild&package=disabled" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "restartbuild-forbidden"
+identity = "bob"
+request = { method = "POST", path = "/build/home:alice:compat-build-commands?cmd=restartbuild" }
+expect = { status = 403 }
+body = { kind = "ignore" }
+headers = ["x-opensuse-errorcode"]
+
+[[steps]]
+kind = "http"
+name = "restartbuild-hidden"
+identity = "bob"
+request = { method = "POST", path = "/build/home:alice:compat-build-commands-hidden?cmd=restartbuild" }
+expect = { status = 404 }
+body = { kind = "ignore" }
+
+# Keep the command that can trigger scheduling after the other comparisons.
+[[steps]]
+kind = "http"
+name = "rebuild-lastbuild-failed"
+identity = "alice"
+request = { method = "POST", path = "/build/home:alice:compat-build-commands?cmd=rebuild&lastbuild=1&code=failed" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[teardown]]
+kind = "http"
+name = "remove-hidden-project"
+identity = "admin"
+request = { method = "DELETE", path = "/source/home:alice:compat-build-commands-hidden?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "remove-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-build-commands?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

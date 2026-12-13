@@ -51,7 +51,7 @@ jobs:
       - name: Record upstream smoke and P1 responses
         run: |
           target/debug/obsr-compat-qa --report-dir target/compat/record-report \
-            record --target upstream --suite smoke --suite p1 --out "$FRESH_RECORDINGS" \
+            record --target upstream --suite smoke --suite p1 --suite p2 --out "$FRESH_RECORDINGS" \
             --oracle-images "$ORACLE_DIR/images.json"
       - name: Upload new upstream recording
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -62,7 +62,7 @@ jobs:
       - name: Replay against upstream
         run: |
           target/debug/obsr-compat-qa --report-dir target/compat/oracle-report \
-            replay --target upstream --suite smoke --suite p1 --recordings "$COMMITTED_RECORDINGS"
+            replay --target upstream --suite smoke --suite p1 --suite p2 --recordings "$COMMITTED_RECORDINGS"
       - name: Stop oracle and collect logs
         if: always()
         timeout-minutes: 5
@@ -164,7 +164,7 @@ jobs:
           OBSR_COMPAT_OBSR_BOB_TOKEN: ${{ secrets.OBSR_COMPAT_OBSR_BOB_TOKEN }}
         run: |
           target/debug/obsr-compat-qa --report-dir target/compat/obsr-report \
-            replay --target obsr-kind --suite smoke --suite p1 --recordings "$COMMITTED_RECORDINGS"
+            replay --target obsr-kind --suite smoke --suite p1 --suite p2 --recordings "$COMMITTED_RECORDINGS"
       - name: Collect worker diagnostics
         if: failure() && steps.local.outcome == 'success'
         timeout-minutes: 5

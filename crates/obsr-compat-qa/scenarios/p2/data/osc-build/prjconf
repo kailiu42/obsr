@@ -1,0 +1,6 @@
+Type: spec
+Preinstall: compat-filesystem
+VMinstall: compat-libc
+Prefer: compat-alt-b
+Macros:
+%compat_osc_build 1

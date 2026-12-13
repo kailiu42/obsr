@@ -461,12 +461,12 @@ pub(super) fn is_checksum(name: &str) -> bool {
 }
 
 #[derive(Clone, Copy)]
-enum Escape {
+pub(super) enum Escape {
     Attribute,
     Text,
 }
 
-fn escape(output: &mut String, value: &str, context: Escape) {
+pub(super) fn escape(output: &mut String, value: &str, context: Escape) {
     let mut start = 0;
     for (offset, ch) in value.bytes().enumerate() {
         let escaped = match (ch, context) {

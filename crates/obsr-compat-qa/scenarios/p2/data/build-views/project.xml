@@ -1,0 +1,7 @@
+<project name="home:alice:compat-build-views">
+  <title>Compatibility build views</title>
+  <description>Build views for packages with no runnable jobs.</description>
+  <repository name="standard">
+    <arch>x86_64</arch>
+  </repository>
+</project>

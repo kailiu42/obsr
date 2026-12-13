@@ -1,0 +1,8 @@
+<!-- The Rails proxy adds origin to errors forwarded from bs_srcserver. -->
+<element xmlns="http://relaxng.org/ns/structure/1.0" name="status">
+  <attribute name="origin"><value>backend</value></attribute>
+  <attribute name="code"><value>400</value></attribute>
+  <element name="summary">
+    <value>must have a key for signing in this or upper project</value>
+  </element>
+</element>

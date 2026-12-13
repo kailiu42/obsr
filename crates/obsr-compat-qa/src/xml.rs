@@ -101,6 +101,11 @@ pub(crate) fn validate_selector(selector: &str) -> Result<()> {
     Selector::parse(selector).map(|_| ())
 }
 
+/// Writes a literal value for a double-quoted XML attribute.
+pub(crate) fn escape_attribute(output: &mut String, value: &str) {
+    tree::escape(output, value, tree::Escape::Attribute);
+}
+
 /// Matches either the absence of a selection or the value of a single match.
 #[derive(Debug)]
 pub(crate) struct Condition<'a> {
