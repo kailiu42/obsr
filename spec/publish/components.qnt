@@ -3,20 +3,24 @@
 module sign_component {
   import publish_core.* from "./publish"
   import publish_bounds.TLC from "./publish"
+  import signing_view.* from "./view"
   const MAX_DEFERS: int
+  const LIVE_VIEW: bool
   var s: SignState
   var f: Faults
-  action init = all { s' = signInit, f' = clean }
+  pure def represent(state: SignState): SignState =
+    if (LIVE_VIEW) liveView(state) else state
+  action init = all { s' = represent(signInit), f' = clean }
   action move(e: Event): bool = all {
-    e.kind != "Defer" or f.defers < MAX_DEFERS,
+    if (e.kind == "Defer") f.defers < MAX_DEFERS else true,
     allowed(f, e.kind, TLC), canSign(s, rpc(e), TLC),
-    s' = signNext(s, rpc(e), TLC), f' = spend(f, e.kind),
+    s' = represent(signNext(s, rpc(e), TLC)), f' = spend(f, e.kind),
   }
   action step = any {
     { nondet e = signEvents.oneOf() move(e) },
     all { s' = s, f' = f },
   }
-  invariant safety = safeSign(s)
+  invariant safety = safeSign(s) and viewPreserved(s, liveView(s))
   observation deferredSigned = ids.exists(j => {
     val row = s.jobs.get(j)
     row.deferrals > 0 and row.task == "succeeded"
@@ -35,11 +39,12 @@ module sign_component {
 
 module publish_sign_tlc {
   import publish_bounds.TLC from "./publish"
-  import sign_component(MAX_DEFERS = TLC.budget).*
+  import sign_component(MAX_DEFERS = TLC.budget, LIVE_VIEW = false).*
 }
 
 module publish_sign_live {
-  import sign_component(MAX_DEFERS = 1).*
+  import publish_bounds.TLC from "./publish"
+  import sign_component(MAX_DEFERS = TLC.budget, LIVE_VIEW = true).*
 }
 
 module publish_projection {

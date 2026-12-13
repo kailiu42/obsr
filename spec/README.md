@@ -407,7 +407,7 @@ counterexample tests exercise these implementation requirements:
 | Executors, signers, publishers | 2 of each | 2 of each | 2 of each |
 | `SIGN_ATTEMPTS`, `LEASE_TICKS`, `GRACE_TICKS` | 2, 2, 1 | 2, 2, 1 | 2, 2, 1 |
 | Total disturbances | 3 | 3 | 5 |
-| `Defer` events | Repeatable within budget | At most 1 per trace | Repeatable within budget |
+| `Defer` events | Repeatable within budget | Repeatable within budget | Repeatable within budget |
 
 Allow at most two crashes and one each of advisory lock loss, duplicate
 delivery, key backend error, signer outage, publish failure, cancellation
@@ -443,19 +443,12 @@ stutters where no countdown advances. The full model also gates
 uses only a suffix on which this gate stays open for P-L2 and P-L4; P-L1
 depends on flip and recovery, not on a signer.
 
-`publish_sign_tlc` exhausts signing safety. `publish_sign_live` checks
-P-L3 with at most one `Defer` across both jobs. `Defer` is not fair and
-spends a disturbance. For a live, uncancelled job it returns the task to
-pending with the same `attempt - deferrals` as before `Claim`. Repeating
-this cycle shifts both counters together; retry guards use their difference
-and fencing compares attempts for equality. Revisit this bound if guards
-start reading absolute counts. P-L3 does not exhaust repeated deferrals:
-safety explores them, `pS9WitnessTest` exercises three, and `sim-deep`
-samples them under the larger budget.
+`publish_sign_tlc` exhausts concrete signing safety. `publish_sign_live`
+checks P-L3 on the liveness view below. Both allow repeated `Defer`
+events within the same fault budget. `pS9WitnessTest` exercises three.
 
 A successful import is possible only once per job (`finished → done`);
-a failure archive
-does not add inputs. Consequently the publisher can always take the
+a failure archive does not add inputs. Consequently the publisher can take the
 corresponding `EnvImport`. The components each count just their own
 faults: deleting the other component's faults can only enable more
 choices. Signer crashes and outages project to the same endpoint
@@ -541,6 +534,37 @@ Weak fairness therefore rules out a permanent stutter in each case;
 there is no fairness premise on new inputs or faults. Recheck the
 mapping if actions acquire new cross-component reads or repeatable faults.
 
+#### Liveness view
+
+`liveView` in `publish/view.qnt` resets the safety history (`taskEdges`,
+`jobEdges`, `lateWrite`, `lateWriteValid`, `deferFenced`) and each job's
+`finishes`, `reaped`, `exhausted`, `importedSigned`, `linked` and `archive`
+to their initial values. It retains `status`, `task`, `files`, `signed`,
+`lease`, signer availability, backend state and all executor fields except
+the fence. The component retains the full `Faults` record.
+
+On nonterminal tasks, subtract `deferrals` from `attempt` and from any
+matching executor token, then clear `deferrals`. A live `Defer` on an
+uncancelled job thus restores the retry budget from before `Claim`.
+Terminal tasks need neither counter. For an executor with a job, a stale
+token or a terminal task maps to `-1`: a stale claim cannot become current
+again, and no job attempt is negative.
+
+The concrete safety pass checks `viewPreserved` at every reachable state:
+
+1. Applying the view twice gives the same result, and `terminal` and
+   `signerOk` agree before and after projection.
+2. Each signing event has the same guard in both states.
+3. For each enabled event, stepping then projecting gives the same state
+   as stepping from the view and projecting again.
+
+Fault accounting is identical on both sides. This gives a matching step
+in both directions for each event label. Fair events change retained
+state, so the same per-event weak fairness and P-L3 predicates apply.
+If guards start using absolute attempts, deferral counts or erased history,
+update `liveView` too: a difference in enabledness or projected successors
+will fail `viewPreserved`.
+
 ### Verification
 
 Run `typecheck`, `test`, `sim`, `mutants`, and `transitions --check` as
@@ -557,6 +581,16 @@ and log upload. Record overrides in `verify-nightly.yml` (180 minutes
 maximum); runs over 120 minutes require model reduction instead.
 A TLC timeout is inconclusive: it provides neither a proof nor a
 counterexample.
+
+Local measurements with four workers and an 8 GiB heap set the signing
+budgets. Wall time includes compilation and any observation searches;
+counts are for the property check alone.
+
+| Signing pass | Defer limit | Generated | Distinct | Wall time | Job / TLC (min) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| P-L3 view (comparison) | 1 | 39,969,377 | 3,882,166 | 62:05 | not scheduled |
+| P-L3 view | 3 | 42,942,185 | 4,161,320 | 76:19 | 120 / 110 |
+| Concrete safety and view preservation | 3 | 204,767,899 | 21,326,566 | 106:49 | 165 / 155 |
 
 Without `--pass`, TLC runs both components in route order. Select `sign`
 for `publish_sign_tlc` or `publish_sign_live`, and `pub` for publication
