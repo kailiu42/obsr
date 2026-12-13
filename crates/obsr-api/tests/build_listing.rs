@@ -20,6 +20,15 @@ async fn walk_visible_targets_and_list_scheduler_flavors() {
         )
         .expect("status fixture"),
     );
+    for target in ["Core/standard/x86_64", "Hidden/standard/x86_64"] {
+        reads.set_repository_status(
+            target.parse().expect("build target"),
+            xml::from_str(
+                r#"<status code="building" dirty="true"><details>recalculating</details></status>"#,
+            )
+            .expect("repository status"),
+        );
+    }
     let api = SourceApi::configured(None, |api, _| api.with_build_reads(reads)).await;
     for (name, meta) in [
         (
@@ -58,7 +67,41 @@ async fn walk_visible_targets_and_list_scheduler_flavors() {
             .await
             .assert_error(StatusCode::BAD_REQUEST, "400");
     }
+    let response = api
+        .call(
+            Method::GET,
+            "/build/Core/standard/x86_64?view=status",
+            Some(BOB),
+            "",
+        )
+        .await;
+    response.assert_backend_wire_xml(StatusCode::OK);
+    let document = roxmltree::Document::parse(response.text()).expect("status XML");
+    let status = document.root_element();
+    assert!(status.has_tag_name("status"));
+    assert_eq!(status.attribute("code"), Some("building"));
+    assert_eq!(status.attribute("dirty"), Some("true"));
+    assert_eq!(
+        status
+            .children()
+            .find(|n| n.has_tag_name("details"))
+            .and_then(|n| n.text()),
+        Some("recalculating")
+    );
+    assert!(!response.text().contains("buildid"));
+    for view in ["binaryversions", "binarychecksums", "binaryversionscookie"] {
+        api.call(
+            Method::GET,
+            &format!("/build/Core/standard/x86_64?view={view}"),
+            Some(BOB),
+            "",
+        )
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "unsupported");
+    }
     for path in [
+        "/build/Hidden/standard/x86_64?view=status",
+        "/build/Core/standard/i586?view=status",
         "/build/Hidden",
         "/build/Hidden/standard",
         "/build/Hidden/standard/x86_64",

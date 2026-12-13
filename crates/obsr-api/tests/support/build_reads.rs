@@ -1,13 +1,6 @@
 //! Mutable build snapshots, binary fixtures, and a log timeline shared across API replicas.
 
-use std::{
-    collections::HashMap,
-    sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::UNIX_EPOCH,
-};
+use std::{collections::HashMap, sync::Mutex, time::UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_util::{future::BoxFuture, stream};
@@ -21,7 +14,10 @@ use obsr_db::build::{
 };
 use obsr_model::{
     types::{Attempt, FileName, JobId, MultibuildName, Prpa},
-    xml::{ResultList, result::ResultEntry},
+    xml::{
+        ResultList,
+        result::{BuildRepoStatus, ResultEntry},
+    },
 };
 
 type BuildFileKey = (Prpa, Option<MultibuildName>, FileName);
@@ -30,7 +26,8 @@ type BuildFileKey = (Prpa, Option<MultibuildName>, FileName);
 pub struct FakeBuildReads {
     current: Mutex<ResultList>,
     lastbuild: Mutex<ResultList>,
-    status_calls: AtomicUsize,
+    queries: Mutex<Vec<ResultQuery>>,
+    repository_states: Mutex<HashMap<Prpa, BuildRepoStatus>>,
     live: Mutex<Option<LiveChunk>>,
     last: Mutex<Option<Bytes>>,
     succeeded: Mutex<Option<Bytes>>,
@@ -49,7 +46,18 @@ impl FakeBuildReads {
     }
 
     pub fn status_calls(&self) -> usize {
-        self.status_calls.load(Ordering::Relaxed)
+        self.queries.lock().expect("query lock").len()
+    }
+
+    pub fn queries(&self) -> Vec<ResultQuery> {
+        self.queries.lock().expect("query lock").clone()
+    }
+
+    pub fn set_repository_status(&self, target: Prpa, status: BuildRepoStatus) {
+        self.repository_states
+            .lock()
+            .expect("repository states lock")
+            .insert(target, status);
     }
 
     pub fn set_binaries(&self, target: Prpa, package: MultibuildName, binaries: Vec<Binary>) {
@@ -146,7 +154,7 @@ impl BuildReads for FakeBuildReads {
         query: &'a ResultQuery,
     ) -> BoxFuture<'a, Result<ResultList, BuildReadError>> {
         Box::pin(async move {
-            self.status_calls.fetch_add(1, Ordering::Relaxed);
+            self.queries.lock().expect("query lock").push(query.clone());
             let selected = if query.lastbuild {
                 &self.lastbuild
             } else {
@@ -181,6 +189,20 @@ impl BuildReads for FakeBuildReads {
                 }
             }
             Ok(snapshot)
+        })
+    }
+
+    fn repository_status<'a>(
+        &'a self,
+        prpa: &'a Prpa,
+    ) -> BoxFuture<'a, Result<BuildRepoStatus, BuildReadError>> {
+        Box::pin(async move {
+            self.repository_states
+                .lock()
+                .expect("repository states lock")
+                .get(prpa)
+                .cloned()
+                .ok_or(BuildReadError::Kind(BackendErrorKind::NotFound))
         })
     }
 

@@ -4,16 +4,24 @@ use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use obsr_api::build::{BuildReadError, PublishedReads};
 use obsr_backend::{BackendErrorKind, ByteRange, PublishedDownload, PublishedListEntry};
-use obsr_model::types::{FileName, ProjectName, Prp, RepoName};
+use obsr_model::{
+    types::{FileName, ProjectName, Prp, RepoName},
+    xml::PublishedRepoStatus,
+};
 
 use super::build_reads::TestFile;
 
 #[derive(Debug, Default)]
 pub struct FakePublished {
     files: BTreeMap<Prp, BTreeMap<Vec<FileName>, TestFile>>,
+    statuses: BTreeMap<Prp, PublishedRepoStatus>,
 }
 
 impl FakePublished {
+    pub fn set_status(&mut self, repository: Prp, status: PublishedRepoStatus) {
+        self.statuses.insert(repository, status);
+    }
+
     pub fn add_file(&mut self, repository: Prp, path: &[&str], data: &'static [u8]) {
         let path = path
             .iter()
@@ -27,6 +35,13 @@ impl FakePublished {
 }
 
 impl PublishedReads for FakePublished {
+    fn status<'a>(
+        &'a self,
+        prp: &'a Prp,
+    ) -> BoxFuture<'a, Result<PublishedRepoStatus, BuildReadError>> {
+        Box::pin(async move { self.statuses.get(prp).cloned().ok_or_else(not_found) })
+    }
+
     fn list_repositories<'a>(
         &'a self,
         project: &'a ProjectName,

@@ -21,15 +21,17 @@ use obsr_db::{
     build::{
         binaries::{BinaryFile, BinaryKind, BinaryOrigin, BinaryRepository, PgBinaries},
         jobs::{BuildJobRepository, PgBuildJobs},
+        meta::{BuildMetaContents, meta_md5},
         resolve_target,
+        success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository},
     },
     events::EventConsumer,
     testing::TestRedis,
 };
 use obsr_model::{
     events::{EventPayload, RepoAbortV1, RepoRebuildV1},
-    types::{BuildOutcome, Producer},
-    xml::{self, WorkerStatus},
+    types::{Attempt, BuildOutcome, JobId, Producer},
+    xml::{self, ResultList, WorkerStatus, result::ResultEntry},
 };
 use real_builds::Build;
 use support::{ADMIN, SourceApi};
@@ -50,6 +52,79 @@ async fn request(router: &Router, builder: Builder, status: StatusCode) -> Resul
 
 async fn get(router: &Router, path: &str) -> Result<Bytes> {
     request(router, Request::get(path), StatusCode::OK).await
+}
+
+#[tokio::test]
+async fn result_versrel_reports_only_successes_retained_after_wipe() -> Result<()> {
+    let build = Build::start().await?;
+    let (_idp, config) = SourceApi::identity().await;
+    let router = build.replica(&config, None)?;
+    let mut tx = build.db.db().pool().begin().await?;
+    let target = resolve_target(&mut tx, &build.prpa)
+        .await?
+        .context("target")?;
+    let wiped = "disabled".parse()?;
+    let srcmd5 = "0123456789abcdef0123456789abcdef";
+    for (package, job, versrel) in [(&build.package, 42, "1-2"), (&wiped, 43, "3-4")] {
+        sqlx::query(
+            "INSERT INTO build_history (
+                repository_id, arch, package_name, job_id, attempt, versrel, bcnt, srcmd5, finished_at
+             ) VALUES ($1, $2, $3, $4, 1, $5, 1, $6, statement_timestamp())",
+        )
+        .bind(target.repository_id)
+        .bind(build.prpa.arch().as_str())
+        .bind(package.as_str())
+        .bind(job)
+        .bind(versrel)
+        .bind(srcmd5)
+        .execute(&mut *tx)
+        .await?;
+        let meta = format!("{srcmd5}  {package}\n");
+        PgSuccessMeta
+            .put(
+                &mut tx,
+                &target,
+                package,
+                &SuccessMeta {
+                    srcmd5: srcmd5.parse()?,
+                    meta_md5: meta_md5(&meta),
+                    contents: BuildMetaContents::Inline(meta),
+                    job_id: JobId::new(job),
+                    job_attempt: Attempt::new(1),
+                },
+            )
+            .await?;
+    }
+    // Wiping removes successful metadata but keeps successful build history.
+    PgSuccessMeta
+        .delete_many(&mut tx, &target, std::slice::from_ref(&wiped))
+        .await?;
+    tx.commit().await?;
+
+    for (suffix, retained) in [("", None), ("?view=versrel", Some("1-2"))] {
+        let body = get(&router, &format!("/build/Factory/_result{suffix}")).await?;
+        let list: ResultList = xml::from_str(std::str::from_utf8(&body)?)?;
+        let [result] = list.results.as_slice() else {
+            anyhow::bail!("expected one repository result for {suffix}");
+        };
+        let versions: Vec<_> = result
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ResultEntry::Status(status) => {
+                    Some((status.package.as_ref()?.as_str(), status.versrel.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            versions,
+            [("disabled", None), ("hello", retained)],
+            "{suffix}"
+        );
+    }
+    build.close().await;
+    Ok(())
 }
 
 #[tokio::test]

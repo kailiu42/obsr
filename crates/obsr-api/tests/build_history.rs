@@ -25,8 +25,8 @@ async fn fixture() -> SourceApi {
             r#"<project>
                 <sourceaccess><disable/></sourceaccess>
                 <binarydownload><disable/></binarydownload>
-                <repository name="standard"><arch>x86_64</arch></repository>
                 <repository name="updates"><arch>aarch64</arch></repository>
+                <repository name="standard"><arch>x86_64</arch></repository>
             </project>"#,
         ),
         ("/source/Core/fakepackage/_meta", "<package/>"),
@@ -273,6 +273,103 @@ async fn history_limits_apply_per_target_and_globally_when_requested() {
 }
 
 #[tokio::test]
+async fn lastfailures_selects_attempts_and_preserves_ties_in_the_project_merge() {
+    let api = fixture().await;
+    sqlx::query(
+        "INSERT INTO build_job_history (
+            project_name, repository_name, arch, package_name, job_id, attempt,
+            srcmd5, versrel, bcnt, ready_at, finished_at, code
+         )
+         SELECT 'Core', repo, arch, package, id, 1,
+                '2ac8bd685591b40e412ee99b182f94c2', '1-1', 1, to_timestamp(0),
+                to_timestamp(finish), code
+         FROM (VALUES
+            ('standard', 'x86_64', 'fakepackage',        1, 'failed',     1),
+            ('standard', 'x86_64', 'fakepackage',        2, 'succeeded',  2),
+            ('standard', 'x86_64', 'fakepackage',        3, 'failed',     3),
+            ('standard', 'x86_64', 'fakepackage',        4, 'succeeded', 10.25),
+            ('standard', 'x86_64', 'fakepackage',        5, 'failed',    10.75),
+            ('standard', 'x86_64', 'fakepackage',        6, 'failed',    11.5),
+            ('standard', 'x86_64', 'other',              7, 'failed',     8.25),
+            ('standard', 'x86_64', 'other',              8, 'failed',    13),
+            ('updates',  'aarch64', 'fakepackage:debug', 9, 'succeeded', 10.9),
+            ('updates',  'aarch64', 'fakepackage:debug', 10, 'failed',   12.25)
+         ) AS completed(repo, arch, package, id, code, finish)",
+    )
+    .execute(api.db().pool())
+    .await
+    .expect("insert interleaved successes and failures across both targets");
+
+    let path = format!("{JOBS}?code=lastfailures");
+    let target = jobs(&get(&api, &path).await);
+    assert_eq!(
+        target
+            .jobs
+            .iter()
+            .map(|job| (job.package.as_str(), job.code.as_str(), job.end_time))
+            .collect::<Vec<_>>(),
+        [
+            ("fakepackage", "succeeded", Some(WireValue::Value(10))),
+            ("fakepackage", "failed", Some(WireValue::Value(10))),
+            ("other", "failed", Some(WireValue::Value(8))),
+        ]
+    );
+    assert_eq!(
+        jobs(&get(&api, &format!("{path}&package=other")).await).jobs,
+        target.jobs[2..]
+    );
+    assert_eq!(
+        jobs(&get(&api, &format!("{path}&limit=1&endtime_end=1")).await),
+        target
+    );
+
+    // Mixed codes use normal history filters, so the limit and time bound apply.
+    for codes in [
+        "code=lastfailures&code=failed",
+        "code=failed&code=lastfailures",
+    ] {
+        let path = format!("{JOBS}?{codes}&limit=1&endtime_end=8");
+        assert_eq!(jobs(&get(&api, &path).await).jobs, target.jobs[2..]);
+    }
+    assert!(
+        jobs(&get(&api, &format!("{path}&code=lastfailures")).await)
+            .jobs
+            .is_empty()
+    );
+
+    let path = format!("{PROJECT}?code=lastfailures");
+    let project = jobs(&get(&api, &path).await);
+    assert_eq!(
+        project
+            .jobs
+            .iter()
+            .map(|job| (
+                job.repository
+                    .as_ref()
+                    .expect("project repository")
+                    .as_str(),
+                job.package.as_str(),
+                job.code.as_str(),
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("standard", "other", "failed"),
+            ("updates", "fakepackage:debug", "succeeded"),
+            ("standard", "fakepackage", "succeeded"),
+            ("standard", "fakepackage", "failed"),
+            ("updates", "fakepackage:debug", "failed"),
+        ],
+        "completion times within the same second keep target metadata and package order"
+    );
+    assert_eq!(
+        jobs(&get(&api, &format!("{path}&limit=3&endtime_start=99")).await).jobs,
+        project.jobs[2..]
+    );
+    assert_eq!(jobs(&get(&api, &format!("{path}&limit=0")).await), project);
+    api.close().await;
+}
+
+#[tokio::test]
 async fn history_visibility_and_query_failures_are_obs_statuses() {
     let api = fixture().await;
     for uri in [PACKAGE, JOBS, PROJECT] {
@@ -326,10 +423,26 @@ async fn history_visibility_and_query_failures_are_obs_statuses() {
     get(&api, "/build/Core/standard/x86_64/missing/_history")
         .await
         .assert_error(StatusCode::NOT_FOUND, "unknown_package");
+    get(&api, &format!("{PACKAGE}?code=lastfailures"))
+        .await
+        .assert_api_xml(StatusCode::BAD_REQUEST, "status.rng");
     for uri in [JOBS, PROJECT] {
-        get(&api, &format!("{uri}?code=lastfailures"))
-            .await
-            .assert_error(StatusCode::BAD_REQUEST, "unsupported");
+        get(
+            &api,
+            &format!("{}?code=lastfailures", uri.replace("Core", "Hidden")),
+        )
+        .await
+        .assert_error(StatusCode::NOT_FOUND, "unknown_project");
+        for query in [
+            "limit=-1",
+            "limit=4294967296",
+            "endtime_start=invalid",
+            "endtime_end=9223372036854775807",
+        ] {
+            get(&api, &format!("{uri}?code=lastfailures&{query}"))
+                .await
+                .assert_error(StatusCode::BAD_REQUEST, "invalid_parameter");
+        }
         for query in [
             "endtime_start=1&endtime_start=2",
             "endtime_end=9223372036854775807",

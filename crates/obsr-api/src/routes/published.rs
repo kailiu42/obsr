@@ -9,7 +9,11 @@ use axum::{
 };
 use obsr_backend::{BackendErrorKind, PublishedDownload};
 use obsr_db::source::Visibility;
-use obsr_model::types::{FileName, ProjectName, Prp, RepoName};
+use obsr_model::{
+    types::{FileName, ProjectName, Prp, PublishCode, RepoName},
+    xml::{PublishedPath, PublishedRepoStatus},
+};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::Deserialize;
 
 use super::{
@@ -25,7 +29,23 @@ use crate::{
     build::{BuildReadError, PublishedReads},
     error::ApiError,
     source::{self, invalid},
+    xml,
 };
+
+// BSHTTP::urlencode's non-CGI mode leaves the path separators and colons intact.
+const PUBLISHED_PATH_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'<')
+    .add(b'>')
+    .add(b';')
+    .add(b'"')
+    .add(b'#')
+    .add(b'?')
+    .add(b'&')
+    .add(b'+')
+    .add(b'=')
+    .add(b'%')
+    .add(b'[');
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -119,8 +139,76 @@ async fn repository(
 ) -> Result<Response, ApiError> {
     let Path((project, repository)) = path.map_err(|_| invalid("path"))?;
     authorize(&state, &subject, &project).await?;
-    check_query(raw.as_deref())?;
-    list(reads(&state)?, &Prp::new(project, repository), &[]).await
+    let query = Query::parse(raw.as_deref(), &["view", "medium"], &[], &[])?;
+    match query.one("view") {
+        Some("publishedpath") => {
+            if query.one("medium").is_some() {
+                return Err(unsupported("medium"));
+            }
+            let settings = state.authz.settings().await?;
+            xml::backend_response(&published_path(
+                project,
+                repository,
+                settings.download_url.as_deref(),
+            ))
+        }
+        Some("status") => {
+            let target = Prp::new(project, repository);
+            let status = match reads(&state)?.status(&target).await {
+                Ok(status) => status,
+                Err(error) if error.kind() == BackendErrorKind::NotFound => PublishedRepoStatus {
+                    code: PublishCode::Unknown,
+                    details: None,
+                    start_time: None,
+                    end_time: None,
+                    build_id: None,
+                },
+                Err(error) => return Err(error.into()),
+            };
+            xml::backend_response(&status)
+        }
+        Some(_) => Err(unsupported("view")),
+        None if query.one("medium").is_some() => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "400",
+            "unknown parameter 'medium'",
+        )),
+        None => list(reads(&state)?, &Prp::new(project, repository), &[]).await,
+    }
+}
+
+fn published_path(
+    project: ProjectName,
+    repository: RepoName,
+    download_url: Option<&str>,
+) -> PublishedPath {
+    let project_name = project.as_str();
+    let repo_name = repository.as_str();
+    let mut path = String::with_capacity(
+        project_name.len() + repo_name.len() + 1 + project_name.matches(':').count(),
+    );
+    for part in project_name.split_inclusive(':') {
+        path.push_str(part);
+        if part.ends_with(':') {
+            path.push('/');
+        }
+    }
+    path.push('/');
+    path.push_str(repo_name);
+
+    let url = download_url.filter(|base| !base.is_empty()).map(|base| {
+        format!(
+            "{base}/{}",
+            utf8_percent_encode(&path, PUBLISHED_PATH_ENCODE_SET)
+        )
+    });
+    PublishedPath {
+        project,
+        repository,
+        medium: None,
+        path: Some(path),
+        url,
+    }
 }
 
 #[derive(Deserialize)]
@@ -214,4 +302,19 @@ fn if_none_match(headers: &HeaderMap) -> Option<Cow<'_, str>> {
         combined.push_str(value);
     }
     Some(Cow::Owned(combined))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn published_path_encoding_matches_backend_urlencode() {
+        let input = "\0\x1f <>;\"#?&+=%[\x7fé/:-._~]!";
+        let encoded = utf8_percent_encode(input, PUBLISHED_PATH_ENCODE_SET);
+        assert_eq!(
+            encoded.to_string(),
+            "%00%1F%20%3C%3E%3B%22%23%3F%26%2B%3D%25%5B%7F%C3%A9/:-._~]!"
+        );
+    }
 }
