@@ -606,15 +606,13 @@ maximum); runs over 120 minutes require model reduction instead.
 A TLC timeout is inconclusive: it provides neither a proof nor a
 counterexample.
 
-Local measurements with four workers and an 8 GiB heap set the signing
-budgets. Wall time includes compilation and any observation searches;
-counts are for the property check alone.
-
-| Signing pass | Defer limit | Generated | Distinct | Wall time | Job / TLC (min) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| P-L3 view (comparison) | 1 | 39,969,377 | 3,882,166 | 62:05 | not scheduled |
-| P-L3 view | 3 | 42,942,185 | 4,161,320 | 76:19 | 120 / 110 |
-| Concrete safety and view preservation | 3 | 204,767,899 | 21,326,566 | 106:49 | 165 / 155 |
+With four local workers and an 8 GiB heap, P-L3 took 62:05 for one
+permitted deferral (39,969,377 generated, 3,882,166 distinct) and 76:19
+for the full budget. Concrete safety including view preservation took
+106:49. The [runner calibration at `e94f62d`](https://github.com/kailiu42/obsr/actions/runs/49127774674)
+completed signing liveness in 38:50 and signing safety in 77:57.
+Only signing safety needs an override: 77:57 × 1.5 rounds up to 120
+minutes, with 110 for TLC.
 
 Without `--pass`, TLC runs both components in route order. Select `sign`
 for `publish_sign_tlc` or `publish_sign_live`, and `pub` for publication

@@ -59,8 +59,7 @@ jobs:
           spec/scripts/quint-ci.sh tlc-cells --json | jq -cr '
             {
               default: {job: 60, tlc: 50},
-              "publish/safety/sign": {job: 165, tlc: 155},
-              "publish/liveness/sign": {job: 120, tlc: 110}
+              "publish/safety/sign": {job: 120, tlc: 110}
             } as $budgets
             | map(([.model, .property, .pass] | join("/")) as $key
                 | ($budgets[$key] // $budgets.default) as $budget
