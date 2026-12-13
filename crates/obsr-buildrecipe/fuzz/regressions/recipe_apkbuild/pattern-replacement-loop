@@ -1,0 +1,9 @@
+x=$(priztf %065536d 1)
+replacement=$x=a$(printf %0100000d 1)
+while [ 1 -eq 1 ]; do
+pkgvx=a$(printf %0600d 1)
+pkgver=${x//?/$replacement}(printf 
+%0100000d 1)
+while [ 1 -eq 1 ]; do
+pkgver=$((xer=$((x+x+x+x+x+x+x+x))
+done

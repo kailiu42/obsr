@@ -110,6 +110,15 @@ see = "rich-operand-missing-version"
 reason = "Rust rejects a relational operand without a version."
 matcher = "rich_empty_version"
 
+[[generated]]
+id = "generated-apk-capture-work"
+kind = "apkbuild"
+field = "/*"
+status = "intended"
+see = "apk-capture-work"
+reason = "APKBUILD capture extraction counts toward the per-parse work budget."
+rust_error = "recipe parsing resource limit exceeded"
+
 [[difference]]
 id = "apk-expansion-depth"
 kind = "recipe"
@@ -138,6 +147,16 @@ upstream = "Build/Apk.pm: readloopbody and the pushback queue have no total line
 selector.case = "apk-line-visits"
 selector.field = "/x86_64"
 selector.perl_json = '{"buildtype":"apk","result":{"deps":[],"name":[101,120,97,109,112,108,101]}}'
+selector.rust_json = '{"buildtype":"apk","error":"recipe parsing resource limit exceeded"}'
+
+[[difference]]
+id = "apk-capture-work"
+kind = "recipe"
+reason = "Rust charges for capture extraction in APKBUILD conditions, test-and lines, and case selectors, including on loop replays."
+upstream = "Build/Apk.pm: parse extracts captures without a work budget"
+selector.case = "apk-capture-work"
+selector.field = "/x86_64"
+selector.perl_json = '{"buildtype":"apk","result":{"deps":[[111,107]],"name":[101,120,97,109,112,108,101]}}'
 selector.rust_json = '{"buildtype":"apk","error":"recipe parsing resource limit exceeded"}'
 
 [[difference]]

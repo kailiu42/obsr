@@ -91,7 +91,10 @@ are linear; checking whether nested branches are active takes constant
 time. Matching a long condition still takes time linear in the line
 length, up to the input limit. Assignment matching stops at the value.
 APKBUILD counts bytes scanned and produced during expansion, including
-variable reads and replacement output. Each glob search costs the
+variable reads and replacement output. Parameter operator dispatch scans
+the expanded body in linear time. Extracting captures on condition,
+`[ … ] &&`, and `case` lines costs 128 units per matched byte.
+Each glob search costs the
 translated pattern length times the word length (at least one byte),
 even on cache hits. Compilation costs
 another 512 units per translated pattern byte. Work beyond this budget
