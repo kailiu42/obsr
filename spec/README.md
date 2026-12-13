@@ -409,6 +409,8 @@ counterexample tests exercise these implementation requirements:
 | Total disturbances | 3 | 3 | 5 |
 | `Defer` events | Repeatable within budget | Repeatable within budget | Repeatable within budget |
 
+See [TLC measurements](#tlc-measurements) for the times at these bounds.
+
 Allow at most two crashes and one each of advisory lock loss, duplicate
 delivery, key backend error, signer outage, publish failure, cancellation
 and unpublish. Each `Defer` also spends a disturbance, not a signing
@@ -589,6 +591,26 @@ for the full budget. Concrete safety including view preservation took
 completed signing liveness in 38:50 and signing safety in 77:57.
 Only signing safety needs an override: 77:57 × 1.5 rounds up to 120
 minutes, with 110 for TLC.
+
+#### TLC measurements
+
+All six TLC jobs passed in the [nightly run at `41a7f8d`](https://github.com/kailiu42/obsr/actions/runs/49136471260).
+Counts and proof times exclude observation searches. The TLC step includes
+compilation and searches; the job also includes runner setup and teardown.
+
+| Pass | Generated | Distinct | Proof (s) | TLC step (mm:ss) | Job (mm:ss) | Job / step limit (min) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `dispatch/safety` | 248,402 | 186,316 | 7.352 | 00:22 | 00:40 | 60 / 50 |
+| `dispatch/liveness` | 53,220 | 6,320 | 2.438 | 00:12 | 00:40 | 60 / 50 |
+| `publish/safety/sign` | 204,767,899 | 21,326,566 | 2818.857 | 47:25 | 47:46 | 120 / 110 |
+| `publish/safety/pub` | 66,368,676 | 13,713,913 | 1519.295 | 25:40 | 26:01 | 60 / 50 |
+| `publish/liveness/pub` | 515,776 | 85,966 | 2.658 | 00:19 | 00:37 | 60 / 50 |
+| `publish/liveness/sign` | 42,942,185 | 4,161,320 | 1652.495 | 27:49 | 28:15 | 60 / 50 |
+
+All safety searches found their witnesses: `handover`, `discarded`,
+`deferredSigned`, `deferredExhausted`, `fenced` and `interruptedFlip`.
+
+#### Running the passes
 
 Without `--pass`, TLC runs both components in route order. Select `sign`
 for `publish_sign_tlc` or `publish_sign_live`, and `pub` for publication
