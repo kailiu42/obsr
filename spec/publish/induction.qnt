@@ -7,7 +7,8 @@ module publish_induction {
   import publish_progress_relation.* from "./progress"
 
   pure def bit(b: bool): int = if (b) 1 else 0
-  pure def owes(p: PubState): bool = not(withdrawn(p)) and visible(p) < requested(p)
+  pure def owes(p: PubState): bool = not(withdrawn(p)) and
+    (visible(p) < requested(p) or not(withdrawalsCovered(p)))
   pure def disruptionsLeft(f: Faults): int = TLC.budget - f.count - f.seen.size()
 
   pure def actorRank(a: Publisher, pending: bool, dirty: bool): int =
@@ -27,16 +28,19 @@ module publish_induction {
     else if (a.phase == "ready") (if (dirty and not(pending)) 4 else 1)
     else 0
 
-  // Mixed-radix encoding of (remaining faults + imports, remaining PG writes,
+  // Mixed-radix encoding of (remaining faults + imports + withdrawals, remaining PG writes,
   // dirty, pending, actor sum). A PG write or an external change may reset
   // lower digits; otherwise repair, Ack, and actor phase progress descend.
   pure def rank(p: PubState, f: Faults): int = {
-    val external = disruptionsLeft(f) + ids.size() - requested(p)
+    // Reserve another set of withdrawals for the epoch after Unpublish.
+    // Spending Unpublish can restore the current set but consumes this reserve.
+    val withdrawalsLeft = ids.size() * (1 + bit(allowed(f, "Unpublish", TLC))) - p.withdrawals.size()
+    val external = disruptionsLeft(f) + ids.size() - requested(p) + withdrawalsLeft
     val writes = MAX_GEN - 1 - p.generation
     val dirty = not(converged(p))
     val actorsLeft = ids.fold(0, (n, i) => n + actorRank(p.actors.get(i), p.pending, dirty))
     (((external * MAX_GEN + writes) * 2 + bit(dirty)) * 2 + bit(p.pending))
-      * (ids.size() * 13 + 1) + actorsLeft
+      * actorRankRadix + actorsLeft
   }
 
   // The abstract fuel bounds the rank, rather than equaling it after each
@@ -46,7 +50,7 @@ module publish_induction {
     { fuel: rank(p, f), dirty: not(converged(p)), owed: owes(p) }
   pure def rankDomain(p: PubState, f: Faults): bool = all {
     f.count >= 0 and disruptionsLeft(f) >= 0,
-    p.inputs.subseteq(ids),
+    p.inputs.subseteq(ids), p.withdrawals.subseteq(p.pgInputs), p.pgApplied.subseteq(p.withdrawals),
     p.generation >= 0 and p.generation < MAX_GEN,
   }
   pure val initialRefines: bool = all {
@@ -145,7 +149,7 @@ module publish_induction {
   // non-stuttering local operation is removal. Exercise the actual guard
   // and deletion for both grace values and all three generation comparisons.
   pure def frameCase(g: int, grace: int): bool = {
-    val dir = { owner: 1, inputs: Set(1), sealed: true, grace: grace }
+    val dir = { owner: 1, inputs: Set(1), withdrawals: Set(), sealed: true, grace: grace }
     val s = { ...pubInit, generation: 2, inputs: Set(1), pending: true, snapshots: Map(g -> dir) }
     val gc = event("GC", 1, g)
     val t = age(s)
@@ -169,6 +173,7 @@ module publish_induction {
   // side: import them in first-seen order. Include every phase of both
   // publishers, even the replica whose advisory session was disconnected.
   pure val controls = actors(publisherActions.exclude(Set("Redeliver")))
+    .union(withdrawalEvents)
     .union(Set(at("Tick", 1), at("Redeliver", 1)))
   action step = {
     nondet e = controls.union(Set(env(requested(p) + 1)))

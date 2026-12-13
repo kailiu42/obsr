@@ -13,7 +13,8 @@ use obsr_db::build::prpa_state::{
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository};
 use obsr_db::events::EventConsumer;
 use obsr_db::publish::{PgPublishedRepos, PublishInputs, PublishedRepoRepository};
-use obsr_model::events::{Event, EventPayload, RepoAbortV1, RepoRebuildV1, RepoWipeV1};
+use obsr_db::wakeup::{PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus, notify};
+use obsr_model::events::{AbortMode, Event, EventPayload, RepoAbortV1, RepoRebuildV1, RepoWipeV1};
 use obsr_model::types::{PackageCode, RepoStateCode};
 use obsr_model::xml::result::{
     BuildRepoStatus, BuildStatus, RepositoryResult, ResultEntry, ResultList,
@@ -215,7 +216,69 @@ async fn rebuild_clears_only_matching_last_metadata_and_emits_a_scoped_request()
 }
 
 #[tokio::test]
-async fn wipe_only_announces_success_and_abort_only_requests_cancellation() -> Result<()> {
+async fn rebuild_lastbuild_uses_history_then_packstatus_without_refiltering() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let leader = Lead::acquire(&fixture).await?;
+    let fallback = "fallback".parse()?;
+    let recovered = "recovered".parse()?;
+    leader
+        .snapshot(
+            &fixture,
+            RepoStateCode::Finished,
+            None,
+            false,
+            [
+                (&fixture.package, PackageCode::Succeeded, None),
+                (&fallback, PackageCode::Failed, None),
+                (&recovered, PackageCode::Failed, None),
+            ],
+        )
+        .await?;
+    let pool = fixture.db.db().pool();
+    for (package, outcome) in [
+        (&fixture.package, BuildOutcome::Failed),
+        (&recovered, BuildOutcome::Succeeded),
+    ] {
+        leader.enqueue(&fixture, package, false, 1).await?;
+        let lease = claim(&fixture).await?;
+        finish(&fixture, lease, &outcome).await?;
+        let mut tx = pool.begin().await?;
+        PgBuildJobs.mark_imported(&mut tx, lease.job).await?;
+        tx.commit().await?;
+    }
+
+    let outbox = consumer::<RepoRebuildV1>(&fixture).await?;
+    let mut query = BuildControlQuery::new(fixture.prpa.project().clone());
+    query.lastbuild = true;
+    query.code = Some(PackageCode::Failed);
+    fixture.backend.rebuild(&query).await?;
+    let events = wait_for_events(&outbox).await?;
+    let [Event::RepoRebuildV1(first), Event::RepoRebuildV1(second)] = events.as_slice() else {
+        panic!("expected two selected packages, got {events:?}");
+    };
+    let mut packages = [first.package.as_ref(), second.package.as_ref()];
+    packages.sort_unstable();
+    assert_eq!(packages, [Some(&fallback), Some(&fixture.package)]);
+    assert_eq!(first.code, None);
+    assert_eq!(second.code, None);
+
+    query.code = None;
+    query.packages = vec![recovered];
+    fixture.backend.rebuild(&query).await?;
+    let events = wait_for_events(&outbox).await?;
+    let [Event::RepoRebuildV1(event)] = events.as_slice() else {
+        panic!("expected one explicit package without a code filter, got {events:?}");
+    };
+    assert_eq!(event.package.as_ref(), query.packages.first());
+    assert_eq!(event.code, None);
+    drop(leader);
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wipe_announces_success_and_cancellation_commands_only_enqueue_events() -> Result<()> {
     let shard = MockServer::start().await;
     let fixture = Fixture::start(&shard).await;
     let leader = Lead::acquire(&fixture).await?;
@@ -278,6 +341,18 @@ async fn wipe_only_announces_success_and_abort_only_requests_cancellation() -> R
     assert_eq!(event.repository, query.repository);
     assert_eq!(event.arch, query.arch);
     assert_eq!(event.package.as_ref(), Some(&fixture.package));
+
+    fixture.backend.restart(&query).await?;
+    let events = wait_for_events(&abort_outbox).await?;
+    let [Event::RepoAbortV2(event)] = events.as_slice() else {
+        panic!("expected one restart request, got {events:?}");
+    };
+    assert_eq!(event.mode, AbortMode::Restart);
+    assert_eq!(event.project, query.project);
+    assert_eq!(event.repository, query.repository);
+    assert_eq!(event.arch, query.arch);
+    assert_eq!(event.package.as_ref(), Some(&fixture.package));
+
     let location = PgBuildJobs
         .locate(&mut *pool.acquire().await?, job)
         .await?
@@ -290,6 +365,82 @@ async fn wipe_only_announces_success_and_abort_only_requests_cancellation() -> R
     drop(leader);
     fixture.db.close().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn sysrq_notifies_only_selected_building_attempts() -> Result<()> {
+    let shard = MockServer::start().await;
+    let fixture = Fixture::start(&shard).await;
+    let pool = fixture.db.db().pool();
+    let bus = PgWakeupBus::connect(fixture.db.db()).await?;
+    let mut dispatch = bus.subscribe(&[Topic::Dispatch]).await?;
+    let mut query = BuildControlQuery::new(fixture.prpa.project().clone());
+    query.repository = Some(fixture.prpa.repository().clone());
+    query.arch = Some(fixture.prpa.arch().clone());
+    let key = " ".parse()?;
+
+    fixture.backend.sysrq(&query, key).await?;
+    assert!(sysrq_hints(&fixture, &mut dispatch).await?.is_empty());
+
+    let leader = Lead::acquire(&fixture).await?;
+    let other = "other".parse()?;
+    leader.enqueue(&fixture, &fixture.package, false, 1).await?;
+    let selected = claim(&fixture).await?;
+    leader.enqueue(&fixture, &other, false, 1).await?;
+    let unselected = claim(&fixture).await?;
+    let mut tx = pool.begin().await?;
+    PgBuildJobs.mark_started(&mut tx, selected).await?;
+    PgBuildJobs.mark_started(&mut tx, unselected).await?;
+    tx.commit().await?;
+    leader
+        .enqueue(&fixture, &"dispatched".parse()?, false, 1)
+        .await?;
+    claim(&fixture).await?;
+    leader
+        .enqueue(&fixture, &"scheduled".parse()?, false, 1)
+        .await?;
+
+    let hint =
+        |lease: JobLease| format!("sysrq:{}:{}: ", lease.job.id.get(), lease.job.attempt.get());
+    fixture.backend.sysrq(&query, key).await?;
+    let mut expected = [hint(selected), hint(unselected)];
+    expected.sort_unstable();
+    assert_eq!(sysrq_hints(&fixture, &mut dispatch).await?, expected);
+
+    query.packages = vec![fixture.package.clone()];
+    fixture.backend.sysrq(&query, key).await?;
+    assert_eq!(
+        sysrq_hints(&fixture, &mut dispatch).await?,
+        [hint(selected)]
+    );
+    drop(dispatch);
+    drop(bus);
+    drop(leader);
+    fixture.db.close().await;
+    Ok(())
+}
+
+async fn sysrq_hints(fixture: &Fixture, dispatch: &mut impl Subscription) -> Result<Vec<String>> {
+    // A notification committed after the facade call marks the end of its hints.
+    const BARRIER: &str = "facade-sysrq-barrier";
+    let mut conn = fixture.db.db().pool().acquire().await?;
+    notify(&mut conn, Topic::Dispatch, BARRIER).await?;
+    timeout(Duration::from_secs(5), async {
+        let mut hints = Vec::new();
+        while let Some(wakeup) = dispatch.recv().await {
+            match wakeup {
+                Wakeup::Hint { hint, .. } if hint == BARRIER => {
+                    hints.sort_unstable();
+                    return Ok(hints);
+                }
+                Wakeup::Hint { hint, .. } if hint.starts_with("sysrq:") => hints.push(hint),
+                Wakeup::Hint { .. } => {}
+                Wakeup::Resync => anyhow::bail!("dispatch listener missed notifications"),
+            }
+        }
+        anyhow::bail!("dispatch listener closed before the barrier");
+    })
+    .await?
 }
 
 #[tokio::test]

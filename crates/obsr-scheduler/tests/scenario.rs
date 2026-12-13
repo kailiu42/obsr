@@ -9,7 +9,7 @@ use obsr_db::{
     advisory,
     build::{
         BuildError, SchedulerEpoch,
-        jobs::{BuildJobRepository, PgBuildJobs},
+        jobs::{BuildJobRepository, BuildJobState, CancelMode, PgBuildJobs},
         meta::{BuildMetaContents, BuildMetaRepository, PgBuildMeta, meta_md5},
         prpa_state::{PgPrpaState, PrpaStateRepository},
         success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository},
@@ -525,6 +525,55 @@ async fn leased_supersession_reserves_until_worker_cancellation() -> Result<()> 
     );
     assert_eq!(f.check(STARTER).await?.created, 0);
     assert_eq!(f.job_count(STARTER).await?, 2);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_reschedules_the_same_source_under_a_new_job_id() -> Result<()> {
+    let mut f = Fixture::start("first_build").await?;
+    f.check(STARTER).await?;
+    let lease = f.claim(STARTER, APP).await?;
+
+    // Exercise the checker from the committed cancellation requested by a restart event.
+    let mut tx = f.pool().begin().await?;
+    let cancelled = PgBuildJobs
+        .cancel_live_package(
+            &mut tx,
+            &f.epoch,
+            &f.target(STARTER).target,
+            &APP.parse()?,
+            CancelMode::Discard,
+        )
+        .await?
+        .context("request restart for the claimed attempt")?;
+    assert_eq!(cancelled.job, lease.job);
+    let job = PgBuildJobs
+        .locate(&mut tx, lease.job.id)
+        .await?
+        .context("locate the attempt awaiting cancellation")?;
+    assert_eq!(job.state, BuildJobState::Building);
+    assert_eq!(job.cancel_mode, Some(CancelMode::Discard));
+    tx.commit().await?;
+
+    let check = f.check(STARTER).await?;
+    assert_eq!(check.created, 0, "the worker still holds the runnable key");
+    let lastcheck = check.state.lastcheck.context("restart checkpoint")?;
+    assert_eq!(lastcheck["reserved"][APP], OLD_SOURCE);
+
+    let mut tx = f.pool().begin().await?;
+    PgBuildJobs.release(&mut tx, lease).await?;
+    tx.commit().await?;
+    assert_eq!(f.check(STARTER).await?.created, 1);
+    assert_eq!(
+        job_rows(&f).await?,
+        [
+            (OLD_SOURCE.to_owned(), "cancelled".to_owned()),
+            (OLD_SOURCE.to_owned(), "scheduled".to_owned())
+        ],
+    );
+    let replacement = f.claim(STARTER, APP).await?;
+    assert_ne!(replacement.job.id, lease.job.id);
     f.close().await;
     Ok(())
 }

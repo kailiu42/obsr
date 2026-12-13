@@ -258,8 +258,11 @@ impl Publisher {
         {
             return Ok(false);
         }
+        let serving = row
+            .as_ref()
+            .is_some_and(|r| r.current_snapshot.is_some() && r.state != PublishState::Unpublished);
         let inputs = row.map(|r| r.inputs).unwrap_or_default();
-        round::needed(conn, id, self.shard_id, &inputs).await
+        round::needed(conn, id, self.shard_id, &inputs, serving).await
     }
 
     pub(crate) async fn begin(&self, id: i64, fence: Option<i64>) -> Result<Option<i64>> {
@@ -346,7 +349,14 @@ impl Publisher {
         let mut conn = self.db.pool().acquire().await?;
         if let Some(row) = PgPublishedRepos.get(&mut conn, id).await?
             && row.state != PublishState::Unpublished
-            && round::needed(&mut conn, id, self.shard_id, &row.inputs).await?
+            && round::needed(
+                &mut conn,
+                id,
+                self.shard_id,
+                &row.inputs,
+                row.current_snapshot.is_some(),
+            )
+            .await?
         {
             // Limit recovery work during a prolonged outage. Unlike scan hints,
             // outbox requests carry distinct production fences and never coalesce.

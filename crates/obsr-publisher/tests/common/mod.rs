@@ -27,7 +27,9 @@ use obsr_db::storage::{
 use obsr_db::tasks::{self, NewTask};
 use obsr_db::testing::TestDb;
 use obsr_filestore::{PublishArea, SnapshotEntry, Volume, VolumeIdentity, VolumeOptions};
-use obsr_model::types::{Attempt, JobId, PackageCode, Producer, Prpa, RepoStateCode};
+use obsr_model::types::{
+    Attempt, JobId, MultibuildName, PackageCode, Producer, Prpa, RepoStateCode,
+};
 use obsr_storage_client::sign::testing::TestSigner;
 use pgp::composed::{Deserializable as _, DetachedSignature, SignedPublicKey};
 use serde_json::json;
@@ -69,6 +71,8 @@ pub const FIRST: &str = "obsr-repostore-fixture-1-1.noarch.rpm";
 pub const SECOND: &str = "obsr-repostore-fixture-2-1.noarch.rpm";
 pub const RPM1: &[u8] = include_bytes!("../../../obsr-repostore/tests/data/fixture-1.rpm");
 pub const RPM2: &[u8] = include_bytes!("../../../obsr-repostore/tests/data/fixture-2.rpm");
+
+pub type PackageResults<'a> = (&'a str, &'a [(&'a str, &'a [u8])]);
 
 pub struct Fixture {
     pub pg: TestDb,
@@ -224,9 +228,13 @@ printf '<repomd>%s</repomd>\n' "$tree" >repodata/repomd.xml
     }
 
     pub fn build(&self, arch: &str) -> PathBuf {
+        self.package_view(arch, PACKAGE)
+    }
+
+    fn package_view(&self, arch: &str, package: &str) -> PathBuf {
         self.dir
             .path()
-            .join(format!("build/{}/{arch}/{PACKAGE}", self.id))
+            .join(format!("build/{}/{arch}/{package}", self.id))
     }
 
     pub fn root(&self) -> PathBuf {
@@ -269,49 +277,74 @@ printf '<repomd>%s</repomd>\n' "$tree" >repodata/repomd.xml
         results: &[(&str, &[u8])],
         state: RepoStateCode,
     ) -> Result<i64> {
+        self.replace_packages(arch, version, &[(PACKAGE, results)], state)
+            .await
+    }
+
+    pub async fn replace_packages(
+        &self,
+        arch: &str,
+        version: u8,
+        results: &[PackageResults<'_>],
+        state: RepoStateCode,
+    ) -> Result<i64> {
         let target = self.target(arch)?;
         let job_id = i64::from(version) + if arch == X86 { 10 } else { 20 };
-        let view = self.build(arch);
-        // The importer replaces files, never overwrites an inode that may
-        // already be hard-linked into an immutable snapshot.
-        if view.try_exists()? {
-            fs::remove_dir_all(&view)?;
-        }
-        fs::create_dir_all(&view)?;
-        fs::write(view.join(".job"), format!("{job_id}/1"))?;
-        let mut files = Vec::with_capacity(results.len());
-        for &(filename, bytes) in results {
-            fs::write(view.join(filename), bytes)?;
-            files.push(BinaryFile {
-                filename: filename.parse()?,
-                kind: BinaryKind::Package(Box::new(BinaryPackage {
-                    name: PACKAGE.into(),
-                    epoch: 0,
-                    version: version.to_string(),
-                    release: "1".into(),
-                    arch: "noarch".parse()?,
-                    hdrmd5: "ab00ab00ab00ab00ab00ab00ab00ab00".parse()?,
-                    deps: Default::default(),
-                })),
-                sha256: hex::encode(Sha256::digest(bytes)).try_into()?,
-                size: bytes.len().try_into()?,
-                mtime: OffsetDateTime::UNIX_EPOCH,
-                origin: BinaryOrigin::Job {
-                    id: JobId::new(job_id),
-                    attempt: Attempt::new(1),
-                },
-            });
-        }
         let mut tx = self.db().pool().begin().await?;
-        let generation = PgBinaries
-            .replace_package_results(
-                &mut tx,
-                &target,
-                &Producer::Package(PACKAGE.parse()?),
-                &files,
-                None,
-            )
-            .await?;
+        let mut generation = None;
+        let mut packages = BTreeMap::new();
+        for &(package, results) in results {
+            let view = self.package_view(arch, package);
+            // Never overwrite an inode that may be linked into an immutable snapshot.
+            if view.try_exists()? {
+                fs::remove_dir_all(&view)?;
+            }
+            fs::create_dir_all(&view)?;
+            fs::write(view.join(".job"), format!("{job_id}/1"))?;
+            let mut files = Vec::with_capacity(results.len());
+            for &(filename, bytes) in results {
+                fs::write(view.join(filename), bytes)?;
+                files.push(BinaryFile {
+                    filename: filename.parse()?,
+                    kind: BinaryKind::Package(Box::new(BinaryPackage {
+                        name: PACKAGE.into(),
+                        epoch: 0,
+                        version: version.to_string(),
+                        release: "1".into(),
+                        arch: "noarch".parse()?,
+                        hdrmd5: "ab00ab00ab00ab00ab00ab00ab00ab00".parse()?,
+                        deps: Default::default(),
+                    })),
+                    sha256: hex::encode(Sha256::digest(bytes)).try_into()?,
+                    size: bytes.len().try_into()?,
+                    mtime: OffsetDateTime::UNIX_EPOCH,
+                    origin: BinaryOrigin::Job {
+                        id: JobId::new(job_id),
+                        attempt: Attempt::new(1),
+                    },
+                });
+            }
+            let package: MultibuildName = package.parse()?;
+            generation = Some(
+                PgBinaries
+                    .replace_package_results(
+                        &mut tx,
+                        &target,
+                        &Producer::Package(package.clone()),
+                        &files,
+                        None,
+                    )
+                    .await?,
+            );
+            packages.insert(
+                package,
+                PackageStatus {
+                    code: PackageCode::Succeeded,
+                    details: None,
+                },
+            );
+        }
+        let generation = generation.context("at least one package result")?;
         PgPrpaState
             .store_if_changed(
                 &mut tx,
@@ -326,13 +359,7 @@ printf '<repomd>%s</repomd>\n' "$tree" >repodata/repomd.xml
                     dirty: false,
                     packstatus: PackStatusSnapshot {
                         format: 1,
-                        packages: BTreeMap::from([(
-                            PACKAGE.parse()?,
-                            PackageStatus {
-                                code: PackageCode::Succeeded,
-                                details: None,
-                            },
-                        )]),
+                        packages,
                     },
                     lastcheck: Some(json!({"published_generation": generation})),
                 },

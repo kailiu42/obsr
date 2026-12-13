@@ -1,5 +1,6 @@
-//! Shared PostgreSQL notifications for claim and cancellation routing.
+//! Shared PostgreSQL notifications for claim, cancellation, and SysRq routing.
 
+use obsr_db::build::jobs::SysrqHint;
 use obsr_db::wakeup::{Subscription, Topic, Wakeup, WakeupBus};
 use obsr_model::types::{Arch, JobId};
 use uuid::Uuid;
@@ -11,6 +12,7 @@ pub(crate) enum Hint {
     Job(Arch),
     Exhausted(Arch),
     Cancel(JobId),
+    Sysrq(SysrqHint),
     Resync,
 }
 
@@ -28,6 +30,7 @@ fn parse(payload: &str) -> Option<Notice<'_>> {
             let id = value.parse().ok().filter(|id| *id > 0)?;
             Hint::Cancel(JobId::new(id))
         }
+        "sysrq" => Hint::Sysrq(payload.parse().ok()?),
         "worker" => {
             let (worker, session) = value.rsplit_once(':')?;
             if worker.is_empty() {
@@ -94,6 +97,21 @@ mod tests {
             "cancel:7:1",
         ] {
             assert!(parse(payload).is_none(), "{payload}");
+        }
+    }
+
+    #[test]
+    fn malformed_sysrq_notifications_are_ignored() {
+        for payload in [
+            "sysrq:42:3",
+            "sysrq:0:3:t",
+            "sysrq:42:0:t",
+            "sysrq:42:3:",
+            "sysrq:42:3:  ",
+            "sysrq:42:3:t ",
+            "sysrq:42:3:t:extra",
+        ] {
+            assert!(parse(payload).is_none(), "{payload:?}");
         }
     }
 

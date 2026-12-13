@@ -1,13 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use obsr_db::build::history::{JobHistoryFilter, JobHistoryRow, job_history, latest_versrels};
+use obsr_db::build::history::{JobHistoryFilter, job_history, lastbuild_results, latest_versrels};
 use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, PgBuildJobs};
 use obsr_db::build::prpa_state::{PackageStatus, PgPrpaState, PrpaStateRepository};
 use obsr_db::build::scheduling::list_target_jobs;
 use obsr_db::build::{BuildError, resolve_target};
 use obsr_model::types::{
-    Arch, BuildOutcome, JobId, MultibuildName, PackageCode, ProjectName, Prpa, RepoName,
-    RepoStateCode,
+    Arch, JobId, MultibuildName, PackageCode, ProjectName, Prpa, RepoName, RepoStateCode,
 };
 use obsr_model::xml::ResultList;
 use obsr_model::xml::result::{BuildRepoStatus, BuildStatus, RepositoryResult, ResultEntry};
@@ -146,6 +145,11 @@ pub(super) async fn status(
         } else {
             BTreeMap::new()
         };
+        let mut outcomes = if query.lastbuild {
+            Some(last_outcomes(&mut tx, &prpa, packages.keys()).await?)
+        } else {
+            None
+        };
         let mut jobs = if !query.lastbuild
             && packages
                 .values()
@@ -159,8 +163,8 @@ pub(super) async fn status(
         .peekable();
         let mut entries = Vec::with_capacity(packages.len());
         for (package, mut status) in packages {
-            if query.lastbuild {
-                status.code = lastbuild_code(&mut tx, &prpa, &package).await?;
+            if let Some(outcomes) = &mut outcomes {
+                status.code = outcomes.remove(&package).unwrap_or(PackageCode::Unknown);
                 status.details = None;
             } else if status.code == PackageCode::Scheduled {
                 while jobs.next_if(|job| job.package_name < package).is_some() {}
@@ -244,49 +248,24 @@ pub(super) async fn status(
     })
 }
 
-async fn lastbuild_code(
+pub(crate) async fn last_outcomes<'packages>(
     conn: &mut PgConnection,
     prpa: &Prpa,
-    package: &MultibuildName,
-) -> Result<PackageCode, BuildError> {
-    let filter = JobHistoryFilter {
-        package: Some(package),
-        ..JobHistoryFilter::default()
-    };
-    let Some(newest) = job_history(conn, prpa, filter, 1).await?.pop() else {
-        return Ok(PackageCode::Unknown);
-    };
-    let logged_outcomes = [
-        (BuildOutcome::Failed, PackageCode::Failed),
-        (BuildOutcome::Succeeded, PackageCode::Succeeded),
-        (BuildOutcome::Unchanged, PackageCode::Succeeded),
-    ];
-    if let Some((_, code)) = logged_outcomes
-        .iter()
-        .find(|(outcome, _)| outcome.as_str() == newest.code)
-    {
-        return Ok(code.clone());
-    }
-
-    // A requirements-generation job does not replace the last build log. The
-    // history API can select one outcome at a time, not a set of outcomes.
-    let mut latest: Option<(JobHistoryRow, PackageCode)> = None;
-    for (outcome, code) in logged_outcomes {
-        let filter = JobHistoryFilter {
-            outcome: Some(&outcome),
-            since: latest.as_ref().map(|(row, _)| row.finished_at),
-            ..filter
-        };
-        if let Some(row) = job_history(conn, prpa, filter, 1).await?.pop()
-            && latest.as_ref().is_none_or(|(previous, _)| {
-                (row.finished_at, row.job_id, row.attempt)
-                    > (previous.finished_at, previous.job_id, previous.attempt)
-            })
-        {
-            latest = Some((row, code));
-        }
-    }
-    Ok(latest.map_or(PackageCode::Unknown, |(_, code)| code))
+    packages: impl IntoIterator<Item = &'packages MultibuildName>,
+) -> Result<BTreeMap<MultibuildName, PackageCode>, BuildError> {
+    lastbuild_results(conn, prpa, packages)
+        .await?
+        .into_iter()
+        .map(|row| {
+            // The history query returns only failed, succeeded and unchanged.
+            let code = if row.code == "failed" {
+                PackageCode::Failed
+            } else {
+                PackageCode::Succeeded
+            };
+            Ok((row.package_name.try_into()?, code))
+        })
+        .collect()
 }
 
 fn unknown() -> PackageStatus {
