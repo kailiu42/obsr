@@ -119,8 +119,8 @@ tests both API access and isolation from the kubelet port.
 
 This policy is separate from the Helm release. Installing `values-dev.yaml`
 directly skips it; `helm uninstall` leaves it in place until the cluster is
-deleted with `down`. Production chart defaults are unchanged. OBSR-34
-environments using this deploy script can remove `e2e-signer-tokenreview`.
+deleted with `down`. Production chart defaults are unchanged. The compat-qa
+end-to-end environment uses this policy directly.
 
 ## Client IPs and anonymous quotas
 

@@ -45,6 +45,9 @@ pub(crate) struct Args {
     pending: Option<PathBuf>,
     #[arg(long, default_value_t = 5000)]
     poll_ms: u64,
+    /// Maximum time to wait for the latest build.
+    #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u64).range(1..))]
+    build_timeout_secs: u64,
     #[arg(long, default_value = "target/compat/e2e/cache")]
     cache: PathBuf,
     #[arg(long, default_value = "obsr-osc")]
@@ -72,6 +75,7 @@ struct Run {
     secret: String,
     step: &'static str,
     poll: Duration,
+    build_timeout: Duration,
 }
 
 // Preserve PATH lookup for bare names, but resolve relative binaries before chdir.
@@ -131,6 +135,7 @@ pub(crate) async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result
         secret: secret.to_owned(),
         step: "auth.token",
         poll: Duration::from_millis(args.poll_ms),
+        build_timeout: Duration::from_secs(args.build_timeout_secs),
         cache: std::path::absolute(args.cache)?,
     };
     run.execute(&pending).await
@@ -163,6 +168,7 @@ mod tests {
             refresh_at: Instant::now(),
             step: "auth.token",
             poll: Duration::ZERO,
+            build_timeout: Duration::from_secs(2),
         };
         run.write_configs()?;
         for name in ["obsr.oscrc", "python.oscrc"] {

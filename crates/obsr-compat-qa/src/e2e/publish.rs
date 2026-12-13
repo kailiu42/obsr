@@ -1,7 +1,8 @@
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use reqwest::Url;
 use roxmltree::Document;
 use serde::Deserialize;
 use tokio::process::Command;
@@ -21,7 +22,12 @@ struct Images {
     fedora: String,
 }
 
-fn package_status(xml: &str) -> Result<Option<String>> {
+struct PackageStatus {
+    code: String,
+    details: Option<String>,
+}
+
+fn package_status(xml: &str) -> Result<Option<PackageStatus>> {
     let doc = Document::parse(xml)?;
     let result = doc.descendants().find(|n| {
         n.has_tag_name("result")
@@ -30,12 +36,74 @@ fn package_status(xml: &str) -> Result<Option<String>> {
             && n.attribute("arch") == Some("x86_64")
     });
     Ok(result.and_then(|result| {
-        result
+        let status = result
             .children()
-            .find(|n| n.has_tag_name("status") && n.attribute("package") == Some(PACKAGE))
-            .and_then(|n| n.attribute("code"))
-            .map(str::to_owned)
+            .find(|n| n.has_tag_name("status") && n.attribute("package") == Some(PACKAGE))?;
+        Some(PackageStatus {
+            code: status.attribute("code")?.to_owned(),
+            details: status
+                .children()
+                .find(|n| n.has_tag_name("details"))
+                .and_then(|n| n.text())
+                .map(str::to_owned),
+        })
     }))
+}
+
+#[derive(Default)]
+struct BuildProgress {
+    last: Option<PackageStatus>,
+    stuck_since: Option<Instant>,
+}
+
+impl BuildProgress {
+    fn observe(
+        &mut self,
+        status: Option<PackageStatus>,
+        now: Instant,
+        grace: Duration,
+    ) -> Result<Option<&str>> {
+        let Some(status) = status else {
+            self.stuck_since = None;
+            return Ok(None);
+        };
+        if self
+            .last
+            .as_ref()
+            .is_none_or(|last| last.code != status.code)
+        {
+            self.stuck_since = None;
+        }
+        if matches!(status.code.as_str(), "unresolvable" | "broken")
+            && now.duration_since(*self.stuck_since.get_or_insert(now)) >= grace
+        {
+            bail!(
+                "build stuck in {}: {}",
+                status.code,
+                status.details.as_deref().unwrap_or("none")
+            );
+        }
+        Ok(Some(self.last.insert(status).code.as_str()))
+    }
+
+    fn timeout_message(&self, limit: Duration) -> String {
+        let last = match &self.last {
+            Some(status) => format!(
+                "code={} details={}",
+                status.code,
+                status.details.as_deref().unwrap_or("none")
+            ),
+            None => "none".to_owned(),
+        };
+        format!(
+            "timed out after {}s waiting for latest build; last _result: {last}",
+            limit.as_secs()
+        )
+    }
+}
+
+fn loopback_host(url: &Url) -> Option<String> {
+    url.domain().map(|domain| format!("{domain}:127.0.0.1"))
 }
 
 fn is_published(xml: &str) -> Result<bool> {
@@ -137,14 +205,17 @@ impl Run {
     }
 
     pub(super) async fn build_wait(&mut self) -> Result<()> {
-        self.refresh().await?;
-        let source = self.get(SOURCE).await?;
-        let md5 = source_md5(&source)?;
-        tokio::time::timeout(Duration::from_secs(30 * 60), async {
+        let limit = self.build_timeout;
+        let grace = Duration::from_secs(300).min(limit / 2);
+        let mut progress = BuildProgress::default();
+        tokio::time::timeout(limit, async {
+            self.refresh().await?;
+            let md5 = source_md5(&self.get(SOURCE).await?)?;
             loop {
                 self.refresh().await?;
                 let xml = self.get(RESULT).await?;
-                if let Some(status @ ("failed" | "succeeded")) = package_status(&xml)?.as_deref() {
+                let code = progress.observe(package_status(&xml)?, Instant::now(), grace)?;
+                if let Some(status @ ("failed" | "succeeded")) = code {
                     // Package history omits failed builds. Job history binds
                     // both outcomes to the source revision that actually ran.
                     let history = self
@@ -163,7 +234,7 @@ impl Run {
             }
         })
         .await
-        .context("timed out waiting for latest build")?
+        .with_context(|| progress.timeout_message(limit))?
     }
 
     pub(super) async fn build_binaries(&self) -> Result<()> {
@@ -235,14 +306,10 @@ impl Run {
             _ => bail!("unknown image"),
         };
         let mut command = Command::new(&self.engine);
-        command.args([
-            "run",
-            "--rm",
-            "--network",
-            "host",
-            "--add-host",
-            "download.obsr.localhost:127.0.0.1",
-        ]);
+        command.args(["run", "--rm", "--network", "host"]);
+        if let Some(host) = loopback_host(&self.download_url) {
+            command.arg("--add-host").arg(host);
+        }
         let script_path = self.root.join("e2e/container").join(script);
         mount(&mut command, &script_path, "/verify.sh")?;
         for name in [
@@ -286,12 +353,52 @@ mod tests {
     #[test]
     fn result_selects_the_correct_package_and_repository() {
         let xml = r#"<resultlist><result project="other" repository="standard" arch="x86_64" code="published"><status package="obsr-e2e-hello" code="failed"/></result><result project="obsr-e2e:hello" repository="standard" arch="x86_64" code="building"><status package="other" code="succeeded"/><status package="obsr-e2e-hello" code="building"/></result></resultlist>"#;
-        assert_eq!(
-            package_status(xml).expect("valid result").as_deref(),
-            Some("building")
-        );
+        let status = package_status(xml).expect("valid result").expect("status");
+        assert_eq!(status.code, "building");
+        assert!(status.details.is_none());
         assert!(!is_published(xml).expect("valid result"));
         assert!(package_status("<broken").is_err());
+    }
+
+    #[test]
+    fn build_diagnostics_track_only_continuous_failures() -> Result<()> {
+        let mut progress = BuildProgress::default();
+        let start = Instant::now();
+        let grace = Duration::from_secs(1);
+        assert_eq!(
+            progress.timeout_message(grace),
+            "timed out after 1s waiting for latest build; last _result: none"
+        );
+        let xml = r#"<result project="obsr-e2e:hello" repository="standard" arch="x86_64"><status package="obsr-e2e-hello" code="broken"><details>missing spec</details></status></result>"#;
+        progress.observe(
+            package_status(&xml.replace("broken", "unresolvable"))?,
+            start,
+            grace,
+        )?;
+        progress.observe(package_status(xml)?, start + grace, grace)?;
+        progress.observe(None, start + grace * 2, grace)?;
+        assert_eq!(
+            progress.timeout_message(grace * 2),
+            "timed out after 2s waiting for latest build; last _result: code=broken details=missing spec"
+        );
+        progress.observe(package_status(xml)?, start + grace * 3, grace)?;
+        let error = progress
+            .observe(package_status(xml)?, start + grace * 4, grace)
+            .expect_err("continuous broken status");
+        assert_eq!(error.to_string(), "build stuck in broken: missing spec");
+        Ok(())
+    }
+
+    #[test]
+    fn only_download_domains_need_loopback_mapping() -> Result<()> {
+        assert_eq!(
+            loopback_host(&Url::parse("https://download.example.test:8443/repos")?).as_deref(),
+            Some("download.example.test:127.0.0.1")
+        );
+        for url in ["http://127.0.0.1", "http://[::1]"] {
+            assert!(loopback_host(&Url::parse(url)?).is_none());
+        }
+        Ok(())
     }
 
     #[test]

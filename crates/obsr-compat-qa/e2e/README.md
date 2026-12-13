@@ -55,6 +55,13 @@ Python osc reads back source and build data using a private Bearer configuration
 Rust osc checks the Python working copy. The smoke replay compares `/about`
 against the committed upstream baseline.
 
+`--build-timeout-secs` sets the `build.wait` limit (default 1800, minimum 1).
+Timeouts include the last package status and details, if available. A continuous
+`unresolvable` or `broken` status fails early after five minutes or half the
+limit, whichever is shorter. A status change restarts that grace period.
+Verification containers map the domain from `--download-url` to `127.0.0.1`
+with `--add-host`; IP literals need no mapping.
+
 The kind profile bootstraps the signer and its global key. The e2e overlay enables
 the publisher alongside repostore. All steps in the default run are required.
 For local investigation, `--pending` accepts a TOML map of step IDs to tracking
