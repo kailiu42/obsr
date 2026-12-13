@@ -9,7 +9,7 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
 };
-use build_reads::{FakeBuildReads, TestFile};
+use build_reads::{BuildConfigCall, FakeBuildReads, PackageCpioCall, RepositoryCpioCall, TestFile};
 use obsr_db::build::{
     binaries::{
         BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository,
@@ -18,7 +18,7 @@ use obsr_db::build::{
     resolve_target,
 };
 use obsr_model::{
-    types::{Attempt, FileName, JobId, MultibuildName, Producer, Prpa},
+    types::{Attempt, FileName, JobId, MultibuildName, Producer, Prp, Prpa},
     xml::{self, BinaryList, WireValue},
 };
 use support::{ADMIN, BOB, SourceApi, TestResponse};
@@ -30,6 +30,8 @@ const REPOSITORY: &str = "/build/Core/standard/x86_64/_repository";
 const RPM: &str = "/build/Core/standard/x86_64/app:debug/app-1-1.x86_64.rpm";
 const FULL: &str = "/build/Core/standard/x86_64/_repository/app.deb";
 const BUILDINFO: &str = "/build/Core/standard/x86_64/app:debug/_buildinfo";
+const BUILDCONFIG: &str = "/build/Core/standard/_buildconfig";
+const RESTRICTED: &str = "/build/Restricted/standard/x86_64";
 const FLAVOR: &str = "app:debug";
 const SHA256: &str = "d5bb4f50cf9e3d667fd4aa6a48545d51426e292f9bb06b906ebbd7a942ad5179";
 const JOB: BinaryOrigin = BinaryOrigin::Job {
@@ -221,6 +223,28 @@ async fn get_range(api: &SourceApi, uri: &str, range: &str) -> TestResponse {
     api.send(request).await
 }
 
+fn assert_cpio(response: &TestResponse, bytes: &[u8]) {
+    response.assert_status(StatusCode::OK);
+    assert_eq!(response.headers[header::CONTENT_TYPE], "application/x-cpio");
+    for header in [
+        header::CONTENT_LENGTH,
+        header::ACCEPT_RANGES,
+        header::CONTENT_RANGE,
+    ] {
+        assert!(
+            !response.headers.contains_key(&header),
+            "archive unexpectedly sent {header}"
+        );
+    }
+    assert_eq!(response.body.as_ref(), bytes);
+}
+
+fn assert_build_config(response: &TestResponse, config: &str) {
+    response.assert_status(StatusCode::OK);
+    assert_eq!(response.headers[header::CONTENT_TYPE], "text/plain");
+    assert_eq!(response.text(), config);
+}
+
 #[tokio::test]
 async fn lists_flavor_artifacts_and_repository_aliases_and_downloads_ranges() {
     let (api, fake) = fixture().await;
@@ -353,9 +377,363 @@ async fn repository_prefers_build_when_upload_has_same_listed_name() {
 }
 
 #[tokio::test]
+async fn repository_download_uses_the_resolved_filename_for_content_type() {
+    let (api, fake) = fixture().await;
+    let target: Prpa = TARGET.parse().expect("build target");
+    for (requested, resolved, content_type, bytes) in [
+        (
+            "compat-alt-b",
+            "compat-alt-b.rpm",
+            "application/x-rpm",
+            b"rpm".as_slice(),
+        ),
+        (
+            "compat-alt-d",
+            "compat-alt-d.deb",
+            "application/x-debian-package",
+            b"deb",
+        ),
+    ] {
+        fake.put_repository_alias(
+            target.clone(),
+            requested.parse().expect("requested alias"),
+            resolved.parse().expect("resolved filename"),
+            bytes,
+        );
+        let response = api
+            .call(
+                Method::GET,
+                &format!("{REPOSITORY}/{requested}"),
+                Some(BOB),
+                "",
+            )
+            .await;
+        response.assert_status(StatusCode::OK);
+        assert_eq!(
+            response.headers[header::CONTENT_TYPE],
+            content_type,
+            "{requested}"
+        );
+        assert_eq!(response.body.as_ref(), bytes, "{requested}");
+    }
+
+    api.call(
+        Method::GET,
+        &format!("{REPOSITORY}/compat-missing"),
+        Some(BOB),
+        "",
+    )
+    .await
+    .assert_backend_error(StatusCode::NOT_FOUND, "no such binary 'compat-missing'");
+    api.close().await;
+}
+
+#[tokio::test]
+async fn streams_repository_and_package_cpio_with_requested_filters() {
+    let (api, fake) = fixture().await;
+    let target: Prpa = TARGET.parse().expect("build target");
+    let package: MultibuildName = FLAVOR.parse().expect("flavor");
+    const REPO_ARCHIVE: &[u8] = b"070701\0repository\xff";
+    const PACKAGE_ARCHIVE: &[u8] = b"070701\0package\x80";
+    fake.set_repository_cpio(target.clone(), REPO_ARCHIVE);
+    fake.set_package_cpio(target.clone(), package.clone(), PACKAGE_ARCHIVE);
+
+    let repository = get_range(
+        &api,
+        &format!("{REPOSITORY}?view=cpio&binary=a&binary=b&binary=a&module=m"),
+        "bytes=1-3",
+    )
+    .await;
+    assert_cpio(&repository, REPO_ARCHIVE);
+
+    let selected_package = api
+        .call(
+            Method::GET,
+            &format!("{PACKAGE}?view=cpio&binary=x.rpm&module=m"),
+            Some(BOB),
+            "",
+        )
+        .await;
+    assert_cpio(&selected_package, PACKAGE_ARCHIVE);
+
+    for (path, bytes) in [(REPOSITORY, REPO_ARCHIVE), (PACKAGE, PACKAGE_ARCHIVE)] {
+        let response = api
+            .call(Method::GET, &format!("{path}?view=cpio"), Some(BOB), "")
+            .await;
+        assert_cpio(&response, bytes);
+    }
+
+    assert_eq!(
+        fake.repository_cpio_calls(),
+        [
+            RepositoryCpioCall {
+                target: target.clone(),
+                binaries: ["a", "b", "a"].map(str::to_owned).into(),
+                modules: vec!["m".to_owned()],
+            },
+            RepositoryCpioCall {
+                target: target.clone(),
+                binaries: Vec::new(),
+                modules: Vec::new(),
+            },
+        ]
+    );
+    assert_eq!(
+        fake.package_cpio_calls(),
+        [
+            PackageCpioCall {
+                target: target.clone(),
+                package: package.clone(),
+                binaries: vec!["x.rpm".parse().expect("binary name")],
+            },
+            PackageCpioCall {
+                target,
+                package,
+                binaries: Vec::new(),
+            },
+        ]
+    );
+    api.close().await;
+}
+
+#[tokio::test]
+async fn cpio_requires_download_permission_and_a_visible_known_target() {
+    let (api, fake) = fixture().await;
+    let target: Prpa = "Restricted/standard/x86_64"
+        .parse()
+        .expect("restricted target");
+    const ARCHIVE: &[u8] = b"070701\0restricted";
+    fake.set_repository_cpio(target.clone(), ARCHIVE);
+    fake.set_package_cpio(target, "app".parse().expect("package"), ARCHIVE);
+
+    for (path, code) in [
+        (
+            "/build/Hidden/standard/x86_64/_repository",
+            "unknown_project",
+        ),
+        (
+            "/build/Core/standard/x86_64/missing:debug",
+            "unknown_package",
+        ),
+    ] {
+        api.call(Method::GET, &format!("{path}?view=cpio"), Some(BOB), "")
+            .await
+            .assert_error(StatusCode::NOT_FOUND, code);
+    }
+    for (path, summary) in [
+        (
+            "/build/Core/missing/x86_64/app:debug",
+            "project 'Core' has no repository 'missing'",
+        ),
+        (
+            "/build/Core/standard/aarch64/_repository",
+            "repository 'Core/standard' has no architecture 'aarch64'",
+        ),
+    ] {
+        api.call(Method::GET, &format!("{path}?view=cpio"), Some(BOB), "")
+            .await
+            .assert_backend_error(StatusCode::NOT_FOUND, summary);
+    }
+    for package in ["app", "_repository"] {
+        api.call(
+            Method::GET,
+            &format!("{RESTRICTED}/{package}?view=cpio"),
+            Some(BOB),
+            "",
+        )
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "download_binary_no_permission");
+    }
+    assert!(
+        fake.package_cpio_calls().is_empty(),
+        "a denied package reached the backend"
+    );
+    assert!(
+        fake.repository_cpio_calls().is_empty(),
+        "a denied repository reached the backend"
+    );
+
+    for package in ["app", "_repository"] {
+        let response = api
+            .call(
+                Method::GET,
+                &format!("{RESTRICTED}/{package}?view=cpio"),
+                Some(ADMIN),
+                "",
+            )
+            .await;
+        assert_cpio(&response, ARCHIVE);
+    }
+    api.call(
+        Method::GET,
+        &format!("{REPOSITORY}?view=cpio"),
+        Some(BOB),
+        "",
+    )
+    .await
+    .assert_error(StatusCode::NOT_FOUND, "not_found");
+    api.close().await;
+}
+
+#[tokio::test]
+async fn cpio_rejects_invalid_binary_and_module_names() {
+    let (api, fake) = fixture().await;
+    for path in [REPOSITORY, PACKAGE] {
+        for parameter in ["binary", "module"] {
+            api.call(
+                Method::GET,
+                &format!("{path}?view=cpio&{parameter}=not%2Fa%2Ffilename"),
+                Some(BOB),
+                "",
+            )
+            .await
+            .assert_error_summary(
+                StatusCode::BAD_REQUEST,
+                "invalid_parameter",
+                &format!("Invalid parameter: {parameter}"),
+            );
+        }
+    }
+    assert!(
+        fake.repository_cpio_calls().is_empty(),
+        "invalid repository filters reached the backend"
+    );
+    assert!(
+        fake.package_cpio_calls().is_empty(),
+        "invalid package filters reached the backend"
+    );
+    api.close().await;
+}
+
+#[tokio::test]
+async fn build_config_routes_return_plain_text_and_forward_the_path_in_order() {
+    let (api, fake) = fixture().await;
+    let target: Prp = "Core/standard".parse().expect("configuration target");
+    let missing_repository: Prp = "Core/missing".parse().expect("unknown repository target");
+    const CONFIG: &str = "Prefer: core-package\nMacros:\n%core 1\n:Macros\n";
+    const PROJECT_CONFIG: &str = "Prefer: core-package\n";
+    fake.set_build_config(target.clone(), CONFIG);
+    fake.set_build_config(missing_repository.clone(), PROJECT_CONFIG);
+    api.call(
+        Method::PUT,
+        "/source/Other/_meta",
+        Some(ADMIN),
+        "<project/>",
+    )
+    .await
+    .assert_ok();
+
+    for path in [
+        BUILDCONFIG,
+        "/build/Core/standard/%5Fbuildconfig",
+        &format!("{REPOSITORY}/_buildconfig"),
+        &format!("{BUILDCONFIG}?path=Other/standard&path=Core/x"),
+    ] {
+        let response = api.call(Method::GET, path, Some(BOB), "").await;
+        assert_build_config(&response, CONFIG);
+    }
+    let response = api
+        .call(
+            Method::GET,
+            "/build/Core/missing/_buildconfig",
+            Some(BOB),
+            "",
+        )
+        .await;
+    assert_build_config(&response, PROJECT_CONFIG);
+
+    assert_eq!(
+        fake.build_config_calls(),
+        [
+            BuildConfigCall {
+                target: target.clone(),
+                path: None
+            },
+            BuildConfigCall {
+                target: target.clone(),
+                path: None
+            },
+            BuildConfigCall {
+                target: target.clone(),
+                path: None
+            },
+            BuildConfigCall {
+                target,
+                path: Some(vec![
+                    "Other/standard".parse().expect("first path entry"),
+                    "Core/x".parse().expect("second path entry"),
+                ]),
+            },
+            BuildConfigCall {
+                target: missing_repository,
+                path: None
+            },
+        ]
+    );
+    api.close().await;
+}
+
+#[tokio::test]
+async fn build_config_checks_visibility_and_legacy_download_permission() {
+    let (api, fake) = fixture().await;
+    const CONFIG: &str = "Prefer: restricted-package\n";
+    const LEGACY: &str = "/build/Restricted/standard/x86_64/_repository/_buildconfig";
+    let target: Prp = "Restricted/standard"
+        .parse()
+        .expect("restricted repository");
+    fake.set_build_config(target.clone(), CONFIG);
+
+    for path in [
+        "/build/Hidden/standard/_buildconfig",
+        "/build/Missing/standard/_buildconfig",
+        "/build/Core/standard/_buildconfig?path=Core/standard&path=Hidden/standard",
+    ] {
+        api.call(Method::GET, path, Some(BOB), "")
+            .await
+            .assert_error(StatusCode::NOT_FOUND, "unknown_project");
+    }
+    for (path, code) in [
+        (
+            "/build/Core/standard/_buildconfig?path=invalid",
+            "invalid_parameter",
+        ),
+        ("/build/Core/standard/_buildconfig?typo=1", "400"),
+    ] {
+        api.call(Method::GET, path, Some(BOB), "")
+            .await
+            .assert_error(StatusCode::BAD_REQUEST, code);
+    }
+    api.call(Method::GET, LEGACY, Some(BOB), "")
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "download_binary_no_permission");
+    assert!(
+        fake.build_config_calls().is_empty(),
+        "rejected requests reached the backend"
+    );
+
+    for (path, token) in [
+        ("/build/Restricted/standard/_buildconfig", BOB),
+        (LEGACY, ADMIN),
+    ] {
+        let response = api.call(Method::GET, path, Some(token), "").await;
+        assert_build_config(&response, CONFIG);
+    }
+    assert_eq!(
+        fake.build_config_calls(),
+        [
+            BuildConfigCall {
+                target: target.clone(),
+                path: None
+            },
+            BuildConfigCall { target, path: None },
+        ]
+    );
+    api.close().await;
+}
+
+#[tokio::test]
 async fn binary_lists_do_not_require_download_permission_and_reject_unsupported_requests() {
     let (api, _) = fixture().await;
-    const RESTRICTED: &str = "/build/Restricted/standard/x86_64";
     for path in [PACKAGE, REPOSITORY, RPM, FULL, BUILDINFO] {
         let reply = api.call(Method::GET, path, None, "").await;
         reply.assert_api_xml(StatusCode::UNAUTHORIZED, "status.rng");
@@ -415,7 +793,14 @@ async fn binary_lists_do_not_require_download_permission_and_reject_unsupported_
             .assert_backend_error(StatusCode::NOT_FOUND, summary);
     }
     for (path, query, code) in [
-        (PACKAGE, "view=cpio", "unsupported"),
+        (REPOSITORY, "view=names", "unsupported"),
+        (REPOSITORY, "view=binaryversions", "unsupported"),
+        (REPOSITORY, "view=cpioheaders", "unsupported"),
+        (REPOSITORY, "view=solv", "unsupported"),
+        (REPOSITORY, "view=cpio&nosource", "unsupported"),
+        (PACKAGE, "view=cpio&withmd5", "unsupported"),
+        (PACKAGE, "binary=", "unsupported"),
+        (REPOSITORY, "module=m", "unsupported"),
         (REPOSITORY, "withmd5=0", "unsupported"),
         (PACKAGE, "nosource", "unsupported"),
         (RPM, "view=fileinfo", "unsupported"),

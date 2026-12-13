@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::Response,
 };
-use obsr_backend::{BackendErrorKind, ByteRange, Download, source};
+use obsr_backend::{BackendErrorKind, ByteRange, Download, DownloadBody, source};
 use obsr_db::build::binaries::{BinaryFile, BinaryKind, FullBinary};
 use obsr_model::{
     types::{Arch, FileName, MultibuildName, Producer, ProjectName, Prpa, RepoName},
@@ -78,12 +78,18 @@ pub(crate) async fn list(
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
     let (target, package) = ListPath::parse(path)?;
-    with_visible_project(&state, &subject, &target, package.as_ref(), |_| Ok(())).await?;
-    let query = Query::parse(raw.as_deref(), &["view"], &[], &["withmd5", "nosource"])?;
-    for parameter in ["view", "withmd5", "nosource"] {
-        if query.one(parameter).is_some() {
-            return Err(unsupported(parameter));
-        }
+    let (id, selection) =
+        with_visible_project(&state, &subject, &target, package.as_ref(), |scope| {
+            let selection = cpio_selection(raw.as_deref())?;
+            if selection.is_some() {
+                scope.download_binaries(Some(target.repository()), Some(target.arch()))?;
+            }
+            Ok((scope.id(), selection))
+        })
+        .await?;
+    if let Some(query) = selection {
+        super::repository::check_target(&state, id, &target).await?;
+        return cpio(&state, &target, package.as_ref(), query).await;
     }
     let backend = reads(&state)?;
     let binaries = if let Some(package) = package {
@@ -100,6 +106,84 @@ pub(crate) async fn list(
         package: None,
         binaries,
     })
+}
+
+fn cpio_selection(raw: Option<&str>) -> Result<Option<Query>, ApiError> {
+    const SWITCHES: &[&str] = &[
+        "withmd5",
+        "nosource",
+        "nometa",
+        "noimport",
+        "withccache",
+        "withannotation",
+        "copybuild",
+        "aggregatemode",
+    ];
+    let query = Query::parse(raw, &["view"], &["binary", "module"], SWITCHES)?;
+    let archive = match query.one("view") {
+        Some("cpio") => true,
+        Some(_) => return Err(unsupported("view")),
+        None => false,
+    };
+    for &parameter in SWITCHES {
+        if query.one(parameter).is_some() {
+            return Err(unsupported(parameter));
+        }
+    }
+    if !archive {
+        for parameter in ["binary", "module"] {
+            if query.one(parameter).is_some() {
+                return Err(unsupported(parameter));
+            }
+        }
+        return Ok(None);
+    }
+    Ok(Some(query))
+}
+
+async fn cpio(
+    state: &AppState,
+    target: &Prpa,
+    package: Option<&MultibuildName>,
+    mut query: Query,
+) -> Result<Response, ApiError> {
+    fn names<T: From<FileName>>(query: &mut Query, parameter: &str) -> Result<Vec<T>, ApiError> {
+        query
+            .take_many(parameter)
+            .into_iter()
+            .map(|value| {
+                FileName::try_from(value)
+                    .map(T::from)
+                    .map_err(|_| invalid(parameter))
+            })
+            .collect()
+    }
+    // OBS accepts module filters on package requests but only applies them to :full.
+    let modules = names(&mut query, "module")?;
+    let backend = reads(state)?;
+    let body = if let Some(package) = package {
+        let binaries = names(&mut query, "binary")?;
+        backend.open_package_cpio(target, package, &binaries).await
+    } else {
+        let binaries = names(&mut query, "binary")?;
+        backend
+            .open_repository_cpio(target, &binaries, &modules)
+            .await
+    }
+    .map_err(|error| match error.kind() {
+        BackendErrorKind::InvalidInput => invalid("cpio"),
+        _ => error.into(),
+    })?;
+    Ok(stream_cpio(body))
+}
+
+fn stream_cpio(body: DownloadBody) -> Response {
+    let mut response = Response::new(Body::from_stream(body));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-cpio"),
+    );
+    response
 }
 
 fn repository_files(mut entries: Vec<FullBinary>) -> Vec<Binary> {
@@ -178,18 +262,34 @@ pub(super) async fn download(
         return Err(unsupported("view"));
     }
     super::repository::check_target(&state, id, &file.target).await?;
+    if file.package.is_none() && name == "_buildconfig" {
+        return super::buildconfig::response(
+            &state,
+            file.target.project(),
+            file.target.repository(),
+            None,
+        )
+        .await;
+    }
     let backend = reads(&state)?;
     let range = byte_range(&headers);
     let opened = if let Some(package) = &file.package {
         backend
             .open_binary(&file.target, package, &file.file, range)
             .await
+            .map(|download| (download, build_content_type(name)))
     } else {
         backend
-            .open_repository_binary(&file.target, &file.file, range)
+            .open_repository_file(&file.target, &file.file, range)
             .await
+            .map(|resolved| {
+                (
+                    resolved.download,
+                    build_content_type(resolved.name.as_str()),
+                )
+            })
     };
-    let download = opened.map_err(|error| {
+    let (download, content_type) = opened.map_err(|error| {
         if error.kind() != BackendErrorKind::NotFound {
             return error.into();
         }
@@ -200,11 +300,14 @@ pub(super) async fn download(
         };
         ApiError::backend(StatusCode::NOT_FOUND, summary)
     })?;
-    let content_type = match name {
-        "_buildenv" | "_statistics" => "application/xml",
-        _ => package_content_type(name),
-    };
     stream_download(download, content_type)
+}
+
+fn build_content_type(name: &str) -> &'static str {
+    match name {
+        "_buildenv" | "_statistics" => "application/xml",
+        name => package_content_type(name),
+    }
 }
 
 pub(crate) fn package_content_type(name: &str) -> &'static str {

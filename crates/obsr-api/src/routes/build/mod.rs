@@ -1,4 +1,5 @@
 pub(crate) mod binaries;
+mod buildconfig;
 mod buildinfo;
 mod command;
 mod history;
@@ -31,6 +32,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/build/{project}/_result", get(results::get))
         .route("/build/{project}/_jobhistory", get(history::project_jobs))
         .route("/build/{project}/{repository}", get(listing::architectures))
+        .route(
+            "/build/{project}/{repository}/_buildconfig",
+            get(buildconfig::get),
+        )
         .route(
             "/build/{project}/{repository}/{arch}",
             get(listing::packages),

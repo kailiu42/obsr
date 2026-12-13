@@ -93,6 +93,16 @@ pub(super) async fn packages(
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
     let Path((project, repository, arch)) = path.map_err(|_| invalid("path"))?;
+    // The wildcard also matches percent-encoded spellings of the static route.
+    if arch.as_str() == "_buildconfig" {
+        return super::buildconfig::get(
+            State(state),
+            Extension(subject),
+            Ok(Path((project, repository))),
+            RawQuery(raw),
+        )
+        .await;
+    }
     state.authz.project(&subject, &project).await?;
     let params = Query::parse(raw.as_deref(), &["view"], &[], &[])?;
     if let Some(view) = params.one("view") {
