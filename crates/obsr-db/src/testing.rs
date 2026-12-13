@@ -9,13 +9,14 @@ use std::time::Duration;
 use sqlx::Postgres;
 use sqlx::migrate::MigrateDatabase;
 use testcontainers_modules::postgres::Postgres as PostgresImage;
-use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
+use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
 use url::Url;
 
 use crate::migrate;
 use crate::pool::{Db, DbOptions};
 
 mod certs;
+pub(crate) mod container;
 mod lease;
 #[cfg(feature = "redis")]
 mod redis_tls;
@@ -97,11 +98,11 @@ impl TestDb {
                 (url, resource)
             }
             Err(env::VarError::NotPresent) => {
-                let container = PostgresImage::default()
-                    .with_tag("17")
-                    .start()
-                    .await
-                    .expect("start postgres:17; enable Docker or set OBSR_TEST_DATABASE_URL");
+                let container = container::start_with_pull_retry(
+                    "start postgres:17; enable Docker or set OBSR_TEST_DATABASE_URL",
+                    || PostgresImage::default().with_tag("17"),
+                )
+                .await;
                 let host = container.get_host().await.expect("resolve PostgreSQL host");
                 let port = container
                     .get_host_port_ipv4(5432)

@@ -4,7 +4,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
+use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::valkey::{VALKEY_PORT, Valkey};
 
 use super::{Redis, RedisOptions, client};
@@ -38,11 +38,11 @@ impl TestRedis {
             Ok(url) => (url, None),
             Err(VarError::NotUnicode(_)) => panic!("OBSR_TEST_REDIS_URL is not valid UTF-8"),
             Err(VarError::NotPresent) => {
-                let container = Valkey::default()
-                    .with_tag("8.1")
-                    .start()
-                    .await
-                    .expect("start Valkey 8.1: run Docker or set OBSR_TEST_REDIS_URL");
+                let container = crate::testing::container::start_with_pull_retry(
+                    "start Valkey 8.1: run Docker or set OBSR_TEST_REDIS_URL (valkey/valkey:8.1)",
+                    || Valkey::default().with_tag("8.1"),
+                )
+                .await;
                 let host = container.get_host().await.expect("resolve Valkey host");
                 let port = container
                     .get_host_port_ipv4(VALKEY_PORT)
