@@ -20,10 +20,17 @@ const TOKEN: &str = "mock-access-token";
 const ADMIN_TOKEN: &str = "mock-admin-token";
 const RPM: &str = "mock-1.0-1.x86_64.rpm";
 
+#[derive(Clone, Copy)]
+enum Mode {
+    Success,
+    FailUpload,
+    Unresolvable,
+}
+
 #[derive(Clone)]
 struct Server {
     origin: String,
-    fail_upload: bool,
+    mode: Mode,
     build_polls: Arc<AtomicUsize>,
     smoke_requests: Arc<AtomicUsize>,
     downloads: Arc<AtomicUsize>,
@@ -83,7 +90,7 @@ async fn respond(State(server): State<Server>, request: Request) -> Response {
         }
         .into_response();
     }
-    if path.ends_with("/base.cpio") && server.fail_upload {
+    if path.ends_with("/base.cpio") && matches!(server.mode, Mode::FailUpload) {
         return (StatusCode::INTERNAL_SERVER_ERROR, "upload failed").into_response();
     }
     let body = if path == "/source/obsr-e2e:hello/obsr-e2e-hello" {
@@ -92,14 +99,18 @@ async fn respond(State(server): State<Server>, request: Request) -> Response {
         "<jobhistlist><jobhist package=\"obsr-e2e-hello\" srcmd5=\"abcd\" code=\"succeeded\"/></jobhistlist>".to_owned()
     } else if path.ends_with("/_result") {
         let poll = server.build_polls.fetch_add(1, Ordering::SeqCst);
-        let code = match poll {
-            0 => "scheduled",
-            1 => "building",
-            _ => "succeeded",
-        };
-        format!(
-            "<resultlist><result project=\"obsr-e2e:hello\" repository=\"standard\" arch=\"x86_64\" code=\"published\"><status package=\"obsr-e2e-hello\" code=\"{code}\"/></result></resultlist>"
-        )
+        if matches!(server.mode, Mode::Unresolvable) {
+            r#"<resultlist><result project="obsr-e2e:hello" repository="standard" arch="x86_64" code="unpublished"><status package="obsr-e2e-hello" code="unresolvable"><details>nothing provides mock-missing</details></status></result></resultlist>"#.to_owned()
+        } else {
+            let code = match poll {
+                0 => "scheduled",
+                1 => "building",
+                _ => "succeeded",
+            };
+            format!(
+                "<resultlist><result project=\"obsr-e2e:hello\" repository=\"standard\" arch=\"x86_64\" code=\"published\"><status package=\"obsr-e2e-hello\" code=\"{code}\"/></result></resultlist>"
+            )
+        }
     } else if path.ends_with("/_repository") {
         format!("<binarylist><binary filename=\"{RPM}\"/></binarylist>")
     } else if path == "/build/obsr-e2e:hello/standard/x86_64/obsr-e2e-hello" {
@@ -133,11 +144,11 @@ async fn token(body: String) -> Response {
         .into_response()
 }
 
-async fn server(fail_upload: bool) -> Result<Server> {
+async fn server(mode: Mode) -> Result<Server> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let state = Server {
         origin: format!("http://{}", listener.local_addr()?),
-        fail_upload,
+        mode,
         build_polls: Arc::new(AtomicUsize::new(0)),
         smoke_requests: Arc::new(AtomicUsize::new(0)),
         downloads: Arc::new(AtomicUsize::new(0)),
@@ -268,6 +279,15 @@ esac
     }
 
     fn run(&self, server: &Server, fail_whois: bool) -> Result<Output> {
+        self.run_with_args(server, fail_whois, &["--poll-ms", "1"])
+    }
+
+    fn run_with_args(
+        &self,
+        server: &Server,
+        fail_whois: bool,
+        extra_args: &[&str],
+    ) -> Result<Output> {
         let path = format!(
             "{}:{}",
             self.bin.display(),
@@ -292,12 +312,13 @@ esac
             .arg(&self.secret)
             .arg("--pending")
             .arg(&self.pending)
-            .args(["--poll-ms", "1", "--engine", "docker", "--osc"])
+            .args(["--engine", "docker", "--osc"])
             .arg(self.bin.join("osc"))
             .arg("--python-osc")
             .arg(self.bin.join("python-osc"))
             .arg("--cache")
             .arg(&self.cache)
+            .args(extra_args)
             .env("PATH", path)
             .env("MOCK_FAIL_WHOIS", if fail_whois { "1" } else { "0" })
             .env("MOCK_BAD_SIGNATURE", self.root.join("bad-signature"))
@@ -321,15 +342,17 @@ esac
     }
 }
 
-fn status<'a>(report: &'a Value, id: &str) -> &'a str {
+fn step<'a>(report: &'a Value, id: &str) -> &'a Value {
     report["steps"]
         .as_array()
         .expect("steps array")
         .iter()
         .find(|step| step["id"] == id)
-        .unwrap_or_else(|| panic!("missing step {id}: {report}"))["status"]
-        .as_str()
-        .expect("step status")
+        .unwrap_or_else(|| panic!("missing step {id}: {report}"))
+}
+
+fn status<'a>(report: &'a Value, id: &str) -> &'a str {
+    step(report, id)["status"].as_str().expect("step status")
 }
 
 fn assert_exit(output: &Output, code: i32) {
@@ -369,7 +392,7 @@ fn assert_redacted(path: &Path) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn all_steps_pass_and_artifacts_are_redacted() -> Result<()> {
-    let server = server(false).await?;
+    let server = server(Mode::Success).await?;
     let fixture = Fixture::new()?;
     let output = fixture.run(&server, false)?;
     assert_exit(&output, 0);
@@ -392,7 +415,7 @@ async fn all_steps_pass_and_artifacts_are_redacted() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expected_upload_failure_skips_dependents() -> Result<()> {
-    let server = server(true).await?;
+    let server = server(Mode::FailUpload).await?;
     let fixture = Fixture::new()?;
     fs::write(&fixture.pending, "\"base.upload\" = \"OBSR-124\"\n")?;
     let output = fixture.run(&server, false)?;
@@ -408,7 +431,7 @@ async fn expected_upload_failure_skips_dependents() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unexpected_success_warns_without_failing() -> Result<()> {
-    let server = server(false).await?;
+    let server = server(Mode::Success).await?;
     let fixture = Fixture::new()?;
     fs::write(&fixture.pending, "\"base.upload\" = \"OBSR-124\"\n")?;
     let output = fixture.run(&server, false)?;
@@ -420,7 +443,7 @@ async fn unexpected_success_warns_without_failing() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unexpected_failure_collects_diagnostics() -> Result<()> {
-    let server = server(false).await?;
+    let server = server(Mode::Success).await?;
     let fixture = Fixture::new()?;
     let output = fixture.run(&server, true)?;
     assert_exit(&output, 1);
@@ -431,8 +454,37 @@ async fn unexpected_failure_collects_diagnostics() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unresolvable_build_fails_with_last_result() -> Result<()> {
+    let server = server(Mode::Unresolvable).await?;
+    let fixture = Fixture::new()?;
+    let output = fixture.run_with_args(
+        &server,
+        false,
+        &["--build-timeout-secs", "2", "--poll-ms", "1"],
+    )?;
+    assert_exit(&output, 1);
+
+    let report = fixture.report()?;
+    let build_wait = step(&report, "build.wait");
+    assert_eq!(
+        build_wait["status"], "fail",
+        "unexpected step: {build_wait}"
+    );
+    let detail = build_wait["detail"].as_str().context("build.wait detail")?;
+    assert!(
+        detail.contains("build stuck in unresolvable")
+            && detail.contains("nothing provides mock-missing"),
+        "unexpected build.wait detail: {detail}"
+    );
+    for id in ["build.log", "build.binaries", "publish.wait"] {
+        assert_eq!(status(&report, id), "skipped", "unexpected step: {id}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corrupt_download_is_not_cached_and_next_run_recovers() -> Result<()> {
-    let server = server(false).await?;
+    let server = server(Mode::Success).await?;
     let fixture = Fixture::new()?;
     fs::remove_file(fixture.cache.join(RPM))?;
     server.corrupt_download.store(true, Ordering::SeqCst);
@@ -450,7 +502,7 @@ async fn corrupt_download_is_not_cached_and_next_run_recovers() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corrupt_cache_is_evicted_and_refetched() -> Result<()> {
-    let server = server(false).await?;
+    let server = server(Mode::Success).await?;
     let fixture = Fixture::new()?;
     fs::write(fixture.cache.join(RPM), b"corrupt")?;
     assert_exit(&fixture.run(&server, false)?, 0);
@@ -461,7 +513,7 @@ async fn corrupt_cache_is_evicted_and_refetched() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_signature_is_never_cached_and_next_run_recovers() -> Result<()> {
-    let server = server(false).await?;
+    let server = server(Mode::Success).await?;
     let fixture = Fixture::new()?;
     fs::write(fixture.root.join("bad-signature"), "")?;
     assert_exit(&fixture.run(&server, false)?, 1);

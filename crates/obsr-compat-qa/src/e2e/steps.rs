@@ -34,6 +34,16 @@ pub(super) const STEPS: &[(&str, &[&str])] = &[
     ("compat.smoke-replay", &[]),
 ];
 
+fn step_timeout(id: &str, build_timeout: Duration) -> Duration {
+    match id {
+        // Let the inner deadline report the last package status first.
+        "build.wait" => build_timeout.saturating_add(Duration::from_secs(60)),
+        "base.upload" => Duration::from_secs(1800),
+        "publish.wait" => Duration::from_secs(600),
+        _ => Duration::from_secs(900),
+    }
+}
+
 impl Run {
     pub(super) async fn execute(&mut self, pending: &Pending) -> Result<ExitCode> {
         let mut report = Report::default();
@@ -43,12 +53,7 @@ impl Run {
                 report.skip(id, dep);
             } else {
                 println!("Running {id}");
-                let seconds = match id {
-                    "build.wait" | "base.upload" => 1800,
-                    "publish.wait" => 600,
-                    _ => 900,
-                };
-                let result = timeout(Duration::from_secs(seconds), self.perform())
+                let result = timeout(step_timeout(id, self.build_timeout), self.perform())
                     .await
                     .context("step timed out")
                     .and_then(|result| result);
@@ -102,4 +107,10 @@ impl Run {
             _ => unreachable!("unknown step {}", self.step),
         }
     }
+}
+
+#[test]
+fn build_step_leaves_time_for_timeout_diagnostics() {
+    let limit = Duration::from_secs(3600);
+    assert!(step_timeout("build.wait", limit) > limit);
 }
