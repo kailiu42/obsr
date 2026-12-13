@@ -20,7 +20,7 @@ use std::time::Duration;
 use obsr_db::build::jobs::{
     BuildAssignment, BuildJobRepository, BuildJobSelector, BuildJobState, CancelMode,
     CancelOutcome, CommitStatus, FailureStage, JobAttempt, JobLease, MatchCursor, NewBuildJob,
-    PgBuildJobQueue, PgBuildJobs, ResultFile,
+    PgBuildJobQueue, PgBuildJobs, ResultFile, notify_sysrq,
 };
 use obsr_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, Target};
 use obsr_db::dispatch::DispatchQueue;
@@ -376,6 +376,115 @@ async fn committed_lookup_picks_latest_unimported_attempt_for_exact_target_and_p
     );
     tx.commit().await.expect("commit terminal transitions");
     drop(conn);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn building_jobs_are_sorted_and_scoped_to_the_exact_target() {
+    let fixture = Fixture::start().await;
+    fixture.schedule("zeta", false).await;
+    let zeta = fixture.claim_one().await.item.lease;
+    fixture.start_build(zeta).await;
+
+    fixture.schedule("alpha:flavor", false).await;
+    let first_alpha = fixture.claim_one().await.item.lease;
+    let mut tx = fixture.begin().await;
+    PgBuildJobs
+        .release(&mut tx, first_alpha)
+        .await
+        .expect("release the first alpha attempt");
+    tx.commit().await.expect("requeue alpha");
+    let alpha = fixture.claim_one().await.item.lease;
+    fixture.start_build(alpha).await;
+
+    let other_repository = sqlx::query_scalar(
+        "INSERT INTO repositories (project_id, name)
+         SELECT project_id, 'other' FROM repositories WHERE id = $1 RETURNING id",
+    )
+    .bind(fixture.target.repository_id)
+    .fetch_one(fixture.test.db().pool())
+    .await
+    .expect("create another repository");
+    let arch = "aarch64".parse().expect("valid architecture");
+    let other_leader = LeaderElector::new(fixture.test.db())
+        .acquire(&SchedulerEpoch::election_name(&arch), "other-arch")
+        .await
+        .expect("elect scheduler for the other architecture")
+        .expect("become scheduler for the other architecture");
+    let other_epoch = SchedulerEpoch {
+        arch,
+        epoch: other_leader.epoch(),
+    };
+    let package = "alpha:flavor".parse().expect("valid package");
+    let srcmd5 = SRCMD5.parse().expect("valid source hash");
+    let meta_md5 = JOB_META_MD5.parse().expect("valid meta checksum");
+    for (repository_id, epoch) in [
+        (other_repository, &fixture.epoch),
+        (fixture.target.repository_id, &other_epoch),
+    ] {
+        let target = Target {
+            repository_id,
+            arch: epoch.arch.clone(),
+        };
+        let mut tx = fixture.begin().await;
+        let id = PgBuildJobs
+            .create(
+                &mut tx,
+                epoch,
+                NewBuildJob {
+                    target: &target,
+                    ..fixture.new_job(&package, &srcmd5, &meta_md5)
+                },
+            )
+            .await
+            .expect("create a job on the other target");
+        tx.commit().await.expect("schedule the other target's job");
+        let lease = fixture
+            .queue
+            .claim(
+                &BuildJobSelector {
+                    arch: epoch.arch.clone(),
+                    host_arch: epoch.arch.clone(),
+                    ..selector("session")
+                },
+                1,
+                LEASE,
+                "worker",
+            )
+            .await
+            .expect("claim work on the other target")
+            .pop()
+            .expect("the other target has a scheduled job")
+            .item
+            .lease;
+        assert_eq!(lease.job.id, id);
+        fixture.start_build(lease).await;
+    }
+
+    fixture.schedule("finished", false).await;
+    let finished = fixture.claim_one().await.item.lease;
+    fixture
+        .commit(finished, &BuildOutcome::Succeeded, &[])
+        .await
+        .expect("finish a job without keeping it building");
+    let dispatched = fixture.schedule("dispatched", false).await;
+    assert_eq!(fixture.claim_one().await.item.lease.job.id, dispatched);
+    fixture.schedule("scheduled", false).await;
+
+    let mut conn = fixture.test.db().pool().acquire().await.expect("read jobs");
+    let actual = PgBuildJobs
+        .building_jobs(&mut conn, &fixture.target)
+        .await
+        .expect("list building jobs for the target");
+    assert!(
+        actual
+            .iter()
+            .map(|row| (row.package_name.as_str(), row.job))
+            .eq([("alpha:flavor", alpha.job), ("zeta", zeta.job)]),
+        "expected only this target's building attempts in package order, got {actual:?}"
+    );
+    drop(conn);
+    drop(other_leader);
     fixture.close().await;
 }
 
@@ -754,6 +863,55 @@ async fn creation_notifies_on_commit_and_rejects_a_second_runnable_job() {
 }
 
 #[tokio::test]
+async fn notify_sysrq_validates_the_attempt_and_preserves_a_space_key_on_commit() {
+    let fixture = Fixture::start().await;
+    fixture.schedule("sysrq", false).await;
+    let lease = fixture.claim_one().await.item.lease;
+    fixture.start_build(lease).await;
+
+    let bus = PgWakeupBus::connect(fixture.test.db())
+        .await
+        .expect("start wakeup listener");
+    let mut dispatch = bus
+        .subscribe(&[Topic::Dispatch])
+        .await
+        .expect("subscribe to dispatch");
+    let mut tx = fixture.begin().await;
+    for invalid in [
+        JobAttempt {
+            id: JobId::new(0),
+            ..lease.job
+        },
+        JobAttempt {
+            id: JobId::new(-1),
+            ..lease.job
+        },
+        undispatched(lease.job.id),
+    ] {
+        let result = notify_sysrq(&mut tx, invalid, "t".parse().expect("valid SysRq key")).await;
+        assert!(
+            matches!(result, Err(BuildError::InvalidInput)),
+            "invalid SysRq attempt {invalid:?}: {result:?}"
+        );
+    }
+    notify_sysrq(&mut tx, lease.job, " ".parse().expect("valid space key"))
+        .await
+        .expect("queue a SysRq hint");
+    assert!(
+        timeout(Duration::from_millis(100), dispatch.recv())
+            .await
+            .is_err(),
+        "dispatch must not see the hint before commit"
+    );
+    tx.commit().await.expect("commit the SysRq hint");
+    // Keep the wire expectation independent of the production codec.
+    let expected = format!("sysrq:{}:{}: ", lease.job.id.get(), lease.job.attempt.get());
+    expect_hint(&mut dispatch, &expected).await;
+    drop(bus);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn expired_leases_requeue_unless_cancelled() {
     let fixture = Fixture::start().await;
     let retry = fixture.schedule("retry", false).await;
@@ -1048,8 +1206,123 @@ async fn dispatch_skips_a_job_while_cancel_package_holds_its_lock() {
 }
 
 #[tokio::test]
-async fn cancel_package_fences_a_former_leader_and_a_leader_on_another_arch() {
+async fn cancel_live_package_skips_scheduled_and_requests_discard_for_live_attempts() {
+    let fixture = Fixture::start().await;
+    fixture.schedule("dispatched", false).await;
+    let dispatched = fixture.claim_one().await.item.lease;
+    fixture.schedule("building", false).await;
+    let building = fixture.claim_one().await.item.lease;
+    fixture.start_build(building).await;
+    let mut tx = fixture.begin().await;
+    assert_eq!(
+        PgBuildJobs
+            .cancel(&mut tx, &fixture.epoch, building.job, CancelMode::Kill)
+            .await
+            .expect("request kill before discard"),
+        CancelOutcome::Requested {
+            mode: CancelMode::Kill,
+            changed: true,
+        }
+    );
+    tx.commit().await.expect("commit the initial kill request");
+
+    let scheduled = fixture.schedule("scheduled", false).await;
+    let package = "scheduled".parse().expect("valid package");
+    let bus = PgWakeupBus::connect(fixture.test.db())
+        .await
+        .expect("start wakeup listener");
+    let mut dispatch = bus
+        .subscribe(&[Topic::Dispatch])
+        .await
+        .expect("subscribe to cancellations");
+    let mut tx = fixture.begin().await;
+    let original = PgBuildJobs
+        .locate(&mut tx, scheduled)
+        .await
+        .expect("read the scheduled job before cancellation");
+    assert_eq!(
+        PgBuildJobs
+            .cancel_live_package(
+                &mut tx,
+                &fixture.epoch,
+                &fixture.target,
+                &package,
+                CancelMode::Discard,
+            )
+            .await
+            .expect("skip an undispatched job"),
+        None
+    );
+    assert_eq!(
+        PgBuildJobs
+            .locate(&mut tx, scheduled)
+            .await
+            .expect("read the scheduled job after cancellation"),
+        original,
+        "a live-only request must leave scheduled work untouched"
+    );
+    tx.commit().await.expect("commit the skipped cancellation");
+
+    for (package, lease, state) in [
+        ("dispatched", dispatched, BuildJobState::Dispatched),
+        ("building", building, BuildJobState::Building),
+    ] {
+        let package = package.parse().expect("valid package");
+        for changed in [true, false] {
+            let mut tx = fixture.begin().await;
+            let cancelled = PgBuildJobs
+                .cancel_live_package(
+                    &mut tx,
+                    &fixture.epoch,
+                    &fixture.target,
+                    &package,
+                    CancelMode::Discard,
+                )
+                .await
+                .expect("request discard of a live job")
+                .expect("the live attempt is eligible");
+            assert_eq!(cancelled.job, lease.job);
+            assert_eq!(
+                cancelled.outcome,
+                CancelOutcome::Requested {
+                    mode: CancelMode::Discard,
+                    changed,
+                },
+                "discard {state:?} attempt {cancelled:?}"
+            );
+            tx.commit().await.expect("commit discard request");
+            if changed {
+                expect_hint(&mut dispatch, &format!("cancel:{}", lease.job.id.get())).await;
+            }
+        }
+
+        let mut tx = fixture.begin().await;
+        let job = PgBuildJobs
+            .locate(&mut tx, lease.job.id)
+            .await
+            .expect("read the committed discard request")
+            .expect("the live job still exists");
+        assert_eq!(job.state, state);
+        assert_eq!(job.cancel_mode, Some(CancelMode::Discard));
+        tx.commit().await.expect("finish reading the job");
+    }
+    assert!(
+        timeout(Duration::from_millis(100), dispatch.recv())
+            .await
+            .is_err(),
+        "repeating a discard request must not emit another hint"
+    );
+    drop(bus);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn package_cancellation_fences_a_former_leader_and_a_leader_on_another_arch() {
     let mut fixture = Fixture::start().await;
+    let live_id = fixture.schedule("fenced:live", false).await;
+    let live = fixture.claim_one().await.item.lease;
+    assert_eq!(live.job.id, live_id);
+    let live_package = "fenced:live".parse().expect("valid package");
     let name = "fenced:cancel";
     let package = name.parse().expect("valid package");
     let id = fixture.schedule(name, false).await;
@@ -1083,24 +1356,39 @@ async fn cancel_package_fences_a_former_leader_and_a_leader_on_another_arch() {
         arch,
         epoch: other_leader.epoch(),
     };
-    let read_job_version = || {
-        sqlx::query_scalar::<_, String>("SELECT xmin::text FROM build_jobs WHERE id = $1")
-            .bind(id.get())
-            .fetch_one(fixture.test.db().pool())
+    let read_job_versions = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT xmin::text FROM build_jobs WHERE id IN ($1, $2) ORDER BY id",
+        )
+        .bind(id.get())
+        .bind(live_id.get())
+        .fetch_all(fixture.test.db().pool())
     };
-    let original = read_job_version()
+    let original = read_job_versions()
         .await
-        .expect("read original tuple version");
+        .expect("read original tuple versions");
     for epoch in [&stale, &wrong_arch] {
         let mut tx = fixture.begin().await;
         let result = PgBuildJobs
             .cancel_package(&mut tx, epoch, &fixture.target, &package, CancelMode::Kill)
             .await;
         assert!(matches!(result, Err(BuildError::Fenced)), "{result:?}");
+        let result = PgBuildJobs
+            .cancel_live_package(
+                &mut tx,
+                epoch,
+                &fixture.target,
+                &live_package,
+                CancelMode::Discard,
+            )
+            .await;
+        assert!(matches!(result, Err(BuildError::Fenced)), "{result:?}");
         tx.commit().await.expect("commit the rejected cancellation");
     }
     assert_eq!(
-        read_job_version().await.expect("read final tuple version"),
+        read_job_versions()
+            .await
+            .expect("read final tuple versions"),
         original,
         "fenced requests must not write to the job"
     );
@@ -1456,6 +1744,15 @@ impl Fixture {
             .expect("claim work")
             .pop()
             .expect("one ready job")
+    }
+
+    async fn start_build(&self, lease: JobLease) {
+        let mut tx = self.begin().await;
+        PgBuildJobs
+            .mark_started(&mut tx, lease)
+            .await
+            .expect("start the claimed job");
+        tx.commit().await.expect("commit the building state");
     }
 
     async fn state(&self, id: JobId) -> String {

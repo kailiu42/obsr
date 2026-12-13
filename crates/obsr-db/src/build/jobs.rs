@@ -25,7 +25,9 @@ use crate::transitions::StateMachine;
 use crate::wakeup::{self, Topic};
 
 mod reads;
-pub use reads::{ActiveJob, DispatchInputs, ExpiredLease};
+mod sysrq;
+pub use reads::{ActiveJob, BuildingJob, DispatchInputs, ExpiredLease};
+pub use sysrq::{SysrqHint, notify_sysrq};
 
 const MATCH_BATCH: i64 = 64;
 const MATCH_BUDGET: i64 = 4_096;
@@ -426,6 +428,17 @@ pub trait BuildJobRepository: Sync {
         package: &MultibuildName,
     ) -> impl Future<Output = Result<Option<JobAttempt>, BuildError>> + Send;
 
+    /// Lists only started builds for this target in package order, without locking.
+    /// A dispatcher must still check the attempt before forwarding a signal.
+    ///
+    /// # Errors
+    /// Returns an error if the query or decoding fails.
+    fn building_jobs(
+        &self,
+        connection: &mut PgConnection,
+        target: &Target,
+    ) -> impl Future<Output = Result<Vec<BuildingJob>, BuildError>> + Send;
+
     /// Returns nonzero counts of scheduled jobs with attempts remaining, by
     /// architecture. This unlocked snapshot does not reserve work.
     ///
@@ -522,6 +535,21 @@ pub trait BuildJobRepository: Sync {
     /// Returns [`BuildError::Fenced`] for a stale epoch or mismatched architecture, or an
     /// error if locking the job, cancelling it, or recording the cancellation fails.
     fn cancel_package(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        epoch: &SchedulerEpoch,
+        target: &Target,
+        package: &MultibuildName,
+        mode: CancelMode,
+    ) -> impl Future<Output = Result<Option<PackageCancel>, BuildError>> + Send;
+
+    /// Cancels only a dispatched or building attempt, leaving queued jobs untouched.
+    /// Use `READ COMMITTED` as for [`Self::cancel_package`].
+    ///
+    /// # Errors
+    /// Returns [`BuildError::Fenced`] for a stale epoch or mismatched architecture,
+    /// or an error if locking or requesting cancellation fails.
+    fn cancel_live_package(
         &self,
         tx: &mut PgTransaction<'_>,
         epoch: &SchedulerEpoch,
@@ -642,6 +670,14 @@ impl BuildJobRepository for PgBuildJobs {
         package: &MultibuildName,
     ) -> Result<Option<JobAttempt>, BuildError> {
         reads::active_for_package(connection, target, package).await
+    }
+
+    async fn building_jobs(
+        &self,
+        connection: &mut PgConnection,
+        target: &Target,
+    ) -> Result<Vec<BuildingJob>, BuildError> {
+        reads::building_jobs(connection, target).await
     }
 
     async fn scheduled_counts(
@@ -891,31 +927,18 @@ impl BuildJobRepository for PgBuildJobs {
         package: &MultibuildName,
         mode: CancelMode,
     ) -> Result<Option<PackageCancel>, BuildError> {
-        epoch.fence_arch(tx, &target.arch).await?;
-        let row = sqlx::query!(
-            "SELECT id, attempt, state, cancel_mode FROM build_jobs
-             WHERE repository_id = $1 AND arch = $2 AND package_name = $3
-                 AND state IN ('scheduled', 'dispatched', 'building')
-             FOR UPDATE",
-            target.repository_id,
-            target.arch.as_str(),
-            package.as_str(),
-        )
-        .fetch_optional(&mut **tx)
-        .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let job = from_db_attempt(row.id, row.attempt)?;
-        let outcome = cancel_locked(
-            tx,
-            (row.id, row.attempt),
-            &row.state,
-            row.cancel_mode.as_deref(),
-            mode,
-        )
-        .await?;
-        Ok(Some(PackageCancel { job, outcome }))
+        cancel_matching(tx, epoch, target, package, mode, CancelScope::Runnable).await
+    }
+
+    async fn cancel_live_package(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        epoch: &SchedulerEpoch,
+        target: &Target,
+        package: &MultibuildName,
+        mode: CancelMode,
+    ) -> Result<Option<PackageCancel>, BuildError> {
+        cancel_matching(tx, epoch, target, package, mode, CancelScope::Live).await
     }
 
     async fn mark_started(
@@ -1269,6 +1292,48 @@ impl BuildJobRepository for PgBuildJobs {
         .await?;
         Ok(deleted.rows_affected())
     }
+}
+
+enum CancelScope {
+    Runnable,
+    Live,
+}
+
+async fn cancel_matching(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    package: &MultibuildName,
+    mode: CancelMode,
+    scope: CancelScope,
+) -> Result<Option<PackageCancel>, BuildError> {
+    epoch.fence_arch(tx, &target.arch).await?;
+    let row = sqlx::query!(
+        "SELECT id, attempt, state, cancel_mode FROM build_jobs
+         WHERE repository_id = $1 AND arch = $2 AND package_name = $3
+             AND state IN ('scheduled', 'dispatched', 'building')
+             AND ($4 OR state <> 'scheduled')
+         FOR UPDATE",
+        target.repository_id,
+        target.arch.as_str(),
+        package.as_str(),
+        matches!(scope, CancelScope::Runnable),
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let job = from_db_attempt(row.id, row.attempt)?;
+    let outcome = cancel_locked(
+        tx,
+        (row.id, row.attempt),
+        &row.state,
+        row.cancel_mode.as_deref(),
+        mode,
+    )
+    .await?;
+    Ok(Some(PackageCancel { job, outcome }))
 }
 
 async fn cancel_locked(

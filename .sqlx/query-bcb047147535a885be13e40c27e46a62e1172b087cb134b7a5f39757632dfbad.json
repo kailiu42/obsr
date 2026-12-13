@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, attempt, state, cancel_mode FROM build_jobs\n             WHERE repository_id = $1 AND arch = $2 AND package_name = $3\n                 AND state IN ('scheduled', 'dispatched', 'building')\n             FOR UPDATE",
+  "query": "SELECT id, attempt, state, cancel_mode FROM build_jobs\n         WHERE repository_id = $1 AND arch = $2 AND package_name = $3\n             AND state IN ('scheduled', 'dispatched', 'building')\n             AND ($4 OR state <> 'scheduled')\n         FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -52,7 +52,8 @@
       "Left": [
         "Int8",
         "Text",
-        "Text"
+        "Text",
+        "Bool"
       ]
     },
     "nullable": [
@@ -62,5 +63,5 @@
       true
     ]
   },
-  "hash": "ab7587f1d3e50a0f9f829fbf990b22b0edf4bc94d6cd1ad405f359b9f32a1cde"
+  "hash": "bcb047147535a885be13e40c27e46a62e1172b087cb134b7a5f39757632dfbad"
 }

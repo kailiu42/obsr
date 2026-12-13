@@ -9,6 +9,15 @@ use super::{
     from_db_lease,
 };
 
+/// A started attempt eligible for a best-effort sysrq notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildingJob {
+    /// Package including any multibuild flavor.
+    pub package_name: MultibuildName,
+    /// Attempt observed in the snapshot.
+    pub job: JobAttempt,
+}
+
 /// Candidate for a worker heartbeat check before lease recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -216,6 +225,29 @@ pub(super) async fn active_leases_for_worker(
         Ok(JobLease {
             job: from_db_attempt(row.id, row.attempt)?,
             lease_id: from_db_lease(row.lease_id)?,
+        })
+    })
+    .collect()
+}
+
+pub(super) async fn building_jobs(
+    connection: &mut PgConnection,
+    target: &Target,
+) -> Result<Vec<BuildingJob>, BuildError> {
+    sqlx::query!(
+        "SELECT package_name, id, attempt FROM build_jobs
+         WHERE repository_id = $1 AND arch = $2 AND state = 'building'
+         ORDER BY package_name",
+        target.repository_id,
+        target.arch.as_str(),
+    )
+    .fetch_all(connection)
+    .await?
+    .into_iter()
+    .map(|row| {
+        Ok(BuildingJob {
+            package_name: row.package_name.try_into()?,
+            job: from_db_attempt(row.id, row.attempt)?,
         })
     })
     .collect()

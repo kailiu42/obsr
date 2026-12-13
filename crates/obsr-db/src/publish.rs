@@ -1,15 +1,21 @@
-//! Compare-and-swap state for the repository snapshot served by the publisher.
+//! Publication state and withdrawals for repository snapshots.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 
-use obsr_model::types::Arch;
+use obsr_model::types::{Arch, NameError};
 use serde_json::Value;
 use sqlx::{PgConnection, PgTransaction};
 use time::OffsetDateTime;
 
 use crate::error::constraint;
 use crate::transitions::StateMachine;
+
+mod withdrawals;
+
+pub use withdrawals::{
+    AppliedWithdrawal, PgPublishWithdrawals, PublishWithdrawalRepository, Withdrawal,
+};
 
 /// Index generations included in the published snapshot, keyed by build architecture.
 pub type PublishInputs = BTreeMap<Arch, i64>;
@@ -81,7 +87,7 @@ pub struct PublishedRepo {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PublishError {
-    /// The repository does not exist.
+    /// The repository or withdrawal architecture does not exist.
     #[error("repository not found")]
     NotFound,
     /// The row changed or is no longer in the state required for this operation.
@@ -99,6 +105,9 @@ pub enum PublishError {
     /// A stored publication state is unrecognized.
     #[error("invalid stored publication state")]
     InvalidState,
+    /// A stored withdrawal architecture or package name is invalid.
+    #[error("invalid stored withdrawal name")]
+    InvalidWithdrawalName(#[from] NameError),
     /// Publication inputs could not be serialized or decoded.
     #[error("could not encode or decode publication inputs")]
     Encoding(#[from] serde_json::Error),
@@ -110,7 +119,11 @@ pub enum PublishError {
 impl From<sqlx::Error> for PublishError {
     fn from(error: sqlx::Error) -> Self {
         match constraint(&error) {
-            Some("published_repos_repository_fkey") => Self::NotFound,
+            Some(
+                "published_repos_repository_fkey"
+                | "published_withdrawals_repository_fkey"
+                | "published_withdrawals_arch_fkey",
+            ) => Self::NotFound,
             Some("published_repos_snapshot_check") => Self::InvalidSnapshot,
             _ => Self::Database(error),
         }
@@ -172,7 +185,10 @@ pub trait PublishedRepoRepository: Send + Sync {
         error: &str,
     ) -> impl Future<Output = Result<i64, PublishError>> + Send;
 
-    /// Clears the snapshot pointer and returns the new generation.
+    /// Clears the snapshot pointer and all withdrawals, returning the new generation.
+    ///
+    /// To serialize with withdrawal requests, hold the `publish-request`
+    /// transaction lock for this repository.
     ///
     /// # Errors
     ///
@@ -296,13 +312,18 @@ impl PublishedRepoRepository for PgPublishedRepos {
         expected_generation: i64,
     ) -> Result<i64, PublishError> {
         sqlx::query_scalar!(
-            "WITH repository AS MATERIALIZED (
+            r#"WITH repository AS MATERIALIZED (
                  SELECT id FROM repositories WHERE id = $1 FOR KEY SHARE
+             ), unpublished AS (
+                 UPDATE published_repos AS p SET generation = p.generation + 1, state = 'unpublished',
+                     current_snapshot = NULL, published_at = NULL, inputs = '{}'::jsonb, last_error = NULL
+                 FROM repository WHERE p.repository_id = repository.id AND p.generation = $2
+                 RETURNING p.repository_id, p.generation
+             ), cleared AS (
+                 DELETE FROM published_withdrawals AS w
+                 USING unpublished AS u WHERE w.repository_id = u.repository_id
              )
-             UPDATE published_repos AS p SET generation = p.generation + 1, state = 'unpublished',
-                 current_snapshot = NULL, published_at = NULL, inputs = '{}'::jsonb, last_error = NULL
-             FROM repository WHERE p.repository_id = repository.id AND p.generation = $2
-             RETURNING p.generation",
+             SELECT generation AS "generation!" FROM unpublished"#,
             repository_id,
             expected_generation,
         )
