@@ -6,28 +6,75 @@ mod workers;
 use std::sync::Arc;
 
 use axum::http::{Method, StatusCode, header};
-use obsr_model::xml::{self, WorkerStatus, worker::WorkerPartition};
+use obsr_model::xml::{self, WorkerStatus};
 use support::{ADMIN, BOB, SourceApi};
 use workers::Workers;
 
-#[tokio::test]
-async fn aliases_share_an_unpartitioned_snapshot_without_private_assignments_or_worker_uris() {
-    let mut sample: WorkerStatus = xml::from_str(include_str!(
-        "../../obsr-model/tests/data/upstream/samples/workerstatus.xml"
-    ))
-    .expect("upstream snapshot");
-    sample.building[0].project = "Core".parse().expect("visible project");
-    sample.building[1].project = "Hidden".parse().expect("hidden project");
-    sample.building[0].uri = Some("http://private-worker".into());
-    sample.idle[0].uri = Some("http://private-idle".into());
-    sample.partitions[0].name = Some("storage".into());
+const PATHS: [&str; 3] = [
+    "/worker/_status",
+    "/build/_workerstatus",
+    "/status/workerstatus?partition=ignored",
+];
+
+fn snapshot() -> WorkerStatus {
+    xml::from_str(
+        r#"<workerstatus clients="5">
+          <idle workerid="idle" hostarch="x86_64" uri="http://private-idle"/>
+          <building workerid="one" hostarch="x86_64" arch="i586" starttime="11"
+            project="Core" repository="standard" package="core" uri="http://private-one"/>
+          <building workerid="two" hostarch="x86_64" arch="i586" starttime="12"
+            project="Hidden" repository="secret-repo" package="secret-pkg" uri="http://private-two"/>
+          <building workerid="three" hostarch="x86_64" arch="x86_64" starttime="13"
+            project="Team" repository="team-repo" package="team-pkg"/>
+          <building workerid="four" hostarch="x86_64" arch="x86_64" starttime="14"
+            project="Gone" repository="old-repo" package="old-pkg"/>
+          <waiting arch="i586" jobs="0"/>
+          <blocked arch="i586" jobs="2"/>
+          <buildavg arch="i586" buildavg="1200"/>
+          <partition>
+            <daemon type="srcserver" state="dead"/>
+            <daemon type="scheduler" arch="i586" state="running" starttime="1797081605">
+              <queue high="1" med="2" low="3" next="4"/>
+            </daemon>
+          </partition>
+        </workerstatus>"#,
+    )
+    .expect("worker snapshot")
+}
+
+async fn fixture() -> SourceApi {
     let api = SourceApi::configured(None, |api, _| {
-        api.with_workers(Arc::new(Workers(sample.clone())))
+        api.with_workers(Arc::new(Workers(snapshot())))
     })
     .await;
+    // Provision bob before referencing him in project metadata.
+    api.call(Method::GET, "/source", Some(BOB), "")
+        .await
+        .assert_status(StatusCode::OK);
+    api
+}
+
+#[tokio::test]
+async fn aliases_require_login() {
+    let api = fixture().await;
+    for path in PATHS {
+        let anonymous = api.call(Method::GET, path, None, "").await;
+        anonymous.assert_status(StatusCode::UNAUTHORIZED);
+        assert!(anonymous.headers.contains_key(header::WWW_AUTHENTICATE));
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn aliases_mask_only_inaccessible_assignments_and_preserve_scheduler_status() {
+    let api = fixture().await;
     for (name, meta) in [
         ("Core", "<project/>"),
         ("Hidden", "<project><access><disable/></access></project>"),
+        (
+            "Team",
+            r#"<project><person userid="bob" role="maintainer"/><access><disable/></access></project>"#,
+        ),
     ] {
         api.call(
             Method::PUT,
@@ -38,38 +85,61 @@ async fn aliases_share_an_unpartitioned_snapshot_without_private_assignments_or_
         .await
         .assert_ok();
     }
-    sample.building.truncate(1);
-    sample.building[0].uri = None;
-    sample.idle[0].uri = None;
-    sample.partitions = vec![WorkerPartition::default()];
-    for path in [
-        "/worker/_status",
-        "/build/_workerstatus",
-        "/status/workerstatus",
-    ] {
-        let anonymous = api.call(Method::GET, path, None, "").await;
-        anonymous.assert_status(StatusCode::UNAUTHORIZED);
-        assert!(anonymous.headers.contains_key(header::WWW_AUTHENTICATE));
-        let result = api
-            .call(
-                Method::GET,
-                &format!("{path}?partition=ignored"),
-                Some(BOB),
-                "",
-            )
-            .await;
-        result.assert_api_wire_xml(StatusCode::OK);
-        assert_eq!(
-            xml::from_str::<WorkerStatus>(result.text()).expect("snapshot"),
-            sample
-        );
-        assert!(!result.text().contains("uri="));
-        assert!(!result.text().contains("Hidden"));
+    let mut expected = snapshot();
+    expected.idle[0].uri = None;
+    for job in &mut expected.building {
+        job.uri = None;
     }
-    let admin = api
-        .call(Method::GET, "/worker/_status", Some(ADMIN), "")
-        .await;
-    admin.assert_status(StatusCode::OK);
-    assert!(admin.text().contains("project=\"Hidden\""));
+    // Gone has no policy record, so even the administrator gets UnknownProject.
+    expected.building[3].hide();
+    let admin = api.call(Method::GET, PATHS[0], Some(ADMIN), "").await;
+    admin.assert_api_wire_xml(StatusCode::OK);
+    assert_eq!(
+        xml::from_str::<WorkerStatus>(admin.text()).expect("admin snapshot"),
+        expected
+    );
+    assert_eq!(admin.text().matches("hidden=").count(), 1);
+
+    expected.building[1].hide();
+    let mut first = None;
+    for path in PATHS {
+        let result = api.call(Method::GET, path, Some(BOB), "").await;
+        result.assert_api_wire_xml(StatusCode::OK);
+        let body = result.text();
+        assert_eq!(
+            xml::from_str::<WorkerStatus>(body).expect("snapshot"),
+            expected
+        );
+        assert_eq!(body.matches("hidden=\"true\"").count(), 2);
+        assert_eq!(body.matches("hidden=").count(), 2);
+        for field in ["project", "repository", "package"] {
+            assert_eq!(body.matches(&format!("{field}=\"---\"")).count(), 2);
+        }
+        for private in [
+            "uri=",
+            "Hidden",
+            "Gone",
+            "secret-repo",
+            "secret-pkg",
+            "old-repo",
+            "old-pkg",
+        ] {
+            assert!(!body.contains(private), "exposed {private}");
+        }
+        assert_eq!(body, first.get_or_insert_with(|| body.to_owned()));
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn policy_lookup_failure_returns_an_error_instead_of_a_partial_snapshot() {
+    let api = fixture().await;
+    sqlx::query("ALTER TABLE projects RENAME TO projects_unavailable")
+        .execute(api.db().pool())
+        .await
+        .expect("break project lookups in the isolated database");
+    let result = api.call(Method::GET, PATHS[0], Some(BOB), "").await;
+    result.assert_error(StatusCode::INTERNAL_SERVER_ERROR, "uncaught_exception");
+    assert!(!result.text().contains("<workerstatus"));
     api.close().await;
 }
