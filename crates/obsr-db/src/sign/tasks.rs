@@ -97,6 +97,58 @@ pub enum SignCompletion {
     Cancelled,
 }
 
+/// Reason to release a signing claim without spending its retry budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SignDeferral<'a> {
+    /// Retry with exponential backoff while the signer is unavailable.
+    Unavailable {
+        /// Diagnostic safe to persist on the task.
+        diagnostic: &'a str,
+    },
+    /// Make the task immediately claimable by another executor.
+    Shutdown,
+}
+
+impl<'a> SignDeferral<'a> {
+    fn diagnostic(self) -> Result<&'a str, SignTaskError> {
+        match self {
+            Self::Unavailable { diagnostic } if diagnostic.contains('\0') => {
+                Err(SignTaskError::InvalidDiagnostic)
+            }
+            Self::Unavailable { diagnostic } => Ok(diagnostic),
+            Self::Shutdown => Ok("executor shutdown"),
+        }
+    }
+}
+
+/// State reached after releasing a signing claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SignDeferred {
+    /// The task is back in the queue.
+    Pending {
+        /// Earliest time the task may be claimed again.
+        run_at: OffsetDateTime,
+    },
+    /// The job no longer needs this signature.
+    Cancelled,
+}
+
+/// Outstanding signing work on one repository shard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SignBacklog {
+    /// All queued tasks, including those waiting for backoff.
+    pub pending: u64,
+    /// Pending tasks that have been deferred at least once.
+    pub deferred: u64,
+    /// Tasks held by signing executors, including leases awaiting recovery.
+    pub running: u64,
+    /// Creation time of the oldest pending or running task, if any.
+    pub oldest_created_at: Option<OffsetDateTime>,
+}
+
 /// Errors from the PostgreSQL signing queue.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -236,6 +288,114 @@ impl PgSignTaskQueue {
         tx.commit().await?;
         Ok(completion)
     }
+
+    /// Releases a live claim without charging a retry or changing the build job.
+    ///
+    /// The attempt remains a monotonic fencing token. Only claims not returned
+    /// to pending by this method count towards the retry budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SignTaskError::LeaseLost`] for a stale or expired claim,
+    /// [`SignTaskError::InvalidDiagnostic`] for a NUL byte, or a database error.
+    pub async fn defer(
+        &self,
+        claim: &Claim<SignTask>,
+        reason: SignDeferral<'_>,
+    ) -> Result<SignDeferred, SignTaskError> {
+        let diagnostic = reason.diagnostic()?;
+        let shutdown = matches!(reason, SignDeferral::Shutdown);
+        let mut tx = self.pool.begin().await?;
+
+        // Lock in cancellation order and recheck expiry after both lock waits.
+        let row = sqlx::query!(
+            r#"
+            WITH locked_job AS MATERIALIZED (
+                SELECT j.id, j.state, j.attempt
+                FROM sign_tasks AS t JOIN build_jobs AS j ON j.id = t.job_id
+                WHERE t.id = $1 AND t.attempt = $2 AND t.state = 'running'
+                  AND t.lease_expires_at > now()
+                FOR UPDATE OF j
+            ), locked_task AS MATERIALIZED (
+                SELECT t.id, t.lease_expires_at,
+                       (j.state = 'signing' AND j.attempt = t.job_attempt) AS needs_signing
+                FROM sign_tasks AS t JOIN locked_job AS j ON j.id = t.job_id
+                WHERE t.id = $1 AND t.attempt = $2 AND t.state = 'running'
+                FOR UPDATE OF t
+            )
+            UPDATE sign_tasks AS t
+            SET state = CASE WHEN l.needs_signing THEN 'pending' ELSE 'cancelled' END,
+                deferrals = CASE WHEN l.needs_signing THEN t.deferrals + 1 ELSE t.deferrals END,
+                run_at = CASE
+                    WHEN NOT l.needs_signing THEN t.run_at
+                    WHEN $3 THEN least(t.run_at, clock_timestamp())
+                    ELSE clock_timestamp() + make_interval(
+                        secs => least(300.0, 5.0 * power(2.0, least(t.deferrals, 6))))
+                END,
+                last_error = CASE WHEN l.needs_signing THEN $4 ELSE t.last_error END,
+                lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp(),
+                finished_at = CASE WHEN NOT l.needs_signing THEN clock_timestamp() END
+            FROM locked_task AS l
+            WHERE t.id = l.id AND l.lease_expires_at > clock_timestamp()
+            RETURNING t.repo_shard_id, CASE WHEN l.needs_signing THEN t.run_at END AS "run_at?"
+            "#,
+            claim.id,
+            claim.attempt.number(),
+            shutdown,
+            diagnostic,
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| lost(claim))?;
+
+        let result = if let Some(run_at) = row.run_at {
+            if shutdown {
+                wakeup::notify(
+                    &mut tx,
+                    Topic::Dispatch,
+                    &format!("sign:{}", row.repo_shard_id),
+                )
+                .await?;
+            }
+            SignDeferred::Pending { run_at }
+        } else {
+            SignDeferred::Cancelled
+        };
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    /// Reports outstanding signing work in a single database snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the query fails.
+    pub async fn backlog(&self, shard: i64) -> Result<SignBacklog, SignTaskError> {
+        let row = sqlx::query!(
+            r#"
+            SELECT count(*) FILTER (WHERE pending) AS "pending!",
+                   count(*) FILTER (WHERE pending AND deferrals > 0) AS "deferred!",
+                   count(*) FILTER (WHERE NOT pending) AS "running!",
+                   min(created_at) AS "oldest_created_at?"
+            FROM (
+                SELECT true AS pending, deferrals, created_at FROM sign_tasks
+                WHERE repo_shard_id = $1 AND state = 'pending'
+                UNION ALL
+                SELECT false, deferrals, created_at FROM sign_tasks
+                WHERE repo_shard_id = $1 AND state = 'running'
+            ) AS outstanding
+            "#,
+            shard,
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(SignBacklog {
+            pending: row.pending.cast_unsigned(),
+            deferred: row.deferred.cast_unsigned(),
+            running: row.running.cast_unsigned(),
+            oldest_created_at: row.oldest_created_at,
+        })
+    }
 }
 
 impl DispatchQueue for PgSignTaskQueue {
@@ -339,7 +499,7 @@ impl DispatchQueue for PgSignTaskQueue {
             ), expired_tasks AS MATERIALIZED (
                 SELECT t.id, CASE
                     WHEN j.state <> 'signing' OR j.attempt <> t.job_attempt THEN 'cancelled'
-                    WHEN t.attempt = t.max_attempts THEN 'failed'
+                    WHEN t.attempt - t.deferrals >= t.max_attempts THEN 'failed'
                     ELSE 'pending'
                 END AS next_state
                 FROM sign_tasks AS t JOIN expired_jobs AS j ON t.id = j.task_id
@@ -349,7 +509,8 @@ impl DispatchQueue for PgSignTaskQueue {
                 UPDATE sign_tasks AS t
                 SET state = e.next_state,
                     run_at = CASE WHEN e.next_state = 'pending' THEN
-                        now() + make_interval(secs => least(3600.0, 5.0 * power(2.0, least(t.attempt - 1, 10))))
+                        now() + make_interval(secs => least(
+                            3600.0, 5.0 * power(2.0, least(t.attempt - t.deferrals - 1, 10))))
                         ELSE t.run_at END,
                     lease_owner = NULL, lease_expires_at = NULL, last_error = 'lease expired',
                     updated_at = now(), finished_at = CASE WHEN e.next_state <> 'pending' THEN now() END
@@ -376,8 +537,7 @@ impl DispatchQueue for PgSignTaskQueue {
         .fetch_all(&mut *tx)
         .await?;
 
-        let mut count = 0;
-        for row in rows {
+        for row in &rows {
             if row.needs_import {
                 wakeup::notify(
                     &mut tx,
@@ -393,9 +553,28 @@ impl DispatchQueue for PgSignTaskQueue {
                 )
                 .await?;
             }
-            count += row.count.cast_unsigned();
         }
         tx.commit().await?;
+        let mut count = 0;
+        for row in rows {
+            let outcome = match row.state.as_str() {
+                "pending" => "pending",
+                "cancelled" => "cancelled",
+                "failed" => {
+                    tracing::warn!(
+                        repo_shard_id = row.repo_shard_id,
+                        count = row.count,
+                        "signing tasks exhausted their retry budget"
+                    );
+                    "failed"
+                }
+                _ => unreachable!("unexpected signing recovery state: {}", row.state),
+            };
+            let reaped = row.count.cast_unsigned();
+            metrics::counter!("obsr_db_sign_tasks_reaped_total", "outcome" => outcome)
+                .increment(reaped);
+            count += reaped;
+        }
         Ok(count)
     }
 }
@@ -413,4 +592,25 @@ fn lost(claim: &Claim<SignTask>) -> SignTaskError {
         attempt: claim.attempt,
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferral_diagnostics_reject_embedded_nuls_but_preserve_unicode() {
+        let unavailable = |diagnostic| SignDeferral::Unavailable { diagnostic }.diagnostic();
+        assert!(matches!(
+            unavailable("offline\0details"),
+            Err(SignTaskError::InvalidDiagnostic)
+        ));
+        assert_eq!(unavailable("暂时不可用").expect("valid text"), "暂时不可用");
+        assert_eq!(
+            SignDeferral::Shutdown
+                .diagnostic()
+                .expect("shutdown diagnostic"),
+            "executor shutdown"
+        );
+    }
 }

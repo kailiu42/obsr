@@ -288,6 +288,138 @@ async fn binary_origins_migrate_existing_jobs_and_allow_uploads() {
 }
 
 #[tokio::test]
+async fn sign_task_deferrals_preserve_existing_tasks() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    const BEFORE_DEFERRALS: i64 = 20261213120000;
+    const EXPAND_DEFERRALS: i64 = 20261213130000;
+    const VALIDATE_DEFERRALS: i64 = 20261213130100;
+    const ATTEMPT_CHECK: &str = "SELECT convalidated FROM pg_constraint
+                                WHERE conrelid = 'sign_tasks'::regclass
+                                  AND conname = 'sign_tasks_attempt_check'";
+    const MIGRATED_TASKS: &str =
+        "SELECT (to_jsonb(t) - 'deferrals')::text, deferrals FROM sign_tasks t ORDER BY id";
+
+    let fixture = TestDb::empty().await;
+    let db = fixture.db();
+    MIGRATOR
+        .run_to(BEFORE_DEFERRALS, db.pool())
+        .await
+        .expect("apply migrations before signing deferrals");
+    sqlx::query(
+        "WITH shards AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src', 'source', 'https://src.test', 'https://src.test'),
+                    ('repo', 'results', 'https://repo.test', 'https://repo.test')
+             RETURNING id, kind
+         ), project AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT 'Test', s.id, r.id FROM shards s, shards r WHERE s.kind = 'src' AND r.kind = 'repo'
+             RETURNING id, repo_shard_id
+         ), repo AS (
+             INSERT INTO repositories (project_id, name)
+             SELECT id, 'standard' FROM project RETURNING id
+         ), jobs AS (
+             INSERT INTO build_jobs (
+                 repository_id, arch, package_name, repo_shard_id, job_name, srcmd5, versrel,
+                 bcnt, buildinfo, epoch, sign, state, attempt, result, manifest, manifest_digest,
+                 committed_lease_id, committed_at, finished_at
+             )
+             SELECT repo.id, 'x86_64', task.state, project.repo_shard_id, task.state,
+                    repeat('0', 32), '1-1', 1, '<buildinfo/>', 1, true,
+                    CASE WHEN task.state = 'failed' THEN 'finished' ELSE 'signing' END, 3,
+                    CASE WHEN task.state = 'failed' THEN 'failed' ELSE 'succeeded' END,
+                    '[]', sha256('[]'::bytea), nextval('build_job_lease_seq'), now(), now()
+             FROM repo CROSS JOIN project CROSS JOIN (VALUES ('pending'), ('running'), ('failed')) task(state)
+             RETURNING id, attempt, repo_shard_id, job_name
+         )
+         INSERT INTO sign_tasks (
+             job_id, job_attempt, repo_shard_id, state, attempt, max_attempts,
+             lease_owner, lease_expires_at, last_error, finished_at
+         )
+         SELECT id, attempt, repo_shard_id, job_name, CASE WHEN job_name = 'pending' THEN 2 ELSE 3 END, 3,
+                CASE WHEN job_name = 'running' THEN 'signer' END,
+                CASE WHEN job_name = 'running' THEN now() + interval '1 minute' END,
+                CASE WHEN job_name = 'failed' THEN 'lease expired' END,
+                CASE WHEN job_name = 'failed' THEN now() END
+         FROM jobs",
+    )
+    .execute(db.pool())
+    .await
+    .expect("seed pending, running, and failed signing tasks");
+    let legacy: Vec<String> =
+        sqlx::query_scalar("SELECT to_jsonb(t)::text FROM sign_tasks t ORDER BY id")
+            .fetch_all(db.pool())
+            .await
+            .expect("read signing tasks before expansion");
+    let expected: Vec<_> = legacy.into_iter().map(|task| (task, 0)).collect();
+
+    MIGRATOR
+        .run_to(EXPAND_DEFERRALS, db.pool())
+        .await
+        .expect("add deferrals without validating existing rows");
+    let validated: bool = sqlx::query_scalar(ATTEMPT_CHECK)
+        .fetch_one(db.pool())
+        .await
+        .expect("read signing attempt constraint after expansion");
+    assert!(
+        !validated,
+        "expansion must leave the attempt check unvalidated"
+    );
+    let expanded: Vec<(String, i32)> = sqlx::query_as(MIGRATED_TASKS)
+        .fetch_all(db.pool())
+        .await
+        .expect("read signing tasks after expansion");
+    assert_eq!(expanded, expected, "expansion must only add zero deferrals");
+
+    let report = migrate::run(db)
+        .await
+        .expect("apply signing deferral validation");
+    assert!(report.newly_applied.contains(&VALIDATE_DEFERRALS));
+    let validated: bool = sqlx::query_scalar(ATTEMPT_CHECK)
+        .fetch_one(db.pool())
+        .await
+        .expect("read signing attempt constraint after validation");
+    assert!(validated, "validation must validate the attempt check");
+    let migrated: Vec<(String, i32)> = sqlx::query_as(MIGRATED_TASKS)
+        .fetch_all(db.pool())
+        .await
+        .expect("read signing tasks after validation");
+    assert_eq!(migrated, expected, "validation must preserve signing tasks");
+
+    let update_budget = "UPDATE sign_tasks SET attempt = $2, deferrals = $3 WHERE state = $1";
+    for (reason, state, attempt, deferrals) in [
+        ("deferrals exceed the fencing token", "pending", 2, 3),
+        ("pending task has no retry left", "pending", 4, 1),
+        ("running task has no charged attempt", "running", 3, 3),
+        ("failed task exceeds its retry budget", "failed", 5, 1),
+        ("deferrals are negative", "pending", 1, -1),
+    ] {
+        let error = sqlx::query(update_budget)
+            .bind(state)
+            .bind(attempt)
+            .bind(deferrals)
+            .execute(db.pool())
+            .await
+            .expect_err(reason);
+        assert_eq!(
+            error.as_database_error().and_then(|db| db.constraint()),
+            Some("sign_tasks_attempt_check"),
+            "{reason}: {error}",
+        );
+    }
+
+    let updated = sqlx::query(update_budget)
+        .bind("pending")
+        .bind(4)
+        .bind(2)
+        .execute(db.pool())
+        .await
+        .expect("allow a fencing token above the cap when retry budget remains");
+    assert_eq!(updated.rows_affected(), 1, "update the legacy pending task");
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn schema_checks_do_not_migrate_and_allow_newer_versions() {
     let fixture = TestDb::empty().await;
     let db = fixture.db();

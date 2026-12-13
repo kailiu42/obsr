@@ -17,11 +17,11 @@ use obsr_db::leader::LeaderElector;
 use obsr_db::lease::Claim;
 use obsr_db::sign::{
     GlobalKeyInstall, NewSigningKey, PgSignTaskQueue, PgSigningKeys, PublicSigningKey,
-    SignCompletion, SignOutcome, SignTask, SignTaskError, SignTaskState, SigningKeyError,
-    SigningKeyRepository, WrappedSecret,
+    SignCompletion, SignDeferral, SignDeferred, SignOutcome, SignTask, SignTaskError,
+    SignTaskState, SigningKeyError, SigningKeyRepository, WrappedSecret,
 };
 use obsr_db::testing::{TestDb, expire_sign_task_lease};
-use obsr_db::wakeup::{PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
+use obsr_db::wakeup::{self, PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
 use obsr_model::types::BuildOutcome;
 use sqlx::{PgConnection, PgPool, PgTransaction};
 use time::OffsetDateTime;
@@ -29,8 +29,12 @@ use tokio::sync::Barrier;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
+#[path = "common/metrics.rs"]
+mod test_metrics;
 #[path = "common/transitions.rs"]
 mod transitions;
+
+use test_metrics::CountingRecorder;
 
 const V4: &str = "0123456789abcdef0123456789abcdef01234567";
 const V6: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -41,6 +45,10 @@ const SIGNED: SignOutcome<'static> = SignOutcome::Succeeded {
 };
 const REFUSED: SignOutcome<'static> = SignOutcome::Failed {
     error: "signing refused",
+};
+const UNAVAILABLE_DIAGNOSTIC: &str = "signer temporarily unavailable";
+const UNAVAILABLE: SignDeferral<'static> = SignDeferral::Unavailable {
+    diagnostic: UNAVAILABLE_DIAGNOSTIC,
 };
 
 #[tokio::test]
@@ -366,7 +374,7 @@ async fn project_key_retirement_and_rotation_serialize_in_both_orders() {
     let retired = after_lock_release(
         pool,
         backend_pid(&mut rotate).await,
-        backend_pid(&mut retire).await,
+        Some(backend_pid(&mut retire).await),
         keys.retire_project_key(&mut retire, project_id),
         rotate.commit(),
     )
@@ -397,7 +405,7 @@ async fn project_key_retirement_and_rotation_serialize_in_both_orders() {
     let rotated = after_lock_release(
         pool,
         backend_pid(&mut retire).await,
-        backend_pid(&mut rotate).await,
+        Some(backend_pid(&mut rotate).await),
         keys.create_or_replace(&mut rotate, Some(project_id), &signing_key(V6), &secret),
         retire.commit(),
     )
@@ -669,7 +677,7 @@ async fn waiting_global_installer_observes_commit_or_takes_over_after_rollback()
         let result = after_lock_release(
             pool,
             backend_pid(&mut first).await,
-            backend_pid(&mut second).await,
+            Some(backend_pid(&mut second).await),
             keys.install_global_key_if_missing(&mut second, &signing_key(V6), &secret),
             async move {
                 if commit {
@@ -770,7 +778,7 @@ async fn global_install_and_rotation_serialize_in_both_orders() {
     let rotated = after_lock_release(
         pool,
         backend_pid(&mut install).await,
-        backend_pid(&mut rotate).await,
+        Some(backend_pid(&mut rotate).await),
         keys.create_or_replace(&mut rotate, None, &signing_key(V6), &secret),
         install.commit(),
     )
@@ -804,7 +812,7 @@ async fn global_install_and_rotation_serialize_in_both_orders() {
     let result = after_lock_release(
         pool,
         backend_pid(&mut rotate).await,
-        backend_pid(&mut install).await,
+        Some(backend_pid(&mut install).await),
         keys.install_global_key_if_missing(&mut install, &signing_key(V6), &secret),
         rotate.commit(),
     )
@@ -853,7 +861,7 @@ async fn repeatable_read_install_loser_cannot_replace_the_winner() {
     let error = after_lock_release(
         pool,
         backend_pid(&mut first).await,
-        backend_pid(&mut stale).await,
+        Some(backend_pid(&mut stale).await),
         keys.install_global_key_if_missing(&mut stale, &signing_key(V6), &loser_secret),
         first.commit(),
     )
@@ -1077,6 +1085,7 @@ async fn reaper_backs_off_then_finishes_an_exhausted_signing_job() {
         .await
         .expect("limit retries for this fixture");
     let queue = PgSignTaskQueue::new(test.db());
+    let counters = CountingRecorder::default();
     let first = claim_one(&queue, repo.shard).await;
     let renewed = queue
         .renew(&first, LEASE * 2)
@@ -1084,8 +1093,8 @@ async fn reaper_backs_off_then_finishes_an_exhausted_signing_job() {
         .expect("renew live attempt");
     assert!(renewed > first.lease_expires_at);
     assert_eq!(
-        queue
-            .requeue_expired(&(), 1)
+        counters
+            .record(queue.requeue_expired(&(), 1))
             .await
             .expect("skip live leases"),
         0
@@ -1117,8 +1126,8 @@ async fn reaper_backs_off_then_finishes_an_exhausted_signing_job() {
     );
     lock.rollback().await.expect("unlock signing job");
     assert_eq!(
-        queue
-            .requeue_expired(&(), 1)
+        counters
+            .record(queue.requeue_expired(&(), 1))
             .await
             .expect("retry expired task"),
         1
@@ -1133,11 +1142,7 @@ async fn reaper_backs_off_then_finishes_an_exhausted_signing_job() {
             .await
             .expect("check the durable backoff");
     assert!(delayed, "an expired attempt must not hot-loop");
-    sqlx::query("UPDATE sign_tasks SET run_at = now() WHERE id = $1")
-        .bind(first.id)
-        .execute(pool)
-        .await
-        .expect("make retry due without waiting");
+    make_signing_task_due(pool, first.id).await;
     let second = claim_one(&queue, repo.shard).await;
     assert_eq!(second.id, first.id);
     assert_eq!(second.attempt.number(), first.attempt.number() + 1);
@@ -1163,8 +1168,8 @@ async fn reaper_backs_off_then_finishes_an_exhausted_signing_job() {
         .await
         .expect("subscribe to dispatch");
     assert_eq!(
-        queue
-            .requeue_expired(&(), 2)
+        counters
+            .record(queue.requeue_expired(&(), 2))
             .await
             .expect("settle expired batch"),
         2
@@ -1182,13 +1187,413 @@ async fn reaper_backs_off_then_finishes_an_exhausted_signing_job() {
     let stored = settled(pool, cancelled.id).await;
     assert_eq!(stored.task_state, "cancelled");
     assert_eq!(stored.job_state, "cancelled");
+
+    seed_signing_jobs(pool, repo, 2).await;
+    let claims = queue
+        .claim(&repo.shard, 2, LEASE, "signer")
+        .await
+        .expect("claim a batch to retry together");
+    for claim in claims {
+        expire_sign_task_lease(pool, claim.id)
+            .await
+            .expect("expire an attempt in the batch");
+    }
+    assert_eq!(
+        counters
+            .record(queue.requeue_expired(&(), 2))
+            .await
+            .expect("retry a batch on the same shard"),
+        2
+    );
+    assert_hint(&mut hints, "sign", repo.shard).await;
+    for (outcome, expected) in [("pending", 3), ("failed", 1), ("cancelled", 1)] {
+        let key = metrics::Key::from_parts(
+            "obsr_db_sign_tasks_reaped_total",
+            vec![metrics::Label::new("outcome", outcome)],
+        );
+        assert_eq!(counters.count(&key), expected, "reaped outcome {outcome}");
+    }
     drop(bus);
     test.close().await;
 }
 
 #[tokio::test]
+async fn signing_deferrals_do_not_consume_the_retry_budget() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let repo = repo_fixture(pool, "DeferralBudget").await;
+    let (task_id, _) = seed_signing_jobs(pool, repo, 1).await[0];
+    sqlx::query("UPDATE sign_tasks SET max_attempts = 2 WHERE id = $1")
+        .bind(task_id)
+        .execute(pool)
+        .await
+        .expect("set a two-attempt retry budget");
+    let queue = PgSignTaskQueue::new(test.db());
+    let bus = PgWakeupBus::connect(test.db())
+        .await
+        .expect("start dispatch listener");
+    let mut hints = bus
+        .subscribe(&[Topic::Dispatch])
+        .await
+        .expect("subscribe to dispatch");
+
+    for attempt in 1..=5 {
+        make_signing_task_due(pool, task_id).await;
+        let claim = claim_one(&queue, repo.shard).await;
+        assert_eq!(claim.id, task_id);
+        assert_eq!(claim.attempt.number(), attempt);
+        let result = queue
+            .defer(&claim, UNAVAILABLE)
+            .await
+            .expect("defer an unavailable signer without using the budget");
+        let stored = settled(pool, task_id).await;
+        assert_eq!(
+            result,
+            SignDeferred::Pending {
+                run_at: stored.run_at
+            }
+        );
+        assert_eq!((stored.attempt, stored.deferrals), (attempt, attempt));
+        assert_eq!(stored.task_state, "pending");
+        assert_eq!(stored.task_error.as_deref(), Some(UNAVAILABLE_DIAGNOSTIC));
+        assert_eq!(stored.lease_owner, None);
+        assert_eq!(stored.lease_expires_at, None);
+        assert_eq!(stored.task_finished_at, None);
+        assert_eq!(stored.job_state, "signing");
+        assert_eq!(stored.result.as_deref(), Some("succeeded"));
+        assert_eq!(stored.job_finished_at, seeded_finished_at());
+    }
+    assert_dispatch_quiet(pool, &mut hints).await;
+
+    for attempt in 6..=7 {
+        make_signing_task_due(pool, task_id).await;
+        let claim = claim_one(&queue, repo.shard).await;
+        assert_eq!(claim.id, task_id);
+        assert_eq!(claim.attempt.number(), attempt);
+        expire_sign_task_lease(pool, claim.id)
+            .await
+            .expect("expire an attempt that consumes budget");
+        assert_eq!(
+            queue
+                .requeue_expired(&(), 1)
+                .await
+                .expect("reap the expired claim"),
+            1,
+        );
+        let stored = settled(pool, task_id).await;
+        assert_eq!((stored.attempt, stored.deferrals), (attempt, 5));
+        assert_eq!(stored.task_error.as_deref(), Some("lease expired"));
+        if attempt == 6 {
+            assert_eq!(stored.task_state, "pending");
+            assert_eq!(stored.job_state, "signing");
+            assert_eq!(stored.backoff_seconds(), 5.0);
+            assert_hint(&mut hints, "sign", repo.shard).await;
+        } else {
+            assert_eq!(stored.task_state, "failed");
+            assert_eq!(stored.job_state, "finished");
+            assert_eq!(stored.result.as_deref(), Some("failed"));
+            assert_eq!(stored.failure_reason.as_deref(), Some("lease expired"));
+            assert_hint(&mut hints, "import", repo.shard).await;
+        }
+    }
+    assert_dispatch_quiet(pool, &mut hints).await;
+    drop(bus);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn unavailable_signing_deferrals_back_off_and_cap_at_five_minutes() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let repo = repo_fixture(pool, "DeferralBackoff").await;
+    let (task_id, _) = seed_signing_jobs(pool, repo, 1).await[0];
+    let queue = PgSignTaskQueue::new(test.db());
+
+    for (deferrals, seconds) in (1..).zip([5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0, 300.0]) {
+        make_signing_task_due(pool, task_id).await;
+        let claim = claim_one(&queue, repo.shard).await;
+        let result = queue
+            .defer(&claim, UNAVAILABLE)
+            .await
+            .expect("defer signing");
+        let stored = settled(pool, task_id).await;
+        assert_eq!(
+            result,
+            SignDeferred::Pending {
+                run_at: stored.run_at
+            }
+        );
+        assert_eq!(
+            stored.backoff_seconds(),
+            seconds,
+            "backoff after {deferrals} deferrals",
+        );
+    }
+    test.close().await;
+}
+
+#[tokio::test]
+async fn shutdown_signing_deferral_preserves_queue_position_and_notifies() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let repo = repo_fixture(pool, "ShutdownDeferral").await;
+    let (task_id, _) = seed_signing_jobs(pool, repo, 2).await[0];
+    let run_at = seeded_finished_at();
+    sqlx::query("UPDATE sign_tasks SET run_at = $2 WHERE id = $1")
+        .bind(task_id)
+        .bind(run_at)
+        .execute(pool)
+        .await
+        .expect("make one task due earlier than the other");
+    let queue = PgSignTaskQueue::new(test.db());
+    let first = claim_one(&queue, repo.shard).await;
+    assert_eq!(first.id, task_id);
+    let bus = PgWakeupBus::connect(test.db())
+        .await
+        .expect("start dispatch listener");
+    let mut hints = bus
+        .subscribe(&[Topic::Dispatch])
+        .await
+        .expect("subscribe to dispatch");
+
+    assert_eq!(
+        queue
+            .defer(&first, SignDeferral::Shutdown)
+            .await
+            .expect("release the claim on shutdown"),
+        SignDeferred::Pending { run_at },
+    );
+    assert_hint(&mut hints, "sign", repo.shard).await;
+    let stored = settled(pool, first.id).await;
+    assert_eq!(stored.run_at, run_at);
+    assert_eq!(stored.deferrals, 1);
+    assert_eq!(stored.task_error.as_deref(), Some("executor shutdown"));
+
+    let resumed = claim_one(&queue, repo.shard).await;
+    assert_eq!(
+        resumed.id, first.id,
+        "shutdown must not move the task to the tail",
+    );
+    assert_eq!(resumed.attempt.number(), first.attempt.number() + 1);
+    drop(bus);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn signing_deferral_rejects_invalid_diagnostics_and_lost_leases() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let repo = repo_fixture(pool, "DeferralFencing").await;
+    seed_signing_jobs(pool, repo, 1).await;
+    let queue = PgSignTaskQueue::new(test.db());
+    let first = claim_one(&queue, repo.shard).await;
+    let before = settled(pool, first.id).await;
+    assert!(matches!(
+        queue
+            .defer(
+                &first,
+                SignDeferral::Unavailable {
+                    diagnostic: "signer\0unavailable",
+                },
+            )
+            .await,
+        Err(SignTaskError::InvalidDiagnostic)
+    ));
+    assert_eq!(settled(pool, first.id).await, before);
+
+    queue
+        .defer(&first, SignDeferral::Shutdown)
+        .await
+        .expect("release a live claim");
+    assert_signing_lease_lost(&queue, &first).await;
+
+    let resumed = claim_one(&queue, repo.shard).await;
+    assert_eq!(resumed.id, first.id);
+    assert_eq!(resumed.attempt.number(), first.attempt.number() + 1);
+    assert_signing_lease_lost(&queue, &first).await;
+
+    expire_sign_task_lease(pool, resumed.id)
+        .await
+        .expect("expire the current claim");
+    assert_signing_lease_lost(&queue, &resumed).await;
+    test.close().await;
+}
+
+#[tokio::test]
+async fn signing_deferral_respects_cancellation_even_while_waiting_for_the_job_lock() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let repo = repo_fixture(pool, "DeferralCancellation").await;
+    seed_signing_jobs(pool, repo, 3).await;
+    let arch = "x86_64".parse().expect("valid architecture");
+    let leader = LeaderElector::new(test.db())
+        .acquire(
+            &SchedulerEpoch::election_name(&arch),
+            "deferral-cancellation",
+        )
+        .await
+        .expect("elect scheduler")
+        .expect("become scheduler");
+    let epoch = SchedulerEpoch {
+        arch,
+        epoch: leader.epoch(),
+    };
+    let queue = PgSignTaskQueue::new(test.db());
+    let [pending, running, contended]: [_; 3] = queue
+        .claim(&repo.shard, 3, LEASE, "signer")
+        .await
+        .expect("claim signing tasks")
+        .try_into()
+        .expect("three signing claims");
+    queue
+        .defer(&running, UNAVAILABLE)
+        .await
+        .expect("give the running cancellation a prior deferral diagnostic");
+    make_signing_task_due(pool, running.id).await;
+    let running = claim_one(&queue, repo.shard).await;
+
+    let bus = PgWakeupBus::connect(test.db())
+        .await
+        .expect("start dispatch listener");
+    let mut hints = bus
+        .subscribe(&[Topic::Dispatch])
+        .await
+        .expect("subscribe to dispatch");
+    let result = queue
+        .defer(&pending, UNAVAILABLE)
+        .await
+        .expect("defer pending work");
+    assert!(matches!(result, SignDeferred::Pending { .. }), "{result:?}");
+    discard_signing_jobs(
+        pool,
+        &epoch,
+        &[signing_job(&pending), signing_job(&running)],
+    )
+    .await;
+    assert_eq!(
+        queue
+            .defer(&running, SignDeferral::Shutdown)
+            .await
+            .expect("defer after the job is cancelled"),
+        SignDeferred::Cancelled,
+    );
+
+    let mut blocker = pool.begin().await.expect("begin contended cancellation");
+    PgBuildJobs
+        .cancel(
+            &mut blocker,
+            &epoch,
+            signing_job(&contended),
+            CancelMode::Discard,
+        )
+        .await
+        .expect("cancel under the job row lock without committing");
+    assert_eq!(
+        after_lock_release(
+            pool,
+            backend_pid(&mut blocker).await,
+            None, // defer acquires its own pooled connection.
+            queue.defer(&contended, SignDeferral::Shutdown),
+            blocker.commit(),
+        )
+        .await
+        .expect("defer after the cancellation commits"),
+        SignDeferred::Cancelled,
+    );
+    for (claim, deferrals, diagnostic) in [
+        (&pending, 1, Some(UNAVAILABLE_DIAGNOSTIC)),
+        (&running, 1, Some(UNAVAILABLE_DIAGNOSTIC)),
+        (&contended, 0, None),
+    ] {
+        let stored = settled(pool, claim.id).await;
+        assert_eq!(stored.task_state, "cancelled");
+        assert_eq!(stored.job_state, "cancelled");
+        assert_eq!(stored.result, None);
+        assert_eq!(stored.deferrals, deferrals);
+        assert_eq!(stored.task_error.as_deref(), diagnostic);
+        assert!(stored.task_finished_at.is_some());
+    }
+    assert_dispatch_quiet(pool, &mut hints).await;
+    drop(bus);
+    drop(leader);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn signing_backlog_counts_pending_deferrals_and_running_tasks_only_in_its_shard() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let repo = repo_fixture(pool, "Backlog").await;
+    let other = repo_fixture(pool, "OtherBacklog").await;
+    let empty = shard(pool, "repo", "EmptyBacklog").await;
+    let (pending_id, _) = seed_signing_jobs(pool, repo, 4).await[0];
+    let other_tasks = seed_signing_jobs(pool, other, 2).await;
+    sqlx::query("UPDATE sign_tasks SET run_at = 'infinity' WHERE id = $1")
+        .bind(pending_id)
+        .execute(pool)
+        .await
+        .expect("keep one never-deferred task pending and not due");
+
+    let queue = PgSignTaskQueue::new(test.db());
+    let [running, deferred, terminal]: [_; 3] = queue
+        .claim(&repo.shard, 3, LEASE, "signer")
+        .await
+        .expect("claim tasks for the backlog fixture")
+        .try_into()
+        .expect("three due tasks");
+    queue
+        .complete(&terminal, SIGNED)
+        .await
+        .expect("finish one task");
+    queue
+        .defer(&running, UNAVAILABLE)
+        .await
+        .expect("defer a task before reclaiming it");
+    make_signing_task_due(pool, running.id).await;
+    let reclaimed = claim_one(&queue, repo.shard).await;
+    assert_eq!(reclaimed.id, running.id);
+    queue
+        .defer(&deferred, UNAVAILABLE)
+        .await
+        .expect("defer a task that stays pending");
+    make_signing_task_due(pool, deferred.id).await;
+    claim_one(&queue, other.shard).await;
+
+    let oldest = seeded_finished_at();
+    let older = oldest - time::Duration::seconds(1);
+    for (id, created_at) in [(running.id, oldest), (terminal.id, older)]
+        .into_iter()
+        .chain(other_tasks.into_iter().map(|(id, _)| (id, older)))
+    {
+        sqlx::query("UPDATE sign_tasks SET created_at = $2 WHERE id = $1")
+            .bind(id)
+            .bind(created_at)
+            .execute(pool)
+            .await
+            .expect("set known task creation times");
+    }
+    let backlog = queue.backlog(repo.shard).await.expect("read shard backlog");
+    assert_eq!(
+        (backlog.pending, backlog.deferred, backlog.running),
+        (2, 1, 1),
+    );
+    assert_eq!(backlog.oldest_created_at, Some(oldest));
+
+    let backlog = queue
+        .backlog(empty)
+        .await
+        .expect("read empty shard backlog");
+    assert_eq!(
+        (backlog.pending, backlog.deferred, backlog.running),
+        (0, 0, 0),
+    );
+    assert_eq!(backlog.oldest_created_at, None);
+    test.close().await;
+}
+
+#[tokio::test]
 async fn signing_repository_obeys_the_transition_matrix() {
-    const CASES: u32 = 6;
+    const CASES: u32 = 8;
     const BUILD: &str = "build_jobs";
     const SIGN: &str = "sign_tasks";
 
@@ -1220,6 +1625,8 @@ async fn signing_repository_obeys_the_transition_matrix() {
         "cancel",
         "cancel-expired",
         "retry",
+        "defer",
+        "defer-cancelled",
     ] {
         PgBuildJobs
             .create(
@@ -1292,13 +1699,21 @@ async fn signing_repository_obeys_the_transition_matrix() {
         .await
         .expect("defer one pending signing task");
     let queue = PgSignTaskQueue::new(test.db());
-    let [success, failure, cancelled, cancelled_expiry, retry]: [_; 5] = queue
+    let [
+        success,
+        failure,
+        cancelled,
+        cancelled_expiry,
+        retry,
+        deferred,
+        deferred_cancelled,
+    ]: [_; 7] = queue
         .claim(&repo.shard, CASES, LEASE, "signer")
         .await
         .expect("claim only due tasks")
         .try_into()
-        .expect("five due tasks");
-    trace.expect(&[(SIGN, Some("pending"), "running"); 5]).await;
+        .expect("seven due tasks");
+    trace.expect(&[(SIGN, Some("pending"), "running"); 7]).await;
 
     let renewed = queue
         .renew(&retry, LEASE * 2)
@@ -1307,13 +1722,10 @@ async fn signing_repository_obeys_the_transition_matrix() {
     assert!(renewed > retry.lease_expires_at);
     trace.expect(&[]).await;
 
-    let running_jobs = [&cancelled, &cancelled_expiry].map(|claim| JobAttempt {
-        id: claim.item.job_id,
-        attempt: claim.item.job_attempt,
-    });
+    let running_jobs = [&cancelled, &cancelled_expiry, &deferred_cancelled].map(signing_job);
     discard_signing_jobs(pool, &epoch, &running_jobs).await;
     trace
-        .expect(&[(BUILD, Some("signing"), "cancelled"); 2])
+        .expect(&[(BUILD, Some("signing"), "cancelled"); 3])
         .await;
 
     for (claim, outcome, completion, expected) in [
@@ -1438,6 +1850,21 @@ async fn signing_repository_obeys_the_transition_matrix() {
             (BUILD, Some("signing"), "finished"),
         ])
         .await;
+
+    let result = queue
+        .defer(&deferred, SignDeferral::Shutdown)
+        .await
+        .expect("defer a live signing task");
+    assert!(matches!(result, SignDeferred::Pending { .. }), "{result:?}");
+    trace.expect(&[(SIGN, Some("running"), "pending")]).await;
+    assert_eq!(
+        queue
+            .defer(&deferred_cancelled, SignDeferral::Shutdown)
+            .await
+            .expect("defer a cancelled build's signing task"),
+        SignDeferred::Cancelled,
+    );
+    trace.expect(&[(SIGN, Some("running"), "cancelled")]).await;
     trace.assert_complete::<SignTaskState>();
     drop(leader);
     test.close().await;
@@ -1474,6 +1901,15 @@ async fn assert_signing_lease_lost(queue: &PgSignTaskQueue, claim: &Claim<SignTa
                 if lost.id == claim.id && lost.attempt == claim.attempt
         ),
         "renewal must fence {claim:?}, got {result:?}",
+    );
+    let result = queue.defer(claim, SignDeferral::Shutdown).await;
+    assert!(
+        matches!(
+            result,
+            Err(SignTaskError::LeaseLost(lost))
+                if lost.id == claim.id && lost.attempt == claim.attempt
+        ),
+        "deferral must fence {claim:?}, got {result:?}",
     );
 }
 
@@ -1565,7 +2001,7 @@ async fn backend_pid(conn: &mut PgConnection) -> i32 {
 async fn after_lock_release<T: Debug>(
     pool: &PgPool,
     blocker: i32,
-    waiter: i32,
+    waiter: Option<i32>,
     contender: impl Future<Output = T>,
     release: impl Future<Output = Result<(), sqlx::Error>>,
 ) -> T {
@@ -1575,7 +2011,8 @@ async fn after_lock_release<T: Debug>(
         observed = timeout(DEADLINE, async {
             while !sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS (
-                     SELECT FROM pg_locks WHERE pid = $1 AND NOT granted
+                     SELECT FROM pg_locks WHERE NOT granted
+                       AND ($1::int IS NULL OR pid = $1)
                        AND $2 = ANY(pg_blocking_pids(pid))
                  )",
             )
@@ -1692,6 +2129,21 @@ async fn claim_one(queue: &PgSignTaskQueue, shard: i64) -> Claim<SignTask> {
     claim
 }
 
+async fn make_signing_task_due(pool: &PgPool, id: i64) {
+    sqlx::query("UPDATE sign_tasks SET run_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("make signing task due without waiting");
+}
+
+fn signing_job(claim: &Claim<SignTask>) -> JobAttempt {
+    JobAttempt {
+        id: claim.item.job_id,
+        attempt: claim.item.job_attempt,
+    }
+}
+
 async fn cancel_job(pool: &PgPool, claim: &Claim<SignTask>) {
     sqlx::query("UPDATE build_jobs SET state = 'cancelled', result = NULL WHERE id = $1")
         .bind(claim.item.job_id.get())
@@ -1700,20 +2152,37 @@ async fn cancel_job(pool: &PgPool, claim: &Claim<SignTask>) {
         .expect("cancel job after it was claimed for signing");
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
 struct StoredState {
     task_state: String,
     fingerprint: Option<String>,
     task_error: Option<String>,
+    attempt: i32,
+    deferrals: i32,
+    run_at: OffsetDateTime,
+    lease_owner: Option<String>,
+    lease_expires_at: Option<OffsetDateTime>,
+    task_updated_at: OffsetDateTime,
+    task_finished_at: Option<OffsetDateTime>,
     job_state: String,
     result: Option<String>,
     failure_reason: Option<String>,
     job_finished_at: OffsetDateTime,
 }
 
+impl StoredState {
+    fn backoff_seconds(&self) -> f64 {
+        (self.run_at - self.task_updated_at)
+            .as_seconds_f64()
+            .round()
+    }
+}
+
 async fn settled(pool: &PgPool, task_id: i64) -> StoredState {
     sqlx::query_as(
         "SELECT t.state AS task_state, t.key_fingerprint AS fingerprint, t.last_error AS task_error,
+                t.attempt, t.deferrals, t.run_at, t.lease_owner, t.lease_expires_at,
+                t.updated_at AS task_updated_at, t.finished_at AS task_finished_at,
                 j.state AS job_state, j.result, j.failure_reason, j.finished_at AS job_finished_at
          FROM sign_tasks AS t JOIN build_jobs AS j ON j.id = t.job_id
          WHERE t.id = $1",
@@ -1725,13 +2194,30 @@ async fn settled(pool: &PgPool, task_id: i64) -> StoredState {
 }
 
 async fn assert_hint(sub: &mut impl Subscription, kind: &str, shard: i64) {
+    assert_dispatch_hint(sub, format!("{kind}:{shard}")).await;
+}
+
+async fn assert_dispatch_quiet(pool: &PgPool, sub: &mut impl Subscription) {
+    const SENTINEL: &str = "end-of-signing-operation";
+    let mut conn = pool
+        .acquire()
+        .await
+        .expect("acquire connection for hint sentinel");
+    // The listener delivers earlier committed notifications before the sentinel.
+    wakeup::notify(&mut conn, Topic::Dispatch, SENTINEL)
+        .await
+        .expect("send hint sentinel");
+    assert_dispatch_hint(sub, SENTINEL.to_owned()).await;
+}
+
+async fn assert_dispatch_hint(sub: &mut impl Subscription, hint: String) {
     assert_eq!(
         timeout(DEADLINE, sub.recv())
             .await
             .expect("receive dispatch notification"),
         Some(Wakeup::Hint {
             topic: Topic::Dispatch,
-            hint: format!("{kind}:{shard}")
+            hint,
         }),
     );
 }

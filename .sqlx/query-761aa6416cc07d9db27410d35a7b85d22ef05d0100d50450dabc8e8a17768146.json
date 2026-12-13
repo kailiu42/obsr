@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH locked_job AS MATERIALIZED (\n                SELECT j.id, j.state, j.attempt\n                FROM sign_tasks AS t JOIN build_jobs AS j ON j.id = t.job_id\n                WHERE t.id = $1 AND t.attempt = $2 AND t.state = 'running'\n                  AND t.lease_expires_at > now()\n                FOR UPDATE OF j\n            ), locked_task AS MATERIALIZED (\n                SELECT t.id, t.lease_expires_at,\n                       (j.state = 'signing' AND j.attempt = t.job_attempt) AS needs_signing\n                FROM sign_tasks AS t JOIN locked_job AS j ON j.id = t.job_id\n                WHERE t.id = $1 AND t.attempt = $2 AND t.state = 'running'\n                FOR UPDATE OF t\n            )\n            UPDATE sign_tasks AS t\n            SET state = CASE WHEN l.needs_signing THEN 'pending' ELSE 'cancelled' END,\n                deferrals = CASE WHEN l.needs_signing THEN t.deferrals + 1 ELSE t.deferrals END,\n                run_at = CASE\n                    WHEN NOT l.needs_signing THEN t.run_at\n                    WHEN $3 THEN least(t.run_at, clock_timestamp())\n                    ELSE clock_timestamp() + make_interval(\n                        secs => least(300.0, 5.0 * power(2.0, least(t.deferrals, 6))))\n                END,\n                last_error = CASE WHEN l.needs_signing THEN $4 ELSE t.last_error END,\n                lease_owner = NULL, lease_expires_at = NULL, updated_at = clock_timestamp(),\n                finished_at = CASE WHEN NOT l.needs_signing THEN clock_timestamp() END\n            FROM locked_task AS l\n            WHERE t.id = l.id AND l.lease_expires_at > clock_timestamp()\n            RETURNING t.repo_shard_id, CASE WHEN l.needs_signing THEN t.run_at END AS \"run_at?\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "repo_shard_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sign_tasks",
+            "name": "repo_shard_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "run_at?",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Bool",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "761aa6416cc07d9db27410d35a7b85d22ef05d0100d50450dabc8e8a17768146"
+}
