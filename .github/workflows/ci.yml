@@ -94,6 +94,10 @@ jobs:
       # obsr-solv-sys builds the vendored libsolv and runs bindgen.
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev libxml2-utils createrepo-c
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Self-test image pulls
+        run: bash .github/scripts/pull-test-images-test.sh
+      - name: Pull test images
+        run: bash .github/scripts/pull-test-images.sh
       - run: cargo test --workspace --locked --features "$CI_TEST_FEATURES"
       - run: cargo run -p obsr-compat-qa --locked -- check-recordings
 

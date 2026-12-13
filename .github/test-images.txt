@@ -1,0 +1,7 @@
+# Database fixtures
+postgres:17
+valkey/valkey:8.1
+
+# External RPM signature verification
+registry.opensuse.org/opensuse/leap:15.6@sha256:e4d84bbc5e0fa0df64381e95ad7ea8e3867cc34f3b1d174e9948d0f559d223e2
+registry.fedoraproject.org/fedora:45@sha256:880882b72a8a2cb0ea385a00e5082b19b3310777157c335e3817c31ac9ae76e3
