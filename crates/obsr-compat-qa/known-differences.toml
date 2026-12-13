@@ -322,3 +322,17 @@ step = "workers"
 selector = "//building/@port"
 reason = "Worker connections are outbound only"
 ref = "B7"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "workers"
+selector = "//partition/daemon[@type='servicedispatch']"
+reason = "OBSR does not report this daemon until P2 source services are implemented"
+ref = "OBSR-142"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "workers"
+selector = "//partition/daemon[@type='service']"
+reason = "OBSR does not report this daemon until P2 source services are implemented"
+ref = "OBSR-142"

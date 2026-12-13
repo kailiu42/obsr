@@ -199,11 +199,17 @@ responses and the report from a successful oracle run before replacing
 the corresponding directory under `recordings/upstream/`.
 
 The OBSR job replays the same baseline against an isolated kind deployment by
-default. It builds `admin`, `backend` and `api`, starts the x86_64 scheduler
-and storage shards, and obtains short-lived tokens from the development realm.
-No long-lived repository credentials are required. To reproduce on an unused
-development host with [kind prerequisites](../../deploy/kind/README.md) and
-[images](../../deploy/container/README.md) tagged `smoke`:
+default. It starts `i586` and `x86_64` schedulers, both storage shards, and
+the publisher alongside repostore. Two `x86_64` workers with one slot each run
+on the control-plane node and a separate, tainted build node. The harness
+obtains short-lived tokens from the development realm; no long-lived
+repository credentials are required.
+
+To reproduce, use an unused development host that meets the
+[kind prerequisites](../../deploy/kind/README.md) and supports
+[privileged workers running nested Podman](../../deploy/kind/README.md#deploy-a-development-worker).
+Build the `admin`, `backend`, `api`, `publisher`, and `worker`
+[images](../../deploy/container/README.md) as local `obsr-<name>:smoke` tags:
 
 ```sh
 cargo build --locked -p obsr-compat-qa
@@ -217,10 +223,15 @@ cargo build --locked -p obsr-compat-qa
 ```
 
 Use only a fresh `obsr-dev` cluster. QA uses the unmodified development
-realm and its identity contract. Authentication uses
-the regular authorization-code flow with PKCE. Teardown purges the cluster state.
-The report is in `target/compat/obsr-report/`. To use an external disposable
-test API instead, configure the Actions variable `OBSR_COMPAT_OBSR_URL` and
-the three Actions secrets `OBSR_COMPAT_OBSR_TOKEN`, `OBSR_COMPAT_OBSR_ALICE_TOKEN`
+realm and its identity contract. Authentication uses the regular
+authorization-code flow with PKCE. Teardown purges the cluster state.
+The report is in `target/compat/obsr-report/`. CI uploads it as
+`obsr-replay-report-<run-attempt>` and includes redacted worker Pod logs
+when the disposable deployment or replay fails.
+
+Dispatch the workflow on a topic branch to replay against a freshly built
+kind deployment. To use an external disposable test API for `main` runs
+instead, configure the Actions variable `OBSR_COMPAT_OBSR_URL` and the
+three Actions secrets `OBSR_COMPAT_OBSR_TOKEN`, `OBSR_COMPAT_OBSR_ALICE_TOKEN`
 and `OBSR_COMPAT_OBSR_BOB_TOKEN`. A configured URL with missing tokens fails
 the job rather than silently skipping the comparison.

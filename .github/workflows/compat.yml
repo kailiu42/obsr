@@ -79,18 +79,19 @@ jobs:
             target/compat-oracle/images.json
 
   obsr-replay:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      OBSR_COMPAT_OBSR_URL: ${{ vars.OBSR_COMPAT_OBSR_URL }}
+      # Topic-branch dispatches always use a disposable deployment.
+      OBSR_COMPAT_OBSR_URL: ${{ github.ref == 'refs/heads/main' && vars.OBSR_COMPAT_OBSR_URL || '' }}
     steps:
       - name: Check OBSR target configuration
         id: target
         env:
-          OBSR_COMPAT_OBSR_TOKEN: ${{ secrets.OBSR_COMPAT_OBSR_TOKEN }}
-          OBSR_COMPAT_OBSR_ALICE_TOKEN: ${{ secrets.OBSR_COMPAT_OBSR_ALICE_TOKEN }}
-          OBSR_COMPAT_OBSR_BOB_TOKEN: ${{ secrets.OBSR_COMPAT_OBSR_BOB_TOKEN }}
+          OBSR_COMPAT_OBSR_TOKEN: ${{ env.OBSR_COMPAT_OBSR_URL && secrets.OBSR_COMPAT_OBSR_TOKEN || '' }}
+          OBSR_COMPAT_OBSR_ALICE_TOKEN: ${{ env.OBSR_COMPAT_OBSR_URL && secrets.OBSR_COMPAT_OBSR_ALICE_TOKEN || '' }}
+          OBSR_COMPAT_OBSR_BOB_TOKEN: ${{ env.OBSR_COMPAT_OBSR_URL && secrets.OBSR_COMPAT_OBSR_BOB_TOKEN || '' }}
         run: |
           if [[ -z "$OBSR_COMPAT_OBSR_URL" ]]; then
             echo "kind=true" >> "$GITHUB_OUTPUT"
@@ -137,14 +138,25 @@ jobs:
       - uses: ./.github/actions/build-image
         if: steps.target.outputs.kind == 'true'
         with: { target: api, arch: amd64, version: compat }
-      - name: Start disposable OBSR deployment and replay both suites
+      - uses: ./.github/actions/build-image
+        if: steps.target.outputs.kind == 'true'
+        with: { target: publisher, arch: amd64, version: compat }
+      - uses: ./.github/actions/build-image
+        if: steps.target.outputs.kind == 'true'
+        with: { target: worker, arch: amd64, version: compat }
+      - name: Start disposable kind cluster
         id: local
         if: steps.target.outputs.kind == 'true'
+        run: '"$COMPAT_ROOT/scripts/kind-replay.sh" up'
+      - name: Deploy OBSR
+        if: steps.target.outputs.kind == 'true'
         run: |
-          "$COMPAT_ROOT/scripts/kind-replay.sh" up
           "$COMPAT_ROOT/scripts/kind-replay.sh" deploy
-          "$COMPAT_ROOT/scripts/kind-replay.sh" replay
-      - name: Replay against OBSR
+          docker image prune -f
+      - name: Replay against disposable OBSR
+        if: steps.target.outputs.kind == 'true'
+        run: '"$COMPAT_ROOT/scripts/kind-replay.sh" replay'
+      - name: Replay against external OBSR
         if: steps.target.outputs.kind == 'false'
         env:
           OBSR_COMPAT_OBSR_TOKEN: ${{ secrets.OBSR_COMPAT_OBSR_TOKEN }}
@@ -153,12 +165,48 @@ jobs:
         run: |
           target/debug/obsr-compat-qa --report-dir target/compat/obsr-report \
             replay --target obsr-kind --suite smoke --suite p1 --recordings "$COMMITTED_RECORDINGS"
-      - name: Stop disposable cluster
-        if: always() && steps.target.outputs.kind == 'true' && steps.local.outcome != 'skipped'
-        run: '"$COMPAT_ROOT/scripts/kind-replay.sh" down'
+      - name: Collect worker diagnostics
+        if: failure() && steps.local.outcome == 'success'
+        timeout-minutes: 5
+        run: |
+          umask 077
+          state="$PWD/target/compat/cluster/kind/.state"
+          export KUBECONFIG="$state/kubeconfig"
+          [[ -s "$KUBECONFIG" && -s "$state/credentials.env" ]] || exit 0
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir "$work/worker-logs"
+
+          # Redact before placing any pod output in the artifact directory.
+          {
+            while IFS='=' read -r _ secret; do
+              [[ "$secret" =~ ^[0-9a-f]{64}$ ]] || exit 1
+              printf 's/%s/[REDACTED]/g\n' "$secret"
+            done < "$state/credentials.env"
+            cat <<'REDACT'
+          s/eyJ[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+[.][A-Za-z0-9_-]+/[REDACTED]/g
+          s/((Basic|Bearer)[[:space:]]+)[A-Za-z0-9._~+\/=-]+/\1[REDACTED]/gI
+          REDACT
+          } > "$work/redact.sed"
+
+          collect() {
+            { kubectl -n obsr-workers "$@" 2>&1 || true; } | sed -E -f "$work/redact.sed"
+          }
+          collect get pods -o wide > "$work/worker-logs/pods.txt"
+          while IFS= read -r pod; do
+            collect logs "$pod" --all-containers --prefix --tail=2000 \
+              > "$work/worker-logs/${pod#pod/}.log"
+          done < <(kubectl -n obsr-workers get pods -o name 2>/dev/null || true)
+          mkdir -p target/compat/obsr-report
+          mv "$work/worker-logs" target/compat/obsr-report/
       - name: Upload OBSR report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: obsr-replay-report-${{ github.run_attempt }}
           path: target/compat/obsr-report/
+          retention-days: 14
+      - name: Stop disposable cluster
+        if: always() && steps.local.outcome == 'success'
+        timeout-minutes: 5
+        run: '"$COMPAT_ROOT/scripts/kind-replay.sh" down'

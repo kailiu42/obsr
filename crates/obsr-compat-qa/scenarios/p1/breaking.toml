@@ -84,11 +84,18 @@ body = { kind = "xml" }
 [[steps]]
 kind = "http"
 name = "workers"
-pending = { refs = ["OBSR-142"], reason = "Worker inventory and partition daemon reporting differ", only = "diff", http = 200 }
 identity = "admin"
 request = { method = "GET", path = "/status/workerstatus", headers = { Accept = "application/xml", Content-Type = "application/xml" } }
 expect = { status = 200 }
 body = { kind = "xml", mask = ["//idle/@workerid", "//daemon/@starttime", "//queue/@high", "//queue/@med", "//queue/@low", "//queue/@next"] }
+until = [
+    { selector = "/workerstatus/idle[2]/@hostarch", equals = "x86_64" },
+    { selector = "//daemon[@arch='i586']/@state", equals = "running" },
+    { selector = "//daemon[@arch='x86_64']/@state", equals = "running" },
+    { selector = "//daemon[@type='publisher']/@state", equals = "running" },
+    { selector = "//daemon[@type='signer']/@state", equals = "running" },
+    { selector = "//daemon[@type='dispatcher']/@state", equals = "running" },
+]
 
 [[steps]]
 kind = "http"
