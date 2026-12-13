@@ -1,0 +1,10 @@
+<resultlist state="bc0093ffcbddf0eaeabf5eef73a60f93">
+  <result project="home:alice:compat-build-views" repository="standard" arch="x86_64" code="published" state="published">
+    <status package="linked" code="broken">
+      <details>home:alice:compat-build-views/missing: package 'missing' does not exist</details>
+    </status>
+    <status package="unresolvable" code="unresolvable">
+      <details>nothing provides compat-absent</details>
+    </status>
+  </result>
+</resultlist>

@@ -1,9 +1,10 @@
 use std::fmt::{self, Write as _};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use similar::TextDiff;
 
+use crate::cpio;
 use crate::http::Response;
 use crate::known::{Known, Observed};
 use crate::report::{MaskHits, Status, StepReport};
@@ -16,8 +17,12 @@ pub(crate) fn normalize(
     response: &Response,
     rewrites: &Rewrites,
 ) -> Result<Option<Normalized>> {
-    match (&step.body, &response.body) {
+    match (&step.body, response.body.as_deref()) {
         (Body::Xml(options), Some(body)) => xml::normalize(body, options, rewrites).map(Some),
+        (Body::Cpio, body) => {
+            cpio::normalize(body.context("cpio comparison requires a retained response body")?)
+                .map(Some)
+        }
         _ => Ok(None),
     }
 }
@@ -27,7 +32,7 @@ pub(crate) fn compare(
     step: &Step,
     left: &Response,
     right: &Response,
-    xml: Option<(&Normalized, &Normalized)>,
+    normalized: Option<(&Normalized, &Normalized)>,
     known: &mut Known,
 ) -> Result<()> {
     let mut status = Status::Pass;
@@ -68,13 +73,17 @@ pub(crate) fn compare(
             note_difference(&mut status, report, known, Observed::Header(header))?;
         }
     }
-    if let Some((left, right)) = xml {
-        let mask_issue = masks(report, step, left, Some(right));
+    if let Some((left, right)) = normalized {
+        let mask_issue = masks(report, step, left, Some((right, known)));
         if mask_issue {
             status = Status::Diff;
         }
         if left.canonical != right.canonical {
-            let diffs = left.diff(right);
+            let diffs = if matches!(step.body, Body::Cpio) {
+                left.diff_manifest(right)
+            } else {
+                left.diff(right)
+            };
             if diffs.iter().any(|diff| diff.checksum) {
                 status = Status::ChecksumMismatch;
             } else {
@@ -164,7 +173,7 @@ pub(crate) fn masks(
     report: &mut StepReport,
     step: &Step,
     left: &Normalized,
-    right: Option<&Normalized>,
+    candidate: Option<(&Normalized, &Known)>,
 ) -> bool {
     let Body::Xml(options) = &step.body else {
         return false;
@@ -172,7 +181,7 @@ pub(crate) fn masks(
     let mut missing = false;
     for (index, mask) in options.mask.iter().enumerate() {
         let left_count = left.hits[index];
-        let right_count = right.map(|right| right.hits[index]);
+        let right_count = candidate.map(|(right, _)| right.hits[index]);
         let selector = mask.selector();
         report.mask_hits.push(MaskHits {
             selector: selector.to_owned(),
@@ -189,7 +198,12 @@ pub(crate) fn masks(
             report
                 .details
                 .push(format!("mask {selector} matched no nodes on {sides}"));
-            missing |= !mask.optional();
+            // A required mask still checks the baseline. If the candidate
+            // alone omits an explicitly allowed field, let structural diff
+            // report the omission against that allowance instead.
+            let allowed = left_count > 0
+                && candidate.is_some_and(|(_, known)| known.allows_selector(report, selector));
+            missing |= !mask.optional() && !allowed;
         }
     }
     missing
@@ -250,6 +264,37 @@ mod tests {
         )
         .unwrap();
         report.status
+    }
+
+    #[test]
+    fn volatile_field_requires_baseline_and_an_explicit_omission_allowance() {
+        let mut step = step();
+        step.body = Body::Xml(toml::from_str("mask = ['/status/buildid']").unwrap());
+        let mut present = response(200, "text/xml");
+        present.body = Some(b"<status><buildid>123</buildid></status>".to_vec());
+        let mut absent = response(200, "text/xml");
+        absent.body = Some(b"<status/>".to_vec());
+        let catalog = "
+            [[differences]]
+            scenario = 'p1/breaking'
+            step = 'read'
+            selector = '/status/buildid'
+            reason = 'No repository build identifier'
+            ref = 'OBSR-142'
+        ";
+        assert_eq!(compare_status(&step, &present, &absent, ""), Status::Diff);
+        assert_eq!(
+            compare_status(&step, &present, &absent, catalog),
+            Status::ExpectedDiff
+        );
+        assert_eq!(
+            compare_status(&step, &absent, &absent, catalog),
+            Status::Diff
+        );
+        assert_eq!(
+            compare_status(&step, &absent, &present, catalog),
+            Status::Diff
+        );
     }
 
     #[test]

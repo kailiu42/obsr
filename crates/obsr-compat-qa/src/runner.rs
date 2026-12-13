@@ -342,7 +342,7 @@ impl<'root> Harness<'root> {
             checked(&mut result, |result| {
                 self.inspect(result, step, lhs, left.oracle)
                     .context("validate left response")?;
-                let lhs_xml = normalize_response(result, step, lhs, left.rewrites)
+                let lhs_normalized = normalize_response(result, step, lhs, left.rewrites)
                     .context("normalize left response")?;
                 valid_left = result.status == Status::Pass;
                 let allowed = !right.oracle
@@ -351,7 +351,7 @@ impl<'root> Harness<'root> {
                         .allows_status(&scenario.id, &step.name, lhs.status, rhs.status);
                 self.inspect_response(result, step, rhs, Source::live(right.oracle), allowed)
                     .context("validate right response")?;
-                let rhs_xml = normalize_response(result, step, rhs, right.rewrites)
+                let rhs_normalized = normalize_response(result, step, rhs, right.rewrites)
                     .context("normalize right response")?;
                 let mut strict = Known::default();
                 compare::compare(
@@ -359,7 +359,7 @@ impl<'root> Harness<'root> {
                     step,
                     lhs,
                     rhs,
-                    lhs_xml.as_ref().zip(rhs_xml.as_ref()),
+                    lhs_normalized.as_ref().zip(rhs_normalized.as_ref()),
                     if right.oracle {
                         &mut strict
                     } else {
@@ -475,7 +475,10 @@ fn normalize_response(
     rewrites: &Rewrites,
 ) -> Result<Option<xml::Normalized>> {
     match compare::normalize(step, response, rewrites) {
-        Err(error) if error.is::<roxmltree::Error>() || error.is::<std::str::Utf8Error>() => {
+        Err(error)
+            if matches!(step.body, Body::Xml(_))
+                && (error.is::<roxmltree::Error>() || error.is::<std::str::Utf8Error>()) =>
+        {
             report
                 .details
                 .push("response cannot be parsed as XML".to_owned());

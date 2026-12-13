@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- bs_repserver getrepositorystatus uses BSXML.pm $buildstatus without the
+     package attribute required by the published package buildstatus.rng. -->
+<grammar xmlns="http://relaxng.org/ns/structure/1.0"
+         datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+  <include href="../obs.rng"/>
+  <start>
+    <element name="status">
+      <attribute name="code">
+        <choice>
+          <ref name="repository-code"/>
+          <value>disabled</value>
+          <value>publishfailed</value>
+        </choice>
+      </attribute>
+      <optional><attribute name="dirty"><data type="boolean"/></attribute></optional>
+      <optional><element name="details"><text/></element></optional>
+      <optional><element name="buildid"><text/></element></optional>
+    </element>
+  </start>
+</grammar>

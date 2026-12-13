@@ -1,0 +1,4 @@
+<package name="linked" project="home:alice:compat-build-views">
+  <title>Missing link target</title>
+  <description>The package links to a nonexistent package.</description>
+</package>

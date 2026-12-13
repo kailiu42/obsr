@@ -336,3 +336,28 @@ step = "workers"
 selector = "//partition/daemon[@type='service']"
 reason = "OBSR does not report this daemon until P2 source services are implemented"
 ref = "OBSR-142"
+
+[[differences]]
+scenario = "p2/build-views"
+step = "repo-status"
+selector = "/status/buildid"
+reason = "OBSR does not emit the upstream repository build identifier"
+ref = "OBSR-142"
+
+[[differences]]
+scenario = "p2/build-views"
+step = "publishedpath-medium"
+kind = "status"
+left = 200
+right = 400
+reason = "OBSR-202: OBSR does not support the medium parameter on publishedpath"
+ref = "OBSR-142"
+
+[[differences]]
+scenario = "p2/build-views"
+step = "publishedpath-medium"
+kind = "media-type"
+left = "text/xml"
+right = "application/xml"
+reason = "OBSR-202: the unsupported parameter returns a Rails error instead of a successful backend response"
+ref = "OBSR-142"

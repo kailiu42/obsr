@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
@@ -211,11 +212,47 @@ async fn serve(
             "build passed\n",
         )
             .into_response(),
+        "archive" | "archive-order" | "archive-checksum" => (
+            [(header::CONTENT_TYPE, "application/x-cpio")],
+            cpio_body(&resource, endpoint.bearer),
+        )
+            .into_response(),
         "large" => {
             vec![if endpoint.bearer { b'b' } else { b'a' }; 8 * 1024 * 1024 + 1].into_response()
         }
         _ => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+fn cpio_body(resource: &str, candidate: bool) -> Vec<u8> {
+    let mut members = [
+        ("alt-b.rpm", &b"abc"[..]),
+        ("libc.rpm", &b"def"[..]),
+        (".errors", &b"missing\n"[..]),
+        ("TRAILER!!!", &b""[..]),
+    ];
+    if candidate {
+        if resource == "archive-order" {
+            members.swap(0, 1);
+        } else if resource == "archive-checksum" {
+            members[2].1 = b"invalid\n";
+        }
+    }
+    let mut archive = Vec::new();
+    let mtime = u32::from(candidate);
+    for (name, contents) in members {
+        let size = contents.len();
+        let name_size = name.len() + 1;
+        write!(
+            archive,
+            "07070100000000000081a4000000000000000000000001{mtime:08x}{size:08x}00000000000000000000000000000000{name_size:08x}00000000{name}\0",
+        )
+        .expect("writing to a Vec cannot fail");
+        archive.resize(archive.len().next_multiple_of(4), 0);
+        archive.extend_from_slice(contents);
+        archive.resize(archive.len().next_multiple_of(4), 0);
+    }
+    archive
 }
 
 async fn spawn(endpoint: &Endpoint) -> Result<String> {
@@ -508,6 +545,131 @@ fn offline_lint_requires_recordings_and_valid_coverage() -> Result<()> {
     ] {
         fs::write(&known, invalid)?;
         cli(root, &check, 2)?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cpio_record_and_replay_compare_ordered_member_contents() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let basic = spawn(&Endpoint::new(false)).await?;
+    let bearer = spawn(&Endpoint::new(true)).await?;
+    let recording = make_config(root, &basic, &bearer)?;
+    let scenario = root.join("scenarios/smoke/example.toml");
+    fs::write(
+        &scenario,
+        r#"
+id = "smoke/example"
+
+[[steps]]
+kind = "http"
+name = "archive"
+identity = "member"
+request = { method = "GET", path = "/archive" }
+expect = { status = 200 }
+body = { kind = "cpio" }
+
+[[steps]]
+kind = "http"
+name = "archive-order"
+identity = "member"
+request = { method = "GET", path = "/archive-order" }
+expect = { status = 200 }
+body = { kind = "cpio" }
+
+[[steps]]
+kind = "http"
+name = "archive-checksum"
+identity = "member"
+request = { method = "GET", path = "/archive-checksum" }
+expect = { status = 200 }
+body = { kind = "cpio" }
+"#,
+    )?;
+    fs::write(
+        root.join("known-differences.toml"),
+        r#"
+[[differences]]
+scenario = "smoke/example"
+step = "archive-checksum"
+selector = "/cpio/member[@name='.errors']/@md5"
+reason = "an attempted checksum waiver must not match"
+ref = "test-cpio"
+"#,
+    )?;
+
+    cli(
+        root,
+        &[
+            "record",
+            "--target",
+            "basic",
+            "--suite",
+            "smoke",
+            "--out",
+            "recordings",
+        ],
+        0,
+    )?;
+    assert_eq!(
+        fs::read(recording.join("001-archive.body.bin"))?,
+        cpio_body("archive", false)
+    );
+    let canonical = recording.join("001-archive.c14n.xml");
+    let check = ["check-recordings", "--recordings", "recordings"];
+    cli(root, &check, 0)?;
+    cli(
+        root,
+        &[
+            "replay",
+            "--target",
+            "bearer",
+            "--suite",
+            "smoke",
+            "--recordings",
+            "recordings",
+        ],
+        1,
+    )?;
+    let report: Value = serde_json::from_slice(&fs::read(root.join("report/report.json"))?)?;
+    let steps = report["steps"].as_array().context("report steps")?;
+    assert_eq!(steps[0]["status"], "pass", "mtime is not compared");
+    assert_eq!(steps[1]["status"], "diff");
+    assert_eq!(steps[1]["xml_differences"][0]["kind"], "order");
+    assert_eq!(steps[2]["status"], "checksum-mismatch");
+    let checksum = &steps[2]["xml_differences"][0];
+    assert_eq!(checksum["checksum"], true);
+    assert_eq!(checksum["path"], "/cpio/member[@name='.errors']/@md5");
+
+    let manifest = fs::read_to_string(&canonical)?;
+    fs::write(&canonical, manifest.replace(".errors", ".changed"))?;
+    let tampered = cli(root, &check, 1)?;
+    assert!(
+        String::from_utf8_lossy(&tampered.stdout)
+            .contains("saved canonical XML differs from re-normalized response")
+    );
+    Ok(())
+}
+
+#[test]
+fn p2_rpm_fixtures_match_p1_byte_for_byte() -> Result<()> {
+    let scenarios = Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
+    let p1 = scenarios.join("p1/data/buildinfo/fixtures");
+    let p2 = scenarios.join("p2/data/osc-build/fixtures");
+    for file in [
+        "compat-alt-b-1-1.noarch.rpm",
+        "compat-libc-1-1.noarch.rpm",
+        "compat-filesystem-1-1.noarch.rpm",
+    ] {
+        let read_fixture = |directory: &Path| {
+            let path = directory.join(file);
+            fs::read(&path).with_context(|| format!("read {}", path.display()))
+        };
+        assert!(
+            read_fixture(&p1)? == read_fixture(&p2)?,
+            "p2 fixture {file} must match the p1 original"
+        );
     }
     Ok(())
 }

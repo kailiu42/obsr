@@ -1,0 +1,4 @@
+<status code="400" origin="backend">
+  <summary>remote error: code filter not supported for unpublish (http://backend:5252/_command)</summary>
+  <details>400 remote error: code filter not supported for unpublish (http://backend:5252/_command)</details>
+</status>

@@ -75,13 +75,24 @@ name and remove it with `DELETE /source/<project>?force=1` in both `setup`
 and `teardown`, so names embedded in file contents and checksums are stable.
 Only setup DELETEs may use `expect = { allow_not_found = true }` for 2xx or 404.
 
-**Use disposable test deployments only.** `--suite smoke --suite p1` runs both
+**Use disposable test deployments only.** `--suite smoke --suite p1 --suite p2` runs all
 suites serially in one report. P1 deletes and recreates its projects, imports
 fixture RPMs into `home:alice:compat-base`, and exercises account and group
 changes on `compat-disposable` and `compat-members`. Reserve those names for
 the harness. Set `OBSR_COMPAT_OBSR_ALICE_TOKEN` and `OBSR_COMPAT_OBSR_BOB_TOKEN`
 for the matching logins, in addition to the admin token. Never use production
 credentials. The Basic rejection probe uses only the dummy oracle password.
+
+P2 reserves `home:alice:compat-{build-views,build-commands,osc-build}` and
+their `-hidden` counterparts, plus the `compat-keys*` project trees. It
+imports three RPMs, creates and deletes signing keys and temporarily changes
+the **instance-wide** `enforce_project_keys` setting. Each key scenario saves
+the original value and restores it in teardown, including after a failed step.
+Do not run other clients concurrently. If interrupted, discard the deployment.
+The oracle isolates its web process's visibility cache from background jobs,
+uses the development signer's public key for global fallback
+and runs the configuration write job synchronously for web requests so the
+source server sees each change before the next request.
 
 For asynchronous GET steps, set `until = [{ selector = "//result/@dirty",
 absent = true }, { selector = "//result/@arch", equals = "x86_64" }]`.
@@ -101,7 +112,10 @@ unless a scenario explicitly declares `unrecorded = "reason"`.
 
 - Status and `Content-Type` media type are always compared. Other response
   headers are compared only when listed in the step's `headers`.
-- `body.kind` is `xml`, `bytes`, `text`, or `ignore`. XML is canonicalized;
+- `body.kind` is `xml`, `bytes`, `text`, `cpio`, or `ignore`. For `cpio`,
+  the raw newc archive is retained and compared as an ordered manifest of
+  member names, sizes and MD5 checksums, including `.errors`. Archive metadata
+  such as mtimes does not participate. XML is canonicalized;
   for volatile values, use selectors such as `/about/commit`. Use
   `{ selector = "/about/commit", optional = true }` only when that field is
   allowed to be absent. Unordered comparisons are opt-in at the selected XML
@@ -188,6 +202,20 @@ cargo run -p obsr-compat-qa --locked -- normalize \
 `recordings/upstream` by default. See [upstream provenance](upstream/PROVENANCE.md)
 for how to refresh the vendored fixtures; the sample XML files are not live
 recordings.
+
+## P2 coverage limits
+
+The following cases are **untestable** with deterministic replay inputs:
+
+- A running job cannot be held at the same point on both targets. Replay
+  checks idle `restartbuild` and invalid `sendsysrq` requests. Use a live
+  kind build to verify discard, redispatch with a new job ID and worker delivery.
+- Empty histories exercise both `lastfailures` routes. Alternating successes
+  and failures need controlled build outcomes; use the OBSR-186 route and
+  history tests for selection and ordering.
+- These projects do not produce reproducible published binaries. Check
+  post-publication paths and build identifiers in a real kind build, and
+  run upstream `osc build` against that deployment for the full client flow.
 
 ## CI
 

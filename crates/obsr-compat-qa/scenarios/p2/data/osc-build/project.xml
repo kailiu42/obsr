@@ -1,0 +1,10 @@
+<project name="home:alice:compat-osc-build">
+  <title>Compatibility osc build downloads</title>
+  <description>Locally imported synthetic RPMs and build configuration.</description>
+  <publish>
+    <disable/>
+  </publish>
+  <repository name="standard">
+    <arch>x86_64</arch>
+  </repository>
+</project>

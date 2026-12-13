@@ -1,0 +1,109 @@
+{
+  "format": 2,
+  "scenario": "p2/project-keys",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:dfce6b13bc813300908cd800c73a57aa9d62245edaf37b6aea85a8ebf46a67e1",
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "child-maintainer-denied",
+      "method": "DELETE",
+      "path": "/source/compat-keys:child/_pubkey",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 403,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "delete_project_pubkey_no_permission"
+        ]
+      },
+      "md5": "7c4e2f464ea5db170f76ebe9d4e517e4",
+      "size": 230,
+      "retained": true
+    },
+    {
+      "name": "hidden-key-not-found",
+      "method": "DELETE",
+      "path": "/source/compat-keys:hidden/_pubkey",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "bbffe5f0261e5fd8eeab396f52ed00b2",
+      "size": 101,
+      "retained": true
+    },
+    {
+      "name": "ancestor-maintainer-deletes-child-key",
+      "method": "DELETE",
+      "path": "/source/compat-keys:child/_pubkey",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "d71e6aac46b1b77dc17ab45e467da358",
+      "size": 21,
+      "retained": true
+    },
+    {
+      "name": "child-own-key-not-found",
+      "method": "GET",
+      "path": "/source/compat-keys:child/_pubkey",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "798594d847da44067eeafb2dd319ca2f",
+      "size": 96,
+      "retained": true
+    },
+    {
+      "name": "global-key-fallback",
+      "method": "GET",
+      "path": "/source/compat-keys:child/_keyinfo",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "7c94c6d3b4d2d5cb42b31e0a6ed50a6f",
+      "size": 1997,
+      "retained": true
+    },
+    {
+      "name": "admin-deletes-hidden-key",
+      "method": "DELETE",
+      "path": "/source/compat-keys:hidden/_pubkey",
+      "identity": "admin",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "d71e6aac46b1b77dc17ab45e467da358",
+      "size": 21,
+      "retained": true
+    }
+  ]
+}

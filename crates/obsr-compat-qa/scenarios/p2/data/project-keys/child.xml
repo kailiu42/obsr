@@ -1,0 +1,5 @@
+<project name="compat-keys:child">
+  <title>Project keys child</title>
+  <description/>
+  <person userid="bob" role="maintainer"/>
+</project>

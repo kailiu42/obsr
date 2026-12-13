@@ -1,0 +1,135 @@
+{
+  "format": 2,
+  "scenario": "p2/build-commands",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:dfce6b13bc813300908cd800c73a57aa9d62245edaf37b6aea85a8ebf46a67e1",
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "unpublish-code",
+      "method": "POST",
+      "path": "/build/home:alice:compat-build-commands?cmd=unpublish&code=failed",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "839b853a5a28d3c0ad69b365c97d8861",
+      "size": 262,
+      "retained": true
+    },
+    {
+      "name": "unpublish-package",
+      "method": "POST",
+      "path": "/build/home:alice:compat-build-commands?cmd=unpublish&package=disabled",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "d71e6aac46b1b77dc17ab45e467da358",
+      "size": 21,
+      "retained": true
+    },
+    {
+      "name": "unpublish-missing-package",
+      "method": "POST",
+      "path": "/build/home:alice:compat-build-commands?cmd=unpublish&package=missing",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "fb97da36097f877ec5766a64675622f5",
+      "size": 82,
+      "retained": true
+    },
+    {
+      "name": "sendsysrq-invalid",
+      "method": "POST",
+      "path": "/build/home:alice:compat-build-commands?cmd=sendsysrq&package=disabled&sysrq=x",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "d71e6aac46b1b77dc17ab45e467da358",
+      "size": 21,
+      "retained": true
+    },
+    {
+      "name": "restartbuild-idle",
+      "method": "POST",
+      "path": "/build/home:alice:compat-build-commands?cmd=restartbuild&package=disabled",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "d71e6aac46b1b77dc17ab45e467da358",
+      "size": 21,
+      "retained": true
+    },
+    {
+      "name": "restartbuild-forbidden",
+      "method": "POST",
+      "path": "/build/home:alice:compat-build-commands?cmd=restartbuild",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 403,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "execute_cmd_no_permission"
+        ]
+      },
+      "md5": "72dc7c30443ea3638c20667aabec9993",
+      "size": 150,
+      "retained": true
+    },
+    {
+      "name": "restartbuild-hidden",
+      "method": "POST",
+      "path": "/build/home:alice:compat-build-commands-hidden?cmd=restartbuild",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "1d2f3e8aab384d114aacc1e2b7b805f9",
+      "size": 122,
+      "retained": true
+    },
+    {
+      "name": "rebuild-lastbuild-failed",
+      "method": "POST",
+      "path": "/build/home:alice:compat-build-commands?cmd=rebuild&lastbuild=1&code=failed",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "d71e6aac46b1b77dc17ab45e467da358",
+      "size": 21,
+      "retained": true
+    }
+  ]
+}

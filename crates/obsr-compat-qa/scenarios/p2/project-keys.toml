@@ -1,0 +1,183 @@
+id = "p2/project-keys"
+description = "Compare project key deletion permissions and global signing key fallback"
+tags = ["p2", "source", "stateful"]
+
+[[setup]]
+kind = "http"
+name = "capture-enforcement"
+identity = "admin"
+request = { method = "GET", path = "/configuration", headers = { Accept = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+capture = { original_enforcement = "/configuration/enforce_project_keys" }
+
+[[setup]]
+kind = "http"
+name = "disable-enforcement"
+identity = "admin"
+request = { method = "PUT", path = "/configuration", body = "<configuration><enforce_project_keys>off</enforce_project_keys></configuration>", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "reset-child"
+identity = "admin"
+request = { method = "DELETE", path = "/source/compat-keys:child?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "reset-hidden"
+identity = "admin"
+request = { method = "DELETE", path = "/source/compat-keys:hidden?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "reset-parent"
+identity = "admin"
+request = { method = "DELETE", path = "/source/compat-keys?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-parent"
+identity = "admin"
+request = { method = "PUT", path = "/source/compat-keys/_meta", body_file = "data/project-keys/parent.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-child"
+identity = "admin"
+request = { method = "PUT", path = "/source/compat-keys:child/_meta", body_file = "data/project-keys/child.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-hidden"
+identity = "admin"
+request = { method = "PUT", path = "/source/compat-keys:hidden/_meta", body_file = "data/project-keys/hidden.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-child-key"
+identity = "admin"
+request = { method = "POST", path = "/source/compat-keys:child?cmd=createkey" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-hidden-key"
+identity = "admin"
+request = { method = "POST", path = "/source/compat-keys:hidden?cmd=createkey" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+# A key on the parent would prevent the child from falling back to the global key.
+[[setup]]
+kind = "http"
+name = "parent-has-no-own-key"
+identity = "admin"
+request = { method = "GET", path = "/source/compat-keys/_pubkey" }
+expect = { status = 404 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "child-maintainer-denied"
+identity = "bob"
+request = { method = "DELETE", path = "/source/compat-keys:child/_pubkey", headers = { Accept = "application/xml" } }
+expect = { status = 403 }
+body = { kind = "xml" }
+headers = ["x-opensuse-errorcode"]
+
+[[steps]]
+kind = "http"
+name = "hidden-key-not-found"
+identity = "bob"
+request = { method = "DELETE", path = "/source/compat-keys:hidden/_pubkey", headers = { Accept = "application/xml" } }
+expect = { status = 404 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "ancestor-maintainer-deletes-child-key"
+identity = "alice"
+request = { method = "DELETE", path = "/source/compat-keys:child/_pubkey", headers = { Accept = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "child-own-key-not-found"
+identity = "bob"
+request = { method = "GET", path = "/source/compat-keys:child/_pubkey" }
+expect = { status = 404 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "global-key-fallback"
+identity = "bob"
+request = { method = "GET", path = "/source/compat-keys:child/_keyinfo", headers = { Accept = "application/xml" } }
+expect = { status = 200 }
+# The global key has no project owner; compare that absence and the stable key attributes.
+# Only the instance key differs in size: RSA 2048 on the dev oracle, 4096 on kind.
+body = { kind = "xml", mask = [
+    "/keyinfo/pubkey/@keysize",
+    "/keyinfo/pubkey/@keyid",
+    "/keyinfo/pubkey/@fingerprint",
+    { selector = "/keyinfo/pubkey/@expires", optional = true },
+    "/keyinfo/pubkey/@userid",
+    "/keyinfo/pubkey",
+] }
+
+[[steps]]
+kind = "http"
+name = "admin-deletes-hidden-key"
+identity = "admin"
+request = { method = "DELETE", path = "/source/compat-keys:hidden/_pubkey", headers = { Accept = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[teardown]]
+kind = "http"
+name = "restore-enforcement"
+identity = "admin"
+request = { method = "PUT", path = "/configuration", body = "<configuration><enforce_project_keys>{{original_enforcement}}</enforce_project_keys></configuration>", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "delete-child"
+identity = "admin"
+request = { method = "DELETE", path = "/source/compat-keys:child?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "delete-hidden"
+identity = "admin"
+request = { method = "DELETE", path = "/source/compat-keys:hidden?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "delete-parent"
+identity = "admin"
+request = { method = "DELETE", path = "/source/compat-keys?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

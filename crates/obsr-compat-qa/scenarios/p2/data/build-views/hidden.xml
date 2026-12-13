@@ -1,0 +1,10 @@
+<project name="home:alice:compat-build-views-hidden">
+  <title>Hidden compatibility build views</title>
+  <description>A project invisible to bob.</description>
+  <access>
+    <disable/>
+  </access>
+  <repository name="standard">
+    <arch>x86_64</arch>
+  </repository>
+</project>

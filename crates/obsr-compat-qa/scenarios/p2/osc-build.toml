@@ -1,0 +1,165 @@
+id = "p2/osc-build"
+description = "Compare build configuration and binary downloads used by osc build"
+tags = ["p2", "build", "stateful"]
+
+[[setup]]
+kind = "http"
+name = "reset-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-osc-build?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "reset-hidden-project"
+identity = "admin"
+request = { method = "DELETE", path = "/source/home:alice:compat-osc-build-hidden?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-osc-build/_meta", body_file = "data/osc-build/project.xml", headers = { "content-type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-hidden-project"
+identity = "admin"
+request = { method = "PUT", path = "/source/home:alice:compat-osc-build-hidden/_meta", body_file = "data/osc-build/hidden.xml", headers = { "content-type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-signing-key"
+identity = "admin"
+# %vendor uses the closest signing project. Do not inherit an instance's
+# home:alice key on one target and the global default on the other.
+request = { method = "POST", path = "/source/home:alice:compat-osc-build?cmd=createkey" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "set-config"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-osc-build/_config", body_file = "data/osc-build/prjconf", headers = { "content-type" = "text/plain" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "import-filesystem"
+identity = "admin"
+request = { method = "PUT", path = "/build/home:alice:compat-osc-build/standard/x86_64/_repository/compat-filesystem-1-1.noarch.rpm?wipe=1", body_file = "data/osc-build/fixtures/compat-filesystem-1-1.noarch.rpm", headers = { "content-type" = "application/octet-stream" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "import-libc"
+identity = "admin"
+request = { method = "PUT", path = "/build/home:alice:compat-osc-build/standard/x86_64/_repository/compat-libc-1-1.noarch.rpm", body_file = "data/osc-build/fixtures/compat-libc-1-1.noarch.rpm", headers = { "content-type" = "application/octet-stream" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "import-alt-b"
+identity = "admin"
+request = { method = "PUT", path = "/build/home:alice:compat-osc-build/standard/x86_64/_repository/compat-alt-b-1-1.noarch.rpm", body_file = "data/osc-build/fixtures/compat-alt-b-1-1.noarch.rpm", headers = { "content-type" = "application/octet-stream" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "buildconfig"
+identity = "bob"
+request = { method = "GET", path = "/build/home:alice:compat-osc-build/standard/_buildconfig" }
+expect = { status = 200 }
+body = { kind = "text" }
+
+[[steps]]
+kind = "http"
+name = "buildconfig-missing-repository"
+identity = "bob"
+# OBS renders the project config for the requested repository name even if it is absent.
+request = { method = "GET", path = "/build/home:alice:compat-osc-build/missing/_buildconfig" }
+expect = { status = 200 }
+body = { kind = "text" }
+
+[[steps]]
+kind = "http"
+name = "buildconfig-hidden-project"
+identity = "bob"
+request = { method = "GET", path = "/build/home:alice:compat-osc-build-hidden/standard/_buildconfig", headers = { Accept = "application/xml" } }
+expect = { status = 404, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "repository-binaries"
+identity = "bob"
+request = { method = "GET", path = "/build/home:alice:compat-osc-build/standard/x86_64/_repository" }
+expect = { status = 200 }
+until = [
+    { selector = "/binarylist/binary[@filename='compat-alt-b-1-1.noarch.rpm']", equals = "" },
+    { selector = "/binarylist/binary[@filename='compat-filesystem-1-1.noarch.rpm']", equals = "" },
+    { selector = "/binarylist/binary[@filename='compat-libc-1-1.noarch.rpm']", equals = "" },
+]
+body = { kind = "xml", mask = ["/binarylist/binary/@mtime"] }
+
+[[steps]]
+kind = "http"
+name = "repository-cpio"
+identity = "bob"
+# The archive contains compat-alt-b.rpm, compat-libc.rpm and .errors, in that order.
+request = { method = "GET", path = "/build/home:alice:compat-osc-build/standard/x86_64/_repository?view=cpio&binary=compat-alt-b&binary=compat-libc&binary=compat-missing" }
+expect = { status = 200 }
+body = { kind = "cpio" }
+
+[[steps]]
+kind = "http"
+name = "repository-binary-download"
+identity = "bob"
+request = { method = "GET", path = "/build/home:alice:compat-osc-build/standard/x86_64/_repository/compat-alt-b" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "repository-binary-missing"
+identity = "bob"
+request = { method = "GET", path = "/build/home:alice:compat-osc-build/standard/x86_64/_repository/compat-missing", headers = { Accept = "application/xml" } }
+expect = { status = 404, schema = "status.rng" }
+body = { kind = "xml" }
+headers = ["x-opensuse-errorcode"]
+
+[[steps]]
+kind = "http"
+name = "repository-cpio-hidden-project"
+identity = "bob"
+request = { method = "GET", path = "/build/home:alice:compat-osc-build-hidden/standard/x86_64/_repository?view=cpio&binary=compat-alt-b", headers = { Accept = "application/xml" } }
+expect = { status = 404, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[teardown]]
+kind = "http"
+name = "remove-hidden-project"
+identity = "admin"
+request = { method = "DELETE", path = "/source/home:alice:compat-osc-build-hidden?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "remove-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-osc-build?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }
