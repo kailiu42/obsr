@@ -9,9 +9,9 @@ use tokio::time::timeout;
 
 use super::Run;
 
-fn redact(text: &str, secret: &str, token: &str) -> String {
+fn redact(text: &str, values: &[&str]) -> String {
     let mut result = text.to_owned();
-    for value in [token, secret] {
+    for &value in values {
         if !value.is_empty() {
             result = result.replace(value, "[redacted]");
         }
@@ -21,19 +21,44 @@ fn redact(text: &str, secret: &str, token: &str) -> String {
 
 impl Run {
     pub(super) fn scrub(&self, text: &str) -> String {
-        redact(text, &self.secret, &self.token)
+        redact(text, &[&self.admin_token, &self.token, &self.secret])
+    }
+
+    pub(super) async fn login_admin(&mut self) -> Result<()> {
+        // Never send the login helper's output through the command log.
+        let output = timeout(
+            Duration::from_secs(90),
+            Command::new(self.root.join("e2e/env.sh"))
+                .args(["admin-login", &self.api])
+                .env_remove("OSC_ACCESS_TOKEN")
+                .env_remove("OSC_OIDC_CLIENT_SECRET")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .context("kind admin login timed out")??;
+        ensure!(
+            output.status.success(),
+            "kind admin login failed: {}",
+            output.status
+        );
+        let token = std::str::from_utf8(&output.stdout)?.trim_end();
+        ensure!(
+            !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
+            "invalid kind admin token"
+        );
+        self.admin_token = token.into();
+        Ok(())
     }
 
     pub(super) async fn exec(&self, cmd: &mut Command) -> Result<String> {
         if cmd.as_std().get_current_dir().is_none() {
             cmd.current_dir(&self.private);
         }
-        if !cmd
-            .as_std()
-            .get_envs()
-            .any(|(key, _)| key == "OSC_OIDC_CLIENT_SECRET")
-        {
-            cmd.env_remove("OSC_OIDC_CLIENT_SECRET");
+        for name in ["OSC_OIDC_CLIENT_SECRET", "OSC_ACCESS_TOKEN"] {
+            if !cmd.as_std().get_envs().any(|(key, _)| key == name) {
+                cmd.env_remove(name);
+            }
         }
         cmd.env("HOME", &self.private)
             .stdin(Stdio::null())
@@ -73,9 +98,12 @@ mod tests {
     #[test]
     fn redacts_repeated_values_and_handles_missing_token() {
         assert_eq!(
-            redact("abc XYZ abc", "abc", "XYZ"),
+            redact("abc XYZ abc", &["abc", "XYZ"]),
             "[redacted] [redacted] [redacted]"
         );
-        assert_eq!(redact("secret failed", "secret", ""), "[redacted] failed");
+        assert_eq!(
+            redact("secret failed", &["secret", ""]),
+            "[redacted] failed"
+        );
     }
 }

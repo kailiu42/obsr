@@ -1,9 +1,8 @@
 Type: spec
-Preinstall: filesystem glibc bash coreutils rpm
-Runscripts: filesystem glibc bash coreutils rpm
-Required: rpm-build bash coreutils gzip make sed grep gawk tar xz diffutils findutils patch which
+Preinstall: filesystem glibc bash bash-sh coreutils rpm diffutils fillup grep pam permissions sed tar
+Preinstall: liblua5_4-5 libbz2-1 libgcc_s1 libncurses6 libreadline8 libz-ng-compat1 libselinux1
+Preinstall: libgcrypt20 libgpg-error0 liblzma5 libcap2 libacl1 libattr1 libpopt0 libelf1 libzstd1
+Preinstall: libpcre2-8-0 libeconf0 libjitterentropy3 libaudit1 libcap-ng0 libcrypt1 libgmp10
+VMinstall: util-linux libmount1 libblkid1 libuuid1 libsmartcols1 libfdisk1 perl-base hostname
+Required: rpm-build bash coreutils gzip make sed grep gawk tar xz diffutils findutils patch which perl-base hostname
 Prefer: rpm-build
-Macros:
-%_topdir /usr/src/packages
-%_tmppath /tmp
-:Macros

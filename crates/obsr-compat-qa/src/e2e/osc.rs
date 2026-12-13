@@ -22,8 +22,10 @@ impl Run {
             "[general]\napiurl = {api}\n[{api}]\noidc_client_id = obsr-ci\n{ca}",
             api = self.api
         );
+        // Python osc requires a credential manager even for Bearer-only
+        // requests. Defer password acquisition; never store a Basic password.
         let python = format!(
-            "[general]\napiurl = {api}\nuse_keyring = 0\n[{api}]\nuser = obsr-e2e\nhttp_headers =\n    Authorization: Bearer {token}\n{ca}",
+            "[general]\napiurl = {api}\nuse_keyring = 0\n[{api}]\nuser = obsr-e2e\ncredentials_mgr_class = osc.credentials.TransientCredentialsManager\nhttp_headers =\n    Authorization: Bearer {token}\n{ca}",
             api = self.api,
             token = self.token,
         );
@@ -83,29 +85,27 @@ impl Run {
         Ok(())
     }
 
-    pub(super) async fn base_project(&self) -> Result<()> {
-        let meta = self.root.join("e2e/fixtures/meta/base.xml");
-        let conf = self.root.join("e2e/fixtures/base/prjconf");
-        let mut command = self.osc_command();
-        command
-            .args(["meta", "prj", "obsr-e2e:base", "-F"])
-            .arg(meta);
-        self.exec(&mut command).await?;
-        let mut command = self.osc_command();
-        command
-            .args(["meta", "prjconf", "obsr-e2e:base", "-F"])
-            .arg(conf);
-        self.exec(&mut command).await?;
+    async fn project_meta(&self, kind: &str, project: &str, file: &str) -> Result<()> {
+        self.exec(
+            self.osc_command()
+                .env_remove("OSC_OIDC_CLIENT_SECRET")
+                .env("OSC_ACCESS_TOKEN", &self.admin_token)
+                .args(["meta", kind, project, "-F"])
+                .arg(self.root.join("e2e/fixtures").join(file)),
+        )
+        .await?;
         Ok(())
     }
 
+    pub(super) async fn base_project(&self) -> Result<()> {
+        self.project_meta("prj", "obsr-e2e:base", "meta/base.xml")
+            .await?;
+        self.project_meta("prjconf", "obsr-e2e:base", "base/prjconf")
+            .await
+    }
+
     pub(super) async fn hello_project(&self) -> Result<()> {
-        let mut command = self.osc_command();
-        command
-            .args(["meta", "prj", PROJECT, "-F"])
-            .arg(self.root.join("e2e/fixtures/meta/hello.xml"));
-        self.exec(&mut command).await?;
-        Ok(())
+        self.project_meta("prj", PROJECT, "meta/hello.xml").await
     }
 
     pub(super) async fn hello_package(&self) -> Result<()> {

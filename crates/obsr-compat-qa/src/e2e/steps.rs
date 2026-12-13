@@ -76,12 +76,16 @@ impl Run {
             "auth.token" => Ok(()),
             "osc.whois" => self.whois().await,
             "base.project" => {
+                self.login_admin().await?;
                 self.reset_projects().await?;
                 self.base_project().await
             }
             "base.upload" => self.base_upload().await,
             "base.ready" => self.base_ready().await,
-            "hello.project" => self.hello_project().await,
+            "hello.project" => {
+                self.login_admin().await?;
+                self.hello_project().await
+            }
             "hello.package" => self.hello_package().await,
             "hello.signkey" => self.signkey().await,
             "osc.checkout-commit" => self.checkout_commit().await,

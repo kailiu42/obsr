@@ -17,6 +17,7 @@ use tokio::net::TcpListener;
 
 const SECRET: &str = "mock-client-secret";
 const TOKEN: &str = "mock-access-token";
+const ADMIN_TOKEN: &str = "mock-admin-token";
 const RPM: &str = "mock-1.0-1.x86_64.rpm";
 
 #[derive(Clone)]
@@ -48,6 +49,22 @@ async fn respond(State(server): State<Server>, request: Request) -> Response {
         )
             .into_response();
     }
+    if path.starts_with("/obsr-e2e:/hello/standard/repodata/") {
+        assert!(!request.headers().contains_key(header::AUTHORIZATION));
+        return "published metadata".into_response();
+    }
+    let admin_request = (path == "/configuration" && request.method() == axum::http::Method::PUT)
+        || (path.starts_with("/source/") && request.method() == axum::http::Method::DELETE)
+        || (path.ends_with("/base.cpio") && request.method() == axum::http::Method::PUT);
+    let expected = format!("Bearer {}", if admin_request { ADMIN_TOKEN } else { TOKEN });
+    if request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        != Some(expected.as_str())
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     if request.method() == axum::http::Method::DELETE {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -71,8 +88,8 @@ async fn respond(State(server): State<Server>, request: Request) -> Response {
     }
     let body = if path == "/source/obsr-e2e:hello/obsr-e2e-hello" {
         "<directory srcmd5=\"abcd\"/>".to_owned()
-    } else if path.ends_with("/_history") {
-        "<buildhistory><entry srcmd5=\"abcd\"/></buildhistory>".to_owned()
+    } else if path.ends_with("/_jobhistory") {
+        "<jobhistlist><jobhist package=\"obsr-e2e-hello\" srcmd5=\"abcd\" code=\"succeeded\"/></jobhistlist>".to_owned()
     } else if path.ends_with("/_result") {
         let poll = server.build_polls.fetch_add(1, Ordering::SeqCst);
         let code = match poll {
@@ -84,7 +101,7 @@ async fn respond(State(server): State<Server>, request: Request) -> Response {
             "<resultlist><result project=\"obsr-e2e:hello\" repository=\"standard\" arch=\"x86_64\" code=\"published\"><status package=\"obsr-e2e-hello\" code=\"{code}\"/></result></resultlist>"
         )
     } else if path.ends_with("/_repository") {
-        "<binarylist><binary filename=\"mock.rpm\"/></binarylist>".to_owned()
+        format!("<binarylist><binary filename=\"{RPM}\"/></binarylist>")
     } else if path == "/build/obsr-e2e:hello/standard/x86_64/obsr-e2e-hello" {
         "<binarylist><binary filename=\"obsr-e2e-hello-2.0-1.noarch.rpm\"/></binarylist>".to_owned()
     } else if path == "/configuration" {
@@ -185,6 +202,10 @@ impl Fixture {
             }
         }
         copy_tree(&source.join("e2e"), &root.join("e2e"))?;
+        executable(
+            &root.join("e2e/env.sh"),
+            "#!/bin/sh\n[ \"$#\" -eq 2 ] && [ \"$1\" = admin-login ] && [ \"$2\" = \"$MOCK_API\" ] || exit 1\nprintf '%s\\n' mock-admin-token\n",
+        )?;
         let base = root.join("e2e/fixtures/base");
         fs::write(
             base.join("rpms.lock"),
@@ -196,6 +217,22 @@ impl Fixture {
         fs::write(base.join("keys/mock.asc"), "mock signing key")?;
         fs::write(cache.join(RPM), b"abc")?;
         let script = r#"#!/bin/sh
+case "$0" in
+  */python-osc)
+    [ -z "${OSC_ACCESS_TOKEN+x}" ] && [ -z "${OSC_OIDC_CLIENT_SECRET+x}" ] || exit 1
+    ;;
+  *)
+    case " $* " in
+      *" meta prj "*" -F "*|*" meta prjconf "*" -F "*)
+        [ "${OSC_ACCESS_TOKEN:-}" = mock-admin-token ] && [ -z "${OSC_OIDC_CLIENT_SECRET+x}" ] || exit 1
+        echo "$OSC_ACCESS_TOKEN" >&2
+        ;;
+      *)
+        [ -z "${OSC_ACCESS_TOKEN+x}" ] && [ "${OSC_OIDC_CLIENT_SECRET:-}" = mock-client-secret ] || exit 1
+        ;;
+    esac
+    ;;
+esac
 case " $* " in
   *" whois "*) echo obsr-e2e; echo "${OSC_OIDC_CLIENT_SECRET:-} mock-access-token" >&2; [ "${MOCK_FAIL_WHOIS:-0}" != 1 ] ;;
   *" co "*|*" checkout "*) mkdir -p 'obsr-e2e:hello/obsr-e2e-hello' ;;
@@ -236,7 +273,7 @@ esac
             self.bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        Command::new(env!("CARGO_BIN_EXE_obsr-compat-qa"))
+        let output = Command::new(env!("CARGO_BIN_EXE_obsr-compat-qa"))
             .args(["--root"])
             .arg(&self.root)
             .arg("--report-dir")
@@ -264,10 +301,17 @@ esac
             .env("PATH", path)
             .env("MOCK_FAIL_WHOIS", if fail_whois { "1" } else { "0" })
             .env("MOCK_BAD_SIGNATURE", self.root.join("bad-signature"))
+            .env("MOCK_API", &server.origin)
             .env("OBSR_E2E_BASE_REPOSITORY", format!("{}/", server.origin))
+            .env_remove("OSC_ACCESS_TOKEN")
+            .env_remove("OSC_OIDC_CLIENT_SECRET")
             .env_remove("GITHUB_STEP_SUMMARY")
             .output()
-            .context("running e2e command")
+            .context("running e2e command")?;
+        if self.report.exists() {
+            assert_redacted(&self.report)?;
+        }
+        Ok(output)
     }
 
     fn report(&self) -> Result<Value> {
@@ -299,7 +343,7 @@ fn assert_exit(output: &Output, code: i32) {
     for stream in [&output.stdout, &output.stderr] {
         let text = String::from_utf8_lossy(stream);
         assert!(
-            !text.contains(SECRET) && !text.contains(TOKEN),
+            !text.contains(SECRET) && !text.contains(TOKEN) && !text.contains(ADMIN_TOKEN),
             "credentials leaked in CLI output"
         );
     }
@@ -314,7 +358,7 @@ fn assert_redacted(path: &Path) -> Result<()> {
             let bytes = fs::read(entry.path())?;
             let text = String::from_utf8_lossy(&bytes);
             ensure!(
-                !text.contains(SECRET) && !text.contains(TOKEN),
+                !text.contains(SECRET) && !text.contains(TOKEN) && !text.contains(ADMIN_TOKEN),
                 "credentials leaked in {}",
                 entry.path().display()
             );

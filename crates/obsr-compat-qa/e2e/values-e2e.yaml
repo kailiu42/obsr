@@ -4,8 +4,6 @@ api:
     oidc:
       client_logins:
         obsr-ci: obsr-e2e
-      global_roles:
-        admin: [obsr-bots]
 
 webui:
   enabled: false
