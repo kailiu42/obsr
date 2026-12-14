@@ -26,6 +26,7 @@
   }
 
   .top-login,
+  .site-admin .dropdown-toggle,
   .account-toggle {
     display: inline-flex;
     min-block-size: var(--target-size);
@@ -38,6 +39,22 @@
   .login-unavailable {
     font-size: 0.875rem;
     text-align: end;
+  }
+}
+
+.site-admin {
+  flex: none;
+
+  .dropdown-item {
+    display: flex;
+    align-items: center;
+    min-block-size: var(--target-size);
+  }
+}
+
+@include media-breakpoint-down(sm) {
+  .site-admin + .account-dropdown .account-login {
+    @include visually-hidden();
   }
 }
 

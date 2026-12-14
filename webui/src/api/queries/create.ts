@@ -2,6 +2,7 @@ import { queryOptions, useMutation } from "@tanstack/react-query";
 import { api, sessionOptions, type Schema, unwrap } from "../client";
 import { keys } from "../keys";
 import { invalidatePermissions } from "../problemMessage";
+import { invalidateAssignments } from "./assignments";
 
 export function architecturesOptions() {
   return queryOptions({
@@ -35,6 +36,8 @@ export function useCreateProject(namespace?: string) {
       client.setQueryData(keys.project(project), saved);
       await Promise.all([
         client.invalidateQueries({ queryKey: ["projects"] }),
+        invalidateAssignments(client, project, undefined),
+        client.invalidateQueries({ queryKey: keys.projectKey(project) }),
         client.invalidateQueries({ queryKey: keys.packages(project) }),
         client.invalidateQueries({ queryKey: keys.results(project) }),
         client.invalidateQueries({
@@ -67,6 +70,7 @@ export function useCreatePackage(project: string) {
     async onSuccess(saved, _body, _previous, { client }) {
       client.setQueryData(keys.package(project, saved.name), saved);
       await Promise.all([
+        invalidateAssignments(client, project, saved.name),
         client.invalidateQueries({ queryKey: keys.packages(project) }),
         client.invalidateQueries({ queryKey: keys.project(project) }),
         client.invalidateQueries({ queryKey: keys.results(project) }),
@@ -105,6 +109,7 @@ export function useReplaceRepositories(project: string) {
     async onSuccess(saved, _body, _previous, { client }) {
       client.setQueryData(keys.project(project), saved);
       await Promise.all([
+        invalidateAssignments(client, project, undefined),
         client.invalidateQueries({ queryKey: keys.results(project) }),
         client.invalidateQueries({
           queryKey: keys.document(project, undefined, "meta"),

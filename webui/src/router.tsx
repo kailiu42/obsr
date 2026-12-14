@@ -22,6 +22,8 @@ import {
   revisionsOptions,
 } from "./api/queries/packages";
 import { resultsOptions } from "./api/queries/results";
+import { binariesOptions } from "./api/queries/binaries";
+import { rolesOptions } from "./api/queries/assignments";
 import { logOptions } from "./api/queries/logs";
 import { documentOptions } from "./api/queries/meta";
 import { AppShell } from "./layout/AppShell";
@@ -51,6 +53,9 @@ const rootRoute = createRootRoute({
 });
 const getParentRoute = () => rootRoute;
 const editor = () => import("./editor/SourceDocumentPage");
+const roles = withTabs(
+  lazyRouteComponent(() => import("./pages/RolesPage"), "RolesPage"),
+);
 const sourceFile = withTabs(
   lazyRouteComponent(() => import("./editor/SourceFilePage"), "SourceFilePage"),
 );
@@ -73,6 +78,69 @@ function revisionSearch(s: SearchSchemaInput & { rev?: number | string }): {
 
 const routes = [
   createRoute({ getParentRoute, path: "/", component: HomePage }),
+  createRoute({
+    getParentRoute,
+    path: "/admin/configuration",
+    component: lazyRouteComponent(
+      () => import("./pages/admin/ConfigurationPage"),
+      "ConfigurationPage",
+    ),
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/admin/workers",
+    component: lazyRouteComponent(
+      () => import("./pages/admin/WorkerMonitorPage"),
+      "WorkerMonitorPage",
+    ),
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/project/key/$project",
+    component: withTabs(
+      lazyRouteComponent(
+        () => import("./pages/project/ProjectKeyPage"),
+        "ProjectKeyPage",
+      ),
+    ),
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/project/roles/$project",
+    component: roles,
+    loader: async ({ params: { project } }) => {
+      await Promise.all([
+        queryClient.ensureQueryData(projectOptions(project)),
+        queryClient.ensureQueryData(rolesOptions(project)),
+      ]);
+    },
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/package/roles/$project/$package",
+    component: roles,
+    loader: async ({ params }) => {
+      await Promise.all([
+        loadPackage(params),
+        queryClient.ensureQueryData(
+          rolesOptions(params.project, params.package),
+        ),
+      ]);
+    },
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/package/binaries/$project/$package/$repository/$arch",
+    component: withTabs(
+      lazyRouteComponent(
+        () => import("./pages/package/BinariesPage"),
+        "BinariesPage",
+      ),
+    ),
+    loader: async ({ params }) => {
+      await queryClient.ensureQueryData(binariesOptions(params));
+    },
+  }),
   createRoute({
     getParentRoute,
     path: "/project/new",

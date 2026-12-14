@@ -2,6 +2,12 @@ import { Link, useMatches, useParams } from "@tanstack/react-router";
 import { places } from "./places";
 
 const sections: Record<string, string> = {
+  "/admin/configuration": "Site Configuration",
+  "/admin/workers": "Worker Monitor",
+  "/project/key/$project": "Signing Key",
+  "/project/roles/$project": "Users & Roles",
+  "/package/roles/$project/$package": "Users & Roles",
+  "/package/binaries/$project/$package/$repository/$arch": "Binaries",
   "/project/new": "Create Project",
   "/package/new/$project": "Create Package",
   "/projects/$project/packages/$package/files/new": "Add File",

@@ -4,6 +4,7 @@ import { filesOptions, packageOptions } from "../../api/queries/packages";
 import { BuildResultsBox } from "../../build/BuildResultsBox";
 import { RebuildButton } from "../../build/RebuildButton";
 import { useSession } from "../../auth";
+import { DeleteResourceDialog } from "../../components/DeleteResourceDialog";
 import { DeleteFileButton } from "./DeleteFileButton";
 
 const from = "/package/show/$project/$package";
@@ -131,7 +132,12 @@ export function PackageOverviewPage() {
       description,
       current,
       linkinfo,
-      permissions: { source_access: sourceAccess, edit_sources, rebuild },
+      permissions: {
+        source_access: sourceAccess,
+        edit_sources,
+        rebuild,
+        delete: canDelete,
+      },
     },
   } = useSuspenseQuery(packageOptions(project, pkg));
   const { data: session } = useSession();
@@ -167,25 +173,31 @@ export function PackageOverviewPage() {
           {linkinfo.error && `: ${linkinfo.error}`}
         </p>
       )}
-      {session?.user && rev === undefined && (
-        <div className="page-actions mb-3">
-          {canEdit && (
-            <Link
-              className="btn btn-primary"
-              to="/projects/$project/packages/$package/files/new"
-              params={{ project, package: pkg }}
-            >
-              Add File
-            </Link>
-          )}
+      <div className="page-actions mb-3">
+        {canEdit && (
+          <Link
+            className="btn btn-primary"
+            to="/projects/$project/packages/$package/files/new"
+            params={{ project, package: pkg }}
+          >
+            Add File
+          </Link>
+        )}
+        {session?.user && rev === undefined && (
           <RebuildButton
             key={`${project}/${pkg}`}
             project={project}
             pkg={pkg}
             canRebuild={rebuild ?? false}
           />
-        </div>
-      )}
+        )}
+        <DeleteResourceDialog
+          key={`delete/${project}/${pkg}`}
+          project={project}
+          pkg={pkg}
+          canDelete={Boolean(session?.user) && canDelete === true}
+        />
+      </div>
       <div className="browse-overview">
         <div className="browse-results">
           <BuildResultsBox project={project} pkg={pkg} />

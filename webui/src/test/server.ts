@@ -46,6 +46,9 @@ export const server = setupServer(
   ),
   http.get("/ui-api/v1/projects", () => HttpResponse.json(projects)),
   http.get(base, () => HttpResponse.json(project)),
+  http.get(`${base}/flags`, () =>
+    HttpResponse.json({ flags: [] }, { headers: { ETag: project.meta_etag } }),
+  ),
   http.get(`${base}/packages`, () => HttpResponse.json(packages)),
   http.get(packagePath, () => HttpResponse.json(pkg)),
   http.get(`${packagePath}/files`, () => HttpResponse.json(files)),

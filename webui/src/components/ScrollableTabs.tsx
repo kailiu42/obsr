@@ -5,12 +5,15 @@ const projectTabs = [
   ["/project/show/$project", "Overview"],
   ["/project/monitor/$project", "Monitor"],
   ["/repositories/$project", "Repositories"],
+  ["/project/roles/$project", "Users & Roles"],
+  ["/project/key/$project", "Signing Key"],
   ["/projects/$project/prjconf", "Project Config"],
   ["/projects/$project/meta", "Meta"],
 ] as const;
 const packageTabs = [
   ["/package/show/$project/$package", "Overview"],
   ["/package/revisions/$project/$package", "Revisions"],
+  ["/package/roles/$project/$package", "Users & Roles"],
   ["/projects/$project/packages/$package/meta", "Meta"],
 ] as const;
 

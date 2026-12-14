@@ -2,13 +2,14 @@ import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import { createLink, Link } from "@tanstack/react-router";
 import Dropdown from "react-bootstrap/Dropdown";
 import Navbar from "react-bootstrap/Navbar";
+import type { Session } from "../api/client";
 import { icons } from "../icons";
 import { homeProjectName, places } from "./places";
 
 const DropdownLink = createLink(Dropdown.Item);
 
 interface TopNavigationProps {
-  user?: { login: string; realname: string | null } | null;
+  user?: Session["user"];
   login?: string;
   loginUnavailable: boolean;
   onLogout: () => void;
@@ -28,6 +29,19 @@ export function TopNavigation({
         <Link className="navbar-brand" to="/">
           OBSR
         </Link>
+        {user?.is_admin === true && (
+          <Dropdown className="site-admin me-auto">
+            <Dropdown.Toggle variant="outline-light">
+              Site Admin
+            </Dropdown.Toggle>
+            <Dropdown.Menu variant="dark">
+              <DropdownLink to="/admin/configuration">
+                Site Configuration
+              </DropdownLink>
+              <DropdownLink to="/admin/workers">Worker Monitor</DropdownLink>
+            </Dropdown.Menu>
+          </Dropdown>
+        )}
         {user ? (
           <Dropdown align="end" className="account-dropdown">
             <Dropdown.Toggle variant="outline-light" className="account-toggle">

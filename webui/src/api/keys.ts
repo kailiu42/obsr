@@ -1,4 +1,14 @@
 export const keys = {
+  configuration: () => ["configuration"] as const,
+  workerStatus: () => ["workerStatus"] as const,
+  projectKey: (project: string) => ["project", project, "key"] as const,
+  flags: (project: string) => ["project", project, "flags"] as const,
+  roles: (project: string, pkg?: string) =>
+    pkg
+      ? (["project", project, "package", pkg, "roles"] as const)
+      : (["project", project, "roles"] as const),
+  binaries: (project: string, pkg: string, repository: string, arch: string) =>
+    ["project", project, "package", pkg, "binaries", repository, arch] as const,
   architectures: () => ["architectures"] as const,
   fileContent: (project: string, pkg: string, name: string, rev: number) =>
     ["project", project, "package", pkg, "content", name, rev] as const,

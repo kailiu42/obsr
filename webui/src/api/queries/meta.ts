@@ -1,6 +1,7 @@
 import { queryOptions, useMutation } from "@tanstack/react-query";
 import { api, sessionOptions, type Schema, unwrap } from "../client";
 import { keys } from "../keys";
+import { invalidateAssignments } from "./assignments";
 
 type Kind = "meta" | "prjconf";
 export type SourceDocument = Schema["MetaDocument"] & { etag: string };
@@ -82,9 +83,10 @@ export function useSaveDocument(
     async onSuccess(saved, _next, _previous, { client }) {
       client.setQueryData(queryKey, saved);
       if (pkg !== undefined) {
-        await client.invalidateQueries({
-          queryKey: keys.package(project, pkg),
-        });
+        await Promise.all([
+          client.invalidateQueries({ queryKey: keys.package(project, pkg) }),
+          invalidateAssignments(client, project, pkg),
+        ]);
         return;
       }
       const refresh = client.invalidateQueries({ queryKey });
@@ -93,6 +95,7 @@ export function useSaveDocument(
       await Promise.all([
         refresh,
         client.invalidateQueries({ queryKey: keys.project(project) }),
+        invalidateAssignments(client, project, undefined),
         client.invalidateQueries({
           queryKey: keys.results(project),
           refetchType: "all",

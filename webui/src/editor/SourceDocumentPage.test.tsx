@@ -162,6 +162,8 @@ test.each([
     invalidates: [
       keys.document("Factory", undefined, "meta"),
       keys.project("Factory"),
+      keys.flags("Factory"),
+      keys.roles("Factory"),
       keys.results("Factory"),
     ],
   },
@@ -173,7 +175,10 @@ test.each([
   {
     path: "/projects/Factory/packages/hello/meta",
     content: '<package name="hello"/>',
-    invalidates: [keys.package("Factory", "hello")],
+    invalidates: [
+      keys.package("Factory", "hello"),
+      keys.roles("Factory", "hello"),
+    ],
   },
 ])(
   "saves $path with If-Match and CSRF, refreshing only affected views",
