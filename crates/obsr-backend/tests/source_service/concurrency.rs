@@ -3,6 +3,7 @@ use std::pin::pin;
 use std::time::Duration;
 
 use obsr_db::source::packages::DevelopmentPackage;
+use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use sqlx::{PgPool, PgTransaction};
 use tokio::time::{sleep, timeout};
 
@@ -60,6 +61,140 @@ async fn package_writer_cannot_reference_target_after_waiting_for_checked_delete
     assert_eq!(error.code, "unknown_package");
     assert_eq!(fixture.read_consumer().await, PackageMetaSpec::default());
     fixture.close().await;
+}
+
+#[tokio::test]
+async fn restored_path_blocks_normal_project_delete() {
+    use obsr_db::source::meta::RepositoryPathKind::Path;
+    use projects::{path, project_meta, repository};
+
+    let f = Fixture::start().await;
+    let db = f.db.db();
+    let base = project_meta(vec![repository("standard", vec![])]);
+    let consumer = project_meta(vec![repository(
+        "build",
+        vec![path(Path, "Base", "standard")],
+    )]);
+    for (name, spec) in [(&f.target, &base), (&f.consumer, &consumer)] {
+        f.service
+            .put_project_meta(name, meta_update(spec, b"<project/>", &f.user))
+            .await
+            .expect("set repository");
+    }
+    let mut tx = db.pool().begin().await.expect("begin archive");
+    let owner = PgProjects
+        .get_by_name(&mut tx, &f.consumer)
+        .await
+        .expect("find project")
+        .expect("live project");
+    PgProjects
+        .soft_delete(&mut tx, owner.id)
+        .await
+        .expect("archive consumer");
+    tx.commit().await.expect("commit archive");
+    let mut restore = db.pool().begin().await.expect("begin restore");
+    PgProjects
+        .undelete(&mut restore, owner.id)
+        .await
+        .expect("restore consumer");
+    let delete = f.service.delete_project_checked(
+        &f.target,
+        checked_options(&f.user, DeleteMode::Normal),
+        &Renderer,
+    );
+    assert_restore_blocks(db, restore, delete, "repo_dependency").await;
+    assert_eq!(
+        f.service
+            .project_meta(&f.target)
+            .await
+            .expect("live target"),
+        base
+    );
+    assert_eq!(
+        f.service
+            .project_meta(&f.consumer)
+            .await
+            .expect("live consumer"),
+        consumer
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn restored_devel_blocks_normal_package_delete() {
+    assert_restored_devel(DeleteMode::Normal).await;
+}
+
+#[tokio::test]
+async fn restored_devel_blocks_forced_project_delete() {
+    assert_restored_devel(DeleteMode::Force).await;
+}
+
+async fn assert_restored_devel(mode: DeleteMode) {
+    let f = Fixture::start().await;
+    let db = f.db.db();
+    let spec = f.devel_spec();
+    f.write_reference(&spec).await.expect("write devel");
+    let owner = f
+        .service
+        .list_packages(&f.consumer, Visibility::Live)
+        .await
+        .expect("list consumers")
+        .into_iter()
+        .find(|p| p.name == f.package)
+        .expect("live consumer");
+    f.service
+        .delete_package(&f.consumer, &f.package)
+        .await
+        .expect("archive consumer");
+    let mut restore = db.pool().begin().await.expect("begin restore");
+    PgPackages
+        .undelete(&mut restore, owner.id)
+        .await
+        .expect("restore consumer");
+    let options = checked_options(&f.user, mode);
+    let delete = match mode {
+        DeleteMode::Normal => f
+            .service
+            .delete_package_checked(&f.target, &f.package, options, &Renderer),
+        DeleteMode::Force => f
+            .service
+            .delete_project_checked(&f.target, options, &Renderer),
+    };
+    assert_restore_blocks(db, restore, delete, "delete_error").await;
+    f.service
+        .package_meta(&f.target, &f.package)
+        .await
+        .expect("target remains live");
+    assert_eq!(f.read_consumer().await, spec);
+    f.close().await;
+}
+
+async fn assert_restore_blocks(
+    db: &Db,
+    mut restore: PgTransaction<'_>,
+    mut delete: obsr_backend::source::SourceFuture<'_, ()>,
+    code: &str,
+) {
+    let before = projects::checkpoint(db).await;
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *restore)
+        .await
+        .expect("restore pid");
+    let result = timeout(DEADLINE, async {
+        tokio::select! {
+            result = &mut delete => panic!("delete bypassed pending restore: {result:?}"),
+            _ = blocked_backend(&mut restore, pid) => {}
+        }
+        restore.commit().await.expect("commit restore");
+        delete.await
+    })
+    .await
+    .expect("delete waited for restore");
+    let error = result.expect_err("restored live reference must prevent deletion");
+    assert_eq!(error.kind, SourceErrorKind::BadRequest);
+    assert_eq!(error.code, code);
+    assert_eq!(projects::checkpoint(db).await, before);
 }
 
 async fn run_in_lock_order(

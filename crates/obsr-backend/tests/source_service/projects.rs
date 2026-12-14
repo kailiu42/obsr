@@ -696,7 +696,7 @@ async fn create_package(
         .id
 }
 
-async fn checkpoint(db: &Db) -> (i64, i64) {
+pub(super) async fn checkpoint(db: &Db) -> (i64, i64) {
     sqlx::query_as(
         "SELECT (SELECT coalesce(max(id), 0) FROM events),
                 (SELECT coalesce(max(id), 0) FROM meta_revisions)",
