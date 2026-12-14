@@ -14,7 +14,8 @@ module publish_test {
   pure val publishedBoth = signedImport(1).concat(signedImport(2)).concat(flipAt(1)).append(at("Ack", 1))
   pure val withdrawalRace = publishedBoth.append(withdrawal(1)).concat(beginAt(1))
     .append(at("Stage", 1)).append(withdrawal(2)).concat(seqFor(1, ["Meta", "SignMeta", "Seal"]))
-  pure val withdrawalAck = withdrawalRace.concat(seqFor(1, ["Switch", "Flip", "Ack"]))
+  pure val withdrawalAck = publishedBoth.append(withdrawal(1)).concat(flipAt(1))
+    .append(withdrawal(2)).append(at("Ack", 1))
 
   run pS1WitnessTest = {
     val t = replay(TLC, publishedOne.concat(signedImport(2)).concat(sealAt(2)).append(at("Switch", 2)))
@@ -91,12 +92,38 @@ module publish_test {
     assert(good(t) and visible(t.last.pub) == 1 and t.last.pub.generation == 2)
   }
   run withdrawalAfterStageForcesRetryTest = {
+    val stale = replay(TLC, withdrawalRace.append(at("Switch", 1)))
     val first = replay(TLC, withdrawalAck)
     val retry = replay(TLC, withdrawalAck.concat(flipAt(2)).append(at("Ack", 2)))
-    assert(good(first) and first.last.pub.pgApplied == Set(1) and first.last.pub.pending
+    assert(good(stale) and stale.last.pub.pgApplied == Set() and stale.last.pub.pg == 1
+      and stale.last.pub.current == 1 and stale.last.pub.pending
+      and good(first) and first.last.pub.pgApplied == Set(1) and first.last.pub.pending
       and first.last.pub.snapshots.get(first.last.pub.current).withdrawals == Set(1)
       and good(retry) and retry.last.pub.pgApplied == ids and not(retry.last.pub.pending)
       and retry.last.pub.snapshots.get(retry.last.pub.current).withdrawals == ids)
+  }
+  run winnerOutputsTest = {
+    val t = replay(TLC, winningOutputs)
+    val row = t.last.sign.jobs.get(2)
+    assert(good(t) and row.staged == Map(1 -> Set(1), 2 -> Set(1)) and row.winner == 2
+      and row.linkedAttempt == 2 and row.linked == Set(1))
+  }
+  run policyOnlyChangeMustRepublishTest = {
+    val stale = replay(TLC, stalePolicy)
+    val pending = replay(TLC, policyAck)
+    val latest = replay(TLC, policyAck.concat(flipAt(2)).append(at("Ack", 2)))
+    assert(good(stale) and stale.last.pub.pg == 0 and stale.last.pub.current == 0 and stale.last.pub.pending
+      and good(pending) and pending.last.pub.pending and pending.last.pub.pgPolicy == 0
+      and pending.last.pub.pgInputs == pending.last.pub.inputs
+      and good(latest) and latest.last.pub.pgInputs == pending.last.pub.pgInputs
+      and latest.last.pub.pgPolicy == 1 and latest.last.pub.current > pending.last.pub.current
+      and not(latest.last.pub.pending))
+  }
+  run withdrawnSourceLeavesNoCompanionTest = {
+    val t = replay(TLC, orphanCompanion.concat(seqFor(2, ["Meta", "SignMeta", "Seal", "Switch", "Flip"])))
+    val dir = t.last.pub.snapshots.get(t.last.pub.current)
+    assert(good(t) and dir.committed and dir.withdrawals == Set(2)
+      and dir.packages == Set() and dir.companions == Set())
   }
   run unpublishClearsWithdrawalsAndFencesStaleSwitchTest = {
     val t = replay(TLC, withdrawalAck.concat(sealAt(1)).append(at("Unpublish", 2))
@@ -199,7 +226,7 @@ module publish_test {
   }
   run gcIgnoresInflightCounterexampleTest = {
     val t = replay(broken("gc_ignores_inflight"), earlyGc)
-    assert(t.legal and not(ps1(t.last.pub)))
+    assert(t.legal and not(ps5(t.last.pub)))
   }
   run completeBeforeWritebackCounterexampleTest = {
     val t = replay(broken("complete_before_writeback"), earlyComplete)
@@ -228,5 +255,21 @@ module publish_test {
     val mutant = replay(broken("defer_unfenced"), unfencedDefer)
     assert(good(healthy) and healthy.last.sign.jobs.get(1).task == "failed"
       and mutant.legal and not(ps8Sign(mutant.last.sign)) and not(ps3(mutant.last.sign)))
+  }
+  run uncommittedOutputsCounterexampleTest = {
+    val t = replay(broken("import_uncommitted_outputs"), winningOutputs)
+    assert(t.legal and not(ps2Sign(t.last.sign)))
+  }
+  run stalePolicyCounterexampleTest = {
+    val t = replay(broken("switch_old_policy"), stalePolicy)
+    assert(t.legal and not(ps4(t.last.pub)))
+  }
+  run ackIgnoresPolicyCounterexampleTest = {
+    val t = replay(broken("ack_ignores_policy"), policyAck)
+    assert(t.legal and not(ps7(t.last.pub)))
+  }
+  run orphanCompanionCounterexampleTest = {
+    val t = replay(broken("withdraw_keeps_companion"), orphanCompanion)
+    assert(t.legal and not(ps2Pub(t.last.pub)))
   }
 }

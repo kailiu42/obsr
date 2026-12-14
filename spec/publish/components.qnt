@@ -60,8 +60,7 @@ module publish_projection {
   action traceStep = {
     val publishers = pubEvents(x.pub)
     val events = signEvents.union(publishers.exclude(Set(env(1), env(2))))
-    // At most 97 choices in a safe state including Idle, below Quint's
-    // default retry threshold. Failed guards backtrack without taking a step.
+    // Failed guards backtrack without taking a step.
     nondet e = events.union(Set(at("Idle", 1))).oneOf()
     all {
       if (e.kind == "Idle") not(events.exists(a => enabledEvent(x, a, SIM)))

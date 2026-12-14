@@ -1,4 +1,4 @@
-//! Replay M2 signing events against PostgreSQL, the RPM executor and the importer.
+//! Replay M2 signing events against PostgreSQL, RPM and detached outputs, and the importer.
 
 #[path = "mbt_sign/fixture.rs"]
 mod fixture;
@@ -10,10 +10,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use obsr_db::lease::Claim;
-use obsr_db::sign::{PgSignTaskQueue, SignDeferral, SignTask, SignTaskError};
+use obsr_db::sign::{
+    PgSignTaskQueue, SignDeferral, SignTask, SignTaskError, SignedFormat, SignedOutputs,
+};
 use obsr_db::testing::{TransitionRecorder, expire_sign_task_lease};
 use obsr_filestore::layout::RepoLayout;
-use obsr_repostore::signing::steps::{self, Preparation, Prepared, StepError, Task};
+use obsr_repostore::signing::steps::{
+    self, Preparation, Prepared, StepError, Task, WrittenOutputs,
+};
 use obsr_storage_client::sign::SignClient;
 use obsr_storage_client::sign::openpgp::{Detached, DigestReady, SigParams, Signed};
 use obsr_storage_client::sign::proto::SignatureType;
@@ -27,7 +31,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::time::timeout;
 use tonic::Code;
 
-use fixture::{Fixture, Job, PROJECT};
+use fixture::{Fixture, Job, PROJECT, SIDECAR};
 
 const LEASE_TICKS: u8 = 2;
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -70,6 +74,60 @@ fn sign_traces() -> Result<()> {
         "expected {max_samples} traces, replayed {}",
         replayed.get()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn detached_attempt_race() -> Result<()> {
+    let mut trace = Trace::new().await?;
+    for (kind, i) in [
+        ("Claim", 1),
+        ("Tick", 1),
+        ("Tick", 1),
+        ("Reap", 1),
+        ("Claim", 2),
+        ("WriteBack", 1),
+        ("Complete", 1),
+    ] {
+        trace
+            .step(&Event {
+                kind: kind.into(),
+                i,
+                j: 2,
+            })
+            .await?;
+    }
+    let projection = trace.project().await?;
+    let job = projection.jobs.get(&2).context("companion job")?;
+    ensure!(
+        job.staged == BTreeMap::from([(1, BTreeSet::from([1]))])
+            && job.winner == 0
+            && job.status == "signing",
+        "stale CAS committed: {job:?}"
+    );
+    ensure!(
+        !steps::import_one(trace.fixture.store()).await?,
+        "import used uncommitted outputs"
+    );
+    for (kind, i) in [("WriteBack", 2), ("Complete", 2), ("Import", 1)] {
+        trace
+            .step(&Event {
+                kind: kind.into(),
+                i,
+                j: 2,
+            })
+            .await?;
+    }
+    let projection = trace.project().await?;
+    let job = projection.jobs.get(&2).context("companion job")?;
+    ensure!(
+        job.winner == 2
+            && job.linked_attempt == 2
+            && job.archive == "success"
+            && job.linked == BTreeSet::from([1]),
+        "not the verified winner: {job:?}"
+    );
+    trace.fixture.close().await;
     Ok(())
 }
 
@@ -163,11 +221,15 @@ struct JobView {
     deferrals: i32,
     live: bool,
     signed: BTreeSet<usize>,
+    staged: BTreeMap<i32, BTreeSet<usize>>,
+    winner: i32,
     archive: String,
     linked: BTreeSet<usize>,
+    linked_attempt: i32,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SignJob {
     status: String,
     task: String,
@@ -175,8 +237,11 @@ struct SignJob {
     deferrals: i32,
     lease: u8,
     signed: BTreeSet<usize>,
+    staged: BTreeMap<i32, BTreeSet<usize>>,
+    winner: i32,
     archive: String,
     linked: BTreeSet<usize>,
+    linked_attempt: i32,
 }
 
 impl From<SignJob> for JobView {
@@ -185,6 +250,7 @@ impl From<SignJob> for JobView {
         // cancelled jobs. Only the linked inodes remain observable afterwards.
         if matches!(row.status.as_str(), "done" | "cancelled") {
             row.signed.clear();
+            row.staged.clear();
         }
         Self {
             status: row.status,
@@ -193,8 +259,11 @@ impl From<SignJob> for JobView {
             deferrals: row.deferrals,
             live: row.lease != 0,
             signed: row.signed,
+            staged: row.staged,
+            winner: row.winner,
             archive: row.archive,
             linked: row.linked,
+            linked_attempt: row.linked_attempt,
         }
     }
 }
@@ -240,11 +309,12 @@ impl Executor {
 struct Work {
     j: usize,
     claim: Claim<SignTask>,
-    task: Task,
+    task: Option<Task>,
     file: usize,
     prepared: Option<Prepared>,
     digest: Option<Detached<DigestReady>>,
     signed: Option<Detached<Signed>>,
+    outputs: Option<WrittenOutputs>,
 }
 
 impl Work {
@@ -263,7 +333,7 @@ impl Work {
     }
 
     fn advance(&mut self, job: &Job) {
-        self.file = if self.file == job.rpms.len() {
+        self.file = if self.file == job.files.len() {
             0
         } else {
             self.file + 1
@@ -271,8 +341,9 @@ impl Work {
     }
 
     async fn prepare(&mut self, job: &Job) -> Result<()> {
-        let (name, _) = job.rpms[self.file - 1];
-        match steps::prepare(&self.task, name).await? {
+        let (name, _) = job.files[self.file - 1];
+        let task = self.task.as_ref().context("not an RPM task")?;
+        match steps::prepare(task, name).await? {
             Preparation::Prepared(file) => self.prepared = Some(file),
             Preparation::AlreadySigned => self.advance(job),
             _ => bail!("skipped unsigned RPM {name}"),
@@ -282,25 +353,23 @@ impl Work {
 
     async fn params(&mut self, client: &SignClient) -> Result<()> {
         let file = self.prepared.as_ref().context("no prepared file")?;
-        self.digest = Some(
-            file.params(&self.task, client)
-                .await?
-                .digest(file.header())?,
-        );
+        let task = self.task.as_ref().context("not an RPM task")?;
+        self.digest = Some(file.params(task, client).await?.digest(file.header())?);
         Ok(())
     }
 
-    async fn write_back(&mut self, job: &Job, fixture: &Fixture) -> Result<()> {
+    async fn write_rpm(&mut self, job: &Job, fixture: &Fixture) -> Result<()> {
         let prepared = self.prepared.take().context("no prepared file")?;
         let signed = self.signed.take().context("no signature")?;
         let path = RepoLayout::job_file(
             job.attempt.id,
             job.attempt.attempt,
-            job.rpms[self.file - 1].0,
+            job.files[self.file - 1].0,
         )?;
         let path = fixture.dir.path().join(path.as_str());
         let present = path.try_exists()?;
-        let result = steps::write_back(&self.task, prepared, signed).await;
+        let task = self.task.as_ref().context("not an RPM task")?;
+        let result = steps::write_back(task, prepared, signed).await;
         if !present {
             // A failure archive can retire the job before a late writer runs.
             ensure!(matches!(result, Err(StepError::Permanent(_))));
@@ -310,7 +379,7 @@ impl Work {
             // independently verifies the signature on the winning inode.
             ensure!(
                 matches!(error, StepError::Retry(_))
-                    && fs::read(&path)? != job.rpms[self.file - 1].1,
+                    && fs::read(&path)? != job.files[self.file - 1].1,
                 "writeback failed: {error}"
             );
         }
@@ -340,6 +409,7 @@ impl Trace {
             .client()
             .prepare(PROJECT, SignatureType::Binary, None)
             .await?;
+        fixture.install_key(&signers[0], key.fingerprint()).await?;
         Ok(Self {
             fixture,
             queue,
@@ -421,9 +491,23 @@ impl Trace {
                 }
             }
             "WriteBack" => {
+                let client = self.online.first().map(|&i| self.signers[i - 1].client());
                 let work = self.executors[index].work()?;
-                work.write_back(&self.fixture.jobs[work.j - 1], &self.fixture)
-                    .await?;
+                let job = &self.fixture.jobs[work.j - 1];
+                if job.has_companion() {
+                    work.outputs = Some(
+                        steps::write_arch_outputs(
+                            self.fixture.store(),
+                            &work.claim,
+                            &client.context("no online signer for detached writeback")?,
+                        )
+                        .await?
+                        .context("detached writeback lost its build")?,
+                    );
+                    work.advance(job);
+                } else {
+                    work.write_rpm(job, &self.fixture).await?;
+                }
             }
             "Complete" | "CompleteFail" | "Defer" => {
                 let work = self.executors[index].work()?;
@@ -440,8 +524,13 @@ impl Trace {
                     .map(|_| ())
                 } else {
                     let completed = if event.kind == "Complete" {
-                        ensure!(work.file == 0, "completion before all RPMs");
-                        steps::complete(&self.queue, &work.claim, work.task.fingerprint()).await
+                        ensure!(work.file == 0, "completion before writeback");
+                        if let Some(outputs) = &work.outputs {
+                            steps::complete_with_outputs(&self.queue, &work.claim, outputs).await
+                        } else {
+                            let task = work.task.as_ref().context("missing detached outputs")?;
+                            steps::complete(&self.queue, &work.claim, task.fingerprint()).await
+                        }
                     } else {
                         steps::fail(&self.queue, &work.claim, "permanent signing failure").await
                     };
@@ -507,15 +596,20 @@ impl Trace {
             .context("no due signing task")?;
         lock.rollback().await?;
         ensure!(claim.id == job.task, "claimed another task");
-        let task = steps::load(self.fixture.store(), &claim, &self.client()?)
-            .await?
-            .context("missing signing inputs")?;
-        ensure!(
-            task.files()
-                .filter(|name| name.ends_with(".rpm"))
-                .eq(job.rpms.iter().map(|(name, _)| *name)),
-            "unexpected RPM manifest"
-        );
+        let task = if job.has_companion() {
+            None
+        } else {
+            let task = steps::load(self.fixture.store(), &claim, &self.client()?)
+                .await?
+                .context("missing signing inputs")?;
+            ensure!(
+                task.files()
+                    .filter(|name| name.ends_with(".rpm"))
+                    .eq(job.files.iter().map(|(name, _)| *name)),
+                "unexpected RPM manifest"
+            );
+            Some(task)
+        };
         self.fixture.jobs[j - 1].ticks = LEASE_TICKS;
         self.executors[i - 1] = Executor::Active(Box::new(Work {
             j,
@@ -525,6 +619,7 @@ impl Trace {
             prepared: None,
             digest: None,
             signed: None,
+            outputs: None,
         }));
         Ok(())
     }
@@ -551,16 +646,17 @@ impl Trace {
     }
 
     async fn job_view(&self, job: &Job) -> Result<JobView> {
-        let (status, task, attempt, deferrals, live, fingerprint): (
+        let (status, task, attempt, deferrals, live, fingerprint, outputs): (
             String,
             String,
             i32,
             i32,
             bool,
             Option<String>,
+            Option<sqlx::types::Json<SignedOutputs>>,
         ) = sqlx::query_as(
             "SELECT j.state, t.state, t.attempt, t.deferrals,
-                        coalesce(t.lease_expires_at > now(), false), t.key_fingerprint
+                        coalesce(t.lease_expires_at > now(), false), t.key_fingerprint, t.signed_outputs
                  FROM build_jobs j JOIN sign_tasks t ON t.job_id = j.id
                  WHERE t.id = $1 AND j.id = $2 AND j.attempt = t.job_attempt",
         )
@@ -572,6 +668,24 @@ impl Trace {
             fingerprint.as_deref() == (task == "succeeded").then(|| self.key.fingerprint()),
             "incorrect task signature identity"
         );
+        let winner = match outputs {
+            Some(sqlx::types::Json(outputs)) => {
+                ensure!(
+                    job.has_companion()
+                        && task == "succeeded"
+                        && outputs.version == 1
+                        && outputs.format == SignedFormat::Arch
+                        && outputs.sign_attempt == attempt,
+                    "wrong committed output set: {outputs:?}"
+                );
+                let [output] = outputs.files.as_slice() else {
+                    bail!("expected exactly one committed sidecar: {outputs:?}");
+                };
+                ensure!(output.source_name == job.files[0].0 && output.name == SIDECAR);
+                outputs.sign_attempt
+            }
+            None => 0,
+        };
         let root = self.fixture.dir.path();
         let target = &self.fixture.target;
         let id = target.repository_id;
@@ -588,17 +702,19 @@ impl Trace {
             (false, false) => "none",
         };
         let mut signed = BTreeSet::new();
+        let mut staged = BTreeMap::new();
         let mut linked = BTreeSet::new();
         let sealed = RepoLayout::job_files(job.attempt.id, job.attempt.attempt)?;
         let sealed = root.join(sealed.as_str());
         let package = root.join(RepoLayout::package(id, arch, &job.package)?.as_str());
-        for (index, &(name, original)) in job.rpms.iter().enumerate() {
+        for (index, &(name, original)) in job.files.iter().enumerate() {
             let source = sealed.join(name);
             if status == "done" {
                 ensure!(!source.try_exists()?, "import left a sealed file");
             } else if status != "cancelled" || source.try_exists()? {
                 let bytes = fs::read(source)?;
                 if bytes != original {
+                    ensure!(!job.has_companion(), "rewrote the sealed package");
                     self.verify(&bytes, original)?;
                     if status != "cancelled" {
                         signed.insert(index + 1);
@@ -607,8 +723,26 @@ impl Trace {
             }
             let path = package.join(name);
             if path.try_exists()? {
-                self.verify(&fs::read(path)?, original)?;
+                let bytes = fs::read(path)?;
+                if job.has_companion() {
+                    ensure!(bytes == original, "import rewrote the package");
+                    let signature = fs::read(package.join(SIDECAR))?;
+                    self.verify_detached(&signature, original)?;
+                } else {
+                    self.verify(&bytes, original)?;
+                }
                 linked.insert(index + 1);
+            }
+        }
+        if job.has_companion() && !matches!(status.as_str(), "done" | "cancelled") {
+            for (n, written) in job.attempts(root)? {
+                let mut files = BTreeSet::new();
+                if written {
+                    let bytes = fs::read(job.sidecar(root, n)?)?;
+                    self.verify_detached(&bytes, job.files[0].1)?;
+                    files.insert(1);
+                }
+                staged.insert(n, files);
             }
         }
         Ok(JobView {
@@ -618,9 +752,18 @@ impl Trace {
             deferrals,
             live,
             signed,
+            staged,
+            winner,
             archive: archive.into(),
             linked,
+            linked_attempt: job.linked_attempt,
         })
+    }
+
+    fn verify_detached(&self, signature: &[u8], original: &[u8]) -> Result<()> {
+        DetachedSignature::from_bytes(signature)?
+            .verify(&self.key.public_key().primary_key, original)?;
+        Ok(())
     }
 
     fn verify(&self, bytes: &[u8], original: &[u8]) -> Result<()> {

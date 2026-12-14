@@ -2,6 +2,7 @@
 
 mod download;
 mod lock;
+mod path;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -32,6 +33,7 @@ use crate::{
 
 pub use download::{PublishedEntry, PublishedListEntry};
 pub use lock::{PrpLock, SnapshotEntry};
+pub use path::{PublishedFormat, PublishedKind, PublishedPath};
 pub use snapshot::{BuildReader, SealedSnapshot, StagedSnapshot};
 
 const CURRENT: &str = "current";

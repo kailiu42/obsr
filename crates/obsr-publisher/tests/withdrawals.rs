@@ -126,11 +126,12 @@ async fn maintenance_can_settle_a_withdrawal_with_no_arch_input() -> Result<()> 
 }
 
 #[tokio::test]
-async fn a_withdrawal_after_capture_survives_switch_and_prevents_ack() -> Result<()> {
+async fn a_withdrawal_after_capture_prevents_switch_and_is_retried() -> Result<()> {
     let f = Fixture::start().await?;
     f.import(X86, 1).await?;
     f.import(ARM, 2).await?;
     f.publisher.publish(f.id, None).await?;
+    let previous = f.current()?;
     let fence = Some(f.status().await?.generation);
     withdraw(&f, ARM, None).await?;
 
@@ -140,7 +141,7 @@ async fn a_withdrawal_after_capture_survives_switch_and_prevents_ack() -> Result
         .context("uncovered withdrawal")?;
     let staged = testing::stage(&f.area, f.db(), f.id, generation).await?;
     withdraw(&f, X86, Some(&[PACKAGE.parse()?])).await?;
-    let _current = staged
+    let error = staged
         .meta(&f.tool)
         .await?
         .sign(&f.signer.client())
@@ -148,13 +149,17 @@ async fn a_withdrawal_after_capture_survives_switch_and_prevents_ack() -> Result
         .seal()
         .await?
         .switch(f.db())
-        .await?;
+        .await
+        .expect_err("the new withdrawal applies to the sealed snapshot");
+    assert!(
+        error.downcast_ref::<testing::RoundInvalidated>().is_some(),
+        "{error:#}"
+    );
     testing::recover(&f.publisher, f.id).await?;
     drop(session);
 
-    let tree = f.current()?.join("tree/noarch");
-    assert_eq!(fs::read(tree.join(FIRST))?, RPM1);
-    assert!(!tree.join(SECOND).try_exists()?);
+    assert_eq!(f.current()?, previous);
+    assert!(withdrawals(&f).await?.iter().all(|row| !row.applied));
     assert!(!testing::covered(&f.publisher, f.id, fence).await?);
 
     f.publisher.publish(f.id, fence).await?;

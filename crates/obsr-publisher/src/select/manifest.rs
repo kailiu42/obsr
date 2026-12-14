@@ -1,0 +1,370 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, Read};
+
+use anyhow::{Context, Result, ensure};
+use obsr_db::build::binaries::BinaryFile;
+use obsr_db::publish::PublishInputs;
+use obsr_filestore::{PublishedFormat, PublishedKind, PublishedPath};
+use obsr_model::types::{Arch, Attempt, FileName, JobId, MultibuildName, Sha256};
+use obsr_storage_client::sign::openpgp::verify_binary_detached;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256 as Hasher};
+
+use crate::policy::RepoFormat;
+
+const VERSION: u32 = 1;
+
+pub(super) fn published_format(format: RepoFormat) -> PublishedFormat {
+    match format {
+        RepoFormat::RpmMd => PublishedFormat::RpmMd,
+        RepoFormat::Debian => PublishedFormat::Debian,
+        RepoFormat::Arch => PublishedFormat::Arch,
+        RepoFormat::Apk => PublishedFormat::Apk,
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Manifest {
+    version: u32,
+    pub(super) format: RepoFormat,
+    policy_digest: Option<Sha256>,
+    pub(super) inputs: PublishInputs,
+    pub(super) groups: Vec<Group>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ManifestOnDisk {
+    Grouped(Manifest),
+    Legacy(LegacyManifest),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyManifest {
+    inputs: PublishInputs,
+    files: Vec<LegacyArtifact>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyArtifact {
+    arch: Arch,
+    package: MultibuildName,
+    filename: FileName,
+    binary_id: i64,
+    sha256: Sha256,
+    size: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Group {
+    pub(super) arch: Arch,
+    pub(super) package: MultibuildName,
+    pub(super) job: Option<(JobId, Attempt)>,
+    pub(super) primary: Artifact,
+    pub(super) signature: Option<Artifact>,
+    // A sealed file must always be carried from the old tree, even if its job
+    // still has a current build directory.
+    #[serde(skip)]
+    pub(super) from_build: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Artifact {
+    pub(super) filename: FileName,
+    binary_id: i64,
+    sha256: Sha256,
+    pub(super) size: u64,
+    pub(super) target: String,
+}
+
+impl Manifest {
+    pub(super) fn new(format: RepoFormat, policy_digest: Option<Sha256>) -> Self {
+        Self {
+            version: VERSION,
+            format,
+            policy_digest,
+            inputs: PublishInputs::new(),
+            groups: Vec::new(),
+        }
+    }
+
+    pub(super) fn read(
+        bytes: &[u8],
+        inputs: &PublishInputs,
+        policy_digest: Option<&Sha256>,
+    ) -> Result<Self> {
+        let manifest = match serde_json::from_slice(bytes)? {
+            ManifestOnDisk::Grouped(manifest) => manifest,
+            ManifestOnDisk::Legacy(old) => {
+                let mut manifest = Self::new(RepoFormat::RpmMd, None);
+                manifest.inputs = old.inputs;
+                for file in old.files {
+                    let path = PublishedPath::artifact(
+                        PublishedFormat::RpmMd,
+                        file.filename.as_str(),
+                        &file.arch,
+                    )?;
+                    manifest.groups.push(Group {
+                        arch: file.arch,
+                        package: file.package,
+                        job: None,
+                        primary: Artifact {
+                            filename: file.filename,
+                            binary_id: file.binary_id,
+                            sha256: file.sha256,
+                            size: file.size,
+                            target: path.as_str().to_owned(),
+                        },
+                        signature: None,
+                        from_build: false,
+                    });
+                }
+                manifest
+            }
+        };
+        ensure!(
+            manifest.version == VERSION,
+            "unknown snapshot manifest version"
+        );
+        ensure!(
+            &manifest.inputs == inputs && manifest.policy_digest.as_ref() == policy_digest,
+            "snapshot manifest disagrees with PostgreSQL"
+        );
+        ensure!(
+            manifest.policy_digest.is_some() || manifest.format == RepoFormat::RpmMd,
+            "unversioned policy cannot describe a non-RPM snapshot"
+        );
+        let mut origins = HashSet::with_capacity(manifest.groups.len());
+        let format = published_format(manifest.format);
+        for group in &manifest.groups {
+            ensure!(
+                manifest.inputs.contains_key(&group.arch)
+                    && origins.insert((&group.arch, &group.package, &group.primary.filename)),
+                "invalid snapshot provenance for {}/{}",
+                group.arch,
+                group.package
+            );
+            ensure!(
+                group
+                    .job
+                    .map_or(manifest.format == RepoFormat::RpmMd, |(job, attempt)| {
+                        job.get() > 0 && attempt.get() > 0
+                    }),
+                "invalid snapshot job for {}",
+                group.primary.filename
+            );
+            group.validate(format)?;
+        }
+        destinations(&manifest.groups)?;
+        Ok(manifest)
+    }
+
+    pub(super) fn sort_groups(&mut self) {
+        self.groups.sort_unstable_by(|a, b| {
+            b.arch
+                .cmp(&a.arch)
+                .then_with(|| a.package.cmp(&b.package))
+                .then_with(|| a.primary.filename.cmp(&b.primary.filename))
+        });
+    }
+}
+
+impl Group {
+    pub(super) fn files(&self) -> impl Iterator<Item = &Artifact> {
+        std::iter::once(&self.primary).chain(self.signature.as_ref())
+    }
+
+    pub(super) fn source_sensitive(&self, format: PublishedFormat) -> bool {
+        kind(format, &self.primary.filename) == Some(PublishedKind::SourceOrDebug)
+    }
+
+    pub(super) fn validate(&self, format: PublishedFormat) -> Result<()> {
+        ensure!(
+            matches!(
+                kind(format, &self.primary.filename),
+                Some(PublishedKind::Package | PublishedKind::SourceOrDebug)
+            ),
+            "invalid group primary {}",
+            self.primary.filename
+        );
+        match (format, &self.signature) {
+            (PublishedFormat::Arch, Some(sidecar))
+                if sidecar.filename.as_str().strip_suffix(".sig")
+                    == Some(self.primary.filename.as_str()) => {}
+            (PublishedFormat::Arch, _) => {
+                anyhow::bail!("missing matching signature for {}", self.primary.filename)
+            }
+            (_, Some(sidecar)) => anyhow::bail!("unexpected signature {}", sidecar.filename),
+            (_, None) => {}
+        }
+        for file in self.files() {
+            ensure!(
+                file.binary_id > 0,
+                "invalid binary identity for {}",
+                file.filename
+            );
+            file.path(format, &self.arch)?;
+        }
+        Ok(())
+    }
+}
+
+// A Debian source archive is not independently publishable: it needs a
+// validated complete .dsc reference set, which belongs to the APT generator.
+pub(super) fn kind(format: PublishedFormat, name: &FileName) -> Option<PublishedKind> {
+    let name = name.as_str();
+    let kind = PublishedPath::classify(format, name)?;
+    if format == PublishedFormat::Debian
+        && kind == PublishedKind::SourceOrDebug
+        && !name.ends_with(".deb")
+        && !name.ends_with(".ddeb")
+    {
+        return None;
+    }
+    Some(kind)
+}
+
+impl Artifact {
+    pub(super) fn from_result(
+        format: PublishedFormat,
+        arch: &Arch,
+        binary_id: i64,
+        file: BinaryFile,
+    ) -> Result<Self> {
+        let path = PublishedPath::artifact(format, file.filename.as_str(), arch)?;
+        Ok(Self {
+            filename: file.filename,
+            binary_id,
+            sha256: file.sha256,
+            size: file.size,
+            target: path.as_str().to_owned(),
+        })
+    }
+
+    pub(super) fn path(&self, format: PublishedFormat, arch: &Arch) -> Result<PublishedPath> {
+        let path = PublishedPath::artifact(format, self.filename.as_str(), arch)?;
+        ensure!(
+            path.as_str() == self.target,
+            "invalid snapshot destination {} for {}",
+            self.target,
+            self.filename
+        );
+        Ok(path)
+    }
+
+    pub(super) fn verify(&self, file: File, buffer: &mut [u8]) -> Result<()> {
+        let mut reader = HashReader::new(file);
+        while reader
+            .read(buffer)
+            .with_context(|| format!("reading {}", self.target))?
+            != 0
+        {}
+        self.check(reader)
+    }
+
+    pub(super) fn verify_signed(
+        &self,
+        package: File,
+        sidecar: &Self,
+        signature: File,
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<()> {
+        // Verify the actual linked inodes, including carried files. A key
+        // rotation can invalidate a pair even when both digests still match.
+        ensure!(
+            (1..=16 * 1024).contains(&sidecar.size),
+            "invalid signature size"
+        );
+        let mut packet = vec![0; sidecar.size as usize];
+        let mut signature = HashReader::new(signature);
+        signature.read_exact(&mut packet)?;
+        ensure!(
+            signature.read(&mut [0])? == 0,
+            "signature grew during publication"
+        );
+        sidecar.check(signature)?;
+        let mut package = HashReader::new(package);
+        verify_binary_detached(&mut package, &packet, key, fingerprint)
+            .with_context(|| format!("invalid package signature for {}", self.target))?;
+        self.check(package)
+    }
+
+    fn check(&self, reader: HashReader) -> Result<()> {
+        let sum = reader.hash.finalize();
+        let hex = self.sha256.as_str().as_bytes();
+        ensure!(
+            reader.size == self.size
+                && sum
+                    .iter()
+                    .zip(hex.as_chunks::<2>().0)
+                    .all(|(&byte, &expected)| {
+                        let digits = b"0123456789abcdef";
+                        expected == [digits[(byte >> 4) as usize], digits[(byte & 15) as usize]]
+                    }),
+            "content mismatch for {}",
+            self.target
+        );
+        Ok(())
+    }
+}
+
+struct HashReader {
+    file: File,
+    hash: Hasher,
+    size: u64,
+}
+
+impl HashReader {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            hash: Hasher::new(),
+            size: 0,
+        }
+    }
+}
+
+impl Read for HashReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.hash.update(&buf[..n]);
+        self.size += n as u64;
+        Ok(n)
+    }
+}
+
+// A target is linked once, but distinct groups remain in the manifest so a
+// later withdrawal cannot discard an independently permitted origin.
+pub(super) fn destinations(groups: &[Group]) -> Result<HashMap<&str, &Artifact>> {
+    let mut files: HashMap<&str, &Artifact> = HashMap::new();
+    for file in groups.iter().flat_map(Group::files) {
+        let previous = files.entry(&file.target).or_insert(file);
+        ensure!(
+            (previous.size, &previous.sha256) == (file.size, &file.sha256),
+            "conflicting repository destination {}",
+            file.target
+        );
+    }
+    Ok(files)
+}
+
+// createrepo_c reuses matching paths, lengths and whole-second mtimes. A
+// same-size replacement at the same path may differ in its digest.
+pub(super) fn reusable(old: &[Group], new: &[Group]) -> bool {
+    let old: HashMap<_, _> = old
+        .iter()
+        .flat_map(Group::files)
+        .map(|file| (file.target.as_str(), file))
+        .collect();
+    new.iter().flat_map(Group::files).all(|file| {
+        old.get(file.target.as_str())
+            .is_none_or(|old| old.size != file.size || old.sha256 == file.sha256)
+    })
+}

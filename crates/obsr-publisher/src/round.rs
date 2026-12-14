@@ -2,20 +2,27 @@
 
 use std::fmt;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use obsr_db::advisory;
 use obsr_db::pool::Db;
 use obsr_db::publish::{
-    AppliedWithdrawal, PgPublishWithdrawals, PgPublishedRepos, PublishInputs,
-    PublishWithdrawalRepository, PublishedRepoRepository,
+    AppliedWithdrawal, PgPublishWithdrawals, PgPublishedRepos, PublishError, PublishInputs,
+    PublishState, PublishWithdrawalRepository, PublishedRepoRepository, SnapshotPublication,
 };
+use obsr_db::sign::{PgSigningKeys, SigningKeyRepository};
+use obsr_db::source::projects::{PgProjects, ProjectError, ProjectRepository};
 use obsr_filestore::{PublishArea, SnapshotName, StagedSnapshot};
 use obsr_model::types::ProjectName;
 use obsr_storage_client::sign::SignClient;
+use sqlx::PgTransaction;
 use tokio::task;
 
-use crate::metadata::{CreateRepo, Metadata};
-use crate::{select, sign};
+use crate::metadata::Metadata;
+use crate::policy::{PolicyKey, PublicationPolicy};
+use crate::select::{self, SelectionFence};
+use crate::sign;
 
 pub(crate) use select::needed;
 
@@ -23,6 +30,8 @@ struct Round {
     repository_id: i64,
     name: SnapshotName,
     inputs: PublishInputs,
+    policy: PublicationPolicy,
+    fence: SelectionFence,
     applied: Vec<AppliedWithdrawal>,
     served_empty: bool,
 }
@@ -70,13 +79,33 @@ pub struct MetaReady {
 }
 
 /// A verified signature and its public key have been written.
-pub struct Signed(StagedSnapshot);
+pub struct Signed {
+    directory: StagedSnapshot,
+    signing_key: SigningKey,
+}
 
 /// Directory contents and the final name are durable.
-pub struct Sealed;
+pub struct Sealed(SigningKey);
 
 /// PostgreSQL has committed the snapshot. Flip is a separate recovery step.
 pub struct Current;
+
+/// The sealed snapshot is no longer eligible to become current.
+#[derive(Debug)]
+pub struct RoundInvalidated(pub(crate) &'static str);
+
+impl fmt::Display for RoundInvalidated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for RoundInvalidated {}
+
+struct SigningKey {
+    project: ProjectName,
+    identity: sign::Identity,
+}
 
 pub(crate) async fn build(
     area: &PublishArea,
@@ -118,6 +147,8 @@ pub async fn stage(
         let select::LinkedSelection {
             inputs,
             metadata,
+            policy,
+            fence,
             applied,
             served_empty,
         } = selection.link(&area, id, &directory)?;
@@ -126,6 +157,8 @@ pub async fn stage(
                 repository_id: id,
                 name,
                 inputs,
+                policy,
+                fence,
                 applied,
                 served_empty,
             },
@@ -139,7 +172,7 @@ pub async fn stage(
 }
 
 impl Snapshot<Staged> {
-    /// Generates rpm-md and the optional repository configuration.
+    /// Generates the metadata for the repository's captured publication policy.
     ///
     /// # Errors
     ///
@@ -150,7 +183,11 @@ impl Snapshot<Staged> {
             metadata,
         } = self.state;
         let project = metadata
-            .write(&directory.tree_path(), CreateRepo(createrepo))
+            .write(
+                &directory.tree_path(),
+                self.round.policy.format(),
+                createrepo,
+            )
             .await?;
         Ok(Snapshot {
             round: self.round,
@@ -167,12 +204,25 @@ impl Snapshot<MetaReady> {
     /// Fails closed on missing keys, RPC errors and storage failures.
     pub async fn sign(self, signer: &SignClient) -> Result<Snapshot<Signed>> {
         let MetaReady { directory, project } = self.state;
-        sign::repomd(signer, &project, &directory.tree_path())
+        let expected = expected_key(&self.round.policy)?;
+        let identity = sign::repomd(signer, &project, &directory.tree_path())
             .await
             .context("signing repomd.xml")?;
+        if let Some(expected) = expected {
+            ensure!(
+                identity.key_id == expected.id
+                    && identity
+                        .fingerprint
+                        .eq_ignore_ascii_case(&expected.fingerprint),
+                "repository metadata key differs from the captured publication policy"
+            );
+        }
         Ok(Snapshot {
             round: self.round,
-            state: Signed(directory),
+            state: Signed {
+                directory,
+                signing_key: SigningKey { project, identity },
+            },
         })
     }
 }
@@ -184,10 +234,14 @@ impl Snapshot<Signed> {
     ///
     /// Fails if the staging tree disappeared or cannot be sealed.
     pub async fn seal(self) -> Result<Snapshot<Sealed>> {
-        task::spawn_blocking(move || self.state.0.seal()).await??;
+        let Signed {
+            directory,
+            signing_key,
+        } = self.state;
+        task::spawn_blocking(move || directory.seal()).await??;
         Ok(Snapshot {
             round: self.round,
-            state: Sealed,
+            state: Sealed(signing_key),
         })
     }
 }
@@ -197,22 +251,52 @@ impl Snapshot<Sealed> {
     ///
     /// # Errors
     ///
-    /// A superseding operation returns `PublishError::StaleGeneration`; no
-    /// post-commit work is done here, even on a commit of uncertain outcome.
+    /// A superseding operation returns `PublishError::StaleGeneration`. A changed
+    /// checkpoint, permission, withdrawal or signing key also prevents the switch.
     pub async fn switch(self, db: &Db) -> Result<Snapshot<Current>> {
-        let mut tx = db.pool().begin().await?;
-        let id = self.round.repository_id;
-        obsr_db::advisory::xact_lock(&mut tx, crate::PUBLISH_REQUEST, &id.to_string()).await?;
-        PgPublishedRepos
-            .switch_snapshot(
-                &mut tx,
-                id,
-                self.name().generation(),
-                self.name().as_str(),
-                self.inputs(),
-                self.round.served_empty,
-            )
+        let mut tx = db
+            .pool()
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
+        let id = self.round.repository_id;
+        advisory::xact_lock(&mut tx, crate::PUBLISH_REQUEST, &id.to_string()).await?;
+        let generation = self.name().generation();
+        ensure!(
+            PgPublishedRepos.get(&mut tx, id).await?.is_some_and(|row| {
+                row.generation == generation && row.state == PublishState::Publishing
+            }),
+            PublishError::StaleGeneration
+        );
+        self.state
+            .0
+            .recheck(&mut tx, self.round.fence.project_id(), &self.round.policy)
+            .await?;
+        self.round
+            .fence
+            .recheck(&mut tx, id, self.inputs(), &self.round.policy)
+            .await?;
+        let snapshot = self.name().as_str();
+        if let Some(digest) = self.round.policy.digest() {
+            let publication = SnapshotPublication {
+                snapshot,
+                inputs: self.inputs(),
+                served_empty: self.round.served_empty,
+            };
+            PgPublishedRepos
+                .switch_snapshot_with_policy(&mut tx, id, generation, publication, digest)
+                .await?;
+        } else {
+            PgPublishedRepos
+                .switch_snapshot(
+                    &mut tx,
+                    id,
+                    generation,
+                    snapshot,
+                    self.inputs(),
+                    self.round.served_empty,
+                )
+                .await?;
+        }
         PgPublishWithdrawals
             .settle(&mut tx, id, &self.round.applied, self.inputs())
             .await?;
@@ -221,5 +305,76 @@ impl Snapshot<Sealed> {
             round: self.round,
             state: Current,
         })
+    }
+}
+
+fn expected_key(policy: &PublicationPolicy) -> Result<Option<&PolicyKey>> {
+    if policy.digest().is_none() {
+        return Ok(None);
+    }
+    let key = policy
+        .key()
+        .context("publication policy has no signing key")?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    ensure!(
+        key.valid
+            && key.expires_at_us.is_none_or(|expiry| {
+                u128::try_from(expiry).is_ok_and(|expiry| expiry > now.as_micros())
+            }),
+        RoundInvalidated("publication policy signing key has expired")
+    );
+    Ok(Some(key))
+}
+
+impl SigningKey {
+    async fn recheck(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        project_id: i64,
+        policy: &PublicationPolicy,
+    ) -> Result<()> {
+        // Rotations and retirements lock the owning project row, including a
+        // scope without a key that could shadow the formerly selected key.
+        match PgProjects.lock(tx, project_id).await {
+            Ok(_) => {}
+            Err(ProjectError::NotFound) => {
+                return Err(RoundInvalidated("publication project no longer exists").into());
+            }
+            Err(error) => return Err(error.into()),
+        }
+        for parent in self.project.parents() {
+            if let Some(project) = PgProjects.get_by_name(tx, &parent.parse()?).await? {
+                PgProjects.lock(tx, project.id).await?;
+            }
+        }
+        let active = PgSigningKeys.resolve(tx, &self.project).await?;
+        let active = if active.as_ref().is_some_and(|key| key.project_id.is_none()) {
+            advisory::xact_lock(tx, "signing-key", "global").await?;
+            PgSigningKeys.resolve(tx, &self.project).await?
+        } else {
+            active
+        };
+        let expected = expected_key(policy)?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        ensure!(
+            active.is_some_and(|key| {
+                key.id == self.identity.key_id
+                    && expected.is_none_or(|policy| {
+                        key.created_at.unix_timestamp_nanos() / 1000
+                            == i128::from(policy.created_at_us)
+                            && key.expires_at.map(|at| at.unix_timestamp_nanos() / 1000)
+                                == policy.expires_at_us.map(i128::from)
+                    })
+                    && key
+                        .fingerprint
+                        .eq_ignore_ascii_case(&self.identity.fingerprint)
+                    && key.expires_at.is_none_or(|expiry| {
+                        u128::try_from(expiry.unix_timestamp_nanos())
+                            .is_ok_and(|expiry| expiry > now)
+                    })
+            }),
+            RoundInvalidated("repository metadata signing key is no longer active")
+        );
+        Ok(())
     }
 }

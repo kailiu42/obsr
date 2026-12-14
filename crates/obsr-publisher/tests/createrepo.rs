@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
+use obsr_model::types::RepoStateCode;
 use obsr_publisher::Publisher;
 use roxmltree::Document;
 use sha2::{Digest as _, Sha256};
@@ -33,16 +34,21 @@ async fn real_metadata_indexes_only_the_current_rpm_and_verifies_with_the_served
     f.import(X86, 1).await?;
     publisher.publish(f.id, None).await?;
     let first = f.current()?.join("tree");
-    check_primary(&first, FIRST)?;
+    check_primary(&first, Some(FIRST))?;
     f.import(X86, 2).await?;
     publisher.publish(f.id, None).await?;
-    check_primary(&f.current()?.join("tree"), SECOND)?;
-    check_primary(&first, FIRST)?;
+    check_primary(&f.current()?.join("tree"), Some(SECOND))?;
+    f.replace(X86, 3, &[], RepoStateCode::Finished).await?;
+    publisher.publish(f.id, None).await?;
+    let empty = f.current()?.join("tree");
+    assert!(f.status().await?.served_empty);
+    check_primary(&empty, None)?;
+    check_primary(&first, Some(FIRST))?;
     f.close().await;
     Ok(())
 }
 
-fn check_primary(tree: &Path, expected: &str) -> Result<()> {
+fn check_primary(tree: &Path, expected: Option<&str>) -> Result<()> {
     verify_metadata(tree)?;
     let xml = fs::read_to_string(tree.join("repodata/repomd.xml"))?;
     let repomd = Document::parse(&xml)?;
@@ -66,6 +72,11 @@ fn check_primary(tree: &Path, expected: &str) -> Result<()> {
     ensure!(decoded.status.success(), "cannot decompress {href}");
     let primary = Document::parse(std::str::from_utf8(&decoded.stdout)?)?;
     let mut packages = primary.descendants().filter(|n| n.has_tag_name("package"));
+    let Some(expected) = expected else {
+        assert_eq!(primary.root_element().attribute("packages"), Some("0"));
+        assert!(packages.next().is_none(), "empty snapshot indexes an RPM");
+        return Ok(());
+    };
     let rpm = packages.next().context("indexed package")?;
     assert!(packages.next().is_none(), "stale RPM remains indexed");
     assert_eq!(

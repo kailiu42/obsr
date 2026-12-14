@@ -45,31 +45,25 @@ struct References<'a> {
 }
 
 impl References<'_> {
-    fn contains(&self, entry: &SnapshotEntry) -> bool {
+    fn protects(&self, entry: &SnapshotEntry) -> bool {
+        if self
+            .authority
+            .generation
+            .is_some_and(|generation| entry.name.generation() >= generation)
+        {
+            return true;
+        }
         // The staged basename is different even when its generation and nonce match.
         !entry.staged
             && (self.authority.snapshot.as_ref() == Some(&entry.name)
                 || self.current == Some(&entry.name))
     }
-
-    fn older_than_row(&self, entry: &SnapshotEntry) -> bool {
-        self.authority
-            .generation
-            .is_none_or(|generation| entry.name.generation() < generation)
-    }
 }
 
-fn eligible(
-    entry: &SnapshotEntry,
-    references: &References<'_>,
-    first_seen: Option<Duration>,
-    now: Duration,
-) -> bool {
-    !references.contains(entry)
-        && references.older_than_row(entry)
-        && first_seen
-            .and_then(|first_seen| now.checked_sub(first_seen))
-            .is_some_and(|age| age >= GRACE)
+fn grace_elapsed(first_seen: Option<Duration>, now: Duration) -> bool {
+    first_seen
+        .and_then(|first_seen| now.checked_sub(first_seen))
+        .is_some_and(|age| age >= GRACE)
 }
 
 #[cfg(feature = "testing")]
@@ -117,14 +111,14 @@ pub(crate) fn sweep(
     let mut observed = BTreeMap::new();
     let mut changed = false;
     for entry in lock.snapshots()? {
-        // A seal can become published and superseded between scans. Do not age
-        // it until the generation fence excludes a future Switch to it.
-        if references.contains(&entry) || (!entry.staged && !references.older_than_row(&entry)) {
+        // Do not age a round's directories until the generation fence
+        // excludes a future switch to them, whether or not they are sealed.
+        if references.protects(&entry) {
             continue;
         }
         let name = entry.directory_name();
         let first_seen = previous.remove(&name);
-        if selection.includes(&entry) && eligible(&entry, &references, first_seen, now) {
+        if selection.includes(&entry) && grace_elapsed(first_seen, now) {
             lock.trash(&entry)?;
             changed = true;
         } else {

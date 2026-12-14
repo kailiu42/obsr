@@ -6,6 +6,8 @@ use obsr_model::types::{Arch, Attempt, JobId, MultibuildName, Producer};
 
 use crate::{StoreError, VolumePath};
 
+pub(crate) const PACKAGE_SUCCESS_JOB: &str = ".success-job";
+
 /// Builds paths for worker uploads, sealed attempts, and repository build views.
 ///
 /// This is a lexical layout only. [`crate::Volume`] mediates filesystem access.
@@ -77,6 +79,34 @@ impl RepoLayout {
         attempt_path("jobs", job, attempt, format_args!("/files/{name}"))
     }
 
+    /// Returns the private directory for one signing attempt of a sealed build attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidPath`] for a nonpositive signing attempt.
+    pub fn signed_attempt(
+        job: JobId,
+        attempt: Attempt,
+        sign_attempt: i32,
+    ) -> Result<VolumePath, StoreError> {
+        signed_path(job, attempt, sign_attempt, "")
+    }
+
+    /// Returns an output path scoped to one signing attempt, never to the worker files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidPath`] for a nonpositive signing attempt or
+    /// an invalid relative output name.
+    pub fn signed_file(
+        job: JobId,
+        attempt: Attempt,
+        sign_attempt: i32,
+        name: &str,
+    ) -> Result<VolumePath, StoreError> {
+        signed_path(job, attempt, sign_attempt, format_args!("/{name}"))
+    }
+
     /// Returns the current result directory for a plain or flavored build package.
     ///
     /// # Errors
@@ -136,6 +166,23 @@ impl RepoLayout {
         package: &MultibuildName,
     ) -> Result<VolumePath, StoreError> {
         build_path(repository_id, arch, format_args!("{package}/.job"))
+    }
+
+    /// Returns the marker for the attempt that produced the view's binaries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidPath`] if the path is invalid.
+    pub fn package_success_job(
+        repository_id: i64,
+        arch: &Arch,
+        package: &MultibuildName,
+    ) -> Result<VolumePath, StoreError> {
+        build_path(
+            repository_id,
+            arch,
+            format_args!("{package}/{PACKAGE_SUCCESS_JOB}"),
+        )
     }
 
     /// Returns the directory of binaries exposed to subsequent builds.
@@ -257,10 +304,58 @@ fn attempt_path(
     VolumePath::from_owned(format!("{tree}/{job}/{attempt}{suffix}"))
 }
 
+fn signed_path(
+    job: JobId,
+    attempt: Attempt,
+    sign_attempt: i32,
+    suffix: impl Display,
+) -> Result<VolumePath, StoreError> {
+    if sign_attempt <= 0 {
+        return Err(StoreError::InvalidPath);
+    }
+    attempt_path(
+        "jobs",
+        job,
+        attempt,
+        format_args!("/signed/{sign_attempt}{suffix}"),
+    )
+}
+
 fn build_path(
     repository_id: i64,
     arch: &Arch,
     suffix: impl Display,
 ) -> Result<VolumePath, StoreError> {
     VolumePath::from_owned(format!("build/{repository_id}/{arch}/{suffix}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_outputs_cannot_escape_their_attempt() {
+        let job = JobId::new(42);
+        let attempt = Attempt::new(2);
+        for name in [
+            "",
+            "/file.sig",
+            "../1/file.sig",
+            "nested/../../files/file.sig",
+        ] {
+            assert!(
+                matches!(
+                    RepoLayout::signed_file(job, attempt, 3, name),
+                    Err(StoreError::InvalidPath)
+                ),
+                "{name:?} escaped the attempt"
+            );
+        }
+        for sign_attempt in [-1, 0] {
+            assert!(matches!(
+                RepoLayout::signed_attempt(job, attempt, sign_attempt),
+                Err(StoreError::InvalidPath)
+            ));
+        }
+    }
 }

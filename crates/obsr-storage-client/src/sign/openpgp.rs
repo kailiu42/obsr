@@ -1,22 +1,29 @@
 //! OpenPGP signing states: resolve parameters, compute a digest, obtain a verified signature.
 
-use std::borrow::Cow;
+use std::io::{self, Read, Write};
+use std::sync::Arc;
 
-use pgp::composed::{
-    CleartextSignedMessage, Deserializable as _, DetachedSignature, SignedPublicKey,
-};
+use pgp::composed::{Deserializable as _, DetachedSignature, SignedPublicKey};
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::public_key::PublicKeyAlgorithm;
-use pgp::packet::{PublicKey, Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData};
+use pgp::line_writer::LineBreak;
+use pgp::normalize_lines::NormalizedReader;
+use pgp::packet::{
+    Packet, PacketParser, PublicKey, Signature, SignatureConfig, SignatureType, Subpacket,
+    SubpacketData,
+};
 use pgp::ser::Serialize as _;
 use pgp::types::{
     Fingerprint, KeyDetails as _, KeyId, KeyVersion, Mpi, SignedUser, Tag, Timestamp,
     VerifyingKey as _,
 };
+use sha2::{Digest as _, Sha256};
 use tonic::Status;
 
 use super::SignClient;
 use super::proto;
+
+mod stream;
 
 const SHA256: HashAlgorithm = HashAlgorithm::Sha256;
 type Digest = [u8; 32];
@@ -35,7 +42,7 @@ type Digest = [u8; 32];
 #[derive(Debug)]
 #[must_use]
 pub struct Detached<State> {
-    key: Key,
+    key: Arc<Key>,
     state: State,
 }
 
@@ -48,14 +55,24 @@ struct Key {
 }
 
 /// Validated parameters returned by the signer, ready to digest content.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SigParams(SignatureConfig);
+
+impl Clone for Detached<SigParams> {
+    fn clone(&self) -> Self {
+        Self {
+            key: Arc::clone(&self.key),
+            state: self.state.clone(),
+        }
+    }
+}
 
 /// Digest of the content and the OpenPGP signature metadata, ready to sign remotely.
 #[derive(Debug)]
 pub struct DigestReady {
     config: SignatureConfig,
     digest: Digest,
+    cleartext_source: Option<Digest>,
 }
 
 /// A signature whose digest has been verified with the prepared public key.
@@ -63,6 +80,7 @@ pub struct DigestReady {
 pub struct Signed {
     packet: DetachedSignature,
     digest: Digest,
+    cleartext_source: Option<Digest>,
 }
 
 impl<S> Detached<S> {
@@ -132,12 +150,12 @@ impl Detached<SigParams> {
         let config = signature_config(kind, algorithm, response.created, fingerprint, issuer)
             .map_err(|_| Status::internal("could not construct signature parameters"))?;
         Ok(Self {
-            key: Key {
+            key: Arc::new(Key {
                 id: response.key_id,
                 fingerprint: response.fingerprint,
                 created: response.created,
                 public,
-            },
+            }),
             state: SigParams(config),
         })
     }
@@ -148,12 +166,22 @@ impl Detached<SigParams> {
     ///
     /// Returns an error if the prepared signature is not binary or hashing fails.
     pub fn digest(self, data: &[u8]) -> Result<Detached<DigestReady>, Status> {
-        if self.state.0.typ() != SignatureType::Binary {
-            return Err(Status::invalid_argument(
-                "binary digest requires a binary signature",
-            ));
-        }
-        self.digest_content(Content::Binary(data))
+        self.require_type(SignatureType::Binary)?;
+        let mut hasher = Sha256::new();
+        hasher.update(data);
+        let digest = stream::finish(hasher, &self.state.0)?;
+        Ok(self.with_digest(digest, None))
+    }
+
+    /// Streams binary data into the digest. Use on a blocking thread for files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the prepared signature is not binary or reading or hashing fails.
+    pub fn digest_reader(self, data: &mut impl Read) -> Result<Detached<DigestReady>, Status> {
+        self.require_type(SignatureType::Binary)?;
+        let digest = stream::binary_digest(&self.state.0, data)?;
+        Ok(self.with_digest(digest, None))
     }
 
     /// Digests UTF-8 text with CRLF line endings for an OpenPGP detached text signature.
@@ -162,7 +190,10 @@ impl Detached<SigParams> {
     ///
     /// Returns an error if the prepared signature is not text or hashing fails.
     pub fn digest_text(self, text: &str) -> Result<Detached<DigestReady>, Status> {
-        self.digest_content(Content::Text(text))
+        self.require_type(SignatureType::Text)?;
+        let mut normalized = NormalizedReader::new(text.as_bytes(), LineBreak::Crlf);
+        let digest = stream::binary_digest(&self.state.0, &mut normalized)?;
+        Ok(self.with_digest(digest, Some(Sha256::digest(text).into())))
     }
 
     /// Digests UTF-8 text for cleartext armor, ignoring spaces and tabs at line ends.
@@ -171,22 +202,46 @@ impl Detached<SigParams> {
     ///
     /// Returns an error if the prepared signature is not text or hashing fails.
     pub fn digest_cleartext(self, text: &str) -> Result<Detached<DigestReady>, Status> {
-        self.digest_content(Content::Cleartext(&cleartext_line_endings(text)))
+        self.digest_cleartext_reader(&mut text.as_bytes())
     }
 
-    fn digest_content(self, content: Content<'_>) -> Result<Detached<DigestReady>, Status> {
-        let SigParams(config) = self.state;
-        if !matches!(content, Content::Binary(_)) && config.typ() != SignatureType::Text {
+    /// Digests a UTF-8 reader for cleartext armor without retaining any lines.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the prepared signature is not text, the input is not valid UTF-8, or
+    /// reading or hashing fails.
+    pub fn digest_cleartext_reader(
+        self,
+        text: &mut impl Read,
+    ) -> Result<Detached<DigestReady>, Status> {
+        self.require_type(SignatureType::Text)?;
+        let (digest, source) = stream::cleartext_digest(&self.state.0, text, &mut io::sink())?;
+        Ok(self.with_digest(digest, Some(source)))
+    }
+
+    fn require_type(&self, kind: SignatureType) -> Result<(), Status> {
+        if self.state.0.typ() != kind {
             return Err(Status::invalid_argument(
-                "text digest requires a text signature",
+                "incompatible OpenPGP signature type",
             ));
         }
-        let digest = signature_digest(&config, content)
-            .map_err(|_| Status::internal("could not hash OpenPGP signature data"))?;
-        Ok(Detached {
+        Ok(())
+    }
+
+    fn with_digest(
+        self,
+        digest: Digest,
+        cleartext_source: Option<Digest>,
+    ) -> Detached<DigestReady> {
+        Detached {
             key: self.key,
-            state: DigestReady { config, digest },
-        })
+            state: DigestReady {
+                config: self.state.0,
+                digest,
+                cleartext_source,
+            },
+        }
     }
 }
 
@@ -199,7 +254,12 @@ impl Detached<DigestReady> {
     pub async fn sign(self, client: &SignClient) -> Result<Detached<Signed>, Status> {
         let Self {
             key,
-            state: DigestReady { config, digest },
+            state:
+                DigestReady {
+                    config,
+                    digest,
+                    cleartext_source,
+                },
         } = self;
         let raw = client
             .sign_digest(proto::SignDigestRequest {
@@ -221,6 +281,7 @@ impl Detached<DigestReady> {
             state: Signed {
                 packet: DetachedSignature::new(signature),
                 digest,
+                cleartext_source,
             },
         })
     }
@@ -255,54 +316,147 @@ impl Detached<Signed> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the signature is not text, the text differs after normalization,
+    /// Returns an error if the signature is not text, the original text differs,
     /// or serialization fails. Use [`Detached::digest_cleartext`] for text with trailing whitespace.
     pub fn cleartext(self, text: &str) -> Result<String, Status> {
-        let Signed {
-            packet: DetachedSignature { signature },
-            digest,
-        } = self.state;
-        let config = signature
+        let mut output = Vec::new();
+        self.write_cleartext(&mut text.as_bytes(), &mut output)?;
+        String::from_utf8(output)
+            .map_err(|_| Status::internal("invalid OpenPGP cleartext encoding"))
+    }
+
+    /// Writes cleartext armor while rechecking the exact input and its signed digest.
+    ///
+    /// The writer should be private until this call succeeds: on error it may contain a header
+    /// and partial body. The signature block is only appended after the comparison succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid UTF-8, a signature type or digest mismatch, or I/O failure.
+    pub fn write_cleartext(
+        &self,
+        text: &mut impl Read,
+        output: &mut impl Write,
+    ) -> Result<(), Status> {
+        let config = self
+            .state
+            .packet
+            .signature
             .config()
             .filter(|config| config.typ() == SignatureType::Text)
             .ok_or_else(|| {
                 Status::invalid_argument("cleartext framing requires a text signature")
             })?;
-        let text = cleartext_line_endings(text);
-        let actual = signature_digest(config, Content::Cleartext(&text))
-            .map_err(|_| Status::internal("could not hash OpenPGP cleartext"))?;
-        if actual != digest {
+        stream::write_cleartext(
+            output,
+            b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n",
+        )?;
+        let (actual, source) = stream::cleartext_digest(config, text, output)?;
+        if actual != self.state.digest || Some(source) != self.state.cleartext_source {
             return Err(Status::invalid_argument(
-                "cleartext does not match the signed digest",
+                "cleartext does not match the signed input",
             ));
         }
-        CleartextSignedMessage::new_many(&text, |_| Ok(vec![signature]))
-            .and_then(|message| message.to_armored_string(Default::default()))
+        stream::write_cleartext(output, b"\n")?;
+        self.state
+            .packet
+            .to_armored_writer(output, Default::default())
             .map_err(|_| Status::internal("could not serialize OpenPGP cleartext"))
     }
 }
 
-fn cleartext_line_endings(text: &str) -> Cow<'_, str> {
-    let mut bare_carriage_returns = text
-        .match_indices('\r')
-        .map(|(index, _)| index)
-        .filter(|&index| text.as_bytes().get(index + 1) != Some(&b'\n'))
-        .peekable();
-    if bare_carriage_returns.peek().is_none() {
-        return Cow::Borrowed(text);
-    }
+/// Independently verifies one binary detached signature against a reader and a pinned key.
+///
+/// `public_key` contains the ASCII-armored certificate; the expected fingerprint is ungrouped hex.
+///
+/// # Errors
+///
+/// Returns an error on malformed input, signature or fingerprint mismatch, or read failure.
+pub fn verify_binary_detached(
+    source: &mut impl Read,
+    signature: &[u8],
+    public_key: &str,
+    expected_fingerprint: &str,
+) -> Result<(), Status> {
+    let public = verification_key(public_key, expected_fingerprint)?;
+    verify_binary_detached_with_key(source, signature, &public)
+}
 
-    // rPGP escapes lines at LF boundaries and appends a framing LF, so a terminal
-    // bare CR would otherwise become part of the separator instead of the signed text.
-    let mut canonical = String::with_capacity(text.len());
-    let mut start = 0;
-    for index in bare_carriage_returns {
-        canonical.push_str(&text[start..index]);
-        canonical.push('\n');
-        start = index + 1;
+/// Independently verifies one binary detached signature with an already pinned certificate.
+///
+/// The caller must select the certificate for the expected signer, not from the signature.
+///
+/// # Errors
+///
+/// Returns an error on malformed input, signature mismatch, or read failure.
+pub fn verify_binary_detached_with_key(
+    source: &mut impl Read,
+    signature: &[u8],
+    key: &SignedPublicKey,
+) -> Result<(), Status> {
+    let mut packets = PacketParser::new(signature);
+    let Some(Ok(Packet::Signature(packet))) = packets.next() else {
+        return Err(Status::data_loss("invalid binary OpenPGP signature"));
+    };
+    if !packets.into_inner().is_empty() {
+        return Err(Status::data_loss("trailing data after OpenPGP signature"));
     }
-    canonical.push_str(&text[start..]);
-    Cow::Owned(canonical)
+    verify_detached(source, &packet, key)
+}
+
+/// Independently verifies an ASCII-armored detached binary signature against a reader.
+///
+/// # Errors
+///
+/// Returns an error on malformed input, signature or fingerprint mismatch, or read failure.
+pub fn verify_armored_detached(
+    source: &mut impl Read,
+    signature: &str,
+    public_key: &str,
+    expected_fingerprint: &str,
+) -> Result<(), Status> {
+    let public = verification_key(public_key, expected_fingerprint)?;
+    let (packet, _) = DetachedSignature::from_string(signature)
+        .map_err(|_| Status::data_loss("invalid armored OpenPGP signature"))?;
+    verify_detached(source, &packet.signature, &public)
+}
+
+fn verification_key(
+    public_key: &str,
+    expected_fingerprint: &str,
+) -> Result<SignedPublicKey, Status> {
+    let (public, _) = SignedPublicKey::from_armor_single(public_key.as_bytes())
+        .map_err(|_| Status::data_loss("invalid OpenPGP verification key"))?;
+    let fingerprint = public.fingerprint();
+    if !fingerprint
+        .to_string()
+        .eq_ignore_ascii_case(expected_fingerprint)
+    {
+        return Err(Status::data_loss(
+            "OpenPGP verification key fingerprint mismatch",
+        ));
+    }
+    Ok(public)
+}
+
+fn verify_detached(
+    source: &mut impl Read,
+    signature: &Signature,
+    public: &SignedPublicKey,
+) -> Result<(), Status> {
+    if signature.typ() != Some(SignatureType::Binary) || signature.hash_alg() != Some(SHA256) {
+        return Err(Status::data_loss(
+            "unsupported detached OpenPGP signature parameters",
+        ));
+    }
+    signature
+        .verify(public, source)
+        .map_err(|error| match error {
+            pgp::errors::Error::IO { .. } => {
+                Status::internal(format!("reading OpenPGP verification input: {error}"))
+            }
+            _ => Status::data_loss("detached OpenPGP signature did not verify"),
+        })
 }
 
 /// Returns the newest verified self-certification for an unrevoked user ID.
@@ -353,69 +507,4 @@ fn signature_config(
     ];
     config.unhashed_subpackets = vec![Subpacket::regular(SubpacketData::IssuerKeyId(issuer))?];
     Ok(config)
-}
-
-enum Content<'a> {
-    Binary(&'a [u8]),
-    Text(&'a str),
-    Cleartext(&'a str),
-}
-
-fn signature_digest(config: &SignatureConfig, content: Content<'_>) -> pgp::errors::Result<Digest> {
-    let mut hasher = SHA256.new_hasher()?;
-    match content {
-        Content::Binary(data) => hasher.update(data),
-        Content::Text(text) | Content::Cleartext(text) => {
-            let trim = matches!(content, Content::Cleartext(_));
-            for line in text.split_inclusive('\n') {
-                let (line, ending) = match line.strip_suffix('\n') {
-                    Some(line) => (line.strip_suffix('\r').unwrap_or(line), &b"\r\n"[..]),
-                    None => (line, &b""[..]),
-                };
-                let line = if trim {
-                    line.trim_end_matches([' ', '\t'])
-                } else {
-                    line
-                };
-                hasher.update(line.as_bytes());
-                hasher.update(ending);
-            }
-        }
-    }
-    let len = config.hash_signature_data(&mut hasher)?;
-    hasher.update(&config.trailer(len)?);
-    let mut digest = Digest::default();
-    hasher
-        .finalize_into_reset(&mut digest)
-        .map_err(|_| pgp::errors::Error::InvalidInput { backtrace: None })?;
-    Ok(digest)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io::Read as _;
-
-    use pgp::line_writer::LineBreak;
-    use pgp::normalize_lines::NormalizedReader;
-    use proptest::prelude::*;
-
-    use super::{
-        Content, PublicKeyAlgorithm, SHA256, SignatureConfig, SignatureType, signature_digest,
-    };
-
-    proptest! {
-        #[test]
-        fn detached_text_hash_matches_rpgp_normalization(text in "(.|\\r|\\n){0,256}") {
-            let config = SignatureConfig::v4(SignatureType::Text, PublicKeyAlgorithm::RSA, SHA256);
-            let mut canonical = Vec::new();
-            NormalizedReader::new(text.as_bytes(), LineBreak::Crlf)
-                .read_to_end(&mut canonical)
-                .expect("normalize text in rPGP");
-            let actual = signature_digest(&config, Content::Text(&text))
-                .expect("hash detached text");
-            let expected = signature_digest(&config, Content::Binary(&canonical))
-                .expect("hash canonical text bytes");
-            prop_assert_eq!(actual, expected);
-        }
-    }
 }

@@ -5,10 +5,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use obsr_db::advisory;
+use obsr_db::sign::{PgSigningKeys, SigningKeyRepository as _};
+use obsr_db::source::meta::FlagSpec;
+use obsr_db::source::packages::{PackageMetaSpec, PackageRepository as _, PgPackages};
+use obsr_db::source::projects::{PgProjects, ProjectRepository as _};
 use obsr_filestore::SnapshotName;
+use obsr_model::types::{FlagKind, FlagState, RepoStateCode};
 use obsr_publisher::{Publisher, testing};
 
-use common::{ARM, FIRST, Fixture, RPM1, RPM2, SECOND, X86, verify_metadata};
+use common::{ARM, FIRST, Fixture, PROJECT, RPM1, RPM2, SECOND, X86, verify_metadata};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Boundary {
@@ -118,6 +123,20 @@ async fn crash_schedule(f: &Fixture) -> Result<()> {
     Ok(())
 }
 
+async fn seal_pending(f: &Fixture) -> Result<testing::Snapshot<testing::Sealed>> {
+    let g = testing::begin(&f.publisher, f.id, None)
+        .await?
+        .context("uncovered input")?;
+    testing::stage(&f.area, f.db(), f.id, g)
+        .await?
+        .meta(&f.tool)
+        .await?
+        .sign(&f.signer.client())
+        .await?
+        .seal()
+        .await
+}
+
 #[tokio::test]
 async fn readers_see_complete_snapshots_across_crash_and_restart_at_every_boundary() -> Result<()> {
     let f = Fixture::start().await?;
@@ -162,35 +181,153 @@ async fn readers_see_complete_snapshots_across_crash_and_restart_at_every_bounda
 }
 
 #[tokio::test]
-async fn an_import_after_stage_survives_switch_and_ack() -> Result<()> {
+async fn newly_finished_architecture_invalidates_the_sealed_round() -> Result<()> {
     let f = Fixture::start().await?;
     f.import(X86, 1).await?;
+    f.publisher.publish(f.id, None).await?;
+    let before = f.status().await?;
+    let previous = f.current()?;
+    f.import(X86, 2).await?;
     let session = advisory::session_lock(f.db(), "publish", &f.id.to_string()).await?;
-    let g = testing::begin(&f.publisher, f.id, None)
-        .await?
-        .context("uncovered input")?;
-    let staged = testing::stage(&f.area, f.db(), f.id, g).await?;
+    let sealed = seal_pending(&f).await?;
     let arm = f.import(ARM, 2).await?;
-    let _current = staged
-        .meta(&f.tool)
-        .await?
-        .sign(&f.signer.client())
-        .await?
-        .seal()
-        .await?
+    let error = sealed
         .switch(f.db())
-        .await?;
+        .await
+        .expect_err("the captured architecture set is stale");
+    assert!(
+        error.downcast_ref::<testing::RoundInvalidated>().is_some(),
+        "{error:#}"
+    );
     testing::recover(&f.publisher, f.id).await?;
     drop(session);
     assert!(!testing::covered(&f.publisher, f.id, None).await?);
-    assert!(!f.status().await?.inputs.contains_key(&f.target(ARM)?.arch));
-    assert!(!f.current()?.join("tree/noarch").join(SECOND).try_exists()?);
+    assert_eq!(f.status().await?.inputs, before.inputs);
+    assert_eq!(f.current()?, previous);
     f.publisher.publish(f.id, None).await?;
     assert_eq!(f.status().await?.inputs[&f.target(ARM)?.arch], arm);
     assert_eq!(
         fs::read(f.current()?.join("tree/noarch").join(SECOND))?,
         RPM2
     );
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tightening_source_access_after_seal_never_exposes_the_captured_source() -> Result<()> {
+    const SOURCE: &str = "pkg-2-1.src.rpm";
+    let f = Fixture::start().await?;
+    f.import(X86, 1).await?;
+    f.publisher.publish(f.id, None).await?;
+    let previous = f.current()?;
+    f.replace(
+        X86,
+        2,
+        &[(SECOND, RPM2), (SOURCE, RPM2)],
+        RepoStateCode::Finished,
+    )
+    .await?;
+
+    let session = advisory::session_lock(f.db(), "publish", &f.id.to_string()).await?;
+    let sealed = seal_pending(&f).await?;
+    assert!(
+        f.root()
+            .join(sealed.name().as_str())
+            .join("tree/src")
+            .join(SOURCE)
+            .is_file()
+    );
+    let mut protected = PackageMetaSpec::default();
+    protected.children.flags.push(FlagSpec {
+        kind: FlagKind::SourceAccess,
+        state: FlagState::Disable,
+        repository: None,
+        arch: None,
+    });
+    let mut tx = f.db().pool().begin().await?;
+    PgPackages
+        .replace_meta(&mut tx, f.package_id, &protected)
+        .await?;
+    tx.commit().await?;
+
+    let error = sealed
+        .switch(f.db())
+        .await
+        .expect_err("permissions narrowed after seal");
+    assert!(
+        error.downcast_ref::<testing::RoundInvalidated>().is_some(),
+        "{error:#}"
+    );
+    testing::recover(&f.publisher, f.id).await?;
+    assert_eq!(f.current()?, previous);
+    drop(session);
+    f.publisher.publish(f.id, None).await?;
+    let tree = f.current()?.join("tree");
+    assert!(tree.join("noarch").join(SECOND).is_file());
+    assert!(!tree.join("src").join(SOURCE).try_exists()?);
+    verify_metadata(&tree)?;
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn retiring_the_key_after_seal_preserves_the_old_snapshot() -> Result<()> {
+    let f = Fixture::start().await?;
+    f.import(X86, 1).await?;
+    f.publisher.publish(f.id, None).await?;
+    let previous = f.current()?;
+    f.import(X86, 2).await?;
+
+    let session = advisory::session_lock(f.db(), "publish", &f.id.to_string()).await?;
+    let sealed = seal_pending(&f).await?;
+    let mut tx = f.db().pool().begin().await?;
+    let project = PgProjects
+        .get_by_name(&mut tx, &PROJECT.parse()?)
+        .await?
+        .context("fixture project")?;
+    PgSigningKeys
+        .retire_project_key(&mut tx, project.id)
+        .await?
+        .context("the key used to sign the metadata")?;
+    tx.commit().await?;
+
+    let error = sealed
+        .switch(f.db())
+        .await
+        .expect_err("retired key must not reach the serving pointer");
+    assert!(
+        error.downcast_ref::<testing::RoundInvalidated>().is_some(),
+        "{error:#}"
+    );
+    testing::recover(&f.publisher, f.id).await?;
+    assert_eq!(f.current()?, previous);
+    assert!(!testing::covered(&f.publisher, f.id, None).await?);
+    verify_metadata(&previous.join("tree"))?;
+    drop(session);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn losing_the_committed_tree_does_not_acknowledge_an_unservable_snapshot() -> Result<()> {
+    let f = Fixture::start().await?;
+    f.import(X86, 1).await?;
+    f.publisher.publish(f.id, None).await?;
+    let before = f.status().await?;
+    let root = f.root();
+    let moved = root.with_file_name("temporarily-unmounted");
+    fs::rename(&root, &moved)?;
+
+    f.publisher
+        .publish(f.id, None)
+        .await
+        .expect_err("PG coverage cannot replace an absent serving tree");
+    assert_eq!(f.status().await?, before);
+    fs::rename(&moved, &root)?;
+    f.publisher.publish(f.id, None).await?;
+    assert_eq!(f.status().await?, before);
+    verify_metadata(&f.current()?.join("tree"))?;
     f.close().await;
     Ok(())
 }

@@ -8,7 +8,9 @@ use obsr_filestore::SnapshotEntry;
 
 use crate::{Publisher, gc, reconcile};
 
-pub use crate::round::{Current, MetaReady, Sealed, Signed, Snapshot, Staged, stage};
+pub use crate::round::{
+    Current, MetaReady, RoundInvalidated, Sealed, Signed, Snapshot, Staged, stage,
+};
 
 /// Run one consumer transaction, including the task inserts and cursor advance.
 pub async fn consume(publisher: &Publisher, consumer: &EventConsumer) -> Result<usize> {

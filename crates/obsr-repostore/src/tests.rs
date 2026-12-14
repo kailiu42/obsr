@@ -1019,6 +1019,18 @@ async fn failed_retry_and_generated_requirements_preserve_the_successful_binary(
     );
     assert!(importer::import_one(&fixture.store.state).await?);
 
+    let (id, arch, pkg) = (
+        fixture.target.repository_id,
+        &fixture.target.arch,
+        &fixture.package,
+    );
+    let job_marker = RepoLayout::package_job(id, arch, pkg)?;
+    let job_marker = fixture.dir.path().join(job_marker.as_str());
+    let success_marker = RepoLayout::package_success_job(id, arch, pkg)?;
+    let success_marker = fixture.dir.path().join(success_marker.as_str());
+    let successful = format!("{}/{}", initial.job.id, initial.job.attempt);
+    assert_eq!(std::fs::read_to_string(&success_marker)?, successful);
+
     for (outcome, uploaded) in [
         (
             BuildOutcome::Failed,
@@ -1048,8 +1060,29 @@ async fn failed_retry_and_generated_requirements_preserve_the_successful_binary(
             settlement(fixture.commit(lease, outcome.clone(), manifest).await).await,
             CommitResponse::Accepted
         );
-        assert!(importer::import_one(&fixture.store.state).await?);
+        let state = &fixture.store.state;
+        match outcome {
+            BuildOutcome::Failed => {
+                importer::interrupt_import(state, importer::CrashPoint::PackageExchanged).await?;
+                importer::recover(state).await?;
+            }
+            BuildOutcome::Unchanged => {
+                // A pre-upgrade view already records the failed job in `.job`.
+                // It must recover provenance from successful metadata instead.
+                std::fs::remove_file(&success_marker)?;
+                importer::interrupt_import(state, importer::CrashPoint::PgCommitted).await?;
+                importer::recover(state).await?;
+            }
+            _ => assert!(importer::import_one(state).await?),
+        }
         assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
+        if outcome != BuildOutcome::GenBuildReqs {
+            assert_eq!(
+                std::fs::read_to_string(&job_marker)?,
+                format!("{}/{}", lease.job.id, lease.job.attempt),
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&success_marker)?, successful);
         let mut conn = fixture.db().pool().acquire().await?;
         let package_meta = PgBuildMeta
             .get(&mut conn, &fixture.target, &fixture.package)
@@ -1132,16 +1165,16 @@ async fn import_recovers_after_each_durable_boundary() -> anyhow::Result<()> {
         assert_eq!(full.len(), 1);
         assert_eq!(full[0].binary.file.origin.job_id(), Some(lease.job.id));
         drop(conn);
-        let marker = RepoLayout::package_job(
-            fixture.target.repository_id,
-            &fixture.target.arch,
-            &fixture.package,
-        )?;
-        let marker = std::fs::read_to_string(fixture.dir.path().join(marker.as_str()))?;
-        assert_eq!(
-            marker.trim(),
-            format!("{}/{}", lease.job.id, lease.job.attempt)
-        );
+        let expected = format!("{}/{}", lease.job.id, lease.job.attempt);
+        for marker in [
+            RepoLayout::package_job(id, arch, pkg)?,
+            RepoLayout::package_success_job(id, arch, pkg)?,
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(fixture.dir.path().join(marker.as_str()))?,
+                expected,
+            );
+        }
         let sealed = RepoLayout::job_attempt(lease.job.id, lease.job.attempt)?;
         assert!(!fixture.dir.path().join(sealed.as_str()).exists());
         let response = send(

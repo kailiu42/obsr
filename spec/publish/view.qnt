@@ -12,8 +12,8 @@ module signing_view {
       val row = s.jobs.get(j)
       { status: row.status, task: row.task, lease: row.lease,
         attempt: if (terminalTask(row)) 0 else row.attempt - row.deferrals,
-        deferrals: 0, files: row.files, signed: row.signed,
-        archive: "none", linked: Set(), importedSigned: true,
+        deferrals: 0, files: row.files, signed: row.signed, staged: Map(), winner: 0,
+        archive: "none", linked: Set(), linkedAttempt: 0, importedSigned: true,
         finishes: 0, reaped: 0, exhausted: false }
     })
     val executors = ids.mapBy(i => {

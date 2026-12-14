@@ -16,6 +16,7 @@ module publish_core {
   pure def at(k: str, i: int): Event = event(k, i, 1)
   pure def env(j: int): Event = event("EnvImport", 1, j)
   pure def withdrawal(j: int): Event = event("Withdraw", 1, j)
+  pure val policyChange = at("PolicyChange", 1)
   pure val crashes = Set("SignCrash", "CrashPub", "SignerCrash")
   pure val disruptions = Set("LockLoss", "Redeliver", "BackendError", "SignerDown",
     "Fail", "CancelJob", "Unpublish", "Defer")
@@ -52,7 +53,7 @@ module publish_core {
   pure def pubEvents(p: PubState): Set[Event] = actors(publisherActions)
     .union(ids.map(i => p.snapshots.keys().map(g => event("GC", i, g))).flatten())
     .union(withdrawalEvents)
-    .union(Set(at("Tick", 1), env(1), env(2)))
+    .union(Set(at("Tick", 1), env(1), env(2), policyChange))
 
   type System = { sign: SignState, pub: PubState, faults: Faults }
   pure val initial: System = { sign: signInit, pub: pubInit, faults: clean }
@@ -129,6 +130,7 @@ module publish {
   action Fail = { nondet i = ids.oneOf() takeEvent(at("Fail", i)) }
   action Unpublish = { nondet i = ids.oneOf() takeEvent(at("Unpublish", i)) }
   action Withdraw = { nondet j = ids.oneOf() takeEvent(withdrawal(j)) }
+  action PolicyChange = takeEvent(policyChange)
   action Redeliver = { nondet i = ids.oneOf() takeEvent(at("Redeliver", i)) }
   action CrashPub = { nondet i = ids.oneOf() takeEvent(at("CrashPub", i)) }
   action RestartPub = { nondet i = ids.oneOf() takeEvent(at("RestartPub", i)) }
@@ -138,7 +140,7 @@ module publish {
     Claim, Prepare, SignParams, SignDigest, WriteBack, Complete, CompleteFail, Defer, Renew, Reap, Import,
     SignCrash, SignRestart, SignRecover, SignerCrash, SignerUp, SignerDown,
     BackendError, BackendUp, CancelJob, Acquire, RecoverPub, Begin, Stage, Meta,
-    SignMeta, Seal, Switch, Flip, Ack, GC, LockLoss, Fail, Unpublish, Withdraw, Redeliver,
+    SignMeta, Seal, Switch, Flip, Ack, GC, LockLoss, Fail, Unpublish, Withdraw, PolicyChange, Redeliver,
     CrashPub, RestartPub, Tick, Idle,
   }
   invariant safety = safe(x)
@@ -157,7 +159,9 @@ module publish {
   temporal pL3 = (fair and eventually(always(signerOk(x.sign)))) implies eventually(always(terminal(x.sign)))
   temporal pL4 = (fair and eventually(always(signerOk(x.sign)))) implies ids.forall(j =>
     always(x.pub.withdrawals.contains(j) implies eventually(x.pub.pgApplied.contains(j) or withdrawn(x.pub))))
-  temporal liveness = all { pL1, pL2, pL3, pL4 }
+  temporal pL5 = (fair and eventually(always(signerOk(x.sign)))) implies
+    always(x.pub.policy == 1 implies eventually(x.pub.pgPolicy == 1 or withdrawn(x.pub)))
+  temporal liveness = all { pL1, pL2, pL3, pL4, pL5 }
 }
 
 module publish_tlc {
@@ -184,8 +188,8 @@ module schedules {
     kinds.foldl([], (es, k) => es.append(at(k, i)))
   pure def digest(i: int, j: int): List[Event] = [event("Claim", i, j)]
     .concat(seqFor(i, ["Prepare", "SignParams", "SignDigest"]))
-  pure def signedImport(j: int): List[Event] = digest(1, j)
-    .concat([at("WriteBack", 1), at("Complete", 1), event("Import", 1, j)])
+  pure def signedImport(j: int): List[Event] = (if (hasCompanions(j)) [event("Claim", 1, j)]
+    else digest(1, j)).concat([at("WriteBack", 1), at("Complete", 1), event("Import", 1, j)])
   pure def beginAt(i: int): List[Event] = seqFor(i, ["Acquire", "RecoverPub", "Begin"])
   pure def sealAt(i: int): List[Event] =
     beginAt(i).concat(seqFor(i, ["Stage", "Meta", "SignMeta", "Seal"]))
@@ -207,6 +211,14 @@ module schedules {
   pure val chargedDefer = seqFor(1, ["Claim", "Defer", "Claim", "Tick", "Tick", "Reap"])
   pure val reassignedClaim = seqFor(1, ["Claim", "Tick", "Tick", "Reap"]).append(event("Claim", 2, 1))
   pure val unfencedDefer = reassignedClaim.concat([at("CompleteFail", 2), at("Defer", 1)])
+  pure val winningOutputs = [event("Claim", 1, 2)].concat(seqFor(1, ["Tick", "Tick"]))
+    .append(event("Reap", 1, 2)).append(event("Claim", 2, 2))
+    .concat(seqFor(1, ["WriteBack", "Complete"])).concat(seqFor(2, ["WriteBack", "Complete"]))
+    .append(event("Import", 1, 2))
+  pure val stalePolicy = sealedOne.concat([policyChange, at("Switch", 1)])
+  pure val policyAck = switchedOne.concat([at("Flip", 1), policyChange, at("Ack", 1)])
+  pure val orphanCompanion = signedImport(2).concat(flipAt(1)).append(at("Ack", 1))
+    .append(withdrawal(2)).concat(beginAt(2)).append(at("Stage", 2))
 
   type Trace = { last: System, legal: bool }
   pure def replay(c: Config, path: List[Event]): Trace =
@@ -272,4 +284,20 @@ module publish_bug_defer_charges_budget {
 module publish_bug_defer_unfenced {
   import schedules.unfencedDefer
   import mutation(BUG = "defer_unfenced", PATH = unfencedDefer).*
+}
+module publish_bug_import_uncommitted_outputs {
+  import schedules.winningOutputs
+  import mutation(BUG = "import_uncommitted_outputs", PATH = winningOutputs).*
+}
+module publish_bug_switch_old_policy {
+  import schedules.stalePolicy
+  import mutation(BUG = "switch_old_policy", PATH = stalePolicy).*
+}
+module publish_bug_ack_ignores_policy {
+  import schedules.policyAck
+  import mutation(BUG = "ack_ignores_policy", PATH = policyAck).*
+}
+module publish_bug_withdraw_keeps_companion {
+  import schedules.orphanCompanion
+  import mutation(BUG = "withdraw_keeps_companion", PATH = orphanCompanion).*
 }

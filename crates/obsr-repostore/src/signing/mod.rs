@@ -1,6 +1,7 @@
-//! Durable RPM signing claims for a repository shard.
+//! Durable signing claims for a repository shard and attempt-scoped outputs.
 
 mod breaker;
+mod outputs;
 mod rpm;
 mod select;
 #[cfg(not(feature = "testing"))]

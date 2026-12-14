@@ -3,6 +3,7 @@
 mod extract;
 pub(crate) mod journal;
 pub(crate) mod recovery;
+mod signed;
 
 use anyhow::{Context, Result};
 use obsr_db::build::jobs::{BuildImport, BuildJobRepository as _, FailureStage, PgBuildJobs};

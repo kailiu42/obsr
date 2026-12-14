@@ -19,8 +19,10 @@ obsr-db.workspace = true
 obsr-filestore.workspace = true
 obsr-model.workspace = true
 obsr-storage-client = { workspace = true, features = ["sign"] }
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["fs", "process"] }
 tokio-util.workspace = true
@@ -36,7 +38,6 @@ pgp.workspace = true
 proptest.workspace = true
 quint-connect.workspace = true
 roxmltree.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 time.workspace = true
 
