@@ -1,6 +1,7 @@
 //! Source operations used by the public API after authorizing the caller.
 
 mod build_error;
+mod deletion;
 mod error;
 mod listing;
 mod metadata;
@@ -22,6 +23,7 @@ use obsr_model::types::{
 };
 use obsr_model::xml::{Directory, RevisionList};
 
+pub use deletion::{DeleteMode, DeleteOptions, MetaRenderer};
 pub use error::{SourceErrorKind, SourceServiceError};
 pub use service::BackendSourceService;
 
@@ -349,6 +351,14 @@ pub trait SourceService: Send + Sync {
     ) -> SourceFuture<'a, ProjectConfigRevision>;
     /// Archives a project and its live packages.
     fn delete_project<'a>(&'a self, project: &'a ProjectName) -> SourceFuture<'a, ()>;
+    /// Archives a project with an audit snapshot. External package devel references
+    /// always block deletion; repository paths and host systems require force.
+    fn delete_project_checked<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        options: DeleteOptions<'a>,
+        renderer: &'a dyn MetaRenderer,
+    ) -> SourceFuture<'a, ()>;
     /// Restores the most recently archived incarnation of a project.
     fn undelete_project<'a>(&'a self, project: &'a ProjectName) -> SourceFuture<'a, ()>;
     /// Lists package records belonging to a live project.
@@ -382,6 +392,14 @@ pub trait SourceService: Send + Sync {
         &'a self,
         project: &'a ProjectName,
         package: &'a PackageName,
+    ) -> SourceFuture<'a, ()>;
+    /// Archives a package with an audit snapshot, requiring force for live devel referrers.
+    fn delete_package_checked<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        options: DeleteOptions<'a>,
+        renderer: &'a dyn MetaRenderer,
     ) -> SourceFuture<'a, ()>;
     /// Restores the most recently archived incarnation of a package.
     fn undelete_package<'a>(
