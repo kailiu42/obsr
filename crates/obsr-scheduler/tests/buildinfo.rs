@@ -8,6 +8,7 @@ use std::{collections::BTreeSet, io::Write as _};
 
 use anyhow::{Context, Result};
 use common::{ARCH, Fixture, NEW_SOURCE, OLD_SOURCE, REPO};
+use obsr_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedSecret};
 use obsr_model::{
     types::{MultibuildName, PackageCode, SrcMd5},
     xml::{self, BuildInfo, buildinfo::BuildDependency},
@@ -139,6 +140,95 @@ projects:
             Name: app
             Version: 1
 "##;
+
+const MULTIFORMAT_TARGETS: &str = r#"
+projects:
+  DebianInputs:
+    config: "Type: dsc"
+    binaries:
+      pre: { arch: all }
+      vm: { arch: all }
+      bootstrap-tool: { arch: all }
+      libalpha:
+        source: alpha-source
+        arch: all
+        epoch: "2"
+        version: "1.0~rc1"
+        hdrmd5: "fedcba9876543210fedcba9876543210"
+        provides: ["libalpha = 2:1.0~rc1-2"]
+  DebianRoot:
+    config: |
+      Type: deb
+      Buildengine: debootstrap
+      Substitute: system-packages:debootstrap bootstrap-tool
+      Preinstall: pre
+      VMinstall: pre vm
+      Runscripts: pre
+      Release: fallback dsc:old spec:rpm dsc:<CI_CNT>.deb.<B_CNT>
+      Macros:
+      %deb_build_profiles stage1
+    paths: [DebianInputs]
+    packages:
+      app:
+        files:
+          _service: "<services/>"
+          "_service:generated:debian.control": |
+            Source: app
+            Build-Depends: missing-first | libalpha:any (>= 2:1.0~beta-1),
+              not-on-this-arch [arm64], hidden <!stage1>
+      versioned:
+        flags: { build: disable }
+        files:
+          versioned.dsc: |
+            Format: 3.0 (quilt)
+            Source: versioned
+            Version: 2:4.0~pre-9
+  ArchInputs:
+    config: "Type: arch"
+    binaries:
+      helper: { source: helper-source, arch: any }
+  ArchRoot:
+    config: |
+      Type: arch
+      Release: fallback dsc:deb arch:<CI_CNT>.arch.<B_CNT>
+    paths: [ArchInputs]
+    packages:
+      app:
+        files:
+          PKGBUILD: |
+            pkgname=('app' 'app-tools')
+            pkgver=8.0
+            pkgrel=2
+            arch=('any')
+            depends=('helper')
+            depends_x86_64=('helper')
+      foreign:
+        files:
+          PKGBUILD: |
+            pkgname=foreign
+            pkgver=1
+            arch=('aarch64')
+    binaries:
+      app-docs: { source: app, arch: any }
+      app-tools: { source: app, arch: any }
+"#;
+
+// BSSched/BuildJob.pm emits the first occurrence in pre/vm/tracked/build/system
+// order. BSRepServer/BuildInfo.pm leaves the flags and EVR in the public view.
+const PUBLIC_DEBIAN_BDEPS: &str = r#"
+  <bdep name="pre" preinstall="1" vminstall="1" runscripts="1" notmeta="1" version="1" release="2" arch="all" hdrmd5="0123456789abcdef0123456789abcdef" project="DebianInputs" repository="standard"/>
+  <bdep name="vm" vminstall="1" notmeta="1" version="1" release="2" arch="all" hdrmd5="0123456789abcdef0123456789abcdef" project="DebianInputs" repository="standard"/>
+  <bdep name="libalpha" noinstall="1" epoch="2" version="1.0~rc1" release="2" arch="all" hdrmd5="fedcba9876543210fedcba9876543210" project="DebianInputs" repository="standard"/>
+  <bdep name="bootstrap-tool" notmeta="1" installonly="1" version="1" release="2" arch="all" hdrmd5="0123456789abcdef0123456789abcdef" project="DebianInputs" repository="standard"/>
+  <path project="DebianRoot" repository="standard"/>
+  <path project="DebianInputs" repository="standard"/>
+"#;
+
+const PUBLIC_ARCH_BDEPS: &str = r#"
+  <bdep name="helper" version="1" release="2" arch="any" hdrmd5="0123456789abcdef0123456789abcdef" project="ArchInputs" repository="standard"/>
+  <path project="ArchRoot" repository="standard"/>
+  <path project="ArchInputs" repository="standard"/>
+"#;
 
 fn get(project: &str, package: &str) -> GetBuildInfoRequest {
     GetBuildInfoRequest {
@@ -694,7 +784,6 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
     );
 
     for (project, error) in [
-        ("Dsc", "build type dsc is not supported yet"),
         ("BadRecipe", "spec parsing resource limit exceeded"),
         (
             "MissingInstalls",
@@ -739,7 +828,7 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
             })
             .await,
         Code::InvalidArgument,
-        "unsupported build recipe type (only spec is supported)",
+        "could not parse name in build description (dsc)",
     );
 
     for bytes in [Some(b"not a solv snapshot".as_slice()), None] {
@@ -764,6 +853,215 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
     );
     f.close().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn debian_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()> {
+    let mut f = Fixture::start_inline(MULTIFORMAT_TARGETS).await?;
+    let project = "DebianRoot";
+    let repository_id = f.target(project).target.repository_id;
+    sqlx::query(
+        "INSERT INTO build_history
+             (repository_id, arch, package_name, job_id, attempt, versrel, bcnt, srcmd5, finished_at)
+         VALUES ($1, $2, 'app', 1, 1, 'unknown-1', 4, $3, now()),
+                ($1, $2, 'app', 2, 1, '1-1', 40, $3, now())",
+    )
+    .bind(repository_id)
+    .bind(ARCH)
+    .bind(OLD_SOURCE)
+    .execute(f.pool())
+    .await?;
+
+    let info = f.checker.buildinfo(get(project, APP)).await?;
+    assert_golden(
+        &info,
+        &format!(
+            r#"<buildinfo project="DebianRoot" repository="standard" package="app">
+  <arch>x86_64</arch>
+  <srcmd5>{OLD_SOURCE}</srcmd5><verifymd5>{OLD_SOURCE}</verifymd5><rev>1</rev>
+  <specfile>_service:generated:debian.control</specfile>
+  <file>_service:generated:debian.control</file>
+  <versrel>unknown-1</versrel><bcnt>5</bcnt><release>1.deb.5</release>
+  <debuginfo>0</debuginfo>
+  {PUBLIC_DEBIAN_BDEPS}
+</buildinfo>"#,
+        ),
+    )?;
+
+    let versioned = f.checker.buildinfo(get(project, "versioned")).await?;
+    assert_eq!(versioned.error, None);
+    assert_eq!(versioned.file.as_deref(), Some("versioned.dsc"));
+    assert_eq!(versioned.versrel.as_deref(), Some("2:4.0~pre-1"));
+
+    let control = b"Source: app\nBuild-Depends: libalpha:any (>= 2:1.0~beta-1)\n";
+    let dsc = b"Format: 3.0 (quilt)\nSource: app\nVersion: 9.0-1\n\
+                Build-Depends: libalpha:any (>= 2:1.0~beta-1)\n";
+    let expected = format!(
+        r#"<buildinfo project="DebianRoot" repository="standard" package="app">
+  <arch>x86_64</arch><debuginfo>0</debuginfo>
+  {PUBLIC_DEBIAN_BDEPS}
+</buildinfo>"#,
+    );
+    for upload in [
+        control.to_vec(),
+        newc(&[("_service", b"<services/>"), ("app.dsc", dsc)]),
+    ] {
+        let info = f
+            .checker
+            .buildinfo(GetBuildInfoRequest {
+                upload: Some(upload),
+                ..get(project, APP)
+            })
+            .await?;
+        assert_golden(&info, &expected)?;
+    }
+    let unresolved = f
+        .checker
+        .buildinfo(GetBuildInfoRequest {
+            upload: Some(b"Source: app\nBuild-Depends: missing-foreign\n".to_vec()),
+            ..get(project, APP)
+        })
+        .await?;
+    assert_golden(
+        &unresolved,
+        r#"<buildinfo project="DebianRoot" repository="standard" package="app">
+  <arch>x86_64</arch><error>unresolvable: nothing provides missing-foreign</error>
+  <debuginfo>0</debuginfo>
+</buildinfo>"#,
+    )?;
+    assert_eq!(f.job_count(project).await?, 0);
+
+    let job = job_golden_input(&mut f, project, "dsc", false).await?;
+    assert_golden(
+        &job,
+        &format!(
+            r#"<buildinfo project="DebianRoot" repository="standard" package="app">
+  <job>DebianRoot::standard::app-{OLD_SOURCE}</job><arch>x86_64</arch>
+  <srcmd5>{OLD_SOURCE}</srcmd5><verifymd5>{OLD_SOURCE}</verifymd5><rev>1</rev>
+  <reason>new build</reason><needed>0</needed>
+  <file>_service:generated:debian.control</file>
+  <versrel>unknown-1</versrel><bcnt>5</bcnt><release>1.deb.5</release>
+  <bdep name="pre" preinstall="1" vminstall="1" runscripts="1" notmeta="1" version="1" release="2" arch="all" hdrmd5="0123456789abcdef0123456789abcdef" project="DebianInputs" repository="standard" repoarch="x86_64" binary="pre_1-2_all.deb" package="pre"/>
+  <bdep name="vm" vminstall="1" notmeta="1" version="1" release="2" arch="all" hdrmd5="0123456789abcdef0123456789abcdef" project="DebianInputs" repository="standard" repoarch="x86_64" binary="vm_1-2_all.deb" package="vm"/>
+  <bdep name="libalpha" noinstall="1" epoch="2" version="1.0~rc1" release="2" arch="all" hdrmd5="fedcba9876543210fedcba9876543210" project="DebianInputs" repository="standard" repoarch="x86_64" binary="libalpha_1.0~rc1-2_all.deb" package="alpha-source"/>
+  <bdep name="bootstrap-tool" notmeta="1" installonly="1" version="1" release="2" arch="all" hdrmd5="0123456789abcdef0123456789abcdef" project="DebianInputs" repository="standard" repoarch="x86_64" binary="bootstrap-tool_1-2_all.deb" package="bootstrap-tool"/>
+  <path project="DebianRoot" repository="standard"/>
+  <path project="DebianInputs" repository="standard"/>
+</buildinfo>"#,
+        ),
+    )?;
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn arch_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()> {
+    let mut f = Fixture::start_inline(MULTIFORMAT_TARGETS).await?;
+    let project = "ArchRoot";
+    let mut tx = f.pool().begin().await?;
+    PgSigningKeys
+        .create_or_replace(
+            &mut tx,
+            Some(f.target(project).project_id),
+            &NewSigningKey {
+                fingerprint: "1111111111111111111111111111111111111111",
+                algorithm: "RSA",
+                key_size: 4096,
+                user_id: "fixture",
+                public_key: "fixture",
+                ssl_certificate: None,
+                expires_at: None,
+            },
+            &WrappedSecret::new("fixture".into(), vec![1]),
+        )
+        .await?;
+    tx.commit().await?;
+
+    let info = f.checker.buildinfo(get(project, APP)).await?;
+    assert_golden(
+        &info,
+        &format!(
+            r#"<buildinfo project="ArchRoot" repository="standard" package="app">
+  <arch>x86_64</arch>
+  <srcmd5>{OLD_SOURCE}</srcmd5><verifymd5>{OLD_SOURCE}</verifymd5><rev>1</rev>
+  <specfile>PKGBUILD</specfile><file>PKGBUILD</file>
+  <versrel>8.0-1</versrel><bcnt>1</bcnt><release>1.arch.1</release>
+  <debuginfo>0</debuginfo><subpack>app-docs</subpack><subpack>app-tools</subpack>
+  {PUBLIC_ARCH_BDEPS}
+</buildinfo>"#,
+        ),
+    )?;
+    let excluded = f.checker.buildinfo(get(project, "foreign")).await?;
+    assert_eq!(excluded.error.as_deref(), Some("excluded"));
+
+    let pkgbuild = b"pkgname=('app' 'app-tools')\npkgver=9.0\narch=('any')\ndepends=('helper')\n";
+    let expected = format!(
+        r#"<buildinfo project="ArchRoot" repository="standard">
+  <arch>x86_64</arch><debuginfo>0</debuginfo>
+  {PUBLIC_ARCH_BDEPS}
+</buildinfo>"#,
+    );
+    for upload in [
+        pkgbuild.to_vec(),
+        newc(&[("PKGBUILD", pkgbuild), ("other.dsc", b"Source: other\n")]),
+    ] {
+        let info = f
+            .checker
+            .buildinfo(GetBuildInfoRequest {
+                project: project.into(),
+                ..post(Subject::RepositoryFlavor(String::new()), upload)
+            })
+            .await?;
+        assert_golden(&info, &expected)?;
+    }
+    assert_eq!(f.job_count(project).await?, 0);
+
+    let job = job_golden_input(&mut f, project, "arch", true).await?;
+    assert_golden(
+        &job,
+        &format!(
+            r#"<buildinfo project="ArchRoot" repository="standard" package="app">
+  <job>ArchRoot::standard::app-{OLD_SOURCE}</job><arch>x86_64</arch>
+  <srcmd5>{OLD_SOURCE}</srcmd5><verifymd5>{OLD_SOURCE}</verifymd5><rev>1</rev>
+  <reason>new build</reason><needed>0</needed>
+  <file>PKGBUILD</file><versrel>8.0-1</versrel><bcnt>1</bcnt><release>1.arch.1</release>
+  <subpack>app-docs</subpack><subpack>app-tools</subpack>
+  <bdep name="helper" version="1" release="2" arch="any" hdrmd5="0123456789abcdef0123456789abcdef" project="ArchInputs" repository="standard" repoarch="x86_64" binary="helper-1-2-any.pkg.tar.zst" package="helper-source"/>
+  <path project="ArchRoot" repository="standard"/>
+  <path project="ArchInputs" repository="standard"/>
+</buildinfo>"#,
+        ),
+    )?;
+    f.close().await;
+    Ok(())
+}
+
+fn assert_golden(info: &BuildInfo, golden: &str) -> Result<()> {
+    let expected: BuildInfo = xml::from_str(golden)?;
+    assert_eq!(xml::to_string(info)?, xml::to_string(&expected)?);
+    Ok(())
+}
+
+async fn job_golden_input(
+    f: &mut Fixture,
+    project: &str,
+    recipe_type: &str,
+    mandatory_signing: bool,
+) -> Result<BuildInfo> {
+    assert_eq!(f.check(project).await?.created, 1);
+    let (job_xml, signing): (String, bool) =
+        sqlx::query_as("SELECT buildinfo, sign FROM build_jobs WHERE repository_id = $1")
+            .bind(f.target(project).target.repository_id)
+            .fetch_one(f.pool())
+            .await?;
+    assert_eq!(signing, mandatory_signing, "{project} signing");
+    let mut job: BuildInfo = xml::from_str(&job_xml)?;
+    assert!(job.readytime.take().is_some(), "scheduled ready time");
+    assert!(job.revtime.take().is_some(), "source revision time");
+    let config = job.config.take().context("job build config")?;
+    let type_directive = format!("Type: {recipe_type}");
+    assert!(config.lines().any(|line| line == type_directive));
+    Ok(job)
 }
 
 #[tokio::test]
@@ -881,7 +1179,15 @@ async fn post_rejects_archives_without_a_supported_recipe_or_with_unsupported_me
         (newc(&[("deps", b"")]), "no build recipe file found"),
         (
             newc(&[("debian.dsc", b"Format: 3.0 (native)\n")]),
-            "unsupported build recipe type (only spec is supported)",
+            "could not parse name in build description (dsc)",
+        ),
+        (
+            newc(&[("README", b"not a recipe"), ("app.spec", spec)]),
+            "unsupported build recipe type",
+        ),
+        (
+            newc(&[("debian/control", b"Source: app\n")]),
+            "invalid cpio archive: invalid member filename",
         ),
         (
             newc(&[("app.spec", spec), ("buildenv", b"<buildenv/>")]),

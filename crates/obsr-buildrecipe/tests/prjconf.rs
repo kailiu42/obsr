@@ -1,8 +1,73 @@
 use bstr::BString;
-use obsr_buildrecipe::prjconf::{add_distmacro, combine_configs, get_target_arch_os, read_config};
+use obsr_buildrecipe::prjconf::{
+    RepositoryFormat, add_distmacro, combine_configs, effective_format, get_target_arch_os,
+    read_config,
+};
 
 fn words(values: &[&str]) -> Vec<BString> {
     values.iter().copied().map(BString::from).collect()
+}
+
+#[test]
+fn preinstall_inference_sets_the_missing_repository_format() {
+    for (package, expected) in [
+        ("rpm", ("spec", "rpm", "rpm-md")),
+        ("debianutils", ("dsc", "deb", "debian")),
+        ("pacman", ("arch", "arch", "arch")),
+    ] {
+        let text = format!("Preinstall: {package}\n");
+        let config = read_config(b"x86_64", text.as_bytes());
+        let format = effective_format(&config).expect("package identifies a supported format");
+        assert_eq!(
+            (format.recipe(), format.binary(), format.repository()),
+            expected,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn validates_each_effective_format_directive_without_coercing_values() {
+    for (text, expected) in [
+        (
+            "Type: apk\nBinarytype: apk\nRepotype: apk",
+            "unsupported Type: \"apk\"",
+        ),
+        ("", "unsupported Type: \"UNDEFINED\""),
+        (
+            "Type: dsc\nBinarytype: debian",
+            "unsupported Binarytype: \"debian\"",
+        ),
+        (
+            "Type: dsc\nBinarytype: rpm",
+            "conflicting Binarytype: \"rpm\" (expected \"deb\")",
+        ),
+        ("Type: dsc\nRepotype: deb", "unsupported Repotype: \"deb\""),
+        (
+            "Type: dsc\nRepotype: debian arch",
+            "conflicting Repotype: \"arch\" (expected \"debian\")",
+        ),
+    ] {
+        let config = read_config(b"x86_64", text.as_bytes());
+        assert_eq!(
+            effective_format(&config).err().as_deref(),
+            Some(expected),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn explicit_legacy_rpm_repository_type_and_options_keep_the_rpm_family() {
+    let config = read_config(
+        b"x86_64",
+        b"Type: spec\nRepotype: rpm-md-legacy:option rpm-md:other",
+    );
+    assert_eq!(effective_format(&config), Ok(RepositoryFormat::Rpm));
+    assert_eq!(
+        config.repotype,
+        words(&["rpm-md-legacy:option", "rpm-md:other"])
+    );
 }
 
 // Characterization inputs follow Build.pm's read_config/combine_configs in

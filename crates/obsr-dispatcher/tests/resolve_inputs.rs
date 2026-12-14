@@ -41,6 +41,16 @@ const CURRENT_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 #[tokio::test]
 async fn resolves_pinned_and_current_inputs_through_their_external_shards() -> anyhow::Result<()> {
+    resolve_fixture("", "rpm").await
+}
+
+#[tokio::test]
+async fn resolves_only_the_configured_format_and_pinned_producer() -> anyhow::Result<()> {
+    resolve_fixture("<config>Type: dsc</config>", "deb").await?;
+    resolve_fixture("<config>Preinstall: pacman</config>", "pkg.tar.zst").await
+}
+
+async fn resolve_fixture(config: &str, suffix: &str) -> anyhow::Result<()> {
     let db = TestDb::start().await;
     let jobs = JobFixture::seed(db.db()).await?;
     update_job_shard(db.db()).await?;
@@ -51,7 +61,20 @@ async fn resolves_pinned_and_current_inputs_through_their_external_shards() -> a
         db.db(),
         &near,
         "a-unselected",
-        &[file("stale", "stale-old.rpm", OLD, PIN_SHA)?],
+        &[
+            file("stale", &format!("stale-old.{suffix}"), OLD, PIN_SHA)?,
+            // Same header pin in a different format must not win via path order.
+            file(
+                "pinned",
+                if suffix == "rpm" {
+                    "other.deb"
+                } else {
+                    "other.rpm"
+                },
+                PIN,
+                CURRENT_SHA,
+            )?,
+        ],
         false,
     )
     .await?;
@@ -60,9 +83,19 @@ async fn resolves_pinned_and_current_inputs_through_their_external_shards() -> a
         &near,
         "z-current",
         &[
-            file("pinned", "pinned-current.rpm", CURRENT, CURRENT_SHA)?,
-            file("stale", "stale-current.rpm", CURRENT, CURRENT_SHA)?,
-            file("explicit", "explicit-near.rpm", PIN, PIN_SHA)?,
+            file(
+                "pinned",
+                &format!("pinned-current.{suffix}"),
+                CURRENT,
+                CURRENT_SHA,
+            )?,
+            file(
+                "stale",
+                &format!("stale-current.{suffix}"),
+                CURRENT,
+                CURRENT_SHA,
+            )?,
+            file("explicit", &format!("explicit-near.{suffix}"), PIN, PIN_SHA)?,
         ],
         true,
     )
@@ -71,7 +104,15 @@ async fn resolves_pinned_and_current_inputs_through_their_external_shards() -> a
         db.db(),
         &far,
         "selected",
-        &[file("pinned", "pinned-current.rpm", CURRENT, CURRENT_SHA)?],
+        &[
+            file(
+                "pinned",
+                &format!("pinned-current.{suffix}"),
+                CURRENT,
+                CURRENT_SHA,
+            )?,
+            file("explicit", &format!("other.{suffix}"), PIN, CURRENT_SHA)?,
+        ],
         true,
     )
     .await?;
@@ -80,18 +121,18 @@ async fn resolves_pinned_and_current_inputs_through_their_external_shards() -> a
         &far,
         "producer:flavor",
         &[
-            file("pinned", "pinned#1.rpm", PIN, PIN_SHA)?,
-            file("explicit", "explicit-far.rpm", PIN, PIN_SHA)?,
+            file("pinned", &format!("pinned#1.{suffix}"), PIN, PIN_SHA)?,
+            file("explicit", &format!("explicit-far.{suffix}"), PIN, PIN_SHA)?,
         ],
         false,
     )
     .await?;
     let upload = BinaryFile {
         origin: BinaryOrigin::Upload,
-        ..file("uploaded", "upload#1.rpm", PIN, PIN_SHA)?
+        ..file("uploaded", &format!("upload#1.{suffix}"), PIN, PIN_SHA)?
     };
     index(db.db(), &near, "_volatile", &[upload], true).await?;
-    let job_id = enqueue(db.db(), &jobs).await?;
+    let job_id = enqueue(db.db(), &jobs, config, suffix).await?;
 
     let now = OffsetDateTime::now_utc();
     let loopback = Loopback::start(
@@ -158,10 +199,12 @@ async fn resolves_pinned_and_current_inputs_through_their_external_shards() -> a
         ("pinned", PIN, PIN_SHA)
     );
     assert_eq!(pinned.size, 5);
-    assert_eq!(pinned.filename, "pinned#1.rpm");
+    assert_eq!(pinned.filename, format!("pinned#1.{suffix}"));
     assert_eq!(
         pinned.url,
-        "https://far.test/cache/far/v1/worker/repo/Repo:Far/standard/x86_64/producer:flavor/pinned%231.rpm"
+        format!(
+            "https://far.test/cache/far/v1/worker/repo/Repo:Far/standard/x86_64/producer:flavor/pinned%231.{suffix}"
+        )
     );
 
     assert_eq!(
@@ -174,20 +217,25 @@ async fn resolves_pinned_and_current_inputs_through_their_external_shards() -> a
     );
     assert_eq!(
         stale.url,
-        "https://near.test/cache/near/v1/worker/repo/Repo:Near/standard/x86_64/z-current/stale-current.rpm"
+        format!(
+            "https://near.test/cache/near/v1/worker/repo/Repo:Near/standard/x86_64/z-current/stale-current.{suffix}"
+        )
     );
 
     assert_eq!(explicit.project, "Repo:Far");
     assert_eq!(explicit.repository, "standard");
     assert_eq!(explicit.arch, "x86_64");
     assert_eq!(explicit.package, "producer:flavor");
-    assert_eq!(explicit.filename, "explicit-far.rpm");
+    assert_eq!(explicit.filename, format!("explicit-far.{suffix}"));
+    assert_eq!(explicit.sha256, PIN_SHA);
 
     assert_eq!(uploaded.name, "uploaded");
     assert_eq!(uploaded.package, "_volatile");
     assert_eq!(
         uploaded.url,
-        "https://near.test/cache/near/v1/worker/repo/Repo:Near/standard/x86_64/_volatile/upload%231.rpm"
+        format!(
+            "https://near.test/cache/near/v1/worker/repo/Repo:Near/standard/x86_64/_volatile/upload%231.{suffix}"
+        )
     );
 
     // Upload always targets the scheduled job's shard, never an input shard.
@@ -366,8 +414,14 @@ async fn index(
             let BinaryKind::Package(header) = binary.file.kind else {
                 anyhow::bail!("fixture only indexes installable package files");
             };
+            let (_, suffix) = binary
+                .file
+                .filename
+                .as_str()
+                .split_once('.')
+                .context("missing suffix")?;
             entries.push(FullChange::Select(FullEntry {
-                name: format!("{}.rpm", header.name).parse()?,
+                name: format!("{}.{suffix}", header.name).parse()?,
                 binary_id: binary.id,
             }));
         }
@@ -379,18 +433,24 @@ async fn index(
     Ok(())
 }
 
-async fn enqueue(db: &Db, jobs: &JobFixture) -> anyhow::Result<JobId> {
+async fn enqueue(db: &Db, jobs: &JobFixture, config: &str, suffix: &str) -> anyhow::Result<JobId> {
+    let pin = if suffix == "rpm" {
+        r#"package="header-source" binary="explicit-far.rpm""#
+    } else {
+        r#"package="producer:flavor""#
+    };
     let buildinfo = format!(
         r#"<buildinfo project="Source:Upstream" repository="standard" package="demo:feature">
             <arch>x86_64</arch>
+            {config}
             <srcmd5>{TREE}</srcmd5>
             <path project="_obsrepositories" repository=""/>
             <path project="Repo:Near" repository="standard"/>
             <path project="Repo:Far" repository="standard"/>
             <bdep name="pinned" hdrmd5="{PIN}"/>
             <bdep name="stale" hdrmd5="{PIN}"/>
-            <bdep name="explicit" project="Repo:Far" repository="standard" hdrmd5="{PIN}"/>
-            <bdep name="uploaded" hdrmd5="{PIN}"/>
+            <bdep name="explicit" project="Repo:Far" repository="standard" repoarch="x86_64" {pin} hdrmd5="{PIN}"/>
+            <bdep name="uploaded" binary="upload#1.{suffix}" hdrmd5="{PIN}"/>
             <bdep name="additional-source" repoarch="src"/>
             <bdep name="container:image"/>
         </buildinfo>"#

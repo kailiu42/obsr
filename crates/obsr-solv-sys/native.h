@@ -25,7 +25,7 @@ enum obsr_considered_mode {
 
 typedef struct obsr_keys {
   Id build_id, cookie, external, dod_url, direct_deps_end;
-  Id dod_cookie, dod_resources, annotation, modules;
+  Id dod_cookie, dod_resources, annotation, modules, obs_producer;
 } obsr_keys;
 
 typedef struct obsr_ids {

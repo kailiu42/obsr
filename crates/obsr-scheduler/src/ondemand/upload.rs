@@ -3,11 +3,13 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 
-use obsr_buildrecipe::recipe::RecipeType;
+use obsr_buildrecipe::{prjconf::RepositoryFormat, recipe::RecipeType};
 use obsr_model::{types::FileName, xml};
 use obsr_storage_client::buildinfo::MAX_UPLOAD_BYTES;
 use serde::Deserialize;
 use tonic::Status;
+
+use crate::sources::recipe_format;
 
 const NEWC_MAGIC: &[u8; 6] = b"070701";
 const HEADER_BYTES: usize = 110;
@@ -21,13 +23,14 @@ const MAX_NAME_FIELD_BYTES: usize = 4096;
 
 #[derive(Debug)]
 pub(crate) struct Upload<'input> {
+    pub(crate) format: RepositoryFormat,
     pub(crate) filename: FileName,
     pub(crate) recipe: &'input [u8],
     pub(crate) files: BTreeMap<FileName, &'input [u8]>,
 }
 
 impl<'input> Upload<'input> {
-    pub(crate) fn parse(bytes: &'input [u8], recipe_type: &[u8]) -> Result<Self, Status> {
+    pub(crate) fn parse(bytes: &'input [u8], configured: RepositoryFormat) -> Result<Self, Status> {
         if bytes.len() > MAX_UPLOAD_BYTES {
             return Err(Status::invalid_argument("buildinfo upload is too large"));
         }
@@ -35,11 +38,14 @@ impl<'input> Upload<'input> {
             if bytes.is_empty() {
                 return Err(no_recipe());
             }
-            if recipe_type != b"spec" {
-                return Err(unsupported_recipe());
-            }
+            let filename = match configured {
+                RepositoryFormat::Rpm => "build.spec",
+                RepositoryFormat::Debian => "build.dsc",
+                RepositoryFormat::Arch => "PKGBUILD",
+            };
             return Ok(Self {
-                filename: "build.spec".parse().expect("static spec filename is valid"),
+                format: configured,
+                filename: filename.parse().expect("static recipe filename is valid"),
                 recipe: bytes,
                 files: BTreeMap::new(),
             });
@@ -73,13 +79,14 @@ impl<'input> Upload<'input> {
             check_services(service)?;
         }
         let name = recipe_name.ok_or_else(no_recipe)?;
-        if RecipeType::from_recipe_name(name.as_bytes()) != Some(RecipeType::Spec) {
-            return Err(unsupported_recipe());
-        }
+        let format = RecipeType::from_recipe_name(name.as_bytes())
+            .and_then(recipe_format)
+            .ok_or_else(|| Status::invalid_argument("unsupported build recipe type"))?;
         let (filename, &recipe) = files
             .get_key_value(name)
             .expect("selected member was inserted into files");
         Ok(Self {
+            format,
             filename: filename.clone(),
             recipe,
             files,
@@ -202,10 +209,6 @@ fn no_recipe() -> Status {
     Status::invalid_argument("no build recipe file found")
 }
 
-fn unsupported_recipe() -> Status {
-    Status::invalid_argument("unsupported build recipe type (only spec is supported)")
-}
-
 fn invalid_archive(detail: impl Display) -> Status {
     Status::invalid_argument(format!("invalid cpio archive: {detail}"))
 }
@@ -255,7 +258,8 @@ mod tests {
     }
 
     fn rejected(bytes: &[u8], message: &str) {
-        let error = Upload::parse(bytes, b"spec").expect_err("invalid upload must be rejected");
+        let error = Upload::parse(bytes, RepositoryFormat::Rpm)
+            .expect_err("invalid upload must be rejected");
         assert_eq!(error.code(), Code::InvalidArgument);
         assert_eq!(error.message(), message);
     }
@@ -264,13 +268,15 @@ mod tests {
     fn recipe_follows_archive_order_and_overrides_project_type() {
         let mut bytes = archive(&[
             ("deps", b"local-deps"),
-            ("z.spec", b"first"),
-            ("a.spec", b"second"),
+            ("_service:gen:PKGBUILD", b"first"),
+            ("A.spec", b"second"),
             ("_service", b"<services><service mode='manual'/></services>"),
         ]);
         bytes.resize(bytes.len().next_multiple_of(512), 0);
-        let upload = Upload::parse(&bytes, b"dsc").expect("cpio supplies its own recipe type");
-        assert_eq!(upload.filename.as_str(), "z.spec");
+        let upload = Upload::parse(&bytes, RepositoryFormat::Debian)
+            .expect("cpio classifies its first recipe");
+        assert_eq!(upload.format, RepositoryFormat::Arch);
+        assert_eq!(upload.filename.as_str(), "_service:gen:PKGBUILD");
         assert_eq!(upload.recipe, b"first");
         assert_eq!(
             upload.files.get("deps").copied(),
@@ -280,27 +286,37 @@ mod tests {
 
     #[test]
     fn plain_recipe_uses_project_type() {
-        let bytes = b"Name: example\n";
-        assert_eq!(
-            Upload::parse(bytes, b"spec").expect("spec input").recipe,
-            bytes
-        );
-        let error = Upload::parse(bytes, b"dsc").expect_err("only spec is supported");
-        assert_eq!(error.code(), Code::InvalidArgument);
-        assert_eq!(
-            error.message(),
-            "unsupported build recipe type (only spec is supported)"
-        );
+        let bytes = b"Source: example\n";
+        let upload = Upload::parse(bytes, RepositoryFormat::Debian).expect("raw Debian control");
+        assert_eq!(upload.format, RepositoryFormat::Debian);
+        assert_eq!(upload.recipe, bytes);
         rejected(b"", "no build recipe file found");
+    }
+
+    #[test]
+    fn archive_accepts_flat_debian_recipes_but_not_a_tree_path() {
+        for name in ["upload.dsc", "debian.control"] {
+            let bytes = archive(&[(name, b"Source: example\n")]);
+            let upload = Upload::parse(&bytes, RepositoryFormat::Rpm)
+                .expect("flat Debian recipe names are valid");
+            assert_eq!(upload.format, RepositoryFormat::Debian);
+            assert_eq!(upload.filename.as_str(), name);
+        }
+        rejected(
+            &archive(&[("debian/control", b"Source: example\n")]),
+            "invalid cpio archive: invalid member filename",
+        );
     }
 
     #[test]
     fn rejects_missing_recipe_and_unsupported_members() {
         rejected(&archive(&[("deps", b"")]), "no build recipe file found");
-        rejected(
-            &archive(&[("upload.dsc", b""), ("upload.spec", b"")]),
-            "unsupported build recipe type (only spec is supported)",
-        );
+        for first in ["README", "APKBUILD"] {
+            rejected(
+                &archive(&[(first, b""), ("upload.spec", b"")]),
+                "unsupported build recipe type",
+            );
+        }
         rejected(
             &archive(&[("upload.spec", b""), ("buildenv", b"")]),
             "buildenv is not supported yet",

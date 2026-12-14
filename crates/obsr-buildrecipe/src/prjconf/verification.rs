@@ -16,16 +16,63 @@
 //!   one edit of up to 2 bytes each), and that `after_last_macro_close` (6
 //!   bytes) and `last_open_macro_block` (8 bytes) return subslices of their
 //!   input without panicking.
+//! - Format validation accepts only the supported matching triplets, across
+//!   missing and up to two repository names after option separation.
 //!
 //! Not proven here: preprocessing, whole-config parsing, and `combine_configs`
 //! (see the proptest properties for idempotence and layer order).
 
 use super::{
+    RepositoryFormat,
     combine::{from_scratch_prefix, starts_with_ignore_case, trim_space},
     directives::{ListField, ListOp},
+    format::validate_formats,
     trim_space_start,
 };
 use crate::perl::{is_space, lc_ascii};
+
+#[kani::proof]
+#[kani::unwind(15)]
+fn validates_recipe_binary_and_publication_format_combinations() {
+    let recipes: [&[u8]; 5] = [b"spec", b"dsc", b"arch", b"apk", b"UNDEFINED"];
+    let binaries: [&[u8]; 5] = [b"rpm", b"deb", b"arch", b"apk", b"UNDEFINED"];
+    let publications: [&[u8]; 6] = [
+        b"rpm-md-legacy",
+        b"debian",
+        b"arch",
+        b"apk",
+        b"rpm-md",
+        b"unknown",
+    ];
+    let recipe = kani::any_where(|&i: &usize| i < recipes.len());
+    let binary = kani::any_where(|&i: &usize| i < binaries.len());
+    let first = kani::any_where(|&i: &usize| i < publications.len());
+    let second = kani::any_where(|&i: &usize| i < publications.len());
+    let count = kani::any_where(|&i: &usize| i <= 2);
+    let values = [publications[first], publications[second]];
+    let result = validate_formats(
+        recipes[recipe],
+        binaries[binary],
+        values[..count].iter().copied(),
+    );
+
+    let expected = if recipe == binary
+        && recipe < 3
+        && (count == 0 || first == recipe || (recipe == 0 && first == 4))
+        && (count < 2 || second == recipe || (recipe == 0 && second == 4))
+    {
+        Some(
+            [
+                RepositoryFormat::Rpm,
+                RepositoryFormat::Debian,
+                RepositoryFormat::Arch,
+            ][recipe],
+        )
+    } else {
+        None
+    };
+    assert!(result.ok() == expected);
+}
 
 fn bytes<const N: usize>(array: &[u8; N]) -> &[u8] {
     let len: usize = kani::any_where(|&len| len <= N);

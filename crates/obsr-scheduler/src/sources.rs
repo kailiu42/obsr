@@ -10,12 +10,14 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail, ensure};
 use bstr::BString;
 use futures_util::future::BoxFuture;
-use md5::{Digest as _, Md5 as HashMd5};
 use moka::future::Cache;
 use obsr_buildrecipe::expand::{IntrepoOptions, MemRepo};
-use obsr_buildrecipe::prjconf::{BuildConfig, merged_config, read_config};
+use obsr_buildrecipe::findfile::find_recipe;
+use obsr_buildrecipe::prjconf::{
+    BuildConfig, RepositoryFormat, effective_format, merged_config, read_config,
+};
 use obsr_buildrecipe::recipe::{
-    PackageIncludes, RecipeContext, RecipeError, RecipeInfo, RecipeParser, RecipeType,
+    PackageIncludes, RecipeContext, RecipeInfo, RecipeParser, RecipeType,
 };
 use obsr_buildrecipe::spec::MAX_INPUT_BYTES;
 use obsr_db::build::scheduling::{
@@ -35,6 +37,7 @@ use obsr_storage_client::{
     StorageClient,
     v1::{ExpandRequest, ExpandResponse},
 };
+use sha2::{Digest as _, Sha256 as HashSha256};
 use sqlx::{PgPool, PgTransaction};
 use tonic::Status;
 
@@ -56,6 +59,8 @@ pub struct Prepared {
     pub target: Prpa,
     /// Effective parsed project configuration.
     pub config: BuildConfig,
+    /// Effective configurations for the other architectures in the same repository.
+    pub(crate) other_configs: BTreeMap<Arch, BuildConfig>,
     /// Snapshot text by project, shared by all its repository layers.
     pub(crate) configs: BTreeMap<i64, Option<String>>,
     /// Destination project's flag rules in declaration order.
@@ -122,7 +127,7 @@ impl PreparedPackage {
         Some(Status::invalid_argument(message))
     }
 
-    /// Reports exclusion by the parsed spec's `ExclusiveArch` or `ExcludeArch`.
+    /// Reports exclusion by the parsed recipe's architecture restrictions.
     #[must_use]
     pub fn recipe_excluded(&self, arch: &Arch, config: &BuildConfig) -> bool {
         self.recipe
@@ -157,6 +162,8 @@ fn excludes_arch(recipe: &RecipeInfo, arch: &Arch, config: &BuildConfig) -> bool
 /// A parsed build recipe and the real manifest filename from which it was read.
 #[derive(Clone, Debug)]
 pub struct PreparedRecipe {
+    /// Actual recipe type selected from the manifest or upload.
+    pub kind: RecipeType,
     /// Name as materialized in the worker's source directory.
     pub file: FileName,
     /// Parser result shared by target checks with the same inputs.
@@ -178,6 +185,24 @@ pub enum SetupError {
     /// No build type was explicitly set or could be inferred.
     #[error("no build type ({0})")]
     MissingBuildType(ProjectName),
+    /// A declared architecture has an invalid recipe, binary or repository format.
+    #[error("project config for {arch}: {detail}")]
+    InvalidFormat {
+        /// Architecture whose configuration failed.
+        arch: Arch,
+        /// The incompatible or unknown directives.
+        detail: String,
+    },
+    /// Each architecture must build and publish the same format within one repository.
+    #[error(
+        "project config: Type/Binarytype/Repotype differ across architectures ({first}, {second})"
+    )]
+    MixedFormats {
+        /// The first architecture and its effective format.
+        first: String,
+        /// The second architecture and its effective format.
+        second: String,
+    },
     /// Host architectures must be recognized by OBS.
     #[error("bad hostarch ({0})")]
     BadHostArch(BString),
@@ -280,7 +305,7 @@ impl SourceProvider for StorageClient {
     }
 }
 
-/// Parses a selected RPM recipe under the target's configuration.
+/// Parses a selected recipe under the target's configuration.
 pub trait RecipeSource: Send + Sync {
     /// Extracts metadata consumed by the scheduler's dependency bridge.
     ///
@@ -289,6 +314,7 @@ pub trait RecipeSource: Send + Sync {
     /// Returns a diagnostic to use for a broken recipe.
     fn parse(
         &self,
+        kind: RecipeType,
         config: &BuildConfig,
         input: &[u8],
         context: &RecipeContext<'_>,
@@ -300,16 +326,31 @@ struct ProductionRecipe;
 impl RecipeSource for ProductionRecipe {
     fn parse(
         &self,
+        kind: RecipeType,
         config: &BuildConfig,
         input: &[u8],
         context: &RecipeContext<'_>,
     ) -> Result<RecipeInfo> {
-        let parser = match RecipeParser::new(RecipeType::Spec, config) {
-            Ok(parser) => parser,
-            Err(RecipeError::Unsupported(_)) => bail!("recipe type spec is not enabled"),
-            Err(error) => return Err(error.into()),
-        };
-        parser.parse(input, context).context("parse error")
+        RecipeParser::new(kind, config)?
+            .parse(input, context)
+            .context("parse error")
+    }
+}
+
+pub(crate) fn recipe_format(kind: RecipeType) -> Option<RepositoryFormat> {
+    match kind {
+        RecipeType::Spec => Some(RepositoryFormat::Rpm),
+        RecipeType::Dsc => Some(RepositoryFormat::Debian),
+        RecipeType::Arch => Some(RepositoryFormat::Arch),
+        _ => None,
+    }
+}
+
+fn recipe_type(format: RepositoryFormat) -> RecipeType {
+    match format {
+        RepositoryFormat::Rpm => RecipeType::Spec,
+        RepositoryFormat::Debian => RecipeType::Dsc,
+        RepositoryFormat::Arch => RecipeType::Arch,
     }
 }
 
@@ -345,8 +386,9 @@ struct LinkKey {
 struct RecipeKey {
     project: ProjectName,
     srcmd5: SrcMd5,
-    config_md5: [u8; 16],
+    config_sha256: [u8; 32],
     arch: Arch,
+    format: RepositoryFormat,
     // Identical files can expand @OBS_PACKAGE@ and @BUILD_FLAVOR@ differently.
     name: MultibuildName,
     file: FileName,
@@ -356,7 +398,8 @@ struct TargetContext<'a> {
     pool: &'a PgPool,
     target: &'a Prpa,
     config: Arc<BuildConfig>,
-    config_md5: [u8; 16],
+    config_sha256: [u8; 32],
+    format: RepositoryFormat,
 }
 
 struct ProjectSource<'a> {
@@ -497,7 +540,12 @@ impl Sources {
         };
         let mut snapshot = ProjectSnapshot::load(tx, target, path, selection).await?;
         let prpa = to_prpa(target);
-        let (mut config, _) = snapshot.config(&prpa, path)?;
+        let RepositoryConfigs {
+            current: config,
+            others: other_configs,
+            format,
+            ..
+        } = repository_configs(target, path, &snapshot.configs)?;
         let project_flags = snapshot.take_project_flags(target.project_id)?;
         let flags = snapshot
             .projects
@@ -507,9 +555,10 @@ impl Sources {
 
         let sources = self.clone();
         let origin_project = target.project.clone();
-        let (config, packages, deps) = tokio::task::spawn_blocking(move || {
-            let upload = Upload::parse(&upload, config.recipe_type.as_slice())?;
-            config.recipe_type = "spec".into();
+        let (config, name, prepared, deps) = tokio::task::spawn_blocking(move || {
+            let upload = Upload::parse(&upload, format)?;
+            let kind = recipe_type(upload.format);
+            let type_name = upload.format.recipe();
             let includes = PackageIncludes::new(
                 upload
                     .files
@@ -528,52 +577,48 @@ impl Sources {
             }
             context.recipe_name = Some(upload.filename.as_str().as_bytes());
             context.includes = Some(&includes);
-            let parsed = sources.inner.recipe.parse(&config, upload.recipe, &context);
-            let selected_file = Some(upload.filename.clone());
-            let (recipe, error) = match parsed {
-                Ok(info) => (
-                    Some(PreparedRecipe {
-                        file: upload.filename,
-                        info: Arc::new(info),
-                    }),
-                    None,
-                ),
-                Err(error) => (None, Some(format!("{error:#}"))),
-            };
-            let deps = if recipe.is_some() {
-                upload.files.get("deps").map(|data| {
-                    MemRepo::parse(
-                        data,
-                        IntrepoOptions {
-                            testcase_format: true,
-                            no_file_deps: config.fileprovides.is_empty(),
-                        },
-                    )
-                })
-            } else {
-                None
-            };
-            Ok::<_, Status>((
-                config,
-                BTreeMap::from([(
-                    package,
-                    PreparedPackage {
-                        origin_project,
-                        origin: LinkOrigin::Own,
-                        flags,
-                        revision: None,
-                        srcmd5: None,
-                        verifymd5: None,
-                        vrev: None,
-                        constraintsmd5: None,
-                        selected_file,
-                        recipe,
-                        source_error: None,
-                        error,
+            let info = sources
+                .inner
+                .recipe
+                .parse(kind, &config, upload.recipe, &context)
+                .map_err(|error| {
+                    Status::invalid_argument(format!(
+                        "could not parse build description ({type_name}): {error:#}"
+                    ))
+                })?;
+            if info.name.is_none() {
+                return Err(Status::invalid_argument(format!(
+                    "could not parse name in build description ({type_name})"
+                )));
+            }
+            let deps = upload.files.get("deps").map(|data| {
+                MemRepo::parse(
+                    data,
+                    IntrepoOptions {
+                        testcase_format: true,
+                        no_file_deps: config.fileprovides.is_empty(),
                     },
-                )]),
-                deps,
-            ))
+                )
+            });
+            let prepared = PreparedPackage {
+                origin_project,
+                origin: LinkOrigin::Own,
+                flags,
+                revision: None,
+                srcmd5: None,
+                verifymd5: None,
+                vrev: None,
+                constraintsmd5: None,
+                selected_file: None,
+                recipe: Some(PreparedRecipe {
+                    kind,
+                    file: upload.filename,
+                    info: Arc::new(info),
+                }),
+                source_error: None,
+                error: None,
+            };
+            Ok((config, package, prepared, deps))
         })
         .await??;
         let solv = self.load_solv(path).await?;
@@ -581,12 +626,13 @@ impl Sources {
             Prepared {
                 target: prpa,
                 config,
+                other_configs,
                 configs: snapshot.configs,
                 project_flags,
                 linked_build: target.linked_build,
                 links: Vec::new(),
                 link_projects: Vec::new(),
-                packages,
+                packages: BTreeMap::from([(name, prepared)]),
                 solv,
             },
             deps,
@@ -615,7 +661,12 @@ impl Sources {
         requested: Option<&MultibuildName>,
     ) -> Result<Prepared> {
         let prpa = to_prpa(target);
-        let (config, config_text) = snapshot.config(&prpa, path)?;
+        let RepositoryConfigs {
+            current: config,
+            others: other_configs,
+            format,
+            text,
+        } = repository_configs(target, path, &snapshot.configs)?;
         // Preserve the scheduler's fail-fast behavior on missing solver data.
         // On demand, validate source errors before doing repository I/O.
         let solv = if requested.is_none() {
@@ -628,7 +679,8 @@ impl Sources {
             pool,
             target: &prpa,
             config: Arc::new(config),
-            config_md5: HashMd5::digest(config_text.as_bytes()).into(),
+            config_sha256: HashSha256::digest(text).into(),
+            format,
         };
         let project_flags = snapshot.take_project_flags(target.project_id)?;
         let mut packages = BTreeMap::new();
@@ -708,6 +760,7 @@ impl Sources {
         Ok(Prepared {
             target: prpa,
             config,
+            other_configs,
             configs: snapshot.configs,
             project_flags,
             linked_build: target.linked_build,
@@ -864,35 +917,55 @@ impl Sources {
         if output.source_error.is_some() {
             return;
         }
-        let stem = name
-            .as_str()
-            .strip_prefix(base.as_str())
-            .and_then(|suffix| suffix.strip_prefix(':'))
-            .unwrap_or(base.as_str());
         if let Some(kind) = package_type(tree) {
             output.error = Some(format!("package type {kind} is not supported yet"));
-        } else if context.config.recipe_type.as_slice() != b"spec" {
-            let kind = String::from_utf8_lossy(context.config.recipe_type.as_slice());
-            output.error = Some(format!("build type {kind} is not supported yet"));
-        } else if let Some(file) = select_spec(stem, context.target.repository(), tree) {
-            let file = file.clone();
-            output.selected_file = Some(file.clone());
-            let key = RecipeKey {
-                project: output.origin_project.clone(),
-                srcmd5: srcmd5.clone(),
-                config_md5: context.config_md5,
-                arch: context.target.arch().clone(),
-                name: name.clone(),
-                file: file.clone(),
-            };
-            match self.parse_recipe(context, key, base, tree).await {
-                // bs_srcserver:1959-1963 checks the name before architecture exclusions.
-                Ok(info) if info.name.is_none() => {
-                    output.error = Some(format!("can not parse name from {}", file.as_str()));
-                }
-                Ok(info) => output.recipe = Some(PreparedRecipe { file, info }),
-                Err(error) => output.error = Some(format!("{error:#}")),
+            return;
+        }
+        let recipe_context = RecipeContext::for_package(name.as_str().as_bytes());
+        let stem = recipe_context
+            .build_flavor
+            .unwrap_or(base.as_str().as_bytes());
+        let kind = recipe_type(context.format);
+        let Some(TreeEntry::File {
+            name: file,
+            md5,
+            sha256,
+            ..
+        }) = select_recipe_file(stem, context.target.repository(), kind, tree)
+        else {
+            return;
+        };
+        output.selected_file = Some(file.clone());
+        // findfile also recognizes image recipes, which this scheduler does not support.
+        if RecipeType::from_recipe_name(file.as_str().as_bytes()) != Some(kind) {
+            output.error = Some(format!("unsupported build recipe: {file}"));
+            return;
+        }
+        let key = RecipeKey {
+            project: output.origin_project.clone(),
+            srcmd5: srcmd5.clone(),
+            config_sha256: context.config_sha256,
+            arch: context.target.arch().clone(),
+            format: context.format,
+            name: name.clone(),
+            file: file.clone(),
+        };
+        match self
+            .parse_recipe(context, key, base, tree, (md5, sha256))
+            .await
+        {
+            // bs_srcserver:1959-1963 checks the name before architecture exclusions.
+            Ok(info) if info.name.is_none() => {
+                output.error = Some(format!("can not parse name from {file}"));
             }
+            Ok(info) => {
+                output.recipe = Some(PreparedRecipe {
+                    kind,
+                    file: file.clone(),
+                    info,
+                });
+            }
+            Err(error) => output.error = Some(format!("{error:#}")),
         }
     }
 
@@ -972,16 +1045,16 @@ impl Sources {
         key: RecipeKey,
         base: &PackageName,
         tree: &Arc<Vec<TreeEntry>>,
+        (md5, sha256): (&Md5, &Sha256),
     ) -> Result<Arc<RecipeInfo>> {
         if let Some(info) = self.inner.recipes.get(&key).await {
             return Ok(info);
         }
-        let (md5, sha256) =
-            file_digests(tree, key.file.as_str()).context("recipe entry missing")?;
         let input = self
             .blob(&key.project, base, md5, sha256, &key.file)
             .await?;
         let cfg = Arc::clone(&context.config);
+        let kind = recipe_type(context.format);
         let sources = self.clone();
         let project = key.project.clone();
         let package = base.clone();
@@ -1017,7 +1090,7 @@ impl Sources {
             // A filename fallback would hide a missing Name from select_recipe.
             let mut context = RecipeContext::for_package(name.as_str().as_bytes());
             context.includes = Some(&includes);
-            let result = sources.inner.recipe.parse(&cfg, &input, &context);
+            let result = sources.inner.recipe.parse(kind, &cfg, &input, &context);
             match read_error.into_inner() {
                 Some(error) => Err(error),
                 None => result,
@@ -1145,34 +1218,91 @@ impl ProjectSnapshot {
             .context("target project missing from source snapshot")?;
         Ok(std::mem::take(&mut project.flags))
     }
+}
 
-    fn config(&self, target: &Prpa, path: &[SchedulingTarget]) -> Result<(BuildConfig, String)> {
-        let last_project = &path
-            .last()
-            .context("search path must include its destination")?
-            .project;
-        let layers = path.iter().rev().filter_map(|repo| {
-            let config = self.configs.get(&repo.project_id)?.as_deref()?;
-            Some((repo.project.as_str(), repo.repository.as_str(), config))
-        });
-        let text = merged_config(target.project().as_str(), layers)
-            .ok_or_else(|| SetupError::MissingConfig(last_project.clone()))?;
-        let config = read_config(target.arch().as_str().as_bytes(), text.as_bytes());
-        if let Some(error) = &config.parse_error {
-            return Err(SetupError::ProjectConfig(error.clone()).into());
+struct RepositoryConfigs {
+    current: BuildConfig,
+    others: BTreeMap<Arch, BuildConfig>,
+    format: RepositoryFormat,
+    text: String,
+}
+
+fn repository_configs(
+    target: &SchedulingTarget,
+    path: &[SchedulingTarget],
+    configs: &BTreeMap<i64, Option<String>>,
+) -> Result<RepositoryConfigs> {
+    let last_project = &path
+        .last()
+        .context("search path must include its destination")?
+        .project;
+    let layers = path.iter().rev().filter_map(|repo| {
+        let config = configs.get(&repo.project_id)?.as_deref()?;
+        Some((repo.project.as_str(), repo.repository.as_str(), config))
+    });
+    let text = merged_config(target.project.as_str(), layers)
+        .ok_or_else(|| SetupError::MissingConfig(last_project.clone()))?;
+    Ok(validate_architectures(
+        &target.target.arch,
+        &target.architectures,
+        text,
+        last_project,
+    )?)
+}
+
+fn validate_architectures(
+    requested: &Arch,
+    architectures: &[Arch],
+    text: String,
+    last_project: &ProjectName,
+) -> Result<RepositoryConfigs, SetupError> {
+    let parse = |arch: &Arch| {
+        let config = read_config(arch.as_str().as_bytes(), text.as_bytes());
+        if let Some(error) = config.parse_error {
+            return Err(SetupError::ProjectConfig(error));
         }
         if let Some(hostarch) = &config.hostarch
             && !KNOWN_ARCHS
                 .iter()
                 .any(|arch| arch.as_bytes() == hostarch.as_slice())
         {
-            return Err(SetupError::BadHostArch(hostarch.clone()).into());
+            return Err(SetupError::BadHostArch(hostarch.clone()));
         }
         if config.recipe_type.as_slice() == b"UNDEFINED" {
-            return Err(SetupError::MissingBuildType(last_project.clone()).into());
+            return Err(SetupError::MissingBuildType(last_project.clone()));
         }
-        Ok((config, text))
+        let format = effective_format(&config).map_err(|detail| SetupError::InvalidFormat {
+            arch: arch.clone(),
+            detail,
+        })?;
+        Ok((config, format))
+    };
+    let (current, format) = parse(requested)?;
+    let mut others = BTreeMap::new();
+    for arch in architectures.iter().filter(|arch| *arch != requested) {
+        let (config, other_format) = parse(arch)?;
+        if format != other_format {
+            let describe = |arch: &Arch, format: RepositoryFormat| {
+                format!(
+                    "{arch}: {}/{}/{}",
+                    format.recipe(),
+                    format.binary(),
+                    format.repository()
+                )
+            };
+            return Err(SetupError::MixedFormats {
+                first: describe(requested, format),
+                second: describe(arch, other_format),
+            });
+        }
+        others.insert(arch.clone(), config);
     }
+    Ok(RepositoryConfigs {
+        current,
+        others,
+        format,
+        text,
+    })
 }
 
 fn check_target(target: &SchedulingTarget) -> Result<()> {
@@ -1236,78 +1366,20 @@ fn package_type(tree: &[TreeEntry]) -> Option<&'static str> {
     })
 }
 
-fn file_digests<'a>(tree: &'a [TreeEntry], name: &str) -> Option<(&'a Md5, &'a Sha256)> {
-    tree.iter().find_map(|entry| match entry {
-        TreeEntry::File {
-            name: file,
-            md5,
-            sha256,
-            ..
-        } if file.as_str() == name => Some((md5, sha256)),
-        _ => None,
-    })
-}
-
-/// Selects an RPM spec as in `bs_srcserver::findfile`, with a repository set.
-fn select_spec<'a>(
-    package: &str,
+fn select_recipe_file<'a>(
+    package: &[u8],
     repository: &RepoName,
+    kind: RecipeType,
     tree: &'a [TreeEntry],
-) -> Option<&'a FileName> {
-    let mut files: BTreeMap<&str, &FileName> = tree
-        .iter()
-        .filter_map(|entry| match entry {
-            TreeEntry::File { name, .. } => Some((name.as_str(), name)),
-            _ => None,
-        })
-        .collect();
-    if files.contains_key("_service") {
-        let aliases: Vec<_> = files
-            .keys()
-            .filter_map(|&name| Some((name, name.strip_prefix("_service:")?.rsplit_once(':')?.1)))
-            .collect();
-        for (real, alias) in aliases {
-            if let Some(file) = files.remove(real) {
-                files.insert(alias, file);
-            }
-        }
-    }
-    let exact = |stem: &str| files.get(format!("{stem}.spec").as_str()).copied();
-    let repository_stem = format!("{package}-{repository}");
-    if let Some(spec) = exact(&repository_stem).or_else(|| exact(package)) {
-        return Some(spec);
-    }
-    let mut base = package;
-    while let Some((prefix, _)) = base.rsplit_once('.') {
-        if let Some(spec) = exact(prefix) {
-            return Some(spec);
-        }
-        base = prefix;
-    }
-    let mut candidates = files.iter().filter(|(alias, _)| alias.ends_with(".spec"));
-    let first = candidates.next()?;
-    let Some(second) = candidates.next() else {
-        return Some(first.1);
-    };
-    let starts_with = |name: &str, prefix: &str| {
-        name.as_bytes()
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-    };
-    let mut matching = [first, second]
-        .into_iter()
-        .chain(candidates)
-        .filter(|(alias, _)| starts_with(alias, package));
-    let first = matching.next()?;
-    let Some(second) = matching.next() else {
-        return Some(first.1);
-    };
-    let mut matching_repo = [first, second]
-        .into_iter()
-        .chain(matching)
-        .filter(|(alias, _)| starts_with(alias, &repository_stem));
-    let winner = matching_repo.next()?;
-    matching_repo.next().is_none().then_some(*winner.1)
+) -> Option<&'a TreeEntry> {
+    let names = tree.iter().filter_map(|entry| match entry {
+        TreeEntry::File { name, .. } => Some(name.as_str().as_bytes()),
+        _ => None,
+    });
+    let selected = find_recipe(names, package, Some(repository.as_str().as_bytes()), kind)?;
+    tree.iter().find(|entry| {
+        matches!(entry, TreeEntry::File { name, .. } if name.as_str().as_bytes() == selected)
+    })
 }
 
 #[cfg(test)]
@@ -1336,9 +1408,9 @@ mod tests {
             file("_service:z:widget-standard.spec"),
             file("widget-standard.spec"),
         ];
-        let selected = select_spec("widget", &"standard".parse()?, &tree);
+        let selected = select_recipe_file(b"widget", &"standard".parse()?, RecipeType::Spec, &tree);
         assert_eq!(
-            selected.map(FileName::as_str),
+            selected.map(TreeEntry::name),
             Some("_service:z:widget-standard.spec")
         );
         Ok(())
@@ -1346,11 +1418,17 @@ mod tests {
 
     #[test]
     fn multiple_specs_require_a_unique_package_or_repository_match() -> Result<()> {
-        let package = "Widget";
+        let package = b"Widget";
         let repository = "standard".parse()?;
         let dotted = [file("Widget.spec"), file("related.spec")];
         assert_eq!(
-            select_spec("Widget.variant.debug", &repository, &dotted).map(FileName::as_str),
+            select_recipe_file(
+                b"Widget.variant.debug",
+                &repository,
+                RecipeType::Spec,
+                &dotted
+            )
+            .map(TreeEntry::name),
             Some("Widget.spec")
         );
         let tree = [
@@ -1359,10 +1437,10 @@ mod tests {
             file("Widget-test.spec"),
         ];
         assert_eq!(
-            select_spec(package, &repository, &tree).map(FileName::as_str),
+            select_recipe_file(package, &repository, RecipeType::Spec, &tree).map(TreeEntry::name),
             Some("widget-standard-extra.spec")
         );
-        assert!(select_spec(package, &"other".parse()?, &tree).is_none());
+        assert!(select_recipe_file(package, &"other".parse()?, RecipeType::Spec, &tree).is_none());
         Ok(())
     }
 
@@ -1376,10 +1454,63 @@ mod tests {
         ];
         for (index, entry) in tree.iter().enumerate() {
             assert_eq!(
-                select_spec("extra", &repository, &tree[..=index]).map(FileName::as_str),
+                select_recipe_file(b"extra", &repository, RecipeType::Spec, &tree[..=index])
+                    .map(TreeEntry::name),
                 Some(entry.name())
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn debian_falls_back_to_control_after_ambiguous_descriptors() -> Result<()> {
+        let tree = [
+            file("pkg-one.dsc"),
+            file("pkg-two.dsc"),
+            file("pkg.spec"),
+            file("_service"),
+            file("_service:generated:debian.control"),
+            file("_service:generated:PKGBUILD"),
+            file("PKGBUILD"),
+        ];
+        let repository = "standard".parse()?;
+        for (kind, expected) in [
+            (RecipeType::Dsc, "_service:generated:debian.control"),
+            (RecipeType::Arch, "_service:generated:PKGBUILD"),
+        ] {
+            assert_eq!(
+                select_recipe_file(b"pkg", &repository, kind, &tree).map(TreeEntry::name),
+                Some(expected)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn architecture_validation_keeps_conditional_configs_but_rejects_mixed_formats() -> Result<()> {
+        let x86: Arch = "x86_64".parse()?;
+        let arm: Arch = "aarch64".parse()?;
+        let architectures = [x86.clone(), arm.clone()];
+        let project = "Main".parse()?;
+        let debian = "Type: dsc\n%ifarch aarch64\nPreinstall: arm-tool\n%endif\n";
+        let config = validate_architectures(&x86, &architectures, debian.into(), &project)?;
+        assert_eq!(config.format, RepositoryFormat::Debian);
+        assert!(config.current.preinstall.is_empty());
+        assert_eq!(config.others[&arm].preinstall, [BString::from("arm-tool")]);
+
+        let mixed = "Type: dsc\n%ifarch aarch64\nType: arch\n%endif\n";
+        for requested in [&x86, &arm] {
+            assert!(matches!(
+                validate_architectures(requested, &architectures, mixed.into(), &project),
+                Err(SetupError::MixedFormats { .. })
+            ));
+        }
+        let bad = "Type: dsc\n%ifarch aarch64\nBinarytype: rpm\n%endif\n";
+        assert!(matches!(
+            validate_architectures(&x86, &architectures, bad.into(), &project),
+            Err(SetupError::InvalidFormat { arch, detail })
+                if arch == arm && detail.contains("Binarytype")
+        ));
         Ok(())
     }
 
@@ -1402,6 +1533,34 @@ mod tests {
         assert!(!excludes_arch(&recipe, &arch, &config));
         recipe.badarch = recipe.exclarch.take();
         assert!(excludes_arch(&recipe, &arch, &config));
+        Ok(())
+    }
+
+    #[test]
+    fn debian_and_arch_recipes_exclude_foreign_architectures() -> Result<()> {
+        let native: Arch = "x86_64".parse()?;
+        let foreign: Arch = "aarch64".parse()?;
+        for (kind, recipe) in [
+            (
+                RecipeType::Dsc,
+                b"Source: widget\nArchitecture: amd64\n".as_slice(),
+            ),
+            (
+                RecipeType::Arch,
+                b"pkgname=widget\npkgver=1\narch=(x86_64)\n".as_slice(),
+            ),
+        ] {
+            for (arch, excluded) in [(&native, false), (&foreign, true)] {
+                let config = read_config(arch.as_str().as_bytes(), b"");
+                let info =
+                    ProductionRecipe.parse(kind, &config, recipe, &RecipeContext::default())?;
+                assert_eq!(
+                    excludes_arch(&info, arch, &config),
+                    excluded,
+                    "{kind:?}: {arch}"
+                );
+            }
+        }
         Ok(())
     }
 }

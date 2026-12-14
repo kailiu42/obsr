@@ -10,9 +10,8 @@ use anyhow::{Context, Result};
 use futures_util::future::BoxFuture;
 use md5::{Digest as _, Md5 as DigestMd5};
 use obsr_buildrecipe::{
-    prjconf::BuildConfig,
-    recipe::{RecipeContext, RecipeInfo},
-    spec::{SpecOptions, SpecParser},
+    prjconf::{BuildConfig, RepositoryFormat, effective_format, read_config},
+    recipe::{RecipeContext, RecipeInfo, RecipeType, parse_typed},
 };
 use obsr_db::{
     build::{
@@ -46,7 +45,7 @@ use obsr_scheduler::{
     solv::{RepositorySolv, SolvProvider},
     sources::{RecipeSource, SourceProvider, Sources},
 };
-use obsr_solv::{BinaryInfo, Pool};
+use obsr_solv::{BinaryInfo, DistType, Pool};
 use obsr_storage_client::{
     CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardEndpoint, ShardId, ShardKind,
     ShardRouter, StorageClient, v1::ExpandResponse,
@@ -104,6 +103,10 @@ struct Package {
 struct Binary {
     source: Option<String>,
     hdrmd5: Option<String>,
+    arch: Option<String>,
+    epoch: Option<String>,
+    version: Option<String>,
+    release: Option<String>,
     provides: Vec<String>,
     requires: Vec<String>,
 }
@@ -264,16 +267,17 @@ impl SourceProvider for FixtureSources {
     }
 }
 
-struct TestSpecParser;
+struct FixtureRecipe;
 
-impl RecipeSource for TestSpecParser {
+impl RecipeSource for FixtureRecipe {
     fn parse(
         &self,
+        kind: RecipeType,
         config: &BuildConfig,
         input: &[u8],
         context: &RecipeContext<'_>,
     ) -> Result<RecipeInfo> {
-        Ok(SpecParser::new(config).parse(input, context, SpecOptions::obs_backend())?)
+        Ok(parse_typed(kind, config, input, context)?)
     }
 }
 
@@ -325,7 +329,13 @@ impl SolvProvider for SolvFixtures {
             if let Some((pool, repo, update)) = after_read {
                 let mut tx = pool.begin().await?;
                 update(&mut tx, &repo).await?;
-                let next = read_solv(&mut tx, target.project().as_str(), &repo).await?;
+                let next = read_solv(
+                    &mut tx,
+                    target.project().as_str(),
+                    &repo,
+                    RepositoryFormat::Rpm,
+                )
+                .await?;
                 tx.commit().await?;
                 self.store(target.project().as_str(), next);
             }
@@ -449,7 +459,7 @@ impl Fixture {
                     files: Arc::clone(&files),
                     storage,
                 },
-                TestSpecParser,
+                FixtureRecipe,
                 solv.clone(),
             ),
         );
@@ -734,7 +744,9 @@ impl Fixture {
     pub fn race_replace_solv(&self, project: &str, binary: BinaryInfo) {
         self.after_solv_read(
             project,
-            Box::new(move |tx, target| Box::pin(set_binaries(tx, target, [binary]))),
+            Box::new(move |tx, target| {
+                Box::pin(set_binaries(tx, target, [binary], RepositoryFormat::Rpm))
+            }),
         );
     }
 
@@ -744,10 +756,16 @@ impl Fixture {
             Box::new(move |tx, target| {
                 Box::pin(async move {
                     let generation = PgBinaries.full_generation(tx, target).await?;
-                    let file = binary_file(binary, BinaryOrigin::Upload)?;
-                    let (generation, entries) =
-                        replace_results(tx, target, &Producer::Volatile, &[file], generation)
-                            .await?;
+                    let file = binary_file(binary, BinaryOrigin::Upload, RepositoryFormat::Rpm)?;
+                    let (generation, entries) = replace_results(
+                        tx,
+                        target,
+                        &Producer::Volatile,
+                        &[file],
+                        generation,
+                        RepositoryFormat::Rpm,
+                    )
+                    .await?;
                     let changes: Vec<_> = entries.into_iter().map(FullChange::Select).collect();
                     PgBinaries
                         .update_full_entries(tx, target, &changes, generation)
@@ -765,8 +783,8 @@ impl Fixture {
     ) -> Result<()> {
         let mut tx = self.pool().begin().await?;
         let target = &self.target(project).target;
-        set_binaries(&mut tx, target, binaries).await?;
-        let snapshot = read_solv(&mut tx, project, target).await?;
+        set_binaries(&mut tx, target, binaries, RepositoryFormat::Rpm).await?;
+        let snapshot = read_solv(&mut tx, project, target, RepositoryFormat::Rpm).await?;
         tx.commit().await?;
         self.solv.store(project, snapshot);
         Ok(())
@@ -870,10 +888,18 @@ async fn import_job(
                 id: import.job.id,
                 attempt: import.job.attempt,
             },
+            RepositoryFormat::Rpm,
         )?;
         let producer = Producer::Package(import.package_name);
-        let (generation, entries) =
-            replace_results(tx, target, &producer, &[file], generation).await?;
+        let (generation, entries) = replace_results(
+            tx,
+            target,
+            &producer,
+            &[file],
+            generation,
+            RepositoryFormat::Rpm,
+        )
+        .await?;
         let changes: Vec<_> = entries.into_iter().map(FullChange::Select).collect();
         PgBinaries
             .update_full_entries(tx, target, &changes, generation)
@@ -896,29 +922,56 @@ pub(super) fn binary(name: &str, source: &str, hdrmd5: &str) -> BinaryInfo {
     }
 }
 
-fn binary_file(binary: BinaryInfo, origin: BinaryOrigin) -> Result<BinaryFile> {
-    let release = binary.release.context("fixture RPM release")?;
-    let filename = format!(
-        "{}-{}-{}.{}.rpm",
-        binary.name, binary.version, release, binary.arch
-    )
+fn binary_extension(format: RepositoryFormat) -> &'static str {
+    match format {
+        RepositoryFormat::Rpm => ".rpm",
+        RepositoryFormat::Debian => ".deb",
+        RepositoryFormat::Arch => ".pkg.tar.zst",
+    }
+}
+
+fn binary_file(
+    binary: BinaryInfo,
+    origin: BinaryOrigin,
+    format: RepositoryFormat,
+) -> Result<BinaryFile> {
+    let release = binary.release.context("fixture binary release")?;
+    let suffix = binary_extension(format);
+    let filename = match format {
+        RepositoryFormat::Rpm => format!(
+            "{}-{}-{release}.{}{suffix}",
+            binary.name, binary.version, binary.arch
+        ),
+        RepositoryFormat::Debian => format!(
+            "{}_{}-{release}_{}{suffix}",
+            binary.name, binary.version, binary.arch
+        ),
+        RepositoryFormat::Arch => format!(
+            "{}-{}-{release}-{}{suffix}",
+            binary.name, binary.version, binary.arch
+        ),
+    }
     .parse()?;
     Ok(BinaryFile {
         filename,
         kind: BinaryKind::Package(Box::new(BinaryPackage {
             name: binary.name,
-            epoch: 0,
+            epoch: binary.epoch.as_deref().unwrap_or("0").parse()?,
             version: binary.version,
             release,
             arch: binary.arch.parse()?,
             hdrmd5: binary
                 .hdrmd5
-                .context("fixture RPM header checksum")?
+                .context("fixture binary header checksum")?
                 .parse()?,
             deps: BinaryDeps {
                 provides: binary.provides,
                 requires: binary.requires,
-                source: binary.source,
+                source: if format == RepositoryFormat::Arch {
+                    None
+                } else {
+                    binary.source
+                },
                 ..BinaryDeps::default()
             },
         })),
@@ -935,6 +988,7 @@ async fn replace_results(
     producer: &Producer,
     files: &[BinaryFile],
     generation: i64,
+    format: RepositoryFormat,
 ) -> Result<(i64, Vec<FullEntry>)> {
     let generation = PgBinaries
         .replace_package_results(tx, target, producer, files, Some(generation))
@@ -945,10 +999,10 @@ async fn replace_results(
         .into_iter()
         .map(|row| match row.file.kind {
             BinaryKind::Package(header) => Ok(FullEntry {
-                name: format!("{}.rpm", header.name).parse()?,
+                name: format!("{}{}", header.name, binary_extension(format)).parse()?,
                 binary_id: row.id,
             }),
-            BinaryKind::Other => anyhow::bail!("non-RPM result in fixture for {producer}"),
+            BinaryKind::Other => anyhow::bail!("non-binary result in fixture for {producer}"),
         })
         .collect::<Result<_>>()?;
     Ok((generation, entries))
@@ -958,6 +1012,7 @@ async fn set_binaries(
     tx: &mut Transaction<'_, Postgres>,
     target: &Target,
     binaries: impl IntoIterator<Item = BinaryInfo>,
+    format: RepositoryFormat,
 ) -> Result<()> {
     // The schema keeps binary provenance even after a job has been purged.
     let seed_origin = BinaryOrigin::Job {
@@ -969,18 +1024,19 @@ async fn set_binaries(
         let producer = binary
             .source
             .as_deref()
-            .context("fixture RPM source")?
+            .context("fixture binary source")?
             .parse()?;
         packages
             .entry(producer)
             .or_default()
-            .push(binary_file(binary, seed_origin)?);
+            .push(binary_file(binary, seed_origin, format)?);
     }
     let mut generation = PgBinaries.full_generation(tx, target).await?;
     let mut entries = Vec::new();
     for (producer, files) in packages {
         let producer = Producer::Package(producer);
-        let (next, selected) = replace_results(tx, target, &producer, &files, generation).await?;
+        let (next, selected) =
+            replace_results(tx, target, &producer, &files, generation, format).await?;
         generation = next;
         entries.extend(selected);
     }
@@ -994,24 +1050,33 @@ async fn read_solv(
     conn: &mut PgConnection,
     project: &str,
     target: &Target,
+    format: RepositoryFormat,
 ) -> Result<SolvSnapshot> {
     let generation = PgBinaries.full_generation(conn, target).await?.try_into()?;
+    let mut owners = BTreeMap::new();
     let binaries = PgBinaries
         .list_full(conn, target)
         .await?
         .into_iter()
         .map(|entry| {
             let BinaryKind::Package(header) = entry.binary.file.kind else {
-                anyhow::bail!("non-RPM :full entry in fixture for {project}");
+                anyhow::bail!("non-binary :full entry in fixture for {project}");
             };
+            let id = entry.binary.id.to_string();
+            if format == RepositoryFormat::Arch
+                && let Producer::Package(owner) = entry.binary.package
+            {
+                owners.insert(id.clone(), owner);
+            }
             Ok(BinaryInfo {
                 name: header.name,
                 arch: header.arch.to_string(),
                 version: header.version,
+                epoch: (header.epoch != 0).then(|| header.epoch.to_string()),
                 release: Some(header.release),
                 source: header.deps.source,
                 path: Some(entry.name.to_string()),
-                id: Some(entry.binary.id.to_string()),
+                id: Some(id),
                 hdrmd5: Some(header.hdrmd5.to_string()),
                 provides: header.deps.provides,
                 requires: header.deps.requires,
@@ -1020,7 +1085,22 @@ async fn read_solv(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut pool = Pool::new();
+    pool.set_disttype(match format {
+        RepositoryFormat::Rpm => DistType::Rpm,
+        RepositoryFormat::Debian => DistType::Deb,
+        RepositoryFormat::Arch => DistType::Arch,
+    });
     let repo = pool.repo_from_data(project, &binaries)?;
+    if !owners.is_empty() {
+        let producers: Vec<_> = pool
+            .packages(repo)
+            .filter_map(|id| {
+                let owner = owners.get(pool.pkg(id)?.build_id()?)?;
+                Some((id, owner.as_str()))
+            })
+            .collect();
+        pool.set_repo_producers(repo, producers)?;
+    }
     Ok(SolvSnapshot {
         generation,
         bytes: pool.solv_bytes(repo)?.into(),
@@ -1120,20 +1200,39 @@ async fn seed(
             repository_id: repo,
             arch: ARCH.parse()?,
         };
-        if !project.binaries.is_empty() {
+        let format = if project.binaries.is_empty() {
+            RepositoryFormat::Rpm
+        } else {
+            let config = project.config.as_deref().context("binary fixture config")?;
+            let format = effective_format(&read_config(ARCH.as_bytes(), config.as_bytes()))
+                .map_err(anyhow::Error::msg)?;
             let binaries = project.binaries.iter().map(|(name, data)| {
                 let mut binary = binary(
                     name,
                     data.source.as_deref().unwrap_or(name),
                     data.hdrmd5.as_deref().unwrap_or(HDR),
                 );
+                if let Some(arch) = &data.arch {
+                    binary.arch.clone_from(arch);
+                }
+                binary.epoch.clone_from(&data.epoch);
+                if let Some(version) = &data.version {
+                    binary.version.clone_from(version);
+                }
+                if data.release.is_some() {
+                    binary.release.clone_from(&data.release);
+                }
                 binary.provides.extend(data.provides.iter().cloned());
                 binary.requires.clone_from(&data.requires);
                 binary
             });
-            set_binaries(tx, &target, binaries).await?;
-        }
-        solv.store(project_name, read_solv(tx, project_name, &target).await?);
+            set_binaries(tx, &target, binaries, format).await?;
+            format
+        };
+        solv.store(
+            project_name,
+            read_solv(tx, project_name, &target, format).await?,
+        );
     }
     for (name, project) in &scenario.projects {
         let (id, repo) = ids[name.as_str()];

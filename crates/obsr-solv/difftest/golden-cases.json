@@ -146,6 +146,36 @@
     }
   },
   {
+    "name": "debian-epoch-tilde-multiarch-and-alternatives",
+    "kind": "expand",
+    "pool": {
+      "dist": "deb",
+      "repositories": [{"name": "debian", "packages": [
+        {"name":"toolbox","arch":"amd64","epoch":"2","version":"1.0~rc1","release":"1","provides":["toolbox = 2:1.0~rc1-1"]},
+        {"name":"fallback","arch":"all","version":"1","provides":["fallback = 1"]},
+        {"name":"helper","arch":"amd64","version":"1","multiarch":"allowed","provides":["helper = 1"]}
+      ]}]
+    },
+    "requests": [["toolbox >= 2:1.0-1 | fallback"], ["toolbox < 2:1.0-1"], ["helper:any"], ["missing"]]
+  },
+  {
+    "name": "arch-compact-epoch-and-ordered-shadowing",
+    "kind": "expand",
+    "pool": {
+      "dist": "arch",
+      "repositories": [
+        {"name": "target", "packages": [
+          {"name":"compiler","arch":"x86_64","epoch":"2","version":"1.0","release":"2","provides":["compiler = 2:1.0-2"]}
+        ]},
+        {"name": "parent", "packages": [
+          {"name":"compiler","arch":"x86_64","epoch":"9","version":"1.0","release":"2","provides":["compiler = 9:1.0-2"]},
+          {"name":"fallback","arch":"any","version":"1","provides":["fallback = 1"]}
+        ]}
+      ]
+    },
+    "requests": [["compiler>=2:1.0-2"], ["compiler>=3:1.0-1 | fallback"]]
+  },
+  {
     "name": "corrupt-solv-rejected",
     "kind": "load_solv",
     "bytes": "not a solv file"

@@ -14,7 +14,7 @@ use obsr_model::events::{
     AbortMode, BuildCancelledV1, BuildFinishedV1, Event, EventPayload, ProjectChangedV1,
     RepoAbortV1, RepoAbortV2, RepoRebuildV1, RepoScanV1, RepoWipeV1, SourceChangedV1,
 };
-use obsr_model::types::{Arch, MultibuildName, Prpa};
+use obsr_model::types::{Arch, MultibuildName, ProjectName, Prpa};
 use sqlx::{Connection as _, PgConnection, PgPool, PgTransaction};
 use time::OffsetDateTime;
 
@@ -89,16 +89,12 @@ pub(crate) async fn process_batch(
 
         let mut dirty = BTreeSet::new();
         if !changed_projects.is_empty() {
-            for project in &changed_projects {
-                dirty.extend(state.project_affected(project));
-            }
+            dirty.extend(project_changes(state, &changed_projects));
             // Load live metadata rather than replaying historical project
             // mutations. A deleted project may already have been recreated.
             state.reload(&mut tx, &epoch.arch).await?;
             dirty.retain(|id| state.targets.contains_key(id));
-            for project in &changed_projects {
-                dirty.extend(state.project_affected(project));
-            }
+            dirty.extend(project_changes(state, &changed_projects));
             for &id in &dirty {
                 queue.push(id, Priority::High);
             }
@@ -131,6 +127,23 @@ pub(crate) async fn process_batch(
         }
     }
     Ok(has_more)
+}
+
+fn project_changes(state: &ArchState, projects: &BTreeSet<ProjectName>) -> BTreeSet<i64> {
+    let mut dirty = BTreeSet::new();
+    for project in projects {
+        dirty.extend(state.project_affected(project));
+    }
+    // Adding or deleting an ancestor can change the inherited signing key,
+    // independent of repository paths and explicit project links.
+    dirty.extend(state.targets.iter().filter_map(|(&id, target)| {
+        target
+            .project
+            .parents()
+            .any(|parent| projects.contains(parent))
+            .then_some(id)
+    }));
+    dirty
 }
 
 async fn completed_jobtime(
@@ -367,8 +380,8 @@ mod tests {
     };
     use obsr_db::testing::TestDb;
     use obsr_model::events::{
-        AbortMode, BuildFinishedV1, Event, EventPayload, RepoAbortV1, RepoAbortV2, RepoRebuildV1,
-        RepoScanV1, SourceChange, SourceChangedV1,
+        AbortMode, BuildFinishedV1, Event, EventPayload, ProjectChange, ProjectChangedV1,
+        RepoAbortV1, RepoAbortV2, RepoRebuildV1, RepoScanV1, SourceChange, SourceChangedV1,
     };
     use obsr_model::types::{
         Attempt, BuildOutcome, JobId, MultibuildName, PackageCode, PackageName, ProjectName,
@@ -390,6 +403,90 @@ mod tests {
     use crate::runtime::fixtures::{Fixture, SRCMD5, empty_storage};
     use crate::state::ArchState;
     use crate::status::BuildAverage;
+
+    #[tokio::test]
+    async fn ancestor_project_event_dirties_key_inheritors_but_not_a_name_prefix() -> Result<()> {
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let pool = test.db().pool();
+        let mut tx = pool.begin().await?;
+        let child: i64 = sqlx::query_scalar(
+            "WITH child AS (
+                 INSERT INTO projects (name, src_shard_id, repo_shard_id)
+                 SELECT 'Parent:Child', src_shard_id, repo_shard_id FROM projects
+                 WHERE name = 'Project' RETURNING id
+             ), repo AS (
+                 INSERT INTO repositories (project_id, name)
+                 SELECT id, 'standard' FROM child RETURNING id
+             )
+             INSERT INTO repository_architectures (repository_id, arch, position)
+             SELECT id, 'x86_64', 0 FROM repo RETURNING repository_id",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut state = ArchState::default();
+        state.reload(&mut tx, &fixture.epoch.arch).await?;
+        for target in state.targets.values() {
+            PgPrpaState
+                .store_if_changed(
+                    &mut tx,
+                    &fixture.epoch,
+                    &target.target,
+                    &PrpaStateUpdate {
+                        state: RepoStateCode::Finished,
+                        details: None,
+                        dirty: false,
+                        packstatus: PackStatusSnapshot {
+                            format: 1,
+                            packages: BTreeMap::new(),
+                        },
+                        lastcheck: None,
+                    },
+                )
+                .await?;
+        }
+        tx.commit().await?;
+        let temp = tempfile::tempdir()?;
+        let checker = Checker::new(
+            pool.clone(),
+            empty_storage(temp.path())?,
+            temp.path().into(),
+        );
+        let consumer = consumer(pool, &fixture.epoch.arch).await?;
+        // "Pro" is not an ancestor of the fixture's "Project".
+        for parent in ["Parent", "Pro"] {
+            append_event(
+                pool,
+                &consumer,
+                &ProjectChangedV1::new(parent.parse()?, ProjectChange::Deleted),
+            )
+            .await?;
+        }
+        let mut queue = Lookat::default();
+        process_batch(
+            &consumer,
+            &fixture.epoch,
+            &mut state,
+            &mut queue,
+            &checker,
+            &mut BuildAverage::default(),
+        )
+        .await?;
+        let mut conn = pool.acquire().await?;
+        for (id, target) in &state.targets {
+            let stored = PgPrpaState
+                .load(&mut conn, &target.target)
+                .await?
+                .context("persisted state for target")?;
+            assert_eq!(stored.content.dirty, *id == child, "{}", target.project);
+        }
+        assert_eq!(queue.pop(0), Some(child));
+        assert_eq!(queue.pop(0), None);
+        drop(conn);
+        drop(fixture);
+        test.close().await;
+        Ok(())
+    }
 
     async fn append_finish(conn: &mut PgConnection, job: i64, attempt: u32) -> Result<()> {
         let event = BuildFinishedV1::new(

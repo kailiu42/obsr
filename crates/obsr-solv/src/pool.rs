@@ -125,6 +125,16 @@ impl<'pool> PkgRef<'pool> {
         self.native().location()
     }
 
+    /// Storage identity associated with this binary in the repository snapshot.
+    pub fn build_id(self) -> Option<&'pool str> {
+        self.native().build_id()
+    }
+
+    /// OBS build producer from the snapshot, separate from the physical source header.
+    pub fn obs_producer(self) -> Option<&'pool str> {
+        self.native().obs_producer()
+    }
+
     /// Header MD5 for binary deduplication, if provided by the package format.
     pub fn header_md5(self) -> Option<String> {
         self.native().header_md5()
@@ -287,6 +297,64 @@ impl Pool {
         self.prepared = false;
         let repo = self.native.load_repo(name, bytes)?;
         self.complete_repo(repo, Ok(()))
+    }
+
+    /// Load a trusted `:full` snapshot, retaining only binaries for the pool's distribution.
+    ///
+    /// Set the distribution before loading. `:full` can retain binaries built under a
+    /// previous configuration, which must not take precedence over a matching repository.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed solver data or invalid artifact paths.
+    pub fn repo_from_full_solv(&mut self, name: &str, bytes: &[u8]) -> Result<RepoId, SolvError> {
+        self.prepared = false;
+        let repo = self.native.load_repo(name, bytes)?;
+        let result = (|| {
+            let mut foreign = Vec::new();
+            for id in self.native.repo_packages(repo)? {
+                let package = self.native.package(id).expect("enumerated live package");
+                let dist = package
+                    .location()
+                    .as_deref()
+                    .map_or(Ok(None), repo::location_dist)?;
+                if dist != Some(self.dist) {
+                    foreign.push(id);
+                }
+            }
+            for id in foreign {
+                self.native.remove_package(id)?;
+            }
+            Ok(())
+        })();
+        self.complete_repo(repo, result)
+    }
+
+    /// Records catalog-only build owners on the stated repository's package entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a different repository's package or an invalid producer name.
+    pub fn set_repo_producers<'producer>(
+        &mut self,
+        repo: RepoId,
+        producers: impl IntoIterator<Item = (PkgId, &'producer str)>,
+    ) -> Result<(), SolvError> {
+        let native_repo = self.local_repo(repo)?;
+        let mut changed = false;
+        for (pkg, producer) in producers {
+            let Some(package) = self.pkg(pkg).filter(|p| p.native().repo() == native_repo) else {
+                return Err(SolvError::UnknownRepo);
+            };
+            if package.obs_producer() != Some(producer) {
+                self.native.set_package_producer(pkg.1, producer)?;
+                changed = true;
+            }
+        }
+        if changed {
+            self.native.internalize(native_repo)?;
+        }
+        Ok(())
     }
 
     /// Import package records in caller order. Dependencies follow libsolv testcase syntax.
@@ -528,6 +596,21 @@ impl Pool {
 
     /// Compute OBS source/binary scheduling maps for the active provider index.
     pub fn prepare_hashes(&self, prp: &str, notready: &PrpNotReady) -> PreparedHashes {
+        self.scheduling_maps(prp, notready, false)
+    }
+
+    /// Build maps for a trusted `:full` catalog. Arch split packages use the
+    /// OBS owner, which is unavailable to the generic BSSolv header mapping.
+    pub fn prepare_full_hashes(&self, prp: &str, notready: &PrpNotReady) -> PreparedHashes {
+        self.scheduling_maps(prp, notready, self.dist == DistType::Arch)
+    }
+
+    fn scheduling_maps(
+        &self,
+        prp: &str,
+        notready: &PrpNotReady,
+        arch_owners: bool,
+    ) -> PreparedHashes {
         let mut result = PreparedHashes::default();
         if !self.prepared {
             return result;
@@ -550,8 +633,16 @@ impl Pool {
                 }
                 let pkg = self.native.package(id).expect("enumerated live package");
                 let binary = pkg.name();
-                let source = pkg.source().filter(|s| !s.is_empty()).unwrap_or(binary);
-                let bare = source.strip_prefix("container:").unwrap_or(source);
+                let producer = if arch_owners {
+                    pkg.obs_producer()
+                } else {
+                    None
+                };
+                let source = producer
+                    .or_else(|| pkg.source().filter(|s| !s.is_empty()))
+                    .unwrap_or(binary);
+                let bare =
+                    producer.unwrap_or_else(|| source.strip_prefix("container:").unwrap_or(source));
                 result
                     .dep2pkg
                     .insert(binary.to_owned(), PkgId(self.identity, id));
@@ -560,6 +651,19 @@ impl Pool {
                     result.depislocal.insert(binary.to_owned());
                 } else if waiting.is_some_and(|waiting| waiting.contains(bare)) {
                     result.notready.insert(bare.to_owned());
+                }
+                // For Arch, only a catalog owner in this target can identify a
+                // previous subpackage. Uploads and a remote producer with the
+                // same name must not be excluded from the build requirements.
+                if arch_owners {
+                    if local && let Some(producer) = producer {
+                        result
+                            .subpacks
+                            .entry(producer.to_owned())
+                            .or_default()
+                            .push(binary.to_owned());
+                    }
+                    continue;
                 }
                 let order = groups.len();
                 groups
@@ -586,6 +690,11 @@ impl Pool {
             binaries.sort_unstable();
             let bare = source.strip_prefix("container:").unwrap_or(source);
             result.subpacks.insert(bare.to_owned(), binaries);
+        }
+        if arch_owners {
+            for binaries in result.subpacks.values_mut() {
+                binaries.sort_unstable();
+            }
         }
         result
     }

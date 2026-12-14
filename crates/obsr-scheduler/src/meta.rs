@@ -8,6 +8,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use md5::{Digest as _, Md5 as Md5Hasher};
 use moka::future::Cache;
+use obsr_buildrecipe::prjconf::RepositoryFormat;
 use obsr_db::build::meta::{
     BuildMetaContents, BuildMetaRepository, BuildMetaSummary, PgBuildMeta, meta_md5,
 };
@@ -37,6 +38,8 @@ pub type QuickChecks = BTreeMap<MultibuildName, Md5>;
 /// Inputs for the packages that have reached the metadata decision.
 #[derive(Debug)]
 pub struct MetaBatch<'a> {
+    /// Effective binary format of the solver that resolved this batch.
+    pub format: RepositoryFormat,
     /// Build inputs for the packages to compare.
     pub requests: &'a BTreeMap<MultibuildName, MetaRequest<'a>>,
     /// Dependency fingerprints known to match previously imported metadata.
@@ -217,7 +220,13 @@ impl Metadata {
                 let dependencies = dependencies(target, request.dependencies, batch.summaries)
                     .with_context(|| format!("resolve metadata inputs for {package}"))?;
                 let mut check = summary.filter(|_| check_dependencies).map(|summary| {
-                    fingerprint(&summary.meta_md5, mode, request.subpackages, &dependencies)
+                    fingerprint(
+                        batch.format,
+                        &summary.meta_md5,
+                        mode,
+                        request.subpackages,
+                        &dependencies,
+                    )
                 });
                 // `repo.rebuild` can delete the last metadata without deleting success
                 // metadata. Without a latest import, a success update may be invisible here.
@@ -506,13 +515,15 @@ fn dependencies<'a>(
 }
 
 fn fingerprint(
+    format: RepositoryFormat,
     previous: &Md5,
     mode: RebuildMode,
     subpackages: &[String],
     dependencies: &[Dependency<'_>],
 ) -> Md5 {
     let mut hash = Md5Hasher::new();
-    hash.update(b"rpm-meta-v1\0");
+    hash.update(format.binary());
+    hash.update(b"-meta-v1\0");
     hash.update(previous.as_str());
     hash.update(mode.as_str());
     hash.update([0]);
@@ -963,15 +974,23 @@ mod tests {
             local: None,
         }];
         let transitive = RebuildMode::Transitive;
-        let original_check = fingerprint(&old, transitive, &[], &original);
+        let rpm = RepositoryFormat::Rpm;
+        let original_check = fingerprint(rpm, &old, transitive, &[], &original);
         assert_ne!(
             original_check,
-            fingerprint(&new_old, transitive, &[], &original)
+            fingerprint(rpm, &new_old, transitive, &[], &original)
         );
-        assert_ne!(original_check, fingerprint(&old, transitive, &[], &newer));
         assert_ne!(
             original_check,
-            fingerprint(&old, RebuildMode::Direct, &[], &original)
+            fingerprint(rpm, &old, transitive, &[], &newer)
+        );
+        assert_ne!(
+            original_check,
+            fingerprint(rpm, &old, RebuildMode::Direct, &[], &original)
+        );
+        assert_ne!(
+            original_check,
+            fingerprint(RepositoryFormat::Debian, &old, transitive, &[], &original)
         );
         Ok(())
     }
@@ -993,8 +1012,20 @@ mod tests {
         let before = [dep(OffsetDateTime::UNIX_EPOCH)];
         let after = [dep(OffsetDateTime::from_unix_timestamp_nanos(1_000)?)];
         assert_ne!(
-            fingerprint(&last_meta, RebuildMode::Transitive, &[], &before),
-            fingerprint(&last_meta, RebuildMode::Transitive, &[], &after)
+            fingerprint(
+                RepositoryFormat::Rpm,
+                &last_meta,
+                RebuildMode::Transitive,
+                &[],
+                &before,
+            ),
+            fingerprint(
+                RepositoryFormat::Rpm,
+                &last_meta,
+                RebuildMode::Transitive,
+                &[],
+                &after,
+            )
         );
         Ok(())
     }

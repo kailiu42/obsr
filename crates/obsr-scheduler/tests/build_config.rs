@@ -8,12 +8,71 @@ use anyhow::{Context, Result};
 use common::{ARCH, Fixture, REPO};
 use obsr_buildrecipe::prjconf;
 use obsr_db::{
+    build::jobs::{BuildJobRepository, PgBuildJobs},
     config::{ConfigurationRepository, PgConfiguration},
     sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedSecret},
+    source::prjconf::{PgProjectConfigs, ProjectConfigRepository},
 };
 use obsr_model::xml::{self, BuildInfo};
 
 const REQUESTED: &str = "Factory:Branch";
+
+#[tokio::test]
+async fn inherited_debian_alias_is_canonical_only_in_the_queued_config() -> Result<()> {
+    let mut fixture = Fixture::start_inline(
+        r#"
+projects:
+  Base:
+    config: |
+      Type: deb
+      Repotype: debian
+      Macros:
+      %deb_build_profiles nocheck
+  Branch:
+    paths: [Base]
+    packages:
+      app:
+        files:
+          debian.control: |
+            Source: app
+            Build-Depends: skipped <!nocheck>, foreign [arm64]
+
+            Package: app
+            Architecture: any
+"#,
+    )
+    .await?;
+    let checked = fixture.check("Branch").await?;
+    assert_eq!(checked.created, 1, "{:?}", checked.state);
+    let lease = fixture.claim("Branch", "app").await?;
+    let mut conn = fixture.pool().acquire().await?;
+    let raw = PgProjectConfigs
+        .get(&mut conn, fixture.target("Base").project_id, None)
+        .await?
+        .context("stored project config")?;
+    assert_eq!(
+        raw.content,
+        "Type: deb\nRepotype: debian\nMacros:\n%deb_build_profiles nocheck\n"
+    );
+    let inputs = PgBuildJobs
+        .dispatch_inputs(&mut conn, lease.job.id)
+        .await?
+        .context("assigned job")?;
+    drop(conn);
+    let job: BuildInfo = xml::from_str(&inputs.buildinfo)?;
+    let text = job.config.context("worker config")?;
+    assert!(text.contains("\nType: dsc\n"));
+    assert!(text.contains("\n%deb_build_profiles nocheck\n"));
+    let config = prjconf::read_config(ARCH.as_bytes(), text.as_bytes());
+    assert_eq!(
+        prjconf::effective_format(&config),
+        Ok(prjconf::RepositoryFormat::Debian)
+    );
+    assert!(job.build_dependencies.is_empty());
+    assert_eq!(job.file.as_deref(), Some("debian.control"));
+    fixture.close().await;
+    Ok(())
+}
 
 // Same expected bytes as the backend facade's `_buildconfig`.
 const EXPECTED_BUILD_CONFIG: &str = "\

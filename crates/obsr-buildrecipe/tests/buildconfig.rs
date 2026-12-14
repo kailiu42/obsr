@@ -6,7 +6,8 @@ use std::path::Path;
 use anyhow::{Context as _, Result, ensure};
 use bstr::BString;
 use obsr_buildrecipe::prjconf::{
-    BuildConfigContext, ConfigLayer, SearchPath, concat_configs, merged_config, read_config,
+    BuildConfigContext, ConfigLayer, RepositoryFormat, SearchPath, concat_configs,
+    effective_format, merged_config, read_config,
 };
 use proptest::prelude::*;
 
@@ -102,12 +103,76 @@ fn config_reset_discards_ancestor_directives_and_keeps_repo_conditionals() {
     assert_eq!(config.preinstall, [BString::from("root")]);
 }
 
+#[test]
+fn composed_config_adapts_the_debian_alias_without_touching_macro_bodies() {
+    let base = "Type: arch\nRepotype: arch\nMacros:\nType: deb\n:Macros\n";
+    let leaf = "%if \"%{_repository}\" == \"staging\" && %{_is_this_project}\n\
+                %ifarch x86_64\n\tTyPe:\tdeb  \r\nRepotype:\n%endif\n%endif\n\
+                Macros:\nType: deb\n";
+    let path = [
+        ConfigLayer {
+            project: "Distro:Staging",
+            repository: "staging",
+            config: leaf,
+        },
+        ConfigLayer {
+            project: "Distro",
+            repository: "base",
+            config: base,
+        },
+    ];
+    let context = BuildConfigContext {
+        project: path[0].project,
+        repository: path[0].repository,
+        instance_name: "",
+        vendor_project: "Distro",
+        download_url: None,
+    };
+    let merged = merged_config(
+        context.project,
+        path.iter()
+            .rev()
+            .map(|layer| (layer.project, layer.repository, layer.config)),
+    )
+    .expect("test supplies config layers");
+    for text in [merged, concat_configs(&context, &path)] {
+        assert!(text.contains("\tTyPe:\tdsc  \r\n"));
+        assert_eq!(text.matches("\nType: deb\n").count(), 2);
+        for (arch, expected) in [
+            (b"x86_64".as_slice(), RepositoryFormat::Debian),
+            (b"aarch64".as_slice(), RepositoryFormat::Arch),
+        ] {
+            let config = read_config(arch, text.as_bytes());
+            assert_eq!(config.parse_error, None);
+            assert_eq!(effective_format(&config), Ok(expected));
+        }
+    }
+    // The byte-level OBS parser still exposes the original unsupported spelling.
+    assert_eq!(read_config(b"x86_64", b"Type: deb").recipe_type, "deb");
+}
+
+#[test]
+fn rendering_preserves_debian_alias_spelling_in_continued_macro_definitions() {
+    let text = merged_config(
+        "Distro",
+        [(
+            "Distro",
+            "base",
+            "%define example first \\\nType: deb \\\nlast\nType: deb",
+        )]
+        .into_iter(),
+    )
+    .expect("test supplies a config layer");
+    assert!(text.contains("%define example first \\\nType: deb \\\nlast\nType: dsc\n"));
+}
+
 fn layer_text() -> impl Strategy<Value = String> {
     prop::collection::vec(
         prop_oneof![
             any::<String>(),
             Just("FromScratch:\n".to_owned()),
             Just("\t# café\n".to_owned()),
+            Just("\tType:\tdeb  \r\n".to_owned()),
             Just("\x0bvisible to Perl as leading whitespace\n".to_owned()),
             Just("Macros:\n%_repository overwritten\n".to_owned()),
             Just(" \t:Macros\n\n".to_owned()),

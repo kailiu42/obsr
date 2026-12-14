@@ -101,7 +101,7 @@ pub(crate) async fn replace_many(
             flags::enabled_producers(tx, &info, &project.children.flags, &candidates).await?;
         candidates.retain(|candidate| flags::use_for_build(candidate.producer, &enabled));
     }
-    let winners = select::select(order, candidates)?;
+    let winners = select::select(order, candidates);
 
     let mut previous: BTreeMap<_, _> = previous
         .into_iter()

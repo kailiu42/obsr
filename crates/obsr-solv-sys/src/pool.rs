@@ -573,6 +573,19 @@ impl Pool {
         Ok(())
     }
 
+    /// Records the trusted OBS producer separately from the source recorded in the header.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid package or a producer containing an interior NUL.
+    pub fn set_package_producer(&mut self, id: PackageId, producer: &str) -> Result<(), Error> {
+        let repo_id = self.package(id).ok_or(Error::InvalidPackage(id))?.repo();
+        let repo = self.repo_ptr(repo_id)?;
+        let producer = CString::new(producer)?;
+        self.dirty.insert(repo_id);
+        Self::set_text(repo, id.0, self.keys.obs_producer, Some(&producer));
+        Ok(())
+    }
+
     /// Removes a package without recycling its ID.
     ///
     /// # Errors
