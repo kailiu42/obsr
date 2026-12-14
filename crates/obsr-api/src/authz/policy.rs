@@ -128,6 +128,13 @@ impl<'subject> ProjectScope<'subject> {
         }
     }
 
+    /// Direct uploads have no package roles or flags to inherit.
+    pub(crate) fn can_read_uploaded_sources(&self) -> Result<bool, Denial> {
+        let user = self.subject.active_facts()?;
+        Ok(!self.rules().source_protected()
+            || user.is_some_and(|user| allows(user, Permission::SourceAccess, &self.chain, None)))
+    }
+
     /// Resolves a flag within this project's own rules, then uses its default.
     #[must_use]
     pub fn flag(&self, kind: FlagKind, repo: Option<&RepoName>, arch: Option<&Arch>) -> FlagState {

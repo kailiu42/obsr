@@ -1,7 +1,11 @@
 //! Mutable build snapshots, binary fixtures, and a log timeline shared across API replicas.
 
-use std::{collections::HashMap, sync::Mutex, time::UNIX_EPOCH};
+#[path = "build_artifacts.rs"]
+pub mod build_artifacts;
 
+use std::{collections::HashMap, fmt::Write as _, sync::Mutex, time::UNIX_EPOCH};
+
+use build_artifacts::newc;
 use bytes::Bytes;
 use futures_util::{future::BoxFuture, stream};
 use obsr_api::build::{BuildReadError, BuildReads, LiveChunk, LogBody};
@@ -10,7 +14,7 @@ use obsr_backend::{
     RepositoryFile, ResultQuery,
 };
 use obsr_db::build::{
-    binaries::{Binary, FullBinary},
+    binaries::{Binary, BinaryKind, FullBinary},
     jobs::JobAttempt,
 };
 use obsr_model::{
@@ -20,15 +24,10 @@ use obsr_model::{
         result::{BuildRepoStatus, ResultEntry},
     },
 };
+use sha2::{Digest, Sha256};
 
 type BuildFileKey = (Prpa, Option<MultibuildName>, FileName);
 type PackageKey = (Prpa, MultibuildName);
-
-#[derive(Clone, Debug)]
-struct BuildFileFixture {
-    file: TestFile,
-    resolved_name: Option<FileName>,
-}
 
 /// Filters passed to the repository archive read, in request order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,12 +63,11 @@ pub struct FakeBuildReads {
     succeeded: Mutex<Option<Bytes>>,
     binaries: Mutex<HashMap<PackageKey, Vec<Binary>>>,
     full: Mutex<HashMap<Prpa, Vec<FullBinary>>>,
-    files: Mutex<HashMap<BuildFileKey, BuildFileFixture>>,
-    repository_cpio: Mutex<HashMap<Prpa, Bytes>>,
-    package_cpio: Mutex<HashMap<PackageKey, Bytes>>,
+    files: Mutex<HashMap<BuildFileKey, TestFile>>,
     build_configs: Mutex<HashMap<Prp, String>>,
     repository_cpio_calls: Mutex<Vec<RepositoryCpioCall>>,
     package_cpio_calls: Mutex<Vec<PackageCpioCall>>,
+    repository_file_calls: Mutex<Vec<(Prpa, FileName)>>,
     build_config_calls: Mutex<Vec<BuildConfigCall>>,
 }
 
@@ -118,30 +116,10 @@ impl FakeBuildReads {
         name: FileName,
         bytes: &'static [u8],
     ) {
-        self.files.lock().expect("build files lock").insert(
-            (target, package, name),
-            BuildFileFixture {
-                file: TestFile(Bytes::from_static(bytes)),
-                resolved_name: None,
-            },
-        );
-    }
-
-    /// Serves a repository file under a different requested name.
-    pub fn put_repository_alias(
-        &self,
-        target: Prpa,
-        requested: FileName,
-        resolved: FileName,
-        bytes: &'static [u8],
-    ) {
-        self.files.lock().expect("build files lock").insert(
-            (target, None, requested),
-            BuildFileFixture {
-                file: TestFile(Bytes::from_static(bytes)),
-                resolved_name: Some(resolved),
-            },
-        );
+        self.files
+            .lock()
+            .expect("build files lock")
+            .insert((target, package, name), TestFile(Bytes::from_static(bytes)));
     }
 
     fn file(
@@ -149,7 +127,7 @@ impl FakeBuildReads {
         target: &Prpa,
         package: Option<&MultibuildName>,
         name: &FileName,
-    ) -> Result<BuildFileFixture, BuildReadError> {
+    ) -> Result<TestFile, BuildReadError> {
         self.files
             .lock()
             .expect("build files lock")
@@ -158,20 +136,12 @@ impl FakeBuildReads {
             .ok_or(BuildReadError::Kind(BackendErrorKind::NotFound))
     }
 
-    /// Sets the streamed archive returned for a repository target.
-    pub fn set_repository_cpio(&self, target: Prpa, bytes: &'static [u8]) {
-        self.repository_cpio
+    /// Returns repository single-file opens in arrival order.
+    pub fn repository_file_calls(&self) -> Vec<(Prpa, FileName)> {
+        self.repository_file_calls
             .lock()
-            .expect("repository cpio lock")
-            .insert(target, Bytes::from_static(bytes));
-    }
-
-    /// Sets the streamed archive returned for a package or flavor.
-    pub fn set_package_cpio(&self, target: Prpa, package: MultibuildName, bytes: &'static [u8]) {
-        self.package_cpio
-            .lock()
-            .expect("package cpio lock")
-            .insert((target, package), Bytes::from_static(bytes));
+            .expect("repository file calls lock")
+            .clone()
     }
 
     /// Sets the configuration returned for a project and repository.
@@ -346,7 +316,7 @@ impl BuildReads for FakeBuildReads {
         name: &'a FileName,
         range: Option<ByteRange>,
     ) -> BoxFuture<'a, Result<Download, BuildReadError>> {
-        Box::pin(async move { self.file(prpa, Some(package), name)?.file.open(range) })
+        Box::pin(async move { self.file(prpa, Some(package), name)?.open(range) })
     }
 
     fn open_repository_file<'a>(
@@ -356,10 +326,17 @@ impl BuildReads for FakeBuildReads {
         range: Option<ByteRange>,
     ) -> BoxFuture<'a, Result<RepositoryFile, BuildReadError>> {
         Box::pin(async move {
+            self.repository_file_calls
+                .lock()
+                .expect("repository file calls lock")
+                .push((prpa.clone(), name.clone()));
             let file = self.file(prpa, None, name)?;
+            let sha256 = sha256(&file.0);
+            let mut download = file.open(range)?;
+            download.etag = Some(format!("\"{sha256}\""));
             Ok(RepositoryFile {
-                name: file.resolved_name.unwrap_or_else(|| name.clone()),
-                download: file.file.open(range)?,
+                name: name.clone(),
+                download,
             })
         })
     }
@@ -379,8 +356,40 @@ impl BuildReads for FakeBuildReads {
                     binaries: binaries.to_vec(),
                     modules: modules.to_vec(),
                 });
-            let bytes = self.repository_cpio.lock().expect("repository cpio lock");
-            cpio_body(bytes.get(prpa))
+            let full = self.full.lock().expect("full index lock");
+            let entries = full.get(prpa).map_or(&[][..], Vec::as_slice);
+            let mut by_package = HashMap::with_capacity(entries.len());
+            for entry in entries {
+                if let BinaryKind::Package(header) = &entry.binary.file.kind {
+                    by_package.insert(header.name.as_str(), entry);
+                }
+            }
+            // Empty filters mean "all" on the shard, even for protected members.
+            let selected: Vec<_> = if binaries.is_empty() {
+                let mut all: Vec<_> = by_package.keys().copied().collect();
+                all.sort_unstable();
+                all
+            } else {
+                binaries.iter().map(String::as_str).collect()
+            };
+            let mut errors = String::new();
+            let mut members = Vec::new();
+            for name in selected {
+                let entry = by_package.get(name).and_then(|entry| {
+                    self.file(prpa, None, entry.listed_name())
+                        .ok()
+                        .map(|file| (entry, file))
+                });
+                if let Some((entry, file)) = entry {
+                    members.push((entry.name.as_str(), file.0));
+                } else {
+                    writeln!(&mut errors, "{name}: not available").expect("write cpio error");
+                }
+            }
+            if !errors.is_empty() {
+                members.push((".errors", Bytes::from(errors)));
+            }
+            Ok(cpio_body(&members))
         })
     }
 
@@ -391,19 +400,31 @@ impl BuildReads for FakeBuildReads {
         binaries: &'a [FileName],
     ) -> BoxFuture<'a, Result<DownloadBody, BuildReadError>> {
         Box::pin(async move {
-            let key = (prpa.clone(), package.clone());
-            let bytes = self.package_cpio.lock().expect("package cpio lock");
-            let body = cpio_body(bytes.get(&key));
-            drop(bytes);
             self.package_cpio_calls
                 .lock()
                 .expect("package cpio calls lock")
                 .push(PackageCpioCall {
-                    target: key.0,
-                    package: key.1,
+                    target: prpa.clone(),
+                    package: package.clone(),
                     binaries: binaries.to_vec(),
                 });
-            body
+            let index = self.binaries.lock().expect("binary index lock");
+            let rows = index
+                .get(&(prpa.clone(), package.clone()))
+                .map_or(&[][..], Vec::as_slice);
+            let mut members: Vec<_> = rows
+                .iter()
+                .map(|row| &row.file.filename)
+                .filter(|name| name.as_str() != "_ccache.tar")
+                .filter(|name| binaries.is_empty() || binaries.contains(name))
+                .filter_map(|name| {
+                    self.file(prpa, Some(package), name)
+                        .ok()
+                        .map(|file| (name.as_str(), file.0))
+                })
+                .collect();
+            members.sort_unstable_by_key(|(name, _)| *name);
+            Ok(cpio_body(&members))
         })
     }
 
@@ -493,11 +514,22 @@ impl BuildReads for FakeBuildReads {
     }
 }
 
-fn cpio_body(bytes: Option<&Bytes>) -> Result<DownloadBody, BuildReadError> {
-    let bytes = bytes
-        .cloned()
-        .ok_or(BuildReadError::Kind(BackendErrorKind::NotFound))?;
-    Ok(Box::pin(stream::once(async move { Ok(bytes) })))
+fn cpio_body(members: &[(&str, Bytes)]) -> DownloadBody {
+    let files: Vec<_> = members
+        .iter()
+        .map(|(name, bytes)| (*name, bytes.as_ref()))
+        .collect();
+    let bytes = newc(&files);
+    Box::pin(stream::once(async move { Ok(bytes) }))
+}
+
+/// Hash fixture bytes the same way as a final build file.
+pub fn sha256(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(hex, "{byte:02x}").expect("write checksum");
+    }
+    hex
 }
 
 #[derive(Clone, Debug)]

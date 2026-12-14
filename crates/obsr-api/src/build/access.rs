@@ -2,11 +2,12 @@
 
 use std::collections::HashSet;
 
+use obsr_db::build::binaries::Binary;
 use obsr_model::types::{MultibuildName, PackageName, ProjectName, Prpa};
 
 use crate::{
     app::AppState,
-    authz::{Denial, LockMode, Subject},
+    authz::{Denial, LockMode, PackageScope, Subject},
     error::ApiError,
     source::invalid,
 };
@@ -31,6 +32,103 @@ fn source_name(package: &MultibuildName) -> &str {
         Some((base, _)) if !matches!(base, "_product" | "_patchinfo") => base,
         _ => name,
     }
+}
+
+/// A source restriction filters artifacts; other authorization failures still fail the read.
+pub(crate) fn package_source_access(scope: &PackageScope<'_>) -> Result<bool, ApiError> {
+    match scope.source_access() {
+        Ok(()) => Ok(true),
+        Err(Denial::SourceAccess) => Ok(false),
+        Err(other) => Err(other.into()),
+    }
+}
+
+/// OBS filtersources applies the Debian allowlist to the whole directory,
+/// before narrowing it to a requested filename or cpio member set.
+pub(crate) fn package_filter(source: bool, files: &[Binary]) -> impl Fn(&str) -> bool + use<> {
+    let debian = !source
+        && files.iter().any(|row| {
+            let name = row.file.filename.as_str();
+            name.ends_with(".dsc") || name.ends_with(".sdeb")
+        });
+    move |name| {
+        if debian {
+            name.ends_with(".deb")
+                || name.ends_with("-appdata.xml")
+                || name.ends_with(".appdata.xml")
+                || name == "_modulemd.yaml"
+        } else {
+            visible_file(name, source)
+        }
+    }
+}
+
+/// A direct read must use the same directory policy as a listing.
+pub(crate) async fn package_file_visible(
+    state: &AppState,
+    target: &Prpa,
+    package: &MultibuildName,
+    name: &str,
+    source: bool,
+) -> Result<bool, ApiError> {
+    if source || !visible_file(name, false) {
+        return Ok(source);
+    }
+    let files = super::reads(state)?.list_binaries(target, package).await?;
+    Ok(package_filter(false, &files)(name))
+}
+
+/// Hide source and debug artifacts when the caller cannot read the producing sources.
+pub(crate) fn visible_file(name: &str, source_access: bool) -> bool {
+    if source_access {
+        return true;
+    }
+    let name = name
+        .strip_suffix(".asc")
+        .or_else(|| name.strip_suffix(".sig"))
+        .unwrap_or(name);
+    if let Some(stem) = name.strip_suffix(".rpm") {
+        return !(stem.ends_with(".src")
+            || stem.ends_with(".nosrc")
+            || stem.ends_with("-debuginfo")
+            || stem.ends_with("-debugsource")
+            || stem.contains("-debuginfo-")
+            || stem.contains("-debugsource-"));
+    }
+    !debian_source_or_debug(name)
+}
+
+fn debian_source_or_debug(name: &str) -> bool {
+    // Unlike bs_repserver's filtersources, this also works without a sibling .dsc/.sdeb.
+    if matches!(
+        name.rsplit_once('.').map(|(_, ext)| ext),
+        Some("ddeb" | "dsc" | "sdeb" | "changes" | "buildinfo")
+    ) || name.ends_with(".diff.gz")
+    {
+        return true;
+    }
+    let Some((stem, "" | ".gz" | ".bz2" | ".lzma" | ".xz" | ".zst")) = name.rsplit_once(".tar")
+    else {
+        return false;
+    };
+    if stem.ends_with(".orig") || stem.ends_with(".debian") || stem.contains(".orig-") {
+        return true;
+    }
+    // The underscore in an Arch x86_64.pkg stem is not a Debian version separator.
+    if stem.ends_with(".pkg") {
+        return false;
+    }
+    // Native Debian sources have no .orig or .debian marker: package_version.tar.*.
+    stem.split_once('_').is_some_and(|(package, version)| {
+        !package.is_empty()
+            && package.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'.' | b'-')
+            })
+            && version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'~'))
+    })
 }
 
 fn distinct_sources(packages: &[MultibuildName]) -> impl Iterator<Item = (&MultibuildName, &str)> {
