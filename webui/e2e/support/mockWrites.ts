@@ -5,6 +5,7 @@ import { authenticated } from "../../src/test/fixtures";
 import {
   pkg as factoryPackage,
   project as factory,
+  projectMeta,
   projects,
   revisions as factoryRevisions,
 } from "../../src/test/fixtures/p1";
@@ -219,6 +220,13 @@ export function mockWrites() {
         return route.fulfill({ json: state.detail });
 
       if (parts.length === 2) {
+        if (method === "GET" && (resource === "flags" || resource === "meta"))
+          return route.fulfill({
+            json:
+              resource === "flags" ? { flags: [] } : projectMeta(state.detail),
+            headers: { ETag: state.detail.meta_etag! },
+          });
+
         if (resource === "repositories" && method === "PUT") {
           const etag = request.headers()["if-match"];
           if (!etag) return problem(route, 428, "precondition_required");

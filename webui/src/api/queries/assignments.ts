@@ -10,11 +10,16 @@ import { ProblemError } from "../problem";
 type BuildRules = Schema["BuildRules"];
 type RoleBindings = Schema["RoleBindings"];
 
+export type ProjectFlags = BuildRules & {
+  maintenanceRelease: boolean;
+  targets: { repository: string; arch: string }[];
+};
 export type AssignmentSnapshot<T> = { body: T; etag: string | null };
 export type AssignmentWrite<T> = { body: T; etag: string };
 type WriteHeaders = { "If-Match": string; "X-CSRF-Token": string };
 
 const flagsPath = "/ui-api/v1/projects/{project}/flags";
+const projectMetaPath = "/ui-api/v1/projects/{project}/meta";
 const projectRolesPath = "/ui-api/v1/projects/{project}/roles";
 const packageRolesPath =
   "/ui-api/v1/projects/{project}/packages/{package}/roles";
@@ -35,10 +40,53 @@ function readAssignment<T>(result: {
 export function flagsOptions(project: string) {
   return queryOptions({
     queryKey: keys.flags(project),
-    async queryFn({ signal }) {
-      return readAssignment<BuildRules>(
-        await api.GET(flagsPath, { params: { path: { project } }, signal }),
+    async queryFn({ signal }): Promise<AssignmentSnapshot<ProjectFlags>> {
+      const options = { params: { path: { project } }, signal };
+      const [flagsResult, metaResult] = await Promise.all([
+        api.GET(flagsPath, options),
+        api.GET(projectMetaPath, options),
+      ]);
+      const { body, etag } = readAssignment(flagsResult);
+      const { content } = unwrap(metaResult);
+      // Kind and targets must come from the same XML revision as the flags.
+      // Do not use the Meta editor's cache, which can hold optimistic edits.
+      if (!etag || metaResult.response.headers.get("ETag") !== etag)
+        throw new Error(
+          "Could not load flags and project metadata from the same version.",
+        );
+
+      const { documentElement: root } = new DOMParser().parseFromString(
+        content,
+        "application/xml",
       );
+      if (root.tagName !== "project")
+        throw new Error("Could not read the project metadata for build flags.");
+      const targets: ProjectFlags["targets"] = [];
+      for (
+        let repo = root.firstElementChild;
+        repo;
+        repo = repo.nextElementSibling
+      ) {
+        if (repo.tagName !== "repository") continue;
+        const repository = repo.getAttribute("name")!;
+        for (
+          let arch = repo.firstElementChild;
+          arch;
+          arch = arch.nextElementSibling
+        ) {
+          if (arch.tagName === "arch")
+            targets.push({ repository, arch: arch.textContent! });
+        }
+      }
+      return {
+        etag,
+        body: {
+          ...body,
+          maintenanceRelease:
+            root.getAttribute("kind") === "maintenance_release",
+          targets,
+        },
+      };
     },
     staleTime: 30_000,
     retry: false,
@@ -129,18 +177,22 @@ function useReplaceAssignment<T>(
 }
 
 export function useReplaceFlags(project: string) {
-  return useReplaceAssignment<BuildRules>(
+  return useReplaceAssignment<ProjectFlags>(
     project,
     undefined,
     "flags",
     keys.flags(project),
-    async (body, header) =>
-      readAssignment(
+    async (body, header) => {
+      const saved = readAssignment(
         await api.PUT(flagsPath, {
           params: { path: { project }, header },
-          body,
+          body: { flags: body.flags },
         }),
-      ),
+      );
+      // The conditional write updates only flags, so kind and targets are
+      // unchanged in the version identified by the write response.
+      return { etag: saved.etag, body: { ...body, ...saved.body } };
+    },
   );
 }
 

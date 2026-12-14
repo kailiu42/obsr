@@ -38,6 +38,9 @@ test.each([
       keys.revisions(project, pkg),
       keys.fileContent(project, pkg, "hello.spec", 2),
       keys.binaries(project, pkg, "standard", "x86_64"),
+      keys.binaries(project, `${pkg}:debug`, "standard", "x86_64"),
+      keys.log(project, `${pkg}:debug`, "testing", "aarch64"),
+      resultsOptions(project, `${pkg}:debug`).queryKey,
       keys.roles(project, pkg),
       keys.document(project, pkg, "meta"),
       keys.log(project, pkg, "standard", "x86_64"),
@@ -48,6 +51,8 @@ test.each([
       keys.document(project, undefined, "prjconf"),
       keys.document(project, "another", "meta"),
       keys.log(project, "another", "standard", "x86_64"),
+      keys.binaries(project, "hello-tools:debug", "standard", "x86_64"),
+      keys.binaries(project, "_product:hello", "standard", "x86_64"),
     ];
     const projectSummaryKeys = [
       keys.project(project),
@@ -126,6 +131,33 @@ test.each([
       expect(queryClient.getQueryData(key)).toBe("cached");
       expect(queryClient.getQueryState(key)?.isInvalidated).toBe(false);
     }
+  },
+);
+
+test.each(["_product", "_patchinfo"])(
+  "deleting %s does not evict generated packages",
+  async (base) => {
+    const own = keys.binaries(project, base, "standard", "x86_64");
+    const generated = keys.binaries(
+      project,
+      `${base}:demo`,
+      "standard",
+      "x86_64",
+    );
+    queryClient.setQueryData(own, "base");
+    queryClient.setQueryData(generated, "generated");
+    server.use(
+      http.delete(
+        `${projectPath}/packages/${base}`,
+        () => new HttpResponse(null, { status: 204 }),
+      ),
+    );
+    const mutate = deletion(base);
+    await act(async () => {
+      await mutate({});
+    });
+    expect(queryClient.getQueryState(own)).toBeUndefined();
+    expect(queryClient.getQueryData(generated)).toBe("generated");
   },
 );
 

@@ -1,4 +1,5 @@
 import { Link, useMatches, useParams } from "@tanstack/react-router";
+import { sourcePackageName } from "../build/sourcePackage";
 import { places } from "./places";
 
 const sections: Record<string, string> = {
@@ -24,11 +25,8 @@ export function Breadcrumbs() {
   const route = useMatches({
     select: (matches) => matches.at(-1)?.routeId,
   });
-  const {
-    project,
-    package: packageName,
-    filename,
-  } = useParams({ strict: false });
+  const { project, package: name, filename } = useParams({ strict: false });
+  const packageName = name && sourcePackageName(name);
   const section = filename ?? (route && sections[route]);
 
   return (

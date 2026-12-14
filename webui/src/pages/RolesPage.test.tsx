@@ -87,7 +87,7 @@ test("a flag write refreshes roles but cannot rebase an open role draft onto the
     const flags = await queryClient.fetchQuery(flagsOptions("Factory"));
     await flagWrite.result.current.mutateAsync({
       etag: flags.etag!,
-      body: { flags: [{ kind: "build", state: "disable" }] },
+      body: { ...flags.body, flags: [{ kind: "build", state: "disable" }] },
     });
   });
   expect(queryClient.getQueryData(rolesOptions("Factory").queryKey)?.etag).toBe(
