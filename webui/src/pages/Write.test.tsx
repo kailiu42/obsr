@@ -220,6 +220,20 @@ test.each(["anonymous", "missing version", "no edit permission"])(
   },
 );
 
+test("only new repositories can be named in the editor", async () => {
+  signIn();
+  const user = open("/repositories/Factory");
+  await user.click(await screen.findByRole("button", { name: "Edit" }));
+  const existing = screen.getByRole("textbox", { name: /Repository name/ });
+  expect(existing).toHaveAttribute("readonly");
+  await user.type(existing, "release");
+  expect(existing).toHaveValue("standard");
+  await user.click(screen.getByRole("button", { name: "Add repository" }));
+  const added = screen.getByRole("textbox", { name: "Repository name" });
+  await user.type(added, "release");
+  expect(added).toHaveValue("release");
+});
+
 test("a forbidden repository save refreshes edit permission and keeps the draft readable", async () => {
   signIn();
   let canEdit = true;
@@ -243,16 +257,16 @@ test("a forbidden repository save refreshes edit permission and keeps the draft 
   );
   const user = open("/repositories/Factory");
   await user.click(await screen.findByRole("button", { name: "Edit" }));
-  const name = screen.getByRole("textbox", { name: "Repository name" });
-  await user.clear(name);
-  await user.type(name, "draft");
+  const path = screen.getByRole("textbox", { name: "Path repository" });
+  await user.clear(path);
+  await user.type(path, "draft");
   await user.click(screen.getByRole("button", { name: "Save" }));
   expect(await screen.findByRole("alert")).toHaveTextContent(
     /ask a maintainer for access/i,
   );
   expect(await screen.findByText("Read-only")).toBeVisible();
-  expect(name).toHaveValue("draft");
-  expect(name).toBeDisabled();
+  expect(path).toHaveValue("draft");
+  expect(path).toBeDisabled();
   expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
 });
 
@@ -286,10 +300,9 @@ test("a conflicting repository save keeps its original version and edits until R
   );
   const user = open("/repositories/Factory");
   await user.click(await screen.findByRole("button", { name: "Edit" }));
-  const name = screen.getByRole("textbox", { name: "Repository name" });
-  await user.clear(name);
-  await user.type(name, "draft");
-  await user.click(screen.getByRole("button", { name: "Remove path" }));
+  const path = screen.getByRole("textbox", { name: "Path repository" });
+  await user.clear(path);
+  await user.type(path, "draft");
   const aarch64 = await screen.findByRole("checkbox", { name: "aarch64" });
   await user.click(aarch64);
   detail = {
@@ -306,13 +319,21 @@ test("a conflicting repository save keeps its original version and edits until R
   const save = screen.getByRole("button", { name: "Save" });
   await user.click(save);
   expect(await screen.findByRole("alert")).toHaveTextContent(/save conflict/i);
-  expect(name).toHaveValue("draft");
+  expect(path).toHaveValue("draft");
   expect(aarch64).not.toBeChecked();
   expect(save).toBeDisabled();
   expect(requests).toEqual([
     {
       version: '"v1"',
-      body: { repositories: [{ name: "draft", archs: ["x86_64"], paths: [] }] },
+      body: {
+        repositories: [
+          {
+            name: "standard",
+            archs: ["x86_64"],
+            paths: [{ project: "Base", repository: "draft" }],
+          },
+        ],
+      },
     },
   ]);
   await user.click(screen.getByRole("button", { name: "Reload latest" }));

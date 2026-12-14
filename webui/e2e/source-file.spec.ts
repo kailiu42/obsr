@@ -59,6 +59,63 @@ for (const reason of ["oversized", "invalid UTF-8"]) {
   });
 }
 
+for (const [label, content] of [
+  ["CRLF and LF", "a\r\nb\nc"],
+  ["LF and CRLF", "a\nb\r\nc"],
+  ["CR and CRLF", "a\rb\r\nc"],
+] as const) {
+  test(`${label} mixed sources remain readable and downloadable but not editable`, async ({
+    page,
+    writes,
+  }) => {
+    writes.seedFactory();
+    await page.route(`${api}/files/hello.spec?*`, (route) =>
+      route.fulfill({
+        contentType: "application/octet-stream",
+        body: Buffer.from(content),
+      }),
+    );
+    await page.goto(file);
+    await expect(page.getByText(/mixed line endings/)).toBeVisible();
+    await expect(
+      page.getByRole("textbox", { name: "hello.spec" }),
+    ).toHaveAttribute("aria-readonly", "true");
+    await expect(
+      page.getByRole("button", { name: "Edit", exact: true }),
+    ).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "Download" })).toHaveAttribute(
+      "href",
+      `${api}/files/hello.spec?rev=2&expand=false`,
+    );
+  });
+}
+
+test("editing the first character preserves CRLF including the final newline", async ({
+  page,
+  writes,
+}) => {
+  writes.seedFactory();
+  await page.route(`${api}/files/hello.spec?rev=2&expand=false`, (route) =>
+    route.fulfill({
+      contentType: "application/octet-stream",
+      body: Buffer.from("a\r\nb\r\nc\r\n"),
+    }),
+  );
+  await page.goto(file);
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const editor = page.getByRole("textbox", { name: "hello.spec" });
+  await editor.press("Control+Home");
+  await editor.press("Shift+ArrowRight");
+  await page.keyboard.insertText("A");
+  await page.getByLabel("Commit message").fill("Capitalize first letter");
+  const upload = page.waitForRequest(`${api}/blobs/hello.spec`);
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByText("Changes saved")).toBeVisible();
+  expect((await upload).postDataBuffer()).toEqual(
+    Buffer.from("A\r\nb\r\nc\r\n"),
+  );
+});
+
 for (const code of ["stale_revision", "upload_pending"]) {
   test(`${code} keeps the draft and offers only applicable recovery`, async ({
     page,

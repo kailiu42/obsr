@@ -30,19 +30,23 @@ function decodeText(bytes: ArrayBuffer) {
       fatal: true,
       ignoreBOM: true,
     }).decode(bytes);
-    return text.includes("\0") ? null : text;
+    if (text.includes("\0")) return null;
+    // CodeMirror normalizes line breaks to LF. Only a uniform separator
+    // can be restored without rewriting untouched lines.
+    const separator = text.match(/\r\n?|\n/)?.[0] ?? "\n";
+    const mixed =
+      separator === "\r\n"
+        ? /\r(?!\n)|(?<!\r)\n/.test(text)
+        : text.includes(separator === "\n" ? "\r" : "\n");
+    return { text, separator: mixed ? null : separator };
   } catch {
     return null;
   }
 }
 
-function encodeText(content: string, original: string) {
-  // CodeMirror reads with LF separators. Keep the source's line-ending style.
-  const separator = original.match(/\r\n?|\n/)?.[0];
+function encodeText(content: string, separator: string) {
   return new TextEncoder().encode(
-    separator && separator !== "\n"
-      ? content.replaceAll("\n", separator)
-      : content,
+    separator !== "\n" ? content.replaceAll("\n", separator) : content,
   ).buffer;
 }
 
@@ -73,9 +77,11 @@ function FileViewer({
 }: Props) {
   const historical = selectedRev !== undefined;
   const requestedRev = historical ? numberedRevision(selectedRev) : head;
-  const [draft, setDraft] = useState<{ rev: number; text: string } | null>(
-    null,
-  );
+  const [draft, setDraft] = useState<{
+    rev: number;
+    text: string;
+    separator: string;
+  } | null>(null);
   const [comment, setComment] = useState("");
   const [reloading, setReloading] = useState(false);
   const [reloadError, setReloadError] = useState("");
@@ -98,7 +104,8 @@ function FileViewer({
     select: decodeText,
   });
   const stale = isStaleSourceRevision(commit.error);
-  const text = draft?.text ?? source.data;
+  const text = draft?.text ?? source.data?.text;
+  const separator = draft?.separator ?? source.data?.separator;
   const writable =
     canRead && canEdit && !historical && isWritableSourceFile(filename);
   const busy = commit.isPending || reloading;
@@ -147,7 +154,7 @@ function FileViewer({
         uploads: [
           {
             name: filename,
-            content: encodeText(editor.current!.read(), draft.text),
+            content: encodeText(editor.current!.read(), draft.separator),
           },
         ],
       },
@@ -205,13 +212,13 @@ function FileViewer({
             Download
           </a>
         )}
-        {writable && !draft && typeof text === "string" && (
+        {writable && !draft && separator && typeof text === "string" && (
           <button
             className="btn btn-primary"
             type="button"
             onClick={() => {
               commit.reset();
-              setDraft({ rev, text });
+              setDraft({ rev, text, separator });
             }}
           >
             Edit
@@ -243,6 +250,12 @@ function FileViewer({
                   ? `Historical revision ${rev} (read-only)`
                   : "Read-only"}
           </p>
+          {separator === null && (
+            <p>
+              This file has mixed line endings. Download it to edit without
+              changing untouched lines.
+            </p>
+          )}
           {typeof text === "string" ? (
             <CodeEditor
               key={draft ? "draft" : "viewer"}
@@ -256,7 +269,7 @@ function FileViewer({
               initialContent={text}
               editable={draft !== null && writable && !busy}
             />
-          ) : !canPreview || text === null ? (
+          ) : !canPreview || source.data === null ? (
             <p>
               This file cannot be opened in the editor. Download it to view its
               contents.

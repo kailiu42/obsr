@@ -116,6 +116,8 @@ function RepositoryFields({
 }) {
   const field = useId();
   const { name, archs, paths } = draft;
+  // The API preserves settings outside this form only for unchanged names.
+  const existing = draft.id <= 0;
   const unlisted = archs.filter(
     (name) => !catalog?.some((architecture) => architecture.name === name),
   );
@@ -141,13 +143,15 @@ function RepositoryFields({
       <div className="mb-3">
         <label className="form-label" htmlFor={`${field}-name`}>
           Repository name
+          {existing && " (read-only)"}
         </label>
         <input
           className="form-control"
           id={`${field}-name`}
           name="repository_name"
           value={name}
-          required
+          readOnly={existing}
+          required={!existing}
           maxLength={200}
           pattern={repositoryNamePattern}
           spellCheck={false}
