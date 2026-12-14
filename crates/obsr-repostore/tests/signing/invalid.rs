@@ -42,7 +42,7 @@ async fn invalid_winning_outputs_do_not_replace_the_successful_view() -> Result<
         ),
         (Tamper::RetiredKey, "active project key"),
     ] {
-        let (lease, claim) = signed(&fixture, &signer).await?;
+        let (lease, claim) = signed(&fixture, &signer, &[(ARCH_PACKAGE, ARCH_BYTES)]).await?;
         tamper(&fixture, &signer, lease, claim, case).await?;
         rejects(&fixture, lease, expected).await?;
         assert_eq!(fixture.generation().await?, generation, "{case:?}");

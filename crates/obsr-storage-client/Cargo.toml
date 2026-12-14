@@ -28,6 +28,7 @@ sign = [
     "dep:tonic-prost",
     "dep:tonic-prost-build",
 ]
+sign-rpm = ["sign", "dep:rpm"]
 sign-testing = [
     "sign",
     "dep:rand",
@@ -50,6 +51,7 @@ pgp = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["stream"] }
+rpm = { workspace = true, optional = true }
 rsa = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

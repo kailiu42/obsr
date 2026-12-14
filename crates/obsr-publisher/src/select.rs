@@ -33,7 +33,7 @@ mod manifest;
 #[cfg(test)]
 mod tests;
 
-use checkpoints::{Checkpoints, ReadyStamp};
+use checkpoints::{Checkpoints, ReadyStamp, participates};
 use manifest::{Artifact, Group, Manifest, destinations, kind, published_format, reusable};
 
 #[derive(PartialEq, Eq)]
@@ -268,10 +268,12 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
     );
     let mut manifest = Manifest::new(policy.format(), policy.digest().cloned());
     let format = published_format(policy.format());
-    let package_key = if format == PublishedFormat::Arch {
+    let package_key = if matches!(format, PublishedFormat::Arch | PublishedFormat::RpmMd)
+        && policy.digest().is_some()
+    {
         let expected = policy
             .key()
-            .context("Arch publication requires a signing key")?;
+            .context("package publication requires a signing key")?;
         let active = PgSigningKeys
             .resolve(&mut tx, repo.prp.project())
             .await?
@@ -280,7 +282,7 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
                     && key.id == expected.id
                     && key.fingerprint.eq_ignore_ascii_case(&expected.fingerprint)
             })
-            .ok_or(RoundInvalidated("Arch package signing key changed"))?;
+            .ok_or(RoundInvalidated("package signing key changed"))?;
         Some(active.public_key)
     } else {
         None
@@ -289,6 +291,9 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
     let mut stamps = BTreeMap::new();
     let mut filters = HashMap::new();
     for arch in &repo.architectures {
+        if !participates(&policy, arch) {
+            continue;
+        }
         if let Some(rules) = policy.architecture(arch)
             && !rules.publishfilter.is_empty()
         {
@@ -316,17 +321,16 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
         }
     }
     // An absent input already excludes the requested results. Allow a round
-    // to remove a dropped architecture or settle a withdrawal even with no fresh input.
+    // to remove a dropped or disabled architecture or settle a withdrawal even
+    // with no fresh input.
     ensure!(
         !manifest.inputs.is_empty()
             || (row.current_snapshot.is_some()
-                && (row
-                    .inputs
-                    .keys()
-                    .any(|arch| !repo.architectures.contains(arch))
-                    || withdrawals.iter().any(|w| {
-                        !w.applied && carry.get(&w.arch).is_none_or(|&g| g <= w.full_generation)
-                    }))),
+                && (row.inputs.keys().any(
+                    |arch| !repo.architectures.contains(arch) || !participates(&policy, arch)
+                ) || withdrawals.iter().any(|w| {
+                    !w.applied && carry.get(&w.arch).is_none_or(|&g| g <= w.full_generation)
+                }))),
         "no finished architecture ready for publication"
     );
 
@@ -707,17 +711,23 @@ impl Selection {
                     })
                 };
                 let package = link(&group.primary)?;
-                if let Some(signature) = &group.signature {
-                    let key = self.package_key.as_deref().context("missing package key")?;
+                if let Some(key) = self.package_key.as_deref() {
                     let fingerprint = &self.policy.key().context("missing policy key")?.fingerprint;
-                    group.primary.verify_signed(
-                        package,
-                        signature,
-                        link(signature)?,
-                        key,
-                        fingerprint,
-                    )?;
+                    if let Some(signature) = &group.signature {
+                        group.primary.verify_signed(
+                            package,
+                            signature,
+                            link(signature)?,
+                            key,
+                            fingerprint,
+                        )?;
+                    } else {
+                        group
+                            .primary
+                            .verify_rpm(package, &mut buffer, key, fingerprint)?;
+                    }
                 } else {
+                    ensure!(group.signature.is_none(), "missing package key");
                     group.primary.verify(package, &mut buffer)?;
                 }
             }

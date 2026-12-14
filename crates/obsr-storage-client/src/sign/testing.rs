@@ -69,7 +69,7 @@ impl TestSigner {
     pub async fn new() -> Result<Self, Status> {
         static FIXTURE: OnceCell<Arc<Fixture>> = OnceCell::const_new();
         let fixture = FIXTURE
-            .get_or_try_init(|| Fixture::generate(DEFAULT_KEY_SEED))
+            .get_or_try_init(|| Fixture::generate(DEFAULT_KEY_SEED, TEST_KEY_ID))
             .await?;
         Self::start(Arc::clone(fixture)).await
     }
@@ -83,7 +83,18 @@ impl TestSigner {
     ///
     /// Returns an error if the fixture or local transport cannot be initialized.
     pub async fn with_seed(seed: u64) -> Result<Self, Status> {
-        Self::start(Fixture::generate(seed).await?).await
+        Self::with_seed_and_key_id(seed, TEST_KEY_ID).await
+    }
+
+    /// Starts a signer whose service key ID matches a test database key.
+    ///
+    /// The seed determines the OpenPGP key; the service ID identifies its database row.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fixture or local transport cannot be initialized.
+    pub async fn with_seed_and_key_id(seed: u64, key_id: i64) -> Result<Self, Status> {
+        Self::start(Fixture::generate(seed, key_id).await?).await
     }
 
     async fn start(fixture: Arc<Fixture>) -> Result<Self, Status> {
@@ -158,13 +169,13 @@ impl std::fmt::Debug for Fixture {
 }
 
 impl Fixture {
-    async fn generate(seed: u64) -> Result<Arc<Self>, Status> {
-        task::spawn_blocking(move || Self::new(seed).map(Arc::new))
+    async fn generate(seed: u64, key_id: i64) -> Result<Arc<Self>, Status> {
+        task::spawn_blocking(move || Self::new(seed, key_id).map(Arc::new))
             .await
             .map_err(|_| Status::internal("test key generator stopped"))?
     }
 
-    fn new(seed: u64) -> Result<Self, Status> {
+    fn new(seed: u64, key_id: i64) -> Result<Self, Status> {
         // The fixed epoch predates the RPM fixtures.
         let signer = SecretKeyParamsBuilder::default()
             .version(KeyVersion::V4)
@@ -191,7 +202,7 @@ impl Fixture {
         Ok(Self {
             signer,
             params: PrepareSignatureResponse {
-                key_id: TEST_KEY_ID,
+                key_id,
                 fingerprint,
                 v4_key_id,
                 algorithm: PublicKeyAlgorithm::Rsa.into(),

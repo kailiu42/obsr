@@ -5,6 +5,7 @@ mod invalid;
 
 use obsr_db::build::binaries::{BinaryKind, BinaryRepository as _, PgBinaries};
 use obsr_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository as _, WrappedSecret};
+use obsr_solv::Pool;
 
 use super::*;
 use crate::tests::file;
@@ -14,7 +15,11 @@ const SIDECAR: &str = "widget-1-1-x86_64.pkg.tar.gz.sig";
 // A gzip-compressed ustar containing only .PKGINFO (widget 1-1, pkgbase pkg).
 const ARCH_BYTES: &[u8] = include_bytes!("../data/widget-1-1-x86_64.pkg.tar.gz");
 
-async fn signed(fixture: &Fixture, signer: &TestSigner) -> Result<(JobLease, Claim<SignTask>)> {
+async fn signed(
+    fixture: &Fixture,
+    signer: &TestSigner,
+    artifacts: &[(&str, &'static [u8])],
+) -> Result<(JobLease, Claim<SignTask>)> {
     let client = signer.client();
     let params = client.prepare(PROJECT, SignatureType::Binary, None).await?;
     let mut tx = fixture.db().pool().begin().await?;
@@ -36,7 +41,7 @@ async fn signed(fixture: &Fixture, signer: &TestSigner) -> Result<(JobLease, Cla
         .await?;
     tx.commit().await?;
 
-    let lease = commit(fixture, &[(ARCH_PACKAGE, ARCH_BYTES)]).await?;
+    let lease = commit(fixture, artifacts).await?;
     let queue = PgSignTaskQueue::new(fixture.db());
     let abandoned = claim_one(fixture, &queue).await?;
     crate::write_arch_outputs(&fixture.store, &abandoned, &client)
@@ -58,7 +63,7 @@ async fn signed(fixture: &Fixture, signer: &TestSigner) -> Result<(JobLease, Cla
 async fn replay_installs_only_the_winning_package_and_signature() -> Result<()> {
     let fixture = Fixture::start().await?;
     let signer = TestSigner::new().await?;
-    let (lease, winner) = signed(&fixture, &signer).await?;
+    let (lease, winner) = signed(&fixture, &signer, &[(ARCH_PACKAGE, ARCH_BYTES)]).await?;
     let private = |attempt| -> Result<PathBuf> {
         let path = RepoLayout::signed_file(lease.job.id, lease.job.attempt, attempt, SIDECAR)?;
         Ok(fixture.dir.path().join(path.as_str()))
@@ -109,5 +114,122 @@ async fn replay_installs_only_the_winning_package_and_signature() -> Result<()> 
     DetachedSignature::from_bytes(expected.as_slice())?
         .verify(&params.public_key().primary_key, ARCH_BYTES)?;
     fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn debug_artifacts_stay_downloadable_without_entering_full() -> Result<()> {
+    // The Debian controls name widget-source, so both headers would be eligible for :full.
+    const DEB: &str = "widget_1_amd64.deb";
+    const DEB_BYTES: &[u8] = include_bytes!("../data/widget_1_amd64.deb");
+    const DEB_DEBUG: &str = "widget-dbgsym_1_amd64.deb";
+    const DEB_DEBUG_ALIAS: &str = "renamed.deb";
+    const DEB_DEBUG_BYTES: &[u8] = include_bytes!("../data/widget-dbgsym_1_amd64.deb");
+    const ARCH_DEBUG: &str = "widget-debug-1-1-x86_64.pkg.tar.zst";
+    const ARCH_DEBUG_BYTES: &[u8] = include_bytes!("../data/widget-debug-1-1-x86_64.pkg.tar.zst");
+    const ARCH_DEBUG_SIG: &str = "widget-debug-1-1-x86_64.pkg.tar.zst.sig";
+    const FULL: &str = "widget.deb";
+
+    let signer = TestSigner::new().await?;
+    for replay in [false, true] {
+        let fixture = Fixture::start().await?;
+        let artifacts = [
+            (DEB, DEB_BYTES),
+            (DEB_DEBUG, DEB_DEBUG_BYTES),
+            (DEB_DEBUG_ALIAS, DEB_DEBUG_BYTES),
+            (ARCH_DEBUG, ARCH_DEBUG_BYTES),
+        ];
+        let (lease, winner) = signed(&fixture, &signer, &artifacts).await?;
+        let sidecar = RepoLayout::signed_file(
+            lease.job.id,
+            lease.job.attempt,
+            winner.attempt.number(),
+            ARCH_DEBUG_SIG,
+        )?;
+        let signature = std::fs::read(fixture.dir.path().join(sidecar.as_str()))?;
+
+        let state = &fixture.store.state;
+        if replay {
+            let journal = fixture.journal_dir(lease)?;
+            importer::interrupt_import(state, importer::CrashPoint::PgCommitted).await?;
+            assert!(journal.join("prepared.json").is_file());
+            state.mark_settled(&fixture.target);
+            importer::recover(state).await?;
+            assert!(!journal.try_exists()?, "replay must retire the journal");
+        } else {
+            assert!(importer::import_one(state).await?);
+        }
+        assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
+
+        let mut conn = fixture.db().pool().acquire().await?;
+        let files = PgBinaries
+            .list_package(&mut conn, &fixture.target, &fixture.package.clone().into())
+            .await?;
+        let full = PgBinaries.list_full(&mut conn, &fixture.target).await?;
+        drop(conn);
+        assert_eq!(files.len(), artifacts.len() + 1, "{files:?}");
+        let [selected] = full.as_slice() else {
+            anyhow::bail!("expected only the installable Debian package in :full: {full:?}");
+        };
+        assert_eq!(selected.name.as_str(), FULL);
+
+        for (name, data) in artifacts
+            .into_iter()
+            .chain([(ARCH_DEBUG_SIG, signature.as_slice())])
+        {
+            let entry = files
+                .iter()
+                .find(|entry| entry.file.filename.as_str() == name)
+                .with_context(|| format!("missing {name} from the package catalog"))?;
+            assert_eq!(entry.file.origin.job_id(), Some(lease.job.id), "{name}");
+            assert_eq!(entry.file.sha256, file(name, data).sha256, "{name}");
+            if name == DEB {
+                let BinaryKind::Package(header) = &entry.file.kind else {
+                    anyhow::bail!("{DEB} has no indexed header");
+                };
+                assert_eq!(header.deps.source.as_deref(), Some("widget-source"));
+                assert_eq!(selected.binary.id, entry.id);
+            } else {
+                assert_eq!(entry.file.kind, BinaryKind::Other, "{name}");
+            }
+            let response = fixture
+                .download(&format!("{REPO_URL}/{PACKAGE}/{name}"))
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+            assert_eq!(bytes(response).await, data, "{name}");
+        }
+
+        let response = fixture
+            .download(&format!("{REPO_URL}/_repository/{FULL}"))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(bytes(response).await, DEB_BYTES);
+        for name in [
+            "widget-dbgsym.deb",
+            "widget-debug.pkg.tar.zst",
+            ARCH_DEBUG_SIG,
+        ] {
+            let response = fixture
+                .download(&format!("{REPO_URL}/_repository/{name}"))
+                .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{name}");
+        }
+        let response = fixture.download(&format!("{REPO_URL}/_full.solv")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut pool = Pool::new();
+        let solv = pool.repo_from_solv("debug-build", &bytes(response).await)?;
+        let mut entries = pool.packages(solv);
+        let package = pool
+            .pkg(
+                entries
+                    .next()
+                    .context("installable package missing from solv")?,
+            )
+            .context("invalid solv package")?;
+        assert_eq!(package.name(), "widget");
+        assert_eq!(package.data().path.as_deref(), Some(FULL));
+        assert!(entries.next().is_none(), "solv contains an extra package");
+        fixture.close().await;
+    }
     Ok(())
 }

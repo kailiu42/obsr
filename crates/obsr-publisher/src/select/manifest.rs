@@ -8,6 +8,7 @@ use obsr_db::publish::PublishInputs;
 use obsr_filestore::{PublishedFormat, PublishedKind, PublishedPath};
 use obsr_model::types::{Arch, Attempt, FileName, JobId, MultibuildName, Sha256};
 use obsr_storage_client::sign::openpgp::verify_binary_detached;
+use obsr_storage_client::sign::rpm::{RpmHeaders, header_signature};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256 as Hasher};
 
@@ -259,7 +260,32 @@ impl Artifact {
     }
 
     pub(super) fn verify(&self, file: File, buffer: &mut [u8]) -> Result<()> {
+        self.verify_remaining(HashReader::new(file), buffer)
+    }
+
+    pub(super) fn verify_rpm(
+        &self,
+        file: File,
+        buffer: &mut [u8],
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<()> {
+        // A rotation can leave the package digest unchanged. Verify the exact
+        // signed header while hashing the same pinned inode through the payload.
         let mut reader = HashReader::new(file);
+        {
+            let headers = RpmHeaders::read(&mut reader, self.size)
+                .with_context(|| format!("invalid RPM headers for {}", self.target))?;
+            let signature = header_signature(&headers.metadata).with_context(|| {
+                format!("missing or ambiguous RPM signature for {}", self.target)
+            })?;
+            verify_binary_detached(&mut headers.header.as_slice(), &signature, key, fingerprint)
+                .with_context(|| format!("invalid RPM signature for {}", self.target))?;
+        }
+        self.verify_remaining(reader, buffer)
+    }
+
+    fn verify_remaining(&self, mut reader: HashReader, buffer: &mut [u8]) -> Result<()> {
         while reader
             .read(buffer)
             .with_context(|| format!("reading {}", self.target))?
