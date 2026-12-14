@@ -20,7 +20,10 @@ use url::form_urlencoded;
 use crate::{
     app::AppState,
     authz::{Denial, LockMode, Subject},
-    build::{BuildCommands, BuildReadError, access::source_package},
+    build::{
+        BuildCommands, BuildReadError,
+        access::{authorize_package_commands, source_package},
+    },
     error::ApiError,
     routes::build::query::{Query, check_combinations, unsupported},
     source::{backend_ok, invalid},
@@ -84,20 +87,24 @@ pub(crate) async fn post(
             )
         })?;
     let action = Command::parse(&command, &uri)?;
-    let authorized = scope.modify(LockMode::Enforce).map_err(|denial| {
-        let remap = matches!(denial, Denial::Forbidden | Denial::Locked);
-        let error = ApiError::from(denial);
-        if !remap {
-            return error;
+    let (project_id, authorized_packages) = match scope.modify(LockMode::Enforce) {
+        Ok(authorized) => (authorized.target().id, None),
+        Err(Denial::Forbidden) => {
+            let packages = required_packages(raw.as_deref(), &project)?;
+            authorize_package_commands(&state, &subject, &project, &packages)
+                .await
+                .map_err(|error| {
+                    command_denial(error.denial, &project, Some(error.package.as_str()))
+                })?;
+            (scope.id(), Some(packages))
         }
-        let package = raw_values(raw.as_deref())
-            .find_map(|(name, value)| (name == "package").then_some(value));
-        let summary = package.map_or_else(
-            || format!("No permission to execute command on project {project}"),
-            |package| format!("No permission to execute command on package {package}"),
-        );
-        ApiError::new(StatusCode::FORBIDDEN, "execute_cmd_no_permission", summary)
-    })?;
+        Err(Denial::Locked) => {
+            let package = raw_values(raw.as_deref())
+                .find_map(|(name, value)| (name == "package").then_some(value));
+            return Err(command_denial(Denial::Locked, &project, package.as_deref()));
+        }
+        Err(denial) => return Err(denial.into()),
+    };
 
     let query = Query::parse(
         raw.as_deref(),
@@ -108,8 +115,6 @@ pub(crate) async fn post(
     if !query.many("wipe").is_empty() {
         return Err(unsupported("wipe options"));
     }
-    let target = authorized.target();
-    let project = &target.name;
     if matches!(action, Command::Unpublish) && !query.many("code").is_empty() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -119,11 +124,14 @@ pub(crate) async fn post(
     }
     let repositories = typed_values(&query, "repository")?;
     let arches = typed_values(&query, "arch")?;
-    let packages = typed_values(&query, "package")?;
+    let packages = match authorized_packages {
+        Some(packages) => packages,
+        None => typed_values(&query, "package")?,
+    };
     match action {
         Command::Unpublish => {
-            let publications = publication_repos(&state, target.id, repositories, &arches).await?;
-            check_packages(&state, target.id, &packages).await?;
+            let publications = publication_repos(&state, project_id, repositories, &arches).await?;
+            check_packages(&state, project_id, &packages).await?;
             let commands = commands(&state)?;
             for (repository, selected) in publications {
                 let prp = Prp::new(project.clone(), repository);
@@ -142,7 +150,7 @@ pub(crate) async fn post(
                 "repository/arch/code",
                 &[repositories.len(), arches.len(), codes.len()],
             )?;
-            check_packages(&state, target.id, &packages).await?;
+            check_packages(&state, project_id, &packages).await?;
             let action = if let Command::Build(action) = action {
                 action
             } else if let Some(key) = query.one("sysrq").and_then(|key| key.parse().ok()) {
@@ -164,6 +172,41 @@ pub(crate) async fn post(
     events::results_changed(&state, project.as_str()).await;
     // build_controller.rb:15-20 forwards build commands.
     Ok(backend_ok())
+}
+
+// Parse only the authorization targets here. Other filters are validated after access.
+fn required_packages(
+    raw: Option<&str>,
+    project: &ProjectName,
+) -> Result<Vec<MultibuildName>, ApiError> {
+    let mut packages = Vec::new();
+    let mut seen = HashSet::new();
+    for (name, value) in raw_values(raw) {
+        if name == "package" && !seen.contains(&value) {
+            let package = value
+                .parse()
+                .map_err(|_| command_denial(Denial::Forbidden, project, Some(&value)))?;
+            packages.push(package);
+            seen.insert(value);
+        }
+    }
+    if packages.is_empty() {
+        return Err(command_denial(Denial::Forbidden, project, None));
+    }
+    Ok(packages)
+}
+
+fn command_denial(denial: Denial, project: &ProjectName, package: Option<&str>) -> ApiError {
+    let remap = matches!(denial, Denial::Forbidden | Denial::Locked);
+    let error = ApiError::from(denial);
+    if !remap {
+        return error;
+    }
+    let summary = package.map_or_else(
+        || format!("No permission to execute command on project {project}"),
+        |package| format!("No permission to execute command on package {package}"),
+    );
+    ApiError::new(StatusCode::FORBIDDEN, "execute_cmd_no_permission", summary)
 }
 
 /// Validates source package names and dispatches a single, already authorized rebuild.

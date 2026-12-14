@@ -1,6 +1,6 @@
 //! Browser rebuild requests and the repository editor's architecture catalog.
 
-use std::{collections::HashSet, slice};
+use std::slice;
 
 use axum::{
     Extension, Json,
@@ -16,8 +16,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::{
     app::AppState,
     auth::Principal,
-    authz::{Denial, LockMode, Subject},
-    build::access::source_package,
+    authz::{Denial, LockMode},
+    build::access::authorize_package_commands,
     error::ApiError,
     routes::{architecture_catalog, build::rebuild_selection},
     ui::{UiError, events, problem::Problem},
@@ -77,7 +77,9 @@ async fn rebuild_packages(
     let project_id = match scope.modify(LockMode::Enforce) {
         Ok(authorized) => authorized.target().id,
         Err(Denial::Forbidden) if !request.packages.is_empty() => {
-            authorize_packages(&state, &subject, &project, &request.packages).await?;
+            authorize_package_commands(&state, &subject, &project, &request.packages)
+                .await
+                .map_err(|error| ApiError::from(error.denial))?;
             scope.id()
         }
         Err(denial) => return Err(denial.into()),
@@ -94,32 +96,6 @@ async fn rebuild_packages(
     rebuild_selection(&state, project_id, &selection).await?;
     events::results_changed(&state, selection.project.as_str()).await;
     Ok(StatusCode::ACCEPTED)
-}
-
-async fn authorize_packages(
-    state: &AppState,
-    subject: &Subject,
-    project: &ProjectName,
-    packages: &[MultibuildName],
-) -> Result<(), ApiError> {
-    let mut checked = HashSet::new();
-    for package in packages {
-        let source = source_package(package)?;
-        if checked.contains(&source) {
-            continue;
-        }
-        let authorization = match state.authz.package(subject, project, &source).await {
-            Ok(scope) => scope.modify(LockMode::Enforce),
-            Err(denial) => Err(denial),
-        };
-        let _authorized = authorization.map_err(|denial| match denial {
-            // A package that cannot be modified must not reveal whether it exists.
-            Denial::UnknownPackage { .. } | Denial::Locked => Denial::Forbidden,
-            other => other,
-        })?;
-        checked.insert(source);
-    }
-    Ok(())
 }
 
 async fn validate_target(
