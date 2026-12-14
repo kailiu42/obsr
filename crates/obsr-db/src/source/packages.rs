@@ -207,12 +207,15 @@ pub trait PackageRepository: Sync {
 
     /// Locks a live package and lists its live development referrers, excluding itself.
     ///
-    /// Hold the transaction open through any subsequent detach and archive.
+    /// Waits for concurrent restores of referring packages and their projects
+    /// before reading live references. Keep the locks through the deletion
+    /// decision, detach and archive by using the same transaction.
     ///
     /// # Errors
     ///
     /// Returns [`PackageError::RequiresReadCommitted`] outside READ COMMITTED,
     /// [`PackageError::NotFound`] if the package or project is not live, or a query error.
+    /// Concurrent deletes can deadlock; retry the whole transaction on SQLSTATE `40P01`.
     fn devel_referrers(
         &self,
         tx: &mut PgTransaction<'_>,
