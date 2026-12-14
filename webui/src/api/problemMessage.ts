@@ -4,6 +4,22 @@ import { ProblemError } from "./problem";
 
 const messages = new Map([
   [
+    "signing_key_conflict",
+    "The signing key changed. Check the current key before trying again.",
+  ],
+  [
+    "signing_service_unavailable",
+    "The signing service is unavailable. Try again later.",
+  ],
+  [
+    "repo_dependency",
+    "Another repository depends on this project. Remove its references before deleting.",
+  ],
+  [
+    "delete_error",
+    "Another package has a development reference to this resource. Remove the reference before deleting.",
+  ],
+  [
     "create_project_no_permission",
     "You do not have permission to create this project. Ask a project maintainer for access.",
   ],
@@ -50,6 +66,8 @@ export function problemMessage(error: unknown): string {
       return "The project has changed. Reload the latest repositories before saving.";
     case 413:
       return "The upload is too large. Choose a smaller file.";
+    case 428:
+      return "A metadata version is required. Reload the latest version before saving.";
     case 503:
       return "The service is temporarily unavailable. Try again later.";
     default:

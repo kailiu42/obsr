@@ -28,6 +28,26 @@ next error to pause following the tail. Navigation covers the latest 500
 errors still in the buffer, even with highlighting off. Turn **Follow**
 back on to return to live output.
 
+Select **Binaries** beside a package build target to see its files.
+Permission to view the list does not guarantee download access.
+
+## Managing projects and the site
+
+Use **Repositories** to set build flags for each repository and
+architecture. Inherit removes the local rule; broader rules still apply.
+**Users & Roles** shows direct user and group assignments for the current
+project or package. If a metadata edit conflicts, copy your changes before
+reloading the latest version.
+
+**Signing Key** shows the effective project key, including inherited keys,
+and offers the public key as an `.asc` file. To delete a project or package,
+open its **Overview** and confirm the name. Resolve any blocking references
+before trying again.
+
+Administrators can open **Site Admin** to change **Site Configuration** or
+refresh **Worker Monitor**. Account registration and password changes are
+managed by the identity provider.
+
 ## Contracts and checks
 
 `pnpm gen:api` regenerates `src/api/schema.gen.ts` from

@@ -6,6 +6,7 @@ import { packagesOptions, projectOptions } from "../../api/queries/projects";
 import { BuildResultsBox } from "../../build/BuildResultsBox";
 import { RebuildButton } from "../../build/RebuildButton";
 import { useSession } from "../../auth";
+import { DeleteResourceDialog } from "../../components/DeleteResourceDialog";
 import { VirtualTable } from "../../components/VirtualTable";
 
 type PackageItem = Schema["SourceSummary"];
@@ -78,6 +79,7 @@ export function ProjectOverviewPage() {
   const { data } = useSuspenseQuery(projectOptions(project));
   const { data: session } = useSession();
   const { create_package, create_subproject, rebuild } = data.permissions;
+  const signedIn = Boolean(session?.user);
   return (
     <>
       {data.title && <h2>{data.title}</h2>}
@@ -87,33 +89,38 @@ export function ProjectOverviewPage() {
       {data.locked && (
         <p className="alert alert-warning">This project is locked.</p>
       )}
-      {session?.user && (
-        <div className="page-actions mb-3">
-          {create_package && (
-            <Link
-              className="btn btn-primary"
-              to="/package/new/$project"
-              params={{ project }}
-            >
-              Create Package
-            </Link>
-          )}
-          {create_subproject && (
-            <Link
-              className="btn btn-outline-secondary"
-              to="/project/new"
-              search={{ namespace: project }}
-            >
-              Create Subproject
-            </Link>
-          )}
+      <div className="page-actions mb-3">
+        {signedIn && create_package && (
+          <Link
+            className="btn btn-primary"
+            to="/package/new/$project"
+            params={{ project }}
+          >
+            Create Package
+          </Link>
+        )}
+        {signedIn && create_subproject && (
+          <Link
+            className="btn btn-outline-secondary"
+            to="/project/new"
+            search={{ namespace: project }}
+          >
+            Create Subproject
+          </Link>
+        )}
+        {signedIn && (
           <RebuildButton
-            key={project}
+            key={`rebuild/${project}`}
             project={project}
             canRebuild={rebuild ?? false}
           />
-        </div>
-      )}
+        )}
+        <DeleteResourceDialog
+          key={`delete/${project}`}
+          project={project}
+          canDelete={signedIn && data.permissions.delete === true}
+        />
+      </div>
       <div className="browse-overview">
         <div className="browse-results">
           <BuildResultsBox project={project} />

@@ -123,6 +123,35 @@ test("keeps account actions on one line and long names inside the viewport", asy
   }
 });
 
+test("keeps both admin and account menus keyboard accessible at 320px", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.route("/ui-api/v1/session", (route) =>
+    route.fulfill({
+      json: {
+        ...authenticated,
+        user: { ...authenticated.user, is_admin: true },
+      },
+    }),
+  );
+  await page.goto("/");
+  const header = page.getByRole("banner");
+  const admin = header.getByRole("button", { name: "Site Admin" });
+  await admin.press("Enter");
+  const config = header.getByRole("link", { name: "Site Configuration" });
+  await expect(config).toBeInViewport({ ratio: 1 });
+  await config.press("Escape");
+  await expect(admin).toBeFocused();
+  await page.keyboard.press("Tab");
+  const account = header.getByRole("button", { name: "alice" });
+  await expect(account).toBeFocused();
+  await account.press("Enter");
+  await expect(header.getByRole("button", { name: "Log Out" })).toBeInViewport({
+    ratio: 1,
+  });
+});
+
 test("renders a not-found page when an unknown URL is opened directly", async ({
   page,
 }) => {

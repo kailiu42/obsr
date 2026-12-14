@@ -6,6 +6,7 @@ import { problemMessage } from "../../api/problemMessage";
 import { useReplaceRepositories } from "../../api/queries/create";
 import { projectOptions } from "../../api/queries/projects";
 import { useSession } from "../../auth";
+import { FlagMatrix } from "./FlagMatrix";
 import {
   type RepositoryDraft,
   RepositoriesEditor,
@@ -185,6 +186,12 @@ function ProjectRepositories({ project }: { project: string }) {
       ) : (
         <p>No repositories configured.</p>
       )}
+      <FlagMatrix
+        project={project}
+        repositories={repositories}
+        mayEdit={!source.isRefetchError && permissions.edit_meta}
+        refreshPermissions={async () => (await source.refetch()).isSuccess}
+      />
     </>
   );
 }

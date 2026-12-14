@@ -75,6 +75,20 @@ export function BuildResultsBox({
                     column={column}
                   />
                 )}
+                {pkg !== undefined && (
+                  <Link
+                    to="/package/binaries/$project/$package/$repository/$arch"
+                    params={{
+                      project,
+                      package: pkg,
+                      repository: target.repository,
+                      arch: target.arch,
+                    }}
+                    aria-label={`Binaries: ${target.repository} ${target.arch}`}
+                  >
+                    Binaries
+                  </Link>
+                )}
               </dd>
             </div>
           ))}

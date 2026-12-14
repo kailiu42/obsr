@@ -30,6 +30,11 @@ export async function mockProjects(page: Page, writes = mockWrites()) {
     if (parts.length === 3 && parts[1] === "packages")
       return route.fulfill({ json: pkg });
     switch (resource) {
+      case "flags":
+        return route.fulfill({
+          json: { flags: [] },
+          headers: { ETag: project.meta_etag },
+        });
       case "packages":
         return route.fulfill({ json: packages });
       case "files": {

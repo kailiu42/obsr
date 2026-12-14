@@ -61,7 +61,10 @@ test("creates a project and package, checks in source changes and rebuilds the p
     page.getByRole("heading", { name: "Alice Builds" }),
   ).toBeVisible();
   await page.getByRole("link", { name: "Repositories", exact: true }).click();
-  const configured = page.getByRole("row").filter({ hasText: repository });
+  const configured = page
+    .getByRole("table", { name: `Repositories for ${home}` })
+    .getByRole("row")
+    .filter({ hasText: repository });
   await expect(configured.getByRole("cell", { name: /x86_64/ })).toBeVisible();
   await expect(configured.getByRole("cell", { name: /aarch64/ })).toBeVisible();
   await page.getByRole("link", { name: "Overview", exact: true }).click();
