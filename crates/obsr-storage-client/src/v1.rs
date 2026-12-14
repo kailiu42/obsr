@@ -356,6 +356,8 @@ pub struct PackageCommitRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<u64>,
     /// Reject the commit unless the current numbered revision matches this value.
+    /// When set, numbered `Full` and `Delta` commits also reject a pending upload
+    /// with 409 `upload_pending`, leaving the upload tree intact.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_rev: Option<Rev>,
 }

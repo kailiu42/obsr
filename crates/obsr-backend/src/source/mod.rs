@@ -188,6 +188,8 @@ pub struct CommitOptions<'a> {
     /// Accepted request that caused the change.
     pub request_id: Option<u64>,
     /// Expected head revision; zero requires an empty history.
+    /// When set, numbered full and delta commits return `Conflict` (`upload_pending`)
+    /// if an upload is pending, leaving the staged tree intact.
     pub expected_rev: Option<Rev>,
     /// Deferred options are rejected before writing any files.
     pub deferred: DeferredOptions,

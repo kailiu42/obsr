@@ -281,6 +281,9 @@ impl Commit<'_> {
 
         let (entries, prepared) = if revision {
             self.check_expected(head.as_ref().map(|(rev, _)| *rev))?;
+            if self.isolates_upload() && upload.is_some() {
+                return Err(upload_pending());
+            }
             let (entries, prepared) = self.prepare(snapshot, upload.as_ref(), puts).await?;
             if let Some(digest) = link
                 && !prepared.first().has_link
@@ -377,6 +380,11 @@ impl Commit<'_> {
             .get_upload(&mut tx, package_id)
             .await
             .map_err(source_error)?;
+        // An upload staged after drafting is a conflict, not a reason to rebase.
+        if self.isolates_upload() && upload.is_some() {
+            tx.rollback().await.map_err(database_error)?;
+            return Err(upload_pending());
+        }
         let digest = head.as_ref().map(|rev| &rev.srcmd5);
         let mut floor = None;
         if draft.prepared.is_some() {
@@ -559,6 +567,15 @@ impl Commit<'_> {
         Ok(Ok(floor))
     }
 
+    fn isolates_upload(&self) -> bool {
+        self.request.target == CommitTarget::Revision
+            && self.request.expected_rev.is_some()
+            && matches!(
+                self.request.files,
+                CommitFiles::Full(_) | CommitFiles::Delta { .. }
+            )
+    }
+
     fn check_expected(&self, head: Option<Rev>) -> Result<(), ApiError> {
         let actual = head.unwrap_or(Rev::new(0));
         if let Some(expected) = self.request.expected_rev
@@ -578,6 +595,7 @@ impl Commit<'_> {
         upload: Option<&SrcMd5>,
         puts: Vec<TreeEntry>,
     ) -> Result<(Vec<TreeEntry>, Prepared), ApiError> {
+        debug_assert!(!(self.isolates_upload() && upload.is_some()));
         let Snapshot {
             old,
             staged,
@@ -586,7 +604,10 @@ impl Commit<'_> {
         let config = Arc::new(commitinfo::config(config).await?);
         // Only the first predecessor in an autocommit pair has a persisted
         // revision to expand. The staged tree has no revision until insert.
-        let autocommit = if matches!(self.request.files, CommitFiles::Full(_)) && upload.is_some() {
+        let autocommit = if matches!(self.request.files, CommitFiles::Full(_))
+            && upload.is_some()
+            && !self.isolates_upload()
+        {
             Some(Seed {
                 info: commitinfo::probe(self.state, self.package, &staged, &config).await?,
                 has_link: has_link(&staged),
@@ -894,6 +915,13 @@ fn corrupt_blob(entry: &CommitEntry) -> ApiError {
         StatusCode::INTERNAL_SERVER_ERROR,
         "storage_error",
         "stored source file disagrees with source metadata",
+    )
+}
+
+fn upload_pending() -> ApiError {
+    conflict(
+        "upload_pending",
+        "commit or discard the pending upload before a revision-checked commit",
     )
 }
 

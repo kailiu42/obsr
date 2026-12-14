@@ -340,6 +340,146 @@ async fn full_replacement_autocommits_an_upload_that_appeared_after_drafting() {
     fixture.close().await;
 }
 
+#[tokio::test]
+async fn checked_file_commits_reject_an_existing_upload() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("CommitRace", None).await;
+    let pkg = TestPackage::new(&fixture, &project, "pkg").await;
+    let (rev, head_tree) = pkg.commit(vec![]).await;
+    let staged = pkg.upload("staged", b"writer B's upload").await;
+    let staged_tree = pkg.stage(vec![staged.clone()]).await;
+    let file = pkg.upload("replacement", b"writer A's file").await;
+
+    for files in [
+        CommitFiles::Full(vec![file.clone()]),
+        CommitFiles::Delta {
+            put: vec![file],
+            delete: vec![],
+        },
+    ] {
+        let change = pkg.checked_change(rev, files);
+        assert_error(
+            change.run().await.map(Some),
+            StatusCode::CONFLICT,
+            "upload_pending",
+        )
+        .await;
+        pkg.assert_head(rev.get(), &head_tree).await;
+        pkg.assert_upload(&staged_tree, &[&staged]).await;
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn checked_file_commits_reject_an_upload_staged_after_drafting() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("CommitRace", None).await;
+    let pkg = TestPackage::new(&fixture, &project, "pkg").await;
+    let (rev, head_tree) = pkg.commit(vec![]).await;
+    let file = pkg.upload("replacement", b"writer A's file").await;
+    let full = pkg.checked_change(rev, CommitFiles::Full(vec![file.clone()]));
+    let delta = pkg.checked_change(
+        rev,
+        CommitFiles::Delta {
+            put: vec![file],
+            delete: vec![],
+        },
+    );
+    let full_drafts = [pkg.draft(&full).await, pkg.draft(&full).await];
+    let delta_drafts = [pkg.draft(&delta).await, pkg.draft(&delta).await];
+
+    let staged = pkg.upload("staged", b"writer B's upload").await;
+    let staged_tree = pkg.stage(vec![staged.clone()]).await;
+
+    for (change, drafts) in [(&full, full_drafts), (&delta, delta_drafts)] {
+        for (draft, attempt) in drafts.into_iter().zip([OPTIMISTIC, FINAL]) {
+            assert_error(
+                pkg.apply(change, draft, attempt).await,
+                StatusCode::CONFLICT,
+                "upload_pending",
+            )
+            .await;
+            pkg.assert_head(rev.get(), &head_tree).await;
+            pkg.assert_upload(&staged_tree, &[&staged]).await;
+        }
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn checked_full_without_an_upload_appends_one_revision() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("CommitRace", None).await;
+    let pkg = TestPackage::new(&fixture, &project, "pkg").await;
+    let old = pkg.upload("old", b"previous file").await;
+    let (rev, head_tree) = pkg.commit(vec![old]).await;
+    let previous = pkg.assert_head(rev.get(), &head_tree).await;
+    let file = pkg.upload("replacement", b"new file").await;
+    let mut change = pkg.checked_change(rev, CommitFiles::Full(vec![file.clone()]));
+    change.request.user = "committer".parse().expect("valid test login");
+    change.request.comment = Some("Replace sources".to_owned());
+    change.request.request_id = Some(42);
+
+    let response = change.run().await.expect("commit with no pending upload");
+    let current = pkg
+        .assert_commit(Some(response), rev.get() + 1, &[&file])
+        .await;
+    assert_eq!(current.user_login.as_str(), "committer");
+    assert_eq!(current.comment.as_deref(), Some("Replace sources"));
+    assert_eq!(current.request_id, Some(42));
+
+    let mut conn = pkg.conn().await;
+    let history = PgSources
+        .history(&mut conn, pkg.package.id)
+        .await
+        .expect("read revision history");
+    assert_eq!(
+        history.as_slice(),
+        &[previous, current],
+        "checked full must preserve history and append exactly one revision",
+    );
+    drop(conn);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn stale_revision_takes_precedence_over_a_pending_upload() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("CommitRace", None).await;
+    let pkg = TestPackage::new(&fixture, &project, "pkg").await;
+    let (rev, _) = pkg.commit(vec![]).await;
+    let file = pkg.upload("replacement", b"writer A's file").await;
+    let change = pkg.checked_change(rev, CommitFiles::Full(vec![file]));
+    let first = pkg.draft(&change).await;
+    let last = pkg.draft(&change).await;
+
+    let winner = pkg.upload("winner", b"writer B's numbered head").await;
+    let (head_rev, head_tree) = pkg.commit(vec![winner]).await;
+    let staged = pkg.upload("staged", b"writer B's upload").await;
+    let staged_tree = pkg.stage(vec![staged.clone()]).await;
+
+    assert_error(
+        change.run().await.map(Some),
+        StatusCode::CONFLICT,
+        "stale_revision",
+    )
+    .await;
+    pkg.assert_head(head_rev.get(), &head_tree).await;
+    pkg.assert_upload(&staged_tree, &[&staged]).await;
+
+    for (draft, attempt) in [(first, OPTIMISTIC), (last, FINAL)] {
+        assert_error(
+            pkg.apply(&change, draft, attempt).await,
+            StatusCode::CONFLICT,
+            "stale_revision",
+        )
+        .await;
+        pkg.assert_head(head_rev.get(), &head_tree).await;
+        pkg.assert_upload(&staged_tree, &[&staged]).await;
+    }
+    fixture.close().await;
+}
+
 struct TestPackage<'a> {
     fixture: &'a Fixture,
     project: &'a Project,
@@ -373,6 +513,12 @@ impl<'a> TestPackage<'a> {
                 expected_rev: None,
             },
         }
+    }
+
+    fn checked_change(&self, expected: Rev, files: CommitFiles) -> Commit<'_> {
+        let mut change = self.change(files);
+        change.request.expected_rev = Some(expected);
+        change
     }
 
     async fn conn(&self) -> PoolConnection<Postgres> {
@@ -430,6 +576,25 @@ impl<'a> TestPackage<'a> {
         (revision.expect("numbered test revision"), srcmd5)
     }
 
+    async fn stage(&self, entries: Vec<CommitEntry>) -> SrcMd5 {
+        let (revision, srcmd5) = self
+            .fixture
+            .commit(self.project, &self.package, CommitTarget::Upload, entries)
+            .await;
+        assert_eq!(revision, None, "staging must not create a revision");
+        srcmd5
+    }
+
+    async fn assert_upload(&self, srcmd5: &SrcMd5, expected: &[&CommitEntry]) {
+        let mut conn = self.conn().await;
+        let upload = PgSources
+            .get_upload(&mut conn, self.package.id)
+            .await
+            .expect("load staged upload");
+        assert_eq!(upload.as_ref(), Some(srcmd5), "staged upload tree");
+        self.assert_tree(&mut conn, srcmd5, expected).await;
+    }
+
     async fn assert_head(&self, rev: u64, srcmd5: &SrcMd5) -> SourceRevision {
         let mut conn = self.conn().await;
         let head = PgSources
@@ -454,11 +619,21 @@ impl<'a> TestPackage<'a> {
         assert_eq!(revision, Some(Rev::new(rev)), "commit response revision");
         let head = self.assert_head(rev, &srcmd5).await;
         let mut conn = self.conn().await;
+        self.assert_tree(&mut conn, &srcmd5, expected).await;
+        head
+    }
+
+    async fn assert_tree(
+        &self,
+        conn: &mut PgConnection,
+        srcmd5: &SrcMd5,
+        expected: &[&CommitEntry],
+    ) {
         let tree = PgSources
-            .get_tree(&mut conn, self.package.id, &srcmd5)
+            .get_tree(conn, self.package.id, srcmd5)
             .await
-            .expect("load committed source tree")
-            .expect("head has a registered tree");
+            .expect("load source tree")
+            .expect("source tree is registered");
         let actual: Vec<_> = tree
             .iter()
             .map(|entry| match entry {
@@ -470,8 +645,7 @@ impl<'a> TestPackage<'a> {
             .iter()
             .map(|file| (&file.name, &file.md5))
             .collect();
-        assert_eq!(actual, expected, "committed file names and digests");
-        head
+        assert_eq!(actual, expected, "source tree file names and digests");
     }
 }
 

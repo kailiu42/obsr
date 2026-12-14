@@ -748,6 +748,109 @@ async fn osc_negotiation_streams_and_pins_old_link_expansions() {
 }
 
 #[tokio::test]
+async fn checked_filelist_commit_preserves_pending_upload() {
+    let fixture = TestDb::start().await;
+    let db = fixture.db();
+    let shard = TestSrcstore::start(db).await;
+    register_other_shards(db).await;
+    let service = source_service(db, &shard);
+    let project = "Facade:Upload".parse().expect("project name");
+    let package = "sources".parse().expect("package name");
+    let file = "hello.txt".parse().expect("source file name");
+    let user = "tester".parse().expect("user name");
+    let audit = commit(&user);
+    service
+        .create_project(
+            &project,
+            meta_update(
+                &ProjectMetaSpec::default(),
+                br#"<project name="Facade:Upload"/>"#,
+                &user,
+            ),
+        )
+        .await
+        .expect("create project");
+    service
+        .create_package(
+            &project,
+            &package,
+            meta_update(
+                &PackageMetaSpec::default(),
+                br#"<package project="Facade:Upload" name="sources"/>"#,
+                &user,
+            ),
+        )
+        .await
+        .expect("create package");
+    service
+        .upload_file(
+            &project,
+            &package,
+            upload(&file, UploadTarget::Commit, audit),
+            body([FILE]),
+        )
+        .await
+        .expect("create numbered head");
+    let history = service
+        .history(&project, &package)
+        .await
+        .expect("read initial history");
+    let head = history.revisions.last().expect("numbered head").rev;
+    let staged = service
+        .upload_file(
+            &project,
+            &package,
+            upload(&file, UploadTarget::Upload, audit),
+            body([b"pending source content"]),
+        )
+        .await
+        .expect("stage a change to the file");
+
+    let error = service
+        .commit_filelist(
+            &project,
+            &package,
+            FileListCommit {
+                entries: Vec::new(),
+                validate: false,
+                target: CommitTarget::Revision,
+                commit: CommitOptions {
+                    expected_rev: Some(head),
+                    ..audit
+                },
+            },
+        )
+        .await
+        .expect_err("checked file list must not replace the pending upload");
+    assert_eq!(error.kind, SourceErrorKind::Conflict);
+    assert_eq!(error.code, "upload_pending");
+    assert_eq!(
+        service
+            .history(&project, &package)
+            .await
+            .expect("read history after conflict"),
+        history
+    );
+
+    let committed = service
+        .commit_upload(&project, &package, audit)
+        .await
+        .expect("commit the original staged upload");
+    assert_eq!(committed.rev, Some(revision("2")));
+    assert_eq!(
+        entry(&committed, file.as_str())
+            .md5
+            .as_ref()
+            .map(|md5| md5.as_str()),
+        Some(staged.blob.md5.as_str())
+    );
+
+    drop(service);
+    drop(shard);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn link_listing_matches_upstream_p1_link_checksums() {
     // Tree and file digests from the upstream p1/link directory recordings.
     const TARGET_BASE: &str = "ea252f346b28ab423bc6c16403528291";
