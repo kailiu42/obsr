@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, ensure};
 use obsr_db::build::Target;
 use obsr_db::build::binaries::{BinaryRepository, PgBinaries};
-use obsr_db::build::prpa_state::{PackStatusSnapshot, PgPrpaState, PrpaStateRepository};
+use obsr_db::build::prpa_state::{PackStatusSnapshot, PgPrpaState, PrpaState, PrpaStateRepository};
 use obsr_db::publish::PublishInputs;
 use obsr_model::types::{Arch, RepoStateCode, Sha256};
 use sqlx::PgConnection;
@@ -28,6 +28,37 @@ pub(super) struct ReadyStamp {
     checked_at: i128,
 }
 
+struct Checkpoint<'a> {
+    arch: &'a Arch,
+    state: PrpaState,
+    generation: Option<i64>,
+    confirmed: bool,
+}
+
+impl Checkpoint<'_> {
+    fn current_generation(&self) -> Option<i64> {
+        self.generation.filter(|&generation| {
+            self.confirmed
+                && self.state.content.lastcheck.as_ref().is_none_or(|check| {
+                    check
+                        .get("published_generation")
+                        .is_none_or(|value| value.as_i64() == Some(generation))
+                })
+        })
+    }
+
+    fn policy(&self, id: i64) -> Result<PublicationPolicy> {
+        PublicationPolicy::from_lastcheck(self.state.content.lastcheck.as_ref())
+            .with_context(|| format!("publication policy for {id}/{}", self.arch))
+    }
+}
+
+// S1 uses the repository's publish flag to distinguish Finished from
+// Unpublished. Package and download rules filter results from participants.
+pub(super) fn participates(policy: &PublicationPolicy, arch: &Arch) -> bool {
+    policy.architecture(arch).is_none_or(|rules| rules.publish)
+}
+
 impl Checkpoints {
     pub(super) async fn load(
         conn: &mut PgConnection,
@@ -35,11 +66,7 @@ impl Checkpoints {
         arches: &[Arch],
         published_digest: Option<&Sha256>,
     ) -> Result<Self> {
-        let mut policy = None;
-        let mut ready = BTreeMap::new();
-        let mut waiting = PublishInputs::new();
-        let mut unconfirmed = false;
-        let mut unfinished = false;
+        let mut checkpoints = Vec::with_capacity(arches.len());
         for arch in arches {
             let target = Target {
                 repository_id: id,
@@ -48,59 +75,92 @@ impl Checkpoints {
             let Some(state) = PgPrpaState.load(conn, &target).await? else {
                 continue;
             };
-            let content = state.content;
-            let next = PublicationPolicy::from_lastcheck(content.lastcheck.as_ref())
-                .with_context(|| format!("publication policy for {id}/{arch}"))?;
-            if let Some(previous) = &policy {
-                ensure!(
-                    previous == &next,
-                    RoundInvalidated("architectures disagree on publication policy")
-                );
+            let generation = if state.content.state == RepoStateCode::Finished {
+                Some(PgBinaries.full_generation(conn, &target).await?)
             } else {
-                next.validate_architectures(arches)?;
-                policy = Some(next);
-            }
-
-            let pending = content
+                None
+            };
+            let pending = state
+                .content
                 .lastcheck
                 .as_ref()
                 .is_some_and(|check| check["publication_pending"] == true);
-            unconfirmed |= content.dirty || pending;
-            if content.state != RepoStateCode::Finished {
-                unfinished = true;
+            let confirmed = !state.content.dirty && !pending;
+            checkpoints.push(Checkpoint {
+                arch,
+                state,
+                generation,
+                confirmed,
+            });
+        }
+
+        // A disabled scheduler can retain its previous policy indefinitely.
+        // Take the newest current completion, then require agreement from
+        // participants only. Without a completion, reuse only the already
+        // published policy for a carry/withdrawal round.
+        let source = checkpoints
+            .iter()
+            .filter(|check| check.current_generation().is_some())
+            .max_by_key(|check| check.state.checked_at)
+            .or_else(|| {
+                let digest = published_digest?;
+                checkpoints.iter().find(|check| {
+                    check
+                        .state
+                        .content
+                        .lastcheck
+                        .as_ref()
+                        .and_then(|lastcheck| lastcheck["policy_digest"].as_str())
+                        == Some(digest.as_str())
+                })
+            });
+        let policy = source
+            .map(|check| check.policy(id))
+            .transpose()?
+            .unwrap_or_default();
+        let source = source.map(|check| check.arch);
+        policy.validate_architectures(arches)?;
+        ensure!(
+            published_digest.is_none() || policy.digest().is_some(),
+            RoundInvalidated("versioned snapshot requires a versioned checkpoint")
+        );
+
+        let mut ready = BTreeMap::new();
+        let mut waiting = PublishInputs::new();
+        let mut unfinished = false;
+        for check in checkpoints {
+            let arch = check.arch;
+            if !participates(&policy, arch) {
                 continue;
             }
-            let generation = PgBinaries.full_generation(conn, &target).await?;
-            let current = !content.dirty
-                && !pending
-                && content.lastcheck.as_ref().is_none_or(|check| {
-                    check
-                        .get("published_generation")
-                        .is_none_or(|value| value.as_i64() == Some(generation))
-                });
-            if current {
+            ensure!(
+                source == Some(arch) || policy == check.policy(id)?,
+                RoundInvalidated("architectures disagree on publication policy")
+            );
+            ensure!(
+                policy.digest().is_none() || check.confirmed,
+                RoundInvalidated("publication policy checkpoint is not current")
+            );
+            if let Some(generation) = check.current_generation() {
                 ready.insert(
                     arch.clone(),
                     Ready {
                         stamp: ReadyStamp {
                             generation,
-                            checked_at: state.checked_at.unix_timestamp_nanos(),
+                            checked_at: check.state.checked_at.unix_timestamp_nanos(),
                         },
-                        status: content.packstatus,
+                        status: check.state.content.packstatus,
                     },
                 );
-            } else {
+            } else if let Some(generation) = check.generation {
                 waiting.insert(arch.clone(), generation);
+            } else {
+                unfinished = true;
             }
         }
-        let policy = policy.unwrap_or_default();
-        ensure!(
-            published_digest.is_none() || policy.digest().is_some(),
-            RoundInvalidated("versioned snapshot requires a versioned checkpoint")
-        );
         if policy.digest().is_some() {
             ensure!(
-                !unconfirmed && waiting.is_empty(),
+                waiting.is_empty(),
                 RoundInvalidated("publication policy checkpoint is not current")
             );
             ensure!(
@@ -123,7 +183,9 @@ impl Checkpoints {
         published_digest: Option<&Sha256>,
     ) -> Result<bool> {
         if self.policy.digest() != published_digest
-            || inputs.keys().any(|arch| !arches.contains(arch))
+            || inputs
+                .keys()
+                .any(|arch| !arches.contains(arch) || !participates(&self.policy, arch))
             || self
                 .ready
                 .iter()

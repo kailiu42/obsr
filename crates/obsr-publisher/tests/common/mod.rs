@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use obsr_db::advisory;
 use obsr_db::build::binaries::{
     BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository as _, PgBinaries,
@@ -33,6 +33,7 @@ use obsr_model::types::{
 };
 use obsr_storage_client::sign::{proto::SignatureType, testing::TestSigner};
 use pgp::composed::{Deserializable as _, DetachedSignature, SignedPublicKey};
+use rpm::{PackageMetadata, RpmFormat, SignatureHeaderBuilder};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
@@ -133,6 +134,47 @@ pub const SECOND: &str = "obsr-repostore-fixture-2-1.noarch.rpm";
 pub const RPM1: &[u8] = include_bytes!("../../../obsr-repostore/tests/data/fixture-1.rpm");
 pub const RPM2: &[u8] = include_bytes!("../../../obsr-repostore/tests/data/fixture-2.rpm");
 
+fn rpm_fixture(version: u8) -> Result<(&'static str, &'static [u8])> {
+    match version {
+        1 => Ok((FIRST, RPM1)),
+        2 => Ok((SECOND, RPM2)),
+        _ => bail!("no fixture for version {version}"),
+    }
+}
+
+async fn register_signer(db: &Db, project_id: i64, signer: &TestSigner) -> Result<()> {
+    // The loopback server does not read PostgreSQL. Register its real
+    // public identity so that switch exercises the production key fence.
+    let key = signer
+        .client()
+        .prepare(PROJECT, SignatureType::Binary, None)
+        .await?;
+    let mut tx = db.pool().begin().await?;
+    let active = PgSigningKeys
+        .create_or_replace(
+            &mut tx,
+            Some(project_id),
+            &NewSigningKey {
+                fingerprint: key.fingerprint(),
+                algorithm: "rsa",
+                key_size: 2048,
+                user_id: "OBSR test signing key <signer@example.invalid>",
+                public_key: signer.public_key(),
+                ssl_certificate: None,
+                expires_at: None,
+            },
+            &WrappedSecret::new("unused-loopback".into(), Vec::new()),
+        )
+        .await?;
+    assert_eq!(
+        active.id,
+        key.key_id(),
+        "the fixture signer and database must agree on key identity"
+    );
+    tx.commit().await?;
+    Ok(())
+}
+
 pub type PackageResults<'a> = (&'a str, &'a [(&'a str, &'a [u8])]);
 
 pub struct Fixture {
@@ -144,6 +186,7 @@ pub struct Fixture {
     pub signer: TestSigner,
     pub tool: PathBuf,
     pub area: PublishArea,
+    project_id: i64,
     leaders: BTreeMap<&'static str, Leadership>,
     _volume: Volume,
     dir: TempDir,
@@ -226,35 +269,7 @@ impl Fixture {
         .await?;
         let area = PublishArea::open(dir.path())?;
         let signer = TestSigner::new().await?;
-        // The loopback server does not read PostgreSQL. Register its real
-        // public identity so that switch exercises the production key fence.
-        let key = signer
-            .client()
-            .prepare(PROJECT, SignatureType::Binary, None)
-            .await?;
-        let mut tx = db.pool().begin().await?;
-        let active = PgSigningKeys
-            .create_or_replace(
-                &mut tx,
-                Some(project.id),
-                &NewSigningKey {
-                    fingerprint: key.fingerprint(),
-                    algorithm: "rsa",
-                    key_size: 2048,
-                    user_id: "OBSR test signing key <signer@example.invalid>",
-                    public_key: signer.public_key(),
-                    ssl_certificate: None,
-                    expires_at: None,
-                },
-                &WrappedSecret::new("unused-loopback".into(), Vec::new()),
-            )
-            .await?;
-        assert_eq!(
-            active.id,
-            key.key_id(),
-            "the fixture signer and database must agree on key identity"
-        );
-        tx.commit().await?;
+        register_signer(db, project.id, &signer).await?;
         // Deterministic generator for fault schedules, not a substitute for the
         // createrepo integration test. Never recreate a tree removed by GC.
         let tool = dir.path().join("generate");
@@ -286,6 +301,7 @@ printf '<repomd>%s</repomd>\n' "$tree" >repodata/repomd.xml
             signer,
             tool,
             area,
+            project_id: project.id,
             leaders,
             _volume: volume,
             dir,
@@ -304,6 +320,14 @@ printf '<repomd>%s</repomd>\n' "$tree" >repodata/repomd.xml
             tool.into(),
             self.shard_id,
         )
+    }
+
+    /// Rotates the key in PostgreSQL and rebuilds the publisher with the matching signer.
+    pub async fn replace_signer(&mut self, signer: TestSigner) -> Result<()> {
+        register_signer(self.db(), self.project_id, &signer).await?;
+        self.signer = signer;
+        self.publisher = self.with_tool(self.tool.clone());
+        Ok(())
     }
 
     pub fn prpa(&self, arch: &str) -> Result<Prpa> {
@@ -351,12 +375,45 @@ printf '<repomd>%s</repomd>\n' "$tree" >repodata/repomd.xml
     }
 
     pub async fn import(&self, arch: &str, version: u8) -> Result<i64> {
-        let (name, bytes) = match version {
-            1 => (FIRST, RPM1),
-            2 => (SECOND, RPM2),
-            _ => anyhow::bail!("no fixture for version {version}"),
-        };
+        let (name, bytes) = rpm_fixture(version)?;
         self.replace(arch, version, &[(name, bytes)], RepoStateCode::Finished)
+            .await
+    }
+
+    /// Imports the fixture RPM with its original main header signed by the live fixture key.
+    pub async fn import_signed(&self, arch: &str, version: u8) -> Result<i64> {
+        let (name, bytes) = rpm_fixture(version)?;
+        let mut input = bytes;
+        let mut metadata = PackageMetadata::parse(&mut input)?;
+        let offsets = metadata.get_package_segment_offsets();
+        let header = &bytes[offsets.header as usize..offsets.payload as usize];
+        let client = self.signer.client();
+        let packet = client
+            .prepare(
+                PROJECT,
+                SignatureType::Binary,
+                Some(metadata.get_build_time()?.try_into()?),
+            )
+            .await?
+            .digest(header)?
+            .sign(&client)
+            .await?
+            .to_binary()?;
+        metadata.signature = SignatureHeaderBuilder::from_existing(&metadata.signature)?
+            .format(RpmFormat::V4)
+            .clear_signatures()
+            .add_openpgp_signature(packet)
+            .calculate_digests(header)
+            .build()?;
+        let offsets = metadata.get_package_segment_offsets();
+        let mut signed = Vec::with_capacity(offsets.payload as usize + input.len());
+        metadata.write(&mut signed)?;
+        ensure!(
+            &signed[offsets.header as usize..] == header,
+            "fixture signing changed the main header"
+        );
+        signed.extend_from_slice(input);
+        self.replace(arch, version, &[(name, &signed)], RepoStateCode::Finished)
             .await
     }
 
@@ -501,5 +558,21 @@ pub fn verify_metadata(tree: &Path) -> Result<()> {
         DetachedSignature::from_string(&fs::read_to_string(data.join("repomd.xml.asc"))?)?;
     let (key, _) = SignedPublicKey::from_string(&fs::read_to_string(data.join("repomd.xml.key"))?)?;
     sig.verify(&key.primary_key, &xml)?;
+    Ok(())
+}
+
+pub fn verify_rpm(bytes: &[u8], public_key: &str) -> Result<()> {
+    let mut input = bytes;
+    let metadata = PackageMetadata::parse(&mut input)?;
+    let offsets = metadata.get_package_segment_offsets();
+    let packets = metadata.raw_signatures()?;
+    let [packet] = packets.as_slice() else {
+        bail!("expected one RPM signature, found {}", packets.len());
+    };
+    let (key, _) = SignedPublicKey::from_string(public_key)?;
+    DetachedSignature::from_bytes(packet.as_ref())?.verify(
+        &key.primary_key,
+        &bytes[offsets.header as usize..offsets.payload as usize],
+    )?;
     Ok(())
 }

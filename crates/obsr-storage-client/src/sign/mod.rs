@@ -3,6 +3,8 @@
 mod client;
 mod keyinfo;
 pub mod openpgp;
+#[cfg(feature = "sign-rpm")]
+pub mod rpm;
 #[cfg(feature = "sign-testing")]
 pub mod testing;
 

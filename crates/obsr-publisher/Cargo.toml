@@ -18,7 +18,7 @@ obsr-config.workspace = true
 obsr-db.workspace = true
 obsr-filestore.workspace = true
 obsr-model.workspace = true
-obsr-storage-client = { workspace = true, features = ["sign"] }
+obsr-storage-client = { workspace = true, features = ["sign-rpm"] }
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -38,6 +38,7 @@ pgp.workspace = true
 proptest.workspace = true
 quint-connect.workspace = true
 roxmltree.workspace = true
+rpm.workspace = true
 tempfile.workspace = true
 time.workspace = true
 

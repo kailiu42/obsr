@@ -19,6 +19,19 @@ pub enum PublishedFormat {
     Apk,
 }
 
+impl PublishedFormat {
+    /// Identifies a debug package by its package name, not its filename.
+    #[must_use]
+    pub fn is_debug_package(self, name: &str) -> bool {
+        match self {
+            Self::RpmMd => name.ends_with("-debuginfo") || name.ends_with("-debugsource"),
+            Self::Debian => name.ends_with("-dbgsym"),
+            Self::Arch => name.ends_with("-debug"),
+            Self::Apk => name.ends_with("-dbg"),
+        }
+    }
+}
+
 /// The role of a file within a published artifact group.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum PublishedKind {
@@ -76,7 +89,7 @@ impl PublishedPath {
             PublishedFormat::Debian => {
                 if let Some(stem) = filename.strip_suffix(".deb") {
                     let (name, _) = stem.split_once('_')?;
-                    Some(if name.ends_with("-dbgsym") {
+                    Some(if format.is_debug_package(name) {
                         SourceOrDebug
                     } else {
                         Package
@@ -92,7 +105,7 @@ impl PublishedPath {
                     arch_stem(archive).map(|_| Signature)
                 } else {
                     let stem = arch_stem(filename)?;
-                    Some(if package_name(stem, 3).ends_with("-debug") {
+                    Some(if format.is_debug_package(package_name(stem, 3)) {
                         SourceOrDebug
                     } else {
                         Package
@@ -101,7 +114,7 @@ impl PublishedPath {
             }
             PublishedFormat::Apk => {
                 let stem = filename.strip_suffix(".apk")?;
-                Some(if package_name(stem, 2).ends_with("-dbg") {
+                Some(if format.is_debug_package(package_name(stem, 2)) {
                     SourceOrDebug
                 } else {
                     Package

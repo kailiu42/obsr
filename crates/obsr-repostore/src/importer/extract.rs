@@ -6,7 +6,9 @@ use anyhow::Result;
 use obsr_db::build::binaries::{BinaryFile, BinaryKind, BinaryOrigin};
 use obsr_db::build::jobs::{BuildImport, JobAttempt, ResultFile};
 use obsr_filestore::layout::RepoLayout;
-use obsr_filestore::{StoreError, Volume, VolumePath};
+use obsr_filestore::{
+    PublishedFormat, PublishedKind, PublishedPath, StoreError, Volume, VolumePath,
+};
 use obsr_model::types::Sha256;
 use sqlx::PgTransaction;
 use time::OffsetDateTime;
@@ -161,12 +163,26 @@ fn extract_headers(dir: &Path, mut files: Vec<BinaryFile>) -> Result<Vec<BinaryF
         },
     )?;
     for file in &mut files {
-        if file.filename.as_str().ends_with(".rpm")
-            && let BinaryKind::Package(header) = &file.kind
-            && (header.name.ends_with("-debuginfo") || header.name.ends_with("-debugsource"))
+        if let BinaryKind::Package(header) = &file.kind
+            && is_debug(file.filename.as_str(), &header.name)
         {
             file.kind = BinaryKind::Other;
         }
     }
     Ok(files)
+}
+
+fn is_debug(filename: &str, package_name: &str) -> bool {
+    let format = match headers::binary_suffix(filename) {
+        Some((_, "rpm")) => PublishedFormat::RpmMd,
+        Some((_, "deb")) => PublishedFormat::Debian,
+        Some((_, "pkg.tar.gz" | "pkg.tar.xz" | "pkg.tar.zst")) => PublishedFormat::Arch,
+        Some((_, "apk")) => PublishedFormat::Apk,
+        _ => return false,
+    };
+    // RPM already uses the header name; the lexical RPM policy also matches
+    // '-debuginfo-' within ordinary package names.
+    format.is_debug_package(package_name)
+        || (format != PublishedFormat::RpmMd
+            && PublishedPath::classify(format, filename) == Some(PublishedKind::SourceOrDebug))
 }
