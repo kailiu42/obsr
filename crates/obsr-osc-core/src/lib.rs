@@ -9,7 +9,9 @@ pub mod api;
 pub mod auth;
 pub mod config;
 pub mod diff;
+pub mod local_build;
 pub mod remote;
+pub mod roles;
 pub mod store;
 #[cfg(feature = "test-support")]
 pub mod testing;

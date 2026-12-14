@@ -1,0 +1,902 @@
+//! OBS build dependency resolution, integrity checks, and obs-build package lists.
+
+use std::borrow::Cow;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{self, BufReader, Read as _, Seek as _, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use md5::{Digest as _, Md5};
+use obsr_model::types::{Arch, FileName, Md5 as HeaderMd5, MultibuildName, ProjectName, RepoName};
+use obsr_model::xml::buildinfo::BuildDependency;
+use obsr_model::xml::{self, BuildInfo};
+use quick_xml::Reader;
+use quick_xml::events::Event;
+use sha2::Sha256;
+use thiserror::Error;
+
+use crate::api::ApiError;
+use crate::remote::Remote;
+use crate::remote::build::{LogTarget, validate_binary_name};
+
+/// A failed attempt to resolve or materialize the inputs of a local build.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum DependencyError {
+    /// The response cannot be interpreted as buildinfo.
+    #[error("invalid buildinfo: {0}")]
+    Invalid(String),
+    /// Dependency resolution failed on the server.
+    #[error("buildinfo reports an error: {0}")]
+    BuildInfo(String),
+    /// A cache directory or staged download could not be accessed.
+    #[error("accessing dependency cache: {0}")]
+    Cache(#[from] io::Error),
+    /// A binary could not be fetched from its source repository.
+    #[error("downloading {dependency}: {source}")]
+    Download {
+        /// Source coordinates and filename.
+        dependency: String,
+        /// Request failure.
+        source: ApiError,
+    },
+    /// The binary could not be read or did not pass verification.
+    #[error("checking {dependency}: {source}")]
+    Verification {
+        /// Source coordinates and filename.
+        dependency: String,
+        /// Integrity or signature verification failure.
+        source: io::Error,
+    },
+    /// One or more dependencies could not be used from the cache.
+    #[error("--offline cannot use these cached build dependencies:\n{0}")]
+    Offline(String),
+    /// A blocking verification task failed to complete.
+    #[error("dependency verification task failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
+}
+
+/// Options for staging the dependencies of a local build.
+#[derive(Debug)]
+pub struct DependencyOptions<'a> {
+    /// API used to fetch packages; `None` requires every package to be cached.
+    pub remote: Option<&'a Remote<'a>>,
+    /// API URL used to isolate cached dependencies from other servers.
+    pub api_url: &'a str,
+    /// Root of the package cache.
+    pub cache_dir: &'a Path,
+    /// Requested repository architecture, used when no `repoarch` is specified.
+    pub build_arch: &'a str,
+    /// Require a package signature trusted by the local RPM keyring.
+    pub verify_signatures: bool,
+}
+
+/// Resolved inputs provided by the buildinfo endpoint.
+#[derive(Debug)]
+pub struct BuildDependencies(BuildInfo);
+
+impl BuildDependencies {
+    /// Read the buildinfo response without treating a successful HTTP status as a solved build.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid buildinfo or an embedded resolution error.
+    pub fn parse(bytes: &[u8]) -> Result<Self, DependencyError> {
+        let text = str::from_utf8(bytes).map_err(invalid)?;
+        let mut reader = Reader::from_str(text);
+        reader.config_mut().trim_text(true);
+        loop {
+            match reader.read_event().map_err(invalid)? {
+                Event::Start(tag) | Event::Empty(tag) if tag.name().as_ref() == "buildinfo" => {
+                    break;
+                }
+                Event::Decl(_) | Event::Comment(_) | Event::PI(_) => {}
+                Event::Text(text) if text.is_empty() => {}
+                _ => return Err(invalid("expected a <buildinfo> document")),
+            }
+        }
+        let info: BuildInfo = xml::from_str(text).map_err(invalid)?;
+        if let Some(error) = info.error {
+            return Err(DependencyError::BuildInfo(error));
+        }
+        Ok(Self(info))
+    }
+
+    /// The build architecture reported by the scheduler, if present.
+    #[must_use]
+    pub fn build_arch(&self) -> Option<&str> {
+        self.0
+            .arch
+            .as_ref()
+            .or(self.0.legacy_arch.as_ref())
+            .map(Arch::as_str)
+    }
+
+    /// Verify dependencies in the cache, fetch missing packages, and render a complete rpmlist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for incomplete dependency records or unusable packages. Offline mode
+    /// reports every missing or unusable package without contacting the API or changing the cache.
+    pub async fn prepare(&self, options: DependencyOptions<'_>) -> Result<String, DependencyError> {
+        let arch = options.build_arch;
+        Arch::try_from(arch).map_err(invalid)?;
+        let cache = std::path::absolute(options.cache_dir)?
+            .join(api_cache_key(options.api_url))
+            .join("binaries");
+        let reported_arch = self.build_arch().unwrap_or(arch);
+        let packages = self
+            .0
+            .build_dependencies
+            .iter()
+            .filter(|dep| dep.repoarch.as_ref().map(Arch::as_str) != Some("src"))
+            .map(|dep| {
+                let cross_arch = if dep.sysroot == Some(true) {
+                    None
+                } else {
+                    self.0.crossarch.as_ref().map(Arch::as_str)
+                };
+                Package::new(
+                    dep,
+                    cross_arch.unwrap_or(arch),
+                    cross_arch.unwrap_or(reported_arch),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut list = String::new();
+        let mut missing = String::new();
+        for package in &packages {
+            let path = package.cache_path(&cache);
+            let path = match package.cached(path, options.verify_signatures).await? {
+                (path, Ok(())) => path,
+                (path, Err(error)) => match options.remote {
+                    Some(remote) if cache_miss(&error) => {
+                        package
+                            .download(remote, &path, options.verify_signatures)
+                            .await?;
+                        path
+                    }
+                    Some(_) => return Err(package.verification_error(error)),
+                    None => {
+                        writeln!(missing, "  {}: {error}", package.location())
+                            .expect("writing to String cannot fail");
+                        continue;
+                    }
+                },
+            };
+            package.append_entry(&mut list, &path)?;
+        }
+        if !missing.is_empty() {
+            missing.pop();
+            return Err(DependencyError::Offline(missing));
+        }
+        append_flags(&mut list, &packages);
+        Ok(list)
+    }
+}
+
+/// Derive a filesystem component that distinguishes caches for separate API URLs.
+#[must_use]
+pub fn api_cache_key(api_url: &str) -> String {
+    hex(&Sha256::digest(api_url.as_bytes()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(encoded, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    encoded
+}
+
+fn invalid(reason: impl std::fmt::Display) -> DependencyError {
+    DependencyError::Invalid(reason.to_string())
+}
+
+struct Package<'a> {
+    dep: &'a BuildDependency,
+    name: &'a str,
+    target: LogTarget<'a>,
+    filename: Cow<'a, str>,
+    is_rpm: bool,
+    checksum: Option<[u8; 16]>,
+}
+
+impl<'a> Package<'a> {
+    fn new(
+        dep: &'a BuildDependency,
+        repo_arch: &'a str,
+        binary_arch: &str,
+    ) -> Result<Self, DependencyError> {
+        let name = dep
+            .name
+            .as_deref()
+            .or(dep.binary.as_ref().map(FileName::as_str))
+            .ok_or_else(|| invalid("build dependency has no name"))?;
+        if name.starts_with("container:") {
+            return Err(invalid(format_args!(
+                "unsupported container dependency {name}"
+            )));
+        }
+        if name.is_empty()
+            || name.starts_with(['.', '-'])
+            || name.starts_with("__sysroot__")
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
+        {
+            return Err(invalid(format_args!(
+                "invalid build dependency name {name:?}"
+            )));
+        }
+        let (project, repository) = dep
+            .project
+            .as_ref()
+            .map(ProjectName::as_str)
+            .zip(dep.repository.as_ref().map(RepoName::as_str))
+            .ok_or_else(|| {
+                invalid(format_args!(
+                    "dependency {name} has no source project or repository"
+                ))
+            })?;
+        if repository.contains('\\') {
+            return Err(invalid(format_args!(
+                "dependency {name} has an invalid source repository"
+            )));
+        }
+        let target = LogTarget {
+            project,
+            repository,
+            arch: dep.repoarch.as_ref().map_or(repo_arch, Arch::as_str),
+            package: dep
+                .package
+                .as_ref()
+                .map_or("_repository", MultibuildName::as_str),
+        };
+        let filename = if let Some(filename) = &dep.binary {
+            Cow::Borrowed(filename.as_str())
+        } else {
+            let version = dep
+                .version
+                .as_deref()
+                .filter(|version| !version.is_empty())
+                .ok_or_else(|| {
+                    invalid(format_args!(
+                        "dependency {name} has no binary filename or version"
+                    ))
+                })?;
+            let release = dep
+                .release
+                .as_deref()
+                .filter(|release| !release.is_empty())
+                .unwrap_or("0");
+            let arch = dep.arch.as_ref().map_or(binary_arch, Arch::as_str);
+            let filename = FileName::try_from(format!("{name}-{version}-{release}.{arch}.rpm"))
+                .map_err(invalid)?;
+            Cow::Owned(filename.into())
+        };
+        validate_binary_name(&filename).map_err(invalid)?;
+        let checksum = dep.hdrmd5.as_ref().map(|digest| hex_md5(digest.as_str()));
+        let is_rpm = filename.ends_with(".rpm");
+        if !is_rpm {
+            if !matches!(filename.as_ref(), "updateinfo.xml" | "_modulemd.yaml") {
+                return Err(invalid(format_args!(
+                    "unsupported build dependency {filename}"
+                )));
+            }
+            if checksum.is_none() {
+                return Err(invalid(format_args!(
+                    "dependency {filename} has no checksum"
+                )));
+            }
+        }
+        Ok(Self {
+            dep,
+            name,
+            target,
+            filename,
+            is_rpm,
+            checksum,
+        })
+    }
+
+    fn requested_filename(&self) -> &str {
+        // The flat repository resolves package names, whereas a source package
+        // publishes its binaries by exact filename.
+        if self.target.package == "_repository" && self.dep.binary.is_none() {
+            self.name
+        } else {
+            &self.filename
+        }
+    }
+
+    fn location(&self) -> String {
+        let target = self.target;
+        format!(
+            "{}/{}/{}/{}/{}",
+            target.project,
+            target.repository,
+            target.arch,
+            target.package,
+            self.requested_filename()
+        )
+    }
+
+    fn cache_path(&self, cache: &Path) -> PathBuf {
+        let target = self.target;
+        let mut identity = Sha256::new();
+        for field in [
+            self.name,
+            self.dep.epoch.as_deref().unwrap_or_default(),
+            self.dep.version.as_deref().unwrap_or_default(),
+            self.dep.release.as_deref().unwrap_or_default(),
+            self.dep.arch.as_ref().map_or("", Arch::as_str),
+            self.dep.hdrmd5.as_ref().map_or("", HeaderMd5::as_str),
+        ] {
+            identity.update(field.as_bytes());
+            identity.update([0]);
+        }
+        cache
+            .join(target.project)
+            .join(target.repository)
+            .join(target.arch)
+            .join(target.package)
+            .join(hex(&identity.finalize()))
+            .join(self.filename.as_ref())
+    }
+
+    fn verification_error(&self, source: io::Error) -> DependencyError {
+        DependencyError::Verification {
+            dependency: self.location(),
+            source,
+        }
+    }
+
+    async fn cached(
+        &self,
+        path: PathBuf,
+        verify_signatures: bool,
+    ) -> Result<(PathBuf, io::Result<()>), DependencyError> {
+        let is_rpm = self.is_rpm;
+        let checksum = self.checksum;
+        Ok(tokio::task::spawn_blocking(move || {
+            let result = verify_file(&path, is_rpm, checksum, verify_signatures);
+            (path, result)
+        })
+        .await?)
+    }
+
+    async fn download(
+        &self,
+        remote: &Remote<'_>,
+        path: &Path,
+        verify_signatures: bool,
+    ) -> Result<(), DependencyError> {
+        let parent = path.parent().expect("cache file always has a parent");
+        tokio::fs::create_dir_all(parent).await?;
+        // A private staging directory on the same filesystem avoids exposing
+        // unverified bytes or disrupting builds already using the cache.
+        let dir = tempfile::tempdir_in(parent)?;
+        let staged = dir.path().join(self.filename.as_ref());
+        remote
+            .download_binary(self.target, self.requested_filename(), &staged, None)
+            .await
+            .map_err(|source| DependencyError::Download {
+                dependency: self.location(),
+                source,
+            })?;
+        let (staged, verification) = self.cached(staged, verify_signatures).await?;
+        verification.map_err(|error| self.verification_error(error))?;
+        tokio::fs::rename(staged, path).await?;
+        Ok(())
+    }
+
+    fn append_entry(&self, list: &mut String, path: &Path) -> Result<(), DependencyError> {
+        let path = path
+            .to_str()
+            .filter(|path| !path.contains(['\0', '\r', '\n', '\\']))
+            .ok_or_else(|| invalid("invalid dependency cache path for rpmlist"))?;
+        if self.dep.sysroot == Some(true) {
+            list.push_str("sysroot: ");
+        }
+        writeln!(list, "{} {path}", self.name).expect("writing to String cannot fail");
+        Ok(())
+    }
+}
+
+fn append_flags(list: &mut String, packages: &[Package<'_>]) {
+    type Flag = fn(&BuildDependency) -> Option<bool>;
+    let flags: [(&str, Flag, bool); 5] = [
+        ("preinstall", |dep| dep.preinstall, true),
+        ("vminstall", |dep| dep.vminstall, true),
+        ("runscripts", |dep| dep.runscripts, true),
+        ("noinstall", |dep| dep.noinstall, false),
+        ("installonly", |dep| dep.installonly, false),
+    ];
+    for (key, flag, always) in flags {
+        let mut marked = packages
+            .iter()
+            .filter(|package| flag(package.dep) == Some(true));
+        if let Some(first) = marked.next() {
+            write!(list, "{key}: {}", first.name).expect("writing to String cannot fail");
+            for package in marked {
+                write!(list, " {}", package.name).expect("writing to String cannot fail");
+            }
+        } else if always {
+            write!(list, "{key}: ").expect("writing to String cannot fail");
+        } else {
+            continue;
+        }
+        list.push('\n');
+    }
+}
+
+fn cache_miss(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    )
+}
+
+fn corrupt(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn hex_md5(text: &str) -> [u8; 16] {
+    fn digit(byte: u8) -> u8 {
+        match byte {
+            b'0'..=b'9' => byte - b'0',
+            _ => byte - b'a' + 10,
+        }
+    }
+    // The model's Md5 type has already checked length and lower-case hexadecimal.
+    let mut checksum = [0; 16];
+    for (byte, &[high, low]) in checksum.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
+        *byte = (digit(high) << 4) | digit(low);
+    }
+    checksum
+}
+
+fn digest(mut input: impl io::Read, digest: &mut impl md5::Digest) -> io::Result<()> {
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        let n = input.read(&mut buffer)?;
+        if n == 0 {
+            return Ok(());
+        }
+        digest.update(&buffer[..n]);
+    }
+}
+
+fn verify_file(
+    path: &Path,
+    is_rpm: bool,
+    checksum: Option<[u8; 16]>,
+    verify_signatures: bool,
+) -> io::Result<()> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err(corrupt("cache entry is not a regular file"));
+    }
+    let file = File::open(path)?;
+    if !is_rpm {
+        let mut md5 = Md5::new();
+        digest(file, &mut md5)?;
+        if checksum != Some(md5.finalize().into()) {
+            return Err(corrupt("hdrmd5 mismatch"));
+        }
+        return Ok(());
+    }
+    let has_payload_md5 = rpm_checksum(file, checksum)?;
+    if verify_signatures || !has_payload_md5 {
+        verify_rpm(path, verify_signatures, !has_payload_md5)?;
+    }
+    Ok(())
+}
+
+/// The RPM header prefix consists of four big-endian words.
+struct RpmHeader {
+    count: u64,
+    size: u64,
+}
+
+impl RpmHeader {
+    fn read(reader: &mut impl io::Read) -> io::Result<Self> {
+        let [magic, _, count, size] = read_words(reader)?;
+        if magic != 0x8eade801 {
+            return Err(corrupt("invalid RPM header magic"));
+        }
+        Ok(Self {
+            count: count.into(),
+            size: size.into(),
+        })
+    }
+
+    fn len(&self) -> u64 {
+        16 + self.count * 16 + self.size
+    }
+}
+
+fn read_words(reader: &mut impl io::Read) -> io::Result<[u32; 4]> {
+    let mut buffer = [0; 16];
+    reader.read_exact(&mut buffer)?;
+    let mut words = [0; 4];
+    for (word, bytes) in words.iter_mut().zip(buffer.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*bytes);
+    }
+    Ok(words)
+}
+
+fn rpm_checksum(file: File, expected: Option<[u8; 16]>) -> io::Result<bool> {
+    const LEAD_LEN: u64 = 96;
+    const SIGTAG_MD5: u32 = 1004;
+    const SIGTAG_SHA256: u32 = 273;
+    let file_len = file.metadata()?.len();
+    let mut reader = BufReader::new(file);
+    let mut magic = [0; 4];
+    reader.read_exact(&mut magic)?;
+    if magic != [0xed, 0xab, 0xee, 0xdb] {
+        return Err(corrupt("not an RPM package"));
+    }
+    reader.seek(SeekFrom::Start(LEAD_LEN))?;
+    let signature = RpmHeader::read(&mut reader)?;
+    let main_start = LEAD_LEN + signature.len().next_multiple_of(8);
+    // Apply RPM's signature index limit and reject impossible offsets before scanning.
+    if signature.count >= 0x1_0000 || main_start + 16 > file_len {
+        return Err(corrupt("invalid RPM signature header size"));
+    }
+    let mut md5_offset = None;
+    let mut sha256_offset = None;
+    for _ in 0..signature.count {
+        let [tag, kind, offset, count] = read_words(&mut reader)?;
+        let offset = u64::from(offset);
+        match tag {
+            SIGTAG_MD5 if kind == 7 && count == 16 && offset + 16 <= signature.size => {
+                md5_offset = Some(offset);
+            }
+            SIGTAG_SHA256 if kind == 6 && count == 1 && offset + 65 <= signature.size => {
+                sha256_offset = Some(offset);
+            }
+            SIGTAG_MD5 | SIGTAG_SHA256 => return Err(corrupt("invalid RPM checksum entry")),
+            _ => {}
+        }
+    }
+    let data_start = LEAD_LEN + 16 + signature.count * 16;
+    reader.seek(SeekFrom::Start(main_start))?;
+    let main = RpmHeader::read(&mut reader)?;
+    if main_start + main.len() >= file_len {
+        return Err(corrupt("truncated RPM header or missing payload"));
+    }
+    if let Some(offset) = md5_offset {
+        reader.seek(SeekFrom::Start(data_start + offset))?;
+        let mut stored = [0; 16];
+        reader.read_exact(&mut stored)?;
+        if expected.is_some_and(|expected| expected != stored) {
+            return Err(corrupt("hdrmd5 mismatch"));
+        }
+        reader.seek(SeekFrom::Start(main_start))?;
+        let mut md5 = Md5::new();
+        digest(reader, &mut md5)?;
+        if stored != <[u8; 16]>::from(md5.finalize()) {
+            return Err(corrupt("RPM header or payload checksum mismatch"));
+        }
+        return Ok(true);
+    }
+    // The backend's RPM importer (libsolv) uses the first 16 bytes of the
+    // SHA-256 header digest as hdrmd5 if the legacy MD5 tag is absent.
+    if let Some(offset) = sha256_offset {
+        reader.seek(SeekFrom::Start(data_start + offset))?;
+        let mut stored = [0; 65];
+        reader.read_exact(&mut stored)?;
+        reader.seek(SeekFrom::Start(main_start))?;
+        let mut sha256 = Sha256::new();
+        digest(reader.take(main.len()), &mut sha256)?;
+        let actual = sha256.finalize();
+        if stored[64] != 0
+            || !actual
+                .iter()
+                .zip(stored.as_chunks::<2>().0)
+                .all(|(byte, pair)| {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    *pair == [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]]
+                })
+        {
+            return Err(corrupt("RPM header checksum mismatch"));
+        }
+        if expected.is_some_and(|expected| expected != actual[..16]) {
+            return Err(corrupt("hdrmd5 mismatch"));
+        }
+        return Ok(false);
+    }
+    Err(corrupt("RPM has no supported header checksum"))
+}
+
+fn verify_rpm(path: &Path, verify_signatures: bool, verify_payload: bool) -> io::Result<()> {
+    let mut command = Command::new("rpm");
+    command.env("LC_ALL", "C").arg("-Kv");
+    if !verify_signatures {
+        command.arg("--nosignature");
+    }
+    let output = command.arg(path).output().map_err(|source| {
+        io::Error::other(format!("could not run rpm to verify the package: {source}"))
+    })?;
+    let detail = String::from_utf8_lossy(&output.stdout);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let reason = if errors.trim().is_empty() {
+            &detail
+        } else {
+            &errors
+        };
+        let bad_payload = verify_payload
+            && detail.lines().map(str::trim_start).any(|line| {
+                line.starts_with("Payload ")
+                    && line
+                        .split_once(" digest: ")
+                        .is_some_and(|(_, result)| result.starts_with("BAD"))
+            });
+        let kind = if bad_payload || !verify_signatures {
+            io::ErrorKind::InvalidData
+        } else {
+            io::ErrorKind::PermissionDenied
+        };
+        return Err(io::Error::new(
+            kind,
+            format!("RPM verification failed: {}", reason.trim()),
+        ));
+    }
+    if verify_payload && !has_rpm_check(&detail, |line| line.starts_with("Payload ")) {
+        return Err(corrupt("RPM payload digest could not be verified"));
+    }
+    if verify_signatures
+        && !has_rpm_check(&detail, |line| {
+            line.split_ascii_whitespace()
+                .any(|word| word.trim_end_matches(',').eq_ignore_ascii_case("signature"))
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "RPM signature is missing or not trusted by the local RPM keyring",
+        ));
+    }
+    Ok(())
+}
+
+fn has_rpm_check(output: &str, check: impl Fn(&str) -> bool) -> bool {
+    // A successful digest-only check (or a filename printed as a heading)
+    // must not be accepted as a verified cryptographic signature.
+    output.lines().any(|line| {
+        line.starts_with([' ', '\t']) && line.trim().strip_suffix(": OK").is_some_and(&check)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &str = r#"<buildinfo>
+  <arch>x86_64</arch>
+  <bdep name="filesystem" preinstall="1" runscripts="1" notmeta="1" version="1" release="2" arch="noarch" project="Base:OS" repository="standard"/>
+  <bdep name="toolchain" sysroot="1" vminstall="1" noinstall="0" installonly="1" project="Next" repository="sdk" repoarch="aarch64" package="compiler:bootstrap" binary="toolchain.rpm"/>
+  <bdep name="debugger" noinstall="1" version="2" arch="x86_64" project="Base:OS" repository="standard"/>
+  <bdep name="extra.tar" version="" repoarch="src" project="Base:OS" package="example"/>
+</buildinfo>"#;
+
+    fn offline(cache_dir: &Path) -> DependencyOptions<'_> {
+        DependencyOptions {
+            remote: None,
+            api_url: "https://obs.example",
+            cache_dir,
+            build_arch: "x86_64",
+            verify_signatures: false,
+        }
+    }
+
+    fn fake_rpm(payload: &[u8]) -> Vec<u8> {
+        let mut main = vec![0x8e, 0xad, 0xe8, 1];
+        main.extend_from_slice(&[0; 12]);
+        main.extend_from_slice(payload);
+        let mut rpm = vec![0; 96];
+        rpm[..4].copy_from_slice(&[0xed, 0xab, 0xee, 0xdb]);
+        for word in [0x8eade801_u32, 0, 1, 16, 1004, 7, 0, 16] {
+            rpm.extend_from_slice(&word.to_be_bytes());
+        }
+        rpm.extend_from_slice(&Md5::digest(&main));
+        rpm.extend_from_slice(&main);
+        rpm
+    }
+
+    fn fake_sha256_rpm(payload: &[u8]) -> (Vec<u8>, [u8; 16]) {
+        let mut header = [0; 16];
+        header[..4].copy_from_slice(&[0x8e, 0xad, 0xe8, 1]);
+        let digest = Sha256::digest(header);
+        let mut rpm = vec![0; 96];
+        rpm[..4].copy_from_slice(&[0xed, 0xab, 0xee, 0xdb]);
+        for word in [0x8eade801_u32, 0, 1, 65, 273, 6, 0, 1] {
+            rpm.extend_from_slice(&word.to_be_bytes());
+        }
+        rpm.extend_from_slice(hex(&digest).as_bytes());
+        rpm.extend_from_slice(&[0; 8]);
+        rpm.extend_from_slice(&header);
+        rpm.extend_from_slice(payload);
+        (rpm, digest[..16].try_into().expect("truncated digest"))
+    }
+
+    #[test]
+    fn buildinfo_error_is_not_an_empty_successful_build() {
+        let error = BuildDependencies::parse(
+            b"<buildinfo><error>unresolvable: nothing provides rpm</error></buildinfo>",
+        )
+        .expect_err("scheduler error");
+        assert!(error.to_string().contains("nothing provides rpm"));
+        assert!(BuildDependencies::parse(b"<status/>").is_err());
+    }
+
+    #[tokio::test]
+    async fn rpmlist_uses_source_coordinates_and_preserves_install_flags() {
+        let cache = tempfile::tempdir().expect("dependency cache");
+        let options = offline(cache.path());
+        let deps = BuildDependencies::parse(FIXTURE.as_bytes()).expect("buildinfo");
+        let namespace = cache
+            .path()
+            .join(api_cache_key(options.api_url))
+            .join("binaries");
+        let mut expected = String::new();
+        for (dep, expected_source, filename) in [
+            (
+                &deps.0.build_dependencies[0],
+                "Base:OS/standard/x86_64/_repository/filesystem",
+                "filesystem-1-2.noarch.rpm",
+            ),
+            (
+                &deps.0.build_dependencies[1],
+                "Next/sdk/aarch64/compiler:bootstrap/toolchain.rpm",
+                "toolchain.rpm",
+            ),
+            (
+                &deps.0.build_dependencies[2],
+                "Base:OS/standard/x86_64/_repository/debugger",
+                "debugger-2-0.x86_64.rpm",
+            ),
+        ] {
+            let package = Package::new(dep, "x86_64", "x86_64").expect("valid build dependency");
+            assert_eq!(package.location(), expected_source);
+            let path = package.cache_path(&namespace);
+            assert_eq!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some(filename)
+            );
+            std::fs::create_dir_all(path.parent().expect("cache parent")).expect("cache directory");
+            std::fs::write(&path, fake_rpm(b"test payload")).expect("cache entry");
+            let prefix = if package.name == "toolchain" {
+                "sysroot: "
+            } else {
+                ""
+            };
+            writeln!(expected, "{prefix}{} {}", package.name, path.display())
+                .expect("write rpmlist");
+        }
+        expected.push_str("preinstall: filesystem\nvminstall: toolchain\nrunscripts: filesystem\nnoinstall: debugger\ninstallonly: toolchain\n");
+        assert_eq!(deps.prepare(options).await.expect("rpmlist"), expected);
+    }
+
+    #[tokio::test]
+    async fn offline_reports_missing_and_corrupt_entries_without_writing_cache() {
+        let cache = tempfile::tempdir().expect("dependency cache");
+        let options = offline(cache.path());
+        let deps = BuildDependencies::parse(FIXTURE.as_bytes()).expect("buildinfo");
+        let namespace = cache
+            .path()
+            .join(api_cache_key(options.api_url))
+            .join("binaries");
+        let package = Package::new(&deps.0.build_dependencies[0], "x86_64", "x86_64")
+            .expect("valid build dependency");
+        let path = package.cache_path(&namespace);
+        std::fs::create_dir_all(path.parent().expect("cache parent")).expect("cache directory");
+        std::fs::write(&path, b"corrupt").expect("cache entry");
+        let error = deps
+            .prepare(options)
+            .await
+            .expect_err("offline cache error");
+        let error = error.to_string();
+        for name in ["filesystem", "toolchain", "debugger"] {
+            assert!(
+                error.contains(name),
+                "dependency {name} missing from {error}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(path).expect("unchanged cache entry"),
+            b"corrupt"
+        );
+        assert!(!namespace.join("Next").exists());
+    }
+
+    #[test]
+    fn validates_pinned_md5_and_detects_corruption_even_without_signatures() {
+        let cache = tempfile::tempdir().expect("dependency cache");
+        let path = cache.path().join("dep.rpm");
+        let mut rpm = fake_rpm(b"test payload");
+        let checksum = rpm[128..144].try_into().expect("RPM checksum");
+        std::fs::write(&path, &rpm).expect("write package");
+        assert!(verify_file(&path, true, Some(checksum), false).is_ok());
+        let mismatch = verify_file(&path, true, Some([0; 16]), false).expect_err("wrong pin");
+        assert_eq!(mismatch.to_string(), "hdrmd5 mismatch");
+        *rpm.last_mut().expect("test payload") ^= 1;
+        std::fs::write(&path, rpm).expect("write corrupted package");
+        let mismatch =
+            verify_file(&path, true, Some(checksum), false).expect_err("corrupt payload");
+        assert_eq!(
+            mismatch.to_string(),
+            "RPM header or payload checksum mismatch"
+        );
+    }
+
+    #[test]
+    fn supports_backend_pin_for_rpm_without_legacy_md5() {
+        let cache = tempfile::tempdir().expect("dependency cache");
+        let path = cache.path().join("dep.rpm");
+        let (rpm, checksum) = fake_sha256_rpm(b"test payload");
+        std::fs::write(&path, &rpm).expect("write package");
+        let verify = |checksum| rpm_checksum(File::open(&path).expect("open package"), checksum);
+        assert!(!verify(Some(checksum)).expect("valid SHA-256 pin"));
+        assert_eq!(
+            verify(Some([0; 16]))
+                .expect_err("wrong SHA-256 pin")
+                .to_string(),
+            "hdrmd5 mismatch"
+        );
+    }
+
+    #[test]
+    fn digest_and_untrusted_signature_output_do_not_count_as_verified_signatures() {
+        let signature = |line: &str| line.contains("Signature");
+        assert!(!has_rpm_check(
+            "/var/cache/Signature: OK\n    Payload SHA256 digest: OK\n    Header Signature, key ID abcd: NOKEY",
+            signature
+        ));
+        assert!(has_rpm_check(
+            "    Header V4 RSA/SHA256 Signature, key ID abcd: OK",
+            signature
+        ));
+    }
+
+    #[tokio::test]
+    async fn offline_never_reuses_the_same_filename_from_a_different_api_or_version() {
+        let cache = tempfile::tempdir().expect("dependency cache");
+        let options = offline(cache.path());
+        let deps = BuildDependencies::parse(FIXTURE.as_bytes()).expect("buildinfo");
+        let mut other_version = deps.0.build_dependencies[1].clone();
+        other_version.epoch = Some("1".to_owned());
+        let expected = Package::new(&deps.0.build_dependencies[1], "x86_64", "x86_64")
+            .expect("valid build dependency");
+        let other_version =
+            Package::new(&other_version, "x86_64", "x86_64").expect("valid build dependency");
+        for path in [
+            other_version.cache_path(
+                &cache
+                    .path()
+                    .join(api_cache_key(options.api_url))
+                    .join("binaries"),
+            ),
+            expected.cache_path(
+                &cache
+                    .path()
+                    .join(api_cache_key("https://other.example"))
+                    .join("binaries"),
+            ),
+        ] {
+            std::fs::create_dir_all(path.parent().expect("cache parent")).expect("cache directory");
+            std::fs::write(path, fake_rpm(b"test payload")).expect("cache entry");
+        }
+        let error = deps
+            .prepare(options)
+            .await
+            .expect_err("offline cache error");
+        assert!(
+            error
+                .to_string()
+                .contains("compiler:bootstrap/toolchain.rpm")
+        );
+    }
+}

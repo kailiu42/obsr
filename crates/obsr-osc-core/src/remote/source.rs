@@ -1,7 +1,14 @@
 //! Source directories, files and metadata on an OBS origin.
 
+use std::io;
+
+use bytes::Bytes;
+use obsr_model::types::{PackageName, ProjectName};
+use obsr_model::xml::directory::DirectoryItem;
+use obsr_model::xml::keyinfo::{PublicKey, SslCertificate};
 use obsr_model::xml::{Directory, ProjectMeta};
-use reqwest::{Method, Response};
+use reqwest::{Method, Response, StatusCode};
+use serde::Deserialize;
 
 use super::Remote;
 use crate::api::{ApiClient, ApiError, QueryValue, RequestBody};
@@ -71,6 +78,60 @@ pub struct MetaWrite<'a> {
     pub remove_linking_repositories: bool,
     /// Log message for the metadata revision.
     pub message: Option<&'a str>,
+}
+
+/// Public signing material returned by the modern project key endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct SigningKeys {
+    /// GPG public keys, including inherited keys reported by the server.
+    #[serde(rename = "pubkey", default)]
+    pub public_keys: Vec<PublicKey>,
+    /// SSL certificates, when available.
+    #[serde(rename = "sslcert", default)]
+    pub certificates: Vec<SslCertificate>,
+}
+
+/// Signing material to retrieve from an older OBS server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyKey {
+    /// ASCII-armored GPG public key.
+    PublicKey,
+    /// PEM-encoded SSL certificate.
+    Certificate,
+}
+
+/// A mutation of a project's own signing key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigningKeyChange {
+    /// Generate a new key, replacing any existing key.
+    Create,
+    /// Extend the expiration date of the current key.
+    Extend,
+    /// Delete the current key.
+    Delete,
+}
+
+/// Query options for deleting a remote project or package.
+#[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
+pub struct SourceDelete<'a> {
+    /// Ask OBS to skip applicable dependency checks.
+    pub force: bool,
+    /// Log message supplied to OBS.
+    pub message: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+enum SigningKeyDocument {
+    #[serde(rename = "keyinfo")]
+    KeyInfo(SigningKeys),
+}
+
+#[derive(Deserialize)]
+enum SourceDirectoryDocument {
+    #[serde(rename = "directory")]
+    Directory(Directory),
 }
 
 impl Remote<'_> {
@@ -274,6 +335,169 @@ impl Remote<'_> {
         Ok(())
     }
 
+    /// Fetch the public keys and certificates reported by a modern OBS server.
+    ///
+    /// # Errors
+    ///
+    /// Returns request or XML decoding errors. Older servers may return HTTP 404.
+    pub async fn signing_keys(&self, project: &ProjectName) -> Result<SigningKeys, ApiError> {
+        let response = self
+            .send(
+                Method::GET,
+                &["source", project.as_str(), "_keyinfo"],
+                &[],
+                RequestBody::Empty,
+            )
+            .await?;
+        let SigningKeyDocument::KeyInfo(keys) = ApiClient::decode_xml(response).await?;
+        Ok(keys)
+    }
+
+    /// Read signing material from the legacy endpoints, optionally trying parent projects.
+    ///
+    /// # Errors
+    ///
+    /// Returns request or response I/O errors, except that HTTP 404 means no key was found.
+    pub async fn legacy_signing_key(
+        &self,
+        project: &ProjectName,
+        key: LegacyKey,
+        traverse: bool,
+    ) -> Result<Option<Bytes>, ApiError> {
+        let parents = traverse.then(|| project.parents()).into_iter().flatten();
+        for name in std::iter::once(project.as_str()).chain(parents) {
+            let response = match key {
+                LegacyKey::PublicKey => {
+                    self.send(
+                        Method::GET,
+                        &["source", name, "_pubkey"],
+                        &[],
+                        RequestBody::Empty,
+                    )
+                    .await
+                }
+                LegacyKey::Certificate => {
+                    self.send(
+                        Method::GET,
+                        &["source", name, "_project", "_sslcert"],
+                        &[("meta", QueryValue::Bool(true))],
+                        RequestBody::Empty,
+                    )
+                    .await
+                }
+            };
+            match response {
+                Ok(response) => return Ok(Some(response.bytes().await?)),
+                Err(ApiError::Http {
+                    code: StatusCode::NOT_FOUND,
+                    ..
+                }) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Create, extend, or delete a project's key without modifying an ancestor.
+    ///
+    /// # Errors
+    ///
+    /// Returns request or response I/O errors.
+    pub async fn change_signing_key(
+        &self,
+        project: &ProjectName,
+        change: SigningKeyChange,
+    ) -> Result<Bytes, ApiError> {
+        let project = project.as_str();
+        let response = match change {
+            SigningKeyChange::Create | SigningKeyChange::Extend => {
+                let cmd = match change {
+                    SigningKeyChange::Create => "createkey",
+                    _ => "extendkey",
+                };
+                self.send(
+                    Method::POST,
+                    &["source", project],
+                    &[("cmd", QueryValue::Text(cmd))],
+                    RequestBody::Empty,
+                )
+                .await?
+            }
+            SigningKeyChange::Delete => {
+                self.send(
+                    Method::DELETE,
+                    &["source", project, "_pubkey"],
+                    &[],
+                    RequestBody::Empty,
+                )
+                .await?
+            }
+        };
+        Ok(response.bytes().await?)
+    }
+
+    /// Determine whether the project's source directory contains any packages.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the listing cannot be read or reports an error.
+    pub async fn source_project_is_empty(&self, project: &ProjectName) -> Result<bool, ApiError> {
+        let response = self
+            .send(
+                Method::GET,
+                &["source", project.as_str()],
+                &[],
+                RequestBody::Empty,
+            )
+            .await?;
+        let SourceDirectoryDocument::Directory(directory) = ApiClient::decode_xml(response).await?;
+        if directory.error.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "project directory listing reports an error",
+            )
+            .into());
+        }
+        Ok(directory.count.unwrap_or_default() == 0
+            && !directory
+                .items
+                .iter()
+                .any(|item| matches!(item, DirectoryItem::Entry(_))))
+    }
+
+    /// Delete a project or one of its source packages after the caller has confirmed the target.
+    ///
+    /// # Errors
+    ///
+    /// Returns request errors.
+    pub async fn delete_source(
+        &self,
+        project: &ProjectName,
+        package: Option<&PackageName>,
+        options: SourceDelete<'_>,
+    ) -> Result<(), ApiError> {
+        let mut query = Vec::new();
+        if options.force {
+            query.push(("force", QueryValue::Bool(true)));
+        }
+        if let Some(message) = nonempty(options.message) {
+            query.push(("comment", QueryValue::Text(message)));
+        }
+        let path = [
+            "source",
+            project.as_str(),
+            package.map_or("", PackageName::as_str),
+        ];
+        let path = if package.is_some() {
+            &path[..]
+        } else {
+            &path[..2]
+        };
+        self.send(Method::DELETE, path, &query, RequestBody::Empty)
+            .await?;
+        Ok(())
+    }
+
     async fn directory(
         &self,
         path: &[&str],
@@ -312,4 +536,27 @@ fn revision(value: Option<&str>) -> &str {
 
 fn nonempty(value: Option<&str>) -> Option<&str> {
     value.filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use obsr_model::xml::from_str;
+
+    #[test]
+    fn signing_document_retains_all_public_keys_and_certificates() {
+        let xml = r#"<keyinfo project="Parent">
+            <pubkey keyid="A">old</pubkey><pubkey keyid="B">new</pubkey>
+            <sslcert serial="C"><![CDATA[certificate]]></sslcert>
+        </keyinfo>"#;
+        let SigningKeyDocument::KeyInfo(keys) = from_str(xml).expect("decode signing material");
+        assert_eq!(keys.public_keys[0].content.as_deref(), Some("old"));
+        assert_eq!(keys.public_keys[1].content.as_deref(), Some("new"));
+        assert_eq!(keys.certificates[0].content.as_deref(), Some("certificate"));
+    }
+
+    #[test]
+    fn source_safety_check_rejects_xml_that_is_not_a_directory() {
+        assert!(from_str::<SourceDirectoryDocument>("<status code=\"ok\"/>").is_err());
+    }
 }

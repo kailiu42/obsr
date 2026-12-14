@@ -1,6 +1,7 @@
-use std::process::Output;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
+use obsr_osc_core::store::Store;
 use obsr_osc_core::testing::{ScriptedServer, ScriptedStep};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -194,4 +195,322 @@ async fn whois_deduplicates_logins_and_reports_missing_optional_profile_fields()
         b"WARNING: User 'missing' does not exist\n",
     );
     server.verify().expect("profile requests");
+}
+
+#[tokio::test]
+async fn signkey_selects_modern_public_keys_or_certificates_without_fallback() {
+    const PUBLIC_KEY: &str = r#"<pubkey userid="OBS &amp; friends" algo="RSA" keysize="2048" expires="1" fingerprint="AB CD">PUBLIC KEY</pubkey>"#;
+    const CERT: &str = r#"<sslcert subject="CN=Project" keyid="10" serial="11" issuer="CN=Issuer" algo="RSA" keysize="4096" begins="0" expires="2" fingerprint="EF 01">CERTIFICATE</sslcert>"#;
+    let material = format!(r#"<keyinfo project="Parent">{PUBLIC_KEY}{CERT}</keyinfo>"#);
+    let server = ScriptedServer::start([
+        get("/source/Parent:Child/_keyinfo", &material),
+        get("/source/Parent:Child/_keyinfo", &material),
+        get(
+            "/source/Parent:Child/_keyinfo",
+            format!("<keyinfo>{PUBLIC_KEY}</keyinfo>"),
+        ),
+    ])
+    .await;
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["signkey", "Parent:Child"],
+            concat!(
+                "Type        : GPG public key\n",
+                "User ID     : OBS & friends\n",
+                "Algorithm   : RSA\n",
+                "Key size    : 2048\n",
+                "Expires     : 1970-01-01 00:00:01\n",
+                "Fingerprint : AB CD\n",
+                "PUBLIC KEY\n\n",
+            ),
+        ),
+        (
+            &["signkey", "--sslcert", "Parent:Child"],
+            concat!(
+                "Type        : SSL certificate\n",
+                "Subject     : CN=Project\n",
+                "Key ID      : 10\n",
+                "Serial      : 11\n",
+                "Issuer      : CN=Issuer\n",
+                "Algorithm   : RSA\n",
+                "Key size    : 4096\n",
+                "Begins      : 1970-01-01 00:00:00\n",
+                "Expires     : 1970-01-01 00:00:02\n",
+                "Fingerprint : EF 01\n",
+                "CERTIFICATE\n\n",
+            ),
+        ),
+        (&["signkey", "--sslcert", "Parent:Child"], ""),
+    ];
+    for (args, expected) in cases {
+        let (_cwd, mut command) = osc(&server.uri());
+        check(
+            command
+                .args(*args)
+                .output()
+                .await
+                .expect("read signing material"),
+            0,
+            expected.as_bytes(),
+            b"",
+        );
+    }
+    server.verify().expect("modern signing key requests");
+}
+
+#[tokio::test]
+async fn signkey_legacy_reads_follow_only_404_and_respect_no_traversal() {
+    let missing = |path| ScriptedStep::new("GET", path, 404, b"");
+    let forbidden = |path| ScriptedStep::new("GET", path, 403, b"");
+    let server = ScriptedServer::start([
+        missing("/source/P:C/_keyinfo"),
+        missing("/source/P:C/_pubkey"),
+        get("/source/P/_pubkey", b"PARENT KEY\n"),
+        missing("/source/P:C/_keyinfo"),
+        missing("/source/P:C/_project/_sslcert?meta=1"),
+        get(
+            "/source/P/_project/_sslcert?meta=1",
+            b"PARENT CERTIFICATE\n",
+        ),
+        missing("/source/P:C/_keyinfo"),
+        missing("/source/P:C/_pubkey"),
+        forbidden("/source/P:C/_keyinfo"),
+        missing("/source/P:C/_keyinfo"),
+        forbidden("/source/P:C/_project/_sslcert?meta=1"),
+    ])
+    .await;
+    let denied = b"Server returned an error: HTTP Error 403: Forbidden\n";
+    type KeyCase<'a> = (&'a [&'a str], i32, &'a [u8], &'a [u8]);
+    let cases: &[KeyCase<'_>] = &[
+        (&["signkey", "P:C"], 0, b"PARENT KEY\n\n", b""),
+        (
+            &["signkey", "--sslcert", "P:C"],
+            0,
+            b"PARENT CERTIFICATE\n\n",
+            b"",
+        ),
+        (&["signkey", "--notraverse", "P:C"], 0, b"", b""),
+        (&["signkey", "P:C"], 1, b"", denied),
+        (&["signkey", "--sslcert", "P:C"], 1, b"", denied),
+    ];
+    for (args, code, stdout, stderr) in cases {
+        let (_cwd, mut command) = osc(&server.uri());
+        check(
+            command
+                .args(*args)
+                .output()
+                .await
+                .expect("resolve signing material"),
+            *code,
+            stdout,
+            stderr,
+        );
+    }
+    server.verify().expect("legacy lookup order");
+}
+
+#[tokio::test]
+async fn signkey_mutations_act_only_on_the_requested_project() {
+    const OK: &[u8] = b"<status code=\"ok\"/>\n";
+    let server = ScriptedServer::start([
+        ScriptedStep::new("POST", "/source/P:C?cmd=createkey", 200, OK),
+        ScriptedStep::new("POST", "/source/P:C?cmd=extendkey", 200, OK),
+        ScriptedStep::new("DELETE", "/source/P:C/_pubkey", 200, OK),
+        ScriptedStep::new("DELETE", "/source/P:C/_pubkey", 404, b""),
+    ])
+    .await;
+    for action in ["--create", "--extend", "--delete"] {
+        let (_cwd, mut command) = osc(&server.uri());
+        check(
+            command
+                .args(["signkey", action, "P:C"])
+                .output()
+                .await
+                .expect("change signing key"),
+            0,
+            OK,
+            b"",
+        );
+    }
+    let (_cwd, mut command) = osc(&server.uri());
+    check(
+        command
+            .args(["signkey", "--delete", "P:C"])
+            .output()
+            .await
+            .expect("missing key"),
+        1,
+        b"",
+        b"Server returned an error: HTTP Error 404: Not Found\n",
+    );
+    server.verify().expect("key mutations never traverse");
+}
+
+#[tokio::test]
+async fn signkey_uses_the_project_of_a_package_checkout() {
+    let server = ScriptedServer::start([get("/source/P:C/_keyinfo", b"<keyinfo/>")]).await;
+    let url = server.uri();
+    let (cwd, mut command) = osc(&url);
+    let metadata = cwd.path().join(".osc");
+    std::fs::create_dir(&metadata).expect("create checkout metadata directory");
+    for (key, value) in [
+        ("_osclib_version", Store::VERSION),
+        ("_apiurl", url.as_str()),
+        ("_project", "P:C"),
+        ("_package", "K"),
+    ] {
+        std::fs::write(metadata.join(key), value).expect("write checkout metadata");
+    }
+    check(
+        command
+            .args(["signkey", "--sslcert"])
+            .output()
+            .await
+            .expect("read checkout project certificate"),
+        0,
+        b"",
+        b"",
+    );
+    server.verify().expect("default signing key project");
+}
+
+async fn delete_with_input(server: &ScriptedServer, args: &[&str], input: &[u8]) -> Output {
+    let (_cwd, mut command) = osc(&server.uri());
+    let mut child = command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start deletion command");
+    let mut stdin = child.stdin.take().expect("take confirmation input");
+    stdin
+        .write_all(input)
+        .await
+        .expect("provide confirmation input");
+    drop(stdin);
+    tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .expect("deletion process completes")
+        .expect("read deletion output")
+}
+
+#[tokio::test]
+async fn remote_deletion_confirms_targets_and_sends_only_applicable_query_options() {
+    let server = ScriptedServer::start([
+        ScriptedStep::new(
+            "DELETE",
+            "/source/P/K?force=1&comment=remove+%26+retire",
+            200,
+            b"",
+        ),
+        get("/source/Empty", b"<directory count=\"0\"/>"),
+        ScriptedStep::new("DELETE", "/source/Empty?comment=unused", 200, b""),
+        ScriptedStep::new("DELETE", "/source/Busy?force=1", 200, b""),
+    ])
+    .await;
+    check(
+        delete_with_input(
+            &server,
+            &["rdelete", "-f", "-m", "remove & retire", "P/K"],
+            b"yes\n",
+        )
+        .await,
+        0,
+        b"",
+        b"Delete package 'P/K'? [y/N] \n",
+    );
+    check(
+        delete_with_input(&server, &["deleteprj", "-m", "unused", "Empty"], b"Y\n").await,
+        0,
+        b"",
+        b"Delete project 'Empty'? [y/N] \n",
+    );
+    check(
+        delete_with_input(&server, &["rdelete", "-r", "-f", "Busy"], b"y\n").await,
+        0,
+        b"",
+        b"Delete project 'Busy'? [y/N] \n",
+    );
+    server
+        .verify()
+        .expect("confirmed targets and query options");
+}
+
+#[tokio::test]
+async fn remote_deletion_never_writes_on_cancel_or_eof() {
+    let server = ScriptedServer::start([]).await;
+    for input in [b"no\n".as_slice(), b"", b"yes"] {
+        check(
+            delete_with_input(&server, &["rdelete", "-f", "P", "K"], input).await,
+            1,
+            b"",
+            b"Delete package 'P/K'? [y/N] \nDeletion cancelled.\n",
+        );
+    }
+    check(
+        delete_with_input(&server, &["deleteprj", "P"], b"\n").await,
+        1,
+        b"",
+        b"Delete project 'P'? [y/N] \nDeletion cancelled.\n",
+    );
+    server
+        .verify()
+        .expect("no requests for cancelled deletions");
+}
+
+#[tokio::test]
+async fn remote_deletion_rejects_ambiguous_targets_and_does_not_treat_force_as_recursive() {
+    let server = ScriptedServer::start([get(
+        "/source/Busy",
+        b"<directory><entry name=\"K\"/></directory>",
+    )])
+    .await;
+    for args in [
+        &["rdelete", "-r", ""][..],
+        &["rdelete", "-r", "P/"],
+        &["rdelete", "-r", "P", "."],
+        &["deleteprj", "-r", "P/K"],
+        &["deleteprj", "-r", "P", "K"],
+    ] {
+        let (_cwd, mut command) = osc(&server.uri());
+        let output = command
+            .args(args)
+            .output()
+            .await
+            .expect("invalid deletion target");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    check(
+        delete_with_input(&server, &["deleteprj", "-f", "Busy"], b"yes\n").await,
+        1,
+        b"",
+        b"Delete project 'Busy'? [y/N] \nProject 'Busy' contains packages. Use --recursive to delete it and its packages.\n",
+    );
+    server
+        .verify()
+        .expect("unsafe deletions never reach DELETE");
+}
+
+#[tokio::test]
+async fn remote_deletion_reports_server_refusal_after_confirmation() {
+    let server = ScriptedServer::start([ScriptedStep::new(
+        "DELETE",
+        "/source/P/K",
+        403,
+        b"<status code=\"delete_package_no_permission\"><summary>Not your package</summary></status>",
+    )])
+    .await;
+    check(
+        delete_with_input(&server, &["rdelete", "P", "K"], b"yes\n").await,
+        1,
+        b"",
+        b"Delete package 'P/K'? [y/N] \nServer returned an error: HTTP Error 403: Forbidden\nNot your package\n",
+    );
+    server.verify().expect("one denied DELETE with no retries");
 }

@@ -1,0 +1,9 @@
+{
+  "argv": ["signkey", "--sslcert", "P"],
+  "requests": [
+    {
+      "request": {"target": "/source/P/_keyinfo"},
+      "response": {"body": "<keyinfo project=\"P\"/>"}
+    }
+  ]
+}

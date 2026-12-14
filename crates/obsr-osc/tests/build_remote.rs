@@ -499,3 +499,168 @@ async fn rebuild_rejects_package_placeholder_outside_checkout() {
     );
     assert_output(&output, 1, b"", stderr.as_bytes());
 }
+
+#[tokio::test]
+async fn buildconfig_preserves_bytes_in_checkout_and_explicit_forms() {
+    let config = b"Macros:\r\n%_vendor obsr\r\n:Macros";
+    for args in [
+        &["buildconfig", "repo"][..],
+        &["buildconfig", "P", "repo"][..],
+        &["buildconfig", "P", "pkg", "repo", "x86_64"][..],
+    ] {
+        let server = ScriptedServer::start([get("/build/P/repo/_buildconfig", config)]).await;
+        let dir = setup(&server, "");
+        if args.len() == 2 {
+            package_checkout(&dir, &server);
+        }
+        assert_output(&invoke(&server, &dir, args).await, 0, config, b"");
+    }
+}
+
+#[tokio::test]
+async fn buildinfo_explicit_target_reads_remote_xml_even_with_local_recipe() {
+    let xml = b"<buildinfo>\n  <error>unresolvable: pkg</error>\n</buildinfo>";
+    let server =
+        ScriptedServer::start([get("/build/P/repo/x86_64/pkg:flavor/_buildinfo", xml)]).await;
+    let dir = setup(&server, "");
+    package_checkout(&dir, &server);
+    fs::write(dir.path().join("pkg.spec"), "Name: pkg\n").expect("write local recipe");
+    let output = invoke(
+        &server,
+        &dir,
+        &["buildinfo", "-M", "flavor", "P/pkg", "repo/x86_64"],
+    )
+    .await;
+    assert_output(&output, 0, xml, b"");
+}
+
+#[tokio::test]
+async fn buildinfo_without_a_local_recipe_uses_the_configured_repository() {
+    let xml = b"<buildinfo/>";
+    let server = ScriptedServer::start([
+        get(
+            "/source/P/_meta",
+            br#"<project name="P"><repository name="standard"><arch>x86_64</arch></repository><repository name="custom"><arch>x86_64</arch></repository></project>"#,
+        ),
+        get("/build/P/custom/x86_64/pkg/_buildinfo", xml),
+    ])
+    .await;
+    let dir = setup(&server, "build_repository=custom\n");
+    package_checkout(&dir, &server);
+    let output = invoke(&server, &dir, &["buildinfo", "x86_64"]).await;
+    assert_output(&output, 0, xml, b"");
+}
+
+#[tokio::test]
+async fn buildinfo_checkout_posts_the_selected_spec_without_archive_overhead() {
+    let spec = b"Name: selected\nVersion: 1\n";
+    let xml = b"<buildinfo><package>pkg</package></buildinfo>";
+    let server = ScriptedServer::start([ScriptedStep::new(
+        "POST",
+        "/build/P/repo/x86_64/pkg/_buildinfo",
+        200,
+        xml,
+    )
+    .with_body(spec, false)])
+    .await;
+    let dir = setup(&server, "");
+    package_checkout(&dir, &server);
+    fs::write(dir.path().join("pkg.spec"), "Name: pkg\n").expect("write general recipe");
+    fs::write(dir.path().join("pkg-repo.spec"), spec).expect("write repository recipe");
+    let output = invoke(&server, &dir, &["buildinfo", "repo", "x86_64"]).await;
+    assert_output(&output, 0, xml, b"");
+}
+
+#[tokio::test]
+async fn buildinfo_upload_keeps_the_recipe_first_and_respects_its_directory() {
+    // Byte-for-byte osc CpioWrite records, including name/data and 512-byte padding.
+    let mut archive = concat!(
+        "070701",
+        "00000000",
+        "000081A4",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000000",
+        "0000000A",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000009",
+        "00000000",
+        "pkg.spec\0\0",
+        "Name: pkg\n\0\0",
+        "070701",
+        "00000000",
+        "000081A4",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000007",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000000",
+        "0000000B",
+        "00000000",
+        "macros.inc\0\0\0\0",
+        "%foo 1\n\0",
+        "070701",
+        "00000000",
+        "000081A4",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000000",
+        "0000000B",
+        "00000000",
+        "TRAILER!!!\0\0\0\0"
+    )
+    .as_bytes()
+    .to_vec();
+    archive.resize(512, 0);
+    let xml = b"<buildinfo><package>pkg</package></buildinfo>";
+    let server = ScriptedServer::start([ScriptedStep::new(
+        "POST",
+        "/build/P/repo/x86_64/pkg/_buildinfo",
+        200,
+        xml,
+    )
+    .with_body(archive, false)])
+    .await;
+    let dir = setup(&server, "");
+    let recipes = dir.path().join("local");
+    fs::create_dir(&recipes).expect("create recipe directory");
+    fs::write(recipes.join("pkg.spec"), "Name: pkg\n").expect("write recipe");
+    fs::write(recipes.join("macros.inc"), "%foo 1\n").expect("write sibling include");
+    fs::write(dir.path().join("ignored.inc"), "unused").expect("write unrelated include");
+    let output = invoke(
+        &server,
+        &dir,
+        &["buildinfo", "P", "pkg", "repo", "x86_64", "local/pkg.spec"],
+    )
+    .await;
+    assert_output(&output, 0, xml, b"");
+}
+
+#[tokio::test]
+async fn buildinfo_does_not_retry_with_remote_sources_for_unsupported_local_recipe() {
+    let server = ScriptedServer::start([]).await;
+    let dir = setup(&server, "");
+    package_checkout(&dir, &server);
+    fs::write(dir.path().join("pkg.dsc"), "Format: 3.0 (native)\n").expect("write local recipe");
+    let output = invoke(&server, &dir, &["buildinfo", "repo", "x86_64"]).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("only .spec is supported"),
+        "{output:?}"
+    );
+}

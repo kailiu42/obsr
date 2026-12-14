@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use obsr_osc_core::api::{ApiClient, ApiError, RetryPolicy};
 use obsr_osc_core::config::Config;
 use obsr_osc_core::remote::Remote;
-use obsr_osc_core::remote::build::ResultsQuery;
+use obsr_osc_core::remote::build::{LogTarget, ResultsQuery, validate_binary_name};
 use reqwest::StatusCode;
 use tempfile::TempDir;
 use tokio::time::timeout;
@@ -17,6 +17,51 @@ const MAX_DELAY: Duration = Duration::from_millis(40);
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 const RESULT_PATH: &str = "/build/testproject/_result";
 const RESULT_XML: &[u8] = include_bytes!("data/upstream-wc/results_fixtures/result.xml");
+
+#[test]
+fn only_single_file_components_are_downloadable() {
+    for name in [
+        "", ".", "..", "/tmp/pkg", "a/", "a/b", "..\\pkg", "a\nb", "a\0b",
+    ] {
+        assert!(validate_binary_name(name).is_err(), "{name:?}");
+    }
+    validate_binary_name("libc++-1.x86_64.rpm").expect("valid RPM name");
+}
+
+#[tokio::test]
+async fn binary_replacement_requires_a_complete_response() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (client, url) = client(&server, &dir, 0);
+    let remote = Remote::new(&client, &url).expect("make remote");
+    let target = LogTarget {
+        project: "P",
+        repository: "R",
+        arch: "a",
+        package: "K:f",
+    };
+    let dest = dir.path().join("pkg.rpm");
+    std::fs::write(&dest, b"previous").expect("seed destination");
+    Mock::given(method("GET"))
+        .and(path("/build/P/R/a/K:f/pkg.rpm"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"new"))
+        .expect(3)
+        .mount(&server)
+        .await;
+    for size in [2, 4] {
+        let error = remote
+            .download_binary(target, "pkg.rpm", &dest, Some(size))
+            .await
+            .expect_err("wrong listing size");
+        assert!(error.to_string().contains("size mismatch"), "{error}");
+        assert_eq!(std::fs::read(&dest).expect("old destination"), b"previous");
+    }
+    remote
+        .download_binary(target, "pkg.rpm", &dest, Some(3))
+        .await
+        .expect("complete download");
+    assert_eq!(std::fs::read(&dest).expect("new destination"), b"new");
+}
 
 fn client(server: &MockServer, dir: &TempDir, retries: u32) -> (ApiClient, Url) {
     let uri = server.uri();

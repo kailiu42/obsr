@@ -1,0 +1,10 @@
+{
+  "argv": ["buildconfig", "P", "standard"],
+  "requests": [
+    {
+      "request": {"target": "/build/P/standard/_buildconfig"},
+      "response": {"body": "Preinstall: rpm\n"}
+    }
+  ],
+  "rust_stdout": "Preinstall: rpm\n"
+}

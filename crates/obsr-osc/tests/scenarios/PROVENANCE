@@ -20,7 +20,10 @@ or new files made by the user between commands. @API@ and @ROOT@ replace
 the ephemeral loopback URL and temporary home prefix in recorded fixtures.
 Empty workspaces need no before/ or after/ directory.
 
-Tier 1 comparison rules:
+Comparison rules:
+  - buildinfo and buildconfig return the original bytes. Python print()
+    appends an extra newline, so rust_stdout records the raw response.
+    Rust omits Python's explicit debug=0 (the server default).
   - Set check_for_request_on_action=0 for Python and Rust: /request is P2.
   - Rust optional steps are known duplicate, read-only GETs; every write
     must still occur in order. Query parameters compare by decoded key

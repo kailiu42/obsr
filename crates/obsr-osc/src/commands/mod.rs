@@ -1,17 +1,24 @@
 pub(crate) mod add;
 mod api;
+pub(crate) mod build;
+pub(crate) mod buildconfig;
+pub(crate) mod buildinfo;
 pub(crate) mod buildlog;
 pub(crate) mod cat;
 pub(crate) mod checkout;
 pub(crate) mod commit;
 pub(crate) mod diff;
+pub(crate) mod getbinaries;
 pub(crate) mod list;
 mod login;
 mod logout;
+pub(crate) mod maintainer;
 pub(crate) mod meta;
+pub(crate) mod rdelete;
 pub(crate) mod rebuild;
 pub(crate) mod remove;
 pub(crate) mod results;
+pub(crate) mod signkey;
 pub(crate) mod status;
 pub(crate) mod update;
 pub(crate) mod whois;
@@ -48,6 +55,15 @@ pub(crate) async fn run(cli: Cli, context: &Context) -> Result<()> {
         Command::Buildlog(args) => buildlog::run(context, args, false).await,
         Command::BuildlogTail(args) => buildlog::run(context, args, true).await,
         Command::Rebuild(args) => rebuild::run(context, args).await,
+        Command::Build(args) => build::run(context, args, false).await,
+        Command::Chroot(args) => build::run(context, args, true).await,
+        Command::Buildinfo(args) => buildinfo::run(context, args).await,
+        Command::Buildconfig(args) => buildconfig::run(context, args).await,
+        Command::Getbinaries(args) => getbinaries::run(context, args).await,
+        Command::Signkey(args) => signkey::run(context, args).await,
+        Command::Maintainer(args) => maintainer::run(context, args).await,
+        Command::Rdelete(args) => rdelete::run(context, args, false).await,
+        Command::Deleteprj(args) => rdelete::run(context, args, true).await,
         Command::Whois(args) => whois::run(context, args).await,
     }
 }

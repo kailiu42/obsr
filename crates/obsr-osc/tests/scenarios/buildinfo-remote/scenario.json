@@ -1,0 +1,11 @@
+{
+  "argv": ["buildinfo", "P", "k", "standard", "x86_64"],
+  "requests": [
+    {
+      "request": {"target": "/build/P/standard/x86_64/k/_buildinfo?debug=0"},
+      "rust_request": {"target": "/build/P/standard/x86_64/k/_buildinfo"},
+      "response": {"body": "<buildinfo><error>unresolvable</error></buildinfo>\n"}
+    }
+  ],
+  "rust_stdout": "<buildinfo><error>unresolvable</error></buildinfo>\n"
+}
