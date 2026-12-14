@@ -18,6 +18,20 @@ fn webui_contract_matches_the_server() {
 }
 
 #[test]
+fn source_transfers_use_raw_bytes_instead_of_json_arrays() {
+    let api = contract();
+    let package = "/ui-api/v1/projects/{project}/packages/{package}";
+    let upload = &api["paths"][format!("{package}/blobs/{{file}}")]["put"]["requestBody"];
+    let download = &api["paths"][format!("{package}/files/{{file}}")]["get"]["responses"];
+    let binary = json!({"application/octet-stream": {}});
+    assert_eq!(upload["required"], true);
+    assert_eq!(upload["content"], binary);
+    for status in ["200", "206"] {
+        assert_eq!(download[status]["content"], binary, "GET {status}");
+    }
+}
+
+#[test]
 fn browser_session_client_names_and_cookie_remain_compatible() {
     let api = contract();
     let paths = &api["paths"];

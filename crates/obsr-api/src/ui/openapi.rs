@@ -3,7 +3,7 @@
 use utoipa::{
     OpenApi as _,
     openapi::{
-        Content, OpenApi, Ref, ResponseBuilder,
+        Content, OpenApi, Ref, RefOr, Required, ResponseBuilder,
         security::{ApiKey, ApiKeyValue, SecurityScheme},
     },
 };
@@ -64,6 +64,12 @@ pub fn ui_openapi() -> OpenApi {
             .into_iter()
             .flatten()
         {
+            // With no JSON schema, utoipa cannot infer that the upload body is required.
+            if let Some(RefOr::T(body)) = &mut operation.request_body
+                && body.content.contains_key("application/octet-stream")
+            {
+                body.required = Some(Required::True);
+            }
             operation
                 .responses
                 .responses

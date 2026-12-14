@@ -629,16 +629,7 @@
         ],
         "requestBody": {
           "content": {
-            "application/octet-stream": {
-              "schema": {
-                "type": "array",
-                "items": {
-                  "type": "integer",
-                  "format": "int32",
-                  "minimum": 0
-                }
-              }
-            }
+            "application/octet-stream": {}
           },
           "required": true
         },
@@ -883,16 +874,7 @@
               }
             },
             "content": {
-              "application/octet-stream": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "type": "integer",
-                    "format": "int32",
-                    "minimum": 0
-                  }
-                }
-              }
+              "application/octet-stream": {}
             }
           },
           "206": {
@@ -909,16 +891,7 @@
               }
             },
             "content": {
-              "application/octet-stream": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "type": "integer",
-                    "format": "int32",
-                    "minimum": 0
-                  }
-                }
-              }
+              "application/octet-stream": {}
             }
           },
           "416": {
