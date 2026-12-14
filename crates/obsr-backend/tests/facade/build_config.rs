@@ -157,6 +157,34 @@ async fn build_config_expands_only_tail_paths_and_uses_parent_vendor() -> Result
 }
 
 #[tokio::test]
+async fn build_config_normalizes_a_macro_selected_debian_recipe_on_both_paths() -> Result<()> {
+    let db = TestDb::start().await;
+    let backend = Backend::connect(db.db().clone(), "unused-buildconfig-token")?;
+    let mut tx = db.db().pool().begin().await?;
+    register_shards(&mut tx).await?;
+    let requested: Prp = "Debian/standard".parse()?;
+    let raw = "%define recipe deb\nType: %{recipe}\nMacros:\n%payload Type: deb\n";
+    let id = add_repository(&mut tx, &requested, Some(raw), &[]).await?;
+    tx.commit().await?;
+    for path in [None, Some(std::slice::from_ref(&requested))] {
+        let text = backend
+            .build_config(requested.project(), requested.repository(), path)
+            .await?;
+        assert!(text.contains("\nType: dsc\n"), "{text}");
+        assert!(text.contains("\n%payload Type: deb\n"), "{text}");
+    }
+    let mut conn = db.db().pool().acquire().await?;
+    let original = PgProjectConfigs
+        .get(&mut conn, id, None)
+        .await?
+        .expect("stored config");
+    assert_eq!(original.content, raw);
+    drop(conn);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn build_config_distinguishes_missing_project_from_missing_repository() -> Result<()> {
     let db = TestDb::start().await;
     let backend = Backend::connect(db.db().clone(), "unused-buildconfig-token")?;

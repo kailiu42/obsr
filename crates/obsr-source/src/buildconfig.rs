@@ -2,10 +2,12 @@
 
 use std::collections::{HashMap, hash_map::Entry};
 
-use obsr_buildrecipe::prjconf::{BuildConfigContext, ConfigLayer, SearchPath, concat_configs};
+use obsr_buildrecipe::prjconf::{
+    BuildConfigContext, ConfigLayer, SearchPath, concat_configs_for_arches,
+};
 use obsr_db::config::{ConfigError, ConfigurationRepository, PgConfiguration};
 use obsr_db::sign::{PgSigningKeys, SigningKeyError, SigningKeyRepository};
-use obsr_db::source::meta::RepositoryPathKind;
+use obsr_db::source::meta::{RepositoryPathKind, RepositorySpec};
 use obsr_db::source::prjconf::{PgProjectConfigs, ProjectConfigError, ProjectConfigRepository};
 use obsr_db::source::projects::{PgProjects, Project, ProjectError, ProjectRepository};
 use obsr_model::types::{ProjectName, Prp, RepoName};
@@ -53,11 +55,16 @@ pub async fn build_config(
         return Ok(None);
     };
 
+    let repositories = PgProjects
+        .load_meta(tx, project_row.id)
+        .await?
+        .children
+        .repositories;
     let implicit_path;
     let path = if let Some(path) = path {
         path
     } else {
-        implicit_path = expand_path(tx, &project_row, repository).await?;
+        implicit_path = expand_path(tx, &project_row, repository, &repositories).await?;
         &implicit_path
     };
     let mut configs = HashMap::new();
@@ -91,32 +98,40 @@ pub async fn build_config(
         vendor_project: vendor.as_ref().unwrap_or(project).as_str(),
         download_url: None,
     };
-    Ok(Some(concat_configs(&context, &layers)))
+    let arches = repositories
+        .iter()
+        .find(|repo| &repo.name == repository)
+        .into_iter()
+        .flat_map(|repo| &repo.architectures)
+        .map(|arch| arch.as_str().as_bytes());
+    Ok(Some(concat_configs_for_arches(&context, &layers, arches)))
 }
 
 async fn expand_path(
     conn: &mut PgConnection,
     project: &Project,
     repository: &RepoName,
+    repositories: &[RepositorySpec],
 ) -> Result<Vec<Prp>, BuildConfigError> {
     let mut search = SearchPath::new(Prp::new(project.name.clone(), repository.clone()));
     while let Some(prp) = search.next_tail() {
         let name = prp.project();
-        let id = project_id(conn, project, name)
-            .await?
-            .ok_or_else(|| BuildConfigError::MissingProject(name.clone()))?;
-        let meta = PgProjects.load_meta(conn, id).await?;
-        if let Some(repo) = meta
-            .children
-            .repositories
-            .into_iter()
-            .find(|repo| &repo.name == prp.repository())
-        {
+        let other;
+        let repos = if name == &project.name {
+            repositories
+        } else {
+            let id = project_id(conn, project, name)
+                .await?
+                .ok_or_else(|| BuildConfigError::MissingProject(name.clone()))?;
+            other = PgProjects.load_meta(conn, id).await?.children.repositories;
+            &other
+        };
+        if let Some(repo) = repos.iter().find(|repo| &repo.name == prp.repository()) {
             search.expand(
                 repo.paths
-                    .into_iter()
+                    .iter()
                     .filter(|path| path.kind == RepositoryPathKind::Path)
-                    .map(|path| path.target),
+                    .map(|path| path.target.clone()),
             );
         }
     }

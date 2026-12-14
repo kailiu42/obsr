@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result, ensure};
 use bstr::BString;
 use obsr_buildrecipe::prjconf::{
     BuildConfigContext, ConfigLayer, RepositoryFormat, SearchPath, concat_configs,
-    effective_format, merged_config, read_config,
+    concat_configs_for_arches, effective_format, merged_config, read_config,
 };
 use proptest::prelude::*;
 
@@ -149,6 +149,31 @@ fn composed_config_adapts_the_debian_alias_without_touching_macro_bodies() {
     }
     // The byte-level OBS parser still exposes the original unsupported spelling.
     assert_eq!(read_config(b"x86_64", b"Type: deb").recipe_type, "deb");
+}
+
+#[test]
+fn one_build_config_canonicalizes_a_macro_alias_on_another_architecture() {
+    let path = [ConfigLayer {
+        project: "Distro",
+        repository: "standard",
+        config: "%define recipe deb\n%ifarch x86_64\nType: dsc\n%else\n\
+                 Type: %{recipe}\n%endif\nMacros:\n%recipe deb\n",
+    }];
+    let context = BuildConfigContext {
+        project: "Distro",
+        repository: "standard",
+        instance_name: "",
+        vendor_project: "Distro",
+        download_url: None,
+    };
+    let arches = [b"x86_64".as_slice(), b"aarch64".as_slice()];
+    let text = concat_configs_for_arches(&context, &path, arches);
+    for arch in arches {
+        let config = read_config(arch, text.as_bytes());
+        assert_eq!(config.parse_error, None);
+        assert_eq!(effective_format(&config), Ok(RepositoryFormat::Debian));
+        assert!(config.rawmacros.ends_with(b"\n%recipe deb\n"));
+    }
 }
 
 #[test]

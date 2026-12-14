@@ -8,24 +8,30 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use md5::{Digest as _, Md5 as Md5Hasher};
 use moka::future::Cache;
-use obsr_buildrecipe::prjconf::RepositoryFormat;
+use obsr_buildrecipe::{prjconf::RepositoryFormat, recipe::RecipeType};
+use obsr_db::build::jobs::{BuildJobRepository, PgBuildJobs};
 use obsr_db::build::meta::{
     BuildMetaContents, BuildMetaRepository, BuildMetaSummary, PgBuildMeta, meta_md5,
 };
 use obsr_db::build::scheduling::SchedulingTarget;
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMetaRepository};
-use obsr_model::types::{Md5, MultibuildName, Prpa, RebuildMode, SrcMd5};
-use obsr_model::xml::buildinfo::BuildDependency;
+use obsr_model::types::{JobId, Md5, MultibuildName, Prpa, RebuildMode, SrcMd5};
+use obsr_model::xml::{self, buildinfo::BuildDependency};
 use obsr_solv::meta::{GenMetaAlgo, MetaInput, add_meta, diffdepth_meta, gen_meta};
 use obsr_storage_client::{StorageClient, v1::BuildMetaKind};
-use sqlx::PgPool;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
 
 use crate::conflict::{CheckConflict, ConflictCause};
 use crate::core::rebuild::{ChangeKind, MetaComparison, PackageChange, retry_due};
+use crate::sources::recipe_format;
 
 // Large, immutable metadata objects may be shared across all packages of an architecture.
 const EXTERNAL_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+// Remember only the recipe format, not the complete buildinfo of an in-flight job.
+const JOB_FORMAT_CACHE_ENTRIES: u64 = 4096;
 
 // Limit how many fetched last-metadata objects are retained before comparing them.
 const DIFF_BATCH_SIZE: usize = 32;
@@ -34,6 +40,25 @@ const META_PATH_OFFSET: usize = MD5_LEN + 2;
 
 /// Dependency fingerprints from the previous check, keyed by source package.
 pub type QuickChecks = BTreeMap<MultibuildName, Md5>;
+
+#[derive(Debug)]
+pub(super) struct MetaSnapshot {
+    pub(super) summaries: BTreeMap<MultibuildName, BuildMetaSummary>,
+    pub(super) formats: ImportFormats,
+}
+
+pub(super) type ImportFormats = BTreeMap<MultibuildName, ImportedFormat>;
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct ImportedFormat {
+    at: (i64, u32),
+    meta_md5: Md5,
+    binary: Option<String>,
+}
+
+fn import_time(at: OffsetDateTime) -> (i64, u32) {
+    (at.unix_timestamp(), at.nanosecond())
+}
 
 /// Inputs for the packages that have reached the metadata decision.
 #[derive(Debug)]
@@ -46,6 +71,7 @@ pub struct MetaBatch<'a> {
     pub previous: &'a QuickChecks,
     /// Current summaries as read from Postgres, without metadata text.
     pub summaries: &'a BTreeMap<MultibuildName, BuildMetaSummary>,
+    pub(super) formats: &'a ImportFormats,
     /// Database time at the check, used to skip work for a recent fake failure.
     pub now: OffsetDateTime,
 }
@@ -149,6 +175,7 @@ pub struct JobMeta {
 pub struct Metadata {
     storage: StorageClient,
     external: Cache<Md5, Arc<Vec<u8>>>,
+    job_formats: Cache<JobId, RepositoryFormat>,
 }
 
 impl Metadata {
@@ -159,25 +186,86 @@ impl Metadata {
             .max_capacity(EXTERNAL_CACHE_BYTES)
             .weigher(|_, text: &Arc<Vec<u8>>| u32::try_from(text.len()).unwrap_or(u32::MAX))
             .build();
-        Self { storage, external }
+        Self {
+            storage,
+            external,
+            job_formats: Cache::builder()
+                .max_capacity(JOB_FORMAT_CACHE_ENTRIES)
+                .build(),
+        }
     }
 
-    /// Reads the complete target's metadata summaries without reading any metadata text.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database cannot be read.
-    pub async fn summaries(
+    pub(super) async fn job_format(
         &self,
-        pool: &PgPool,
+        conn: &mut PgConnection,
+        id: JobId,
+    ) -> Result<Option<RepositoryFormat>> {
+        if let Some(format) = self.job_formats.get(&id).await {
+            return Ok(Some(format));
+        }
+        let format = read_job_format(conn, id).await?;
+        if let Some(format) = format {
+            self.job_formats.insert(id, format).await;
+        }
+        Ok(format)
+    }
+
+    /// Track the format of each specific import, independently of publication policy.
+    /// The checkpoint survives job retention and avoids re-reading buildinfo on sweeps.
+    pub(super) async fn snapshot(
+        &self,
+        conn: &mut PgConnection,
         target: &SchedulingTarget,
-    ) -> Result<BTreeMap<MultibuildName, BuildMetaSummary>> {
-        let mut conn = pool.acquire().await?;
-        let summaries = PgBuildMeta.list(&mut conn, &target.target).await?;
-        Ok(summaries
+        previous: &Value,
+    ) -> Result<MetaSnapshot> {
+        let summaries: BTreeMap<_, _> = PgBuildMeta
+            .list(conn, &target.target)
+            .await?
             .into_iter()
             .map(|summary| (summary.package_name.clone(), summary))
-            .collect())
+            .collect();
+        let mut formats: ImportFormats = previous
+            .get("import_formats")
+            .map(Deserialize::deserialize)
+            .transpose()?
+            .unwrap_or_default();
+        formats.retain(|name, imported| {
+            summaries.get(name).is_some_and(|summary| {
+                imported.at == import_time(summary.updated_at)
+                    && imported.meta_md5 == summary.meta_md5
+            })
+        });
+        let missing: Vec<_> = summaries
+            .keys()
+            .filter(|name| !formats.contains_key(*name))
+            .cloned()
+            .collect();
+        for packages in missing.chunks(DIFF_BATCH_SIZE) {
+            let mut rows = PgBuildMeta.get_many(conn, &target.target, packages).await?;
+            for name in packages {
+                let summary = &summaries[name];
+                let row = rows
+                    .remove(name)
+                    .filter(|row| {
+                        row.updated_at == summary.updated_at
+                            && row.metadata.meta_md5 == summary.meta_md5
+                    })
+                    .ok_or_else(|| CheckConflict::new(ConflictCause::Meta))?;
+                let binary = self
+                    .job_format(conn, row.metadata.job_id)
+                    .await?
+                    .map(|format| format.binary().to_owned());
+                formats.insert(
+                    name.clone(),
+                    ImportedFormat {
+                        at: import_time(row.updated_at),
+                        meta_md5: row.metadata.meta_md5,
+                        binary,
+                    },
+                );
+            }
+        }
+        Ok(MetaSnapshot { summaries, formats })
     }
 
     /// Checks a batch, fetching dependency metadata only for packages that need a deep check.
@@ -200,7 +288,11 @@ impl Metadata {
         let mut local = BTreeSet::new();
         for (package, request) in batch.requests {
             let summary = batch.summaries.get(package);
-            let comparison = classify(request.source, summary);
+            let binary = batch
+                .formats
+                .get(package)
+                .and_then(|imported| imported.binary.as_deref());
+            let comparison = classify(request.source, summary, binary, batch.format);
             let check_dependencies =
                 comparison == Comparison::Unchanged && mode != RebuildMode::Local;
             let generate = request.force_generate
@@ -404,6 +496,27 @@ impl Metadata {
     }
 }
 
+pub(super) async fn read_job_format(
+    conn: &mut PgConnection,
+    id: JobId,
+) -> Result<Option<RepositoryFormat>> {
+    #[derive(Deserialize)]
+    struct Recipe {
+        file: Option<String>,
+    }
+
+    let Some(inputs) = PgBuildJobs.dispatch_inputs(conn, id).await? else {
+        return Ok(None);
+    };
+    let recipe: Recipe = xml::from_str(&inputs.buildinfo)
+        .with_context(|| format!("read recipe from build job {id}"))?;
+    Ok(recipe
+        .file
+        .as_deref()
+        .and_then(|file| RecipeType::from_recipe_name(file.as_bytes()))
+        .and_then(recipe_format))
+}
+
 fn verify_external(bytes: &[u8], expected: &Md5) -> Result<()> {
     // Match meta_md5's single trailing LF removal before checking UTF-8 or line format.
     let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
@@ -461,10 +574,18 @@ struct LocalDependency<'a> {
     last_import: Option<(&'a Md5, OffsetDateTime)>,
 }
 
-fn classify(source: &SrcMd5, previous: Option<&BuildMetaSummary>) -> Comparison {
+fn classify(
+    source: &SrcMd5,
+    previous: Option<&BuildMetaSummary>,
+    imported_binary: Option<&str>,
+    format: RepositoryFormat,
+) -> Comparison {
     match previous {
         None => Comparison::Missing,
         Some(previous) if &previous.srcmd5 != source => Comparison::SourceChanged,
+        // OBS meta only describes source/dependency checksums. Identical text does
+        // not prove a result exists for the current format, even in local mode.
+        Some(_) if imported_binary != Some(format.binary()) => Comparison::Missing,
         Some(previous) if previous.is_fake => Comparison::Fake {
             updated_at: previous.updated_at.unix_timestamp(),
         },

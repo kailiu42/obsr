@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use obsr_buildrecipe::prjconf::RepositoryFormat;
 use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, FailureStage, PgBuildJobs};
 use obsr_db::build::prpa_state::{
     PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
@@ -26,6 +27,7 @@ use crate::checker::Checker;
 use crate::conflict::{ConflictCause, ConflictStreaks, conflict_cause};
 use crate::core::lookat::{Lookat, Priority};
 use crate::leader::{Election, Exit, build_error};
+use crate::meta::read_job_format;
 use crate::sources::Sources;
 use crate::state::ArchState;
 use crate::status::{BuildAverage, LeaderStatus, SchedulerStatus};
@@ -367,10 +369,11 @@ async fn settle_exhausted(
                 result => result.context("settle exhausted build job")?,
             }
             if state.targets.contains_key(&id) {
+                let format = read_job_format(&mut tx, job.job.id).await?;
                 let previous = changes
                     .entry(id)
                     .or_insert_with(|| state.state(id).cloned().unwrap_or_else(empty_dirty_state));
-                record_exhaustion(previous, job, at)?;
+                record_exhaustion(previous, job, at, format)?;
             }
         }
         if let Some(update) = changes.get(&id) {
@@ -403,10 +406,16 @@ fn empty_dirty_state() -> PrpaStateUpdate {
     }
 }
 
-fn record_exhaustion(state: &mut PrpaStateUpdate, job: TargetJob, at: i64) -> Result<()> {
+fn record_exhaustion(
+    state: &mut PrpaStateUpdate,
+    job: TargetJob,
+    at: i64,
+    format: Option<RepositoryFormat>,
+) -> Result<()> {
     state.dirty = true;
     let lastcheck = state.lastcheck.get_or_insert_with(|| json!({}));
-    let mut record = json!({"job": job.job.id, "srcmd5": job.srcmd5, "at": at});
+    let binary = format.map(RepositoryFormat::binary);
+    let mut record = json!({"job": job.job.id, "srcmd5": job.srcmd5, "at": at, "binary": binary});
     let name = job.package_name.as_str();
     if let Some(meta) = lastcheck
         .get("jobs")
@@ -640,7 +649,7 @@ pub(crate) mod fixtures {
                         versrel: "1-1",
                         bcnt: 1,
                         reason: Some("new build"),
-                        buildinfo: "<buildinfo/>",
+                        buildinfo: "<buildinfo><file>source.spec</file></buildinfo>",
                         meta: META,
                         meta_md5: &meta_md5(META),
                         constraints: None,
@@ -833,6 +842,7 @@ mod tests {
         assert_eq!(guard["job"], json!(exhausted));
         assert_eq!(guard["srcmd5"], SRCMD5);
         assert_eq!(guard["meta_md5"], digest.as_str());
+        assert_eq!(guard["binary"], "rpm");
         assert_eq!(snapshot.packstatus.packages[&pkg].code, PackageCode::Failed);
         let failed = PgBuildJobs
             .locate(&mut conn, exhausted)
