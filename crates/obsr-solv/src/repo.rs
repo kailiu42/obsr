@@ -83,6 +83,11 @@ pub enum SolvError {
 
 pub(super) const BIN_COOKIE: &str = "buildservice repo 1.1";
 
+pub(super) fn location_dist(location: &str) -> Result<Option<DistType>, SolvError> {
+    // Libsolv can serialize a root-relative location with an explicit "." directory.
+    package_dist(Path::new(location.strip_prefix("./").unwrap_or(location)))
+}
+
 pub(super) fn package_dist(path: &Path) -> Result<Option<DistType>, SolvError> {
     use std::path::Component;
     if path.as_os_str().is_empty()

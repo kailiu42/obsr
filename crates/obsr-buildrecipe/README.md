@@ -14,6 +14,24 @@ a single recipe. Both parse RPM specs with the OBS backend profile.
 Use `spec::SpecParser` directly for compatibility testing, selecting
 `SpecOptions::obs_backend()` or `SpecOptions::obs_build()` explicitly.
 
+## Repository configuration
+
+Use one format across all architectures of a repository. `Type` selects the
+recipe, `Binarytype` selects dependency semantics, and `Repotype` selects
+repository metadata. The scheduler accepts these combinations:
+
+| Type | Binarytype | Repotype | Source file |
+| --- | --- | --- | --- |
+| `spec` | `rpm` | `rpm-md` | `*.spec` |
+| `dsc` | `deb` | `debian` | `*.dsc` or `debian.control` |
+| `arch` | `arch` | `arch` | `PKGBUILD` |
+
+OBSR also accepts `Type: deb` as an alias for `Type: dsc`. The original
+`_config` is preserved; `_buildconfig` and queued jobs use `dsc`. If `Type`
+is omitted, `Preinstall` can select the format via `rpm`, `debianutils` or
+`pacman`. An omitted `Repotype` follows `Binarytype`. Scheduling support
+does not enable publishing or bypass mandatory Arch package signing.
+
 ## Compatibility tests
 
 The golden tests and fuzz regression replay run offline:

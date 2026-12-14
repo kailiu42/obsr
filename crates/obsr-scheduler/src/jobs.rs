@@ -63,9 +63,19 @@ impl Writer<'_> {
         info.job = Some(job.clone());
         info.reason = Some(reason.to_owned());
         info.readytime = Some(self.now.try_into()?);
-        let vrev = package.vrev.as_ref().map_or("0", |rev| rev.as_str());
-        info.release =
-            Some(buildinfo::release(&self.prepared.config, vrev, count).map_err(|e| anyhow!(e))?);
+        let recipe = package
+            .recipe
+            .as_ref()
+            .expect("an enqueued job has a parsed recipe");
+        info.release = Some(
+            buildinfo::release(
+                &self.prepared.config,
+                recipe.kind,
+                buildinfo::version_revision(package),
+                count,
+            )
+            .map_err(|e| anyhow!(e))?,
+        );
         // Attach the potentially large configuration only to jobs
         // selected for dispatch, not every parsed recipe in the target.
         info.config = Some(self.config.to_owned());

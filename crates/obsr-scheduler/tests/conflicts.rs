@@ -248,6 +248,12 @@ async fn uploaded_dependency_in_search_path_retries_and_uses_header_without_sour
         Some("Inputs")
     );
     assert_eq!(dep.package, None);
+    let filename = format!("dep-1-2.{ARCH}.rpm");
+    assert_eq!(
+        dep.binary.as_ref().map(|file| file.as_str()),
+        Some(filename.as_str()),
+        "the job must pin the physical upload filename, not its :full alias"
+    );
     assert_eq!(
         dep.hdrmd5.as_ref().map(|md5| md5.as_str()),
         Some(upload_hdr)
@@ -295,6 +301,12 @@ async fn assert_consumer_pins_replacement(
     assert_eq!(
         dep.package.as_ref().map(MultibuildName::as_str),
         Some(producer)
+    );
+    let filename = format!("{name}-1-2.{ARCH}.rpm");
+    assert_eq!(
+        dep.binary.as_ref().map(|file| file.as_str()),
+        Some(filename.as_str()),
+        "the pinned producer's physical file must be used"
     );
     assert_eq!(
         dep.hdrmd5.as_ref().map(|md5| md5.as_str()),

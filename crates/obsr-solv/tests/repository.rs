@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
+use obsr_solv::expander::{ExpandRequest, Expander};
 use obsr_solv::{BinRef, BinaryInfo, DistType, Pool, PrpNotReady, RepoOrder, SolvError};
 
 fn package(name: &str, version: &str) -> BinaryInfo {
@@ -211,10 +212,128 @@ fn subpacks_normalizes_container_sources_after_native_id_sorting() {
     );
 }
 
+#[test]
+fn full_snapshots_isolate_formats_before_applying_path_precedence() {
+    let binary = |name: &str, version: &str, arch: &str, path: &str| BinaryInfo {
+        path: Some(path.into()),
+        arch: arch.into(),
+        ..package(name, version)
+    };
+    let mut writer = Pool::new();
+    let local = writer
+        .repo_from_data(
+            "local",
+            &[
+                binary("tool", "99", "noarch", "tool.rpm"),
+                binary("tool", "7", "any", "tool.pkg.tar.zst"),
+                binary("debug", "1", "all", "debug.ddeb"),
+                binary("source", "1", "noarch", "source.src.rpm"),
+                binary("signature", "1", "any", "signature.pkg.tar.zst.sig"),
+            ],
+        )
+        .expect("mixed snapshot from a format transition");
+    let parent = writer
+        .repo_from_data(
+            "parent",
+            &[
+                binary("tool", "2", "all", "tool.deb"),
+                binary("tool", "100", "any", "tool.pkg.tar.xz"),
+            ],
+        )
+        .expect("mixed parent");
+    let (local, parent) = (
+        writer.solv_bytes(local).expect("local bytes"),
+        writer.solv_bytes(parent).expect("parent bytes"),
+    );
+    for (dist, winner, version) in [
+        (DistType::Deb, "parent", "2"),
+        (DistType::Arch, "local", "7"),
+        (DistType::Rpm, "local", "99"),
+    ] {
+        let mut reader = Pool::new();
+        reader.set_disttype(dist);
+        reader.repo_from_full_solv("local", &local).expect("local");
+        reader
+            .repo_from_full_solv("parent", &parent)
+            .expect("parent");
+        reader
+            .create_whatprovides(RepoOrder::Ordered)
+            .expect("index");
+        let providers = reader.whatprovides("tool");
+        let [selected] = providers.as_slice() else {
+            panic!("expected one {dist:?} provider, got {providers:?}");
+        };
+        let selected = reader.pkg(*selected).expect("selected binary");
+        assert_eq!(selected.repo_name(), winner);
+        assert_eq!(selected.data().version, version);
+        for ignored in ["debug", "source", "signature"] {
+            assert!(
+                reader.whatprovides(ignored).is_empty(),
+                "{dist:?}: {ignored}"
+            );
+        }
+    }
+}
+
+#[test]
+fn arch_split_subpackages_use_the_trusted_local_flavored_producer() {
+    let mut writer = Pool::new();
+    let local = writer
+        .repo_from_data(
+            "local",
+            &[
+                package("widget-manual", "2"),
+                package("widget-cli", "2"),
+                package("upload", "1"),
+            ],
+        )
+        .expect("local packages");
+    let remote = writer
+        .repo_from_data("remote", &[package("widget-extras", "2")])
+        .expect("remote package");
+    let local_owners: Vec<_> = writer
+        .packages(local)
+        .take(2)
+        .map(|id| (id, "container:tools"))
+        .collect();
+    let remote_id = writer.packages(remote).next().expect("remote split");
+    writer
+        .set_repo_producers(local, local_owners)
+        .expect("local ownership");
+    writer
+        .set_repo_producers(remote, [(remote_id, "container:tools")])
+        .expect("remote ownership");
+
+    let mut reader = Pool::new();
+    reader.set_disttype(DistType::Arch);
+    for (name, repo) in [("local", local), ("remote", remote)] {
+        let bytes = writer.solv_bytes(repo).expect("serialize ownership");
+        reader.repo_from_solv(name, &bytes).expect("load ownership");
+    }
+    reader
+        .create_whatprovides(RepoOrder::Ordered)
+        .expect("index");
+    let hashes = reader.prepare_full_hashes("local", &PrpNotReady::default());
+    assert_eq!(hashes.subpacks.len(), 1);
+    assert_eq!(
+        hashes.subpacks["container:tools"],
+        ["widget-cli", "widget-manual"]
+    );
+    assert_eq!(
+        reader
+            .pkg(hashes.dep2pkg["widget-cli"])
+            .expect("split")
+            .data()
+            .source,
+        None,
+        "trusted ownership does not edit the binary's physical source header"
+    );
+}
+
 fn deb_fixture(name: &str, version: &str) -> Vec<u8> {
     // A Debian package's control.tar is sufficient to import its package header.
     let control = format!(
-        "Package: {name}\nVersion: {version}\nArchitecture: all\nMaintainer: Test <example@example.org>\nDescription: fixture\n"
+        "Package: {name}\nVersion: {version}\nArchitecture: all\nMulti-Arch: allowed\nMaintainer: Test <example@example.org>\nDescription: fixture\n"
     );
     let mut tar = vec![0_u8; 2048];
     tar[..9].copy_from_slice(b"./control");
@@ -349,6 +468,27 @@ fn updates_reuse_unchanged_headers_and_keep_old_package_on_io_failure() {
         .expect("index replacement");
     assert_eq!(pool.whatprovides("utility >= 2").len(), 1);
     assert!(pool.whatprovides("utility < 2").is_empty());
+
+    // Multi-Arch is obtained from the physical DEB, then used by a fresh
+    // scheduler pool after serializing the incremental repository update.
+    let bytes = pool.solv_bytes(repo).expect("updated repo bytes");
+    let mut reader = Pool::new();
+    reader.set_disttype(DistType::Deb);
+    reader
+        .repo_from_full_solv("linux", &bytes)
+        .expect("snapshot");
+    reader
+        .create_whatprovides(RepoOrder::Ordered)
+        .expect("index");
+    let expander = Expander::new(&mut reader, &Default::default());
+    let result = expander
+        .expand(
+            &mut reader,
+            &ExpandRequest::from_args(["--extractnative--", "utility:any"]),
+        )
+        .expect("native package from physical Multi-Arch");
+    assert!(result.packages.is_empty());
+    assert_eq!(result.native, ["utility:any"]);
 }
 
 #[test]

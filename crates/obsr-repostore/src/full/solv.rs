@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -7,15 +8,41 @@ use futures_util::TryStreamExt;
 use obsr_db::build::Target;
 use obsr_db::build::binaries::{BinaryRepository, FullBinary, PgBinaries};
 use obsr_filestore::{ObjectReader, StoreError, Volume, VolumePath, layout::RepoLayout};
-use obsr_model::types::{FileName, Producer};
-use obsr_solv::{BinRef, Pool, SolvError};
+use obsr_model::types::{FileName, MultibuildName, Producer};
+use obsr_solv::{BinRef, Pool, RepoId, SolvError};
 use sqlx::PgTransaction;
 
 use super::Delta;
 use crate::RepostoreState;
+use crate::headers::{binary_suffix, is_arch_package};
 
 const REPOSITORY: &str = ":full";
 const MAX_GENERATION_BYTES: u64 = 20;
+
+struct SolvEntry {
+    name: FileName,
+    id: String,
+    arch_producer: Option<MultibuildName>,
+}
+
+impl From<FullBinary> for SolvEntry {
+    fn from(entry: FullBinary) -> Self {
+        let arch_producer = match entry.binary.package {
+            Producer::Package(package)
+                if binary_suffix(entry.name.as_str())
+                    .is_some_and(|(_, suffix)| is_arch_package(suffix)) =>
+            {
+                Some(package)
+            }
+            _ => None,
+        };
+        Self {
+            name: entry.name,
+            id: entry.binary.id.to_string(),
+            arch_producer,
+        }
+    }
+}
 
 struct Snapshot {
     marker_path: VolumePath,
@@ -128,13 +155,10 @@ pub(super) async fn materialize(
         Some(reader) => Some(read_object(reader).await?),
         None => None,
     };
-    let paths = entries
-        .into_iter()
-        .map(|entry| (entry.name, entry.binary.id.to_string()))
-        .collect();
+    let entries = entries.into_iter().map(SolvEntry::from).collect();
     let bytes = tokio::task::spawn_blocking({
         let directory = state.root.join(directory.as_str());
-        move || update_solv(old, directory, paths)
+        move || update_solv(old, directory, entries)
     })
     .await??;
     write_object(volume, &solv_path, bytes).await?;
@@ -241,26 +265,32 @@ async fn write_object(volume: &Volume, path: &VolumePath, bytes: Bytes) -> Resul
     Ok(())
 }
 
-fn update_solv(
-    old: Option<Vec<u8>>,
-    path: PathBuf,
-    entries: Vec<(FileName, String)>,
-) -> Result<Bytes> {
+fn update_solv(old: Option<Vec<u8>>, path: PathBuf, entries: Vec<SolvEntry>) -> Result<Bytes> {
     let bins: Vec<_> = entries
         .iter()
-        .map(|(name, id)| BinRef {
-            path: Path::new(name.as_str()),
-            id,
+        .map(|entry| BinRef {
+            path: Path::new(entry.name.as_str()),
+            id: &entry.id,
         })
+        .collect();
+    let producers: HashMap<_, _> = entries
+        .iter()
+        .filter_map(|entry| Some((entry.id.as_str(), entry.arch_producer.as_ref()?.as_str())))
         .collect();
     let mut pool = Pool::new();
     if let Some(old) = old {
         match pool.repo_from_solv(REPOSITORY, &old) {
             Ok(repo) => match pool.update_from_bins(repo, &path, &bins) {
-                Ok(true) => return Ok(pool.solv_bytes(repo)?.into()),
-                // Republish under the volume's path lock even if the snapshot is reusable:
-                // a cancelled repair may still be finishing an earlier atomic replacement.
-                Ok(false) => return Ok(old.into()),
+                Ok(changed) => {
+                    let ownership_changed = set_producers(&mut pool, repo, &producers)?;
+                    // Republish even if unchanged: a cancelled repair may still be
+                    // finishing an earlier atomic replacement under the volume's path lock.
+                    return if changed || ownership_changed {
+                        Ok(pool.solv_bytes(repo)?.into())
+                    } else {
+                        Ok(old.into())
+                    };
+                }
                 Err(SolvError::Unsupported(reason)) => {
                     tracing::warn!(reason, "rebuilding unsupported :full cache");
                 }
@@ -273,7 +303,29 @@ fn update_solv(
     let repo = pool
         .repo_from_bins(REPOSITORY, &path, &bins)
         .context("generating :full solv")?;
+    set_producers(&mut pool, repo, &producers)?;
     Ok(pool.solv_bytes(repo)?.into())
+}
+
+fn set_producers(pool: &mut Pool, repo: RepoId, producers: &HashMap<&str, &str>) -> Result<bool> {
+    if producers.is_empty() {
+        return Ok(false);
+    }
+    let changed: Vec<_> = pool
+        .packages(repo)
+        .filter_map(|id| {
+            let package = pool
+                .pkg(id)
+                .expect("enumerated package belongs to the pool");
+            let producer = *producers.get(package.build_id()?)?;
+            (package.obs_producer() != Some(producer)).then_some((id, producer))
+        })
+        .collect();
+    if changed.is_empty() {
+        return Ok(false);
+    }
+    pool.set_repo_producers(repo, changed)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -304,7 +356,11 @@ mod tests {
         let current = update_solv(
             Some(old),
             empty.path().into(),
-            vec![("keep.rpm".parse().expect("valid full name"), "10".into())],
+            vec![SolvEntry {
+                name: "keep.rpm".parse().expect("valid full name"),
+                id: "10".into(),
+                arch_producer: None,
+            }],
         )
         .expect("reuse cached metadata instead of reopening the unchanged binary");
         let mut pool = Pool::new();

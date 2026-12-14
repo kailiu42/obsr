@@ -22,6 +22,20 @@ pub(crate) fn binary_suffix(name: &str) -> Option<(&str, &'static str)> {
     })
 }
 
+pub(crate) fn is_arch_package(suffix: &str) -> bool {
+    matches!(suffix, "pkg.tar.gz" | "pkg.tar.xz" | "pkg.tar.zst")
+}
+
+pub(crate) fn provider_suffix(name: &str) -> Option<&'static str> {
+    if [".src.rpm", ".nosrc.rpm", ".patch.rpm"]
+        .into_iter()
+        .any(|suffix| name.ends_with(suffix))
+    {
+        return None;
+    }
+    binary_suffix(name).map(|(_, suffix)| suffix)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FailureDetail {
     Summary,

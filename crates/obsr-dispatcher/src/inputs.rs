@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use obsr_buildrecipe::prjconf::{self, RepositoryFormat};
 use obsr_db::build::binaries::{BinaryKind, BinaryRepository, PgBinaries};
 use obsr_db::build::resolve_target;
 use obsr_db::source::packages::{PackageRepository, PgPackages};
@@ -17,16 +18,6 @@ use url::Url;
 
 use crate::capability::{self, Authorized};
 use crate::{Gateway, unavailable};
-
-// :full aliases use the header name and the package format's filename suffix.
-const FULL_SUFFIXES: [&str; 6] = [
-    "rpm",
-    "deb",
-    "pkg.tar.gz",
-    "pkg.tar.xz",
-    "pkg.tar.zst",
-    "apk",
-];
 
 pub(crate) async fn resolve(g: &Gateway, a: &Authorized) -> Result<ResolveInputsResponse, Status> {
     let info: BuildInfo = xml::from_str(&a.inputs.buildinfo).map_err(invalid_buildinfo)?;
@@ -93,25 +84,51 @@ struct Dependency<'info> {
     name: &'info str,
     arch: &'info Arch,
     origin: Option<Prp>,
+    producer: Option<&'info str>,
 }
 
 impl<'info> Dependency<'info> {
-    fn new(info: &'info BuildDependency, build_arch: &'info Arch) -> Result<Self, Status> {
+    fn new(
+        info: &'info BuildDependency,
+        job: &'info BuildInfo,
+        build_arch: &'info Arch,
+        format: RepositoryFormat,
+    ) -> Result<Self, Status> {
         let name = info
             .name
             .as_deref()
             .filter(|name| !name.is_empty())
             .ok_or_else(|| Status::internal("build dependency lacks a name"))?;
-        let origin = info
-            .project
-            .as_ref()
-            .zip(info.repository.as_ref())
-            .map(|(project, repo)| Prp::new(project.clone(), repo.clone()));
+        let origin = match (&info.project, &info.repository) {
+            (Some(project), Some(repo)) => Some(Prp::new(project.clone(), repo.clone())),
+            (None, None) => None,
+            _ => return Err(Status::internal("incomplete build dependency origin")),
+        };
+        let arch = info.repoarch.as_ref().unwrap_or(build_arch);
+        // Remote RPM bdeps carry the header source, not the OBS producer.
+        let remote_rpm = format == RepositoryFormat::Rpm
+            && (arch != build_arch
+                || origin.as_ref().is_some_and(|prp| {
+                    Some(prp.project()) != job.project.as_ref().or(job.legacy_project.as_ref())
+                        || Some(prp.repository()) != job.repository.as_ref()
+                }));
+        let producer = if remote_rpm {
+            None
+        } else {
+            info.package
+                .as_ref()
+                .map(|package| package.as_str())
+                .or_else(|| {
+                    // A catalogued upload has a filename but no source package.
+                    info.binary.as_ref().map(|_| Producer::VOLATILE)
+                })
+        };
         Ok(Self {
             info,
             name,
-            arch: info.repoarch.as_ref().unwrap_or(build_arch),
+            arch,
             origin,
+            producer,
         })
     }
 
@@ -122,20 +139,18 @@ impl<'info> Dependency<'info> {
     fn best<'index>(&self, candidates: &'index [Candidate]) -> Option<&'index Candidate> {
         // `min_by_key` preserves catalog order on ties. A mismatch must
         // report the selected :full entry, not masquerade as the pinned input.
-        candidates.iter().min_by_key(|candidate| {
-            (
-                !self.digest_matches(candidate),
-                !candidate.selected,
-                self.info
-                    .binary
-                    .as_ref()
-                    .is_some_and(|file| *file != candidate.filename),
-                self.info
-                    .package
-                    .as_ref()
-                    .is_some_and(|package| candidate.package.as_package() != Some(package)),
-            )
-        })
+        candidates
+            .iter()
+            .filter(|candidate| {
+                self.producer
+                    .is_none_or(|producer| producer == candidate.package.as_str())
+                    && self
+                        .info
+                        .binary
+                        .as_ref()
+                        .is_none_or(|file| *file == candidate.filename)
+            })
+            .min_by_key(|candidate| (!self.digest_matches(candidate), !candidate.selected))
     }
 
     fn digest_matches(&self, candidate: &Candidate) -> bool {
@@ -168,11 +183,22 @@ async fn resolve_binaries(
     info: &BuildInfo,
 ) -> Result<Vec<BinaryInput>, Status> {
     let arch = capability::build_arch(info)?;
+    // Pre-multiformat jobs did not always persist a config and were RPM-only.
+    let format = match &info.config {
+        None => RepositoryFormat::Rpm,
+        Some(text) => {
+            let config = prjconf::read_config(arch.as_str().as_bytes(), text.as_bytes());
+            if let Some(error) = config.parse_error {
+                return Err(invalid_buildinfo(error));
+            }
+            prjconf::effective_format(&config).map_err(invalid_buildinfo)?
+        }
+    };
     let deps = info
         .build_dependencies
         .iter()
         .filter(|dep| capability::is_binary_dependency(dep))
-        .map(|dep| Dependency::new(dep, arch))
+        .map(|dep| Dependency::new(dep, info, arch, format))
         .collect::<Result<Vec<_>, _>>()?;
     let path: Vec<_> = capability::path(info).collect();
 
@@ -193,7 +219,7 @@ async fn resolve_binaries(
             prp.repository().clone(),
             arch.clone(),
         );
-        if let Some(repo) = load_repository(g, shards, target, names).await? {
+        if let Some(repo) = load_repository(g, shards, target, names, format).await? {
             index.insert((prp, arch), repo);
         }
     }
@@ -226,6 +252,7 @@ async fn load_repository<'info>(
     shards: &[StorageShard],
     target: Prpa,
     names: BTreeSet<&'info str>,
+    format: RepositoryFormat,
 ) -> Result<Option<Repository<'info>>, Status> {
     let mut conn = g.0.db.pool().acquire().await.map_err(unavailable)?;
     let Some(build_target) = resolve_target(&mut conn, &target)
@@ -242,12 +269,13 @@ async fn load_repository<'info>(
         return Ok(None);
     };
 
-    let mut aliases = Vec::with_capacity(names.len() * FULL_SUFFIXES.len());
+    let suffixes = format.binary_suffixes();
+    let mut aliases = Vec::with_capacity(names.len() * suffixes.len());
     for name in &names {
         aliases.extend(
-            FULL_SUFFIXES
+            suffixes
                 .iter()
-                .filter_map(|suffix| FileName::try_from(format!("{name}.{suffix}")).ok()),
+                .filter_map(|suffix| FileName::try_from(format!("{name}{suffix}")).ok()),
         );
     }
     let selected = PgBinaries
@@ -269,6 +297,13 @@ async fn load_repository<'info>(
     {
         if let BinaryKind::Package(header) = binary.file.kind
             && let Some(&name) = names.get(header.name.as_str())
+            && !matches!(header.arch.as_str(), "src" | "nosrc")
+            && suffixes
+                .iter()
+                .any(|suffix| binary.file.filename.as_str().ends_with(suffix))
+            && ![".src.rpm", ".nosrc.rpm", ".patch.rpm"]
+                .iter()
+                .any(|suffix| binary.file.filename.as_str().ends_with(suffix))
         {
             by_name.entry(name).or_default().push(Candidate {
                 package: binary.package,

@@ -317,6 +317,97 @@ async fn multibuild_golden_cases() -> Result<()> {
 }
 
 #[tokio::test]
+async fn support_installs_do_not_mask_explicit_rebuild_inputs() -> Result<()> {
+    // Build.pm get_deps removes pure Support from tracked packages. With
+    // ignorerebuildforsupport it also stops traversal through that package.
+    let mut f = Fixture::start_inline(
+        r#"
+projects:
+  Inputs:
+    config: "Type: spec"
+  Default:
+    paths: [Inputs]
+    config: |
+      Type: spec
+      Support: helper
+    packages:
+      app:
+        files:
+          app.spec: |
+            Name: app
+            Version: 1
+            BuildRequires: compiler
+  Ignore:
+    paths: [Inputs]
+    config: |
+      Type: spec
+      Support: helper
+      ExpandFlags: ignorerebuildforsupport
+    packages:
+      app:
+        files:
+          app.spec: |
+            Name: app
+            Version: 1
+            BuildRequires: compiler
+      explicit:
+        files:
+          explicit.spec: |
+            Name: explicit
+            Version: 1
+            BuildRequires: helper
+"#,
+    )
+    .await?;
+    let inputs = |helper, runtime| {
+        let mut compiler = binary("compiler", "compiler", OLD_SOURCE);
+        compiler.requires.push("helper".into());
+        let mut tool = binary("helper", "helper", helper);
+        tool.requires.push("runtime".into());
+        [compiler, tool, binary("runtime", "runtime", runtime)]
+    };
+    f.update_solv("Inputs", inputs(OLD_SOURCE, OLD_SOURCE))
+        .await?;
+    for (project, packages) in [("Default", &[APP][..]), ("Ignore", &[APP, "explicit"][..])] {
+        assert_eq!(f.check(project).await?.created, packages.len());
+        for package in packages {
+            let lease = f.claim(project, package).await?;
+            let mut conn = f.pool().acquire().await?;
+            let job = PgBuildJobs
+                .dispatch_inputs(&mut conn, lease.job.id)
+                .await?
+                .context("queued inputs")?;
+            drop(conn);
+            let info: obsr_model::xml::BuildInfo = obsr_model::xml::from_str(&job.buildinfo)?;
+            let helper = info
+                .build_dependencies
+                .iter()
+                .find(|dep| dep.name.as_deref() == Some("helper"))
+                .context("Support must be installed")?;
+            assert_eq!(helper.notmeta == Some(true), *package == APP);
+            f.import(lease, BuildOutcome::Succeeded).await?;
+        }
+        assert_eq!(f.check(project).await?.created, 0);
+    }
+    f.update_solv("Inputs", inputs(CHANGED_HDR, OLD_SOURCE))
+        .await?;
+    assert_eq!(f.check("Default").await?.created, 0);
+    assert_eq!(f.check("Ignore").await?.created, 1);
+    f.import(
+        f.claim("Ignore", "explicit").await?,
+        BuildOutcome::Succeeded,
+    )
+    .await?;
+    f.update_solv("Inputs", inputs(CHANGED_HDR, CHANGED_HDR))
+        .await?;
+    assert_eq!(f.check("Default").await?.created, 1);
+    assert_eq!(f.check("Ignore").await?.created, 1);
+    f.claim("Ignore", "explicit").await?;
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn meta_change_propagates_according_to_repository_rebuild_policy() -> Result<()> {
     let mut f = Fixture::start("rebuild").await?;
     for project in ["Transitive", "Direct", "Local"] {

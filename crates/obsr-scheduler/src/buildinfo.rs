@@ -1,11 +1,11 @@
-//! Scheduler-to-worker build information and pinned RPM build inputs.
+//! Scheduler-to-worker build information and pinned binary inputs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str;
 
 use anyhow::Result;
 use bstr::BString;
-use obsr_buildrecipe::prjconf::BuildConfig;
+use obsr_buildrecipe::{prjconf::BuildConfig, recipe::RecipeType};
 use obsr_db::build::{Target, history::next_bcnt};
 use obsr_model::{
     types::{FileName, MultibuildName, Prpa, VRev},
@@ -17,26 +17,31 @@ use obsr_model::{
 use obsr_solv::{Pool, PreparedHashes};
 use sqlx::PgConnection;
 
-use crate::sources::{Prepared, PreparedPackage, PreparedRecipe};
+use crate::sources::{Prepared, PreparedPackage, PreparedRecipe, recipe_format};
 
 // Repository snapshots use `project/repository`; the uploaded intrepo has no OBS location.
 pub(super) const LOCAL_DEPS_REPO: &str = "";
 
-/// Render the RPM release using the selected project's template and build counter.
+/// Render the release using the last matching recipe template and build counter.
 ///
 /// # Errors
 ///
 /// Returns an error if the configured release template is not UTF-8.
-pub fn release(config: &BuildConfig, vrev: &str, bcnt: u64) -> Result<String, String> {
-    let template = config
-        .release_templates
-        .as_ref()
-        .and_then(|templates| {
-            templates
-                .iter()
-                .skip(1)
-                .rev()
-                .find_map(|value| value.as_slice().strip_prefix(b"spec:"))
+pub fn release(
+    config: &BuildConfig,
+    kind: RecipeType,
+    vrev: &str,
+    bcnt: u64,
+) -> Result<String, String> {
+    let template = recipe_format(kind)
+        .zip(config.release_templates.as_deref())
+        .and_then(|(format, templates)| {
+            templates.iter().skip(1).rev().find_map(|value| {
+                value
+                    .as_slice()
+                    .strip_prefix(format.recipe().as_bytes())?
+                    .strip_prefix(b":")
+            })
         })
         .or_else(|| config.release.as_ref().map(|value| value.as_slice()));
     match template {
@@ -162,6 +167,9 @@ impl<'a> JobInfo<'a> {
             .map(|v| str::from_utf8(v.as_slice()))
             .transpose()
             .map_err(|error| format!("invalid recipe version: {error}"))?
+            // A control file normally has no Version. Its check-in revision still
+            // identifies the counter stream (bs_srcserver:getprojpack).
+            .or_else(|| is_debian_control(recipe).then_some("unknown"))
             .or_else(|| {
                 package
                     .revision
@@ -180,7 +188,9 @@ impl<'a> JobInfo<'a> {
         recipe: &PreparedRecipe,
         view: BuildInfoView,
     ) -> Result<(), String> {
-        info.nouseforbuild = recipe.info.no_use_for_build.then_some(true);
+        if matches!(view, BuildInfoView::Scheduled) {
+            info.nouseforbuild = recipe.info.no_use_for_build.then_some(true);
+        }
         if view.has_job_fields() {
             info.constraintsmd5.clone_from(&package.constraintsmd5);
             info.project_constraints = text_list(&config.constraint)?;
@@ -196,11 +206,20 @@ impl<'a> JobInfo<'a> {
     }
 }
 
-fn version_revision(package: &PreparedPackage) -> &str {
+fn is_debian_control(recipe: &PreparedRecipe) -> bool {
+    let filename = recipe.file.as_str();
+    let logical_name = filename
+        .strip_prefix("_service:")
+        .and_then(|rest| rest.rsplit_once(':'))
+        .map_or(filename, |(_, name)| name);
+    recipe.kind == RecipeType::Dsc && logical_name == "debian.control"
+}
+
+pub(super) fn version_revision(package: &PreparedPackage) -> &str {
     package.vrev.as_ref().map_or("0", VRev::as_str)
 }
 
-/// Add the next read-only build counter for a GET whose recipe supplied a version.
+/// Add the next read-only build counter for a GET with a stored source version.
 pub(crate) async fn add_build_counter(
     conn: &mut PgConnection,
     target: &Target,
@@ -213,9 +232,15 @@ pub(crate) async fn add_build_counter(
     };
     let count = u64::try_from(next_bcnt(conn, target, name, versrel).await?)?;
     info.bcnt = Some(count);
+    let package = &prepared.packages[name];
+    let recipe = package
+        .recipe
+        .as_ref()
+        .expect("GET versrel is computed from a parsed recipe");
     match release(
         &prepared.config,
-        version_revision(&prepared.packages[name]),
+        recipe.kind,
+        version_revision(package),
         count,
     ) {
         Ok(value) => info.release = Some(value),
@@ -275,9 +300,10 @@ pub(super) struct InstallLists {
     pub preinstall: Vec<BString>,
     pub vminstall: Vec<BString>,
     pub runscripts: Vec<BString>,
+    pub system: Vec<BString>,
 }
 
-/// Catalog row IDs and RPM names keyed by the selected filenames in one repository.
+/// Catalog row IDs and binary names keyed by the selected filenames in one repository.
 pub(super) type IndexedBinaries = BTreeMap<FileName, (i64, String)>;
 
 #[derive(Clone, Copy)]
@@ -344,12 +370,14 @@ impl<'a> BinaryInputs<'a> {
         let vminstall = names(&installs.vminstall);
         let runscripts = names(&installs.runscripts);
         let tracked_names = names(tracked);
+        let system = (!installs.system.is_empty()).then(|| (names(build), names(&installs.system)));
         installs
             .preinstall
             .iter()
             .chain(&installs.vminstall)
             .chain(tracked)
             .chain(build)
+            .chain(&installs.system)
             .filter(|name| seen.insert(name.as_slice()))
             .map(|name| {
                 let key = str::from_utf8(name.as_slice())
@@ -359,6 +387,16 @@ impl<'a> BinaryInputs<'a> {
                 dep.vminstall = vminstall.contains(name.as_slice()).then_some(true);
                 dep.runscripts = runscripts.contains(name.as_slice()).then_some(true);
                 dep.notmeta = (!tracked_names.contains(name.as_slice())).then_some(true);
+                if let Some((build_names, system_names)) = &system {
+                    let in_system = system_names.contains(name.as_slice());
+                    let in_build = build_names.contains(name.as_slice());
+                    dep.installonly = (in_system && !in_build).then_some(true);
+                    dep.noinstall = (in_build
+                        && !in_system
+                        && dep.preinstall.is_none()
+                        && dep.vminstall.is_none())
+                    .then_some(true);
+                }
                 Ok(dep)
             })
             .collect()
@@ -386,7 +424,7 @@ impl<'a> BinaryInputs<'a> {
                         .try_into()
                         .map_err(|error| format!("architecture for {name}: {error}"))?,
                 );
-                dep.epoch = binary.epoch;
+                dep.epoch = binary.epoch.filter(|epoch| epoch != "0");
                 dep.version = Some(binary.version);
                 dep.release = binary.release;
                 if package.repo_name() == LOCAL_DEPS_REPO {
@@ -464,12 +502,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spec_release_override_retains_dotted_checkin_counter() {
+    fn release_uses_last_exact_recipe_override_and_retains_dotted_checkin_counter() {
         let config = read_config(
             b"x86_64",
-            b"Type: spec\nRelease: fallback dsc:deb spec:<CI_CNT>.obs.<B_CNT>",
+            b"Type: spec\nRelease: fallback dsc:old arch:<CI_CNT>-<B_CNT> dsc:<CI_CNT>+<B_CNT> \
+              spec:<CI_CNT>.obs.<B_CNT> dsc-extra:wrong",
         );
-        assert_eq!(release(&config, "7.3", 12).as_deref(), Ok("7.3.obs.12"));
+        for (recipe, expected) in [
+            (RecipeType::Spec, "7.3.obs.12"),
+            (RecipeType::Dsc, "7.3+12"),
+            (RecipeType::Arch, "7.3-12"),
+        ] {
+            assert_eq!(release(&config, recipe, "7.3", 12).as_deref(), Ok(expected));
+        }
+        let config = read_config(b"x86_64", b"Type: dsc\nRelease: global spec:rpm");
+        assert_eq!(
+            release(&config, RecipeType::Dsc, "7.3", 12).as_deref(),
+            Ok("global")
+        );
     }
 
     #[test]
@@ -478,6 +528,7 @@ mod tests {
         parsed.subpacks = vec!["current-z".into(), "current-a".into()];
         let recipe = PreparedRecipe {
             file: "pkg.spec".parse().expect("recipe filename"),
+            kind: RecipeType::Spec,
             info: Arc::new(parsed),
         };
         let mut info = BuildInfo::default();
@@ -657,6 +708,7 @@ mod tests {
             preinstall: vec!["bootstrap".into()],
             vminstall: vec!["bootstrap".into()],
             runscripts: vec!["bootstrap".into()],
+            system: Vec::new(),
         };
         let deps = binaries
             .dependencies(&installs, &["bootstrap".into()], &["bootstrap".into()])

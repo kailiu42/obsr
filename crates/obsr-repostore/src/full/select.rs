@@ -1,12 +1,12 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use anyhow::Result;
 use obsr_db::build::binaries::{BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage};
 use obsr_model::types::{FileName, NameError, Producer};
-use obsr_solv::{PackageOrder, Pool, orderpackids};
+use obsr_solv::{PackageOrder, orderpackids};
+use rpm_version::Evr;
 
-use crate::headers::binary_suffix;
+use crate::headers::{is_arch_package, provider_suffix};
 
 #[derive(Clone, Copy)]
 pub(super) struct Candidate<'a> {
@@ -33,20 +33,17 @@ impl<'a> Candidate<'a> {
         let BinaryKind::Package(header) = &file.kind else {
             return None;
         };
+        let suffix = provider_suffix(file.filename.as_str())?;
+        // The native Arch reader has no header source. For job results the catalog
+        // supplies the producer independently, including any multibuild flavor.
         if header.name.is_empty()
+            || (suffix == "rpm" && matches!(header.arch.as_str(), "src" | "nosrc"))
             || (matches!(file.origin, BinaryOrigin::Job { .. })
+                && !is_arch_package(suffix)
                 && header.deps.source.as_deref().is_none_or(str::is_empty))
         {
             return None;
         }
-        let filename = file.filename.as_str();
-        if [".src.rpm", ".nosrc.rpm", ".patch.rpm"]
-            .into_iter()
-            .any(|suffix| filename.ends_with(suffix))
-        {
-            return None;
-        }
-        let (_, suffix) = binary_suffix(filename)?;
         Some((header, suffix))
     }
 }
@@ -58,7 +55,7 @@ pub(super) fn full_name(name: &str, suffix: &str) -> Result<FileName, NameError>
 pub(super) fn select(
     mode: PackageOrder,
     candidates: Vec<Candidate<'_>>,
-) -> Result<BTreeMap<&str, Candidate<'_>>> {
+) -> BTreeMap<&str, Candidate<'_>> {
     let mut packages = BTreeMap::<_, Vec<_>>::new();
     for candidate in candidates {
         packages
@@ -67,7 +64,6 @@ pub(super) fn select(
             .push(candidate);
     }
     let order = orderpackids(mode, packages.keys().copied());
-    let mut comparator = None;
     let mut winners = BTreeMap::<&str, Candidate<'_>>::new();
     for package in order {
         if let Some(candidates) = packages.remove(package) {
@@ -78,7 +74,7 @@ pub(super) fn select(
                         entry.insert(candidate);
                     }
                     Entry::Occupied(mut entry) if candidate.producer == entry.get().producer => {
-                        if prefers(candidate, *entry.get(), &mut comparator)? {
+                        if prefers(candidate, *entry.get()) {
                             entry.insert(candidate);
                         }
                     }
@@ -87,42 +83,41 @@ pub(super) fn select(
             }
         }
     }
-    Ok(winners)
+    winners
 }
 
-fn prefers(
-    candidate: Candidate<'_>,
-    previous: Candidate<'_>,
-    comparator: &mut Option<Pool>,
-) -> Result<bool> {
+fn prefers(candidate: Candidate<'_>, previous: Candidate<'_>) -> bool {
     let left = candidate.header;
     let right = previous.header;
-    let order = left.epoch.cmp(&right.epoch);
-    let order = if order == Ordering::Equal
-        && (left.version != right.version || left.release != right.release)
-    {
-        // OBS uses RPM's volatile comparison even when the output formats differ.
-        let pool = comparator.get_or_insert_with(Pool::new);
-        pool.evrcmp(
-            &format!("{}-{}", left.version, left.release),
-            &format!("{}-{}", right.version, right.release),
-        )?
-    } else {
-        order
-    };
+    // OBS's volatile_cmp compares each field separately with the RPM comparator,
+    // even when a Debian upstream version contains a hyphen.
+    let cmp = |left: &str, right: &str| obs_evr(left).cmp(&obs_evr(right));
     let arch = |arch: &str| matches!(arch, "noarch" | "all" | "any");
-    let order = order
+    left.epoch
+        .cmp(&right.epoch)
+        .then_with(|| cmp(&left.version, &right.version))
+        .then_with(|| cmp(&left.release, &right.release))
         .then_with(|| arch(left.arch.as_str()).cmp(&arch(right.arch.as_str())))
         .then_with(|| left.arch.as_str().cmp(right.arch.as_str()))
         // Equal packages retain the first filename in OBS's bytewise order.
-        .then_with(|| previous.file.filename.cmp(&candidate.file.filename));
-    Ok(order == Ordering::Greater)
+        .then_with(|| previous.file.filename.cmp(&candidate.file.filename))
+        == Ordering::Greater
+}
+
+fn obs_evr(value: &str) -> Evr<'_> {
+    let (epoch, rest) = value
+        .split_once(':')
+        .filter(|(epoch, _)| !epoch.is_empty() && epoch.bytes().all(|byte| byte.is_ascii_digit()))
+        .unwrap_or(("0", value));
+    let (version, release) = rest.rsplit_once('-').unwrap_or((rest, ""));
+    Evr::new(epoch, version, release)
 }
 
 #[cfg(test)]
 mod tests {
     use obsr_db::build::binaries::BinaryDeps;
     use obsr_model::types::{Attempt, JobId};
+    use proptest::{collection, prop_assert_eq, proptest};
     use time::OffsetDateTime;
 
     use super::*;
@@ -165,12 +160,10 @@ mod tests {
         let a = Candidate::new(&rpm, &a, 1).expect("eligible RPM");
         let b = Candidate::new(&deb, &b, 2).expect("eligible DEB");
         for candidates in [[a, b], [b, a]] {
-            let standard = select(PackageOrder::Standard, candidates.into())
-                .expect("standard repository selection");
+            let standard = select(PackageOrder::Standard, candidates.into());
             assert_eq!(standard["tool"].id, 1);
             assert_eq!(standard["tool"].suffix, "rpm");
-            let maintenance = select(PackageOrder::MaintenanceRelease, candidates.into())
-                .expect("maintenance repository selection");
+            let maintenance = select(PackageOrder::MaintenanceRelease, candidates.into());
             assert_eq!(maintenance["tool"].id, 2);
             assert_eq!(maintenance["tool"].suffix, "deb");
         }
@@ -185,9 +178,9 @@ mod tests {
         let built = Candidate::new(&built, &producer, 1).expect("eligible build result");
         let uploaded = Candidate::new(&uploaded, &Producer::Volatile, 2).expect("eligible upload");
         for mode in [PackageOrder::Standard, PackageOrder::MaintenanceRelease] {
-            let mixed = select(mode, vec![uploaded, built]).expect("mixed selection");
+            let mixed = select(mode, vec![uploaded, built]);
             assert_eq!(mixed["tool"].id, 1);
-            let uploads = select(mode, vec![uploaded]).expect("upload-only selection");
+            let uploads = select(mode, vec![uploaded]);
             assert_eq!(uploads["tool"].id, 2);
         }
     }
@@ -219,8 +212,46 @@ mod tests {
         let mut reversed = candidates.clone();
         reversed.reverse();
         for candidates in [candidates, reversed] {
-            let winners = select(PackageOrder::Standard, candidates).expect("RPM selection");
+            let winners = select(PackageOrder::Standard, candidates);
             assert_eq!(winners["tool"].id, 7);
+        }
+    }
+
+    #[test]
+    fn volatile_comparison_treats_debian_version_and_release_as_separate_fields() {
+        let producer = Producer::Volatile;
+        let mut left = binary("a.deb", 1, "1.0-9", "8", "amd64");
+        let mut right = binary("b.deb", 1, "1.0.2", "1", "amd64");
+        left.origin = BinaryOrigin::Upload;
+        right.origin = BinaryOrigin::Upload;
+        let candidates = [(&left, 1), (&right, 2)]
+            .map(|(file, id)| Candidate::new(file, &producer, id).expect("eligible DEB"));
+        assert_eq!(
+            select(PackageOrder::Standard, candidates.into())["tool"].id,
+            2
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn equivalent_version_spellings_leave_filenames_as_the_tie_breaker(
+            padding in collection::vec(0usize..6, 2..12),
+        ) {
+            let producer = "pkg:feature".parse().expect("valid producer");
+            let files: Vec<_> = padding.iter().enumerate().map(|(index, zeros)| {
+                binary(
+                    &format!("tool-{index:02}.deb"),
+                    1,
+                    &format!("{}1.{}2", "0".repeat(*zeros), "0".repeat(*zeros)),
+                    "3",
+                    "all",
+                )
+            }).collect();
+            let candidates: Vec<_> = files.iter().enumerate().rev().map(|(index, file)| {
+                let id = i64::try_from(index).expect("bounded test candidate index") + 1;
+                Candidate::new(file, &producer, id).expect("eligible DEB")
+            }).collect();
+            prop_assert_eq!(select(PackageOrder::Standard, candidates)["tool"].id, 1);
         }
     }
 
@@ -240,6 +271,8 @@ mod tests {
             "tool.nosrc.rpm",
             "tool.patch.rpm",
             "tool.pkg.tar",
+            "tool.pkg.tar.zst.sig",
+            "tool.ddeb",
         ] {
             let file = binary(name, 0, "1", "1", "any");
             assert!(Candidate::new(&file, &producer, 2).is_none(), "{name}");
@@ -252,5 +285,8 @@ mod tests {
         assert!(Candidate::new(&missing_source, &producer, 3).is_none());
         missing_source.origin = BinaryOrigin::Upload;
         assert!(Candidate::new(&missing_source, &Producer::Volatile, 3).is_some());
+
+        let renamed_source_rpm = binary("tool.rpm", 0, "1", "1", "src");
+        assert!(Candidate::new(&renamed_source_rpm, &producer, 4).is_none());
     }
 }

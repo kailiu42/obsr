@@ -1,6 +1,7 @@
-//! Expand RPM dependencies against the ordered repository search path.
+//! Expand build dependencies against the ordered repository search path.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     str,
 };
@@ -12,11 +13,13 @@ use obsr_buildrecipe::{
         BuildEnv, DepExpander, ExpandError, ExpandRequest, ExpandResult, Expansion, MemRepo,
         RepoPackage,
     },
-    prjconf::BuildConfig,
+    prjconf::{BuildConfig, RepositoryFormat, effective_format},
+    recipe::RecipeType,
 };
+use obsr_db::build::binaries::BinaryKind;
 use obsr_db::build::scheduling::SchedulingTarget;
 use obsr_model::{
-    types::{FlagKind, FlagState, LinkedBuildMode, MultibuildName, Producer, Prpa},
+    types::{FileName, FlagKind, FlagState, LinkedBuildMode, MultibuildName, Producer, Prpa},
     xml::BuildInfo,
 };
 use obsr_solv::{
@@ -31,20 +34,22 @@ use crate::{
     },
     conflict::{CheckConflict, ConflictCause},
     core::{LinkOrigin, flags},
-    sources::{Prepared, PreparedPackage, PreparedRecipe},
+    solv::pool_for,
+    sources::{Prepared, PreparedPackage, PreparedRecipe, recipe_format},
 };
 
 /// Dependency order and per-package build inputs for a single scheduler target.
 #[derive(Debug)]
 pub struct Expanded {
     indexed_binaries: BTreeMap<Prpa, IndexedBinaries>,
+    pub(crate) format: RepositoryFormat,
     /// Package names with known dependencies before their consumers.
     pub order: Vec<MultibuildName>,
     /// Individual loops cut to compute dependency-first order.
     pub cycles: Vec<Vec<MultibuildName>>,
     /// Strongly connected components used for multi-pass cycle scheduling.
     pub sccs: Vec<Vec<MultibuildName>>,
-    /// RPM source names when different from the OBS package name.
+    /// Header source names used for ordering when different from the OBS package name.
     pub source_names: BTreeMap<MultibuildName, MultibuildName>,
     /// Build inputs or rebuild-dependency expansion errors, keyed by OBS package name.
     ///
@@ -67,7 +72,7 @@ impl Expanded {
     ) -> Result<BTreeSet<String>> {
         use obsr_db::build::binaries::{BinaryRepository, PgBinaries};
         let mut replaced = BTreeSet::new();
-        let mut producers = HashMap::new();
+        let mut origins = HashMap::new();
         for (prpa, binaries) in &self.indexed_binaries {
             let repo = path
                 .iter()
@@ -85,39 +90,62 @@ impl Expanded {
             }
             for entry in full {
                 let (id, binary) = &binaries[&entry.name];
-                let producer = entry.binary.package;
-                if entry.binary.id != *id {
+                let stored = entry.binary;
+                let matched = stored.id == *id;
+                if !matched {
                     // Only a local in-flight build can explain a changed selection.
                     // Repository uploads have no in-flight job.
-                    if !local || !producer.as_package().is_some_and(&in_flight) {
+                    if !local || !stored.package.as_package().is_some_and(&in_flight) {
                         return Err(CheckConflict::new(ConflictCause::Producers).into());
                     }
                     replaced.insert(binary.clone());
                 }
-                match producer {
-                    Producer::Package(package) if local => {
-                        producers.insert(binary.as_str(), Some(package));
-                    }
-                    Producer::Volatile => {
-                        producers.insert(binary.as_str(), None);
-                    }
-                    // Preserve the RPM source name used for remote build readiness.
-                    Producer::Package(_) => {}
+                if matched
+                    && (!matches!(&stored.file.kind, BinaryKind::Package(p) if &p.name == binary)
+                        || !self
+                            .format
+                            .binary_suffixes()
+                            .iter()
+                            .any(|&suffix| stored.file.filename.as_str().ends_with(suffix)))
+                {
+                    return Err(CheckConflict::new(ConflictCause::Producers).into());
                 }
+                origins.insert(
+                    binary.as_str(),
+                    BinaryOrigin {
+                        file: matched.then_some(stored.file.filename),
+                        producer: stored.package,
+                        remote_rpm: !local && self.format == RepositoryFormat::Rpm,
+                    },
+                );
             }
         }
-        if producers.is_empty() {
+        if origins.is_empty() {
             return Ok(replaced);
         }
         for info in self.packages.values_mut().filter_map(|r| r.as_mut().ok()) {
             for dep in &mut info.build_dependencies {
-                if let Some(producer) = dep.name.as_deref().and_then(|name| producers.get(name)) {
-                    dep.package.clone_from(producer);
+                if let Some(origin) = dep.name.as_deref().and_then(|name| origins.get(name)) {
+                    dep.binary.clone_from(&origin.file);
+                    match &origin.producer {
+                        Producer::Package(owner) if !origin.remote_rpm => {
+                            dep.package = Some(owner.clone());
+                        }
+                        Producer::Volatile => dep.package = None,
+                        // Remote RPM readiness still uses the physical header's source.
+                        Producer::Package(_) => {}
+                    }
                 }
             }
         }
         Ok(replaced)
     }
+}
+
+struct BinaryOrigin {
+    file: Option<FileName>,
+    producer: Producer,
+    remote_rpm: bool,
 }
 
 #[derive(Debug)]
@@ -192,7 +220,7 @@ fn config_for_solv(config: &BuildConfig) -> Result<ExpanderConfig, String> {
     })
 }
 
-/// Read RPM scheduler blacklist and whitelist entries, in that order.
+/// Read scheduler blacklist and whitelist entries, in that order.
 ///
 /// An empty whitelist imposes no restriction.
 #[must_use]
@@ -230,13 +258,13 @@ struct CheckedInstalls {
 fn load_repositories(input: &Prepared, pool: &mut Pool) -> Result<PreparedHashes> {
     for repo in &input.solv {
         let name = repo.target.prp().to_string();
-        pool.repo_from_solv(&name, &repo.bytes)
+        pool.repo_from_full_solv(&name, &repo.bytes)
             .with_context(|| format!("repository '{name}' is unavailable"))?;
     }
     let name = input.target.prp().to_string();
     pool.create_whatprovides(RepoOrder::Ordered)
         .with_context(|| format!("repository '{name}' is unavailable"))?;
-    Ok(pool.prepare_hashes(&name, &Default::default()))
+    Ok(pool.prepare_full_hashes(&name, &Default::default()))
 }
 
 fn expand_package(
@@ -258,17 +286,23 @@ fn expand_package(
         .map_err(|error| details(&error))?
         .packages;
     let installs = installs.get_or_insert_with(|| {
+        let (system, error) = match env.get_sysbuild(None, &[]) {
+            Ok(system) => (system.unwrap_or_default(), None),
+            Err(error) => (Vec::new(), Some(details(&error))),
+        };
         let lists = InstallLists {
             preinstall: env.get_preinstalls().into_owned(),
             vminstall: env.get_vminstalls().into_owned(),
             runscripts: env.get_runscripts().to_vec(),
+            system,
         };
-        let missing = missing_installs(hashes, &lists);
+        let missing = error.or_else(|| missing_installs(hashes, &lists));
         CheckedInstalls { lists, missing }
     });
     let build = if let Some(missing) = &installs.missing {
         Err(missing.clone())
     } else {
+        request.flags.ignore_config_ignores |= !installs.lists.system.is_empty();
         request
             .direct
             .extend(add.iter().map(|dep| BString::from(dep.as_str())));
@@ -299,7 +333,9 @@ fn expand_package(
 /// Returns a target-wide error for invalid repository snapshots or expander
 /// configuration. Dependency and installation errors remain package-local.
 pub fn expand(input: &Prepared) -> Result<Expanded> {
-    let mut pool = Pool::new();
+    let format =
+        effective_format(&input.config).map_err(|error| anyhow!("project config: {error}"))?;
+    let mut pool = pool_for(format);
     let hashes = load_repositories(input, &mut pool)?;
     let (excluded, only) = build_filters(&input.config);
     let target = &input.target;
@@ -333,7 +369,7 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
             let Some(recipe) = &package.recipe else {
                 continue;
             };
-            // A spec's RPM source name need not be its OBS package name. A
+            // A physical source name need not be its OBS package name. A
             // repeated source name cannot identify a unique package by itself.
             producers
                 .entry(source_name(name, recipe))
@@ -378,7 +414,7 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
         }
     }
 
-    let order = sort(input, &hashes, &pending, &producers);
+    let order = sort(input, &pool, format, &hashes, &pending, &producers);
     let job = JobInfo::new(input);
     let mut binaries = BinaryInputs::new(
         &pool,
@@ -431,6 +467,7 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
         .collect();
 
     Ok(Expanded {
+        format,
         indexed_binaries: binaries
             .indexed_binaries
             .into_iter()
@@ -496,7 +533,7 @@ pub(crate) fn expand_buildinfo(
         };
         let debuginfo = package_debuginfo(input, package, project_debuginfo(input));
         info.debuginfo = debuginfo.then_some(true);
-        if package.recipe_excluded(input.target.arch(), &input.config) {
+        if !options.upload && package.recipe_excluded(input.target.arch(), &input.config) {
             info.error = Some("excluded".into());
         } else if let Err(error) = version {
             info.error = Some(error);
@@ -542,7 +579,9 @@ fn solve_buildinfo(
     recipe: &PreparedRecipe,
     info: &mut BuildInfo,
 ) -> Result<Vec<String>, BuildInfoIssue> {
-    let mut pool = Pool::new();
+    let broken_config = |error| BuildInfoIssue::Broken(format!("project config: {error}"));
+    let format = effective_format(&input.config).map_err(broken_config)?;
+    let mut pool = pool_for(format);
     if let Some(repo) = options.local_deps {
         let invalid =
             |error| BuildInfoIssue::Unresolvable(format!("invalid local dependencies: {error}"));
@@ -558,22 +597,33 @@ fn solve_buildinfo(
     }
     let hashes = load_repositories(input, &mut pool).map_err(BuildInfoIssue::Unavailable)?;
     let previous_subpacks = subpackages(options.name, recipe, &hashes);
-    let mut config = config_for_solv(&input.config)
-        .map_err(|error| BuildInfoIssue::Broken(format!("project config: {error}")))?;
+    let mut config = config_for_solv(&input.config).map_err(broken_config)?;
     if options.debug {
         config.expand_debug = 4; // Capture without printing user-controlled trace text.
     }
     let engine = Expander::new(&mut pool, &config);
     let mut installs = None;
+    // Newc selects the actual recipe independently of the repository Binarytype.
+    let recipe_type = recipe_format(recipe.kind)
+        .expect("only supported formats prepare a recipe")
+        .recipe()
+        .as_bytes();
+    let build_config = if recipe_type == input.config.recipe_type.as_slice() {
+        Cow::Borrowed(&input.config)
+    } else {
+        let mut config = input.config.clone();
+        config.recipe_type = recipe_type.into();
+        Cow::Owned(config)
+    };
     let pending = {
         let adapter = SolvExpander {
             pool: &mut pool,
             engine: &engine,
         };
-        let mut env = BuildEnv::new(&input.config, adapter);
+        let mut env = BuildEnv::new(&build_config, adapter);
         expand_package(
             &mut env,
-            &input.config,
+            &build_config,
             &hashes,
             &mut installs,
             recipe,
@@ -679,6 +729,11 @@ fn link_eligible(origin: LinkOrigin, mode: Option<LinkedBuildMode>) -> bool {
 }
 
 fn source_name<'a>(name: &'a MultibuildName, recipe: &'a PreparedRecipe) -> &'a str {
+    if recipe.kind == RecipeType::Arch {
+        // Arch headers have no source identity. Repostore records the actual
+        // producer (including the flavor) independently of the recipe's pkgname.
+        return name.as_str();
+    }
     recipe
         .info
         .name
@@ -733,6 +788,8 @@ struct Sorted<'a> {
 
 fn sort<'a>(
     input: &'a Prepared,
+    pool: &Pool,
+    format: RepositoryFormat,
     hashes: &PreparedHashes,
     pending: &BTreeMap<&MultibuildName, Result<Pending, String>>,
     producers: &HashMap<&str, Option<&'a MultibuildName>>,
@@ -741,6 +798,13 @@ fn sort<'a>(
     let dep2src: HashMap<_, _> = hashes
         .dep2src
         .iter()
+        .filter(|(bin, _)| {
+            format != RepositoryFormat::Arch
+                || (hashes.depislocal.contains(*bin)
+                    && pool
+                        .pkg(hashes.dep2pkg[*bin])
+                        .is_some_and(|pkg| pkg.obs_producer().is_some()))
+        })
         .map(|(bin, source)| (bin.as_str(), source.as_str()))
         .collect();
     let mut pkg2src = HashMap::new();
@@ -766,6 +830,11 @@ fn sort<'a>(
         let deps: Vec<_> = deps
             .iter()
             .filter_map(|dep| str::from_utf8(dep.as_slice()).ok())
+            .filter(|dep| {
+                format != RepositoryFormat::Arch
+                    || dep2src.contains_key(dep)
+                    || !hashes.dep2pkg.contains_key(*dep)
+            })
             .collect();
         for &dep in &deps {
             let source = dep2src.get(dep).copied().unwrap_or(dep);
@@ -928,6 +997,7 @@ mod tests {
         info.prereqs.push("helper".into());
         let recipe = PreparedRecipe {
             file: "pkg.spec".parse().expect("recipe filename"),
+            kind: RecipeType::Spec,
             info: Arc::new(info),
         };
         let pending = expand_package(
@@ -945,5 +1015,58 @@ mod tests {
         assert!(build.contains(&BString::from("addon")));
         assert!(build.contains(&BString::from("helper")));
         assert!(!build.contains(&BString::from("alternate")));
+    }
+
+    #[test]
+    fn support_is_installed_but_only_explicit_support_is_tracked() {
+        // Build.pm:get_deps appends the Support ignore after direct dependency
+        // substitution. A direct dependency survives that transitive ignore.
+        let config = read_config(
+            b"x86_64",
+            b"Type: dsc\nSupport: fixture-support\nExpandFlags: ignorerebuildforsupport",
+        );
+        let mut pool = pool_for(effective_format(&config).expect("Debian format"));
+        let binary = |name: &str, requires: &[&str]| BinaryInfo {
+            name: name.into(),
+            arch: "all".into(),
+            version: "1".into(),
+            requires: requires.iter().map(ToString::to_string).collect(),
+            ..BinaryInfo::default()
+        };
+        pool.repo_from_data(
+            "Main/default",
+            &[
+                binary("consumer", &["fixture-support"]),
+                binary("fixture-support", &["support-leaf"]),
+                binary("support-leaf", &[]),
+            ],
+        )
+        .expect("repository");
+        pool.create_whatprovides(RepoOrder::Ordered).expect("index");
+        let engine = Expander::new(&mut pool, &config_for_solv(&config).expect("config"));
+        let adapter = SolvExpander {
+            pool: &mut pool,
+            engine: &engine,
+        };
+        let mut env = BuildEnv::new(&config, adapter);
+
+        let build = ExpandRequest::from_args(["consumer"]);
+        assert_eq!(
+            env.get_deps(&[], &build).expect("pure support").packages,
+            [BString::from("consumer")]
+        );
+        assert_eq!(
+            env.get_build(&[], &build)
+                .expect("install support")
+                .packages,
+            ["consumer", "fixture-support", "support-leaf"].map(BString::from)
+        );
+        let build = ExpandRequest::from_args(["consumer", "fixture-support"]);
+        assert_eq!(
+            env.get_deps(&[], &build)
+                .expect("explicit support")
+                .packages,
+            ["consumer", "fixture-support", "support-leaf"].map(BString::from)
+        );
     }
 }

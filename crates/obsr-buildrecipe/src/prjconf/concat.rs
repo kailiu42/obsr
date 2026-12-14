@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
 use super::combine::{after_last_macro_close, from_scratch_prefix, last_open_macro_block};
+use super::format::normalize_recipe_aliases;
 use super::{combine_configs, truthy};
 
 /// Target repository and instance settings for rendering `_buildconfig`.
@@ -32,6 +33,7 @@ pub struct ConfigLayer<'config> {
 /// Renders `_buildconfig` as OBS srcserver's `concatconfigs` does.
 ///
 /// Pass the search path nearest-first, including repositories with empty configs.
+/// The OBSR Debian recipe alias is normalized in the rendered text.
 #[must_use]
 pub fn concat_configs(ctx: &BuildConfigContext<'_>, path: &[ConfigLayer<'_>]) -> String {
     let project = ctx.project;
@@ -113,7 +115,7 @@ pub fn concat_configs(ctx: &BuildConfigContext<'_>, path: &[ConfigLayer<'_>]) ->
     if !macros.is_empty() {
         write!(config, "\nMacros:\n{macros}").expect("formatting into a String is infallible");
     }
-    config
+    normalize_recipe_aliases(config)
 }
 
 fn append_project_macros(macros: &mut String, ctx: &BuildConfigContext<'_>) {
@@ -152,7 +154,7 @@ fn split_terminated_macro_open(contents: &str) -> Option<(&str, &str)> {
 /// Combines scheduler configs in precedence order, from furthest to nearest.
 ///
 /// Each layer is a `(project, repository, config)` tuple. Returns `None` only
-/// when the iterator yields no layers.
+/// when the iterator yields no layers. Normalizes the OBSR Debian recipe alias.
 #[must_use]
 pub fn merged_config<'a>(
     target: &str,
@@ -185,7 +187,7 @@ pub fn merged_config<'a>(
     let mut text =
         format!("%define _project {target}\n%define _obs_feature_exclude_cpu_constraints 1\n");
     write!(text, "{combined}").expect("formatting into a String is infallible");
-    Some(text)
+    Some(normalize_recipe_aliases(text))
 }
 
 /// Separates a scheduler config's leading `FromScratch:` line and its preamble.

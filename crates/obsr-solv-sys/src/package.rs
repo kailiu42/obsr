@@ -135,6 +135,12 @@ impl<'pool> Package<'pool> {
         str::from_utf8(self.build_id_bytes()?).ok()
     }
 
+    /// OBS build producer from the trusted catalog, distinct from the package header's source.
+    #[must_use]
+    pub fn obs_producer(&self) -> Option<&'pool str> {
+        str::from_utf8(self.metadata(self.pool.keys.obs_producer)?).ok()
+    }
+
     /// The Debian multiarch value as raw bytes.
     #[must_use]
     pub fn multiarch_bytes(&self) -> Option<&'pool [u8]> {

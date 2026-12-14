@@ -3,12 +3,15 @@
 use crate::{
     conflict::{CheckConflict, ConflictCause},
     core::{
-        CheckResult, Decision, Dependency, PackageInput, PrpaInput, Recipe, check::checkpkgs,
-        repo_state::should_publish,
+        CheckResult, Decision, Dependency, PackageInput, PrpaInput, Recipe,
+        check::checkpkgs,
+        flags,
+        repo_state::{Publication, PublicationChanges, publication},
     },
     expand::{Expanded, expand},
     jobs::Writer,
     meta::{Compared, MetaBatch, MetaRequest, Metadata, QuickChecks},
+    policy::{self, PackageSigning, ResolvedKey},
     sources::{Prepared, SetupError, Sources},
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -27,7 +30,6 @@ use obsr_db::{
     config::{ConfigurationRepository, PgConfiguration},
     events::{self, NewEvent},
     publish::{PgPublishedRepos, PublishedRepoRepository},
-    sign::{PgSigningKeys, SigningKeyRepository},
     source::{
         meta::RepositoryPathKind,
         projects::{PgProjects, ProjectRepository},
@@ -36,8 +38,8 @@ use obsr_db::{
 use obsr_model::{
     events::{EventPayload, RepoFinishedV2},
     types::{
-        BlockMode, LinkedBuildMode, MultibuildName, PackageCode, PackageName, ProjectName, Prp,
-        Prpa, RebuildMode, RepoStateCode,
+        BlockMode, FlagKind, FlagState, LinkedBuildMode, MultibuildName, PackageCode, PackageName,
+        ProjectName, Prp, Prpa, RebuildMode, RepoStateCode,
     },
     xml::{BuildInfo, buildinfo::BuildDependency},
 };
@@ -145,9 +147,9 @@ async fn job_config(
     target: &SchedulingTarget,
     path: &[SchedulingTarget],
     prepared: &Prepared,
-) -> Result<(bool, String)> {
-    let key = PgSigningKeys.resolve(conn, &target.project).await?;
-    let vendor = vendor_project(conn, target, key.as_ref().and_then(|k| k.project_id)).await?;
+    key: Option<&ResolvedKey>,
+) -> Result<String> {
+    let vendor = vendor_project(conn, target, key.and_then(|key| key.owner)).await?;
     let instance = PgConfiguration.get(conn).await?;
     let context = BuildConfigContext {
         project: target.project.as_str(),
@@ -166,7 +168,7 @@ async fn job_config(
                 .unwrap_or_default(),
         })
         .collect();
-    Ok((key.is_some(), concat_configs(&context, &layers)))
+    Ok(concat_configs(&context, &layers))
 }
 
 fn build_info<'a>(expanded: &'a Expanded, name: &MultibuildName) -> Option<&'a BuildInfo> {
@@ -181,6 +183,10 @@ fn invalid_input(
 ) -> Option<ConflictCause> {
     if dep.project.as_ref() != Some(local.project())
         || dep.repository.as_ref() != Some(local.repository())
+        || dep
+            .repoarch
+            .as_ref()
+            .is_some_and(|arch| arch != local.arch())
     {
         return None;
     }
@@ -229,7 +235,12 @@ fn dependencies<'a>(
                     let source = d.package.as_ref()?;
                     let project = d.project.as_ref()?;
                     let repository = d.repository.as_ref()?;
-                    let is_local = project == &local.project && repository == &local.repository;
+                    let same_arch = d
+                        .repoarch
+                        .as_ref()
+                        .is_none_or(|arch| arch == &local.target.arch);
+                    let is_local =
+                        same_arch && project == &local.project && repository == &local.repository;
                     let source = if is_local {
                         expanded.source_names.get(source).unwrap_or(source)
                     } else {
@@ -239,11 +250,12 @@ fn dependencies<'a>(
                         binary: d.name.as_deref()?,
                         source,
                         local: is_local,
-                        remote_notready: notready.contains(&(
-                            project.as_str(),
-                            repository.as_str(),
-                            source.as_str(),
-                        )),
+                        remote_notready: same_arch
+                            && notready.contains(&(
+                                project.as_str(),
+                                repository.as_str(),
+                                source.as_str(),
+                            )),
                     })
                 })
                 .collect();
@@ -386,6 +398,7 @@ impl Evaluation<'_> {
                         previous: &previous,
                         summaries: &summaries,
                         now,
+                        format: self.expanded.format,
                     },
                 )
                 .await?;
@@ -482,6 +495,7 @@ impl Checker {
         let previous = old
             .and_then(|s| s.lastcheck.as_ref())
             .unwrap_or(&Value::Null);
+        let previous_policy = policy::checkpoint(previous)?;
         let path = match search_path(id, targets) {
             Ok(path) => path,
             Err(e) => return self.broken(epoch, target, old, e.to_string()).await,
@@ -490,9 +504,11 @@ impl Checker {
         // the job and emits BuildFinished. A later import therefore leaves its
         // producer in this check's blocking set. Only the fenced leader creates
         // jobs; it processes import and external wipe events between checks.
-        let jobs = {
+        let (jobs, key) = {
             let mut conn = self.pool.acquire().await?;
-            list_target_jobs(&mut conn, &target.target).await?
+            let jobs = list_target_jobs(&mut conn, &target.target).await?;
+            let key = ResolvedKey::read(&mut conn, &target.project).await?;
+            (jobs, key)
         };
         let prepared = match self.sources.prepare(&self.pool, target, &path).await {
             Ok(v) => v,
@@ -529,7 +545,7 @@ impl Checker {
             jobs: by_package,
             deps: dependencies(&expanded, &path, states),
         };
-        let (result, compared) = evaluation.decide(self, now).await?;
+        let (mut result, compared) = evaluation.decide(self, now).await?;
         // Packstatus is ordered, so the wipe list is also binary-searchable.
         let mut obsolete = Vec::new();
         if let Some(old) = old {
@@ -588,7 +604,23 @@ impl Checker {
             .values()
             .any(|d| matches!(d, Decision::Build(_)))
         {
-            job_config(&mut tx, target, &path, &prepared).await?
+            if policy::live_inputs(&mut tx, &path, &prepared)
+                .await?
+                .is_none()
+            {
+                return Err(CheckConflict::new(ConflictCause::Policy).into());
+            }
+            let live_key = ResolvedKey::read(&mut tx, &target.project).await?;
+            let signing = policy::package_signing(expanded.format, live_key.as_ref());
+            if signing == PackageSigning::MissingKey {
+                block_unsigned_arch_jobs(&mut result);
+                (false, String::new())
+            } else {
+                (
+                    signing == PackageSigning::Required,
+                    job_config(&mut tx, target, &path, &prepared, live_key.as_ref()).await?,
+                )
+            }
         } else {
             (false, String::new())
         };
@@ -688,7 +720,39 @@ impl Checker {
             };
             statuses.insert(name, status);
         }
-        // Preserve progress but never announce completion on stale inputs.
+        // Serialize completion with Begin/Unpublish even without a publication
+        // row. All final reads happen after waiting for this lock.
+        let repository_id = target.target.repository_id;
+        let mut publication_policy = None;
+        if result.state == RepoStateCode::Finished && stale.is_empty() {
+            advisory::xact_lock(&mut tx, PUBLISH_REQUEST, &repository_id.to_string()).await?;
+            if let Some(meta) = policy::live_inputs(&mut tx, &path, &prepared).await?
+                && flags::enabled(
+                    &meta.children.flags,
+                    FlagKind::Publish,
+                    &target.repository,
+                    &target.target.arch,
+                    FlagState::Enable,
+                )
+            {
+                publication_policy = policy::snapshot(
+                    &mut tx,
+                    expanded.format,
+                    target,
+                    &prepared,
+                    &meta,
+                    key.as_ref(),
+                )
+                .await?;
+            }
+            if publication_policy.is_none()
+                || ResolvedKey::read(&mut tx, &target.project).await? != key
+            {
+                stale.insert(ConflictCause::Policy);
+            }
+        }
+        // Preserve progress but never announce completion on stale inputs,
+        // including imports racing with publication-policy validation.
         for (repo, snapshot) in path.iter().zip(&prepared.solv) {
             let current = PgBinaries.full_generation(&mut tx, &repo.target).await?;
             if u64::try_from(current)? != snapshot.generation {
@@ -701,24 +765,43 @@ impl Checker {
         }
         let generation = i64::try_from(prepared.solv[0].generation)?;
         let mut published = previous["published_generation"].as_i64();
-        // A path-only change can defer a transition to Finished without
-        // advancing our own generation. Remember that edge across retries.
         let pending = previous["publication_pending"] == true;
-        let due = should_publish(
-            old.filter(|_| !pending).map(|s| &s.state),
+        let completion = publication(
+            old.map(|s| &s.state),
             &result.state,
-            Some(generation),
+            generation,
             published,
+            PublicationChanges {
+                clean: stale.is_empty(),
+                pending,
+                policy: publication_policy.as_ref().is_some_and(|proposal| {
+                    previous_policy.is_none_or(|(_, digest)| digest != proposal.digest)
+                }),
+            },
         );
-        let publish = due && stale.is_empty();
-        if publish {
+        if completion == Publication::Finished {
             published = Some(generation);
         }
         let quick: BTreeMap<_, _> = compared
             .iter()
             .filter_map(|(name, c)| c.quick.as_ref().map(|q| (name, q)))
             .collect();
-        let mut state = PrpaStateUpdate {
+        let mut lastcheck = json!({"notready":result.notready,"quick":quick,"published_generation":published,"reserved":reserved,"jobs":digests,"exhausted":exhausted,"packagechange":changes});
+        if completion == Publication::Finished {
+            let policy::Snapshot { policy, digest } =
+                publication_policy.context("finished check missing publication policy")?;
+            lastcheck["publication_policy"] = policy;
+            lastcheck["policy_digest"] = Value::String(digest);
+        } else {
+            if let Some((policy, digest)) = previous_policy {
+                lastcheck["publication_policy"] = policy.clone();
+                lastcheck["policy_digest"] = Value::String(digest.to_owned());
+            }
+            if pending || completion == Publication::Pending {
+                lastcheck["publication_pending"] = Value::Bool(true);
+            }
+        }
+        let state = PrpaStateUpdate {
             state: result.state,
             details: None,
             dirty: !stale.is_empty(),
@@ -726,26 +809,12 @@ impl Checker {
                 format: 1,
                 packages: statuses,
             },
-            lastcheck: Some(
-                json!({"notready":result.notready,"quick":quick,"published_generation":published,"reserved":reserved,"jobs":digests,"exhausted":exhausted,"packagechange":changes}),
-            ),
+            lastcheck: Some(lastcheck),
         };
-        if due
-            && !publish
-            && let Some(lastcheck) = &mut state.lastcheck
-        {
-            lastcheck["publication_pending"] = Value::Bool(true);
-        }
         PgPrpaState
             .store_if_changed(&mut tx, epoch, &target.target, &state)
             .await?;
-        if publish {
-            // Order the outbox write with Begin and Unpublish, even when there
-            // is no row to lock. Delivery can occur long after a withdrawal.
-            let repository_id = target.target.repository_id;
-            // READ COMMITTED gives the following get a fresh snapshot after
-            // a concurrent Unpublish releases this transaction lock.
-            advisory::xact_lock(&mut tx, PUBLISH_REQUEST, &repository_id.to_string()).await?;
+        if completion == Publication::Finished {
             let publication_generation = PgPublishedRepos
                 .get(&mut tx, repository_id)
                 .await?
@@ -778,6 +847,25 @@ impl Checker {
             link_projects: prepared.link_projects,
             created,
         })
+    }
+}
+
+fn block_unsigned_arch_jobs(result: &mut CheckResult) {
+    let mut scheduled = false;
+    for decision in result.decisions.values_mut() {
+        match decision {
+            Decision::Build(_) => {
+                *decision = Decision::Status(PackageStatus {
+                    code: PackageCode::Blocked,
+                    details: Some("Arch package signing requires an active, unexpired key".into()),
+                });
+            }
+            Decision::Status(status) => scheduled |= status.code == PackageCode::Scheduled,
+            Decision::NeedsMeta => {}
+        }
+    }
+    if !scheduled {
+        result.state = RepoStateCode::Blocked;
     }
 }
 
@@ -828,6 +916,9 @@ mod tests {
             invalid_input(&local, &dep, &[], &replaced),
             Some(ConflictCause::Producers)
         );
+        dep.repoarch = Some("aarch64".parse().expect("remote arch"));
+        assert_eq!(invalid_input(&local, &dep, &obsolete, &replaced), None);
+        dep.repoarch = None;
         dep.repository = Some("remote".parse().expect("remote repo"));
         assert_eq!(invalid_input(&local, &dep, &obsolete, &replaced), None);
     }

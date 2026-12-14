@@ -16,6 +16,7 @@ mod leader;
 pub mod meta;
 mod multibuild;
 mod ondemand;
+mod policy;
 mod runtime;
 mod score;
 pub mod solv;

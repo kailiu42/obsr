@@ -8,13 +8,25 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, ensure};
 use futures_util::future::BoxFuture;
 use md5::{Digest as _, Md5};
+use obsr_buildrecipe::prjconf::RepositoryFormat;
 use obsr_model::types::Prpa;
+use obsr_solv::{DistType, Pool};
 use obsr_storage_client::{StorageClient, v1::OBSR_FULL_GENERATION};
 use reqwest::{Response, StatusCode};
 use tempfile::NamedTempFile;
 
 // Bound the serialized bytes held in memory for any one repository snapshot.
 const MAX_SOLV_BYTES: usize = 128 * 1024 * 1024;
+
+pub(crate) fn pool_for(format: RepositoryFormat) -> Pool {
+    let mut pool = Pool::new();
+    pool.set_disttype(match format {
+        RepositoryFormat::Rpm => DistType::Rpm,
+        RepositoryFormat::Debian => DistType::Deb,
+        RepositoryFormat::Arch => DistType::Arch,
+    });
+    pool
+}
 
 /// One trusted repostore snapshot, owned independently of any libsolv pool.
 #[derive(Debug, Clone)]

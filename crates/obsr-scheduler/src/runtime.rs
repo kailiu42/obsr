@@ -196,6 +196,7 @@ impl Scheduler {
                         (&target.project, &target.repository, &target.target.arch);
                     match result {
                         Ok(checked) => {
+                            let policy_changed = checked.stale.contains(&ConflictCause::Policy);
                             complete_check(
                                 &mut queue,
                                 &mut conflicts,
@@ -210,6 +211,10 @@ impl Scheduler {
                             }
                             state.set_state(id, checked.state);
                             state.replace_links(id, checked.links, checked.link_projects);
+                            if policy_changed {
+                                let mut conn = pool.acquire().await?;
+                                state.reload(&mut conn, &epoch.arch).await.context("reload stale publication inputs")?;
+                            }
                             if checked.created != 0 {
                                 score::refresh(pool, epoch).await.context("score new scheduling jobs")?;
                             }
@@ -233,7 +238,13 @@ impl Scheduler {
                             PgPrpaState.mark_dirty(&mut tx, epoch, std::slice::from_ref(&target.target)).await?;
                             tx.commit().await?;
                             state.update_state(id, |previous| previous.dirty = true);
-                            retry.enqueue(&mut queue, id, origin.elapsed().as_secs());
+                            if matches!(retry, CheckRetry::Conflict(ConflictCause::Policy)) {
+                                let mut conn = pool.acquire().await?;
+                                state.reload(&mut conn, &epoch.arch).await.context("reload stale job configuration")?;
+                            }
+                            if state.targets.contains_key(&id) {
+                                retry.enqueue(&mut queue, id, origin.elapsed().as_secs());
+                            }
                         }
                     }
                 }

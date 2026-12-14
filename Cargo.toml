@@ -87,6 +87,7 @@ roxmltree = "0.21"
 # signature-meta alone lacks the parse_signature_info backend in rpm 0.30.2.
 # On upgrade, re-audit obsr-repostore's validate_entries against string materialization and its canary.
 rpm = { version = "0.30.2", default-features = false, features = ["signature-pgp"] }
+rpm-version = "0.5.2"
 # Public parameters in rPGP 0.22 use the rsa 0.9 types.
 rsa = { version = "0.9.10", default-features = false }
 rustix = { version = "1", features = ["process", "fs", "system", "mount"] }

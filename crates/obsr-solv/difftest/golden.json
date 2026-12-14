@@ -7,8 +7,18 @@
   "add-meta-self": [
     "99999999999999999999999999999999  root"
   ],
+  "arch-compact-epoch-and-ordered-shadowing": [
+    {"packages": ["compiler"]},
+    {"packages": ["fallback"]}
+  ],
   "changed-transitive-meta": 3,
   "corrupt-solv-rejected": true,
+  "debian-epoch-tilde-multiarch-and-alternatives": [
+    {"packages": ["fallback"]},
+    {"packages": ["toolbox"]},
+    {"packages": ["helper"]},
+    {"errors": ["nothing provides missing"]}
+  ],
   "dependency-errors-rpm": [
     {
       "errors": [
