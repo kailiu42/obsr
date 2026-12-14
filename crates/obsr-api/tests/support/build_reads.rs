@@ -122,6 +122,15 @@ impl FakeBuildReads {
             .insert((target, package, name), TestFile(Bytes::from_static(bytes)));
     }
 
+    /// Removes repository bytes while keeping their catalog entry selected.
+    pub fn remove_repository_file(&self, target: Prpa, name: FileName) {
+        self.files
+            .lock()
+            .expect("build files lock")
+            .remove(&(target, None, name))
+            .expect("repository fixture file");
+    }
+
     fn file(
         &self,
         target: &Prpa,
@@ -158,6 +167,16 @@ impl FakeBuildReads {
             .lock()
             .expect("repository cpio calls lock")
             .clone()
+    }
+
+    /// Drains repository archive calls in arrival order.
+    pub fn take_repository_cpio_calls(&self) -> Vec<RepositoryCpioCall> {
+        std::mem::take(
+            &mut *self
+                .repository_cpio_calls
+                .lock()
+                .expect("repository cpio calls lock"),
+        )
     }
 
     /// Returns the package archive calls in arrival order.

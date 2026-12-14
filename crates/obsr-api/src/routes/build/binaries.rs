@@ -1,3 +1,6 @@
+mod archive;
+mod batches;
+
 use std::collections::{HashMap, HashSet};
 
 use axum::{
@@ -244,7 +247,8 @@ async fn cpio(
     let modules = names(&mut query, "module")?;
     let target = access.target;
     let backend = reads(access.state)?;
-    let body = if let Some(package) = package {
+    let generation = batches::generation(&access.state.pool, target).await?;
+    let selection = if let Some(package) = package {
         let mut binaries: Vec<FileName> = names(&mut query, "binary")?;
         if !access.source || !binaries.is_empty() {
             let files = backend.list_binaries(target, package).await?;
@@ -263,7 +267,10 @@ async fn cpio(
                 return Ok(empty_cpio());
             }
         }
-        backend.open_package_cpio(target, package, &binaries).await
+        batches::Selection::Package {
+            package: package.clone(),
+            binaries,
+        }
     } else {
         let mut binaries: Vec<String> = names(&mut query, "binary")?;
         let entries = backend.list_repository(target).await?;
@@ -296,21 +303,14 @@ async fn cpio(
         if binaries.is_empty() {
             return Ok(empty_cpio());
         }
-        backend
-            .open_repository_cpio(target, &binaries, &modules)
-            .await
-    }
-    .map_err(|error| match error.kind() {
-        BackendErrorKind::InvalidInput => invalid("cpio"),
-        _ => error.into(),
-    })?;
+        batches::Selection::Repository { binaries, modules }
+    };
+    let body = selection.open(access.state, target, generation).await?;
     Ok(stream_cpio(Body::from_stream(body)))
 }
 
 fn empty_cpio() -> Response {
-    // SVR4 newc trailer, including name terminator and four-byte alignment.
-    const TRAILER: &[u8; 124] = b"07070100000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000b00000000TRAILER!!!\0\0\0\0";
-    stream_cpio(Body::from(TRAILER.as_slice()))
+    stream_cpio(Body::from(archive::TRAILER))
 }
 
 fn stream_cpio(body: Body) -> Response {

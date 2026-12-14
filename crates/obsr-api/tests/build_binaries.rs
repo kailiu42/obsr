@@ -3,7 +3,7 @@ pub mod build_reads;
 #[path = "support/source.rs"]
 pub mod support;
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     body::Body,
@@ -27,6 +27,7 @@ use obsr_model::{
 };
 use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse};
 use time::OffsetDateTime;
+use url::form_urlencoded;
 
 const TARGET: &str = "Core/standard/x86_64";
 const PACKAGE: &str = "/build/Core/standard/x86_64/app:debug";
@@ -89,15 +90,15 @@ async fn seed(api: &SourceApi, fake: &FakeBuildReads) {
 }
 
 #[derive(Clone, Copy)]
-struct Artifact {
-    filename: &'static str,
+struct Artifact<'a> {
+    filename: &'a str,
     bytes: &'static [u8],
     mtime: i64,
-    selection: Option<(&'static str, &'static str)>,
+    selection: Option<(&'a str, &'a str)>,
 }
 
-impl Artifact {
-    const fn new(filename: &'static str, bytes: &'static [u8]) -> Self {
+impl<'a> Artifact<'a> {
+    const fn new(filename: &'a str, bytes: &'static [u8]) -> Self {
         Self {
             filename,
             bytes,
@@ -106,7 +107,7 @@ impl Artifact {
         }
     }
 
-    const fn selected_as(mut self, header: &'static str, alias: &'static str) -> Self {
+    const fn selected_as(mut self, header: &'a str, alias: &'a str) -> Self {
         self.selection = Some((header, alias));
         self
     }
@@ -145,7 +146,7 @@ async fn seed_catalog(
     api: &SourceApi,
     fake: &FakeBuildReads,
     target: &str,
-    folders: &[(&str, &[Artifact])],
+    folders: &[(&str, &[Artifact<'_>])],
 ) {
     // Obtain the non-exhaustive index DTOs through their public repository.
     let target: Prpa = target.parse().expect("build target");
@@ -174,10 +175,13 @@ async fn seed_catalog(
             .list_package(&mut tx, &resolved, &producer)
             .await
             .expect("read indexed package binaries");
+        let by_filename: HashMap<_, _> = indexed
+            .iter()
+            .map(|binary| (binary.file.filename.as_str(), binary))
+            .collect();
         for file in files {
-            let binary = indexed
-                .iter()
-                .find(|binary| binary.file.filename.as_str() == file.filename)
+            let binary = by_filename
+                .get(file.filename)
                 .expect("indexed fixture file");
             fake.set_file(
                 target.clone(),
@@ -684,6 +688,158 @@ async fn protect_app(api: &SourceApi) {
     )
     .await
     .assert_ok();
+}
+
+fn repository_cpio_query_len<'a>(
+    binaries: impl IntoIterator<Item = &'a str>,
+    modules: &[&str],
+) -> usize {
+    form_urlencoded::Serializer::new(String::new())
+        .append_pair("view", "cpio")
+        .extend_pairs(binaries.into_iter().map(|name| ("binary", name)))
+        .extend_pairs(modules.iter().map(|&name| ("module", name)))
+        .finish()
+        .len()
+}
+
+#[tokio::test]
+async fn package_batches_sort_and_deduplicate_across_shard_requests() {
+    let (api, fake) = fixture().await;
+    protect_app(&api).await;
+    let names: Vec<_> = (0..70).map(|i| format!("part-{i:02}.deb")).collect();
+    let mut files: Vec<_> = names
+        .iter()
+        .map(|name| Artifact::new(name, b"part"))
+        .collect();
+    files.push(Artifact::new(DDEB, b"private"));
+    seed_catalog(&api, &fake, TARGET, &[(FLAVOR, &files)]).await;
+    let expected: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), b"part".as_slice()))
+        .collect();
+    let mut filters = format!("&binary={DDEB}&binary={}", names[0]);
+    for name in names.iter().rev() {
+        filters.push_str("&binary=");
+        filters.push_str(name);
+    }
+    for query in ["", filters.as_str()] {
+        assert_archive(&api, PACKAGE, BOB, query, &expected).await;
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn large_repository_cpio_batches_all_and_source_filtered_selections() {
+    const COUNT: usize = 4102;
+    const SOURCE: [usize; 3] = [63, 2048, 4096];
+    const MISSING: [usize; 3] = [0, 2049, 4098];
+    const PAYLOADS: [&[u8]; 3] = [b"rpm\xed", b"rpm\x00data", b"rpm\xffpayload"];
+    const MODULES: &[&str] = &["m+n", "plain"];
+    const MAX_BATCH_NAMES: usize = 64;
+    const MAX_BATCH_QUERY: usize = 32 * 1024;
+
+    let (api, fake) = fixture().await;
+    protect_app(&api).await;
+    let target: Prpa = TARGET.parse().expect("target");
+    // Long selectors stress encoding independently of the name count. Short
+    // selectors later in the archive still need batching by count.
+    let long_suffix = "+".repeat(180);
+    let package_names: Vec<_> = (0..COUNT)
+        .map(|index| {
+            let suffix = if index < COUNT / 2 {
+                long_suffix.as_str()
+            } else {
+                ""
+            };
+            format!("archive-package-{index:04}{suffix}")
+        })
+        .collect();
+    let filenames: Vec<_> = (0..COUNT)
+        .map(|index| {
+            // Reverse filename order so ordering by alias rather than package
+            // name cannot accidentally produce the expected archive.
+            let ordinal = COUNT - index - 1;
+            let suffix = if SOURCE.contains(&index) {
+                ".ddeb"
+            } else {
+                ".rpm"
+            };
+            format!("artifact-{ordinal:04}{suffix}")
+        })
+        .collect();
+    let payload = |index| {
+        if SOURCE.contains(&index) {
+            b"restricted-source\xff"
+        } else {
+            PAYLOADS[index % PAYLOADS.len()]
+        }
+    };
+    let artifacts: Vec<_> = (0..COUNT)
+        .rev()
+        .map(|index| {
+            let name = filenames[index].as_str();
+            Artifact::new(name, payload(index)).selected_as(&package_names[index], name)
+        })
+        .collect();
+    seed_catalog(&api, &fake, TARGET, &[(FLAVOR, &artifacts)]).await;
+
+    let errors: String = MISSING
+        .into_iter()
+        .map(|index| {
+            fake.remove_repository_file(
+                target.clone(),
+                filenames[index].parse().expect("missing alias"),
+            );
+            format!("{}: not available\n", package_names[index])
+        })
+        .collect();
+
+    for (token, source_access) in [(ALICE, true), (BOB, false)] {
+        let selected: Vec<_> = (0..COUNT)
+            .filter(|index| source_access || !SOURCE.contains(index))
+            .collect();
+        let names = || selected.iter().map(|&index| package_names[index].as_str());
+        assert!(selected.len() >= 4096);
+        assert!(repository_cpio_query_len(names(), MODULES) > 64 * 1024);
+
+        let mut expected: Vec<_> = selected
+            .iter()
+            .filter(|index| !MISSING.contains(index))
+            .map(|&index| (filenames[index].as_str(), payload(index)))
+            .collect();
+        expected.push((".errors", errors.as_bytes()));
+        assert_archive(
+            &api,
+            REPOSITORY,
+            token,
+            "&module=m%2Bn&module=plain",
+            &expected,
+        )
+        .await;
+
+        let calls = fake.take_repository_cpio_calls();
+        for call in &calls {
+            assert_eq!(call.target, target);
+            assert_eq!(call.modules, MODULES);
+            assert!(
+                (1..=MAX_BATCH_NAMES).contains(&call.binaries.len()),
+                "repository shard calls must use bounded explicit selections"
+            );
+            assert!(
+                repository_cpio_query_len(call.binaries.iter().map(String::as_str), MODULES)
+                    <= MAX_BATCH_QUERY,
+                "repository shard query exceeds the encoded byte budget"
+            );
+        }
+        assert!(
+            calls
+                .iter()
+                .flat_map(|call| call.binaries.iter().map(String::as_str))
+                .eq(names()),
+            "repository shard calls changed the authorized selection (source access: {source_access})"
+        );
+    }
+    api.close().await;
 }
 
 #[tokio::test]

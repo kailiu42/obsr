@@ -11,7 +11,7 @@ use std::{
     fmt::Write as _,
     fs,
     num::NonZeroU32,
-    sync::Arc,
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -48,6 +48,7 @@ use sha2::{Digest, Sha256};
 use support::{ADMIN, BOB, SourceApi, TestResponse};
 use tempfile::NamedTempFile;
 use time::OffsetDateTime;
+use tokio::{sync::Notify, time::timeout};
 use tower::ServiceExt;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -737,6 +738,81 @@ async fn repository_downloads_follow_selected_filenames_and_reject_stale_bytes()
     assert_eq!(range.headers[header::CONTENT_RANGE], "bytes 7-9/10");
     assert_eq!(range.headers[header::ETAG], etag(new));
     assert_eq!(range.body.as_ref(), &new[7..]);
+    api.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn repository_cpio_rejects_bytes_after_selected_producer_switches() -> Result<()> {
+    let shard = MockServer::start().await;
+    let (api, _token) = sharded_api(&shard).await?;
+    let target = TARGET.parse()?;
+    let name = "hello-debuginfo";
+    let canonical = "hello-debuginfo.rpm";
+    let filename = "hello-debuginfo-1-1.x86_64.rpm";
+    let restricted_producer = Producer::Package("hello".parse()?);
+    let restricted_bytes = b"restricted debug bytes";
+    index(
+        api.db(),
+        &target,
+        &Producer::Package("disabled".parse()?),
+        &[binary(filename, Some(name), b"public debug bytes", JOB)?],
+        &[(canonical, filename)],
+    )
+    .await?;
+    let restricted_file = binary(filename, Some(name), restricted_bytes, JOB)?;
+
+    let requested = Arc::new(Notify::new());
+    let shard_requested = Arc::clone(&requested);
+    let (release, released) = mpsc::channel::<ResponseTemplate>();
+    let released = Mutex::new(released);
+    Mock::given(method("GET"))
+        .and(path(SHARD_REPOSITORY))
+        .and(query_param("view", "cpio"))
+        .and(query_param("binary", name))
+        .respond_with(move |_: &wiremock::Request| {
+            // The route has selected the public producer. Hold back the shard's
+            // response until PostgreSQL selects the restricted one instead.
+            shard_requested.notify_one();
+            released
+                .lock()
+                .expect("shard response gate")
+                .recv()
+                .unwrap_or_else(|_| ResponseTemplate::new(500))
+        })
+        .expect(1)
+        .mount(&shard)
+        .await;
+
+    let db = api.db();
+    let uri = format!("{REPOSITORY}?view=cpio&binary={name}");
+    let request = async { Ok(api.call(Method::GET, &uri, Some(BOB), "").await) };
+    let switch = async move {
+        requested.notified().await;
+        index(
+            db,
+            &target,
+            &restricted_producer,
+            &[restricted_file],
+            &[(canonical, filename)],
+        )
+        .await?;
+        release
+            .send(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(newc(&[(canonical, restricted_bytes)]).to_vec()),
+            )
+            .context("release shard response after producer switch")
+    };
+    let (response, ()) = timeout(Duration::from_secs(5), async {
+        tokio::try_join!(request, switch)
+    })
+    .await
+    .context("waiting for repository cpio and producer switch")??;
+    assert_cpio(
+        &response,
+        &[(".errors", b"hello-debuginfo: not available\n")],
+    );
     api.close().await;
     Ok(())
 }
