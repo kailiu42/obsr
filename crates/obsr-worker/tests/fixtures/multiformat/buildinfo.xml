@@ -1,0 +1,8 @@
+<buildinfo project="Replay" package="@PACKAGE@" repository="locked">
+  <arch>x86_64</arch>
+  <srcmd5>@REVISION@</srcmd5>
+  <verifymd5>@REVISION@</verifymd5>
+  <file>@RECIPE@</file>
+  <release>1</release>
+  <config><![CDATA[@CONFIG@]]></config>
+@DEPENDENCIES@</buildinfo>

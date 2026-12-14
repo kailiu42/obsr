@@ -11,7 +11,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use obsr_model::xml::BuildInfo;
 use obsr_proto::worker::v1::{CancelMode, JobOutcome};
 use tokio::fs;
 use tokio::io::AsyncReadExt;
@@ -20,7 +19,7 @@ use tokio::sync::{mpsc, watch};
 use crate::config::WorkerConfig;
 use crate::inputs;
 
-pub(crate) use args::{recipe_name, validate};
+pub(crate) use args::{BuildPlan, validate};
 pub(crate) use process::note;
 pub(crate) use vm::{VmType, clear_root};
 
@@ -48,7 +47,7 @@ pub(crate) trait Executor {
         &self,
         cfg: &WorkerConfig,
         root: &Path,
-        info: &BuildInfo,
+        plan: &BuildPlan<'_>,
         packages: &BTreeMap<String, PathBuf>,
         stop: watch::Receiver<CancelMode>,
         sysrq: mpsc::Receiver<String>,
@@ -63,12 +62,13 @@ impl Executor for ObsBuildExecutor {
         &self,
         cfg: &WorkerConfig,
         root: &Path,
-        info: &BuildInfo,
+        plan: &BuildPlan<'_>,
         packages: &BTreeMap<String, PathBuf>,
         stop: watch::Receiver<CancelMode>,
         sysrq: mpsc::Receiver<String>,
     ) -> Result<BuildResult> {
-        let recipe = recipe_name(info)?;
+        let info = plan.info;
+        let recipe = plan.name;
         let recipe_path = root.join(".build-srcdir").join(recipe);
         let recipe_file = fs::File::open(&recipe_path)
             .await
@@ -89,7 +89,9 @@ impl Executor for ObsBuildExecutor {
         let args::Invocation {
             mut argv,
             exposes_binary_archives,
-        } = match args::build(cfg, root, info, &recipe_bytes) {
+            layout,
+            config,
+        } = match args::build(cfg, root, plan, &recipe_bytes) {
             Ok(invocation) => invocation,
             Err(error) => return failed(root, &error).await,
         };
@@ -106,12 +108,9 @@ impl Executor for ObsBuildExecutor {
         fs::write(root.join(".build.rpmlist"), rpmlist)
             .await
             .context("writing package list")?;
-        fs::write(
-            root.join(".build.config"),
-            info.config.as_deref().unwrap_or_default(),
-        )
-        .await
-        .context("writing project build configuration")?;
+        fs::write(root.join(".build.config"), config.as_ref())
+            .await
+            .context("writing project build configuration")?;
         let vm_type = cfg.build.vm_type;
         fs::create_dir(vm::build_root(root, vm_type))
             .await
@@ -156,7 +155,7 @@ impl Executor for ObsBuildExecutor {
             process::End::Exited {
                 code,
                 package_error,
-            } => results::collect(root, vm_type, recipe, info, code, package_error).await,
+            } => results::collect(root, vm_type, layout, info, code, package_error).await,
             process::End::Stopped(outcome) => Ok(BuildResult::empty(outcome)),
             process::End::Unreaped => Ok(BuildResult {
                 drain: true,

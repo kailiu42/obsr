@@ -13,7 +13,7 @@ use super::{
     state::{Effect, Event, Publication},
 };
 use crate::{
-    executor::{self, BuildResult, Executor, ObsBuildExecutor},
+    executor::{self, BuildPlan, BuildResult, Executor, ObsBuildExecutor},
     inputs, logs, upload,
 };
 
@@ -112,8 +112,8 @@ impl Job {
                 .await);
         };
         drop(bytes);
-        let meta = match executor::validate(&self.runtime.config, &info)
-            .and_then(|()| executor::meta::render(&info))
+        let (plan, meta) = match executor::validate(&self.runtime.config, &info)
+            .and_then(|plan| Ok((plan, executor::meta::render(&info)?)))
         {
             Ok(meta) => meta,
             Err(err) => return Ok(self.failed(JobOutcome::Failed, &err.to_string()).await),
@@ -130,7 +130,7 @@ impl Job {
         let packages = tokio::select! {
             biased;
             _ = cancel.wait_for(|mode| *mode != CancelMode::Unspecified) => None,
-            result = self.prepare(&info) => Some(result),
+            result = self.prepare(&plan) => Some(result),
         };
         let packages = match packages {
             None => {
@@ -154,7 +154,7 @@ impl Job {
                 .execute(
                     &self.runtime.config,
                     &self.root,
-                    &info,
+                    &plan,
                     &packages,
                     self.cancel.clone(),
                     sysrq,
@@ -170,7 +170,7 @@ impl Job {
         )
     }
 
-    async fn prepare(&self, info: &BuildInfo) -> Result<BTreeMap<String, PathBuf>, Failure> {
+    async fn prepare(&self, plan: &BuildPlan<'_>) -> Result<BTreeMap<String, PathBuf>, Failure> {
         let mut retries = 0;
         let resolved = loop {
             match self
@@ -196,7 +196,7 @@ impl Job {
         loop {
             self.connected().await?;
             let previous = self.cap.borrow().clone();
-            match inputs::prepare(&self.runtime, &self.root, info, &resolved, &self.cap).await {
+            match inputs::prepare(&self.runtime, &self.root, plan, &resolved, &self.cap).await {
                 Ok(packages) => return Ok(packages),
                 Err(err) if err.unauthorized() && !renewed => {
                     self.refreshed(&previous).await?;

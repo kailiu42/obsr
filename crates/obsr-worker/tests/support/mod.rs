@@ -1,5 +1,6 @@
 mod gateway;
 mod idp;
+pub(crate) mod replay;
 mod storage;
 mod tls;
 
@@ -23,6 +24,7 @@ use tokio::time::{interval, timeout};
 
 pub(crate) use self::gateway::{CommitReply, GatewayServer, Published, Session};
 use self::idp::{CLIENT_ID, Idp, SECRET};
+use self::storage::ReplayInputs;
 pub(crate) use self::storage::{PatchFault, StoreServer};
 use self::tls::Pki;
 
@@ -50,8 +52,18 @@ impl Worker {
     }
 
     pub(crate) async fn with_sandbox(slots: u32, token_ttl: u64, sandbox: &str) -> Self {
+        Self::launch(slots, token_ttl, sandbox, None).await
+    }
+
+    async fn launch(
+        slots: u32,
+        token_ttl: u64,
+        sandbox: &str,
+        replay: Option<ReplayInputs>,
+    ) -> Self {
+        let real = replay.is_some();
         let pki = Pki::new();
-        let storage = StoreServer::start(&pki).await;
+        let storage = StoreServer::start(&pki, replay).await;
         let idp = Idp::start(&pki, token_ttl).await;
         let gateway = GatewayServer::start(&pki, idp.credentials.clone(), &storage).await;
         let root = tempfile::tempdir().expect("create worker test directory");
@@ -60,19 +72,24 @@ impl Worker {
         let key = root.path().join("client.key");
         let secret = root.path().join("secret");
         let config = root.path().join("worker.yaml");
-        let build = root.path().join("fake-obs-build");
+        let (build, build_timeout, idle_timeout) = if real {
+            (PathBuf::from("/usr/bin/build"), "20m", "5m")
+        } else {
+            let build = root.path().join("fake-obs-build");
+            fs::create_dir(root.path().join("control")).expect("create build controls");
+            fs::write(&build, FIXTURE).expect("write fake build executable");
+            fs::set_permissions(&build, fs::Permissions::from_mode(0o700))
+                .expect("make fixture executable");
+            (build, "30s", "25s")
+        };
         let roots = root.path().join("roots");
         let cache = root.path().join("cache");
         fs::create_dir(&roots).expect("create slot parent");
         fs::create_dir(&cache).expect("create cache directory");
-        fs::create_dir(root.path().join("control")).expect("create build controls");
         fs::write(&ca, pki.ca).expect("write trusted CA");
         fs::write(&cert, pki.client_cert).expect("write mTLS certificate");
         write_private(&key, &pki.client_key);
         write_private(&secret, SECRET);
-        fs::write(&build, FIXTURE).expect("write fake build executable");
-        fs::set_permissions(&build, fs::Permissions::from_mode(0o700))
-            .expect("make fixture executable");
         fs::write(
             &config,
             format!(
@@ -103,8 +120,8 @@ build:
   obs_build: "{build}"
   root_dir: "{roots}"
   vm_type: {sandbox}
-  timeout: 30s
-  logidlelimit: 25s
+  timeout: {build_timeout}
+  logidlelimit: {idle_timeout}
   kill_grace: 3s
 cache:
   dir: "{cache}"
@@ -292,22 +309,27 @@ impl Build {
 
 pub(crate) fn assign(job: u64, lease: u64) -> AssignJob {
     let revision = revision();
-    AssignJob {
-        job_id: job,
-        attempt: 1,
-        lease_id: lease,
-        lease_expires_at: unix_after(90),
-        job_name: format!("fixture-{job}"),
-        buildinfo: format!(
-            r#"<buildinfo project="Test" package="demo" repository="standard">
+    let buildinfo = format!(
+        r#"<buildinfo project="Test" package="demo" repository="standard">
   <arch>x86_64</arch>
   <srcmd5>{revision}</srcmd5>
   <verifymd5>{revision}</verifymd5>
   <file>{RECIPE_NAME}</file>
   <config>Type: spec</config>
-  <bdep name="toolchain" version="1" release="1" arch="x86_64" project="Test" repository="standard" repoarch="x86_64" hdrmd5="{BINARY_MD5}"/>
+  <bdep name="toolchain" version="1" release="1" arch="x86_64" project="Test" repository="standard" repoarch="x86_64" package="toolchain" binary="toolchain.rpm" hdrmd5="{BINARY_MD5}"/>
 </buildinfo>"#,
-        ).into_bytes(),
+    );
+    assignment(job, lease, 90, buildinfo)
+}
+
+fn assignment(job: u64, lease: u64, lease_ttl: u64, buildinfo: String) -> AssignJob {
+    AssignJob {
+        job_id: job,
+        attempt: 1,
+        lease_id: lease,
+        lease_expires_at: unix_after(lease_ttl),
+        job_name: format!("fixture-{job}"),
+        buildinfo: buildinfo.into_bytes(),
         capability_token: capability(job, lease),
     }
 }
@@ -331,7 +353,16 @@ pub(crate) fn cancel(job_id: u64, mode: CancelMode) -> CancelJob {
 }
 
 pub(crate) fn revision() -> String {
-    let listing = format!("{}  {RECIPE_NAME}\n", hex_md5(RECIPE));
+    source_revision(&[(RECIPE_NAME, RECIPE)])
+}
+
+fn source_revision(sources: &[(&str, &[u8])]) -> String {
+    let mut sources = sources.to_vec();
+    sources.sort_unstable_by_key(|(name, _)| *name);
+    let mut listing = String::new();
+    for (name, bytes) in sources {
+        writeln!(&mut listing, "{}  {name}", hex_md5(bytes)).expect("write source revision");
+    }
     hex_md5(listing.as_bytes())
 }
 

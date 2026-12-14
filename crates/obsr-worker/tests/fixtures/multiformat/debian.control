@@ -1,0 +1,11 @@
+Source: obsr-replay-control
+Section: misc
+Priority: optional
+Maintainer: OBSR Fixture <fixture@example.invalid>
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+
+Package: obsr-replay-control
+Architecture: all
+Description: OBSR unpacked Debian source replay fixture
+ Installs a single text file from the complete source tree.

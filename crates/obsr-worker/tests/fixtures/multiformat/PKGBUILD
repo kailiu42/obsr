@@ -1,0 +1,20 @@
+pkgbase=obsr-replay
+pkgname=(obsr-replay-main obsr-replay-extra)
+pkgver=1.0
+pkgrel=1
+arch=(any)
+url='https://example.invalid/obsr-replay'
+license=(MIT)
+source=(arch-message.txt)
+sha256sums=(110b736638c8bfb0f15c92fd16ced5d056a3c12fa7dd639c198ad3ec377c4441)
+
+package_obsr-replay-main() {
+    pkgdesc='OBSR split replay primary package'
+    install -Dm644 arch-message.txt "$pkgdir/usr/share/obsr-replay-main/message.txt"
+}
+
+package_obsr-replay-extra() {
+    pkgdesc='OBSR split replay secondary package'
+    depends=("obsr-replay-main=$pkgver-$pkgrel")
+    install -Dm644 arch-message.txt "$pkgdir/usr/share/obsr-replay-extra/extra.txt"
+}
