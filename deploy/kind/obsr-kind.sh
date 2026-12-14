@@ -3,12 +3,14 @@ set -Eeuo pipefail
 umask 077
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$here/../..
 state=$here/.state
 cluster=obsr-dev
 app_release=obsr
 context=kind-$cluster
 export KUBECONFIG=$state/kubeconfig
 export KIND_EXPERIMENTAL_PROVIDER=${KIND_EXPERIMENTAL_PROVIDER:-docker}
+image_targets=(admin backend api webui publisher worker)
 
 # shellcheck source=versions.env
 source "$here/versions.env"
@@ -31,12 +33,16 @@ min_version() {
     [[ $(printf '%s\n' "$minimum" "$version" | sort -V | head -n 1) == "$minimum" ]] ||
         die "$tool $minimum or newer required (found $version)"
 }
-provider() {
+container_engine() {
     case $KIND_EXPERIMENTAL_PROVIDER in
         docker|podman) ;;
         *) die "KIND_EXPERIMENTAL_PROVIDER must be docker or podman" ;;
     esac
-    need kind "$KIND_EXPERIMENTAL_PROVIDER"
+    need "$KIND_EXPERIMENTAL_PROVIDER"
+}
+provider() {
+    need kind
+    container_engine
 }
 require_cluster() {
     [[ -s $KUBECONFIG ]] || die "no managed cluster; run $0 up first"
@@ -302,6 +308,26 @@ deploy_worker() {
         --set-string "worker.config.oidc.issuer=$issuer" \
         --set-string "worker.config.storage.trusted_origins[0]=https://storage.$domain:8443" "$@"
 }
+build_images() {
+    [[ $# -gt 0 ]] || die 'use build-images TAG [TARGET...]'
+    local tag=$1 target LC_ALL=C
+    shift
+    [[ $tag =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || die "invalid image tag: $tag"
+    if [[ $# == 0 ]]; then
+        set -- "${image_targets[@]}"
+    fi
+    for target in "$@"; do
+        case $target in
+            admin|backend|api|webui|publisher|worker) ;;
+            *) die "unknown image target '$target'; choose from: ${image_targets[*]}" ;;
+        esac
+    done
+    container_engine
+    for target in "$@"; do
+        "$KIND_EXPERIMENTAL_PROVIDER" build -f "$repo/deploy/container/Containerfile" \
+            --target "$target" -t "obsr-$target:$tag" "$repo"
+    done
+}
 load_image() {
     require_cluster
     provider
@@ -320,6 +346,121 @@ load_image() {
         )
     fi
 }
+
+timed_stage() {
+    local label=$1 started=$SECONDS
+    shift
+    stage "$label"
+    "$@"
+    printf '%s: %ss\n' "$label" "$((SECONDS - started))"
+}
+
+quickstart_hosts() {
+    local part host
+    local -a hosts=() unresolved=()
+    for part in api build id worker storage download; do
+        host=$part.$domain
+        hosts+=("$host")
+        # An IPv6 loopback answer is harmless, but kind publishes on IPv4 only.
+        if ! getent hosts "$host" | awk '$1 != "127.0.0.1" && $1 != "::1" { exit 1 }' ||
+           ! getent ahostsv4 "$host" | awk '$1 != "127.0.0.1" { exit 1 }'; then
+            unresolved+=("$host")
+        fi
+    done
+    if (( ${#unresolved[@]} )); then
+        printf 'Hosts not resolving to IPv4 loopback: %s\nAdd this line to /etc/hosts:\n  127.0.0.1 %s\n' \
+            "${unresolved[*]}" "${hosts[*]}" >&2
+        die 'For a new environment, you can also set OBSR_DEV_DOMAIN=obsr.test and map the same six names under obsr.test.'
+    fi
+}
+
+quickstart_rollout() {
+    k -n obsr rollout status deployment,statefulset --timeout=300s \
+        -l "app.kubernetes.io/part-of=obsr,app.kubernetes.io/instance=$app_release"
+    k -n obsr-workers rollout status daemonset/obsr-worker --timeout=300s
+}
+
+quickstart_seed() {
+    local api=$1 download_url=$2 archive=$3 scratch
+    # shellcheck source=../../crates/obsr-compat-qa/scripts/kind-login.sh
+    source "$repo/crates/obsr-compat-qa/scripts/kind-login.sh"
+    (
+        scratch=$(mktemp -d "$state/login.XXXXXXXX")
+        trap 'rm -rf -- "$scratch"' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        credentials
+        login admin "$OBSR_ADMIN_PASSWORD" "$state" "$domain" "$scratch"
+    ) |
+        cargo run --locked -q -p obsr-compat-qa -- e2e seed-base \
+            --api "$api" --download-url "$download_url" --ca "$state/ca.crt" \
+            --archive "$archive" --project obsr-quickstart:base --admin-token-stdin
+}
+
+quickstart() (
+    # Do not trace or export the credentials sourced by the deployment and login.
+    set +avx
+    [[ $# == 0 || ( $# == 1 && $1 == --skip-build ) ]] || die 'use quickstart [--skip-build]'
+    need cargo rpmkeys cpio getent
+    quickstart_hosts
+
+    cd -- "$repo"
+    local tag=quickstart registry='' target component image id oscrc
+    local api=https://api.$domain:8443 download_url=https://download.$domain:8443/repositories
+    local work=$PWD/target/quickstart
+    local -a images=() app_values=()
+    local -A image_ids=()
+    timed_stage 'Prepare the kind environment' up
+    if [[ $# == 0 ]]; then
+        timed_stage 'Build local OBSR images' build_images "$tag"
+    fi
+
+    # Podman saves unqualified local images in the localhost namespace.
+    if [[ $KIND_EXPERIMENTAL_PROVIDER == podman ]]; then
+        registry=localhost
+    fi
+    for target in "${image_targets[@]}"; do
+        image=${registry:+$registry/}obsr-$target:$tag
+        image_ids[$target]=$("$KIND_EXPERIMENTAL_PROVIDER" image inspect --format '{{.Id}}' "$image") ||
+            die "local image $image is unavailable; rerun quickstart without --skip-build"
+        images+=("$image")
+    done
+    timed_stage 'Load local OBSR images' load_image "${images[@]}"
+
+    for component in migrations api webui dispatcher scheduler signer publisher srcstore repostore; do
+        app_values+=(--set-string "$component.image.tag=$tag" --set-string "$component.image.pullPolicy=Never")
+        # Keep the stable local tag, but roll out rebuilt images. The publisher
+        # is a sidecar in the repostore Pod; the migration Job is recreated by Helm.
+        case $component in
+            migrations|publisher) continue ;;
+            api|webui) id=${image_ids[$component]} ;;
+            repostore) id=${image_ids[backend]}/${image_ids[publisher]} ;;
+            *) id=${image_ids[backend]} ;;
+        esac
+        app_values+=(--set-string "$component.podAnnotations.quickstart-image-id=$id")
+    done
+    timed_stage 'Deploy OBSR and storage' deploy \
+        -f "$here/values-storage.yaml" -f "$here/values-build.yaml" \
+        --set-string "global.image.registry=$registry" \
+        --set-string "srcstore.shards[0].externalOrigin=https://storage.$domain:8443" \
+        --set-string "repostore.shards[0].externalOrigin=https://storage.$domain:8443" \
+        "${app_values[@]}"
+    timed_stage 'Deploy the privileged development worker' deploy_worker \
+        --set-string "global.image.registry=$registry" --set-string "worker.image.tag=$tag" \
+        --set-string worker.image.pullPolicy=Never \
+        --set-string "worker.podAnnotations.quickstart-image-id=${image_ids[worker]}"
+    timed_stage 'Wait for the OBSR and worker rollouts' quickstart_rollout
+    timed_stage 'Prepare the Leap build root' cargo run --locked -q -p obsr-compat-qa -- \
+        e2e base-archive --cache "$work/rpms" --out "$work/base.cpio"
+    timed_stage 'Seed obsr-quickstart:base' quickstart_seed "$api" "$download_url" "$work/base.cpio"
+
+    oscrc=$(mktemp "$state/oscrc.XXXXXXXX")
+    printf '[general]\napiurl=%s\n\n[%s]\ncafile=%s\n' "$api" "$api" "$state/ca.crt" >"$oscrc"
+    mv -- "$oscrc" "$state/oscrc"
+    printf '\nAPI: %s\nWeb UI: https://build.%s:8443/\nDownloads: %s\nCA: %s\nosc config: %s\n' \
+        "$api" "$domain" "$download_url" "$state/ca.crt" "$state/oscrc"
+    printf 'View generated credentials in a private terminal: %q creds\nNext steps: docs/quickstart.md\n' "$0"
+)
 
 image_smoke() (
     export LC_ALL=C
@@ -437,7 +578,7 @@ image_smoke() (
 )
 
 usage() {
-    printf 'Usage: %s {up|down [--purge]|status|check|deploy [helm args]|deploy-worker [helm args]|load-image IMAGE...|image-smoke ADMIN_IMAGE|creds}\n' "$0"
+    printf 'Usage: %s {up|down [--purge]|status|check|deploy [helm args]|deploy-worker [helm args]|build-images TAG [TARGET...]|load-image IMAGE...|quickstart [--skip-build]|image-smoke ADMIN_IMAGE|creds}\n' "$0"
 }
 choose_domain
 case ${1:-} in
@@ -462,7 +603,9 @@ case ${1:-} in
         ;;
     deploy) shift; deploy "$@" ;;
     deploy-worker) shift; deploy_worker "$@" ;;
+    build-images) shift; build_images "$@" ;;
     load-image) shift; [[ $# -gt 0 ]] || die 'supply at least one image'; load_image "$@" ;;
+    quickstart) shift; quickstart "$@" ;;
     image-smoke) [[ $# == 2 ]] || die 'use image-smoke ADMIN_IMAGE'; image_smoke "$2" ;;
     creds)
         [[ $# == 1 ]] || die 'creds takes no arguments'
