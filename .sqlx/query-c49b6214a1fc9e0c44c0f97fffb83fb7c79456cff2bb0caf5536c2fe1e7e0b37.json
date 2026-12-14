@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT j.id, j.attempt, j.repository_id, j.arch, j.package_name, j.job_name,\n                   j.srcmd5, j.verifymd5, j.meta, j.meta_md5,\n                   j.result AS \"result!\", j.manifest AS \"manifest!: Json<Vec<ResultFile>>\",\n                   t.attempt AS \"sign_attempt?\", t.key_fingerprint AS \"key_fingerprint?\",\n                   t.signed_outputs AS \"signed_outputs?\"\n               FROM repositories r JOIN build_jobs j ON j.repository_id = r.id\n               LEFT JOIN sign_tasks t ON t.job_id = j.id AND t.job_attempt = j.attempt\n                   AND t.state = 'succeeded'\n               WHERE j.repo_shard_id = $1 AND j.state = 'finished'\n               ORDER BY j.id LIMIT $2 FOR KEY SHARE OF r SKIP LOCKED FOR UPDATE OF j SKIP LOCKED",
+  "query": "SELECT j.id, j.attempt, j.repository_id, j.arch, j.package_name, j.job_name,\n                   j.srcmd5, j.verifymd5, j.meta, j.meta_md5,\n                   j.result AS \"result!\", j.manifest AS \"manifest!: Json<Vec<ResultFile>>\",\n                   t.attempt AS \"sign_attempt?\", t.key_fingerprint AS \"key_fingerprint?\",\n                   t.signed_outputs::text AS \"signed_outputs?\"\n               FROM repositories r JOIN build_jobs j ON j.repository_id = r.id\n               LEFT JOIN sign_tasks t ON t.job_id = j.id AND t.job_attempt = j.attempt\n                   AND t.state = 'succeeded'\n               WHERE j.repo_shard_id = $1 AND j.state = 'finished'\n               ORDER BY j.id LIMIT $2 FOR KEY SHARE OF r SKIP LOCKED FOR UPDATE OF j SKIP LOCKED",
   "describe": {
     "columns": [
       {
@@ -160,13 +160,8 @@
       {
         "ordinal": 14,
         "name": "signed_outputs?",
-        "type_info": "Jsonb",
-        "origin": {
-          "Table": {
-            "table": "sign_tasks",
-            "name": "signed_outputs"
-          }
-        }
+        "type_info": "Text",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -190,8 +185,8 @@
       true,
       false,
       true,
-      true
+      null
     ]
   },
-  "hash": "5554988476e25092eb343fade327d33dbf57bba405a39950ebdab30b535c74da"
+  "hash": "c49b6214a1fc9e0c44c0f97fffb83fb7c79456cff2bb0caf5536c2fe1e7e0b37"
 }

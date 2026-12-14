@@ -1661,6 +1661,7 @@ async fn missing_corrupt_and_old_signing_outputs_are_rejected_per_import() {
     let signer = PgSignTaskQueue::new(fixture.test.db());
     let mut attempts = Vec::new();
     for package in [
+        "deeply-nested",
         "missing",
         "malformed",
         "wrong-source",
@@ -1686,26 +1687,30 @@ async fn missing_corrupt_and_old_signing_outputs_are_rejected_per_import() {
         attempts.push(lease.job);
     }
     let [
+        nested_job,
         missing_job,
         malformed_job,
         wrong_source_job,
         wrong_sign_job,
         old_job,
         valid_job,
-    ]: [_; 6] = attempts.try_into().expect("six import candidates");
+    ]: [_; 7] = attempts.try_into().expect("seven import candidates");
     sqlx::query(
         "UPDATE sign_tasks SET signed_outputs = CASE job_id
              WHEN $1 THEN NULL
              WHEN $2 THEN '{\"files\": false}'::jsonb
              WHEN $3 THEN jsonb_set(signed_outputs, '{files,0,source_name}', '\"other.apk\"')
              WHEN $4 THEN jsonb_set(signed_outputs, '{sign_attempt}', to_jsonb(attempt + 1))
+             WHEN $5 THEN jsonb_set(signed_outputs, '{files}',
+                 (repeat('[', 130) || 'null' || repeat(']', 130))::jsonb)
              ELSE signed_outputs
-         END WHERE job_id IN ($1, $2, $3, $4)",
+         END WHERE job_id IN ($1, $2, $3, $4, $5)",
     )
     .bind(missing_job.id.get())
     .bind(malformed_job.id.get())
     .bind(wrong_source_job.id.get())
     .bind(wrong_sign_job.id.get())
+    .bind(nested_job.id.get())
     .execute(pool)
     .await
     .expect("simulate missing, undecodable, and mismatched manifests");
@@ -1735,6 +1740,7 @@ async fn missing_corrupt_and_old_signing_outputs_are_rejected_per_import() {
     );
     let mut tx = fixture.begin().await;
     let [
+        nested,
         missing,
         malformed,
         wrong_source,
@@ -1742,7 +1748,7 @@ async fn missing_corrupt_and_old_signing_outputs_are_rejected_per_import() {
         old,
         ready,
         legacy,
-    ]: [_; 7] = PgBuildJobs
+    ]: [_; 8] = PgBuildJobs
         .claim_imports(&mut tx, fixture.shard, 10)
         .await
         .expect("corrupt signing rows must not abort the batch")
@@ -1750,6 +1756,7 @@ async fn missing_corrupt_and_old_signing_outputs_are_rejected_per_import() {
         .expect("no job silently disappears");
     assert_eq!(
         [
+            nested.job,
             missing.job,
             malformed.job,
             wrong_source.job,
@@ -1759,6 +1766,7 @@ async fn missing_corrupt_and_old_signing_outputs_are_rejected_per_import() {
             legacy.job,
         ],
         [
+            nested_job,
             missing_job,
             malformed_job,
             wrong_source_job,
@@ -1778,10 +1786,13 @@ async fn missing_corrupt_and_old_signing_outputs_are_rejected_per_import() {
     );
     assert_eq!(old.key_fingerprint, None);
     assert_eq!(old.sign_attempt, None);
-    for import in [missing, malformed, wrong_source, wrong_sign, old] {
+    for import in [nested, missing, malformed, wrong_source, wrong_sign, old] {
         assert_eq!(import.manifest, manifest);
         assert!(
-            import.signed_outputs(SignedFormat::Apk).is_err(),
+            matches!(
+                import.signed_outputs(SignedFormat::Apk),
+                Err(BuildError::InvalidSignedOutputs(_))
+            ),
             "must not fall back to the unsigned manifest for {:?}",
             import.job,
         );
