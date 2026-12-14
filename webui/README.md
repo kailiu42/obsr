@@ -29,6 +29,9 @@ errors still in the buffer, even with highlighting off. Turn **Follow**
 back on to return to live output.
 
 Select **Binaries** beside a package build target to see its files.
+For a build flavor such as `app:debug`, use that row in the project
+**Monitor**. Its binaries and logs belong to the flavor, while **Overview**
+and the other package tabs open the source package `app`.
 Permission to view the list does not guarantee download access.
 
 ## Managing projects and the site

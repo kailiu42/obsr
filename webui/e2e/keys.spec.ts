@@ -77,6 +77,12 @@ test("generates, downloads, extends, replaces and retires a project's signing ke
   const deleteKey = page.getByRole("button", { name: "Delete signing key" });
   await expect(downloadKey).toHaveCount(0);
   await generateKey.click();
+  const generate = page.getByRole("dialog", { name: "Generate signing key" });
+  await expect(generate).toHaveAccessibleDescription(
+    /will replace any existing key owned by this project/i,
+  );
+  expect(writes).toEqual([]);
+  await generate.getByRole("button", { name: "Generate signing key" }).click();
   await expect(page.getByText("This project’s own key")).toBeVisible();
   await expect(page.getByText(own.fingerprint)).toBeVisible();
   await expect(page.getByText(own.algorithm, { exact: true })).toBeVisible();
@@ -143,6 +149,59 @@ test("generates, downloads, extends, replaces and retires a project's signing ke
   await expect(deleteKey).toHaveCount(0);
   await expect(generateKey).toBeVisible();
   expect(writes.at(-1)).toBe("delete");
+});
+
+test("blocks generation from a cached response while checking for an existing key", async ({
+  page,
+}) => {
+  let key: Schema["PublicProjectKey"] | null = null;
+  let refresh = Promise.resolve();
+  const writes: unknown[] = [];
+  await page.route(apiPath, async (route) => {
+    const request = route.request();
+    if (request.method() === "GET") {
+      await refresh;
+      return route.fulfill({
+        json: {
+          key,
+          permissions: { create: true, extend: !!key, delete: !!key },
+        } satisfies Schema["ProjectKeyResponse"],
+      });
+    }
+    writes.push(request.postDataJSON());
+    key = { ...own, fingerprint: replacement };
+    await route.fulfill({ status: 204 });
+  });
+
+  await page.goto(keyPage);
+  const generateKey = page.getByRole("button", {
+    name: "Generate signing key",
+  });
+  await expect(generateKey).toBeEnabled();
+  await page.getByRole("link", { name: "Overview", exact: true }).click();
+  key = own;
+  let finishRefresh!: () => void;
+  refresh = new Promise<void>((resolve) => {
+    finishRefresh = resolve;
+  });
+  try {
+    await page.getByRole("link", { name: "Signing Key", exact: true }).click();
+    await expect(generateKey).toBeDisabled();
+    expect(writes).toEqual([]);
+  } finally {
+    finishRefresh();
+  }
+
+  await expect(page.getByText(own.fingerprint)).toBeVisible();
+  await page.getByRole("button", { name: "Replace signing key" }).click();
+  const replace = page.getByRole("dialog", { name: "Replace signing key" });
+  await expect(replace).toHaveAccessibleDescription(
+    /will replace any existing key owned by this project/i,
+  );
+  expect(writes).toEqual([]);
+  await replace.getByRole("button", { name: "Replace signing key" }).click();
+  await expect(page.getByText(replacement)).toBeVisible();
+  expect(writes).toEqual([{ action: "create" }]);
 });
 
 test("shows the global fallback key without write controls when signed out", async ({

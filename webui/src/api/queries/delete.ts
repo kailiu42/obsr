@@ -1,4 +1,5 @@
 import { useMutation, type QueryFilters } from "@tanstack/react-query";
+import { sourcePackageName } from "../../build/sourcePackage";
 import { api, sessionOptions } from "../client";
 import { ProblemError } from "../problem";
 import { invalidatePermissions } from "../problemMessage";
@@ -42,6 +43,8 @@ export function useDeleteResource(project: string, pkg?: string) {
     },
     async onSuccess(_data, { onDeleted }, _result, { client }) {
       const projectScope = ["project", project] as const;
+      const belongsToPackage = (name: unknown) =>
+        typeof name === "string" && sourcePackageName(name) === pkg;
       const deleted: QueryFilters =
         pkg === undefined
           ? { queryKey: projectScope }
@@ -49,11 +52,11 @@ export function useDeleteResource(project: string, pkg?: string) {
               queryKey: projectScope,
               predicate: ({ queryKey: [, , scope, name, resultPackage] }) =>
                 scope === "results"
-                  ? resultPackage === pkg
+                  ? belongsToPackage(resultPackage)
                   : (scope === "package" ||
                       scope === "document" ||
                       scope === "log") &&
-                    name === pkg,
+                    belongsToPackage(name),
             };
       const refresh: QueryFilters =
         pkg === undefined
@@ -63,7 +66,7 @@ export function useDeleteResource(project: string, pkg?: string) {
               predicate: ({ queryKey: [, , scope, , resultPackage] }) =>
                 scope === "overview" ||
                 scope === "packages" ||
-                (scope === "results" && resultPackage !== pkg),
+                (scope === "results" && !belongsToPackage(resultPackage)),
             };
 
       await Promise.all([

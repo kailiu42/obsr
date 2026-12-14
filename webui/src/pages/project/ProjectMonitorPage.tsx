@@ -8,6 +8,7 @@ import { useId, useMemo } from "react";
 import type { Schema } from "../../api/client";
 import { BuildLogBadge, BuildStatusBadge } from "../../build/BuildStatusBadge";
 import { ResultsHeading } from "../../build/ResultsHeading";
+import { sourcePackageName } from "../../build/sourcePackage";
 import { buildCodes, buildStatuses } from "../../build/status";
 import { useResultsStream } from "../../build/useResultsStream";
 import { VirtualTable } from "../../components/VirtualTable";
@@ -86,7 +87,7 @@ export function ProjectMonitorPage() {
         cell: (row: Row) => (
           <Link
             to="/package/show/$project/$package"
-            params={{ project, package: row.package }}
+            params={{ project, package: sourcePackageName(row.package) }}
           >
             {row.package}
           </Link>
@@ -95,12 +96,28 @@ export function ProjectMonitorPage() {
       ...visible.map(({ target, column }) => ({
         header: `${target.repository} / ${target.arch} (${target.state})`,
         cell: (row: Row) => (
-          <BuildLogBadge
-            project={project}
-            row={row}
-            target={target}
-            column={column}
-          />
+          <span className="d-inline-flex align-items-center gap-2">
+            <BuildLogBadge
+              project={project}
+              row={row}
+              target={target}
+              column={column}
+            />
+            {row.codes[column] != null && (
+              <Link
+                to="/package/binaries/$project/$package/$repository/$arch"
+                params={{
+                  project,
+                  package: row.package,
+                  repository: target.repository,
+                  arch: target.arch,
+                }}
+                aria-label={`Binaries: ${row.package} ${target.repository} ${target.arch}`}
+              >
+                Binaries
+              </Link>
+            )}
+          </span>
         ),
       })),
     ],

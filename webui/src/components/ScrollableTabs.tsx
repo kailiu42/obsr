@@ -1,4 +1,5 @@
 import { Link, type RouteComponent, useParams } from "@tanstack/react-router";
+import { sourcePackageName } from "../build/sourcePackage";
 import { PageHeading } from "../pages/PageHeading";
 
 const projectTabs = [
@@ -19,11 +20,12 @@ const packageTabs = [
 
 export function withTabs(Page: RouteComponent): RouteComponent {
   function ResourceLayout() {
-    const { project, package: pkg } = useParams({ strict: false });
+    const { project, package: name } = useParams({ strict: false });
     if (!project) throw new Error("Missing project");
+    const pkg = name && sourcePackageName(name);
     return (
       <>
-        <PageHeading title={pkg ?? project} />
+        <PageHeading title={name ?? project} />
         <nav
           className="resource-tabs nav nav-tabs"
           aria-label={pkg ? "Package" : "Project"}

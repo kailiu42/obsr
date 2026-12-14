@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import type { Schema } from "../src/api/client";
+import { matrix } from "../src/test/fixtures/p1";
 import { checkA11y, expect, test } from "./support/mockApi";
 
 const packageRoute = "/package/show/Factory/hello";
@@ -64,6 +65,98 @@ test("opens a build target from the package overview and saves the original RPM"
     page.getByText("No binaries are available for this build target."),
   ).toBeVisible();
   await expect(table).toHaveCount(0);
+});
+
+test("downloads a flavor-only artifact from the monitor and returns to its source package", async ({
+  page,
+}) => {
+  const flavor = "hello:tools";
+  const target =
+    "/ui-api/v1/projects/Factory/packages/hello%3Atools/repositories/standard/aarch64/binaries";
+  const payload = Buffer.from([0, 0xff, 0x80, 0x0a]);
+  const filename = "hello-tools-1.0-1.aarch64.rpm";
+  await page.route(
+    (url) =>
+      url.pathname === "/ui-api/v1/projects/Factory/results" &&
+      !url.searchParams.has("package"),
+    (route) =>
+      route.fulfill({
+        json: {
+          cursor: matrix.cursor,
+          targets: matrix.targets.slice(0, 2),
+          rows: [
+            {
+              package: "hello",
+              details: {},
+              codes: ["succeeded", "succeeded"],
+            },
+            { package: flavor, details: {}, codes: [null, "succeeded"] },
+          ],
+        } satisfies Schema["ResultMatrix"],
+      }),
+  );
+  await page.route(`${binariesApi}/aarch64/binaries`, (route) =>
+    route.fulfill({ json: [] }),
+  );
+  await page.route(
+    (url) => url.pathname === target,
+    (route) =>
+      route.fulfill({
+        json: [{ filename, size: payload.length, mtime: 0 }],
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === `${target}/${filename}`,
+    (route) =>
+      route.fulfill({ body: payload, contentType: "application/x-rpm" }),
+  );
+
+  await page.goto("/project/monitor/Factory");
+  const row = page.getByRole("row").filter({
+    has: page.getByRole("rowheader", { name: flavor, exact: true }),
+  });
+  await expect(
+    row.getByRole("link", { name: flavor, exact: true }),
+  ).toHaveAttribute("href", packageRoute);
+  await expect(
+    row.getByRole("link", {
+      name: `succeeded: ${flavor} standard aarch64 build log`,
+    }),
+  ).toHaveAttribute(
+    "href",
+    `/package/live_build_log/Factory/${flavor}/standard/aarch64`,
+  );
+  await row
+    .getByRole("link", { name: `Binaries: ${flavor} standard aarch64` })
+    .click();
+  await expect(page).toHaveURL(
+    `/package/binaries/Factory/${flavor}/standard/aarch64`,
+  );
+  const table = page.getByRole("table", { name: "Build artifacts" });
+  await expect(table.getByRole("rowheader", { name: filename })).toBeVisible();
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    table.getByRole("button", { name: `Download ${filename}` }).click(),
+  ]);
+  expect(download.suggestedFilename()).toBe(filename);
+  expect(await readFile(await download.path())).toEqual(payload);
+
+  await expect(
+    page
+      .getByRole("navigation", { name: "Breadcrumb" })
+      .getByRole("link", { name: "hello", exact: true }),
+  ).toHaveAttribute("href", packageRoute);
+  await page
+    .getByRole("navigation", { name: "Package", exact: true })
+    .getByRole("link", { name: "Overview" })
+    .click();
+  await expect(page).toHaveURL(packageRoute);
+  await expect(page.getByRole("link", { name: "hello.spec" })).toBeVisible();
+
+  await page.getByRole("link", { name: "Binaries: standard aarch64" }).click();
+  await expect(
+    page.getByText("No binaries are available for this build target."),
+  ).toBeVisible();
 });
 
 test("lists a flavor's artifacts without saving forbidden or missing files", async ({

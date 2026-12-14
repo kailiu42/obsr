@@ -32,7 +32,7 @@ const configuration = {
 } satisfies Schema["InstanceConfiguration"];
 const workers = {
   workers: { online: 3, building: 2, available: 2, down: 1, dead: 1, away: 0 },
-  building_job_count: 2,
+  building_job_count: 4,
   waiting: [{ arch: "x86_64", jobs: 4 }],
   blocked: [{ arch: "aarch64", jobs: 2 }],
   schedulers: [
@@ -45,6 +45,13 @@ const workers = {
     },
   ],
   building_jobs: [
+    ...["_product:demo", "_patchinfo:42"].map((name, index) => ({
+      worker_id: `generated-${index}`,
+      host_arch: "x86_64",
+      arch: "x86_64",
+      start_time: 1_790_000_000,
+      target: { project: "Factory", repository: "standard", package: name },
+    })),
     {
       worker_id: "builder-1",
       host_arch: "x86_64",
@@ -133,7 +140,9 @@ test("an administrator can open both admin pages from the Site Admin menu", asyn
   await page.getByRole("link", { name: "Worker Monitor", exact: true }).click();
   await expect(page).toHaveURL("/admin/workers");
   await expect(
-    page.getByRole("heading", { name: "Current jobs (2)" }),
+    page.getByRole("heading", {
+      name: `Current jobs (${workers.building_job_count})`,
+    }),
   ).toBeVisible();
 });
 
@@ -271,6 +280,11 @@ test("worker monitor refreshes an architecture snapshot without exposing masked 
   await expect(
     current.getByRole("link", { name: "Factory / widgets:debug" }),
   ).toHaveAttribute("href", "/package/show/Factory/widgets");
+  for (const name of ["_product:demo", "_patchinfo:42"]) {
+    await expect(
+      current.getByRole("link", { name: `Factory / ${name}` }),
+    ).toHaveAttribute("href", `/package/show/Factory/${name}`);
+  }
   const masked = current.getByRole("row", { name: /builder-2/ });
   await expect(masked.getByRole("cell", { name: "Restricted" })).toBeVisible();
   await expect(masked.getByRole("link")).toHaveCount(0);

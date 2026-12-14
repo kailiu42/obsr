@@ -32,26 +32,29 @@ export function FlagMatrix({
   const source = useQuery({ ...flagsOptions(project), enabled: hasTargets });
   const save = useReplaceFlags(project);
   const session = useSession();
+  const showFlags = hasTargets && source.data?.body.targets.length !== 0;
 
   return (
     <section className="mt-4">
       <h2 id={headingId}>Build flags</h2>
-      {hasTargets ? (
-        <>
-          <p id={helpId}>
-            Inherit removes the rule for that build target and uses a broader
-            rule or the default instead.
-          </p>
-          <AssignmentEditor
-            title="Flags"
-            source={source}
-            save={save}
-            mayEdit={Boolean(!session.isError && session.data?.user && mayEdit)}
-            refreshPermissions={refreshPermissions}
-          >
-            {({ flags }, update) => {
-              const cell = flagCells(flags);
-              return (
+      {showFlags ? (
+        <AssignmentEditor
+          title="Flags"
+          source={source}
+          save={save}
+          mayEdit={Boolean(!session.isError && session.data?.user && mayEdit)}
+          refreshPermissions={refreshPermissions}
+        >
+          {(settings, update) => {
+            const cell = flagCells(settings);
+            return (
+              <>
+                <p id={helpId}>
+                  Inherit removes the rule for that build target and uses a
+                  broader rule or the default instead.
+                  {settings.maintenanceRelease &&
+                    " Changing the first or last Build rule may add rules to keep other build targets unchanged."}
+                </p>
                 <div
                   className="table-responsive"
                   role="region"
@@ -73,70 +76,68 @@ export function FlagMatrix({
                       </tr>
                     </thead>
                     <tbody>
-                      {repositories.flatMap(({ name, archs }) =>
-                        archs.map((arch) => (
-                          <tr key={`${name}/${arch}`}>
-                            <th scope="row" className="text-nowrap">
-                              {name} / {arch}
-                            </th>
-                            {columns.map(([kind, label]) => {
-                              const { direct, inherited } = cell(
-                                kind,
-                                name,
-                                arch,
-                              );
-                              const inheritance =
-                                inherited === "enable" ? "enabled" : "disabled";
-                              const inheritLabel = `Inherit (${inheritance})`;
-                              return (
-                                <td key={kind} className="text-nowrap">
-                                  {update ? (
-                                    <select
-                                      className="form-select"
-                                      name={`${kind}/${name}/${arch}`}
-                                      aria-label={`${label} for ${name} / ${arch}`}
-                                      aria-describedby={helpId}
-                                      value={direct}
-                                      onChange={(event) => {
-                                        const choice = event.target
-                                          .value as FlagChoice;
-                                        update(({ flags }) => ({
-                                          flags: setFlagCell(
-                                            flags,
-                                            kind,
-                                            name,
-                                            arch,
-                                            choice,
-                                          ),
-                                        }));
-                                      }}
-                                    >
-                                      <option value="inherit">
-                                        {inheritLabel}
-                                      </option>
-                                      <option value="enable">Enabled</option>
-                                      <option value="disable">Disabled</option>
-                                    </select>
-                                  ) : direct === "inherit" ? (
-                                    inheritLabel
-                                  ) : direct === "enable" ? (
-                                    "Enabled"
-                                  ) : (
-                                    "Disabled"
-                                  )}
-                                </td>
-                              );
-                            })}
-                          </tr>
-                        )),
-                      )}
+                      {settings.targets.map(({ repository: name, arch }) => (
+                        <tr key={`${name}/${arch}`}>
+                          <th scope="row" className="text-nowrap">
+                            {name} / {arch}
+                          </th>
+                          {columns.map(([kind, label]) => {
+                            const { direct, inherited } = cell(
+                              kind,
+                              name,
+                              arch,
+                            );
+                            const inheritance =
+                              inherited === "enable" ? "enabled" : "disabled";
+                            const inheritLabel = `Inherit (${inheritance})`;
+                            return (
+                              <td key={kind} className="text-nowrap">
+                                {update ? (
+                                  <select
+                                    className="form-select"
+                                    name={`${kind}/${name}/${arch}`}
+                                    aria-label={`${label} for ${name} / ${arch}`}
+                                    aria-describedby={helpId}
+                                    value={direct}
+                                    onChange={(event) => {
+                                      const choice = event.target
+                                        .value as FlagChoice;
+                                      update((current) =>
+                                        setFlagCell(
+                                          current,
+                                          kind,
+                                          name,
+                                          arch,
+                                          choice,
+                                        ),
+                                      );
+                                    }}
+                                  >
+                                    <option value="inherit">
+                                      {inheritLabel}
+                                    </option>
+                                    <option value="enable">Enabled</option>
+                                    <option value="disable">Disabled</option>
+                                  </select>
+                                ) : direct === "inherit" ? (
+                                  inheritLabel
+                                ) : direct === "enable" ? (
+                                  "Enabled"
+                                ) : (
+                                  "Disabled"
+                                )}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      ))}
                     </tbody>
                   </table>
                 </div>
-              );
-            }}
-          </AssignmentEditor>
-        </>
+              </>
+            );
+          }}
+        </AssignmentEditor>
       ) : (
         <p>Configure a repository with an architecture to edit target flags.</p>
       )}

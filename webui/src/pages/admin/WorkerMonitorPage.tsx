@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { useId, type ReactNode } from "react";
 import type { Schema } from "../../api/client";
 import { workerStatusOptions } from "../../api/queries/instance";
+import { sourcePackageName } from "../../build/sourcePackage";
 import { adminAccessDenied, AdminPage, adminProblemMessage } from "./AdminPage";
 
 type Snapshot = Schema["WorkerOverview"];
@@ -232,7 +233,7 @@ function Jobs({ jobs }: { jobs: Snapshot["building_jobs"] }) {
                   to="/package/show/$project/$package"
                   params={{
                     project: target.project,
-                    package: target.package.replace(/:.*/, ""),
+                    package: sourcePackageName(target.package),
                   }}
                   search={{}}
                 >

@@ -225,6 +225,9 @@ test("filters on visible target columns and restores all filters from the URL", 
     "href",
     "/package/live_build_log/Factory/hello/testing/aarch64",
   );
+  await expect(
+    page.getByRole("link", { name: "Binaries: hello testing aarch64" }),
+  ).toHaveAttribute("href", "/package/binaries/Factory/hello/testing/aarch64");
   await page.getByRole("button", { name: "Clear filters" }).click();
   await expect(page).toHaveURL(monitor);
   await expect(page.getByText("5000 of 5000 packages")).toBeVisible();
@@ -248,7 +251,7 @@ test("links target counts to the monitor and package results to the matching log
   ).toHaveAttribute("href", log);
 });
 
-test("keeps future codes visible and filterable and renders null cells without a log link", async ({
+test("keeps future codes visible and filterable and renders null cells without links", async ({
   page,
 }) => {
   // An unrecognized code can also be a name inherited from Object.prototype.
@@ -312,4 +315,41 @@ test("keeps future codes visible and filterable and renders null cells without a
   await expect(emptyCell.getByRole("link")).toHaveCount(0);
   await status.selectOption(code);
   await expect(page.getByText("1 of 2 packages")).toBeVisible();
+});
+
+test("opens generated packages from the monitor without stripping their names", async ({
+  page,
+}) => {
+  const generated = ["_product:demo", "_patchinfo:42"];
+  await page.route(
+    (url) =>
+      url.pathname === "/ui-api/v1/projects/Factory/results" &&
+      !url.searchParams.has("package"),
+    (route) =>
+      route.fulfill({
+        json: {
+          cursor: matrix.cursor,
+          targets: matrix.targets.slice(0, 1),
+          rows: generated.map((packageName) => ({
+            package: packageName,
+            codes: ["succeeded"],
+            details: {},
+          })),
+        } satisfies Schema["ResultMatrix"],
+      }),
+  );
+  for (const packageName of generated) {
+    await page.goto(monitor);
+    await page
+      .getByRole("rowheader", { name: packageName, exact: true })
+      .getByRole("link", { name: packageName, exact: true })
+      .click();
+    await expect(page).toHaveURL(`/package/show/Factory/${packageName}`);
+    await expect(
+      page.getByRole("heading", { name: packageName, level: 1 }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("heading", { name: "Source Files" }),
+    ).toBeVisible();
+  }
 });

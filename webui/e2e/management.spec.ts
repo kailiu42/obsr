@@ -1,11 +1,12 @@
 import type { Page } from "@playwright/test";
 import { type Schema } from "../src/api/client";
 import { anonymous, authenticated } from "../src/test/fixtures";
-import { project } from "../src/test/fixtures/p1";
+import { project, projectMeta } from "../src/test/fixtures/p1";
 import { checkA11y, expect, test } from "./support/mockApi";
 
 const projectPath = "/ui-api/v1/projects/Factory";
 const flagsPath = `${projectPath}/flags`;
+const metaPath = `${projectPath}/meta`;
 const rolesPath = `${projectPath}/roles`;
 const packageRolesPath = `${projectPath}/packages/hello/roles`;
 
@@ -63,6 +64,9 @@ async function mockProjection<
   });
   return {
     writes,
+    get etag() {
+      return etag;
+    },
     replace(next: T) {
       body = next;
       etag = `"projection-${++version}"`;
@@ -70,12 +74,25 @@ async function mockProjection<
   };
 }
 
+async function mockFlags(
+  page: Page,
+  flags: Schema["BuildRule"][],
+  kind?: "maintenance_release",
+) {
+  const state = await mockProjection(page, flagsPath, { flags });
+  await page.route(metaPath, (route) =>
+    route.fulfill({
+      json: projectMeta(project, kind),
+      headers: { ETag: state.etag },
+    }),
+  );
+  return state;
+}
+
 test("updates target flags without rewriting broader rules", async ({
   page,
 }) => {
-  const state = await mockProjection(page, flagsPath, {
-    flags: [...broadRules, targetRule],
-  } satisfies Schema["BuildRules"]);
+  const state = await mockFlags(page, [...broadRules, targetRule]);
   await page.goto("/repositories/Factory");
   const matrix = page.getByRole("table", {
     name: "Project build flag overrides by target",
@@ -118,6 +135,121 @@ test("updates target flags without rewriting broader rules", async ({
     },
   ]);
 });
+
+test("the first maintenance build rule leaves the other architecture disabled and editable", async ({
+  page,
+}) => {
+  const state = await mockFlags(page, [], "maintenance_release");
+  await page.goto("/repositories/Factory");
+  const buildCell = (arch: string) =>
+    page
+      .getByRole("row", { name: new RegExp(`^standard / ${arch}`) })
+      .getByRole("cell")
+      .first();
+  await expect(buildCell("x86_64")).toHaveText("Inherit (disabled)");
+  await expect(buildCell("aarch64")).toHaveText("Inherit (disabled)");
+  const edit = page.getByRole("button", { name: "Edit flags" });
+  const save = page.getByRole("button", { name: "Save flags" });
+  const chooseBuild = (arch: string) =>
+    page.getByLabel(`Build for standard / ${arch}`, { exact: true });
+  await edit.click();
+  await chooseBuild("x86_64").selectOption("disable");
+  await expect(chooseBuild("aarch64").locator("option:checked")).toHaveText(
+    "Inherit (disabled)",
+  );
+  await save.click();
+  await expect(page.getByText("Flags saved")).toBeVisible();
+  const fallback = { kind: "build", state: "disable" };
+  expect(state.writes).toEqual([
+    { etag: '"projection-1"', body: { flags: [targetRule, fallback] } },
+  ]);
+
+  await edit.click();
+  await chooseBuild("aarch64").selectOption("enable");
+  await save.click();
+  await expect(page.getByText("Flags saved")).toBeVisible();
+  expect(state.writes[1]).toEqual({
+    etag: '"projection-2"',
+    body: {
+      flags: [
+        targetRule,
+        fallback,
+        { ...targetRule, arch: "aarch64", state: "enable" },
+      ],
+    },
+  });
+  await page.reload();
+  await expect(buildCell("x86_64")).toHaveText("Disabled");
+  await expect(buildCell("aarch64")).toHaveText("Enabled");
+});
+
+test("removing the last maintenance build rule leaves the other architecture enabled", async ({
+  page,
+}) => {
+  const explicit = { ...targetRule, state: "enable" } as const;
+  const state = await mockFlags(page, [explicit], "maintenance_release");
+  await page.goto("/repositories/Factory");
+  const target = page.getByRole("row", { name: /^standard \/ x86_64/ });
+  const other = page.getByRole("row", { name: /^standard \/ aarch64/ });
+  await expect(other.getByRole("cell").first()).toHaveText("Inherit (enabled)");
+  await page.getByRole("button", { name: "Edit flags" }).click();
+  const build = page.getByLabel("Build for standard / x86_64", { exact: true });
+  await expect(
+    build.getByRole("option", { name: "Inherit (disabled)" }),
+  ).toHaveCount(1);
+  await build.selectOption("inherit");
+  await page.getByRole("button", { name: "Save flags" }).click();
+  await expect(page.getByText("Flags saved")).toBeVisible();
+  expect(state.writes).toEqual([
+    {
+      etag: '"projection-1"',
+      body: {
+        flags: [
+          { kind: "build", state: "disable" },
+          { ...explicit, arch: "aarch64" },
+        ],
+      },
+    },
+  ]);
+  await expect(target.getByRole("cell").first()).toHaveText(
+    "Inherit (disabled)",
+  );
+  await expect(other.getByRole("cell").first()).toHaveText("Enabled");
+});
+
+for (const etag of ['"stale"', 'W/"projection-1"']) {
+  test(`does not offer flag editing with an unrelated Meta version ${etag}`, async ({
+    page,
+  }) => {
+    await mockFlags(page, [], "maintenance_release");
+    await page.route(metaPath, (route) =>
+      route.fulfill({ json: projectMeta(project), headers: { ETag: etag } }),
+    );
+    await page.goto("/repositories/Factory");
+    const error = page.getByRole("alert").filter({ hasText: "same version" });
+    await expect(error).toBeVisible();
+    await expect(page.getByRole("button", { name: "Edit flags" })).toHaveCount(
+      0,
+    );
+    await page.unroute(metaPath);
+    await page.route(metaPath, (route) =>
+      route.fulfill({
+        json: projectMeta(project, "maintenance_release"),
+        headers: { ETag: '"projection-1"' },
+      }),
+    );
+    await error.getByRole("button", { name: "Retry loading flags" }).click();
+    await expect(
+      page.getByRole("button", { name: "Edit flags" }),
+    ).toBeVisible();
+    await expect(
+      page
+        .getByRole("row", { name: /^standard \/ x86_64/ })
+        .getByRole("cell")
+        .first(),
+    ).toHaveText("Inherit (disabled)");
+  });
+}
 
 for (const [scope, overview, path, kind, id, removal] of [
   [
@@ -239,7 +371,7 @@ test("blocks a stale role replacement until the maintainer reloads", async ({
 test("requires a fresh flags version after a 428, even if the draft is cancelled", async ({
   page,
 }) => {
-  await mockProjection(page, flagsPath, { flags: [targetRule] });
+  await mockFlags(page, [targetRule]);
   await page.route(flagsPath, (route) =>
     route.request().method() === "PUT"
       ? route.fulfill({
@@ -274,7 +406,7 @@ test("requires a fresh flags version after a 428, even if the draft is cancelled
 test("displays flags and roles read-only for viewers without write access", async ({
   page,
 }) => {
-  await mockProjection(page, flagsPath, { flags: [targetRule] });
+  await mockFlags(page, [targetRule]);
   await mockProjection<Schema["RoleBindings"]>(page, rolesPath, initialRoles);
   await page.route("/ui-api/v1/session", (route) =>
     route.fulfill({ json: anonymous }),

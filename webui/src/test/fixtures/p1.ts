@@ -116,6 +116,22 @@ export const log = {
   truncated_before: false,
   job: { code: "succeeded", details: null, worker: null, started_at: null },
 } satisfies Schema["BuildLog"];
-export const meta = {
-  content: '<project name="Factory"/>',
-} satisfies Schema["MetaDocument"];
+export function projectMeta(
+  {
+    name,
+    repositories,
+  }: Pick<Schema["ProjectDetail"], "name" | "repositories">,
+  kind?: "maintenance_release",
+): Schema["MetaDocument"] {
+  const repos = repositories
+    .map(
+      ({ name, archs }) =>
+        `<repository name="${name}">${archs.map((arch) => `<arch>${arch}</arch>`).join("")}</repository>`,
+    )
+    .join("");
+  return {
+    content: `<project name="${name}"${kind ? ` kind="${kind}"` : ""}>${repos}</project>`,
+  };
+}
+
+export const meta = projectMeta(project);

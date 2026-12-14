@@ -10,11 +10,12 @@ import { useSession, useSessionExpired } from "../../auth";
 
 type KeyAction = keyof Schema["KeyPermissions"];
 
+const replaceLabel = "Replace signing key";
 const confirmation = {
   create: {
-    label: "Replace signing key",
+    label: "Generate signing key",
     description:
-      "This replaces the project’s current key. Anyone verifying newly signed builds will need the new public key.",
+      "Generating a new signing key will replace any existing key owned by this project. Anyone verifying newly signed builds will need the new public key.",
   },
   extend: {
     label: "Extend signing key",
@@ -84,36 +85,40 @@ function ProjectKey({ project }: { project: string }) {
   const change = useChangeProjectKey(project);
   const [dialog, setDialog] = useState<{
     action: KeyAction;
-    fingerprint: string;
+    fingerprint: string | null;
   } | null>(null);
   const id = useId();
   const cancel = useRef<HTMLButtonElement>(null);
   const duration = useRef<HTMLInputElement>(null);
   const publicKey = source.data?.key;
   const ownKey = publicKey?.source === "project" ? publicKey : null;
+  const fingerprint = ownKey?.fingerprint ?? null;
   const permissions =
     session.data?.user && !expired && !source.isError
       ? source.data?.permissions
       : undefined;
+  const refreshing = source.fetchStatus !== "idle";
+  const writesBlocked = refreshing || change.isPending;
   const canConfirm =
+    !writesBlocked &&
     dialog !== null &&
     permissions?.[dialog.action] &&
-    ownKey?.fingerprint === dialog.fingerprint;
+    fingerprint === dialog.fingerprint;
+  const dialogLabel =
+    dialog?.action === "create" && dialog.fingerprint !== null
+      ? replaceLabel
+      : dialog && confirmation[dialog.action].label;
   const error = change.error && problemMessage(change.error);
 
   function open(action: KeyAction) {
-    if (change.isPending || !permissions?.[action]) return;
-    if (ownKey) {
-      change.reset();
-      setDialog({ action, fingerprint: ownKey.fingerprint });
-    } else if (action === "create") {
-      change.mutate({ action });
-    }
+    if (writesBlocked || !permissions?.[action]) return;
+    change.reset();
+    setDialog({ action, fingerprint });
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!dialog || !canConfirm || change.isPending) return;
+    if (!dialog || !canConfirm) return;
     const { action } = dialog;
     const days = duration.current?.valueAsNumber;
     change.mutate(
@@ -163,6 +168,9 @@ function ProjectKey({ project }: { project: string }) {
           ) : (
             <p>No signing key is available for this project.</p>
           )}
+          {permissions && refreshing && !dialog && (
+            <p>Refreshing signing key and permissions…</p>
+          )}
           <div className="d-flex flex-wrap gap-2">
             {publicKey && (
               <button
@@ -185,17 +193,17 @@ function ProjectKey({ project }: { project: string }) {
               <button
                 type="button"
                 className={`btn ${ownKey ? "btn-outline-danger" : "btn-primary"}`}
-                disabled={change.isPending}
+                disabled={writesBlocked}
                 onClick={() => open("create")}
               >
-                {ownKey ? confirmation.create.label : "Generate signing key"}
+                {ownKey ? replaceLabel : confirmation.create.label}
               </button>
             )}
             {permissions?.extend && ownKey && (
               <button
                 type="button"
                 className="btn btn-outline-secondary"
-                disabled={change.isPending}
+                disabled={writesBlocked}
                 onClick={() => open("extend")}
               >
                 {confirmation.extend.label}
@@ -205,7 +213,7 @@ function ProjectKey({ project }: { project: string }) {
               <button
                 type="button"
                 className="btn btn-outline-danger"
-                disabled={change.isPending}
+                disabled={writesBlocked}
                 onClick={() => open("delete")}
               >
                 {confirmation.delete.label}
@@ -232,7 +240,7 @@ function ProjectKey({ project }: { project: string }) {
           <form method="post" onSubmit={submit}>
             <Modal.Header>
               <Modal.Title as="h2" id={`${id}-title`}>
-                {confirmation[dialog.action].label}
+                {dialogLabel}
               </Modal.Title>
             </Modal.Header>
             <Modal.Body>
@@ -258,7 +266,7 @@ function ProjectKey({ project }: { project: string }) {
                     step={1}
                     ref={duration}
                     aria-describedby={`${id}-days-help`}
-                    disabled={change.isPending || !canConfirm}
+                    disabled={!canConfirm}
                   />
                 </>
               )}
@@ -266,6 +274,8 @@ function ProjectKey({ project }: { project: string }) {
                 <p role="alert" className="alert alert-danger mt-3 mb-0">
                   {error}
                 </p>
+              ) : refreshing && !change.isPending ? (
+                <p className="mb-0">Refreshing signing key and permissions…</p>
               ) : !canConfirm && !change.isPending ? (
                 <p role="alert" className="alert alert-warning mb-0">
                   The signing key or your permissions have changed. Cancel and
@@ -286,11 +296,9 @@ function ProjectKey({ project }: { project: string }) {
               <button
                 type="submit"
                 className={`btn ${dialog.action === "extend" ? "btn-primary" : "btn-danger"}`}
-                disabled={change.isPending || !canConfirm}
+                disabled={!canConfirm}
               >
-                {change.isPending
-                  ? "Updating signing key…"
-                  : confirmation[dialog.action].label}
+                {change.isPending ? "Updating signing key…" : dialogLabel}
               </button>
             </Modal.Footer>
           </form>
