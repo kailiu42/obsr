@@ -1214,7 +1214,7 @@ impl BuildJobRepository for PgBuildJobs {
                    j.srcmd5, j.verifymd5, j.meta, j.meta_md5,
                    j.result AS "result!", j.manifest AS "manifest!: Json<Vec<ResultFile>>",
                    t.attempt AS "sign_attempt?", t.key_fingerprint AS "key_fingerprint?",
-                   t.signed_outputs AS "signed_outputs?"
+                   t.signed_outputs::text AS "signed_outputs?"
                FROM repositories r JOIN build_jobs j ON j.repository_id = r.id
                LEFT JOIN sign_tasks t ON t.job_id = j.id AND t.job_attempt = j.attempt
                    AND t.state = 'succeeded'
@@ -1244,8 +1244,8 @@ impl BuildJobRepository for PgBuildJobs {
                     key_fingerprint: row.key_fingerprint,
                     sign_attempt: row.sign_attempt,
                     signed_outputs: row.signed_outputs.ok_or("missing signed files").and_then(
-                        |value| {
-                            serde_json::from_value(value).map_err(|_| "malformed signing manifest")
+                        |text| {
+                            serde_json::from_str(&text).map_err(|_| "malformed signing manifest")
                         },
                     ),
                 })
