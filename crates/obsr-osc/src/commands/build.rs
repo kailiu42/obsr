@@ -292,7 +292,15 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
     )?;
     let (root, _lock) = lock_root(&root, &cwd, enter_existing)?;
     let mut command = build_command(general, rootless)?;
-    path_arg(&mut command, "--root=", &root);
+    // Keep the lock on the outer root shared by osc clients, not the VM mount.
+    if matches!(vm_type, Some(kind) if !matches!(kind, "lxc" | "nspawn")) {
+        path_arg(&mut command, "--root=", &root.join(".mount"));
+        path_arg(&mut command, "--vm-disk=", &root.join("img"));
+        path_arg(&mut command, "--vm-swap=", &root.join("swap"));
+        path_arg(&mut command, "--logfile=", &root.join(".build.log"));
+    } else {
+        path_arg(&mut command, "--root=", &root);
+    }
     command.arg("--norootforbuild");
     if shell {
         command.arg("--shell");
