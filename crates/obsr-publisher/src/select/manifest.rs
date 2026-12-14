@@ -30,7 +30,7 @@ pub(super) fn published_format(format: RepoFormat) -> PublishedFormat {
 pub(super) struct Manifest {
     version: u32,
     pub(super) format: RepoFormat,
-    policy_digest: Option<Sha256>,
+    pub(super) policy_digest: Option<Sha256>,
     pub(super) inputs: PublishInputs,
     pub(super) groups: Vec<Group>,
 }

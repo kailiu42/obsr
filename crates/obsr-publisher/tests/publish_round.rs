@@ -1,4 +1,6 @@
 pub mod common;
+#[path = "publish_round/unsupported_policy.rs"]
+mod unsupported_policy;
 
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;

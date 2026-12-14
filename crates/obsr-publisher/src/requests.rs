@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use obsr_config::components::PublisherSettings;
 use obsr_db::advisory;
 use obsr_db::build;
@@ -31,6 +31,7 @@ use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::round::Demand;
 use crate::{reconcile, round};
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(300);
@@ -253,13 +254,18 @@ impl Publisher {
         }))
     }
 
-    async fn pending(&self, conn: &mut PgConnection, id: i64, fence: Option<i64>) -> Result<bool> {
+    async fn pending(
+        &self,
+        conn: &mut PgConnection,
+        id: i64,
+        fence: Option<i64>,
+    ) -> Result<Demand> {
         let row = PgPublishedRepos.get(conn, id).await?;
         if row
             .as_ref()
             .is_some_and(|r| r.state == PublishState::Unpublished && Some(r.generation) > fence)
         {
-            return Ok(false);
+            return Ok(Demand::Covered);
         }
         self.needed(conn, id, row.as_ref()).await
     }
@@ -269,7 +275,7 @@ impl Publisher {
         conn: &mut PgConnection,
         id: i64,
         row: Option<&PublishedRepo>,
-    ) -> Result<bool> {
+    ) -> Result<Demand> {
         let serving = row
             .is_some_and(|r| r.current_snapshot.is_some() && r.state != PublishState::Unpublished);
         let empty = PublishInputs::new();
@@ -286,10 +292,10 @@ impl Publisher {
             .await?;
         // Keep the ordering lock only through Begin, never across a signing RPC.
         advisory::xact_lock(&mut tx, crate::PUBLISH_REQUEST, &id.to_string()).await?;
-        let generation = if self.pending(&mut tx, id, fence).await? {
-            Some(PgPublishedRepos.begin(&mut tx, id).await?)
-        } else {
-            None
+        let generation = match self.pending(&mut tx, id, fence).await? {
+            Demand::Publish => Some(PgPublishedRepos.begin(&mut tx, id).await?),
+            Demand::Covered => None,
+            Demand::Deferred(format) => bail!("no repository metadata generator for {format:?}"),
         };
         tx.commit().await?;
         Ok(generation)
@@ -301,7 +307,7 @@ impl Publisher {
             .pool()
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await?;
-        let covered = !self.pending(&mut tx, id, fence).await?;
+        let covered = self.pending(&mut tx, id, fence).await? == Demand::Covered;
         tx.commit().await?;
         Ok(covered)
     }
@@ -370,7 +376,7 @@ impl Publisher {
         advisory::xact_lock(&mut tx, crate::PUBLISH_REQUEST, &id.to_string()).await?;
         if let Some(row) = PgPublishedRepos.get(&mut tx, id).await?
             && row.state != PublishState::Unpublished
-            && self.needed(&mut tx, id, Some(&row)).await?
+            && self.needed(&mut tx, id, Some(&row)).await? != Demand::Covered
         {
             // Limit recovery work during a prolonged outage. Unlike scan hints,
             // outbox requests carry distinct production fences and never coalesce.

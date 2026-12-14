@@ -361,6 +361,17 @@ withdrawal is still pending for a served snapshot. A duplicate with no
 demand needs no `Begin`. A checkpoint lacking both policy fields denotes
 legacy RPM; a partial or invalid policy cannot establish coverage.
 
+Before filtering architectures, all clean, generation-matched `finished`
+checkpoints must agree on the repository policy. Conflicting completions
+keep the same request pending; a historical policy on an `unpublished`
+architecture does not vote. A withdrawn production fence is discarded
+before this comparison.
+
+If a requested generator is unavailable, a pending withdrawal can still
+remove groups from the sealed rpm-md tree. This round re-signs the reduced
+tree using only retained files. It commits the old inputs and policy digest
+with the captured withdrawals, so it cannot acknowledge the new format.
+
 `Withdraw` records a selective withdrawal under the same request lock;
 `Stage` captures the withdrawal with the inputs it filters. A withdrawal
 applies to inputs at or below its recorded full-index generation, including

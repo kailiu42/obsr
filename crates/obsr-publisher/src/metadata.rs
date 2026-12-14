@@ -3,13 +3,26 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use obsr_model::types::{ProjectName, Prp};
 use tokio::{fs, process::Command, time::timeout};
 
 use crate::{policy::RepoFormat, repo_file};
 
 const GENERATION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+pub(crate) enum Generator {
+    RpmMd,
+}
+
+impl Generator {
+    pub(crate) fn for_format(format: RepoFormat) -> Option<Self> {
+        match format {
+            RepoFormat::RpmMd => Some(Self::RpmMd),
+            RepoFormat::Debian | RepoFormat::Arch | RepoFormat::Apk => None,
+        }
+    }
+}
 
 pub(crate) struct Metadata {
     pub prp: Prp,
@@ -26,16 +39,15 @@ impl Metadata {
         format: RepoFormat,
         createrepo: &Path,
     ) -> Result<ProjectName> {
-        match format {
-            RepoFormat::RpmMd => {
+        match Generator::for_format(format)
+            .with_context(|| format!("no repository metadata generator for {format:?}"))?
+        {
+            Generator::RpmMd => {
                 self.rpm_md(tree, createrepo).await?;
                 if let Some(base) = &self.download_url {
                     let contents = repo_file::render(base, &self.prp, &self.title)?;
                     fs::write(tree.join(format!("{}.repo", self.prp.project())), contents).await?;
                 }
-            }
-            RepoFormat::Debian | RepoFormat::Arch | RepoFormat::Apk => {
-                bail!("no repository metadata generator for {format:?}");
             }
         }
         Ok(self.prp.into_parts().0)

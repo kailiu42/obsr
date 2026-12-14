@@ -16,7 +16,7 @@ use obsr_db::publish::{
 };
 use obsr_db::source::meta::FlagSpec;
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
-use obsr_db::tasks::{PgTaskQueue, TaskHandler};
+use obsr_db::tasks::{PgTaskQueue, TaskFailure, TaskHandler};
 use obsr_model::events::{EventPayload, RepoFinishedV1, RepoFinishedV2};
 use obsr_model::types::{FlagKind, FlagState, Sha256};
 use obsr_publisher::Publisher;
@@ -331,33 +331,48 @@ async fn sweep_retries_policy_only_demand_and_ack_rejects_an_uncovered_policy() 
     Ok(())
 }
 
-async fn set_x86_policy(f: &Fixture, check: &Value) -> Result<()> {
+async fn set_arch_policy(f: &Fixture, arch: &str, check: &Value) -> Result<()> {
     sqlx::query(
         "UPDATE prpa_state SET lastcheck = lastcheck || $3, checked_at = clock_timestamp()
          WHERE repository_id = $1 AND arch = $2",
     )
     .bind(f.id)
-    .bind(X86)
+    .bind(arch)
     .bind(check)
     .execute(f.db().pool())
     .await?;
     Ok(())
 }
 
-async fn disable_arm(f: &Fixture) -> Result<(Value, Sha256)> {
+async fn policy_disabling(f: &Fixture, arch: &str) -> Result<(Value, Sha256)> {
     let mut tx = f.db().pool().begin().await?;
     let project = PgProjects
         .get_by_name(&mut tx, &PROJECT.parse()?)
         .await?
         .context("fixture project")?;
     let mut meta = PgProjects.load_meta(&mut tx, project.id).await?;
+    meta.children
+        .flags
+        .retain(|flag| flag.kind != FlagKind::Publish);
     meta.children.flags.push(FlagSpec {
         kind: FlagKind::Publish,
         state: FlagState::Disable,
         repository: None,
-        arch: Some(ARM.parse()?),
+        arch: Some(arch.parse()?),
     });
     PgProjects.replace_meta(&mut tx, project.id, &meta).await?;
+    tx.commit().await?;
+
+    let (mut check, _) = common::publication_checkpoint(f, RPM_MD).await?;
+    let policy = &mut check["publication_policy"];
+    policy["architectures"][arch]["publish"] = json!(false);
+    policy.sort_all_objects();
+    let digest: Sha256 = hex::encode(sha2::Sha256::digest(serde_json::to_vec(policy)?)).parse()?;
+    check["policy_digest"] = json!(&digest);
+    Ok((check, digest))
+}
+
+async fn mark_arch_unpublished(f: &Fixture, arch: &str) -> Result<()> {
     // An Unpublished S1 checkpoint retains its old policy, if it ever had one.
     sqlx::query(
         "UPDATE prpa_state
@@ -367,18 +382,16 @@ async fn disable_arm(f: &Fixture) -> Result<(Value, Sha256)> {
          WHERE repository_id = $1 AND arch = $2",
     )
     .bind(f.id)
-    .bind(ARM)
-    .execute(&mut *tx)
+    .bind(arch)
+    .execute(f.db().pool())
     .await?;
-    tx.commit().await?;
+    Ok(())
+}
 
-    let (mut check, _) = common::publication_checkpoint(f, RPM_MD).await?;
-    let policy = &mut check["publication_policy"];
-    policy["architectures"][ARM]["publish"] = json!(false);
-    policy.sort_all_objects();
-    let digest: Sha256 = hex::encode(sha2::Sha256::digest(serde_json::to_vec(policy)?)).parse()?;
-    check["policy_digest"] = json!(&digest);
-    set_x86_policy(f, &check).await?;
+async fn disable_arm(f: &Fixture) -> Result<(Value, Sha256)> {
+    let (check, digest) = policy_disabling(f, ARM).await?;
+    mark_arch_unpublished(f, ARM).await?;
+    set_arch_policy(f, X86, &check).await?;
     Ok((check, digest))
 }
 
@@ -416,13 +429,125 @@ async fn first_publication_does_not_wait_for_a_disabled_architecture() -> Result
 }
 
 #[tokio::test]
+async fn republication_retries_while_finished_architectures_exclude_each_other() -> Result<()> {
+    let f = Fixture::start().await?;
+    let arm = f.import_signed(ARM, 2).await?;
+    let (old_policy, old_digest) = policy_disabling(&f, X86).await?;
+    set_arch_policy(&f, ARM, &old_policy).await?;
+    f.publisher.publish(f.id, None).await?;
+    let before = f.status().await?;
+    assert_eq!(before.state, PublishState::Published);
+    assert_eq!(before.policy_digest.as_ref(), Some(&old_digest));
+    assert_eq!(
+        before.inputs,
+        PublishInputs::from([(f.target(ARM)?.arch, arm)])
+    );
+    let old_tree = f.current()?.join("tree/noarch");
+    assert!(old_tree.join(SECOND).try_exists()?);
+    assert!(!old_tree.join(FIRST).try_exists()?);
+
+    let consumer = EventConsumer::register(
+        f.db().pool(),
+        "republication",
+        Some(&[RepoFinishedV2::TYPE.into()]),
+    )
+    .await?;
+    let id = f.id.try_into()?;
+    emit(
+        &f,
+        RepoFinishedV2::new(f.prpa(ARM)?, id, Some(before.generation.try_into()?)),
+    )
+    .await?;
+    let withdrawn = f.unpublish(false).await?;
+    sweep(&f.publisher).await?;
+    let unpublished = f.status().await?;
+    assert_eq!(unpublished.state, PublishState::Unpublished);
+    assert_eq!(unpublished.generation, withdrawn);
+    let pointer = f.root().join("current");
+    assert!(!pointer.is_symlink());
+
+    let (new_policy, new_digest) = policy_disabling(&f, ARM).await?;
+    let x86 = f.import_signed(X86, 1).await?;
+    set_arch_policy(&f, X86, &new_policy).await?;
+
+    let queue = PgTaskQueue::new(f.db());
+    let queue_name = f.queue();
+    let lease = Duration::from_secs(120);
+    common::deliver(&f.publisher, &consumer, 1).await?;
+    assert!(
+        queue
+            .claim(&queue_name, 1, lease, "old-fence")
+            .await?
+            .is_empty(),
+        "the delayed event must not cross whole-repository Unpublish"
+    );
+    emit(
+        &f,
+        RepoFinishedV2::new(f.prpa(X86)?, id, Some(withdrawn.try_into()?)),
+    )
+    .await?;
+    common::deliver(&f.publisher, &consumer, 1).await?;
+    let claim = queue
+        .claim(&queue_name, 1, lease, "republication")
+        .await?
+        .pop()
+        .context("x86 publication request at the new fence")?;
+    let failure =
+        f.publisher.handle(&claim).await.expect_err(
+            "both clean Finished checkpoints must vote, even if they exclude each other",
+        );
+    assert!(
+        matches!(&failure, TaskFailure::Retry(reason) if reason.contains("architectures disagree on publication policy")),
+        "the request failed for the wrong reason: {failure:?}"
+    );
+    queue.fail(&claim, &failure).await?;
+    let fence = Some(withdrawn);
+    assert!(!matches!(
+        covered(&f.publisher, f.id, fence).await,
+        Ok(true)
+    ));
+    assert_eq!(f.status().await?, unpublished);
+    assert!(!pointer.is_symlink());
+
+    // S1 disables ARM without changing its last policy or emitting repo.finished.
+    mark_arch_unpublished(&f, ARM).await?;
+    assert_eq!(consume(&f.publisher, &consumer).await?, 0);
+    sqlx::query("UPDATE tasks SET run_at = now() WHERE id = $1 AND state = 'pending'")
+        .bind(claim.id)
+        .execute(f.db().pool())
+        .await?;
+    let retry = queue
+        .claim(&queue_name, 1, lease, "republication")
+        .await?
+        .pop()
+        .context("the same request must remain queued for retry")?;
+    assert_eq!(retry.id, claim.id);
+    f.publisher.handle(&retry).await?;
+    assert!(covered(&f.publisher, f.id, fence).await?);
+    queue.complete(&retry).await?;
+
+    let current = f.status().await?;
+    assert_eq!(current.state, PublishState::Published);
+    assert_eq!(current.policy_digest.as_ref(), Some(&new_digest));
+    assert_eq!(
+        current.inputs,
+        PublishInputs::from([(f.target(X86)?.arch, x86)])
+    );
+    let tree = f.current()?.join("tree/noarch");
+    assert!(tree.join(FIRST).try_exists()?);
+    assert!(!tree.join(SECOND).try_exists()?);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn disabling_a_published_architecture_drops_its_inputs_and_allows_update_and_ack()
 -> Result<()> {
     let f = Fixture::start().await?;
     let x86 = f.import_signed(X86, 1).await?;
     f.import_signed(ARM, 2).await?;
     let (check, _) = common::publication_checkpoint(&f, RPM_MD).await?;
-    set_x86_policy(&f, &check).await?;
+    set_arch_policy(&f, X86, &check).await?;
     assert!(
         f.publisher.publish(f.id, None).await.is_err(),
         "an enabled ARM checkpoint must agree with x86"
@@ -450,7 +575,7 @@ async fn disabling_a_published_architecture_drops_its_inputs_and_allows_update_a
     assert!(covered(&f.publisher, f.id, fence).await?);
 
     let x86 = f.import_signed(X86, 2).await?;
-    set_x86_policy(&f, &check).await?;
+    set_arch_policy(&f, X86, &check).await?;
     let fence = Some(current.generation);
     assert!(!covered(&f.publisher, f.id, fence).await?);
     let queue = PgTaskQueue::new(f.db());

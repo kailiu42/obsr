@@ -14,22 +14,23 @@ use obsr_db::publish::{
 use obsr_db::sign::{PgSigningKeys, SigningKeyRepository};
 use obsr_db::source::projects::{PgProjects, ProjectError, ProjectRepository};
 use obsr_filestore::{PublishArea, SnapshotName, StagedSnapshot};
-use obsr_model::types::ProjectName;
+use obsr_model::types::{ProjectName, Sha256};
 use obsr_storage_client::sign::SignClient;
 use sqlx::PgTransaction;
 use tokio::task;
 
 use crate::metadata::Metadata;
-use crate::policy::{PolicyKey, PublicationPolicy};
+use crate::policy::{PolicyKey, PublicationPolicy, RepoFormat};
 use crate::select::{self, SelectionFence};
 use crate::sign;
 
-pub(crate) use select::needed;
+pub(crate) use select::{Demand, needed};
 
 struct Round {
     repository_id: i64,
     name: SnapshotName,
     inputs: PublishInputs,
+    policy_digest: Option<Sha256>,
     policy: PublicationPolicy,
     fence: SelectionFence,
     applied: Vec<AppliedWithdrawal>,
@@ -70,6 +71,7 @@ impl<State> Snapshot<State> {
 pub struct Staged {
     directory: StagedSnapshot,
     metadata: Metadata,
+    format: RepoFormat,
 }
 
 /// Repository metadata is ready for detached signing.
@@ -146,6 +148,8 @@ pub async fn stage(
         let directory = area.repository(id)?.stage(&name)?;
         let select::LinkedSelection {
             inputs,
+            format,
+            policy_digest,
             metadata,
             policy,
             fence,
@@ -157,6 +161,7 @@ pub async fn stage(
                 repository_id: id,
                 name,
                 inputs,
+                policy_digest,
                 policy,
                 fence,
                 applied,
@@ -165,6 +170,7 @@ pub async fn stage(
             state: Staged {
                 directory,
                 metadata,
+                format,
             },
         })
     })
@@ -181,13 +187,10 @@ impl Snapshot<Staged> {
         let Staged {
             directory,
             metadata,
+            format,
         } = self.state;
         let project = metadata
-            .write(
-                &directory.tree_path(),
-                self.round.policy.format(),
-                createrepo,
-            )
+            .write(&directory.tree_path(), format, createrepo)
             .await?;
         Ok(Snapshot {
             round: self.round,
@@ -276,7 +279,7 @@ impl Snapshot<Sealed> {
             .recheck(&mut tx, id, self.inputs(), &self.round.policy)
             .await?;
         let snapshot = self.name().as_str();
-        if let Some(digest) = self.round.policy.digest() {
+        if let Some(digest) = self.round.policy_digest.as_ref() {
             let publication = SnapshotPublication {
                 snapshot,
                 inputs: self.inputs(),
