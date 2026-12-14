@@ -25,7 +25,10 @@ use crate::{
     auth::Principal,
     authz::{LockMode, Subject},
     error::ApiError,
-    routes::files::{read_directory, read_error},
+    routes::{
+        files::{read_directory, read_error},
+        projects::package_deletable,
+    },
     source::{self, invalid, meta},
     ui::UiError,
 };
@@ -139,6 +142,9 @@ struct ProjectPermissions {
     create_subproject: bool,
     #[schema(required = false)]
     rebuild: bool,
+    /// Passes the permission and lock checks; dependencies can still block deletion.
+    #[schema(required = false)]
+    delete: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -211,6 +217,7 @@ pub(super) async fn project(
             create_package: scope.check_create_package().is_ok(),
             create_subproject: scope.can_create_subproject(),
             rebuild: editable,
+            delete: editable,
         },
     }))
 }
@@ -272,6 +279,9 @@ struct PackagePermissions {
     edit_sources: bool,
     #[schema(required = false)]
     rebuild: bool,
+    /// Passes the permission and lock checks; dependencies can still block deletion.
+    #[schema(required = false)]
+    delete: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -350,6 +360,7 @@ pub(super) async fn package(
     let meta = state.sources.package_meta(&project, &package).await?;
     let source_access = scope.source_access().is_ok();
     let editable = scope.modify(LockMode::Enforce).is_ok();
+    let delete = editable && package_deletable(&package);
     let (current, linkinfo) = if source_access {
         current_source(&state, &subject, &project, &package, scope.id()).await?
     } else {
@@ -367,6 +378,7 @@ pub(super) async fn package(
             source_access,
             edit_sources: editable && source_access,
             rebuild: editable || scope.project().modify(LockMode::Enforce).is_ok(),
+            delete,
         },
     }))
 }

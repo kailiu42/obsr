@@ -8,15 +8,15 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use obsr_backend::SigningError;
-use obsr_model::{types::ProjectName, xml::KeyInfo};
+use obsr_backend::{ProjectKey, SigningError};
+use obsr_model::types::ProjectName;
 use serde::Deserialize;
 
 use super::projects::{project_name, query_params};
 use crate::{
     ProjectKeys,
     app::AppState,
-    authz::{Denial, LockMode, Subject},
+    authz::{Authorized, Denial, LockMode, ModifyProject, Subject},
     error::{ApiError, XML_CONTENT_TYPE},
     signing,
     source::{BACKEND_OK_BODY, unsupported, xml},
@@ -31,7 +31,7 @@ pub(super) fn router() -> Router<AppState> {
         .route("/source/{project}/_keyinfo", get(keyinfo))
 }
 
-fn keys(state: &AppState) -> Result<&dyn ProjectKeys, ApiError> {
+pub(crate) fn service(state: &AppState) -> Result<&dyn ProjectKeys, ApiError> {
     state
         .signing_keys
         .as_deref()
@@ -45,7 +45,7 @@ async fn visible<'a>(
     missing: impl FnOnce() -> String,
 ) -> Result<&'a dyn ProjectKeys, ApiError> {
     match state.authz.project(subject, project).await {
-        Ok(_) => keys(state),
+        Ok(_) => service(state),
         Err(Denial::UnknownProject(_)) => {
             Err(ApiError::new(StatusCode::NOT_FOUND, "not_found", missing()))
         }
@@ -72,16 +72,15 @@ async fn pubkey(
     if query_params(query)?.rev.is_some() {
         return Err(unsupported("rev"));
     }
-    match keys.public_key(&project).await {
-        Ok(key) if key.owner.project() == Some(&project) => {
+    match effective_key(keys, &project).await? {
+        Some(key) if key.owner.project() == Some(&project) => {
             Ok(([(header::CONTENT_TYPE, "text/plain")], key.armored).into_response())
         }
-        Ok(_) | Err(SigningError::NotFound) => Err(ApiError::new(
+        _ => Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "not_found",
             format!("{project}: no pubkey available"),
         )),
-        Err(error) => Err(error.into()),
     }
 }
 
@@ -114,22 +113,33 @@ async fn delete_pubkey(
     // Signing keys have no metadata revisions.
     let query = query_params(query)?;
     let _ = (query.comment, query.meta);
-    let project = &authorized.target().name;
-    let keys = keys(&state)?;
-    if state.authz.settings().await?.enforce_project_keys {
-        let has_fallback = match project.parent() {
-            Some(parent) => {
-                let parent = parent.parse().map_err(ApiError::internal)?;
-                signing::project_chain_key(keys, &parent).await?
-            }
-            None => false,
-        };
-        if !has_fallback {
-            return Err(ApiError::rescued_backend(
-                StatusCode::BAD_REQUEST,
-                "must have a key for signing in this or upper project",
-            ));
-        }
+    retire_key(&state, &authorized.target().name).await?;
+    Ok(([(header::CONTENT_TYPE, XML_CONTENT_TYPE)], BACKEND_OK_BODY).into_response())
+}
+
+pub(crate) async fn retirement_allowed(
+    state: &AppState,
+    keys: &dyn ProjectKeys,
+    project: &ProjectName,
+) -> Result<bool, ApiError> {
+    if !state.authz.settings().await?.enforce_project_keys {
+        return Ok(true);
+    }
+    let Some(parent) = project.parent() else {
+        return Ok(false);
+    };
+    let parent = parent.parse().map_err(ApiError::internal)?;
+    Ok(signing::project_chain_key(keys, &parent).await?)
+}
+
+/// Retire only the named project's key. The caller must authorize deletion first.
+pub(crate) async fn retire_key(state: &AppState, project: &ProjectName) -> Result<(), ApiError> {
+    let keys = service(state)?;
+    if !retirement_allowed(state, keys, project).await? {
+        return Err(ApiError::rescued_backend(
+            StatusCode::BAD_REQUEST,
+            "must have a key for signing in this or upper project",
+        ));
     }
     let retired = keys
         .delete_key(project)
@@ -139,7 +149,7 @@ async fn delete_pubkey(
             other => other.into(),
         })?;
     tracing::info!(%project, retired, "processed project signing key deletion");
-    Ok(([(header::CONTENT_TYPE, XML_CONTENT_TYPE)], BACKEND_OK_BODY).into_response())
+    Ok(())
 }
 
 async fn keyinfo(
@@ -152,20 +162,31 @@ async fn keyinfo(
         format!("Project not found: {project}")
     })
     .await?;
-    let info = match keys.public_key(&project).await {
-        Ok(key) => signing::key_info(key)?,
-        Err(SigningError::NotFound) => KeyInfo::default(),
-        Err(error) => return Err(error.into()),
-    };
+    let info = effective_key(keys, &project)
+        .await?
+        .map(signing::key_info)
+        .transpose()?
+        .unwrap_or_default();
     xml(&info)
 }
 
-pub(super) enum KeyCommand<'a> {
-    Create,
-    Extend(Option<&'a str>),
+pub(crate) async fn effective_key(
+    keys: &dyn ProjectKeys,
+    project: &ProjectName,
+) -> Result<Option<ProjectKey>, ApiError> {
+    match keys.public_key(project).await {
+        Ok(key) => Ok(Some(key)),
+        Err(SigningError::NotFound) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
-impl KeyCommand<'_> {
+pub(crate) enum KeyCommand<Days> {
+    Create,
+    Extend(Option<Days>),
+}
+
+impl KeyCommand<&str> {
     pub(super) async fn execute(
         self,
         state: &AppState,
@@ -185,21 +206,43 @@ impl KeyCommand<'_> {
                 ));
             }
         };
+        let keys = service(state)?;
+        let command = match self {
+            Self::Create => KeyCommand::Create,
+            Self::Extend(days) => KeyCommand::Extend(days.map(parse_days).transpose()?),
+        };
+        command.apply(keys, &authorized).await?;
+        // The frontend renders the backend receipt as application/xml.
+        Ok(([(header::CONTENT_TYPE, XML_CONTENT_TYPE)], BACKEND_OK_BODY).into_response())
+    }
+}
+
+impl KeyCommand<u32> {
+    pub(crate) async fn apply(
+        self,
+        keys: &dyn ProjectKeys,
+        authorized: &Authorized<ModifyProject>,
+    ) -> Result<(), ApiError> {
         let project = &authorized.target().name;
-        let keys = keys(state)?;
         match self {
             Self::Create => keys.create_key(project, None).await,
-            Self::Extend(days) => keys.extend_key(project, parse_days(days)?).await,
+            Self::Extend(days) => {
+                let days = match days {
+                    None | Some(0) => None,
+                    Some(days @ 1..=99_999) => Some(days),
+                    Some(_) => return Err(bad_request("too far in the future")),
+                };
+                keys.extend_key(project, days).await
+            }
         }
+        .map(|_| ())
         .map_err(|error| match error {
             SigningError::NotFound => match self {
                 Self::Create => ApiError::from(Denial::UnknownProject(project.clone())),
                 Self::Extend(_) => bad_request("project does not have a key"),
             },
             other => other.into(),
-        })?;
-        // The frontend renders the backend receipt as application/xml.
-        Ok(([(header::CONTENT_TYPE, XML_CONTENT_TYPE)], BACKEND_OK_BODY).into_response())
+        })
     }
 }
 
@@ -207,8 +250,7 @@ fn bad_request(summary: &'static str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "400", summary)
 }
 
-fn parse_days(days: Option<&str>) -> Result<Option<u32>, ApiError> {
-    let Some(value) = days else { return Ok(None) };
+fn parse_days(value: &str) -> Result<u32, ApiError> {
     if value.is_empty() {
         return Err(bad_request("number is empty"));
     }
@@ -219,9 +261,7 @@ fn parse_days(days: Option<&str>) -> Result<Option<u32>, ApiError> {
             format!("not a number: '{value}'"),
         ));
     }
-    match value.parse::<u32>() {
-        Ok(0) => Ok(None),
-        Ok(days @ 1..=99_999) => Ok(Some(days)),
-        _ => Err(bad_request("too far in the future")),
-    }
+    value
+        .parse()
+        .map_err(|_| bad_request("too far in the future"))
 }

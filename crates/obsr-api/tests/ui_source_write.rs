@@ -809,13 +809,13 @@ async fn reports_maintainer_reader_anonymous_and_home_project_capabilities() {
         assert_eq!(
             project["permissions"],
             json!({
-                "edit_meta":writable,"edit_prjconf":writable,"create_package":writable,"create_subproject":writable,"rebuild":writable
+                "edit_meta":writable,"edit_prjconf":writable,"create_package":writable,"create_subproject":writable,"rebuild":writable,"delete":writable
             })
         );
         assert_eq!(
             package["permissions"],
             json!({
-                "edit_meta":writable,"source_access":true,"edit_sources":writable,"rebuild":writable
+                "edit_meta":writable,"source_access":true,"edit_sources":writable,"rebuild":writable,"delete":writable
             })
         );
         if let Some(home) = home {

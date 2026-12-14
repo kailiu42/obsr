@@ -1,12 +1,12 @@
 pub(crate) mod build;
 pub(crate) mod files;
 mod group;
-mod instance;
-mod keys;
+pub(crate) mod instance;
+pub(crate) mod keys;
 mod person;
 pub(crate) mod projects;
 mod published;
-mod worker;
+pub(crate) mod worker;
 
 pub(crate) use instance::architecture_catalog;
 

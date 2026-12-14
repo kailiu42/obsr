@@ -30,6 +30,9 @@ use sqlx::PgTransaction;
 
 use crate::{app::AppState, authz::Subject, error::ApiError, xml};
 
+pub(crate) const REGISTRATION: Registration = Registration::Deny;
+pub(crate) const CHANGE_PASSWORD: OnOff = OnOff::Off;
+
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/about", get(about))
@@ -105,6 +108,13 @@ fn unknown_architecture() -> ApiError {
 }
 
 async fn configuration(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let (settings, schedulers) = read_configuration(&state).await?;
+    xml::response(&render_configuration(settings, schedulers))
+}
+
+pub(crate) async fn read_configuration(
+    state: &AppState,
+) -> Result<(StoredConfiguration, Schedulers), ApiError> {
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
     let settings = PgConfiguration
         .get(&mut conn)
@@ -114,9 +124,14 @@ async fn configuration(State(state): State<AppState>) -> Result<Response, ApiErr
         .list_architectures(&mut conn)
         .await
         .map_err(ApiError::internal)?;
-    drop(conn);
-
-    xml::response(&render_configuration(settings, architectures))
+    let schedulers = Schedulers {
+        arches: architectures
+            .into_iter()
+            .filter(|arch| arch.available)
+            .map(|arch| arch.name)
+            .collect(),
+    };
+    Ok((settings, schedulers))
 }
 
 /// Emits settings in upstream OBS's `OPTIONS_YML` order, omitting unset values.
@@ -126,10 +141,7 @@ async fn configuration(State(state): State<AppState>) -> Result<Response, ApiErr
 ///
 /// [`configuration_constants.rb`]: https://github.com/openSUSE/open-build-service/blob/d0db5019b2/src/api/app/models/concerns/configuration_constants.rb
 /// [`_configuration.xml.builder`]: https://github.com/openSUSE/open-build-service/blob/d0db5019b2/src/api/app/views/models/_configuration.xml.builder
-fn render_configuration(
-    config: StoredConfiguration,
-    architectures: Vec<StoredArchitecture>,
-) -> Configuration {
+fn render_configuration(config: StoredConfiguration, schedulers: Schedulers) -> Configuration {
     let mut settings = vec![
         Setting::Title(config.title),
         Setting::Description(config.description),
@@ -137,11 +149,11 @@ fn render_configuration(
         Setting::DownloadOnDemand(on_off(config.download_on_demand)),
         Setting::EnforceProjectKeys(on_off(config.enforce_project_keys)),
         Setting::Anonymous(on_off(config.anonymous)),
-        Setting::Registration(Registration::Deny),
+        Setting::Registration(REGISTRATION),
         Setting::DefaultAccessDisabled(on_off(config.default_access_disabled)),
         Setting::AllowUserToCreateHomeProject(on_off(config.allow_user_to_create_home_project)),
         Setting::DisallowGroupCreation(on_off(config.disallow_group_creation)),
-        Setting::ChangePassword(OnOff::Off),
+        Setting::ChangePassword(CHANGE_PASSWORD),
     ];
     settings.extend(config.obs_url.map(Setting::ObsUrl));
     settings.extend(config.api_url.map(Setting::ApiUrl));
@@ -178,17 +190,11 @@ fn render_configuration(
     settings.extend(config.tos_url.map(Setting::TosUrl));
     settings.extend(config.code_of_conduct.map(Setting::CodeOfConduct));
     settings.extend(config.default_tracker.map(Setting::DefaultTracker));
-    settings.push(Setting::Schedulers(Schedulers {
-        arches: architectures
-            .into_iter()
-            .filter(|arch| arch.available)
-            .map(|arch| arch.name)
-            .collect(),
-    }));
+    settings.push(Setting::Schedulers(schedulers));
     Configuration { settings }
 }
 
-fn on_off(enabled: bool) -> OnOff {
+pub(crate) fn on_off(enabled: bool) -> OnOff {
     if enabled { OnOff::On } else { OnOff::Off }
 }
 
@@ -214,6 +220,15 @@ async fn update_configuration(
     let requested: Configuration = model_xml::from_str_strict(text)
         .map_err(|_| invalid_configuration("Invalid configuration XML"))?;
 
+    write_configuration(&state, requested).await?;
+    Ok(StatusCode::OK.into_response())
+}
+
+/// Validate and apply a configuration edit after the caller has required an administrator.
+pub(crate) async fn write_configuration(
+    state: &AppState,
+    requested: Configuration,
+) -> Result<(), ApiError> {
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
     // Serialize partial updates so they cannot overwrite unrelated settings from another PUT.
     advisory::xact_lock(&mut tx, "instance-configuration", "singleton")
@@ -242,7 +257,7 @@ async fn update_configuration(
         tracing::warn!("enforce_project_keys is enabled without a configured signer");
     }
 
-    Ok(StatusCode::OK.into_response())
+    Ok(())
 }
 
 fn apply_settings(
@@ -352,6 +367,7 @@ fn invalid_configuration(summary: &'static str) -> ApiError {
 #[cfg(test)]
 mod tests {
     use obsr_db::testing::TestDb;
+    use obsr_model::xml::configuration::Schedulers;
 
     use super::{ConfigurationRepository, PgConfiguration, model_xml, render_configuration};
 
@@ -386,7 +402,7 @@ mod tests {
         config.ymp_url = Some("https://obs.example.test/ymp".into());
 
         // An empty scheduler list leaves no nested opening tags to collect.
-        let rendered = render_configuration(config, Vec::new());
+        let rendered = render_configuration(config, Schedulers::default());
         let xml = model_xml::to_string(&rendered).expect("serialize configuration");
         let elements: Vec<_> = xml
             .split('<')

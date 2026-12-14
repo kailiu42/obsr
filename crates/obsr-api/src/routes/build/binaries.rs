@@ -51,7 +51,8 @@ impl ListPath {
     }
 }
 
-pub(super) async fn with_visible_project<T>(
+/// Check the source package behind a flavor, or just the project for repository reads.
+pub(crate) async fn with_visible_project<T>(
     state: &AppState,
     subject: &Subject,
     target: &Prpa,

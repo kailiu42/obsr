@@ -55,7 +55,8 @@ impl BuildFile {
     }
 }
 
-pub(super) async fn check_target(state: &AppState, id: i64, target: &Prpa) -> Result<(), ApiError> {
+/// Verify that the visible project configures this repository and architecture.
+pub(crate) async fn check_target(state: &AppState, id: i64, target: &Prpa) -> Result<(), ApiError> {
     let project = target.project();
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
     let meta = PgProjects

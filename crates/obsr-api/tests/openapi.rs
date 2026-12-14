@@ -22,13 +22,85 @@ fn source_transfers_use_raw_bytes_instead_of_json_arrays() {
     let api = contract();
     let package = "/ui-api/v1/projects/{project}/packages/{package}";
     let upload = &api["paths"][format!("{package}/blobs/{{file}}")]["put"]["requestBody"];
-    let download = &api["paths"][format!("{package}/files/{{file}}")]["get"]["responses"];
     let binary = json!({"application/octet-stream": {}});
     assert_eq!(upload["required"], true);
     assert_eq!(upload["content"], binary);
-    for status in ["200", "206"] {
-        assert_eq!(download[status]["content"], binary, "GET {status}");
+    for (suffix, media) in [
+        ("files/{file}", binary),
+        (
+            "repositories/{repository}/{arch}/binaries/{filename}",
+            json!({
+                "application/octet-stream": {}, "application/x-rpm": {}, "application/x-debian-package": {}
+            }),
+        ),
+    ] {
+        let download = &api["paths"][format!("{package}/{suffix}")]["get"]["responses"];
+        for status in ["200", "206"] {
+            assert_eq!(download[status]["content"], media, "GET {suffix} {status}");
+        }
     }
+}
+
+#[test]
+fn management_operations_document_browser_guards_and_conflicts() {
+    let api = contract();
+    let paths = &api["paths"];
+    let operation = |path: &str, method: &str| {
+        let op = &paths[format!("/ui-api/v1/{path}")][method];
+        assert_eq!(
+            op["responses"]["default"]["$ref"], "#/components/responses/Problem",
+            "{method} {path}"
+        );
+        op
+    };
+    let write = |path: &str, method: &str| {
+        let op = operation(path, method);
+        assert_eq!(
+            op["security"],
+            json!([{"sessionCookie":[]}]),
+            "{method} {path}"
+        );
+        let required = |name: &str| {
+            op["parameters"]
+                .as_array()
+                .expect("parameters")
+                .iter()
+                .any(|p| p["name"] == name && p["in"] == "header" && p["required"] == true)
+        };
+        assert!(required("X-CSRF-Token"), "{method} {path}");
+        if path.ends_with("/roles") || path.ends_with("/flags") {
+            assert!(required("If-Match"), "{path}");
+            for status in ["412", "428"] {
+                assert!(
+                    op["responses"][status]["content"]["application/problem+json"].is_object(),
+                    "{path} {status}"
+                );
+            }
+        }
+    };
+    operation("configuration", "get");
+    write("configuration", "put");
+    operation("workerstatus", "get");
+    let key = "projects/{project}/key";
+    operation(key, "get");
+    write(key, "post");
+    write(key, "delete");
+    for base in [
+        "projects/{project}",
+        "projects/{project}/packages/{package}",
+    ] {
+        operation(base, "get");
+        write(base, "delete");
+        for field in ["roles", "flags"] {
+            let path = format!("{base}/{field}");
+            operation(&path, "get");
+            write(&path, "put");
+        }
+    }
+    operation(
+        "projects/{project}/packages/{package}/repositories/{repository}/{arch}/binaries",
+        "get",
+    );
 }
 
 #[test]

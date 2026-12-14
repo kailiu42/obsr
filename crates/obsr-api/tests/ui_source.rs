@@ -122,7 +122,7 @@ async fn browse_visible_projects_and_packages_and_report_edit_permissions() {
         json!({
             "name":"Demo", "title":"Demo title", "description":"Demo description", "url":"https://example.org",
             "locked":false, "repositories":[{"name":"testing", "archs":["x86_64"], "paths":[{"project":"Base","repository":"standard"}]}],
-            "permissions":{"edit_meta":false,"edit_prjconf":false,"create_package":false,"create_subproject":false,"rebuild":false}
+            "permissions":{"edit_meta":false,"edit_prjconf":false,"create_package":false,"create_subproject":false,"rebuild":false,"delete":false}
         })
     );
     let list = get(&api, &format!("{PROJECT}/packages")).await;
@@ -131,7 +131,7 @@ async fn browse_visible_projects_and_packages_and_report_edit_permissions() {
         get(&api, PACKAGE).await,
         json!({
             "name":"app", "title":"Application", "description":"Test package", "url":"https://example.org/app",
-            "current":null, "linkinfo":null, "permissions":{"edit_meta":false,"source_access":true,"edit_sources":false,"rebuild":false}
+            "current":null, "linkinfo":null, "permissions":{"edit_meta":false,"source_access":true,"edit_sources":false,"rebuild":false,"delete":false}
         })
     );
 
@@ -147,8 +147,26 @@ async fn browse_visible_projects_and_packages_and_report_edit_permissions() {
         assert_eq!(body["locked"], locked);
         assert_eq!(
             body["permissions"],
-            json!({"edit_meta":!locked,"edit_prjconf":!locked,"create_package":!locked,"create_subproject":true,"rebuild":!locked})
+            json!({"edit_meta":!locked,"edit_prjconf":!locked,"create_package":!locked,"create_subproject":true,"rebuild":!locked,"delete":!locked})
         );
+    }
+    for editable in [true, false] {
+        if !editable {
+            api.call(Method::POST, "/source/Demo/app?cmd=lock", Some(ADMIN), "")
+                .await
+                .assert_ok();
+        }
+        let reply = api
+            .send(
+                Request::get(PACKAGE)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("authenticated package request"),
+            )
+            .await;
+        reply.assert_status(StatusCode::OK);
+        let body: Value = serde_json::from_slice(&reply.body).expect("package");
+        assert_eq!(body["permissions"]["delete"], editable);
     }
     api.close().await;
 }

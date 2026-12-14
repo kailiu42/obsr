@@ -1,0 +1,360 @@
+//! Conditional views over local role bindings and ordered build flags.
+
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+    http::{HeaderMap, header},
+    response::{IntoResponse, Response},
+};
+use obsr_db::source::meta::{FlagSpec, GroupSpec, PersonSpec};
+use obsr_model::types::{
+    Arch, FlagKind, FlagState, GroupTitle, LocalRole, Login, PackageName, ProjectName, RepoName,
+};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+use super::meta::required_if_match;
+use crate::{
+    app::AppState,
+    auth::Principal,
+    source::meta::{self, ConditionalEdit, render},
+    ui::{UiError, problem::Problem},
+};
+
+pub(crate) fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(get_project_roles, put_project_roles))
+        .routes(routes!(get_package_roles, put_package_roles))
+        .routes(routes!(get_project_flags, put_project_flags))
+        .routes(routes!(get_package_flags, put_package_flags))
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+enum EditableRole {
+    Maintainer,
+    Bugowner,
+    Reader,
+    Downloader,
+}
+
+impl EditableRole {
+    fn from_local(role: LocalRole) -> Option<Self> {
+        match role {
+            LocalRole::Maintainer => Some(Self::Maintainer),
+            LocalRole::Bugowner => Some(Self::Bugowner),
+            LocalRole::Reader => Some(Self::Reader),
+            LocalRole::Downloader => Some(Self::Downloader),
+            LocalRole::Reviewer => None,
+        }
+    }
+}
+
+impl From<EditableRole> for LocalRole {
+    fn from(role: EditableRole) -> Self {
+        match role {
+            EditableRole::Maintainer => Self::Maintainer,
+            EditableRole::Bugowner => Self::Bugowner,
+            EditableRole::Reader => Self::Reader,
+            EditableRole::Downloader => Self::Downloader,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct UserBinding {
+    #[schema(value_type = String)]
+    login: Login,
+    role: EditableRole,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct GroupBinding {
+    #[schema(value_type = String)]
+    title: GroupTitle,
+    role: EditableRole,
+}
+
+/// Direct bindings only. Replacing these lists does not change group membership.
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct RoleBindings {
+    users: Vec<UserBinding>,
+    groups: Vec<GroupBinding>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+enum BuildFlag {
+    Build,
+    Publish,
+    UseForBuild,
+    Debuginfo,
+}
+
+impl BuildFlag {
+    fn from_kind(kind: FlagKind) -> Option<Self> {
+        match kind {
+            FlagKind::Build => Some(Self::Build),
+            FlagKind::Publish => Some(Self::Publish),
+            FlagKind::UseForBuild => Some(Self::UseForBuild),
+            FlagKind::Debuginfo => Some(Self::Debuginfo),
+            _ => None,
+        }
+    }
+}
+
+impl From<BuildFlag> for FlagKind {
+    fn from(kind: BuildFlag) -> Self {
+        match kind {
+            BuildFlag::Build => Self::Build,
+            BuildFlag::Publish => Self::Publish,
+            BuildFlag::UseForBuild => Self::UseForBuild,
+            BuildFlag::Debuginfo => Self::Debuginfo,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+enum RuleState {
+    Enable,
+    Disable,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct BuildRule {
+    kind: BuildFlag,
+    state: RuleState,
+    #[schema(value_type = Option<String>)]
+    repository: Option<RepoName>,
+    #[schema(value_type = Option<String>)]
+    arch: Option<Arch>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct BuildRules {
+    /// Rules in evaluation order within each kind. Omit a rule to restore inheritance.
+    flags: Vec<BuildRule>,
+}
+
+struct Fields<'a> {
+    users: &'a mut Vec<PersonSpec>,
+    groups: &'a mut Vec<GroupSpec>,
+    flags: &'a mut Vec<FlagSpec>,
+}
+
+trait Section: Serialize + Sized {
+    fn extract(users: Vec<PersonSpec>, groups: Vec<GroupSpec>, flags: Vec<FlagSpec>) -> Self;
+    fn replace(self, fields: Fields<'_>);
+}
+
+impl Section for RoleBindings {
+    fn extract(users: Vec<PersonSpec>, groups: Vec<GroupSpec>, _: Vec<FlagSpec>) -> Self {
+        Self {
+            users: users
+                .into_iter()
+                .filter_map(|p| {
+                    Some(UserBinding {
+                        login: p.login,
+                        role: EditableRole::from_local(p.role)?,
+                    })
+                })
+                .collect(),
+            groups: groups
+                .into_iter()
+                .filter_map(|g| {
+                    Some(GroupBinding {
+                        title: g.title,
+                        role: EditableRole::from_local(g.role)?,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    fn replace(self, fields: Fields<'_>) {
+        fields
+            .users
+            .retain(|p| EditableRole::from_local(p.role).is_none());
+        fields
+            .groups
+            .retain(|g| EditableRole::from_local(g.role).is_none());
+        fields
+            .users
+            .extend(self.users.into_iter().map(|p| PersonSpec {
+                login: p.login,
+                role: p.role.into(),
+            }));
+        fields
+            .groups
+            .extend(self.groups.into_iter().map(|g| GroupSpec {
+                title: g.title,
+                role: g.role.into(),
+            }));
+    }
+}
+
+impl Section for BuildRules {
+    fn extract(_: Vec<PersonSpec>, _: Vec<GroupSpec>, flags: Vec<FlagSpec>) -> Self {
+        Self {
+            flags: flags
+                .into_iter()
+                .filter_map(|f| {
+                    Some(BuildRule {
+                        kind: BuildFlag::from_kind(f.kind)?,
+                        state: match f.state {
+                            FlagState::Enable => RuleState::Enable,
+                            FlagState::Disable => RuleState::Disable,
+                        },
+                        repository: f.repository,
+                        arch: f.arch,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    fn replace(self, fields: Fields<'_>) {
+        fields
+            .flags
+            .retain(|f| BuildFlag::from_kind(f.kind).is_none());
+        fields
+            .flags
+            .extend(self.flags.into_iter().map(|f| FlagSpec {
+                kind: f.kind.into(),
+                state: match f.state {
+                    RuleState::Enable => FlagState::Enable,
+                    RuleState::Disable => FlagState::Disable,
+                },
+                repository: f.repository,
+                arch: f.arch,
+            }));
+    }
+}
+
+#[derive(Deserialize)]
+struct Owner {
+    project: ProjectName,
+    package: Option<PackageName>,
+}
+
+impl Owner {
+    async fn section<T: Section>(
+        &self,
+        state: &AppState,
+        principal: &Principal,
+        update: Option<(ConditionalEdit<'_>, T)>,
+    ) -> Result<Response, UiError> {
+        let project = &self.project;
+        let (xml, section) = if let Some(package) = &self.package {
+            let (spec, xml) = if let Some((edit, replacement)) = update {
+                meta::edit_package_spec(state, principal, project, package, edit, |spec| {
+                    let c = &mut spec.children;
+                    replacement.replace(Fields {
+                        users: &mut c.people,
+                        groups: &mut c.groups,
+                        flags: &mut c.flags,
+                    });
+                })
+                .await?
+            } else {
+                let subject = state.authz.subject(principal).await?;
+                state.authz.package(&subject, project, package).await?;
+                let spec = state.sources.package_meta(project, package).await?;
+                let xml = render::package(project, package, &spec)?;
+                (spec, xml)
+            };
+            let c = spec.children;
+            (xml, T::extract(c.people, c.groups, c.flags))
+        } else {
+            let (spec, xml) = if let Some((edit, replacement)) = update {
+                meta::edit_project_spec(state, principal, project, edit, |spec| {
+                    let c = &mut spec.children;
+                    replacement.replace(Fields {
+                        users: &mut c.people,
+                        groups: &mut c.groups,
+                        flags: &mut c.flags,
+                    });
+                })
+                .await?
+            } else {
+                let subject = state.authz.subject(principal).await?;
+                state.authz.project(&subject, project).await?;
+                let spec = state.sources.project_meta(project).await?;
+                let xml = render::project(project, &spec)?;
+                (spec, xml)
+            };
+            let c = spec.children;
+            (xml, T::extract(c.people, c.groups, c.flags))
+        };
+        Ok(([(header::ETAG, meta::etag(&xml))], Json(section)).into_response())
+    }
+}
+
+// Each projection has the same conditional request and response contract.
+macro_rules! section_routes {
+    ($path:literal, $section:ident, $read:ident, $read_id:literal, $write:ident, $write_id:literal, $($param:literal),+) => {
+        #[utoipa::path(get, path = $path, operation_id = $read_id,
+            params($(($param = String, Path)),+), security((), ("sessionCookie" = [])),
+            responses((status = 200, body = $section, headers(("ETag" = String)))))]
+        async fn $read(State(state): State<AppState>, Extension(principal): Extension<Principal>, Path(owner): Path<Owner>) -> Result<Response, UiError> {
+            owner.section::<$section>(&state, &principal, None).await
+        }
+
+        #[utoipa::path(put, path = $path, operation_id = $write_id,
+            params($(($param = String, Path),)+ ("If-Match" = String, Header), ("X-CSRF-Token" = String, Header)),
+            security(("sessionCookie" = [])), request_body = $section,
+            responses((status = 200, body = $section, headers(("ETag" = String))),
+                (status = 412, description = "Stale metadata", body = Problem<'_>, content_type = "application/problem+json"),
+                (status = 428, description = "Missing If-Match", body = Problem<'_>, content_type = "application/problem+json")))]
+        async fn $write(State(state): State<AppState>, Extension(principal): Extension<Principal>, Path(owner): Path<Owner>, headers: HeaderMap, Json(body): Json<$section>) -> Result<Response, UiError> {
+            let edit = ConditionalEdit { expected: required_if_match(&headers)?, comment: None };
+            owner.section(&state, &principal, Some((edit, body))).await
+        }
+    };
+}
+
+section_routes!(
+    "/ui-api/v1/projects/{project}/roles",
+    RoleBindings,
+    get_project_roles,
+    "getProjectRoles",
+    put_project_roles,
+    "putProjectRoles",
+    "project"
+);
+section_routes!(
+    "/ui-api/v1/projects/{project}/flags",
+    BuildRules,
+    get_project_flags,
+    "getProjectFlags",
+    put_project_flags,
+    "putProjectFlags",
+    "project"
+);
+section_routes!(
+    "/ui-api/v1/projects/{project}/packages/{package}/roles",
+    RoleBindings,
+    get_package_roles,
+    "getPackageRoles",
+    put_package_roles,
+    "putPackageRoles",
+    "project",
+    "package"
+);
+section_routes!(
+    "/ui-api/v1/projects/{project}/packages/{package}/flags",
+    BuildRules,
+    get_package_flags,
+    "getPackageFlags",
+    put_package_flags,
+    "putPackageFlags",
+    "project",
+    "package"
+);
