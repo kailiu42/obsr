@@ -1,6 +1,6 @@
 //! Bound each shard request to the members it pins before sending headers.
 
-use std::{io, ops::Range};
+use std::{collections::VecDeque, io, ops::Range};
 
 use futures_util::{StreamExt, stream};
 use obsr_backend::{BackendErrorKind, DownloadBody};
@@ -12,8 +12,11 @@ use obsr_model::types::{FileName, MultibuildName, Prpa};
 use sqlx::PgPool;
 use url::form_urlencoded;
 
-use super::archive;
-use crate::{app::AppState, build::reads, error::ApiError, source::invalid};
+use super::{
+    archive,
+    revalidate::{self, Snapshot},
+};
+use crate::{app::AppState, auth::Principal, build::reads, error::ApiError, source::invalid};
 
 // obsr-repostore/cpio_view.rs opens only its first 64 members under the
 // initial read guard. Never rely on a subsequent lazy name resolution.
@@ -21,7 +24,7 @@ const PINNED_MEMBERS: usize = 64;
 // Leave space for the shard base URL and encoded target in the HTTP URI.
 const QUERY_BUDGET: usize = 32 * 1024;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Generation {
     repository_id: i64,
     index: i64,
@@ -62,6 +65,8 @@ impl Selection {
         state: &AppState,
         target: &Prpa,
         expected: Generation,
+        principal: Principal,
+        snapshot: Snapshot,
     ) -> Result<DownloadBody, ApiError> {
         let ranges = match &mut self {
             Self::Repository { binaries, modules } => batches(binaries, modules)?,
@@ -78,29 +83,29 @@ impl Selection {
                 }
             }
         };
-        let mut ranges = ranges.into_iter();
-        let first = self
-            .open_batch(
-                state,
-                target,
-                &expected,
-                ranges.next().expect("at least one batch"),
-            )
-            .await?;
-        if ranges.len() == 0 {
+        let mut pending = Pending {
+            selection: self,
+            principal,
+            snapshot,
+            expected,
+            ranges: ranges.into_iter(),
+            retry: VecDeque::new(),
+        };
+        let first = pending
+            .next(state, target)
+            .await?
+            .expect("at least one batch");
+        if pending.ranges.len() == 0 && pending.retry.is_empty() {
             return Ok(first);
         }
         let rest = stream::try_unfold(
-            (ranges, self, state.clone(), target.clone(), expected),
-            |(mut ranges, selection, state, target, expected)| async move {
-                let Some(range) = ranges.next() else {
-                    return Ok(None);
-                };
-                let body = selection
-                    .open_batch(&state, &target, &expected, range)
+            (pending, state.clone(), target.clone()),
+            |(mut pending, state, target)| async move {
+                let body = pending
+                    .next(&state, &target)
                     .await
                     .map_err(|error| io::Error::other(error.status().to_string()))?;
-                Ok(Some((body, (ranges, selection, state, target, expected))))
+                Ok(body.map(|body| (body, (pending, state, target))))
             },
         );
         Ok(archive::merge(
@@ -112,36 +117,131 @@ impl Selection {
         &self,
         state: &AppState,
         target: &Prpa,
-        expected: &Generation,
         range: Range<usize>,
     ) -> Result<DownloadBody, ApiError> {
         let backend = reads(state)?;
-        let body = match self {
+        match self {
             Self::Package { package, binaries } => {
                 backend
-                    .open_package_cpio(target, package, &binaries[range.clone()])
+                    .open_package_cpio(target, package, &binaries[range])
                     .await
             }
             Self::Repository { binaries, modules } => {
                 backend
-                    .open_repository_cpio(target, &binaries[range.clone()], modules)
+                    .open_repository_cpio(target, &binaries[range], modules)
                     .await
             }
         }
         .map_err(|error| match error.kind() {
             BackendErrorKind::InvalidInput => invalid("cpio"),
             _ => error.into(),
-        })?;
-        // No database connection is held during the GET. Before yielding any
-        // bytes, check that the pinned batch still represents our selection.
-        if !range.is_empty() && generation(&state.pool, target).await? != *expected {
-            return Ok(match self {
-                Self::Repository { binaries, .. } => archive::unavailable(&binaries[range]),
-                Self::Package { binaries, .. } => archive::unavailable(&binaries[range]),
+        })
+    }
+
+    fn unavailable(&self, range: Range<usize>) -> DownloadBody {
+        match self {
+            Self::Repository { binaries, .. } => archive::unavailable(&binaries[range]),
+            Self::Package { binaries, .. } => archive::unavailable(&binaries[range]),
+        }
+    }
+
+    fn name(&self, index: usize) -> &str {
+        match self {
+            Self::Repository { binaries, .. } => &binaries[index],
+            Self::Package { binaries, .. } => binaries[index].as_str(),
+        }
+    }
+}
+
+struct Pending {
+    selection: Selection,
+    principal: Principal,
+    snapshot: Snapshot,
+    expected: Generation,
+    ranges: std::vec::IntoIter<Range<usize>>,
+    retry: VecDeque<(Range<usize>, Option<Generation>)>,
+}
+
+impl Pending {
+    async fn next(
+        &mut self,
+        state: &AppState,
+        target: &Prpa,
+    ) -> Result<Option<DownloadBody>, ApiError> {
+        loop {
+            let (mut range, expected, retry) = match self.retry.pop_front() {
+                Some((range, None)) => return Ok(Some(self.selection.unavailable(range))),
+                Some((range, Some(current))) => (range, current, true),
+                None => match self.ranges.next() {
+                    Some(range) => (range, self.expected, false),
+                    None => return Ok(None),
+                },
+            };
+            let body = self
+                .selection
+                .open_batch(state, target, range.clone())
+                .await?;
+            if range.is_empty() {
+                return Ok(Some(body));
+            }
+            let current = generation(&state.pool, target).await?;
+            if current == expected {
+                return Ok(Some(body));
+            }
+            // A -> B -> A can leave B pinned even if the directory now says A.
+            drop(body);
+            if retry || current.repository_id != expected.repository_id {
+                return Ok(Some(self.selection.unavailable(range)));
+            }
+            // A single package GET normally delegates sorting and deduplication
+            // to the shard. Do it here before splitting that GET into runs.
+            if let Selection::Package { binaries, .. } = &mut self.selection
+                && range == (0..binaries.len())
+            {
+                binaries.sort_unstable();
+                binaries.dedup();
+                range.end = binaries.len();
+            }
+            let refreshed = match revalidate::refresh(
+                state,
+                &self.principal,
+                target,
+                &self.selection,
+                range.clone(),
+            )
+            .await
+            {
+                Ok(snapshot) => snapshot,
+                Err(error) if error.status().is_client_error() => {
+                    return Ok(Some(self.selection.unavailable(range)));
+                }
+                Err(error) => return Err(error),
+            };
+            self.retry = runs(range, current, |index| {
+                self.snapshot
+                    .unchanged(&refreshed, self.selection.name(index))
             });
         }
-        Ok(body)
     }
+}
+
+fn runs(
+    range: Range<usize>,
+    current: Generation,
+    allowed: impl Fn(usize) -> bool,
+) -> VecDeque<(Range<usize>, Option<Generation>)> {
+    let mut runs: VecDeque<(Range<usize>, Option<Generation>)> = VecDeque::new();
+    for index in range {
+        let generation = allowed(index).then_some(current);
+        if let Some((run, previous)) = runs.back_mut()
+            && *previous == generation
+        {
+            run.end += 1;
+        } else {
+            runs.push_back((index..index + 1, generation));
+        }
+    }
+    runs
 }
 
 fn encoded_len(name: &str) -> usize {
@@ -182,6 +282,29 @@ fn batches(names: &[impl AsRef<str>], modules: &[String]) -> Result<Vec<Range<us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_runs_keep_batch_offsets_and_never_open_empty_selections() {
+        let current = Generation {
+            repository_id: 1,
+            index: 2,
+        };
+        let runs = runs(64..70, current, |i| matches!(i, 65 | 66 | 68));
+        let groups: Vec<_> = runs
+            .into_iter()
+            .map(|(range, generation)| (range, generation == Some(current)))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (64..65, false),
+                (65..67, true),
+                (67..68, false),
+                (68..69, true),
+                (69..70, false)
+            ]
+        );
+    }
 
     #[test]
     fn budgeting_counts_percent_encoding_and_repeated_modules() {

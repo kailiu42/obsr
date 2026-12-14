@@ -10,6 +10,7 @@ pub mod support;
 use std::{
     fmt::Write as _,
     fs,
+    future::Future,
     num::NonZeroU32,
     sync::{Arc, Mutex, mpsc},
     time::{Duration, UNIX_EPOCH},
@@ -22,8 +23,10 @@ use axum::{
     http::{HeaderMap, Method, Request, StatusCode, header, request::Builder},
 };
 use build_artifacts::{newc, newc_members};
+use futures_util::StreamExt;
 use obsr_backend::{Backend, LogSelect};
 use obsr_db::{
+    auth::users::{PgUsers, Suspension, UserRepository},
     build::{
         binaries::{
             BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository,
@@ -50,8 +53,9 @@ use tempfile::NamedTempFile;
 use time::OffsetDateTime;
 use tokio::{sync::Notify, time::timeout};
 use tower::ServiceExt;
+use url::form_urlencoded;
 use wiremock::{
-    Mock, MockServer, ResponseTemplate,
+    Mock, MockBuilder, MockServer, ResponseTemplate,
     matchers::{header as has_header, method, path, query_param},
 };
 
@@ -403,12 +407,12 @@ fn assert_cpio(response: &TestResponse, expected: &[(&str, &[u8])]) {
     assert_eq!(newc_members(&response.body), expected);
 }
 
-fn query_matches(request: &wiremock::Request, key: &str, expected: &[&str]) -> bool {
+fn query_matches(request: &wiremock::Request, key: &str, expected: &[impl AsRef<str>]) -> bool {
     request
         .url
         .query_pairs()
         .filter_map(|(name, value)| (name == key).then_some(value))
-        .eq(expected.iter().copied())
+        .eq(expected.iter().map(AsRef::as_ref))
 }
 
 #[tokio::test]
@@ -813,6 +817,347 @@ async fn repository_cpio_rejects_bytes_after_selected_producer_switches() -> Res
         &response,
         &[(".errors", b"hello-debuginfo: not available\n")],
     );
+    api.close().await;
+    Ok(())
+}
+
+const CPIO_BATCH: usize = 64;
+const CPIO_MODULES: [&str; 3] = ["m+debug", "n", "m+debug"];
+const CPIO_RACE_TIMEOUT: Duration = Duration::from_secs(5);
+const EARLY: (&str, &str, &[u8]) = ("early", "early.rpm", b"early bytes");
+const EARLY_SELECTORS: [&str; CPIO_BATCH] = [EARLY.0; CPIO_BATCH];
+const EARLY_MEMBERS: [(&str, &[u8]); CPIO_BATCH] = [(EARLY.1, EARLY.2); CPIO_BATCH];
+
+async fn index_cpio(
+    api: &SourceApi,
+    producer: &str,
+    members: &[(&str, &str, &[u8])],
+) -> Result<()> {
+    let files: Vec<_> = members
+        .iter()
+        .map(|&(selector, name, bytes)| binary(name, Some(selector), bytes, JOB))
+        .collect::<Result<_>>()?;
+    let selections: Vec<_> = members.iter().map(|&(_, name, _)| (name, name)).collect();
+    index(
+        api.db(),
+        &TARGET.parse()?,
+        &Producer::Package(producer.parse()?),
+        &files,
+        &selections,
+    )
+    .await
+}
+
+fn cpio_request<'a>(selectors: impl IntoIterator<Item = &'a str>) -> Result<Request<Body>> {
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("view", "cpio")
+        .extend_pairs(selectors.into_iter().map(|name| ("binary", name)))
+        .extend_pairs(CPIO_MODULES.map(|module| ("module", module)))
+        .finish();
+    Ok(Request::get(format!("{REPOSITORY}?{query}"))
+        .header(header::AUTHORIZATION, format!("Bearer {BOB}"))
+        .body(Body::empty())?)
+}
+
+fn cpio_shard_get(selectors: &[&str]) -> MockBuilder {
+    let selectors: Vec<_> = selectors.iter().map(|&name| name.to_owned()).collect();
+    Mock::given(method("GET"))
+        .and(path(SHARD_REPOSITORY))
+        .and(has_header("authorization", format!("Bearer {SHARD_TOKEN}")))
+        .and(query_param("view", "cpio"))
+        .and(move |request: &wiremock::Request| {
+            query_matches(request, "binary", &selectors)
+                && query_matches(request, "module", &CPIO_MODULES)
+        })
+}
+
+fn shard_archive(members: &[(&str, &[u8])]) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_bytes(newc(members).to_vec())
+}
+
+async fn expect_cpio_get(shard: &MockServer, selectors: &[&str], members: &[(&str, &[u8])]) {
+    cpio_shard_get(selectors)
+        .respond_with(shard_archive(members))
+        .expect(1)
+        .mount(shard)
+        .await;
+}
+
+async fn assert_cpio_gets(shard: &MockServer, expected: &[&[&str]]) -> Result<()> {
+    let calls = shard
+        .received_requests()
+        .await
+        .context("recorded repository shard requests")?;
+    assert_eq!(calls.len(), expected.len(), "repository shard GET count");
+    for (call, &selectors) in calls.iter().zip(expected) {
+        assert!(
+            query_matches(call, "binary", selectors),
+            "expected shard selectors {selectors:?}, got {}",
+            call.url
+        );
+    }
+    Ok(())
+}
+
+struct CpioGate {
+    requested: Arc<Notify>,
+    release: mpsc::Sender<ResponseTemplate>,
+}
+
+impl CpioGate {
+    async fn mount(shard: &MockServer, selectors: &[&str]) -> Self {
+        let requested = Arc::new(Notify::new());
+        let entered = Arc::clone(&requested);
+        let (release, released) = mpsc::channel::<ResponseTemplate>();
+        let released = Mutex::new(released);
+        cpio_shard_get(selectors)
+            .respond_with(move |_: &wiremock::Request| {
+                entered.notify_one();
+                released
+                    .lock()
+                    .expect("shard response gate")
+                    .recv_timeout(CPIO_RACE_TIMEOUT)
+                    .unwrap_or_else(|_| ResponseTemplate::new(500))
+            })
+            .expect(1)
+            .mount(shard)
+            .await;
+        Self { requested, release }
+    }
+
+    fn respond(self, members: &[(&str, &[u8])]) -> Result<()> {
+        self.release
+            .send(shard_archive(members))
+            .context("release gated repository shard GET")
+    }
+}
+
+async fn cpio_race_fixture(
+    shard: &MockServer,
+    tail: &[(&str, &str, &[u8])],
+) -> Result<(SourceApi, NamedTempFile)> {
+    let (api, token) = sharded_api(shard).await?;
+    api.call(
+        Method::PUT,
+        "/source/Factory/alternate/_meta",
+        Some(ADMIN),
+        "<package/>",
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    index_cpio(&api, "hello", &[EARLY]).await?;
+    index_cpio(&api, "disabled", tail).await?;
+    expect_cpio_get(shard, &EARLY_SELECTORS, &EARLY_MEMBERS).await;
+    Ok((api, token))
+}
+
+async fn request_cpio_during(
+    api: &SourceApi,
+    tail: &[&str],
+    update: impl Future<Output = Result<()>>,
+) -> Result<TestResponse> {
+    let request = cpio_request(EARLY_SELECTORS.into_iter().chain(tail.iter().copied()))?;
+    let (response, ()) = timeout(CPIO_RACE_TIMEOUT, async {
+        tokio::try_join!(async { Ok(api.send(request).await) }, update)
+    })
+    .await
+    .context("repository cpio and concurrent index updates")??;
+    Ok(response)
+}
+
+#[tokio::test]
+async fn repository_cpio_keeps_65_members_after_an_unrelated_update() -> Result<()> {
+    let shard = MockServer::start().await;
+    let (api, _token) = sharded_api(&shard).await?;
+    let names: Vec<_> = (0..=CPIO_BATCH).map(|i| format!("batch-{i:02}")).collect();
+    let filenames: Vec<_> = names.iter().map(|name| format!("{name}.rpm")).collect();
+    let catalog: Vec<_> = names
+        .iter()
+        .zip(&filenames)
+        .map(|(name, filename)| (name.as_str(), filename.as_str(), name.as_bytes()))
+        .collect();
+    index_cpio(&api, "hello", &catalog).await?;
+    let selectors: Vec<_> = catalog.iter().map(|&(name, _, _)| name).collect();
+    let expected: Vec<_> = catalog
+        .iter()
+        .map(|&(_, filename, bytes)| (filename, bytes))
+        .collect();
+    let (first, tail) = selectors.split_at(CPIO_BATCH);
+    expect_cpio_get(&shard, first, &expected[..CPIO_BATCH]).await;
+    cpio_shard_get(tail)
+        .respond_with(shard_archive(&expected[CPIO_BATCH..]))
+        .expect(2)
+        .mount(&shard)
+        .await;
+
+    let response = api.send_raw(cpio_request(selectors.iter().copied())?).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/x-cpio"
+    );
+    let mut body = response.into_body().into_data_stream();
+    let mut archive = body.next().await.context("first archive data")??.to_vec();
+    assert_cpio_gets(&shard, &[first]).await?;
+    // Commit the 66th member before polling the stream into its second batch.
+    index_cpio(
+        &api,
+        "disabled",
+        &[("new-extra", "new-extra.rpm", b"extra")],
+    )
+    .await?;
+    while let Some(chunk) = body.next().await {
+        archive.extend_from_slice(&chunk?);
+    }
+    assert_eq!(newc_members(&archive), expected);
+    assert_cpio_gets(&shard, &[first, tail, tail]).await?;
+    api.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn repository_cpio_reopens_only_unchanged_members_in_request_order() -> Result<()> {
+    let shard = MockServer::start().await;
+    let initial = [
+        ("unchanged", "unchanged.rpm", b"unchanged".as_slice()),
+        ("swapped", "swapped.rpm", b"same bytes".as_slice()),
+        ("still", "still.rpm", b"still bytes".as_slice()),
+        ("changed", "changed.rpm", b"original".as_slice()),
+    ];
+    let (api, _token) = cpio_race_fixture(&shard, &initial).await?;
+    let tail = [
+        "unchanged",
+        "early",
+        "swapped",
+        "missing",
+        "still",
+        "changed",
+        "appeared",
+        "swapped",
+    ];
+    let gate = CpioGate::mount(&shard, &tail).await;
+    let first_retry = ["unchanged", "early"];
+    let second_retry = ["still"];
+    let first_members = [("unchanged.rpm", initial[0].2), (EARLY.1, EARLY.2)];
+    let second_members = [("still.rpm", initial[2].2)];
+    expect_cpio_get(&shard, &first_retry, &first_members).await;
+    expect_cpio_get(&shard, &second_retry, &second_members).await;
+
+    let response = request_cpio_during(&api, &tail, async {
+        gate.requested.notified().await;
+        // One filename changes producer without changing bytes; the other
+        // keeps its producer and size but changes digest.
+        let replacement = ("changed", "changed.rpm", b"replaced".as_slice());
+        let appeared = ("appeared", "appeared.rpm", b"new member".as_slice());
+        index_cpio(
+            &api,
+            "disabled",
+            &[initial[0], initial[1], initial[2], replacement, appeared],
+        )
+        .await?;
+        index_cpio(&api, "alternate", &[initial[1]]).await?;
+        gate.respond(&[
+            first_members[0],
+            first_members[1],
+            (initial[1].1, initial[1].2),
+            second_members[0],
+            (replacement.1, replacement.2),
+            (appeared.1, appeared.2),
+            (initial[1].1, initial[1].2),
+            (".errors", b"missing: not available\n"),
+        ])
+    })
+    .await?;
+    let mut expected = EARLY_MEMBERS.to_vec();
+    expected.extend(first_members);
+    expected.extend(second_members);
+    expected.push((
+        ".errors",
+        b"swapped: not available\nmissing: not available\nchanged: not available\nappeared: not available\nswapped: not available\n",
+    ));
+    assert_cpio(&response, &expected);
+    assert_cpio_gets(
+        &shard,
+        &[&EARLY_SELECTORS, &tail, &first_retry, &second_retry],
+    )
+    .await?;
+    api.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn repository_cpio_does_not_reopen_after_account_access_is_revoked() -> Result<()> {
+    let shard = MockServer::start().await;
+    let member = ("late", "late.rpm", b"late bytes".as_slice());
+    let (api, _token) = cpio_race_fixture(&shard, &[member]).await?;
+    let tail = [member.0];
+    let gate = CpioGate::mount(&shard, &tail).await;
+
+    let response = request_cpio_during(&api, &tail, async {
+        gate.requested.notified().await;
+        // Change the persisted account without refreshing the request's Subject.
+        let mut tx = api.db().pool().begin().await?;
+        let bob = PgUsers
+            .get_by_login(&mut tx, &"bob".parse()?)
+            .await?
+            .context("authenticated download account")?;
+        PgUsers
+            .set_suspended(&mut tx, bob.id, Suspension::Suspend)
+            .await?;
+        tx.commit().await?;
+        index_cpio(&api, "alternate", &[("bump", "bump.rpm", b"not requested")]).await?;
+        gate.respond(&[(member.1, member.2)])
+    })
+    .await?;
+    let mut expected = EARLY_MEMBERS.to_vec();
+    expected.push((".errors", b"late: not available\n"));
+    assert_cpio(&response, &expected);
+    assert_cpio_gets(&shard, &[&EARLY_SELECTORS, &tail]).await?;
+    api.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn repository_cpio_drops_a_reopened_segment_on_a_second_generation_change() -> Result<()> {
+    let shard = MockServer::start().await;
+    let safe = ("safe", "safe.rpm", b"safe bytes".as_slice());
+    let changed = ("changed", "changed.rpm", b"original".as_slice());
+    let original = ("racy", "racy.rpm", b"bytes from A".as_slice());
+    let (api, _token) = cpio_race_fixture(&shard, &[safe, changed, original]).await?;
+    let tail = [safe.0, changed.0, original.0];
+    let first = CpioGate::mount(&shard, &tail).await;
+    let safe_retry = [safe.0];
+    let racy_retry = [original.0];
+    expect_cpio_get(&shard, &safe_retry, &[(safe.1, safe.2)]).await;
+    let reopened = CpioGate::mount(&shard, &racy_retry).await;
+
+    let response = request_cpio_during(&api, &tail, async {
+        first.requested.notified().await;
+        let changed = (changed.0, changed.1, b"replaced".as_slice());
+        let selected = [safe, changed, original];
+        index_cpio(&api, "disabled", &selected).await?;
+        first.respond(&[
+            (safe.1, safe.2),
+            (changed.1, changed.2),
+            (original.1, original.2),
+        ])?;
+
+        reopened.requested.notified().await;
+        // The reopen may have pinned B even though the index has returned to
+        // the identical original row A by the time response headers arrive.
+        let replacement = (original.0, original.1, b"bytes from B".as_slice());
+        index_cpio(&api, "alternate", &[replacement]).await?;
+        index_cpio(&api, "disabled", &selected).await?;
+        reopened.respond(&[(replacement.1, replacement.2)])
+    })
+    .await?;
+    let mut expected = EARLY_MEMBERS.to_vec();
+    expected.extend([
+        (safe.1, safe.2),
+        (".errors", b"changed: not available\nracy: not available\n"),
+    ]);
+    assert_cpio(&response, &expected);
+    assert_cpio_gets(&shard, &[&EARLY_SELECTORS, &tail, &safe_retry, &racy_retry]).await?;
     api.close().await;
     Ok(())
 }
