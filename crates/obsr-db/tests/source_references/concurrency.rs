@@ -1,17 +1,19 @@
 use std::fmt::Debug;
 use std::future::Future;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::time::Duration;
 
+use obsr_db::source::meta::RepositoryPathKind::{HostSystem, Path};
 use obsr_db::source::meta::{MetaError, RepositoryPathKind};
 use obsr_db::source::packages::{PackageError, PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, ProjectError, ProjectMetaSpec, ProjectRepository};
+use obsr_db::source::references::DevelReferrer;
 use sqlx::{PgPool, PgTransaction};
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 
 use super::{
-    create_package, create_project, fixture, package_meta, path, project_link, project_meta,
-    repository,
+    archive_owner_with_live_package, create_package, create_project, fixture, load_package,
+    package_meta, path, project_link, project_meta, repository, set_project,
 };
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -23,33 +25,40 @@ async fn backend_pid(tx: &mut PgTransaction<'_>) -> i32 {
         .expect("read transaction backend ID")
 }
 
+async fn wait_until_blocked<T: Debug>(
+    blocker: &mut PgTransaction<'_>,
+    waiters: &[i32],
+    operations: Pin<&mut impl Future<Output = T>>,
+) {
+    let blocker_pid = backend_pid(blocker).await;
+    tokio::select! {
+        result = operations => {
+            panic!("transactions {waiters:?} finished without waiting for {blocker_pid}: {result:?}");
+        }
+        () = async {
+            for &waiter in waiters {
+                while !sqlx::query_scalar::<_, bool>("SELECT $1 = ANY(pg_blocking_pids($2))")
+                    .bind(blocker_pid)
+                    .bind(waiter)
+                    .fetch_one(&mut **blocker)
+                    .await
+                    .expect("inspect source reference lock wait")
+                {
+                    // Each query yields while the waiter drives its own connection.
+                }
+            }
+        } => {}
+    }
+}
+
 async fn finish_after_blocker_commits<T: Debug>(
-    pool: &PgPool,
     mut blocker: PgTransaction<'_>,
     waiters: &[i32],
     operations: impl Future<Output = T>,
 ) -> T {
-    let blocker_pid = backend_pid(&mut blocker).await;
     timeout(DEADLINE, async {
         let mut operations = pin!(operations);
-        tokio::select! {
-            result = &mut operations => {
-                panic!("transactions {waiters:?} finished without waiting for {blocker_pid}: {result:?}");
-            }
-            () = async {
-                for &waiter in waiters {
-                    while !sqlx::query_scalar::<_, bool>("SELECT $1 = ANY(pg_blocking_pids($2))")
-                        .bind(blocker_pid)
-                        .bind(waiter)
-                        .fetch_one(pool)
-                        .await
-                        .expect("inspect source reference lock wait")
-                    {
-                        sleep(Duration::from_millis(10)).await;
-                    }
-                }
-            } => {}
-        }
+        wait_until_blocked(&mut blocker, waiters, operations.as_mut()).await;
         blocker
             .commit()
             .await
@@ -58,7 +67,7 @@ async fn finish_after_blocker_commits<T: Debug>(
     })
     .await
     .unwrap_or_else(|_| {
-        panic!("transactions {waiters:?} must wait for {blocker_pid} and resume after it commits")
+        panic!("transactions {waiters:?} must wait for the blocker and resume after it commits")
     })
 }
 
@@ -132,7 +141,7 @@ async fn project_writers_wait_for_deletion_and_reject_archived_targets() {
     devel_spec.fields.devel_project = Some("DevelTarget".parse().expect("valid project name"));
 
     let (path_result, link_result, devel_result) =
-        finish_after_blocker_commits(pool, deletion, &waiters, async {
+        finish_after_blocker_commits(deletion, &waiters, async {
             tokio::join!(
                 PgProjects.replace_meta(&mut path_writer, path_source, &path_spec),
                 PgProjects.replace_meta(&mut link_writer, link_source, &link_spec),
@@ -186,7 +195,6 @@ async fn package_writer_waits_for_deletion_and_rejects_archived_target() {
     let writer_pid = backend_pid(&mut writer).await;
     let spec = package_meta("Target", "target");
     let result = finish_after_blocker_commits(
-        pool,
         deletion,
         &[writer_pid],
         PgPackages.replace_meta(&mut writer, source, &spec),
@@ -222,7 +230,6 @@ async fn project_deletion_check_waits_for_writer_and_sees_the_committed_path() {
     let mut deletion = pool.begin().await.expect("begin project deletion check");
     let deletion_pid = backend_pid(&mut deletion).await;
     let referrers = finish_after_blocker_commits(
-        pool,
         writer,
         &[deletion_pid],
         PgProjects.deletion_referrers(&mut deletion, target),
@@ -269,7 +276,6 @@ async fn project_deletion_check_waits_for_writer_and_sees_the_committed_package_
     let mut deletion = pool.begin().await.expect("begin project deletion check");
     let deletion_pid = backend_pid(&mut deletion).await;
     let referrers = finish_after_blocker_commits(
-        pool,
         writer,
         &[deletion_pid],
         PgProjects.deletion_referrers(&mut deletion, target),
@@ -288,6 +294,375 @@ async fn project_deletion_check_waits_for_writer_and_sees_the_committed_package_
         ("Source", "source", "target")
     );
     deletion.rollback().await.expect("release deletion lock");
+    db.close().await;
+}
+
+fn path_and_host_meta(target: &str, repo: &str) -> ProjectMetaSpec {
+    project_meta(vec![
+        repository("build", vec![path(Path, target, repo)]),
+        repository("host", vec![path(HostSystem, target, repo)]),
+    ])
+}
+
+struct DevelFixture {
+    target_project: i64,
+    target_package: i64,
+    source_project: i64,
+    source_package: i64,
+}
+
+impl DevelFixture {
+    async fn create(tx: &mut PgTransaction<'_>) -> Self {
+        let target_project = create_project(tx, "Target").await;
+        let source_project = create_project(tx, "Source").await;
+        let target_package = create_package(tx, target_project, "target").await;
+        let source_package = create_package(tx, source_project, "source").await;
+        PgPackages
+            .replace_meta(tx, source_package, &package_meta("Target", "target"))
+            .await
+            .expect("seed the external development reference");
+        Self {
+            target_project,
+            target_package,
+            source_project,
+            source_package,
+        }
+    }
+}
+
+fn assert_devel_referrer(referrers: &[DevelReferrer]) {
+    let [referrer] = referrers else {
+        panic!("expected exactly the restored development reference: {referrers:?}");
+    };
+    assert_eq!(
+        (
+            referrer.project.as_str(),
+            referrer.package.as_str(),
+            referrer.target.as_str(),
+        ),
+        ("Source", "source", "target"),
+    );
+}
+
+#[tokio::test]
+async fn project_deletion_check_waits_for_restored_paths_and_ignores_rolled_back_restores() {
+    let db = fixture().await;
+    let pool = db.db().pool();
+    let mut setup = pool.begin().await.expect("begin path fixture");
+    let target = create_project_with_repo(&mut setup, "Target").await;
+    let source = create_project(&mut setup, "Source").await;
+    set_project(&mut setup, source, &path_and_host_meta("Target", "build")).await;
+    PgProjects
+        .soft_delete(&mut setup, source)
+        .await
+        .expect("archive the project that owns the paths");
+    setup.commit().await.expect("commit the archived project");
+
+    let mut restoration = pool.begin().await.expect("begin project restore");
+    PgProjects
+        .undelete(&mut restoration, source)
+        .await
+        .expect("restore the paths without committing yet");
+    let mut deletion = pool.begin().await.expect("begin project deletion check");
+    let deletion_pid = backend_pid(&mut deletion).await;
+    let referrers = timeout(DEADLINE, async {
+        let mut lookup = pin!(PgProjects.deletion_referrers(&mut deletion, target));
+        wait_until_blocked(&mut restoration, &[deletion_pid], lookup.as_mut()).await;
+        restoration.rollback().await.expect("roll back the restore");
+        lookup.await.expect("read referrers after rollback")
+    })
+    .await
+    .expect("lookup must wait for the restore and resume after rollback");
+    assert_eq!(referrers.repository_paths, []);
+    assert_eq!(referrers.devel_packages, []);
+    deletion.rollback().await.expect("release deletion lock");
+
+    let mut restoration = pool.begin().await.expect("begin project restore again");
+    PgProjects
+        .undelete(&mut restoration, source)
+        .await
+        .expect("restore the archived paths");
+    let mut deletion = pool.begin().await.expect("begin project deletion check");
+    let deletion_pid = backend_pid(&mut deletion).await;
+    let referrers = finish_after_blocker_commits(
+        restoration,
+        &[deletion_pid],
+        PgProjects.deletion_referrers(&mut deletion, target),
+    )
+    .await
+    .expect("read referrers after restore commits");
+    let mut paths: Vec<_> = referrers
+        .repository_paths
+        .iter()
+        .map(|r| {
+            (
+                r.project.as_str(),
+                r.repository.as_str(),
+                r.kind,
+                r.target.as_str(),
+            )
+        })
+        .collect();
+    paths.sort_unstable_by_key(|path| path.1);
+    assert_eq!(
+        paths,
+        [
+            ("Source", "build", Path, "build"),
+            ("Source", "host", HostSystem, "build"),
+        ]
+    );
+    assert_eq!(referrers.devel_packages, []);
+    deletion.rollback().await.expect("release deletion lock");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn package_deletion_check_waits_for_restored_referrer_parent() {
+    let db = fixture().await;
+    let pool = db.db().pool();
+    let mut setup = pool.begin().await.expect("begin archived parent fixture");
+    let ids = DevelFixture::create(&mut setup).await;
+    archive_owner_with_live_package(&mut setup, ids.source_project, ids.source_package).await;
+    setup
+        .commit()
+        .await
+        .expect("commit archived parent fixture");
+
+    let mut restoration = pool.begin().await.expect("begin parent restore");
+    PgProjects
+        .undelete(&mut restoration, ids.source_project)
+        .await
+        .expect("restore only the referrer's parent");
+    let mut deletion = pool.begin().await.expect("begin package deletion check");
+    let deletion_pid = backend_pid(&mut deletion).await;
+    let referrers = finish_after_blocker_commits(
+        restoration,
+        &[deletion_pid],
+        PgPackages.devel_referrers(&mut deletion, ids.target_package),
+    )
+    .await
+    .expect("read the development reference made live by its parent");
+    assert_devel_referrer(&referrers);
+    deletion.rollback().await.expect("release deletion lock");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn package_and_project_deletion_checks_wait_for_restored_devel_referrer() {
+    let db = fixture().await;
+    let pool = db.db().pool();
+    let mut setup = pool.begin().await.expect("begin archived package fixture");
+    let ids = DevelFixture::create(&mut setup).await;
+    setup.commit().await.expect("commit development reference");
+
+    // The lookups take conflicting locks on the target project. Exercise them
+    // separately so each must wait for the restore, not for the other lookup.
+    for check_project in [false, true] {
+        let mut archive = pool.begin().await.expect("begin package archive");
+        PgPackages
+            .soft_delete(&mut archive, ids.source_package)
+            .await
+            .expect("archive the development referrer independently");
+        archive.commit().await.expect("commit archived referrer");
+
+        let mut restoration = pool.begin().await.expect("begin referrer restore");
+        PgPackages
+            .undelete(&mut restoration, ids.source_package)
+            .await
+            .expect("restore only the development referrer");
+        let mut deletion = pool.begin().await.expect("begin deletion check");
+        let deletion_pid = backend_pid(&mut deletion).await;
+        let referrers = if check_project {
+            finish_after_blocker_commits(
+                restoration,
+                &[deletion_pid],
+                PgProjects.deletion_referrers(&mut deletion, ids.target_project),
+            )
+            .await
+            .expect("read project referrers after the package restore")
+            .devel_packages
+        } else {
+            finish_after_blocker_commits(
+                restoration,
+                &[deletion_pid],
+                PgPackages.devel_referrers(&mut deletion, ids.target_package),
+            )
+            .await
+            .expect("read package referrers after the package restore")
+        };
+        assert_devel_referrer(&referrers);
+        deletion.rollback().await.expect("release deletion lock");
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn project_deletion_check_waits_for_restored_devel_target_in_project() {
+    let db = fixture().await;
+    let pool = db.db().pool();
+    let mut setup = pool.begin().await.expect("begin archived target fixture");
+    let ids = DevelFixture::create(&mut setup).await;
+    PgPackages
+        .soft_delete(&mut setup, ids.target_package)
+        .await
+        .expect("archive the development target but not its project");
+    setup
+        .commit()
+        .await
+        .expect("commit archived target fixture");
+
+    let mut restoration = pool.begin().await.expect("begin target restore");
+    PgPackages
+        .undelete(&mut restoration, ids.target_package)
+        .await
+        .expect("restore the package referenced from another project");
+    let mut deletion = pool.begin().await.expect("begin project deletion check");
+    let deletion_pid = backend_pid(&mut deletion).await;
+    let referrers = finish_after_blocker_commits(
+        restoration,
+        &[deletion_pid],
+        PgProjects.deletion_referrers(&mut deletion, ids.target_project),
+    )
+    .await
+    .expect("read project referrers after the target package restore");
+    assert_devel_referrer(&referrers.devel_packages);
+    deletion.rollback().await.expect("release deletion lock");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn project_restore_waits_for_target_deletion_before_restoring_detached_metadata() {
+    let db = fixture().await;
+    let pool = db.db().pool();
+    let mut setup = pool.begin().await.expect("begin project detach fixture");
+    let ids = DevelFixture::create(&mut setup).await;
+    set_project(
+        &mut setup,
+        ids.target_project,
+        &project_meta(vec![repository("build", vec![])]),
+    )
+    .await;
+    set_project(
+        &mut setup,
+        ids.source_project,
+        &path_and_host_meta("Target", "build"),
+    )
+    .await;
+    PgProjects
+        .soft_delete(&mut setup, ids.source_project)
+        .await
+        .expect("archive the referrer and its package");
+    setup.commit().await.expect("commit project detach fixture");
+
+    let mut deletion = pool.begin().await.expect("begin project deletion");
+    let referrers = PgProjects
+        .deletion_referrers(&mut deletion, ids.target_project)
+        .await
+        .expect("check project referrers before starting the restore");
+    assert_eq!(referrers.repository_paths, []);
+    assert_eq!(referrers.devel_packages, []);
+
+    let mut restoration = pool.begin().await.expect("begin project restore");
+    let restoration_pid = backend_pid(&mut restoration).await;
+    timeout(DEADLINE, async {
+        let mut restore = pin!(PgProjects.undelete(&mut restoration, ids.source_project));
+        wait_until_blocked(&mut deletion, &[restoration_pid], restore.as_mut()).await;
+        let detached = PgProjects
+            .detach_referrers(&mut deletion, ids.target_project)
+            .await
+            .expect("detach archived referrers while the restore waits");
+        assert_eq!(detached.projects, []);
+        assert_eq!(detached.packages, []);
+        PgProjects
+            .soft_delete(&mut deletion, ids.target_project)
+            .await
+            .expect("archive the target project after detach");
+        deletion.commit().await.expect("commit the target deletion");
+        restore.await.expect("restore the project after detach");
+    })
+    .await
+    .expect("restore must wait before detach and resume after deletion commits");
+    restoration
+        .commit()
+        .await
+        .expect("commit the project restore");
+
+    let mut restored = load_project_meta(pool, ids.source_project).await;
+    restored
+        .children
+        .repositories
+        .sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+    assert_eq!(restored, path_and_host_meta("deleted", "deleted"));
+    let mut conn = pool
+        .acquire()
+        .await
+        .expect("read restored package metadata");
+    assert_eq!(
+        load_package(&mut conn, ids.source_package)
+            .await
+            .fields
+            .devel_package,
+        None,
+    );
+    drop(conn);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn package_restore_waits_for_target_deletion_before_restoring_detached_metadata() {
+    let db = fixture().await;
+    let pool = db.db().pool();
+    let mut setup = pool.begin().await.expect("begin package detach fixture");
+    let ids = DevelFixture::create(&mut setup).await;
+    PgPackages
+        .soft_delete(&mut setup, ids.source_package)
+        .await
+        .expect("archive the development referrer");
+    setup.commit().await.expect("commit package detach fixture");
+
+    let mut deletion = pool.begin().await.expect("begin package deletion");
+    let referrers = PgPackages
+        .devel_referrers(&mut deletion, ids.target_package)
+        .await
+        .expect("check package referrers before starting the restore");
+    assert_eq!(referrers, []);
+
+    let mut restoration = pool.begin().await.expect("begin package restore");
+    let restoration_pid = backend_pid(&mut restoration).await;
+    timeout(DEADLINE, async {
+        let mut restore = pin!(PgPackages.undelete(&mut restoration, ids.source_package));
+        wait_until_blocked(&mut deletion, &[restoration_pid], restore.as_mut()).await;
+        let detached = PgPackages
+            .detach_devel_referrers(&mut deletion, ids.target_package)
+            .await
+            .expect("detach the archived referrer while the restore waits");
+        assert_eq!(detached, []);
+        PgPackages
+            .soft_delete(&mut deletion, ids.target_package)
+            .await
+            .expect("archive the target package after detach");
+        deletion.commit().await.expect("commit the target deletion");
+        restore.await.expect("restore the package after detach");
+    })
+    .await
+    .expect("restore must wait before detach and resume after deletion commits");
+    restoration
+        .commit()
+        .await
+        .expect("commit the package restore");
+
+    let mut conn = pool
+        .acquire()
+        .await
+        .expect("read restored package metadata");
+    assert_eq!(
+        load_package(&mut conn, ids.source_package)
+            .await
+            .fields
+            .devel_package,
+        None,
+    );
+    drop(conn);
     db.close().await;
 }
 
@@ -319,7 +694,6 @@ async fn concurrent_detaches_reuse_one_placeholder() {
     let mut second = pool.begin().await.expect("begin second detach");
     let second_pid = backend_pid(&mut second).await;
     let second_detached = finish_after_blocker_commits(
-        pool,
         first,
         &[second_pid],
         PgProjects.detach_referrers(&mut second, second_target),

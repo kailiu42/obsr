@@ -1,8 +1,155 @@
 import type { Schema } from "../src/api/client";
+import { matrix } from "../src/test/fixtures/p1";
 import { checkA11y, expect, test } from "./support/mockApi";
 
 const monitor = "/project/monitor/Factory";
 const log = "/package/live_build_log/Factory/hello/standard/x86_64";
+
+for (const { surface, url, view, pkg } of [
+  {
+    surface: "project summary",
+    url: "/project/show/Factory",
+    view: "summary",
+    pkg: null,
+  },
+  {
+    surface: "package results",
+    url: "/package/show/Factory/hello",
+    view: "matrix",
+    pkg: "hello",
+  },
+  {
+    surface: "filtered monitor",
+    url: `${monitor}?repository=standard&arch=x86_64&package=HELLO`,
+    view: "matrix",
+    pkg: null,
+  },
+]) {
+  test(`refreshes ${surface} with one snapshot GET and resumes live updates`, async ({
+    page,
+  }) => {
+    const reads: { view: string | null; pkg: string | null }[] = [];
+    let documents = 0;
+    page.on("request", (request) => {
+      if (request.resourceType() === "document") documents++;
+    });
+
+    let finishRefresh!: () => void;
+    const refresh = new Promise<void>((resolve) => {
+      finishRefresh = resolve;
+    });
+    let publish!: () => void;
+    const event = new Promise<void>((resolve) => {
+      publish = resolve;
+    });
+    await page.route("**/results?*", async (route) => {
+      const { searchParams } = new URL(route.request().url());
+      reads.push({
+        view: searchParams.get("view"),
+        pkg: searchParams.get("package"),
+      });
+      const read = reads.length;
+      if (read === 2) await refresh;
+      const status =
+        read === 1 ? "building" : read === 2 ? "failed" : "succeeded";
+      const cursor = `snapshot-${read}`;
+      const target = matrix.targets[0]!;
+      await route.fulfill({
+        json:
+          view === "summary"
+            ? {
+                cursor,
+                targets: [{ ...target, counts: { [status]: 1 } }],
+              }
+            : {
+                cursor,
+                targets: [target],
+                rows: [
+                  { package: "hello", details: {}, codes: [status] },
+                  ...(pkg
+                    ? []
+                    : [
+                        { package: "other", details: {}, codes: ["succeeded"] },
+                      ]),
+                ],
+              },
+      });
+    });
+
+    let sent = false;
+    await page.route("**/results/events?*", async (route) => {
+      const { searchParams } = new URL(route.request().url());
+      let body = ": connected\n\n";
+      if (
+        !sent &&
+        searchParams.get("since") === "snapshot-2" &&
+        searchParams.get("package") === pkg
+      ) {
+        sent = true;
+        await event;
+        const change = {
+          package: "hello",
+          repository: "standard",
+          arch: "x86_64",
+          code: "succeeded",
+          details: "Live update",
+        } satisfies Schema["ResultEvent"];
+        body = `id: after-live\nevent: result\ndata: ${JSON.stringify(change)}\n\n`;
+      }
+      await route.fulfill({ contentType: "text/event-stream", body });
+    });
+
+    const result = (status: string) =>
+      page.getByRole("link", {
+        name:
+          view === "summary"
+            ? `1 ${status}: standard x86_64`
+            : `${status}: hello standard x86_64 build log`,
+        exact: true,
+      });
+    try {
+      await page.goto(url);
+      const originalUrl = page.url();
+      const button = page.getByRole("button", { name: "Refresh", exact: true });
+      await expect(result("building")).toBeVisible();
+      await button.click();
+      await expect(button).toBeDisabled();
+      await expect(
+        page.getByText("Refreshing…", { exact: true }),
+      ).toBeVisible();
+      await expect(result("building")).toBeVisible();
+      finishRefresh();
+      await expect(result("failed")).toBeVisible();
+      await expect(button).toBeEnabled();
+      expect(reads).toEqual([
+        { view, pkg },
+        { view, pkg },
+      ]);
+      expect(documents).toBe(1);
+
+      publish();
+      await expect(result("succeeded")).toBeVisible();
+      expect(reads).toEqual(
+        Array.from({ length: view === "summary" ? 3 : 2 }, () => ({
+          view,
+          pkg,
+        })),
+      );
+      if (surface === "filtered monitor") {
+        await expect(page).toHaveURL(originalUrl);
+        await expect(
+          page.getByLabel("Repository", { exact: true }),
+        ).toHaveValue("standard");
+        await expect(page.getByLabel("Architecture")).toHaveValue("x86_64");
+        await expect(page.getByLabel("Package name")).toHaveValue("HELLO");
+        await expect(page.getByText("1 of 2 packages")).toBeVisible();
+      }
+    } finally {
+      finishRefresh();
+      publish();
+    }
+  });
+}
 
 test("virtualizes 5,000 packages and patches one build without fetching another snapshot or document", async ({
   page,

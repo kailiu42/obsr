@@ -1,6 +1,7 @@
 //! Reverse references for source deletion. Check, detach and archive in the same
-//! READ COMMITTED transaction. The target lock conflicts with reference creation;
-//! subsequent statements see writers that committed while the lock was pending.
+//! READ COMMITTED transaction. Target locks prevent new references. Lock all
+//! candidate owners (including archived rows) in project then package ID order
+//! before reading live references in fresh snapshots after any restore commits.
 //! Concurrent deletes of mutually dependent objects can deadlock (SQLSTATE 40P01);
 //! callers may retry the whole transaction.
 
@@ -78,7 +79,31 @@ async fn lock_project(tx: &mut PgTransaction<'_>, id: i64) -> Result<(), Project
     if !read_committed(tx).await? {
         return Err(ProjectError::RequiresReadCommitted);
     }
-    lock_project_target(tx, id).await
+    lock_project_target(tx, id).await?;
+    // The target project lock also blocks restoration of its own packages.
+    sqlx::query!(
+        "SELECT FROM projects WHERE id <> $1 AND id IN (
+             SELECT r.project_id FROM repositories t
+             JOIN repository_paths p ON p.target_repository_id = t.id
+             JOIN repositories r ON r.id = p.repository_id WHERE t.project_id = $1
+             UNION ALL SELECT project_id FROM project_links WHERE linked_project_id = $1
+             UNION ALL SELECT id FROM projects WHERE devel_project_id = $1
+             UNION ALL SELECT p.project_id FROM packages t
+             JOIN packages p ON p.devel_package_id = t.id WHERE t.project_id = $1
+         ) ORDER BY id FOR NO KEY UPDATE",
+        id
+    )
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query!(
+        "SELECT FROM packages t JOIN packages p ON p.devel_package_id = t.id
+         WHERE t.project_id = $1 AND p.project_id <> $1
+         ORDER BY p.id FOR NO KEY UPDATE OF p",
+        id
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 pub(super) async fn lock_project_target(
@@ -99,7 +124,24 @@ async fn lock_package(tx: &mut PgTransaction<'_>, id: i64) -> Result<(), Package
     if !read_committed(tx).await? {
         return Err(PackageError::RequiresReadCommitted);
     }
-    lock_package_target(tx, id).await
+    lock_package_target(tx, id).await?;
+    sqlx::query!(
+        "SELECT FROM projects WHERE id IN (
+             SELECT project_id FROM packages WHERE devel_package_id = $1 AND id <> $1
+         ) ORDER BY id FOR SHARE",
+        id
+    )
+    .execute(&mut **tx)
+    .await?;
+    // A single-package restore also takes a shared parent lock.
+    sqlx::query!(
+        "SELECT FROM packages WHERE devel_package_id = $1 AND id <> $1
+         ORDER BY id FOR NO KEY UPDATE",
+        id
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 pub(super) async fn lock_package_target(
@@ -248,20 +290,6 @@ pub(super) async fn detach_referrers(
 ) -> Result<DetachedReferrers, ProjectError> {
     lock_project(tx, id).await?;
     let mut result = DetachedReferrers::default();
-    // A concurrent replacement can remove references while we wait. Lock the
-    // owners first, then inspect the surviving paths in a fresh snapshot.
-    sqlx::query!(
-        "SELECT FROM projects WHERE id <> $1 AND id IN (
-             SELECT r.project_id FROM repositories t
-             JOIN repository_paths p ON p.target_repository_id = t.id
-             JOIN repositories r ON r.id = p.repository_id WHERE t.project_id = $1
-             UNION ALL SELECT project_id FROM project_links WHERE linked_project_id = $1
-             UNION ALL SELECT id FROM projects WHERE devel_project_id = $1
-         ) ORDER BY id FOR NO KEY UPDATE",
-        id
-    )
-    .execute(&mut **tx)
-    .await?;
     detach_paths(projects, tx, id, &mut result).await?;
     let names = sqlx::query_scalar!(
         r#"WITH unlinked AS (

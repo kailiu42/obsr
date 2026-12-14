@@ -34,6 +34,10 @@ test("offers public Places links but not a home project to an anonymous visitor"
     places.getByRole("link", { name: "Projects" }).getAttribute("href"),
   ).toBe("/project");
   expect(places.queryByRole("link", { name: "Your Home Project" })).toBeNull();
+  const footer = within(screen.getByRole("contentinfo"));
+  expect(footer.getAllByRole("link")).toEqual([
+    footer.getByRole("link", { name: "Projects" }),
+  ]);
 });
 
 test("offers a signed-in visitor a link to their own home project", async () => {
@@ -41,14 +45,16 @@ test("offers a signed-in visitor a link to their own home project", async () => 
     http.get("/ui-api/v1/session", () => HttpResponse.json(authenticated)),
   );
   renderShell();
-  await screen.findByRole("button", { name: "alice" });
-
-  const homeProject = sidebar().getByRole("link", {
-    name: "Your Home Project",
-  });
-  expect(decodeURIComponent(homeProject.getAttribute("href") ?? "")).toBe(
-    "/project/show/home:alice",
-  );
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "alice" }));
+  for (const region of ["complementary", "contentinfo", "banner"]) {
+    const homeProject = within(screen.getByRole(region)).getByRole("link", {
+      name: "Your Home Project",
+    });
+    expect(decodeURIComponent(homeProject.getAttribute("href") ?? "")).toBe(
+      "/project/show/home:alice",
+    );
+  }
 });
 
 test("a session-expired response prompts for sign-in without leaving the current route", async () => {

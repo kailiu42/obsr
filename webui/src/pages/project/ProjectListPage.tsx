@@ -1,12 +1,18 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { Link } from "@tanstack/react-router";
+import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import type { Schema } from "../../api/client";
 import { projectsOptions } from "../../api/queries/projects";
 import { useSession } from "../../auth";
 import { VirtualTable } from "../../components/VirtualTable";
 import { PageHeading } from "../PageHeading";
+import {
+  parseProjectListAll,
+  readProjectListPreference,
+  writeProjectListPreference,
+} from "./projectListPreference";
 
+const from = "/project";
 type ProjectItem = Schema["SourceSummary"];
 
 const columns = [
@@ -23,9 +29,13 @@ const columns = [
 
 export function ProjectListPage() {
   const { data: session } = useSession();
+  const searchParams = useSearch({ from });
+  const navigate = useNavigate({ from });
+  const explicitAll = parseProjectListAll(searchParams.all);
   const [search, setSearch] = useState("");
   const [q, setQuery] = useState("");
-  const [all, setAll] = useState(false);
+  const [preferredAll, setPreferredAll] = useState(readProjectListPreference);
+  const all = explicitAll ?? preferredAll;
   useEffect(() => {
     if (search.trim() === q) return;
     const timer = setTimeout(() => setQuery(search.trim()), 250);
@@ -77,8 +87,17 @@ export function ProjectListPage() {
               type="checkbox"
               checked={all}
               onChange={(event) => {
+                const checked = event.target.checked;
                 setQuery(search.trim());
-                setAll(event.target.checked);
+                setPreferredAll(checked);
+                writeProjectListPreference(checked);
+                if (explicitAll !== undefined) {
+                  void navigate({
+                    search: (previous) => ({ ...previous, all: checked }),
+                    replace: true,
+                    resetScroll: false,
+                  });
+                }
               }}
             />
             <label className="form-check-label" htmlFor="show-all">

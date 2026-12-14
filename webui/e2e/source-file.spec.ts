@@ -1,9 +1,43 @@
+import { expectHighlight } from "./support/editor";
 import { expect, test } from "./support/mockApi";
 import { files } from "../src/test/fixtures/p1";
 
 const pkg = "/projects/Factory/packages/hello";
 const api = `/ui-api/v1${pkg}`;
 const file = `${pkg}/files/hello.spec`;
+
+for (const [filename, content, token] of [
+  ["hello.spec", "Name: hello", "Name:"],
+  ["build.sh", "if true; then exit; fi", "if"],
+  ["build.yaml", "build: hello", "build"],
+  ["build.json", '{"count": 3}', "3"],
+  ["_service", "<services/>", "services"],
+] as const) {
+  test(`${filename} stays highlighted when editing`, async ({ page }) => {
+    await page.route(`${api}/files?*`, (route) =>
+      route.fulfill({
+        json: {
+          ...files,
+          files: [{ ...files.files[0], name: filename }],
+        },
+      }),
+    );
+    await page.route(`${api}/files/${filename}?*`, (route) =>
+      route.fulfill({
+        body: Buffer.from(content),
+        contentType: "application/octet-stream",
+      }),
+    );
+    await page.goto(`${pkg}/files/${filename}`);
+    const editor = page.getByRole("textbox", { name: filename });
+    await expect(editor).toHaveText(content);
+    await expect(editor).toHaveAttribute("aria-readonly", "true");
+    await expectHighlight(editor, token);
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    await expect(editor).toBeEditable();
+    await expectHighlight(editor, token);
+  });
+}
 
 test("creates an empty file named new and opens it for editing", async ({
   page,

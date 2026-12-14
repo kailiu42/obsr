@@ -1,6 +1,6 @@
 import { AxeBuilder } from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
-import { anonymous } from "../src/test/fixtures";
+import { anonymous, authenticated } from "../src/test/fixtures";
 import { mockProjects } from "./support/mockApi";
 
 declare global {
@@ -55,7 +55,7 @@ test("replaces the sidebar with bottom navigation on a narrow screen", async ({
   await expect(page).toHaveURL("/project");
 });
 
-test("shows package breadcrumbs, navigates to the project, and renders all footer groups", async ({
+test("shows package breadcrumbs, navigates to the project, and offers only local footer links", async ({
   page,
 }) => {
   await page.goto("/package/show/example/widgets");
@@ -78,10 +78,48 @@ test("shows package breadcrumbs, navigates to the project, and renders all foote
   );
 
   const footer = page.getByRole("contentinfo");
-  for (const name of ["User", "Locations", "Help", "Contact"]) {
-    await expect(
-      footer.getByRole("heading", { name, exact: true }),
-    ).toBeVisible();
+  await expect(footer).toHaveText("OBSRProjects");
+  await expect(footer.getByRole("link")).toHaveAttribute("href", "/project");
+});
+
+test("keeps account actions on one line and long names inside the viewport", async ({
+  page,
+}) => {
+  let realname = "Alice Example";
+  await page.route("/ui-api/v1/session", (route) =>
+    route.fulfill({
+      json: { ...authenticated, user: { ...authenticated.user, realname } },
+    }),
+  );
+  const header = page.getByRole("banner");
+  const toggle = header.getByRole("button", { name: "alice" });
+  for (const width of [1280, 320]) {
+    if (width === 320) realname = "LongName".repeat(12);
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto("/");
+    await toggle.press("Enter");
+    const name = header.getByText(realname);
+    await expect(name).toBeVisible();
+    expect(
+      await name.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        return (
+          rect.left >= 0 &&
+          rect.right <= innerWidth &&
+          el.scrollWidth <= el.clientWidth
+        );
+      }),
+    ).toBe(true);
+    const home = header.getByRole("link", { name: "Your Home Project" });
+    expect(
+      await home.evaluate((el) => {
+        const range = document.createRange();
+        range.selectNodeContents(el.lastChild!);
+        return range.getClientRects().length;
+      }),
+    ).toBe(1);
+    await page.keyboard.press("Escape");
+    await expect(home).toBeHidden();
   }
 });
 

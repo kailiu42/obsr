@@ -379,12 +379,15 @@ pub trait ProjectRepository: Sync {
 
     /// Locks a live project and lists the references relevant to deletion policy.
     ///
-    /// Hold the transaction open through any subsequent detach and archive.
+    /// Waits for concurrent restores of referring projects and packages and
+    /// target packages before reading live references. Keep the locks through
+    /// the deletion decision, detach and archive by using the same transaction.
     ///
     /// # Errors
     ///
     /// Returns [`ProjectError::RequiresReadCommitted`] outside READ COMMITTED,
     /// [`ProjectError::NotFound`] if the project is not live, or a query error.
+    /// Concurrent deletes can deadlock; retry the whole transaction on SQLSTATE `40P01`.
     fn deletion_referrers(
         &self,
         tx: &mut PgTransaction<'_>,

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT FROM projects WHERE id <> $1 AND id IN (\n             SELECT r.project_id FROM repositories t\n             JOIN repository_paths p ON p.target_repository_id = t.id\n             JOIN repositories r ON r.id = p.repository_id WHERE t.project_id = $1\n             UNION ALL SELECT project_id FROM project_links WHERE linked_project_id = $1\n             UNION ALL SELECT id FROM projects WHERE devel_project_id = $1\n             UNION ALL SELECT p.project_id FROM packages t\n             JOIN packages p ON p.devel_package_id = t.id WHERE t.project_id = $1\n         ) ORDER BY id FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "89a50bd24ee5f84cac4e30adc31117ab0fe649bd68eb3fd200424f2a68d6fe07"
+}

@@ -15,6 +15,7 @@ import {
 import { useSession, useSessionExpired } from "../auth";
 import { CommitMessageField } from "../pages/package/CommitMessageField";
 import { CodeEditor, type EditorHandle } from "./CodeEditor";
+import { sourceFileLanguage } from "./languages";
 
 const overview = "/package/show/$project/$package";
 const previewLimit = 2 * 1024 * 1024;
@@ -261,11 +262,7 @@ function FileViewer({
               key={draft ? "draft" : "viewer"}
               ref={editor}
               label={filename}
-              language={
-                /^(?:_link|_service|_multibuild)$|\.xml$/iu.test(filename)
-                  ? "xml"
-                  : "text"
-              }
+              language={sourceFileLanguage(filename)}
               initialContent={text}
               editable={draft !== null && writable && !busy}
             />

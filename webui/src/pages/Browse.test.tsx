@@ -1,28 +1,71 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider, createMemoryHistory } from "@tanstack/react-router";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { queryClient, type Schema } from "../api/client";
 import { createAppRouter } from "../router";
 import { authenticated } from "../test/fixtures";
 import { files, pkg, project, revisions } from "../test/fixtures/p1";
 import { problemResponse, server } from "../test/server";
 
-function browse(url: string) {
-  const router = createAppRouter(
-    createMemoryHistory({ initialEntries: [url] }),
-  );
+function browse(url: string, ...previous: string[]) {
+  const history = createMemoryHistory({ initialEntries: [...previous, url] });
+  const router = createAppRouter(history);
   render(
     <QueryClientProvider client={queryClient}>
       <RouterProvider router={router} />
     </QueryClientProvider>,
   );
+  return history;
 }
 
 const projectPath = "/ui-api/v1/projects/Factory";
 const packagePath = `${projectPath}/packages/hello`;
+
+test("can show all projects when browser storage is blocked", async () => {
+  server.use(
+    http.get("/ui-api/v1/projects", ({ request }) => {
+      const all = new URL(request.url).searchParams.get("all") === "true";
+      return HttpResponse.json({
+        items: [{ name: all ? "home:alice" : "Factory", title: "" }],
+        next_cursor: null,
+      } satisfies Schema["ProjectPage"]);
+    }),
+  );
+  const storage = vi
+    .spyOn(window, "localStorage", "get")
+    .mockImplementation(() => {
+      throw new DOMException("Storage is blocked", "SecurityError");
+    });
+  try {
+    browse("/project");
+    const toggle = await screen.findByRole("checkbox", {
+      name: "Show all projects",
+    });
+    expect(toggle).not.toBeChecked();
+    await screen.findByRole("link", { name: "Factory" });
+    await userEvent.click(toggle);
+    expect(toggle).toBeChecked();
+    await screen.findByRole("link", { name: "home:alice" });
+  } finally {
+    storage.mockRestore();
+  }
+});
+
+test("restores the explicit project visibility when navigating the same route's history", async () => {
+  const history = browse("/project?all=0", "/project?all=1");
+  const findToggle = () =>
+    screen.getByRole("checkbox", { name: "Show all projects" });
+  expect(
+    await screen.findByRole("checkbox", { name: "Show all projects" }),
+  ).not.toBeChecked();
+  await act(async () => history.back());
+  await waitFor(() => expect(findToggle()).toBeChecked());
+  await act(async () => history.forward());
+  await waitFor(() => expect(findToggle()).not.toBeChecked());
+});
 
 test("filters the project's packages by title locally, including mixed case", async () => {
   const user = userEvent.setup();

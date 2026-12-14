@@ -10,6 +10,23 @@
     }
   }
 
+  .log-highlight-toggle,
+  .log-error-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .log-highlight-toggle {
+    min-block-size: var(--target-size);
+    cursor: pointer;
+
+    input:focus-visible {
+      outline: 2px solid var(--focus-color);
+      outline-offset: 2px;
+    }
+  }
+
   .log-status {
     display: flex;
     flex-wrap: wrap;
@@ -53,5 +70,61 @@
     inset: 0 auto auto 0;
     padding-inline: 0.75rem;
     inline-size: max-content;
+
+    &[data-error-selected] {
+      min-inline-size: 100%;
+      border-inline-start: 3px solid $red-800;
+      padding-inline-start: calc(0.75rem - 3px);
+      background: $red-100;
+
+      @media (forced-colors: active) {
+        border-inline-start-color: Highlight;
+      }
+    }
+  }
+
+  .log-token-ansi-black {
+    color: $gray-900;
+  }
+
+  .log-token-timestamp,
+  .log-token-ansi-gray {
+    color: $gray-700;
+  }
+
+  .log-token-phase,
+  .log-token-ansi-magenta {
+    color: $purple-800;
+  }
+
+  .log-token-processing,
+  .log-token-ansi-cyan {
+    color: $teal-800;
+  }
+
+  .log-token-artifact,
+  .log-token-ansi-green {
+    color: $green-800;
+  }
+
+  .log-token-command,
+  .log-token-ansi-blue {
+    color: $blue-800;
+  }
+
+  .log-token-warning,
+  .log-token-ansi-yellow {
+    color: $yellow-900;
+  }
+
+  .log-token-error,
+  .log-token-ansi-red {
+    color: $red-800;
+  }
+
+  .log-token-error,
+  .log-token-warning,
+  .log-token-bold {
+    font-weight: 700;
   }
 }
