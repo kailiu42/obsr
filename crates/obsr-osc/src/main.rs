@@ -36,7 +36,7 @@ fn main() -> ExitCode {
         }
     };
     let traceback = cli.traceback;
-    let tier_one = cli.command.is_tier_one();
+    let osc_output = cli.command.uses_osc_output();
     let result = runtime.block_on(async move {
         let context = Context::load(&cli)?;
         let interrupted = Cell::new(false);
@@ -63,6 +63,6 @@ fn main() -> ExitCode {
     runtime.shutdown_timeout(Duration::ZERO);
     match result {
         Ok(code) => code,
-        Err(error) => output::report(&error, traceback, tier_one),
+        Err(error) => output::report(&error, traceback, osc_output),
     }
 }

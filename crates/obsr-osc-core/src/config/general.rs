@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use super::options::{Overrides, Values};
 use super::{ConfigError, paths};
 
-/// Host-independent options controlling checkout layout, status, and output.
+/// Host-independent options controlling checkout layout, local builds, status, and output.
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct GeneralOptions {
@@ -28,6 +28,20 @@ pub struct GeneralOptions {
     pub linkcontrol: bool,
     /// Remove timestamps prefixed to build log lines.
     pub buildlog_strip_time: bool,
+    /// Preferred repository when no local build target is specified.
+    pub build_repository: String,
+    /// Path template for the obs-build root.
+    pub build_root: String,
+    /// Path to the local obs-build executable.
+    pub build_cmd: String,
+    /// Default obs-build VM type; an empty value selects a chroot build.
+    pub build_type: String,
+    /// Path template for downloaded dependencies and local build metadata.
+    pub package_cache_dir: String,
+    /// Argument vector, in shell-word syntax, for escalating local build privileges.
+    pub su_wrapper: String,
+    /// Skip checking downloaded package signatures, but not package integrity or TLS.
+    pub no_verify: bool,
     /// Check for local source services before committing.
     pub local_service_run: bool,
     /// Whether pending request checks are wanted, when supported by the CLI tier.
@@ -65,6 +79,13 @@ impl Default for GeneralOptions {
             status_mtime_heuristic: false,
             linkcontrol: false,
             buildlog_strip_time: false,
+            build_repository: "openSUSE_Factory".into(),
+            build_root: "/var/tmp/build-root%(dash_user)s/%(repo)s-%(arch)s".into(),
+            build_cmd: "/usr/bin/build".into(),
+            build_type: String::new(),
+            package_cache_dir: "/var/tmp/osbuild-packagecache".into(),
+            su_wrapper: "sudo".into(),
+            no_verify: false,
             local_service_run: true,
             check_for_request_on_action: true,
             verbose: false,
@@ -80,11 +101,29 @@ impl GeneralOptions {
         get_env: &impl Fn(&str) -> Option<OsString>,
     ) -> Result<Self, ConfigError> {
         let get = |key: &str| {
-            overrides.get(key).map(Cow::Borrowed).or_else(|| {
-                paths::env_text(get_env, &format!("OSC_{}", key.to_ascii_uppercase()))
-                    .map(Cow::Owned)
-                    .or_else(|| section.get(key).map(Cow::Borrowed))
-            })
+            let config_key = match key {
+                "build_cmd" => "build-cmd",
+                "build_root" => "build-root",
+                "build_type" => "build-type",
+                "no_verify" => "no-verify",
+                "package_cache_dir" => "packagecachedir",
+                "su_wrapper" => "su-wrapper",
+                _ => key,
+            };
+            overrides
+                .get(key)
+                .or_else(|| overrides.get(config_key))
+                .map(Cow::Borrowed)
+                .or_else(|| {
+                    paths::env_text(get_env, &format!("OSC_{}", key.to_ascii_uppercase()))
+                        .map(Cow::Owned)
+                        .or_else(|| {
+                            section
+                                .get(config_key)
+                                .or_else(|| section.get(key))
+                                .map(Cow::Borrowed)
+                        })
+                })
         };
         let mut options = Self::default();
         macro_rules! lists {
@@ -105,10 +144,23 @@ impl GeneralOptions {
                 }
             )+};
         }
-        lists!(exclude_glob, exclude_files, include_files);
-        if let Some(value) = get("project_separator") {
-            options.project_separator = value.into_owned();
+        macro_rules! strings {
+            ($($key:ident),+ $(,)?) => {$(
+                if let Some(value) = get(stringify!($key)) {
+                    options.$key = value.into_owned();
+                }
+            )+};
         }
+        lists!(exclude_glob, exclude_files, include_files);
+        strings!(
+            project_separator,
+            build_repository,
+            build_root,
+            build_cmd,
+            build_type,
+            package_cache_dir,
+            su_wrapper,
+        );
         flags!(
             checkout_no_colon,
             checkout_rooted,
@@ -116,6 +168,7 @@ impl GeneralOptions {
             status_mtime_heuristic,
             linkcontrol,
             buildlog_strip_time,
+            no_verify,
             local_service_run,
             check_for_request_on_action,
             verbose,
@@ -138,6 +191,14 @@ pub(super) fn is_known(key: &str) -> bool {
             | "status_mtime_heuristic"
             | "linkcontrol"
             | "buildlog_strip_time"
+            | "build_repository"
+            | "build_root"
+            | "build_cmd"
+            | "build_type"
+            | "package_cache_dir"
+            | "packagecachedir"
+            | "su_wrapper"
+            | "no_verify"
             | "local_service_run"
             | "check_for_request_on_action"
             | "verbose"

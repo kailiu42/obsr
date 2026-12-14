@@ -115,6 +115,24 @@ pub(crate) enum Command {
     /// Request that the server rebuild a package.
     #[command(visible_alias = "rebuildpac")]
     Rebuild(commands::rebuild::Args),
+    /// Build a package locally using obs-build.
+    Build(commands::build::Args),
+    /// Enter the local build environment.
+    Chroot(commands::build::Args),
+    /// Print build dependencies and build information as XML.
+    Buildinfo(commands::buildinfo::Args),
+    /// Print the expanded build configuration.
+    Buildconfig(commands::buildconfig::Args),
+    /// Download build artifacts from a repository.
+    Getbinaries(commands::getbinaries::Args),
+    /// Show or manage the project signing key.
+    Signkey(commands::signkey::Args),
+    /// List or change maintainers and bugowners.
+    Maintainer(commands::maintainer::Args),
+    /// Delete a remote package or project.
+    Rdelete(commands::rdelete::Args),
+    /// Delete a remote project.
+    Deleteprj(commands::rdelete::Args),
     /// Show the identity of one or more OBS users.
     #[command(visible_aliases = ["who", "user"])]
     Whois(commands::whois::Args),
@@ -135,7 +153,7 @@ impl Command {
         paths.first().map(PathBuf::as_path)
     }
 
-    pub(crate) fn is_tier_one(&self) -> bool {
+    pub(crate) fn uses_osc_output(&self) -> bool {
         !matches!(self, Self::Api(_) | Self::Login { .. } | Self::Logout)
     }
 }

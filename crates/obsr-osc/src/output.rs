@@ -19,7 +19,7 @@ pub(crate) fn init_logs(cli: &Cli) {
         "off,obsr_osc_core=warn,obsr_osc_core::api=trace"
     } else if cli.http_debug {
         "off,obsr_osc_core=warn,obsr_osc_core::api=debug"
-    } else if cli.verbose && !cli.command.is_tier_one() {
+    } else if cli.verbose && !cli.command.uses_osc_output() {
         "off,obsr_osc_core=info"
     } else {
         "off,obsr_osc_core=warn"
@@ -33,7 +33,7 @@ pub(crate) fn init_logs(cli: &Cli) {
         .init();
 }
 
-pub(crate) fn report(error: &Error, traceback: bool, tier_one: bool) -> ExitCode {
+pub(crate) fn report(error: &Error, traceback: bool, osc_output: bool) -> ExitCode {
     if let Some(cli) = error.downcast_ref::<CliError>() {
         if !cli.message.is_empty() {
             eprintln!("{}", cli.message);
@@ -69,7 +69,7 @@ pub(crate) fn report(error: &Error, traceback: bool, tier_one: bool) -> ExitCode
         )
     ) {
         eprintln!("{error:#}");
-    } else if tier_one {
+    } else if osc_output {
         eprintln!("*** Error: {error:#}");
     } else {
         eprintln!("osc: {error:#}");
@@ -77,7 +77,7 @@ pub(crate) fn report(error: &Error, traceback: bool, tier_one: bool) -> ExitCode
     if traceback {
         eprintln!("{}", std::backtrace::Backtrace::force_capture());
     }
-    if tier_one {
+    if osc_output {
         crate::message::report_backups();
     }
     ExitCode::FAILURE

@@ -1,6 +1,7 @@
 //! Build result, artifact, log, and rebuild endpoints.
 
-use std::io;
+use std::io::{self, Write as _};
+use std::path::Path;
 
 use bytes::Bytes;
 use obsr_model::xml::{self, ApiStatus, BinaryList, ResultList};
@@ -55,14 +56,14 @@ pub struct LogTarget<'a> {
 }
 
 impl<'a> LogTarget<'a> {
-    fn path(self) -> [&'a str; 6] {
+    fn path(self, file: &'a str) -> [&'a str; 6] {
         [
             "build",
             self.project,
             self.repository,
             self.arch,
             self.package,
-            "_log",
+            file,
         ]
     }
 }
@@ -122,7 +123,104 @@ struct Multibuild {
     legacy_flavors: Vec<String>,
 }
 
+/// Check a server-supplied binary name before joining it to a local directory.
+///
+/// # Errors
+///
+/// Rejects paths, dot components and control characters.
+pub fn validate_binary_name(name: &str) -> Result<(), ApiError> {
+    if Path::new(name).file_name() != Some(name.as_ref())
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid binary filename {name:?}"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 impl Remote<'_> {
+    /// Fetch the repository's expanded configuration without decoding it.
+    ///
+    /// # Errors
+    ///
+    /// Returns request or response stream errors.
+    pub async fn build_config(&self, project: &str, repository: &str) -> Result<Bytes, ApiError> {
+        let path = ["build", project, repository, "_buildconfig"];
+        let response = self
+            .send(Method::GET, &path, &[], RequestBody::Empty)
+            .await?;
+        Ok(response.bytes().await?)
+    }
+
+    /// Request buildinfo for remote sources or for an uploaded local recipe.
+    ///
+    /// # Errors
+    ///
+    /// Returns request or response stream errors. Scheduler diagnostics in a
+    /// successful XML response remain available to the caller.
+    pub async fn build_info(
+        &self,
+        target: LogTarget<'_>,
+        recipe: Option<Vec<u8>>,
+    ) -> Result<Bytes, ApiError> {
+        let (method, body) = match recipe {
+            Some(data) => (Method::POST, RequestBody::bytes(data)),
+            None => (Method::GET, RequestBody::Empty),
+        };
+        let response = self
+            .send(method, &target.path("_buildinfo"), &[], body)
+            .await?;
+        Ok(response.bytes().await?)
+    }
+
+    /// Stream one binary into a sibling temporary file and publish it atomically.
+    ///
+    /// # Errors
+    ///
+    /// Invalid names, transport errors, size mismatches and local I/O failures
+    /// leave any previous destination intact.
+    pub async fn download_binary(
+        &self,
+        target: LogTarget<'_>,
+        filename: &str,
+        destination: &Path,
+        size: Option<u64>,
+    ) -> Result<(), ApiError> {
+        validate_binary_name(filename)?;
+        let mut response = self
+            .send(Method::GET, &target.path(filename), &[], RequestBody::Empty)
+            .await?;
+        let expected = size.or_else(|| response.content_length());
+        let dir = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        let mut received = 0;
+        while let Some(chunk) = response.chunk().await? {
+            received += chunk.len() as u64;
+            if expected.is_some_and(|limit| received > limit) {
+                break;
+            }
+            temp.write_all(&chunk)?;
+        }
+        if let Some(length) = expected.filter(|length| received != *length) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "size mismatch for {filename}: received {received} bytes, expected {length}"
+                ),
+            )
+            .into());
+        }
+        temp.persist(destination).map_err(|error| error.error)?;
+        Ok(())
+    }
+
     /// List the built binaries for a package, or the repository itself.
     ///
     /// # Errors
@@ -287,7 +385,7 @@ impl Remote<'_> {
         let response = self
             .send(
                 Method::GET,
-                &target.path(),
+                &target.path("_log"),
                 &query[..len],
                 RequestBody::Empty,
             )
@@ -312,7 +410,7 @@ impl Remote<'_> {
         let len = 2 + selection.append(&mut query[2..]);
         self.send(
             Method::GET,
-            &target.path(),
+            &target.path("_log"),
             &query[..len],
             RequestBody::Empty,
         )

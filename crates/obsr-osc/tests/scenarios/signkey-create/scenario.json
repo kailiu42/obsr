@@ -1,0 +1,9 @@
+{
+  "argv": ["signkey", "--create", "P"],
+  "requests": [
+    {
+      "request": {"method": "POST", "target": "/source/P?cmd=createkey", "body": ""},
+      "response": {"body": "<status code=\"ok\"/>\n"}
+    }
+  ]
+}
