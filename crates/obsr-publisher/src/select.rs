@@ -24,7 +24,7 @@ use regex::RegexSet;
 use sqlx::{PgConnection, PgTransaction};
 use tokio::task;
 
-use crate::metadata::Metadata;
+use crate::metadata::{Generator, Metadata};
 use crate::policy::{PublicationPolicy, RepoFormat};
 use crate::round::RoundInvalidated;
 
@@ -112,6 +112,13 @@ async fn repository(
     }))
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) enum Demand {
+    Covered,
+    Publish,
+    Deferred(RepoFormat),
+}
+
 pub(crate) async fn needed(
     conn: &mut PgConnection,
     id: i64,
@@ -119,27 +126,37 @@ pub(crate) async fn needed(
     inputs: &PublishInputs,
     published_policy_digest: Option<&Sha256>,
     serving: bool,
-) -> Result<bool> {
+) -> Result<Demand> {
     let Some(repo) = repository(conn, id, inputs).await? else {
-        return Ok(false);
+        return Ok(Demand::Covered);
     };
     if PgProjects
         .get_by_name(conn, repo.prp.project())
         .await?
         .is_none_or(|p| p.id != repo.project_id || p.repo_shard_id != shard_id)
     {
-        return Ok(false);
+        return Ok(Demand::Covered);
     }
+    let checkpoints =
+        Checkpoints::load(conn, id, &repo.architectures, published_policy_digest).await?;
     if serving && PgPublishWithdrawals.has_pending(conn, id).await? {
-        return Ok(true);
+        return Ok(Demand::Publish);
     }
-    Checkpoints::load(conn, id, &repo.architectures, published_policy_digest)
-        .await?
-        .needed(id, &repo.architectures, inputs, published_policy_digest)
+    if !checkpoints.needed(id, &repo.architectures, inputs, published_policy_digest)? {
+        return Ok(Demand::Covered);
+    }
+    let format = checkpoints.policy.format();
+    Ok(if Generator::for_format(format).is_some() {
+        Demand::Publish
+    } else {
+        Demand::Deferred(format)
+    })
 }
 
 pub(super) struct LinkedSelection {
     pub(super) inputs: PublishInputs,
+    pub(super) format: RepoFormat,
+    pub(super) policy_digest: Option<Sha256>,
     pub(super) metadata: Metadata,
     pub(super) applied: Vec<AppliedWithdrawal>,
     pub(super) served_empty: bool,
@@ -266,10 +283,23 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
         policy.title().is_none_or(|title| title == repo.title),
         RoundInvalidated("project title changed since the publication checkpoint")
     );
-    let mut manifest = Manifest::new(policy.format(), policy.digest().cloned());
-    let format = published_format(policy.format());
+    // A withdrawal may shrink the sealed tree even while the requested format
+    // is unavailable. The new checkpoint fences the round, but cannot supply
+    // any files or advance the published generations or policy digest.
+    let withdrawal_only = Generator::for_format(policy.format()).is_none();
+    let mut manifest = if withdrawal_only {
+        ensure!(
+            row.current_snapshot.is_some() && withdrawals.iter().any(|w| !w.applied),
+            "no repository metadata generator for {:?}",
+            policy.format()
+        );
+        Manifest::new(RepoFormat::RpmMd, row.policy_digest.clone())
+    } else {
+        Manifest::new(policy.format(), policy.digest().cloned())
+    };
+    let format = published_format(manifest.format);
     let package_key = if matches!(format, PublishedFormat::Arch | PublishedFormat::RpmMd)
-        && policy.digest().is_some()
+        && manifest.policy_digest.is_some()
     {
         let expected = policy
             .key()
@@ -314,9 +344,13 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
                     .is_none_or(|&g| g <= ready.stamp.generation),
                 "binary generation regressed for {id}/{arch}"
             );
-            manifest.inputs.insert(arch.clone(), ready.stamp.generation);
             stamps.insert(arch.clone(), ready.stamp);
-        } else if let Some(&generation) = row.inputs.get(arch) {
+            if !withdrawal_only {
+                manifest.inputs.insert(arch.clone(), ready.stamp.generation);
+                continue;
+            }
+        }
+        if let Some(&generation) = row.inputs.get(arch) {
             carry.insert(arch.clone(), generation);
         }
     }
@@ -324,7 +358,8 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
     // to remove a dropped or disabled architecture or settle a withdrawal even
     // with no fresh input.
     ensure!(
-        !manifest.inputs.is_empty()
+        withdrawal_only
+            || !manifest.inputs.is_empty()
             || (row.current_snapshot.is_some()
                 && (row.inputs.keys().any(
                     |arch| !repo.architectures.contains(arch) || !participates(&policy, arch)
@@ -334,7 +369,7 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
         "no finished architecture ready for publication"
     );
 
-    let previous = if let Some(name) = row.current_snapshot {
+    let mut previous = if let Some(name) = row.current_snapshot {
         let area = area.clone();
         let old_digest = row.policy_digest.clone();
         let old_inputs = row.inputs;
@@ -350,7 +385,14 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
     } else {
         None
     };
-    if let Some((_, old)) = &previous {
+    if withdrawal_only {
+        let (_, old) = previous.as_mut().context("missing withdrawal snapshot")?;
+        ensure!(
+            old.format == RepoFormat::RpmMd,
+            "withdrawal requires a sealed rpm-md snapshot"
+        );
+        manifest.inputs = std::mem::take(&mut old.inputs);
+    } else if let Some((_, old)) = &previous {
         ensure!(
             carry.is_empty() || old.format == manifest.format,
             "cannot carry architecture inputs between repository formats"
@@ -373,25 +415,27 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
 
     withdrawals.retain(|w| applies(w, &manifest.inputs));
     let excluded = withdrawn_groups(&withdrawals);
-    for (arch, ready) in ready {
-        if !excluded.contains(&(&arch, None))
-            && policy
-                .architecture(&arch)
-                .is_none_or(|rules| rules.access && rules.binarydownload)
-        {
-            let target = Target {
-                repository_id: id,
-                arch,
-            };
-            add_results(
-                &mut tx,
-                &target,
-                ready.status,
-                format,
-                &excluded,
-                &mut manifest.groups,
-            )
-            .await?;
+    if !withdrawal_only {
+        for (arch, ready) in ready {
+            if !excluded.contains(&(&arch, None))
+                && policy
+                    .architecture(&arch)
+                    .is_none_or(|rules| rules.access && rules.binarydownload)
+            {
+                let target = Target {
+                    repository_id: id,
+                    arch,
+                };
+                add_results(
+                    &mut tx,
+                    &target,
+                    ready.status,
+                    format,
+                    &excluded,
+                    &mut manifest.groups,
+                )
+                .await?;
+            }
         }
     }
     let eligible = |group: &Group| {
@@ -735,6 +779,8 @@ impl Selection {
         directory.write_manifest(&serde_json::to_vec(&self.manifest)?)?;
         Ok(LinkedSelection {
             inputs: self.manifest.inputs,
+            format: self.manifest.format,
+            policy_digest: self.manifest.policy_digest,
             metadata: self.metadata,
             applied: self.applied,
             served_empty: self.manifest.groups.is_empty(),

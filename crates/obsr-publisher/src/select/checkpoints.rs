@@ -94,16 +94,23 @@ impl Checkpoints {
             });
         }
 
-        // A disabled scheduler can retain its previous policy indefinitely.
-        // Take the newest current completion, then require agreement from
-        // participants only. Without a completion, reuse only the already
-        // published policy for a carry/withdrawal round.
-        let source = checkpoints
+        // Finished checkpoints vote before any policy can exclude an architecture.
+        // Unpublished checkpoints may retain an old policy; without a vote, only
+        // the already published policy can be reused for a carry/withdrawal round.
+        let mut votes = checkpoints
             .iter()
-            .filter(|check| check.current_generation().is_some())
-            .max_by_key(|check| check.state.checked_at)
-            .or_else(|| {
-                let digest = published_digest?;
+            .filter(|check| check.current_generation().is_some());
+        let (policy, carried_from) = if let Some(first) = votes.next() {
+            let policy = first.policy(id)?;
+            for vote in votes {
+                ensure!(
+                    policy == vote.policy(id)?,
+                    RoundInvalidated("architectures disagree on publication policy")
+                );
+            }
+            (policy, None)
+        } else {
+            let source = published_digest.and_then(|digest| {
                 checkpoints.iter().find(|check| {
                     check
                         .state
@@ -114,11 +121,14 @@ impl Checkpoints {
                         == Some(digest.as_str())
                 })
             });
-        let policy = source
-            .map(|check| check.policy(id))
-            .transpose()?
-            .unwrap_or_default();
-        let source = source.map(|check| check.arch);
+            (
+                source
+                    .map(|check| check.policy(id))
+                    .transpose()?
+                    .unwrap_or_default(),
+                source.map(|check| check.arch),
+            )
+        };
         policy.validate_architectures(arches)?;
         ensure!(
             published_digest.is_none() || policy.digest().is_some(),
@@ -133,15 +143,19 @@ impl Checkpoints {
             if !participates(&policy, arch) {
                 continue;
             }
+            let current_generation = check.current_generation();
             ensure!(
-                source == Some(arch) || policy == check.policy(id)?,
+                current_generation.is_some()
+                    || check.state.content.state == RepoStateCode::Unpublished
+                    || carried_from == Some(arch)
+                    || policy == check.policy(id)?,
                 RoundInvalidated("architectures disagree on publication policy")
             );
             ensure!(
                 policy.digest().is_none() || check.confirmed,
                 RoundInvalidated("publication policy checkpoint is not current")
             );
-            if let Some(generation) = check.current_generation() {
+            if let Some(generation) = current_generation {
                 ready.insert(
                     arch.clone(),
                     Ready {

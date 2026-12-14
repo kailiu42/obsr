@@ -64,7 +64,6 @@ pub async fn deliver(
     .context("waiting for the outbox watermark")?
 }
 
-#[cfg(feature = "testing")]
 pub async fn publication_checkpoint(
     f: &Fixture,
     [recipe, binary, repository]: [&str; 3],
