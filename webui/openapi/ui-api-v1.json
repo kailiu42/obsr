@@ -3465,7 +3465,7 @@
       },
       "ConfigurationEdit": {
         "type": "object",
-        "description": "Change only the settings supplied in this request.",
+        "description": "Omitted fields stay unchanged. Null clears nullable text and cleanup_after_days.",
         "properties": {
           "admin_email": {
             "type": ["string", "null"]

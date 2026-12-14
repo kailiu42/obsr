@@ -75,7 +75,64 @@ fn body(response: &TestResponse) -> Value {
 
 fn problem(response: &TestResponse, status: StatusCode, code: &str) {
     response.assert_status(status);
+    assert_eq!(
+        response.headers[header::CONTENT_TYPE],
+        "application/problem+json"
+    );
     assert_eq!(body(response)["code"], code);
+}
+
+#[tokio::test]
+async fn nullable_settings_distinguish_omission_from_clearing_and_reject_nul() {
+    let api = SourceApi::start().await;
+    let admin = Browser::login(&api, ADMIN).await;
+    let proxy = "http://proxy.example.test";
+    for edit in [
+        json!({"http_proxy":proxy,"theme":"dark"}),
+        json!({"title":"Updated"}),
+    ] {
+        admin
+            .put(&api, edit, Some(&admin.csrf))
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+    }
+    let saved = admin.get(&api, CONFIGURATION).await;
+    assert_eq!(saved["http_proxy"], proxy);
+    assert_eq!(saved["theme"], "dark");
+    let xml = api
+        .call(Method::GET, "/configuration", Some(ADMIN), "")
+        .await;
+    xml.assert_status(StatusCode::OK);
+    assert!(xml.text().contains("<http_proxy>"));
+    for edit in [
+        json!({"title":"a\0b","theme":null}),
+        json!({"title":"Rejected","http_proxy":"a\0b"}),
+    ] {
+        problem(
+            &admin.put(&api, edit, Some(&admin.csrf)).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        );
+        assert_eq!(admin.get(&api, CONFIGURATION).await, saved);
+    }
+    admin
+        .put(
+            &api,
+            json!({"http_proxy":null, "theme":null}),
+            Some(&admin.csrf),
+        )
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    let cleared = admin.get(&api, CONFIGURATION).await;
+    assert_eq!(cleared.get("http_proxy"), Some(&Value::Null));
+    assert_eq!(cleared.get("theme"), Some(&Value::Null));
+    let xml = api
+        .call(Method::GET, "/configuration", Some(ADMIN), "")
+        .await;
+    xml.assert_status(StatusCode::OK);
+    assert!(!xml.text().contains("<http_proxy"));
+    assert!(!xml.text().contains("<theme"));
+    api.close().await;
 }
 
 #[tokio::test]

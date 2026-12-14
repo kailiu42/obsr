@@ -11,8 +11,8 @@ use obsr_db::config::Configuration as StoredConfiguration;
 use obsr_model::{
     types::{Arch, MultibuildName, ProjectName, RepoName},
     xml::{
-        Configuration, Masked, WorkerStatus,
-        configuration::{OnOff, Registration, Schedulers, Setting},
+        Masked, WorkerStatus,
+        configuration::{OnOff, Registration, Schedulers},
         worker::{BuildingWorker, WorkerJobCount, WorkerQueue},
     },
 };
@@ -116,11 +116,14 @@ impl InstanceConfiguration {
     }
 }
 
-/// Change only the settings supplied in this request.
+/// Omitted fields stay unchanged. Null clears nullable text and cleanup_after_days.
 #[derive(Debug, Deserialize, ToSchema)]
 struct ConfigurationEdit {
+    #[serde(default, deserialize_with = "super::optional_text")]
     title: Option<String>,
+    #[serde(default, deserialize_with = "super::optional_text")]
     description: Option<String>,
+    #[serde(default, deserialize_with = "super::optional_text")]
     name: Option<String>,
     download_on_demand: Option<bool>,
     enforce_project_keys: Option<bool>,
@@ -128,31 +131,65 @@ struct ConfigurationEdit {
     default_access_disabled: Option<bool>,
     allow_user_to_create_home_project: Option<bool>,
     disallow_group_creation: Option<bool>,
-    obs_url: Option<String>,
-    api_url: Option<String>,
+    #[serde(default, deserialize_with = "nullable_text")]
+    #[schema(value_type = Option<String>)]
+    obs_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_text")]
+    #[schema(value_type = Option<String>)]
+    api_url: Option<Option<String>>,
     hide_private_options: Option<bool>,
     gravatar: Option<bool>,
-    download_url: Option<String>,
-    ymp_url: Option<String>,
-    bugzilla_url: Option<String>,
-    http_proxy: Option<String>,
-    no_proxy: Option<String>,
+    #[serde(default, deserialize_with = "nullable_text")]
+    #[schema(value_type = Option<String>)]
+    download_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_text")]
+    #[schema(value_type = Option<String>)]
+    ymp_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_text")]
+    #[schema(value_type = Option<String>)]
+    bugzilla_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_text")]
+    #[schema(value_type = Option<String>)]
+    http_proxy: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_text")]
+    #[schema(value_type = Option<String>)]
+    no_proxy: Option<Option<String>>,
     /// Set to null to disable age-based cleanup.
     #[serde(default, deserialize_with = "cleanup_days")]
     #[schema(value_type = Option<i32>)]
     cleanup_after_days: Option<Option<i32>>,
-    theme: Option<String>,
+    #[serde(default, deserialize_with = "nullable_text")]
+    #[schema(value_type = Option<String>)]
+    theme: Option<Option<String>>,
     cleanup_empty_projects: Option<bool>,
     disable_publish_for_branches: Option<bool>,
-    admin_email: Option<String>,
-    unlisted_projects_filter: Option<String>,
-    unlisted_projects_filter_description: Option<String>,
-    tos_url: Option<String>,
-    code_of_conduct: Option<String>,
-    default_tracker: Option<String>,
+    #[serde(default, deserialize_with = "nullable_text")]
+    #[schema(value_type = Option<String>)]
+    admin_email: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_text")]
+    #[schema(value_type = Option<String>)]
+    unlisted_projects_filter: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_text")]
+    #[schema(value_type = Option<String>)]
+    unlisted_projects_filter_description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_text")]
+    #[schema(value_type = Option<String>)]
+    tos_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_text")]
+    #[schema(value_type = Option<String>)]
+    code_of_conduct: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_text")]
+    #[schema(value_type = Option<String>)]
+    default_tracker: Option<Option<String>>,
     /// Replace the enabled architecture list when supplied. An empty list disables all schedulers.
     #[schema(value_type = Option<Vec<String>>)]
     schedulers: Option<Vec<Arch>>,
+}
+
+fn nullable_text<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    super::optional_text(deserializer).map(Some)
 }
 
 fn cleanup_days<'de, D: Deserializer<'de>>(
@@ -161,82 +198,46 @@ fn cleanup_days<'de, D: Deserializer<'de>>(
     Option::deserialize(deserializer).map(Some)
 }
 
-impl From<ConfigurationEdit> for Configuration {
-    fn from(edit: ConfigurationEdit) -> Self {
-        use Setting::*;
-        let mut settings = Vec::new();
-        settings.extend(edit.title.map(Title));
-        settings.extend(edit.description.map(Description));
-        settings.extend(edit.name.map(Name));
-        settings.extend(
-            edit.download_on_demand
-                .map(instance::on_off)
-                .map(DownloadOnDemand),
+impl ConfigurationEdit {
+    fn apply(self, config: &mut StoredConfiguration) -> Option<Schedulers> {
+        macro_rules! set_supplied {
+            ($($field:ident),+ $(,)?) => {
+                $(if let Some(value) = self.$field {
+                    config.$field = value;
+                })+
+            };
+        }
+        set_supplied!(
+            title,
+            description,
+            name,
+            download_on_demand,
+            enforce_project_keys,
+            anonymous,
+            default_access_disabled,
+            allow_user_to_create_home_project,
+            disallow_group_creation,
+            obs_url,
+            api_url,
+            hide_private_options,
+            gravatar,
+            download_url,
+            ymp_url,
+            bugzilla_url,
+            http_proxy,
+            no_proxy,
+            cleanup_after_days,
+            theme,
+            cleanup_empty_projects,
+            disable_publish_for_branches,
+            admin_email,
+            unlisted_projects_filter,
+            unlisted_projects_filter_description,
+            tos_url,
+            code_of_conduct,
+            default_tracker,
         );
-        settings.extend(
-            edit.enforce_project_keys
-                .map(instance::on_off)
-                .map(EnforceProjectKeys),
-        );
-        settings.extend(edit.anonymous.map(instance::on_off).map(Anonymous));
-        settings.extend(
-            edit.default_access_disabled
-                .map(instance::on_off)
-                .map(DefaultAccessDisabled),
-        );
-        settings.extend(
-            edit.allow_user_to_create_home_project
-                .map(instance::on_off)
-                .map(AllowUserToCreateHomeProject),
-        );
-        settings.extend(
-            edit.disallow_group_creation
-                .map(instance::on_off)
-                .map(DisallowGroupCreation),
-        );
-        settings.extend(edit.obs_url.map(ObsUrl));
-        settings.extend(edit.api_url.map(ApiUrl));
-        settings.extend(
-            edit.hide_private_options
-                .map(instance::on_off)
-                .map(HidePrivateOptions),
-        );
-        settings.extend(edit.gravatar.map(instance::on_off).map(Gravatar));
-        settings.extend(edit.download_url.map(DownloadUrl));
-        settings.extend(edit.ymp_url.map(YmpUrl));
-        settings.extend(edit.bugzilla_url.map(BugzillaUrl));
-        settings.extend(edit.http_proxy.map(HttpProxy));
-        settings.extend(edit.no_proxy.map(NoProxy));
-        settings.extend(
-            edit.cleanup_after_days.map(|days| {
-                CleanupAfterDays(days.map_or_else(String::new, |days| days.to_string()))
-            }),
-        );
-        settings.extend(edit.theme.map(Theme));
-        settings.extend(
-            edit.cleanup_empty_projects
-                .map(instance::on_off)
-                .map(CleanupEmptyProjects),
-        );
-        settings.extend(
-            edit.disable_publish_for_branches
-                .map(instance::on_off)
-                .map(DisablePublishForBranches),
-        );
-        settings.extend(edit.admin_email.map(AdminEmail));
-        settings.extend(edit.unlisted_projects_filter.map(UnlistedProjectsFilter));
-        settings.extend(
-            edit.unlisted_projects_filter_description
-                .map(UnlistedProjectsFilterDescription),
-        );
-        settings.extend(edit.tos_url.map(TosUrl));
-        settings.extend(edit.code_of_conduct.map(CodeOfConduct));
-        settings.extend(edit.default_tracker.map(DefaultTracker));
-        settings.extend(
-            edit.schedulers
-                .map(|arches| Schedulers(self::Schedulers { arches })),
-        );
-        Self { settings }
+        self.schedulers.map(|arches| Schedulers { arches })
     }
 }
 
@@ -284,7 +285,7 @@ async fn put_configuration(
                 )
             }
         })?;
-    instance::write_configuration(&state, edit.into()).await?;
+    instance::write_configuration(&state, |config| Ok(edit.apply(config))).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

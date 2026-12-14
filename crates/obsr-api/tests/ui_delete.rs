@@ -91,6 +91,34 @@ async fn assert_audit(api: &SourceApi, uri: &str, comment: &str) {
 }
 
 #[tokio::test]
+async fn nul_in_a_deletion_comment_leaves_the_target_and_history_intact() {
+    let api = SourceApi::start().await;
+    let alice = core(&api).await;
+    for (uri, history) in [(PACKAGE, PACKAGE_HISTORY), (PROJECT, PROJECT_HISTORY)] {
+        let before = api.call(Method::GET, history, Some(ADMIN), "").await;
+        before.assert_status(StatusCode::OK);
+        problem(
+            &api.send(alice.delete(&format!("{uri}?force=true&comment=a%00b")))
+                .await,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        );
+        let after = api.call(Method::GET, history, Some(ADMIN), "").await;
+        after.assert_status(StatusCode::OK);
+        assert_eq!(before.body, after.body);
+        api.send(
+            Request::get(uri)
+                .header(header::COOKIE, &alice.cookie)
+                .body(Body::empty())
+                .expect("read target"),
+        )
+        .await
+        .assert_status(StatusCode::OK);
+    }
+    api.close().await;
+}
+
+#[tokio::test]
 async fn delete_enforces_cookie_csrf_visibility_permissions_and_locks() {
     let api = SourceApi::start().await;
     let alice = core(&api).await;

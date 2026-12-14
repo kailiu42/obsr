@@ -31,6 +31,7 @@ struct DeleteQuery {
     #[param(default = false)]
     force: Option<bool>,
     /// Optional message for the metadata revision history.
+    #[serde(default, deserialize_with = "super::optional_text")]
     comment: Option<String>,
 }
 
