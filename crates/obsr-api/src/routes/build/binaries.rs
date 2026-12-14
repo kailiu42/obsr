@@ -1,5 +1,6 @@
 mod archive;
 mod batches;
+mod revalidate;
 
 use std::collections::{HashMap, HashSet};
 
@@ -28,6 +29,7 @@ use super::{
 };
 use crate::{
     app::AppState,
+    auth::Principal,
     authz::{PackageScope, ProjectScope, Subject},
     build::{
         access::{
@@ -159,6 +161,7 @@ impl<'a> ArtifactAccess<'a> {
 pub(crate) async fn list(
     State(state): State<AppState>,
     Extension(subject): Extension<Subject>,
+    Extension(principal): Extension<Principal>,
     path: Result<Path<ListPath>, PathRejection>,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
@@ -174,7 +177,7 @@ pub(crate) async fn list(
         .await?;
     if let Some(query) = selection {
         super::repository::check_target(&state, id, &target).await?;
-        return cpio(&access, package.as_ref(), query).await;
+        return cpio(&access, principal, package, query).await;
     }
     let backend = reads(&state)?;
     let binaries = if let Some(package) = package {
@@ -229,7 +232,8 @@ fn cpio_selection(raw: Option<&str>) -> Result<Option<Query>, ApiError> {
 
 async fn cpio(
     access: &ArtifactAccess<'_>,
-    package: Option<&MultibuildName>,
+    principal: Principal,
+    package: Option<MultibuildName>,
     mut query: Query,
 ) -> Result<Response, ApiError> {
     fn names<T: From<FileName>>(query: &mut Query, parameter: &str) -> Result<Vec<T>, ApiError> {
@@ -246,66 +250,46 @@ async fn cpio(
     // OBS accepts module filters on package requests but only applies them to :full.
     let modules = names(&mut query, "module")?;
     let target = access.target;
-    let backend = reads(access.state)?;
     let generation = batches::generation(&access.state.pool, target).await?;
-    let selection = if let Some(package) = package {
+    let (selection, snapshot) = if let Some(package) = package {
         let mut binaries: Vec<FileName> = names(&mut query, "binary")?;
-        if !access.source || !binaries.is_empty() {
-            let files = backend.list_binaries(target, package).await?;
-            let visible = package_filter(access.source, &files);
-            let allowed = files
-                .into_iter()
-                .map(|row| row.file.filename)
-                .filter(|name| visible(name.as_str()));
+        let snapshot = if access.source && binaries.is_empty() {
+            revalidate::Snapshot::default()
+        } else {
+            let (snapshot, all) = revalidate::package(access, &package, &binaries).await?;
             if binaries.is_empty() {
-                binaries = allowed.collect();
+                binaries = all;
             } else {
-                let allowed: HashSet<_> = allowed.collect();
-                binaries.retain(|name| allowed.contains(name));
+                binaries.retain(|name| snapshot.contains(name.as_str()));
             }
             if binaries.is_empty() {
                 return Ok(empty_cpio());
             }
-        }
-        batches::Selection::Package {
-            package: package.clone(),
-            binaries,
-        }
+            snapshot
+        };
+        (batches::Selection::Package { package, binaries }, snapshot)
     } else {
         let mut binaries: Vec<String> = names(&mut query, "binary")?;
-        let entries = backend.list_repository(target).await?;
-        let built = built_paths(&entries);
-        let mut sources = HashMap::new();
-        let mut denied = HashSet::new();
-        let all = binaries.is_empty();
-        let requested: HashSet<_> = binaries.iter().map(String::as_str).collect();
-        let mut selected = Vec::new();
-        for entry in &entries {
-            let BinaryKind::Package(header) = &entry.binary.file.kind else {
-                continue;
-            };
-            if !all && !requested.contains(header.name.as_str()) {
-                continue;
-            }
-            if shadowed(entry, &built) || !access.visible(entry, &mut sources).await? {
-                denied.insert(header.name.as_str());
-            } else if all {
-                selected.push(header.name.clone());
-            }
-        }
-        if all {
-            selected.sort_unstable();
-            binaries = selected;
+        let (snapshot, all) =
+            revalidate::repository(access, &binaries, revalidate::Pass::Initial).await?;
+        if binaries.is_empty() {
+            binaries = all;
+            binaries.sort_unstable();
         }
         // Preserve missing names for the shard's .errors member, and keep
         // repeated requests in osc order. Never turn a denial into "all".
-        binaries.retain(|name| !denied.contains(name.as_str()));
+        binaries.retain(|name| !snapshot.denied(name));
         if binaries.is_empty() {
             return Ok(empty_cpio());
         }
-        batches::Selection::Repository { binaries, modules }
+        (
+            batches::Selection::Repository { binaries, modules },
+            snapshot,
+        )
     };
-    let body = selection.open(access.state, target, generation).await?;
+    let body = selection
+        .open(access.state, target, generation, principal, snapshot)
+        .await?;
     Ok(stream_cpio(Body::from_stream(body)))
 }
 
