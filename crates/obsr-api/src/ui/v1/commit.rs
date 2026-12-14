@@ -202,7 +202,7 @@ struct CommittedSources {
         (status = 200, body = CommittedSources),
         (status = 400, description = "Invalid edits or missing file content", body = Problem<'_>,
             content_type = "application/problem+json"),
-        (status = 409, description = "The checked-in revision changed", body = Problem<'_>,
+        (status = 409, description = "stale_revision: reload the checked-in files. upload_pending: commit or discard the pending XML upload before retrying; reloading alone will not resolve it.", body = Problem<'_>,
             content_type = "application/problem+json")
     )
 )]
@@ -250,12 +250,14 @@ async fn commit_sources(
         .sources
         .commit_filelist(&target.project, &target.package, request)
         .await
-        .map_err(|error| {
-            if error.code == "stale_revision" {
-                stale_revision()
-            } else {
-                error.into()
-            }
+        .map_err(|error| match error.code.as_str() {
+            "stale_revision" => stale_revision(),
+            "upload_pending" => ApiError::new(
+                StatusCode::CONFLICT,
+                "upload_pending",
+                "Commit or discard the pending XML upload before retrying.",
+            ),
+            _ => error.into(),
         })?;
     if directory.error.as_deref() == Some("missing") {
         return Err(

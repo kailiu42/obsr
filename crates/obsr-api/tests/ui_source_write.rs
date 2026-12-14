@@ -323,7 +323,28 @@ async fn creates_home_project_and_package_then_edits_and_downloads_versioned_sou
     )
     .await
     .assert_status(StatusCode::OK);
-    alice.upload(&api, APP, "pending", "from browser").await;
+    let pending = alice.upload(&api, APP, "pending", "from browser").await;
+    let commit = |base| {
+        alice.commit(
+            APP,
+            base,
+            "browser change",
+            json!([{"name":"pending","md5":pending["md5"]}]),
+            json!([]),
+        )
+    };
+    for (base, code) in [(1, "stale_revision"), (2, "upload_pending")] {
+        let conflict = api.send(commit(base)).await;
+        assert_eq!(problem(&conflict, StatusCode::CONFLICT)["code"], code);
+    }
+    let history = success(
+        &get(&api, &format!("{APP}/revisions"), Some(&alice)).await,
+        StatusCode::OK,
+    );
+    assert_eq!(
+        history["items"],
+        json!([edited["revision"], initial["revision"]])
+    );
     let staged = success(
         &get(&api, &format!("{APP}/files?rev=upload"), Some(&alice)).await,
         StatusCode::OK,
@@ -335,6 +356,30 @@ async fn creates_home_project_and_package_then_edits_and_downloads_versioned_sou
         .map(|file| file["name"].as_str().expect("filename"))
         .collect();
     assert_eq!(names, ["hello.txt", "staged.txt"]);
+    let staged_file = get(
+        &api,
+        &format!("{APP}/files/staged.txt?rev=upload"),
+        Some(&alice),
+    )
+    .await;
+    staged_file.assert_status(StatusCode::OK);
+    assert_eq!(staged_file.text(), "from osc");
+    api.call(
+        Method::POST,
+        "/source/home:alice/hello?cmd=deleteuploadrev",
+        Some(ALICE),
+        "",
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    let retried = success(&api.send(commit(2)).await, StatusCode::OK);
+    assert_eq!(retried["revision"]["rev"], 3);
+    assert_eq!(retried["revision"]["comment"], "browser change");
+    assert_file(
+        &get(&api, &format!("{APP}/files/pending"), Some(&alice)).await,
+        &pending["md5"],
+        b"from browser",
+    );
     api.close().await;
 }
 
