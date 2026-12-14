@@ -88,11 +88,11 @@ async fn fixture() -> (SourceApi, Arc<FakeBuildReads>) {
     (api, fake)
 }
 
-async fn seed(api: &SourceApi, fake: &FakeBuildReads) {
+async fn seed(api: &SourceApi, fake: &FakeBuildReads, names: &[&str]) {
     let target: Prpa = "Core/standard/x86_64".parse().expect("target");
     let package: MultibuildName = "app:debug".parse().expect("flavor");
-    let files: Vec<_> = ["app.rpm", "_buildenv", "_statistics", "artifact.xml"]
-        .into_iter()
+    let files: Vec<_> = names
+        .iter()
         .map(|name| BinaryFile {
             filename: name.parse().expect("filename"),
             kind: BinaryKind::Other,
@@ -120,19 +120,26 @@ async fn seed(api: &SourceApi, fake: &FakeBuildReads) {
         .await
         .expect("indexed binaries");
     tx.rollback().await.expect("discard seed index");
-    fake.set_binaries(target.clone(), package.clone(), indexed);
-    fake.set_file(
-        target,
-        Some(package),
-        "app.rpm".parse().expect("filename"),
-        b"abcdef",
-    );
+    for file in files {
+        fake.set_file(
+            target.clone(),
+            Some(package.clone()),
+            file.filename,
+            b"abcdef",
+        );
+    }
+    fake.set_binaries(target, package, indexed);
 }
 
 #[tokio::test]
 async fn flavor_list_filters_control_files_and_downloads_ranges() {
     let (api, fake) = fixture().await;
-    seed(&api, &fake).await;
+    seed(
+        &api,
+        &fake,
+        &["app.rpm", "_buildenv", "_statistics", "artifact.xml"],
+    )
+    .await;
     let list = get(&api, LIST, None, None).await;
     list.assert_status(StatusCode::OK);
     let mut entries: Vec<Value> = serde_json::from_slice(&list.body).expect("binary list");
@@ -192,7 +199,7 @@ async fn flavor_list_filters_control_files_and_downloads_ranges() {
 #[tokio::test]
 async fn visibility_download_permission_and_invalid_paths() {
     let (api, fake) = fixture().await;
-    seed(&api, &fake).await;
+    seed(&api, &fake, &["app.rpm"]).await;
     let bob = api.session(BOB).await;
     let admin = api.session(ADMIN).await;
     let restricted = LIST.replace("Core", "Restricted");
@@ -247,6 +254,78 @@ async fn visibility_download_permission_and_invalid_paths() {
             &get(&api, &path, Some(&bob), None).await,
             StatusCode::BAD_REQUEST,
         );
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn protected_flavor_only_lists_and_serves_artifacts_the_caller_can_read() {
+    let (api, fake) = fixture().await;
+    api.call(
+        Method::PUT,
+        "/source/Core/app/_meta",
+        Some(ADMIN),
+        "<package><sourceaccess><disable/></sourceaccess></package>",
+    )
+    .await
+    .assert_ok();
+    let public = [
+        "app.rpm",
+        "app_1_amd64.deb",
+        "app-1-x86_64.pkg.tar.zst.sig",
+        "image.tar.gz",
+        "report.xml",
+    ];
+    let protected = [
+        "app-dbgsym_1_amd64.ddeb",
+        "app_1_amd64.changes",
+        "app_1_amd64.buildinfo",
+        "app_1.tar.gz",
+        "app_1.orig-docs.tar.xz",
+        "app_1.orig.tar.gz.asc",
+        "app_1-1.debian.tar.xz",
+        "app_1-1.diff.gz",
+        "app-1-1.src.rpm",
+        "app-1-1.nosrc.rpm",
+        "app-debuginfo-1-1.x86_64.rpm",
+        "app-debugsource-1-1.x86_64.rpm",
+    ];
+    let mut all: Vec<_> = public.into_iter().chain(protected).collect();
+    // Deliberately no .dsc in this build: .ddeb and source archives remain private.
+    seed(&api, &fake, &all).await;
+    let bob = api.session(BOB).await;
+    let admin = api.session(ADMIN).await;
+    all.sort_unstable();
+    let mut public_list = public;
+    public_list.sort_unstable();
+    for (cookie, expected) in [
+        (None, public_list.as_slice()),
+        (Some(bob.as_str()), public_list.as_slice()),
+        (Some(admin.as_str()), all.as_slice()),
+    ] {
+        let list = get(&api, LIST, cookie, None).await;
+        list.assert_status(StatusCode::OK);
+        let entries: Vec<Value> = serde_json::from_slice(&list.body).expect("binary list");
+        let mut names: Vec<_> = entries
+            .iter()
+            .map(|entry| entry["filename"].as_str().expect("filename"))
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, expected);
+    }
+
+    let missing = get(&api, &format!("{LIST}/missing.rpm"), Some(&bob), None).await;
+    problem(&missing, StatusCode::NOT_FOUND);
+    for name in protected {
+        let path = format!("{LIST}/{name}");
+        let denied = get(&api, &path, Some(&bob), Some("bytes=6-")).await;
+        problem(&denied, StatusCode::NOT_FOUND);
+        assert_eq!(denied.body, missing.body, "{name}");
+    }
+    for (name, cookie) in [("app.rpm", None), (protected[0], Some(admin.as_str()))] {
+        let reply = get(&api, &format!("{LIST}/{name}"), cookie, Some("bytes=1-3")).await;
+        reply.assert_status(StatusCode::PARTIAL_CONTENT);
+        assert_eq!(reply.body.as_ref(), b"bcd", "{name}");
     }
     api.close().await;
 }

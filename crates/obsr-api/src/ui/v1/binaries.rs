@@ -14,10 +14,10 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::{
     app::AppState,
     auth::Principal,
-    build,
+    build::{self, access},
     error::ApiError,
     routes::build::{
-        binaries::{byte_range, package_content_type, stream_download, with_visible_project},
+        binaries::{byte_range, package_content_type, stream_download},
         check_target,
     },
     source::invalid,
@@ -55,18 +55,21 @@ impl BinaryPath {
         state: &AppState,
         principal: &Principal,
         access: Access,
-    ) -> Result<(Prpa, MultibuildName), ApiError> {
+    ) -> Result<(Prpa, MultibuildName, bool), ApiError> {
         let target = Prpa::new(self.project, self.repository, self.arch);
         let subject = state.authz.subject(principal).await?;
-        let id = with_visible_project(state, &subject, &target, Some(&self.package), |scope| {
-            if matches!(access, Access::Download) {
-                scope.download_binaries(Some(target.repository()), Some(target.arch()))?;
-            }
-            Ok(scope.id())
-        })
-        .await?;
-        check_target(state, id, &target).await?;
-        Ok((target, self.package))
+        let source = access::source_package(&self.package)?;
+        let scope = state
+            .authz
+            .package(&subject, target.project(), &source)
+            .await?;
+        if matches!(access, Access::Download) {
+            scope
+                .project()
+                .download_binaries(Some(target.repository()), Some(target.arch()))?;
+        }
+        check_target(state, scope.project().id(), &target).await?;
+        Ok((target, self.package, access::package_source_access(&scope)?))
     }
 }
 
@@ -113,15 +116,16 @@ async fn list(
     Extension(principal): Extension<Principal>,
     Path(path): Path<BinaryPath>,
 ) -> Result<Json<Vec<BuildBinary>>, UiError> {
-    let (target, package) = path.authorize(&state, &principal, Access::List).await?;
+    let (target, package, source_access) = path.authorize(&state, &principal, Access::List).await?;
     let binaries = build::reads(&state)?
         .list_binaries(&target, &package)
         .await?;
+    let visible = access::package_filter(source_access, &binaries);
     Ok(Json(
         binaries
             .into_iter()
             .map(|entry| entry.file)
-            .filter(|file| is_artifact(&file.filename))
+            .filter(|file| is_artifact(&file.filename) && visible(file.filename.as_str()))
             .map(|file| BuildBinary {
                 filename: file.filename,
                 size: file.size,
@@ -176,7 +180,7 @@ async fn download(
     if !is_artifact(&name) {
         return Err(invalid("filename").into());
     }
-    let (target, package) = BinaryPath {
+    let (target, package, source_access) = BinaryPath {
         project,
         package,
         repository,
@@ -184,6 +188,11 @@ async fn download(
     }
     .authorize(&state, &principal, Access::Download)
     .await?;
+    if !access::package_file_visible(&state, &target, &package, name.as_str(), source_access)
+        .await?
+    {
+        return Err(ApiError::missing().into());
+    }
     let download = build::reads(&state)?
         .open_binary(&target, &package, &name, byte_range(&headers))
         .await?;

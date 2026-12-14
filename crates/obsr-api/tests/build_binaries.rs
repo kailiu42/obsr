@@ -9,7 +9,11 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
 };
-use build_reads::{BuildConfigCall, FakeBuildReads, PackageCpioCall, RepositoryCpioCall, TestFile};
+use build_reads::{
+    BuildConfigCall, FakeBuildReads, PackageCpioCall, RepositoryCpioCall, TestFile,
+    build_artifacts::{DEBIAN_SOURCE, PUBLIC_FILES, SOURCE_FILES, newc_members},
+    sha256,
+};
 use obsr_db::build::{
     binaries::{
         BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository,
@@ -21,7 +25,7 @@ use obsr_model::{
     types::{Attempt, FileName, JobId, MultibuildName, Producer, Prp, Prpa},
     xml::{self, BinaryList, WireValue},
 };
-use support::{ADMIN, BOB, SourceApi, TestResponse};
+use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse};
 use time::OffsetDateTime;
 
 const TARGET: &str = "Core/standard/x86_64";
@@ -33,7 +37,7 @@ const BUILDINFO: &str = "/build/Core/standard/x86_64/app:debug/_buildinfo";
 const BUILDCONFIG: &str = "/build/Core/standard/_buildconfig";
 const RESTRICTED: &str = "/build/Restricted/standard/x86_64";
 const FLAVOR: &str = "app:debug";
-const SHA256: &str = "d5bb4f50cf9e3d667fd4aa6a48545d51426e292f9bb06b906ebbd7a942ad5179";
+const DDEB: &str = "app-dbgsym_1-1_amd64.ddeb";
 const JOB: BinaryOrigin = BinaryOrigin::Job {
     id: JobId::new(3),
     attempt: Attempt::new(1),
@@ -45,9 +49,10 @@ async fn fixture() -> (SourceApi, Arc<FakeBuildReads>) {
     for (path, meta) in [
         (
             "/source/Core/_meta",
-            r#"<project><repository name="standard"><arch>x86_64</arch></repository></project>"#,
+            r#"<project><repository name="standard"><arch>x86_64</arch></repository><repository name="other"><arch>x86_64</arch></repository></project>"#,
         ),
         ("/source/Core/app/_meta", "<package/>"),
+        ("/source/Core/other/_meta", "<package/>"),
         (
             "/source/Hidden/_meta",
             "<project><access><disable/></access></project>",
@@ -66,135 +71,156 @@ async fn fixture() -> (SourceApi, Arc<FakeBuildReads>) {
 }
 
 async fn seed(api: &SourceApi, fake: &FakeBuildReads) {
-    let target: Prpa = TARGET.parse().expect("build target");
-    let package: MultibuildName = FLAVOR.parse().expect("flavor");
-    let file = BinaryFile {
-        filename: "app-1-1.x86_64.rpm".parse().expect("binary filename"),
-        kind: BinaryKind::Other,
-        sha256: SHA256.parse().expect("valid checksum"),
-        size: 6,
-        mtime: OffsetDateTime::from_unix_timestamp(123).expect("file mtime"),
-        origin: JOB,
-    };
-    let alias: FileName = "app.deb".parse().expect("repository alias");
-    seed_repository(api, fake, &target, &package, (&file, &alias), &[]).await;
+    seed_catalog(
+        api,
+        fake,
+        TARGET,
+        &[(
+            FLAVOR,
+            &[
+                Artifact::new("app-1-1.x86_64.rpm", b"abcdef").selected_as("app", "app.deb"),
+                Artifact::new("_buildenv", b"<entry/>"),
+                Artifact::new("_statistics", b"<entry/>"),
+                Artifact::new("artifact.xml", b"<entry/>"),
+            ],
+        )],
+    )
+    .await;
+}
 
-    fake.set_file(
-        target.clone(),
-        Some(package.clone()),
-        file.filename,
-        b"abcdef",
-    );
-    fake.set_file(target.clone(), None, alias, b"repo");
-    for name in ["_buildenv", "_statistics", "artifact.xml"] {
-        fake.set_file(
-            target.clone(),
-            Some(package.clone()),
-            name.parse().expect("extra filename"),
-            b"<entry/>",
-        );
+#[derive(Clone, Copy)]
+struct Artifact {
+    filename: &'static str,
+    bytes: &'static [u8],
+    mtime: i64,
+    selection: Option<(&'static str, &'static str)>,
+}
+
+impl Artifact {
+    const fn new(filename: &'static str, bytes: &'static [u8]) -> Self {
+        Self {
+            filename,
+            bytes,
+            mtime: 123,
+            selection: None,
+        }
+    }
+
+    const fn selected_as(mut self, header: &'static str, alias: &'static str) -> Self {
+        self.selection = Some((header, alias));
+        self
+    }
+
+    const fn modified_at(mut self, mtime: i64) -> Self {
+        self.mtime = mtime;
+        self
+    }
+
+    fn binary(self, origin: BinaryOrigin) -> BinaryFile {
+        let kind = self.selection.map_or(BinaryKind::Other, |(name, _)| {
+            BinaryKind::Package(Box::new(BinaryPackage {
+                name: name.to_owned(),
+                epoch: 0,
+                version: "1".to_owned(),
+                release: "1".to_owned(),
+                arch: "noarch".parse().expect("binary arch"),
+                hdrmd5: "ab00ab00ab00ab00ab00ab00ab00ab00"
+                    .parse()
+                    .expect("header checksum"),
+                deps: BinaryDeps::default(),
+            }))
+        });
+        BinaryFile {
+            filename: self.filename.parse().expect("binary filename"),
+            kind,
+            sha256: sha256(self.bytes).parse().expect("valid checksum"),
+            size: self.bytes.len() as u64,
+            mtime: OffsetDateTime::from_unix_timestamp(self.mtime).expect("file mtime"),
+            origin,
+        }
     }
 }
 
-async fn seed_repository(
+async fn seed_catalog(
     api: &SourceApi,
     fake: &FakeBuildReads,
-    target: &Prpa,
-    package: &MultibuildName,
-    (built, alias): (&BinaryFile, &FileName),
-    uploads: &[BinaryFile],
+    target: &str,
+    folders: &[(&str, &[Artifact])],
 ) {
     // Obtain the non-exhaustive index DTOs through their public repository.
+    let target: Prpa = target.parse().expect("build target");
     let mut tx = api.db().pool().begin().await.expect("start binary seed");
-    let resolved = resolve_target(&mut tx, target)
+    let resolved = resolve_target(&mut tx, &target)
         .await
         .expect("resolve target")
         .expect("metadata registered the target");
-    let producer = Producer::Package(package.clone());
-    let mut generation = PgBinaries
-        .replace_package_results(
-            &mut tx,
-            &resolved,
-            &producer,
-            std::slice::from_ref(built),
-            None,
-        )
-        .await
-        .expect("seed package binary");
-    let binaries = PgBinaries
-        .list_package(&mut tx, &resolved, &producer)
-        .await
-        .expect("read indexed package binaries");
-    let mut entries = vec![FullEntry {
-        name: alias.clone(),
-        binary_id: binaries[0].id,
-    }];
-    if !uploads.is_empty() {
-        generation = PgBinaries
-            .replace_package_results(
-                &mut tx,
-                &resolved,
-                &Producer::Volatile,
-                uploads,
-                Some(generation),
-            )
-            .await
-            .expect("seed uploaded binaries");
+    let mut generation = None;
+    let mut entries = Vec::new();
+    let mut build_aliases = Vec::new();
+    for &(source, files) in folders {
+        let producer: Producer = source.parse().expect("producer");
+        let origin = match producer {
+            Producer::Package(_) => JOB,
+            Producer::Volatile => BinaryOrigin::Upload,
+        };
+        let binaries: Vec<_> = files.iter().map(|file| file.binary(origin)).collect();
+        generation = Some(
+            PgBinaries
+                .replace_package_results(&mut tx, &resolved, &producer, &binaries, generation)
+                .await
+                .expect("seed package binaries"),
+        );
         let indexed = PgBinaries
-            .list_package(&mut tx, &resolved, &Producer::Volatile)
+            .list_package(&mut tx, &resolved, &producer)
             .await
-            .expect("read indexed upload binaries");
-        for binary in indexed {
-            let BinaryKind::Package(header) = binary.file.kind else {
-                panic!("expected package header for {}", binary.file.filename);
-            };
-            entries.push(FullEntry {
-                name: format!("{}.rpm", header.name)
-                    .parse()
-                    .expect("canonical RPM alias"),
-                binary_id: binary.id,
-            });
+            .expect("read indexed package binaries");
+        for file in files {
+            let binary = indexed
+                .iter()
+                .find(|binary| binary.file.filename.as_str() == file.filename)
+                .expect("indexed fixture file");
+            fake.set_file(
+                target.clone(),
+                producer.as_package().cloned(),
+                binary.file.filename.clone(),
+                file.bytes,
+            );
+            if let Some((_, alias)) = file.selection {
+                let alias: FileName = alias.parse().expect("repository alias");
+                if producer.as_package().is_some() {
+                    build_aliases.push((alias.clone(), file.bytes));
+                }
+                entries.push(FullEntry {
+                    name: alias,
+                    binary_id: binary.id,
+                });
+            }
+        }
+        if let Producer::Package(package) = producer {
+            fake.set_binaries(target.clone(), package, indexed);
         }
     }
-    PgBinaries
-        .set_full_entries(&mut tx, &resolved, &entries, generation)
-        .await
-        .expect("seed repository aliases");
+    if !entries.is_empty() {
+        PgBinaries
+            .set_full_entries(
+                &mut tx,
+                &resolved,
+                &entries,
+                generation.expect("indexed at least one producer"),
+            )
+            .await
+            .expect("seed repository aliases");
+    }
     let selected = PgBinaries
         .list_full(&mut tx, &resolved)
         .await
         .expect("read selected aliases");
     tx.rollback().await.expect("discard index data");
 
-    fake.set_binaries(target.clone(), package.clone(), binaries);
-    fake.set_repository(target.clone(), selected);
-}
-
-fn package_file(
-    filename: &str,
-    name: &str,
-    size: u64,
-    mtime: i64,
-    origin: BinaryOrigin,
-) -> BinaryFile {
-    BinaryFile {
-        filename: filename.parse().expect("binary filename"),
-        kind: BinaryKind::Package(Box::new(BinaryPackage {
-            name: name.to_owned(),
-            epoch: 0,
-            version: "1".to_owned(),
-            release: "1".to_owned(),
-            arch: "noarch".parse().expect("binary arch"),
-            hdrmd5: "ab00ab00ab00ab00ab00ab00ab00ab00"
-                .parse()
-                .expect("header checksum"),
-            deps: BinaryDeps::default(),
-        })),
-        sha256: SHA256.parse().expect("valid checksum"),
-        size,
-        mtime: OffsetDateTime::from_unix_timestamp(mtime).expect("file mtime"),
-        origin,
+    for (alias, bytes) in build_aliases {
+        fake.set_file(target.clone(), None, alias, bytes);
     }
+    fake.set_repository(target, selected);
 }
 
 async fn assert_repository(api: &SourceApi, expected: &[(&str, u64, u64)]) {
@@ -214,6 +240,28 @@ async fn assert_repository(api: &SourceApi, expected: &[(&str, u64, u64)]) {
     }
 }
 
+async fn assert_inventory(api: &SourceApi, path: &str, token: &str, expected: &[(&str, &[u8])]) {
+    let response = api.call(Method::GET, path, Some(token), "").await;
+    response.assert_backend_wire_xml(StatusCode::OK);
+    let binarylist: BinaryList = xml::from_str(response.text()).expect("binarylist XML");
+    assert_eq!(binarylist.package, None);
+    let mut files: Vec<_> = binarylist.binaries.iter().collect();
+    files.sort_unstable_by_key(|file| file.filename.as_str());
+    let mut expected = expected.to_vec();
+    expected.sort_unstable_by_key(|&(name, _)| name);
+    assert_eq!(files.len(), expected.len(), "{path}: {}", response.text());
+    for (file, (name, data)) in files.into_iter().zip(expected) {
+        assert_eq!(file.filename.as_str(), name, "{path}");
+        assert_eq!(
+            file.size,
+            Some(WireValue::Value(data.len() as u64)),
+            "{name}"
+        );
+        assert_eq!(file.mtime, Some(WireValue::Value(123)), "{name}");
+        assert_eq!(file.md5, None, "{name}");
+    }
+}
+
 async fn get_range(api: &SourceApi, uri: &str, range: &str) -> TestResponse {
     let request = Request::get(uri)
         .header(header::AUTHORIZATION, format!("Bearer {BOB}"))
@@ -223,20 +271,51 @@ async fn get_range(api: &SourceApi, uri: &str, range: &str) -> TestResponse {
     api.send(request).await
 }
 
-fn assert_cpio(response: &TestResponse, bytes: &[u8]) {
+async fn assert_downloads(api: &SourceApi, path: &str, token: &str, files: &[(&str, &[u8])]) {
+    for &(name, contents) in files {
+        let response = api
+            .call(Method::GET, &format!("{path}/{name}"), Some(token), "")
+            .await;
+        response.assert_status(StatusCode::OK);
+        assert_eq!(response.body.as_ref(), contents, "{path}/{name}");
+        assert_eq!(
+            response.headers[header::CONTENT_LENGTH],
+            contents.len().to_string()
+        );
+    }
+}
+
+async fn assert_archive(
+    api: &SourceApi,
+    path: &str,
+    token: &str,
+    filters: &str,
+    files: &[(&str, &[u8])],
+) {
+    let response = api
+        .call(
+            Method::GET,
+            &format!("{path}?view=cpio{filters}"),
+            Some(token),
+            "",
+        )
+        .await;
+    assert_cpio(&response, files);
+}
+
+fn assert_cpio(response: &TestResponse, expected: &[(&str, &[u8])]) {
     response.assert_status(StatusCode::OK);
     assert_eq!(response.headers[header::CONTENT_TYPE], "application/x-cpio");
-    for header in [
-        header::CONTENT_LENGTH,
-        header::ACCEPT_RANGES,
-        header::CONTENT_RANGE,
-    ] {
+    if !expected.is_empty() {
+        assert!(!response.headers.contains_key(header::CONTENT_LENGTH));
+    }
+    for header in [header::ACCEPT_RANGES, header::CONTENT_RANGE] {
         assert!(
             !response.headers.contains_key(&header),
             "archive unexpectedly sent {header}"
         );
     }
-    assert_eq!(response.body.as_ref(), bytes);
+    assert_eq!(newc_members(&response.body), expected);
 }
 
 fn assert_build_config(response: &TestResponse, config: &str) {
@@ -250,19 +329,19 @@ async fn lists_flavor_artifacts_and_repository_aliases_and_downloads_ranges() {
     let (api, fake) = fixture().await;
     seed(&api, &fake).await;
 
-    for (path, expected_name) in [(PACKAGE, "app-1-1.x86_64.rpm"), (REPOSITORY, "app.deb")] {
-        let response = api.call(Method::GET, path, Some(BOB), "").await;
-        response.assert_backend_wire_xml(StatusCode::OK);
-        let binarylist: BinaryList = xml::from_str(response.text()).expect("binarylist XML");
-        assert_eq!(binarylist.package, None);
-        let [entry] = binarylist.binaries.as_slice() else {
-            panic!("expected one binary at {path}");
-        };
-        assert_eq!(entry.filename.as_str(), expected_name);
-        assert_eq!(entry.size, Some(WireValue::Value(6)));
-        assert_eq!(entry.mtime, Some(WireValue::Value(123)));
-        assert_eq!(entry.md5, None);
-    }
+    assert_inventory(
+        &api,
+        PACKAGE,
+        BOB,
+        &[
+            ("app-1-1.x86_64.rpm", b"abcdef"),
+            ("_buildenv", b"<entry/>"),
+            ("_statistics", b"<entry/>"),
+            ("artifact.xml", b"<entry/>"),
+        ],
+    )
+    .await;
+    assert_inventory(&api, REPOSITORY, BOB, &[("app.deb", b"abcdef")]).await;
 
     let partial = get_range(&api, RPM, "bytes=1-3").await;
     partial.assert_status(StatusCode::PARTIAL_CONTENT);
@@ -277,18 +356,36 @@ async fn lists_flavor_artifacts_and_repository_aliases_and_downloads_ranges() {
     );
     assert_eq!(partial.body.as_ref(), b"bcd");
 
+    for (range, content_range, expected) in [
+        ("bytes=0-0", "bytes 0-0/6", b"a"),
+        ("bytes=-1", "bytes 5-5/6", b"f"),
+    ] {
+        let response = get_range(&api, FULL, range).await;
+        response.assert_status(StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers[header::CONTENT_RANGE], content_range);
+        assert_eq!(response.headers[header::CONTENT_LENGTH], "1");
+        assert_eq!(response.body.as_ref(), expected);
+    }
+
     let beyond_end = get_range(&api, RPM, "bytes=6-").await;
     beyond_end.assert_error(StatusCode::RANGE_NOT_SATISFIABLE, "range_not_satisfiable");
     assert_eq!(beyond_end.headers[header::CONTENT_RANGE], "bytes */6");
 
-    let full = api.call(Method::GET, FULL, Some(BOB), "").await;
-    full.assert_status(StatusCode::OK);
-    assert_eq!(
-        full.headers[header::CONTENT_TYPE],
-        "application/x-debian-package"
-    );
-    assert!(!full.headers.contains_key(header::CONTENT_RANGE));
-    assert_eq!(full.body.as_ref(), b"repo");
+    for path in [FULL, &format!("{REPOSITORY}/app")] {
+        let full = api.call(Method::GET, path, Some(BOB), "").await;
+        full.assert_status(StatusCode::OK);
+        assert_eq!(
+            full.headers[header::CONTENT_TYPE],
+            "application/x-debian-package"
+        );
+        assert_eq!(full.headers[header::CONTENT_LENGTH], "6");
+        assert_eq!(
+            full.headers[header::ETAG],
+            format!("\"{}\"", sha256(b"abcdef"))
+        );
+        assert!(!full.headers.contains_key(header::CONTENT_RANGE));
+        assert_eq!(full.body.as_ref(), b"abcdef");
+    }
 
     for (file, content_type) in [
         ("_buildenv", "application/xml"),
@@ -307,21 +404,30 @@ async fn lists_flavor_artifacts_and_repository_aliases_and_downloads_ranges() {
 #[tokio::test]
 async fn repository_lists_upload_names_in_package_order() {
     let (api, fake) = fixture().await;
-    let target: Prpa = TARGET.parse().expect("build target");
-    let package = FLAVOR.parse().expect("flavor");
-    let app = package_file("app_1-1_all.deb", "app", 6, 123, JOB);
-    let alias = "app.deb".parse().expect("repository alias");
-    let uploads = [
-        package_file(
-            "foo-devel-1-1.noarch.rpm",
-            "foo-devel",
-            9,
-            345,
-            BinaryOrigin::Upload,
-        ),
-        package_file("foo-1-1.noarch.rpm", "foo", 3, 234, BinaryOrigin::Upload),
-    ];
-    seed_repository(&api, &fake, &target, &package, (&app, &alias), &uploads).await;
+    seed_catalog(
+        &api,
+        &fake,
+        TARGET,
+        &[
+            (
+                FLAVOR,
+                &[Artifact::new("app_1-1_all.deb", b"abcdef").selected_as("app", "app.deb")],
+            ),
+            (
+                Producer::VOLATILE,
+                &[
+                    Artifact::new("foo-devel-1-1.noarch.rpm", b"foo-devel")
+                        .selected_as("foo-devel", "foo-devel.rpm")
+                        .modified_at(345),
+                    Artifact::new("foo-1-1.noarch.rpm", b"foo")
+                        .selected_as("foo", "foo.rpm")
+                        .modified_at(234),
+                    Artifact::new("unselected.rpm", b"upload that is not in :full"),
+                ],
+            ),
+        ],
+    )
+    .await;
 
     assert_repository(
         &api,
@@ -337,12 +443,6 @@ async fn repository_lists_upload_names_in_package_order() {
         ("foo-1-1.noarch.rpm", "foo.rpm", b"foo".as_slice()),
         ("foo-devel-1-1.noarch.rpm", "foo-devel.rpm", b"foo-devel"),
     ] {
-        fake.set_file(
-            target.clone(),
-            None,
-            original.parse().expect("original upload filename"),
-            bytes,
-        );
         let response = api
             .call(
                 Method::GET,
@@ -359,72 +459,126 @@ async fn repository_lists_upload_names_in_package_order() {
             .await
             .assert_backend_error(StatusCode::NOT_FOUND, &format!("no such binary '{short}'"));
     }
+    assert_eq!(
+        fake.repository_file_calls(),
+        [
+            (
+                TARGET.parse().expect("target"),
+                "foo-1-1.noarch.rpm".parse().expect("filename")
+            ),
+            (
+                TARGET.parse().expect("target"),
+                "foo-devel-1-1.noarch.rpm".parse().expect("filename")
+            ),
+        ]
+    );
+    api.call(
+        Method::GET,
+        &format!("{REPOSITORY}/unselected.rpm"),
+        Some(BOB),
+        "",
+    )
+    .await
+    .assert_backend_error(StatusCode::NOT_FOUND, "no such binary 'unselected.rpm'");
+    assert_eq!(
+        fake.repository_file_calls().len(),
+        2,
+        "unselected upload reached the shard"
+    );
     api.close().await;
 }
 
 #[tokio::test]
 async fn repository_prefers_build_when_upload_has_same_listed_name() {
     let (api, fake) = fixture().await;
-    let target = TARGET.parse().expect("build target");
-    let package = FLAVOR.parse().expect("flavor");
-    let built = package_file("bar-1-1.noarch.rpm", "bar", 6, 123, JOB);
-    let alias = "bar.rpm".parse().expect("repository alias");
-    let upload = package_file("bar.rpm", "zsh", 9, 234, BinaryOrigin::Upload);
-    seed_repository(&api, &fake, &target, &package, (&built, &alias), &[upload]).await;
+    seed_catalog(
+        &api,
+        &fake,
+        TARGET,
+        &[
+            (
+                FLAVOR,
+                &[Artifact::new("bar-1-1.src.rpm", b"built!").selected_as("bar", "bar.rpm")],
+            ),
+            (
+                Producer::VOLATILE,
+                &[Artifact::new("bar.rpm", b"uploaded!")
+                    .selected_as("zsh", "zsh.rpm")
+                    .modified_at(234)],
+            ),
+        ],
+    )
+    .await;
 
     assert_repository(&api, &[("bar.rpm", 6, 123)]).await;
+    let response = api
+        .call(Method::GET, &format!("{REPOSITORY}/bar.rpm"), Some(BOB), "")
+        .await;
+    response.assert_status(StatusCode::OK);
+    assert_eq!(response.body.as_ref(), b"built!");
+
+    protect_app(&api).await;
+    assert_inventory(&api, REPOSITORY, BOB, &[]).await;
+    for name in ["bar.rpm", "bar", "zsh"] {
+        api.call(Method::GET, &format!("{REPOSITORY}/{name}"), Some(BOB), "")
+            .await
+            .assert_backend_error(StatusCode::NOT_FOUND, &format!("no such binary '{name}'"));
+    }
+    assert_archive(&api, REPOSITORY, BOB, "", &[]).await;
+    assert_archive(&api, REPOSITORY, BOB, "&binary=bar&binary=zsh", &[]).await;
+    assert_eq!(
+        fake.repository_file_calls().len(),
+        1,
+        "a substitute reached the shard"
+    );
+    assert!(
+        fake.repository_cpio_calls().is_empty(),
+        "denied selections reached the shard"
+    );
     api.close().await;
 }
 
 #[tokio::test]
-async fn repository_download_uses_the_resolved_filename_for_content_type() {
+async fn repository_rejects_a_stale_shard_resolution_and_uses_the_exact_target() {
+    const APK: &str = "app-1-r0.apk";
+    const OTHER: &str = "Core/other/x86_64";
+    const ORIGINAL: &[u8] = b"first apk";
+    const RESIGNED: &[u8] = b"other apk";
     let (api, fake) = fixture().await;
     let target: Prpa = TARGET.parse().expect("build target");
-    for (requested, resolved, content_type, bytes) in [
-        (
-            "compat-alt-b",
-            "compat-alt-b.rpm",
-            "application/x-rpm",
-            b"rpm".as_slice(),
-        ),
-        (
-            "compat-alt-d",
-            "compat-alt-d.deb",
-            "application/x-debian-package",
-            b"deb",
-        ),
-    ] {
-        fake.put_repository_alias(
-            target.clone(),
-            requested.parse().expect("requested alias"),
-            resolved.parse().expect("resolved filename"),
-            bytes,
-        );
-        let response = api
-            .call(
-                Method::GET,
-                &format!("{REPOSITORY}/{requested}"),
-                Some(BOB),
-                "",
-            )
-            .await;
-        response.assert_status(StatusCode::OK);
-        assert_eq!(
-            response.headers[header::CONTENT_TYPE],
-            content_type,
-            "{requested}"
-        );
-        assert_eq!(response.body.as_ref(), bytes, "{requested}");
+    for (target, bytes) in [(TARGET, ORIGINAL), (OTHER, RESIGNED)] {
+        seed_catalog(
+            &api,
+            &fake,
+            target,
+            &[(FLAVOR, &[Artifact::new(APK, bytes).selected_as("app", APK)])],
+        )
+        .await;
+        assert_downloads(
+            &api,
+            &format!("/build/{target}/_repository"),
+            BOB,
+            &[(APK, bytes)],
+        )
+        .await;
     }
+    let path = format!("{REPOSITORY}/{APK}");
+    fake.set_file(target, None, APK.parse().expect("filename"), RESIGNED);
+    api.call(Method::GET, &path, Some(BOB), "")
+        .await
+        .assert_backend_error(StatusCode::NOT_FOUND, &format!("no such binary '{APK}'"));
 
-    api.call(
-        Method::GET,
-        &format!("{REPOSITORY}/compat-missing"),
-        Some(BOB),
-        "",
+    seed_catalog(
+        &api,
+        &fake,
+        TARGET,
+        &[(
+            FLAVOR,
+            &[Artifact::new(APK, RESIGNED).selected_as("app", APK)],
+        )],
     )
-    .await
-    .assert_backend_error(StatusCode::NOT_FOUND, "no such binary 'compat-missing'");
+    .await;
+    assert_downloads(&api, REPOSITORY, BOB, &[(APK, RESIGNED)]).await;
     api.close().await;
 }
 
@@ -433,34 +587,56 @@ async fn streams_repository_and_package_cpio_with_requested_filters() {
     let (api, fake) = fixture().await;
     let target: Prpa = TARGET.parse().expect("build target");
     let package: MultibuildName = FLAVOR.parse().expect("flavor");
-    const REPO_ARCHIVE: &[u8] = b"070701\0repository\xff";
-    const PACKAGE_ARCHIVE: &[u8] = b"070701\0package\x80";
-    fake.set_repository_cpio(target.clone(), REPO_ARCHIVE);
-    fake.set_package_cpio(target.clone(), package.clone(), PACKAGE_ARCHIVE);
+    const A: &[u8] = b"package\x80";
+    const B: &[u8] = b"repository\xff";
+    seed_catalog(
+        &api,
+        &fake,
+        TARGET,
+        &[(
+            FLAVOR,
+            &[
+                Artifact::new("x.rpm", A).selected_as("a", "a.rpm"),
+                Artifact::new("y.pkg.tar.zst", B).selected_as("b", "b.pkg.tar.zst"),
+            ],
+        )],
+    )
+    .await;
 
     let repository = get_range(
         &api,
-        &format!("{REPOSITORY}?view=cpio&binary=a&binary=b&binary=a&module=m"),
+        &format!("{REPOSITORY}?view=cpio&binary=b&binary=a&binary=b&binary=missing&module=m"),
         "bytes=1-3",
     )
     .await;
-    assert_cpio(&repository, REPO_ARCHIVE);
+    assert_cpio(
+        &repository,
+        &[
+            ("b.pkg.tar.zst", B),
+            ("a.rpm", A),
+            ("b.pkg.tar.zst", B),
+            (".errors", b"missing: not available\n"),
+        ],
+    );
 
     let selected_package = api
         .call(
             Method::GET,
-            &format!("{PACKAGE}?view=cpio&binary=x.rpm&module=m"),
+            &format!("{PACKAGE}?view=cpio&binary=x.rpm&binary=unknown.rpm&module=m"),
             Some(BOB),
             "",
         )
         .await;
-    assert_cpio(&selected_package, PACKAGE_ARCHIVE);
+    assert_cpio(&selected_package, &[("x.rpm", A)]);
 
-    for (path, bytes) in [(REPOSITORY, REPO_ARCHIVE), (PACKAGE, PACKAGE_ARCHIVE)] {
+    for (path, members) in [
+        (REPOSITORY, [("a.rpm", A), ("b.pkg.tar.zst", B)]),
+        (PACKAGE, [("x.rpm", A), ("y.pkg.tar.zst", B)]),
+    ] {
         let response = api
             .call(Method::GET, &format!("{path}?view=cpio"), Some(BOB), "")
             .await;
-        assert_cpio(&response, bytes);
+        assert_cpio(&response, &members);
     }
 
     assert_eq!(
@@ -468,12 +644,12 @@ async fn streams_repository_and_package_cpio_with_requested_filters() {
         [
             RepositoryCpioCall {
                 target: target.clone(),
-                binaries: ["a", "b", "a"].map(str::to_owned).into(),
+                binaries: ["b", "a", "b", "missing"].map(str::to_owned).into(),
                 modules: vec!["m".to_owned()],
             },
             RepositoryCpioCall {
                 target: target.clone(),
-                binaries: Vec::new(),
+                binaries: ["a", "b"].map(str::to_owned).into(),
                 modules: Vec::new(),
             },
         ]
@@ -496,15 +672,253 @@ async fn streams_repository_and_package_cpio_with_requested_filters() {
     api.close().await;
 }
 
+async fn protect_app(api: &SourceApi) {
+    api.call(Method::GET, "/source", Some(ALICE), "")
+        .await
+        .assert_api_xml(StatusCode::OK, "directory.xsd");
+    api.call(
+        Method::PUT,
+        "/source/Core/app/_meta",
+        Some(ADMIN),
+        r#"<package><sourceaccess><disable/></sourceaccess><person userid="alice" role="reader"/></package>"#,
+    )
+    .await
+    .assert_ok();
+}
+
+#[tokio::test]
+async fn package_lists_downloads_and_archives_share_source_access_filtering() {
+    const DEBIAN: &str = "/build/Core/standard/x86_64/app:debian";
+    const ORPHAN: &str = "/build/Core/standard/x86_64/app:orphan";
+    const DDEB_BYTES: &[u8] = b"debug file without an accompanying dsc";
+    const SIGNATURE: &str = "app-1-1-x86_64.pkg.tar.zst.sig";
+    let (api, fake) = fixture().await;
+    protect_app(&api).await;
+
+    let mut all: Vec<_> = PUBLIC_FILES.iter().chain(SOURCE_FILES).copied().collect();
+    all.sort_unstable_by_key(|&(name, _)| name);
+    let mut public = PUBLIC_FILES.to_vec();
+    public.sort_unstable_by_key(|&(name, _)| name);
+    let public_debian: &[(&str, &[u8])] = &[
+        ("app_1-1_amd64.deb", b"Debian package"),
+        ("app.appdata.xml", b"<component/>"),
+        ("_modulemd.yaml", b"module metadata"),
+    ];
+    let debian: Vec<_> = public_debian
+        .iter()
+        .copied()
+        .chain([
+            DEBIAN_SOURCE,
+            ("manifest.txt", b"not in the Debian allowlist"),
+        ])
+        .collect();
+    let artifacts = |files: &[(&'static str, &'static [u8])]| -> Vec<_> {
+        files
+            .iter()
+            .map(|&(name, data)| Artifact::new(name, data))
+            .collect()
+    };
+    seed_catalog(
+        &api,
+        &fake,
+        TARGET,
+        &[
+            (FLAVOR, &artifacts(&all)),
+            ("app:debian", &artifacts(&debian)),
+            ("app:orphan", &[Artifact::new(DDEB, DDEB_BYTES)]),
+        ],
+    )
+    .await;
+
+    for (token, files) in [(BOB, public.as_slice()), (ALICE, all.as_slice())] {
+        assert_inventory(&api, PACKAGE, token, files).await;
+        assert_downloads(&api, PACKAGE, token, files).await;
+        assert_archive(&api, PACKAGE, token, "", files).await;
+    }
+
+    let (signature, signature_bytes) = PUBLIC_FILES
+        .iter()
+        .copied()
+        .find(|&(name, _)| name == SIGNATURE)
+        .expect("final signature artifact");
+    assert_archive(
+        &api,
+        PACKAGE,
+        BOB,
+        &format!("&binary=app-debuginfo-1-1.x86_64.rpm&binary={signature}&binary=app-1-1-x86_64.pkg.tar.gz.sig"),
+        &[(signature, signature_bytes)],
+    )
+    .await;
+    let calls = fake.package_cpio_calls();
+    let mut default_filters: Vec<_> = calls[0].binaries.iter().map(|name| name.as_str()).collect();
+    default_filters.sort_unstable();
+    assert_eq!(
+        default_filters,
+        public.iter().map(|&(name, _)| name).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        calls[2].binaries,
+        [signature.parse::<FileName>().expect("signature filename")]
+    );
+    assert!(
+        calls.iter().all(|call| call.package.as_str() == FLAVOR),
+        "package reads must fetch the complete flavor"
+    );
+
+    for &(name, _) in SOURCE_FILES {
+        api.call(Method::GET, &format!("{PACKAGE}/{name}"), Some(BOB), "")
+            .await
+            .assert_backend_error(
+                StatusCode::NOT_FOUND,
+                &format!("{name}: No such file or directory"),
+            );
+    }
+    assert_inventory(&api, ORPHAN, BOB, &[]).await;
+    assert_archive(&api, ORPHAN, BOB, "", &[]).await;
+    assert_archive(&api, ORPHAN, BOB, &format!("&binary={DDEB}"), &[]).await;
+    assert_archive(&api, PACKAGE, BOB, "&binary=app-1-1.src.rpm", &[]).await;
+    assert_eq!(
+        fake.package_cpio_calls().len(),
+        calls.len(),
+        "empty allowed selections reached the shard"
+    );
+    api.call(Method::GET, &format!("{ORPHAN}/{DDEB}"), Some(BOB), "")
+        .await
+        .assert_backend_error(
+            StatusCode::NOT_FOUND,
+            &format!("{DDEB}: No such file or directory"),
+        );
+    assert_downloads(&api, ORPHAN, ALICE, &[(DDEB, DDEB_BYTES)]).await;
+
+    assert_inventory(&api, DEBIAN, BOB, public_debian).await;
+    assert_inventory(&api, DEBIAN, ALICE, &debian).await;
+    assert_downloads(&api, DEBIAN, ALICE, &[DEBIAN_SOURCE]).await;
+    let mut public_debian = public_debian.to_vec();
+    public_debian.sort_unstable_by_key(|&(name, _)| name);
+    assert_archive(&api, DEBIAN, BOB, "", &public_debian).await;
+    api.call(
+        Method::GET,
+        &format!("{DEBIAN}/manifest.txt"),
+        Some(BOB),
+        "",
+    )
+    .await
+    .assert_backend_error(
+        StatusCode::NOT_FOUND,
+        "manifest.txt: No such file or directory",
+    );
+    api.close().await;
+}
+
+#[tokio::test]
+async fn repository_filters_the_actual_producer_before_selecting_archive_members() {
+    const DEB: &[u8] = b"allowed deb";
+    const DEBUG: &[u8] = b"protected debug deb";
+    const ZST: &[u8] = b"other producer";
+    let (api, fake) = fixture().await;
+    protect_app(&api).await;
+    seed_catalog(
+        &api,
+        &fake,
+        TARGET,
+        &[
+            (
+                FLAVOR,
+                &[Artifact::new("app_1-1_amd64.deb", DEB).selected_as("app-bin", "app-bin.deb")],
+            ),
+            (
+                "app:orphan",
+                &[Artifact::new(DDEB, DEBUG).selected_as("app-dbgsym", "app-dbgsym.ddeb")],
+            ),
+            (
+                "other",
+                &[Artifact::new("other-1-x86_64.pkg.tar.zst", ZST)
+                    .selected_as("other", "other.pkg.tar.zst")],
+            ),
+        ],
+    )
+    .await;
+    let public = [("app-bin.deb", DEB), ("other.pkg.tar.zst", ZST)];
+    let full = [public[0], ("app-dbgsym.ddeb", DEBUG), public[1]];
+    for (token, files) in [(BOB, public.as_slice()), (ALICE, full.as_slice())] {
+        assert_inventory(&api, REPOSITORY, token, files).await;
+        assert_downloads(&api, REPOSITORY, token, files).await;
+        assert_archive(&api, REPOSITORY, token, "", files).await;
+    }
+    let file_calls = fake.repository_file_calls().len();
+    for requested in ["app-dbgsym", "app-dbgsym.ddeb"] {
+        api.call(
+            Method::GET,
+            &format!("{REPOSITORY}/{requested}"),
+            Some(BOB),
+            "",
+        )
+        .await
+        .assert_backend_error(
+            StatusCode::NOT_FOUND,
+            &format!("no such binary '{requested}'"),
+        );
+    }
+    assert_eq!(
+        fake.repository_file_calls().len(),
+        file_calls,
+        "hidden members reached the shard"
+    );
+
+    assert_archive(
+        &api,
+        REPOSITORY,
+        BOB,
+        "&binary=other&binary=app-dbgsym&binary=app-bin&binary=other&binary=missing&module=m&module=n",
+        &[
+            public[1],
+            public[0],
+            public[1],
+            (".errors", b"missing: not available\n"),
+        ],
+    )
+    .await;
+    assert_archive(&api, REPOSITORY, BOB, "&binary=app-dbgsym", &[]).await;
+    let target: Prpa = TARGET.parse().expect("target");
+    assert_eq!(
+        fake.repository_cpio_calls(),
+        [
+            RepositoryCpioCall {
+                target: target.clone(),
+                binaries: ["app-bin", "other"].map(str::to_owned).into(),
+                modules: Vec::new(),
+            },
+            RepositoryCpioCall {
+                target: target.clone(),
+                binaries: ["app-bin", "app-dbgsym", "other"].map(str::to_owned).into(),
+                modules: Vec::new(),
+            },
+            RepositoryCpioCall {
+                target,
+                binaries: ["other", "app-bin", "other", "missing"]
+                    .map(str::to_owned)
+                    .into(),
+                modules: ["m", "n"].map(str::to_owned).into(),
+            },
+        ]
+    );
+    api.close().await;
+}
+
 #[tokio::test]
 async fn cpio_requires_download_permission_and_a_visible_known_target() {
     let (api, fake) = fixture().await;
-    let target: Prpa = "Restricted/standard/x86_64"
-        .parse()
-        .expect("restricted target");
-    const ARCHIVE: &[u8] = b"070701\0restricted";
-    fake.set_repository_cpio(target.clone(), ARCHIVE);
-    fake.set_package_cpio(target, "app".parse().expect("package"), ARCHIVE);
+    const BYTES: &[u8] = b"restricted binary";
+    seed_catalog(
+        &api,
+        &fake,
+        "Restricted/standard/x86_64",
+        &[(
+            "app",
+            &[Artifact::new("x.rpm", BYTES).selected_as("x", "x.rpm")],
+        )],
+    )
+    .await;
 
     for (path, code) in [
         (
@@ -535,6 +949,13 @@ async fn cpio_requires_download_permission_and_a_visible_known_target() {
             .assert_backend_error(StatusCode::NOT_FOUND, summary);
     }
     for package in ["app", "_repository"] {
+        assert_inventory(
+            &api,
+            &format!("{RESTRICTED}/{package}"),
+            BOB,
+            &[("x.rpm", BYTES)],
+        )
+        .await;
         api.call(
             Method::GET,
             &format!("{RESTRICTED}/{package}?view=cpio"),
@@ -562,16 +983,17 @@ async fn cpio_requires_download_permission_and_a_visible_known_target() {
                 "",
             )
             .await;
-        assert_cpio(&response, ARCHIVE);
+        assert_cpio(&response, &[("x.rpm", BYTES)]);
     }
-    api.call(
-        Method::GET,
-        &format!("{REPOSITORY}?view=cpio"),
-        Some(BOB),
-        "",
-    )
-    .await
-    .assert_error(StatusCode::NOT_FOUND, "not_found");
+    let empty = api
+        .call(
+            Method::GET,
+            &format!("{REPOSITORY}?view=cpio"),
+            Some(BOB),
+            "",
+        )
+        .await;
+    assert_cpio(&empty, &[]);
     api.close().await;
 }
 
@@ -579,6 +1001,9 @@ async fn cpio_requires_download_permission_and_a_visible_known_target() {
 async fn cpio_rejects_invalid_binary_and_module_names() {
     let (api, fake) = fixture().await;
     for path in [REPOSITORY, PACKAGE] {
+        api.call(Method::GET, &format!("{path}/..%2Fx.rpm"), Some(BOB), "")
+            .await
+            .assert_error(StatusCode::BAD_REQUEST, "invalid_file_name_error");
         for parameter in ["binary", "module"] {
             api.call(
                 Method::GET,
@@ -627,7 +1052,7 @@ async fn build_config_routes_return_plain_text_and_forward_the_path_in_order() {
         BUILDCONFIG,
         "/build/Core/standard/%5Fbuildconfig",
         &format!("{REPOSITORY}/_buildconfig"),
-        &format!("{BUILDCONFIG}?path=Other/standard&path=Core/x"),
+        &format!("{BUILDCONFIG}?path=Other/standard&path=Core/x&path=Other/standard"),
     ] {
         let response = api.call(Method::GET, path, Some(BOB), "").await;
         assert_build_config(&response, CONFIG);
@@ -662,6 +1087,7 @@ async fn build_config_routes_return_plain_text_and_forward_the_path_in_order() {
                 path: Some(vec![
                     "Other/standard".parse().expect("first path entry"),
                     "Core/x".parse().expect("second path entry"),
+                    "Other/standard".parse().expect("repeated path entry"),
                 ]),
             },
             BuildConfigCall {

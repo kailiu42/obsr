@@ -1,12 +1,17 @@
 //! HTTP contracts across PostgreSQL, Valkey and the repository shard boundary.
 
+#[path = "support/build_artifacts.rs"]
+pub mod build_artifacts;
 #[path = "support/real_builds.rs"]
 pub mod real_builds;
 #[path = "support/source.rs"]
 pub mod support;
 
 use std::{
+    fmt::Write as _,
+    fs,
     num::NonZeroU32,
+    sync::Arc,
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -14,32 +19,53 @@ use anyhow::{Context, Result};
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
-    http::{HeaderMap, Request, StatusCode, header, request::Builder},
+    http::{HeaderMap, Method, Request, StatusCode, header, request::Builder},
 };
-use obsr_backend::LogSelect;
+use build_artifacts::{newc, newc_members};
+use obsr_backend::{Backend, LogSelect};
 use obsr_db::{
     build::{
-        binaries::{BinaryFile, BinaryKind, BinaryOrigin, BinaryRepository, PgBinaries},
+        binaries::{
+            BinaryDeps, BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository,
+            FullChange, FullEntry, PgBinaries,
+        },
         jobs::{BuildJobRepository, PgBuildJobs},
         meta::{BuildMetaContents, meta_md5},
         resolve_target,
         success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository},
     },
     events::EventConsumer,
+    pool::Db,
     testing::TestRedis,
 };
 use obsr_model::{
     events::{EventPayload, RepoAbortV1, RepoAbortV2, RepoRebuildV1},
-    types::{Attempt, BuildOutcome, JobId, Producer},
-    xml::{self, ResultList, WorkerStatus, result::ResultEntry},
+    types::{Attempt, BuildOutcome, JobId, Producer, Prpa},
+    xml::{self, BinaryList, ResultList, WireValue, WorkerStatus, result::ResultEntry},
 };
 use real_builds::Build;
-use support::{ADMIN, SourceApi};
+use sha2::{Digest, Sha256};
+use support::{ADMIN, BOB, SourceApi, TestResponse};
+use tempfile::NamedTempFile;
 use time::OffsetDateTime;
 use tower::ServiceExt;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{header as has_header, method, path, query_param},
+};
 
 const PACKAGE: &str = "/build/Factory/standard/x86_64/hello";
 const REPOSITORY: &str = "/build/Factory/standard/x86_64/_repository";
+const TARGET: &str = "Factory/standard/x86_64";
+const SHARD_PACKAGE: &str = "/v1/repo/Factory/standard/x86_64/hello";
+const SHARD_REPOSITORY: &str = "/v1/repo/Factory/standard/x86_64/_repository";
+const SHARD_TOKEN: &str = "repo-test-service";
+const MTIME: i64 = 1_700_000_000;
+const LAST_MODIFIED: &str = "Tue, 14 Nov 2023 22:13:20 GMT";
+const JOB: BinaryOrigin = BinaryOrigin::Job {
+    id: JobId::new(42),
+    attempt: Attempt::new(1),
+};
 
 async fn request(router: &Router, builder: Builder, status: StatusCode) -> Result<Bytes> {
     let (_, bytes) = request_with_body(router, builder, Body::empty(), status).await?;
@@ -232,16 +258,27 @@ async fn binary_index_and_shard_ranges_agree() -> Result<()> {
         .await?;
     tx.commit().await?;
     let list = get(&router, PACKAGE).await?;
-    let list = std::str::from_utf8(&list)?;
-    assert!(list.contains("filename=\"rpmlint.log\""), "{list}");
-    assert!(list.contains("size=\"8\""));
+    assert_listing(
+        std::str::from_utf8(&list)?,
+        &[("rpmlint.log", b"artifact", 0)],
+    )?;
     let range = |value| Request::get(format!("{PACKAGE}/rpmlint.log")).header(header::RANGE, value);
-    assert_eq!(
-        request(&router, range("bytes=2-4"), StatusCode::PARTIAL_CONTENT)
-            .await?
-            .as_ref(),
-        b"tif"
-    );
+    for (selector, content_range, expected) in [
+        ("bytes=0-2", "bytes 0-2/8", b"art"),
+        ("bytes=-3", "bytes 5-7/8", b"act"),
+    ] {
+        let (headers, body) = request_with_body(
+            &router,
+            range(selector),
+            Body::empty(),
+            StatusCode::PARTIAL_CONTENT,
+        )
+        .await?;
+        assert_eq!(headers[header::CONTENT_RANGE], content_range);
+        assert_eq!(headers[header::CONTENT_LENGTH], "3");
+        assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(body.as_ref(), expected);
+    }
     let error = request(
         &router,
         range("bytes=8-"),
@@ -253,89 +290,487 @@ async fn binary_index_and_shard_ranges_agree() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn cpio_downloads_stream_shard_bytes_and_preserve_repeated_selectors() -> Result<()> {
-    let build = Build::start().await?;
-    let (_idp, config) = SourceApi::identity().await;
-    let router = build.replica(&config, None)?;
-    let repository_archive = b"repository archive\0\xff".as_slice();
-    let package_archive = b"package archive\0\x80".as_slice();
-    build
-        .repo
-        .put_repository_cpio(&build.prpa, repository_archive);
-    build
-        .repo
-        .put_package_cpio(&build.prpa, &build.package, package_archive);
-
-    for (path, archive) in [
+async fn sharded_api(shard: &MockServer) -> Result<(SourceApi, NamedTempFile)> {
+    let token = NamedTempFile::new()?;
+    fs::write(token.path(), SHARD_TOKEN)?;
+    let api = SourceApi::configured(Some(&shard.uri()), |api, db| {
+        api.with_build_reads(Arc::new(
+            Backend::connect(db.clone(), token.path()).expect("connect to repository shard"),
+        ))
+    })
+    .await;
+    for (uri, meta) in [
         (
-            format!(
-                "{REPOSITORY}?view=cpio&binary=hello&binary=world&binary=hello&module=m%2Bdebug&module=n&module=m%2Bdebug"
-            ),
-            repository_archive,
+            "/source/Factory/_meta",
+            r#"<project>
+                <repository name="standard"><arch>x86_64</arch></repository>
+                <repository name="updates"><arch>x86_64</arch></repository>
+            </project>"#,
         ),
         (
-            format!(
-                "{PACKAGE}?view=cpio&binary=hello.rpm&binary=other.rpm&binary=hello.rpm&module=m"
-            ),
-            package_archive,
+            "/source/Factory/hello/_meta",
+            "<package><sourceaccess><disable/></sourceaccess></package>",
+        ),
+        ("/source/Factory/disabled/_meta", "<package/>"),
+    ] {
+        api.call(Method::PUT, uri, Some(ADMIN), meta)
+            .await
+            .assert_status(StatusCode::OK);
+    }
+    Ok((api, token))
+}
+
+fn binary(
+    filename: &str,
+    header_name: Option<&str>,
+    bytes: &[u8],
+    origin: BinaryOrigin,
+) -> Result<BinaryFile> {
+    let kind = if let Some(name) = header_name {
+        BinaryKind::Package(Box::new(BinaryPackage {
+            name: name.into(),
+            epoch: 0,
+            version: "1".into(),
+            release: "1".into(),
+            arch: "x86_64".parse()?,
+            hdrmd5: "0123456789abcdef0123456789abcdef".parse()?,
+            deps: BinaryDeps::default(),
+        }))
+    } else {
+        BinaryKind::Other
+    };
+    Ok(BinaryFile {
+        filename: filename.parse()?,
+        kind,
+        sha256: sha256(bytes).parse()?,
+        size: bytes.len().try_into()?,
+        mtime: OffsetDateTime::from_unix_timestamp(MTIME)?,
+        origin,
+    })
+}
+
+async fn index(
+    db: &Db,
+    prpa: &Prpa,
+    producer: &Producer,
+    files: &[BinaryFile],
+    selections: &[(&str, &str)],
+) -> Result<()> {
+    let mut tx = db.pool().begin().await?;
+    let target = resolve_target(&mut tx, prpa).await?.context("target")?;
+    let generation = PgBinaries
+        .replace_package_results(&mut tx, &target, producer, files, None)
+        .await?;
+    let mut changes = Vec::with_capacity(selections.len());
+    for &(canonical, filename) in selections {
+        let binary = PgBinaries
+            .find_file(&mut tx, &target, producer, &filename.parse()?)
+            .await?
+            .with_context(|| format!("indexed file {filename}"))?;
+        changes.push(FullChange::Select(FullEntry {
+            name: canonical.parse()?,
+            binary_id: binary.id,
+        }));
+    }
+    if !changes.is_empty() {
+        PgBinaries
+            .update_full_entries(&mut tx, &target, &changes, generation)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+fn assert_listing(text: &str, expected: &[(&str, &[u8], u64)]) -> Result<()> {
+    let list: BinaryList = xml::from_str(text)?;
+    assert_eq!(list.binaries.len(), expected.len(), "{text}");
+    for (row, &(filename, bytes, mtime)) in list.binaries.iter().zip(expected) {
+        assert_eq!(row.filename.as_str(), filename, "{text}");
+        assert_eq!(row.size, Some(WireValue::Value(bytes.len().try_into()?)));
+        assert_eq!(row.mtime, Some(WireValue::Value(mtime)));
+    }
+    Ok(())
+}
+
+fn assert_cpio(response: &TestResponse, expected: &[(&str, &[u8])]) {
+    response.assert_status(StatusCode::OK);
+    assert_eq!(response.headers[header::CONTENT_TYPE], "application/x-cpio");
+    if !expected.is_empty() {
+        assert!(!response.headers.contains_key(header::CONTENT_LENGTH));
+    }
+    assert!(!response.headers.contains_key(header::ACCEPT_RANGES));
+    assert_eq!(newc_members(&response.body), expected);
+}
+
+fn query_matches(request: &wiremock::Request, key: &str, expected: &[&str]) -> bool {
+    request
+        .url
+        .query_pairs()
+        .filter_map(|(name, value)| (name == key).then_some(value))
+        .eq(expected.iter().copied())
+}
+
+#[tokio::test]
+async fn cpio_downloads_filter_indexed_members_and_preserve_repository_selectors() -> Result<()> {
+    let shard = MockServer::start().await;
+    let (api, _token) = sharded_api(&shard).await?;
+    let target = TARGET.parse()?;
+    let name = "hello-1-1-x86_64.pkg.tar.zst";
+    let signature = "hello-1-1-x86_64.pkg.tar.zst.sig";
+    let debug = "hello-dbgsym_1_amd64.ddeb";
+    let full = "hello.pkg.tar.zst";
+    let package = b"package\0\xff".as_slice();
+    let signed = b"signature\0\x80".as_slice();
+    let world = b"world rpm".as_slice();
+    index(
+        api.db(),
+        &target,
+        &Producer::Package("hello".parse()?),
+        &[
+            binary(name, Some("hello"), package, JOB)?,
+            binary(signature, None, signed, JOB)?,
+            binary(debug, Some("hello-dbgsym"), b"private debug", JOB)?,
+        ],
+        &[(full, name), ("hello-dbgsym.ddeb", debug)],
+    )
+    .await?;
+    index(
+        api.db(),
+        &target,
+        &Producer::Package("disabled".parse()?),
+        &[binary("world-1-1.x86_64.rpm", Some("world"), world, JOB)?],
+        &[("world.rpm", "world-1-1.x86_64.rpm")],
+    )
+    .await?;
+    let matched_members = [
+        ("world.rpm", world),
+        (full, package),
+        ("world.rpm", world),
+        (".errors", b"missing: not available\n".as_slice()),
+    ];
+    let repository_members = [(full, package), ("world.rpm", world)];
+    let package_members = [(name, package), (signature, signed)];
+    for (route, binaries, modules, members) in [
+        (
+            SHARD_REPOSITORY,
+            &["world", "hello", "world", "missing"][..],
+            &["m+debug", "n", "m+debug"][..],
+            matched_members.as_slice(),
+        ),
+        (
+            SHARD_REPOSITORY,
+            &["hello", "world"][..],
+            &[][..],
+            repository_members.as_slice(),
+        ),
+        (
+            SHARD_PACKAGE,
+            &[name, signature, name][..],
+            &[][..],
+            package_members.as_slice(),
+        ),
+        (
+            SHARD_PACKAGE,
+            &[name, signature][..],
+            &[][..],
+            package_members.as_slice(),
         ),
     ] {
-        let (headers, body) = request_with_body(
-            &router,
-            Request::get(path.as_str()).header(header::RANGE, "bytes=0-1"),
-            Body::empty(),
-            StatusCode::OK,
-        )
-        .await?;
-        assert_eq!(
-            headers[header::CONTENT_TYPE],
-            "application/x-cpio",
-            "{path}"
-        );
-        assert!(!headers.contains_key(header::CONTENT_LENGTH), "{path}");
-        assert!(!headers.contains_key(header::ACCEPT_RANGES), "{path}");
-        assert_eq!(body.as_ref(), archive, "{path}");
+        let binaries = binaries.to_vec();
+        let modules = modules.to_vec();
+        Mock::given(method("GET"))
+            .and(path(route))
+            .and(has_header("authorization", format!("Bearer {SHARD_TOKEN}")))
+            .and(query_param("view", "cpio"))
+            .and(move |request: &wiremock::Request| {
+                query_matches(request, "binary", &binaries)
+                    && query_matches(request, "module", &modules)
+                    && !request.headers.contains_key("range")
+            })
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(newc(members).to_vec()))
+            .expect(1)
+            .mount(&shard)
+            .await;
     }
 
-    let queries = build.repo.repository_cpio_queries(&build.prpa);
-    let [query] = queries.as_slice() else {
-        anyhow::bail!("expected one repository cpio query, got {queries:?}");
-    };
-    assert_eq!(query.binaries, ["hello", "world", "hello"]);
-    assert_eq!(query.modules, ["m+debug", "n", "m+debug"]);
-
-    let queries = build.repo.package_cpio_queries(&build.prpa, &build.package);
-    let [query] = queries.as_slice() else {
-        anyhow::bail!("expected one package cpio query, got {queries:?}");
-    };
-    assert_eq!(query.binaries, ["hello.rpm", "other.rpm", "hello.rpm"]);
-    assert!(query.modules.is_empty(), "{query:?}");
-    build.close().await;
+    for (uri, storage, members) in [
+        (PACKAGE, SHARD_PACKAGE, package_members.as_slice()),
+        (REPOSITORY, SHARD_REPOSITORY, repository_members.as_slice()),
+    ] {
+        let list = api.call(Method::GET, uri, Some(BOB), "").await;
+        list.assert_backend_wire_xml(StatusCode::OK);
+        let expected: Vec<_> = members
+            .iter()
+            .map(|&(name, data)| (name, data, MTIME.cast_unsigned()))
+            .collect();
+        assert_listing(list.text(), &expected)?;
+        for &(filename, bytes) in members {
+            Mock::given(method("GET"))
+                .and(path(format!("{storage}/{filename}")))
+                .respond_with(binary_response(filename, bytes))
+                .expect(1)
+                .mount(&shard)
+                .await;
+            let file = api
+                .call(Method::GET, &format!("{uri}/{filename}"), Some(BOB), "")
+                .await;
+            file.assert_status(StatusCode::OK);
+            assert_eq!(file.body.as_ref(), bytes, "{uri}/{filename}");
+        }
+    }
+    for (uri, members) in [
+        (
+            format!(
+                "{REPOSITORY}?view=cpio&binary=world&binary=hello-dbgsym&binary=hello&binary=world&binary=missing&module=m%2Bdebug&module=n&module=m%2Bdebug"
+            ),
+            matched_members.as_slice(),
+        ),
+        (
+            format!("{REPOSITORY}?view=cpio"),
+            repository_members.as_slice(),
+        ),
+        (
+            format!(
+                "{PACKAGE}?view=cpio&binary={name}&binary={debug}&binary={signature}&binary={name}&module=m"
+            ),
+            package_members.as_slice(),
+        ),
+        (format!("{PACKAGE}?view=cpio"), package_members.as_slice()),
+        (
+            format!("{REPOSITORY}?view=cpio&binary=hello-dbgsym"),
+            &[][..],
+        ),
+        (format!("{PACKAGE}?view=cpio&binary={debug}"), &[][..]),
+    ] {
+        let response = api
+            .send(
+                Request::get(uri.as_str())
+                    .header(header::AUTHORIZATION, format!("Bearer {BOB}"))
+                    .header(header::RANGE, "bytes=0-1")
+                    .body(Body::empty())?,
+            )
+            .await;
+        assert_cpio(&response, members);
+    }
+    for hidden in [
+        format!("{PACKAGE}/{debug}"),
+        format!("{REPOSITORY}/hello-dbgsym.ddeb"),
+    ] {
+        api.call(Method::GET, &hidden, Some(BOB), "")
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+    }
+    let calls = shard
+        .received_requests()
+        .await
+        .context("recorded repository shard requests")?;
+    assert_eq!(
+        calls.len(),
+        4 + package_members.len() + repository_members.len(),
+        "neither hidden files nor empty selections reach the shard"
+    );
+    api.close().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn repository_alias_uses_resolved_filename_for_content_type() -> Result<()> {
-    let build = Build::start().await?;
-    let (_idp, config) = SourceApi::identity().await;
-    let router = build.replica(&config, None)?;
-    let rpm = b"hello rpm bytes".as_slice();
-    build
-        .repo
-        .put_repository_alias(&build.prpa, &"hello".parse()?, &"hello.rpm".parse()?, rpm);
+async fn repository_downloads_follow_selected_filenames_and_reject_stale_bytes() -> Result<()> {
+    let shard = MockServer::start().await;
+    let (api, _token) = sharded_api(&shard).await?;
+    let standard = TARGET.parse()?;
+    let updates = "Factory/updates/x86_64".parse()?;
+    let producer = Producer::Package("hello".parse()?);
+    let filename = "hello-1-1.x86_64.rpm";
+    let canonical = "hello-bin.rpm";
+    let upload = "uploaded-2-1.x86_64.rpm";
+    let unselected = "uploaded-1-1.x86_64.rpm";
+    let old = b"old binary";
+    let new = b"new binary";
+    let sibling = b"updates binary";
+    let uploaded = b"selected upload";
 
-    let (headers, body) = request_with_body(
-        &router,
-        Request::get(format!("{REPOSITORY}/hello")),
-        Body::empty(),
-        StatusCode::OK,
+    index(
+        api.db(),
+        &standard,
+        &producer,
+        &[binary(filename, Some("hello-bin"), old, JOB)?],
+        &[(canonical, filename)],
     )
     .await?;
-    assert_eq!(headers[header::CONTENT_TYPE], "application/x-rpm");
-    assert_eq!(body.as_ref(), rpm);
-    build.close().await;
+    index(
+        api.db(),
+        &updates,
+        &producer,
+        &[binary(filename, Some("hello-bin"), sibling, JOB)?],
+        &[(canonical, filename)],
+    )
+    .await?;
+    index(
+        api.db(),
+        &standard,
+        &Producer::Volatile,
+        &[
+            binary(upload, Some("uploaded"), uploaded, BinaryOrigin::Upload)?,
+            binary(
+                unselected,
+                Some("uploaded"),
+                b"older upload",
+                BinaryOrigin::Upload,
+            )?,
+            binary(canonical, Some("hello-bin"), old, BinaryOrigin::Upload)?,
+        ],
+        &[("uploaded.rpm", upload)],
+    )
+    .await?;
+    let list = api.call(Method::GET, REPOSITORY, Some(BOB), "").await;
+    list.assert_backend_wire_xml(StatusCode::OK);
+    assert_listing(
+        list.text(),
+        &[
+            (canonical, old, MTIME.cast_unsigned()),
+            (upload, uploaded, MTIME.cast_unsigned()),
+        ],
+    )?;
+
+    // Older directly uploaded paths are served by the storage route, but not
+    // published in this target's selected set.
+    Mock::given(method("GET"))
+        .and(path(format!("{SHARD_REPOSITORY}/{unselected}")))
+        .respond_with(binary_response(unselected, b"older upload"))
+        .expect(0)
+        .mount(&shard)
+        .await;
+    api.call(
+        Method::GET,
+        &format!("{REPOSITORY}/{unselected}"),
+        Some(ADMIN),
+        "",
+    )
+    .await
+    .assert_status(StatusCode::NOT_FOUND);
+
+    for (public, storage, resolved, bytes) in [
+        (
+            format!("{REPOSITORY}/uploaded"),
+            format!("{SHARD_REPOSITORY}/{upload}"),
+            upload,
+            uploaded.as_slice(),
+        ),
+        (
+            format!("/build/Factory/updates/x86_64/_repository/{canonical}"),
+            format!("/v1/repo/Factory/updates/x86_64/_repository/{canonical}"),
+            canonical,
+            sibling.as_slice(),
+        ),
+    ] {
+        let mounted = Mock::given(method("GET"))
+            .and(path(storage))
+            .respond_with(binary_response(resolved, bytes))
+            .expect(1)
+            .mount_as_scoped(&shard)
+            .await;
+        assert_rpm(&api.call(Method::GET, &public, Some(BOB), "").await, bytes);
+        drop(mounted);
+    }
+
+    let alias = format!("{REPOSITORY}/hello-bin");
+    let selected = format!("{SHARD_REPOSITORY}/{canonical}");
+    let old_generation = Mock::given(method("GET"))
+        .and(path(selected.as_str()))
+        .respond_with(binary_response(canonical, old))
+        .expect(2)
+        .mount_as_scoped(&shard)
+        .await;
+    assert_rpm(&api.call(Method::GET, &alias, Some(BOB), "").await, old);
+
+    index(
+        api.db(),
+        &standard,
+        &producer,
+        &[binary(filename, Some("hello-bin"), new, JOB)?],
+        &[(canonical, filename)],
+    )
+    .await?;
+    api.call(Method::GET, &alias, Some(BOB), "")
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
+    drop(old_generation);
+
+    for template in [
+        binary_response("other-generation.rpm", new),
+        binary_response(canonical, &new[..3]).insert_header("etag", etag(new)),
+    ] {
+        let mounted = Mock::given(method("GET"))
+            .and(path(selected.as_str()))
+            .respond_with(template)
+            .expect(1)
+            .mount_as_scoped(&shard)
+            .await;
+        api.call(Method::GET, &alias, Some(BOB), "")
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        drop(mounted);
+    }
+
+    Mock::given(method("GET"))
+        .and(path(selected.as_str()))
+        .and(has_header("range", "bytes=-3"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("obsr-binary-name", canonical)
+                .insert_header("etag", etag(new))
+                .insert_header("content-range", "bytes 7-9/10")
+                .set_body_bytes(&new[7..]),
+        )
+        .expect(1)
+        .mount(&shard)
+        .await;
+    let range = api
+        .send(
+            Request::get(alias.as_str())
+                .header(header::AUTHORIZATION, format!("Bearer {BOB}"))
+                .header(header::RANGE, "bytes=-3")
+                .body(Body::empty())?,
+        )
+        .await;
+    range.assert_status(StatusCode::PARTIAL_CONTENT);
+    assert_eq!(range.headers[header::CONTENT_RANGE], "bytes 7-9/10");
+    assert_eq!(range.headers[header::ETAG], etag(new));
+    assert_eq!(range.body.as_ref(), &new[7..]);
+    api.close().await;
     Ok(())
+}
+
+fn binary_response(resolved: &str, bytes: &[u8]) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("obsr-binary-name", resolved)
+        .insert_header("etag", etag(bytes))
+        .insert_header("last-modified", LAST_MODIFIED)
+        .set_body_bytes(bytes)
+}
+
+fn etag(bytes: &[u8]) -> String {
+    format!("\"{}\"", sha256(bytes))
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(hex, "{byte:02x}").expect("write SHA-256 hex");
+    }
+    hex
+}
+
+fn assert_rpm(response: &TestResponse, expected: &[u8]) {
+    response.assert_status(StatusCode::OK);
+    assert_eq!(response.headers[header::CONTENT_TYPE], "application/x-rpm");
+    assert_eq!(
+        response.headers[header::CONTENT_LENGTH],
+        expected.len().to_string()
+    );
+    assert_eq!(response.headers[header::ETAG], etag(expected));
+    assert_eq!(response.headers[header::LAST_MODIFIED], LAST_MODIFIED);
+    assert_eq!(response.body.as_ref(), expected);
 }
 
 #[tokio::test]
