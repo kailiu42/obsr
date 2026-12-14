@@ -253,6 +253,8 @@ struct SessionUser<'a> {
     email: Option<&'a str>,
     #[schema(value_type = Vec<String>)]
     global_roles: &'a [GlobalRole],
+    /// Suggested home project when home creation is enabled.
+    home_project: Option<String>,
 }
 
 /// Read the current browser session or the anonymous session state.
@@ -281,8 +283,15 @@ pub(super) async fn current(
         Ok(expires) => expires,
         Err(error) => return ApiError::internal(error).into_problem(),
     };
+    let home_project = match state.authz.settings().await {
+        Ok(settings) => settings
+            .allow_user_to_create_home_project
+            .then(|| format!("home:{}", account.user.login)),
+        Err(error) => return error.into_problem(),
+    };
     Json(SessionStatus {
         user: Some(SessionUser {
+            home_project,
             login: &account.user.login,
             realname: account.user.realname.as_deref(),
             email: account.user.email.as_deref(),

@@ -3,7 +3,7 @@
 use axum::{
     Extension, Json,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use obsr_model::types::{PackageName, ProjectName};
@@ -44,19 +44,22 @@ struct MetaEdit {
 
 impl MetaEdit {
     fn conditional<'a>(&'a self, headers: &'a HeaderMap) -> Result<meta::Edit<'a>, ApiError> {
-        let expected = headers.get(header::IF_MATCH).ok_or_else(|| {
-            ApiError::new(
-                StatusCode::PRECONDITION_REQUIRED,
-                "precondition_required",
-                "Supply the current ETag in If-Match",
-            )
-        })?;
         Ok(meta::Edit {
             body: self.content.as_bytes(),
             comment: self.comment.as_deref(),
-            if_match: Some(expected),
+            precondition: meta::Precondition::IfMatch(required_if_match(headers)?),
         })
     }
+}
+
+pub(super) fn required_if_match(headers: &HeaderMap) -> Result<&HeaderValue, ApiError> {
+    headers.get(header::IF_MATCH).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::PRECONDITION_REQUIRED,
+            "precondition_required",
+            "Supply the current ETag in If-Match",
+        )
+    })
 }
 
 fn document(content: String) -> Response {
@@ -207,6 +210,14 @@ async fn put_prjconf(
     headers: HeaderMap,
     Json(edit): Json<MetaEdit>,
 ) -> Result<Response, UiError> {
-    projects::write_config(&state, &principal, &project, edit.conditional(&headers)?).await?;
+    projects::write_config(
+        &state,
+        &principal,
+        &project,
+        edit.content.as_bytes(),
+        edit.comment.as_deref(),
+        Some(required_if_match(&headers)?),
+    )
+    .await?;
     Ok(document(edit.content))
 }

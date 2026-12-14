@@ -152,13 +152,14 @@ pub(super) async fn authorize_staged_link(
     Ok(())
 }
 
-pub(super) async fn authorize_stored_link(
+/// Check a stored link's XML and target; return false if the blob is absent.
+pub(crate) async fn authorize_stored_link(
     state: &AppState,
     subject: &Subject,
     target: &ModifyPackage,
     name: &FileName,
     md5: &Md5,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let request = BlobRead {
         name,
         md5,
@@ -169,9 +170,12 @@ pub(super) async fn authorize_stored_link(
         .read_blob(&target.project, &target.package, request)
         .await
     {
-        Ok(Some(bytes)) => authorize_link_xml(state, subject, target, &bytes).await,
+        Ok(Some(bytes)) => {
+            authorize_link_xml(state, subject, target, &bytes).await?;
+            Ok(true)
+        }
         // Storage negotiates missing files with osc before accepting the tree.
-        Ok(None) => Ok(()),
+        Ok(None) => Ok(false),
         Err(error) if error.code == "blob_too_large" => {
             Err(validation_failed("Source link is too large"))
         }

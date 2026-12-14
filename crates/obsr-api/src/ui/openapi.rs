@@ -38,7 +38,11 @@ struct UiApi;
 
 /// Generate the v1 UI contract without starting the server or loading its configuration.
 pub fn ui_openapi() -> OpenApi {
-    let mut api = UiApi::openapi().merge_from(super::documented().into_openapi());
+    let mut api = UiApi::openapi().merge_from(
+        super::documented()
+            .merge(super::v1::commit::uploads())
+            .into_openapi(),
+    );
     let components = api.components.get_or_insert_default();
     components.add_security_scheme(
         "sessionCookie",

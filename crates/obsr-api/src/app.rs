@@ -250,6 +250,7 @@ impl Api {
         let uploads = routes::files::uploads()
             .merge(routes::build::uploads())
             .route_layer(access.clone())
+            .merge(ui::uploads(state))
             // Semantic files such as _link use the buffered XML extractor.
             // Ordinary uploads consume the request stream directly.
             .layer(DefaultBodyLimit::max(state.max_body_size));

@@ -14,7 +14,7 @@ use obsr_db::source::{
 };
 use obsr_model::{
     types::{Arch, PackageName, ProjectName, RevSpec},
-    xml::directory::{DirectoryItem, DirectoryRevision, DirectorySource, LinkInfo},
+    xml::directory::{DirectoryEntry, DirectoryItem, DirectoryRevision, DirectorySource, LinkInfo},
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -26,7 +26,7 @@ use crate::{
     authz::{LockMode, Subject},
     error::ApiError,
     routes::files::{read_directory, read_error},
-    source::{self, invalid},
+    source::{self, invalid, meta},
     ui::UiError,
 };
 
@@ -115,13 +115,16 @@ async fn projects(
 }
 
 #[derive(Serialize, ToSchema)]
-struct ProjectDetail {
+pub(super) struct ProjectDetail {
     name: String,
     title: String,
     description: String,
     #[schema(required)]
     url: Option<String>,
     locked: bool,
+    /// Strong If-Match value for edits based on this repository list.
+    #[schema(required = false)]
+    meta_etag: String,
     repositories: Vec<ProjectRepository>,
     permissions: ProjectPermissions,
 }
@@ -130,6 +133,12 @@ struct ProjectDetail {
 struct ProjectPermissions {
     edit_meta: bool,
     edit_prjconf: bool,
+    #[schema(required = false)]
+    create_package: bool,
+    #[schema(required = false)]
+    create_subproject: bool,
+    #[schema(required = false)]
+    rebuild: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -174,7 +183,7 @@ impl From<RepositorySpec> for ProjectRepository {
     security((), ("sessionCookie" = [])),
     responses((status = 200, body = ProjectDetail))
 )]
-async fn project(
+pub(super) async fn project(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path(project): Path<ProjectName>,
@@ -184,6 +193,7 @@ async fn project(
     let editable = scope.modify(LockMode::Enforce).is_ok();
     let meta = state.sources.project_meta(&project).await?;
     Ok(Json(ProjectDetail {
+        meta_etag: meta::etag(&meta::render::project(&project, &meta)?),
         name: project.into(),
         title: meta.fields.title,
         description: meta.fields.description,
@@ -198,6 +208,9 @@ async fn project(
         permissions: ProjectPermissions {
             edit_meta: editable,
             edit_prjconf: editable,
+            create_package: scope.check_create_package().is_ok(),
+            create_subproject: scope.can_create_subproject(),
+            rebuild: editable,
         },
     }))
 }
@@ -238,7 +251,7 @@ async fn packages(
 }
 
 #[derive(Serialize, ToSchema)]
-struct PackageDetail {
+pub(super) struct PackageDetail {
     name: String,
     title: String,
     description: String,
@@ -255,10 +268,14 @@ struct PackageDetail {
 struct PackagePermissions {
     edit_meta: bool,
     source_access: bool,
+    #[schema(required = false)]
+    edit_sources: bool,
+    #[schema(required = false)]
+    rebuild: bool,
 }
 
 #[derive(Serialize, ToSchema)]
-struct Revision {
+pub(super) struct Revision {
     rev: u64,
     #[schema(required)]
     vrev: Option<String>,
@@ -323,7 +340,7 @@ impl From<LinkInfo> for SourceLink {
     security((), ("sessionCookie" = [])),
     responses((status = 200, body = PackageDetail))
 )]
-async fn package(
+pub(super) async fn package(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path((project, package)): Path<(ProjectName, PackageName)>,
@@ -332,6 +349,7 @@ async fn package(
     let scope = state.authz.package(&subject, &project, &package).await?;
     let meta = state.sources.package_meta(&project, &package).await?;
     let source_access = scope.source_access().is_ok();
+    let editable = scope.modify(LockMode::Enforce).is_ok();
     let (current, linkinfo) = if source_access {
         current_source(&state, &subject, &project, &package, scope.id()).await?
     } else {
@@ -345,8 +363,10 @@ async fn package(
         current,
         linkinfo,
         permissions: PackagePermissions {
-            edit_meta: scope.modify(LockMode::Enforce).is_ok(),
+            edit_meta: editable,
             source_access,
+            edit_sources: editable && source_access,
+            rebuild: editable || scope.project().modify(LockMode::Enforce).is_ok(),
         },
     }))
 }
@@ -402,12 +422,12 @@ async fn current_source(
 }
 
 #[derive(Deserialize, IntoParams)]
-struct FileQuery {
+pub(super) struct FileQuery {
     /// A revision number, digest or named source tree.
     #[param(value_type = Option<String>)]
-    rev: Option<RevSpec>,
+    pub(super) rev: Option<RevSpec>,
     /// Resolve source links.
-    expand: Option<bool>,
+    pub(super) expand: Option<bool>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -424,12 +444,30 @@ struct SourceFiles {
 }
 
 #[derive(Serialize, ToSchema)]
-struct SourceFile {
+pub(super) struct SourceFile {
     name: String,
     md5: String,
     size: u64,
     /// Modification time in Unix seconds.
     mtime: u64,
+}
+
+impl TryFrom<DirectoryEntry> for SourceFile {
+    type Error = ApiError;
+
+    fn try_from(entry: DirectoryEntry) -> Result<Self, Self::Error> {
+        let (Some(name), Some(md5), Some(size), Some(mtime)) =
+            (entry.name, entry.md5, entry.size, entry.mtime)
+        else {
+            return Err(ApiError::internal("incomplete source file entry"));
+        };
+        Ok(Self {
+            name,
+            md5: md5.into(),
+            size,
+            mtime,
+        })
+    }
 }
 
 /// List files in the selected source tree.
@@ -462,19 +500,7 @@ async fn files(
     let mut linkinfo = None;
     for item in directory.items {
         match item {
-            DirectoryItem::Entry(entry) => {
-                let (Some(name), Some(md5), Some(size), Some(mtime)) =
-                    (entry.name, entry.md5, entry.size, entry.mtime)
-                else {
-                    return Err(ApiError::internal("incomplete source file entry").into());
-                };
-                files.push(SourceFile {
-                    name,
-                    md5: md5.into(),
-                    size,
-                    mtime,
-                });
-            }
+            DirectoryItem::Entry(entry) => files.push(entry.try_into()?),
             DirectoryItem::LinkInfo(info) => linkinfo = Some(info.into()),
             _ => {}
         }
