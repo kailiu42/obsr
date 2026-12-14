@@ -71,6 +71,64 @@ fn problem(response: &TestResponse, status: StatusCode) {
 }
 
 #[tokio::test]
+async fn canonical_sections_are_identical_on_put_and_get_for_the_same_etag() {
+    let api = SourceApi::start().await;
+    let admin = Browser::login(&api, ADMIN).await;
+    api.session(ALICE).await;
+    api.session(BOB).await;
+    let bindings = json!({
+        "users":[{"login":"bob","role":"reader"},{"login":"alice","role":"reader"},{"login":"admin","role":"maintainer"}],
+        "groups":[{"title":"release_team","role":"reader"},{"title":"release_team","role":"bugowner"}]
+    });
+    let build = json!({"kind":"build","state":"disable","repository":"standard","arch":null});
+    let fallback = json!({"kind":"build","state":"enable","repository":null,"arch":null});
+    let publish = json!({"kind":"publish","state":"disable","repository":null,"arch":null});
+    for (base, xml_path, document) in [
+        (
+            "/ui-api/v1/projects/Core",
+            "/source/Core/_meta",
+            r#"<project><repository name="standard"><arch>x86_64</arch></repository></project>"#,
+        ),
+        (
+            "/ui-api/v1/projects/Core/packages/pkg",
+            "/source/Core/pkg/_meta",
+            "<package/>",
+        ),
+    ] {
+        api.call(Method::PUT, xml_path, Some(ADMIN), document)
+            .await
+            .assert_ok();
+        let roles = format!("{base}/roles");
+        let flags = format!("{base}/flags");
+        let initial = admin.get(&api, &roles).await;
+        let saved = api.send(admin.put(&roles, tag(&initial), &bindings)).await;
+        saved.assert_status(StatusCode::OK);
+        let read = admin.get(&api, &roles).await;
+        assert_eq!(tag(&saved), tag(&read));
+        assert_eq!(saved.body, read.body);
+        assert_eq!(
+            json_body(&read),
+            json!({
+                "users":[bindings["users"][2], bindings["users"][1], bindings["users"][0]],
+                "groups":[bindings["groups"][1], bindings["groups"][0]]
+            })
+        );
+        let mixed = json!({"flags":[build,publish,fallback]});
+        let grouped = json!({"flags":[publish,build,fallback]});
+        let first = api.send(admin.put(&flags, tag(&read), &mixed)).await;
+        first.assert_status(StatusCode::OK);
+        assert_eq!(json_body(&first), json!({"flags":[build,fallback,publish]}));
+        let second = api.send(admin.put(&flags, tag(&first), &grouped)).await;
+        second.assert_status(StatusCode::OK);
+        for response in [second, admin.get(&api, &flags).await] {
+            assert_eq!(tag(&first), tag(&response));
+            assert_eq!(first.body, response.body);
+        }
+    }
+    api.close().await;
+}
+
+#[tokio::test]
 async fn structured_edits_preserve_other_sections_and_share_the_full_meta_tag() {
     let api = SourceApi::start().await;
     let admin = Browser::login(&api, ADMIN).await;

@@ -194,7 +194,7 @@ fn render_configuration(config: StoredConfiguration, schedulers: Schedulers) -> 
     Configuration { settings }
 }
 
-pub(crate) fn on_off(enabled: bool) -> OnOff {
+fn on_off(enabled: bool) -> OnOff {
     if enabled { OnOff::On } else { OnOff::Off }
 }
 
@@ -220,14 +220,14 @@ async fn update_configuration(
     let requested: Configuration = model_xml::from_str_strict(text)
         .map_err(|_| invalid_configuration("Invalid configuration XML"))?;
 
-    write_configuration(&state, requested).await?;
+    write_configuration(&state, |config| apply_settings(config, requested)).await?;
     Ok(StatusCode::OK.into_response())
 }
 
 /// Validate and apply a configuration edit after the caller has required an administrator.
 pub(crate) async fn write_configuration(
     state: &AppState,
-    requested: Configuration,
+    apply: impl FnOnce(&mut StoredConfiguration) -> Result<Option<Schedulers>, ApiError>,
 ) -> Result<(), ApiError> {
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
     // Serialize partial updates so they cannot overwrite unrelated settings from another PUT.
@@ -238,7 +238,7 @@ pub(crate) async fn write_configuration(
         .get(&mut tx)
         .await
         .map_err(ApiError::internal)?;
-    let schedulers = apply_settings(&mut settings, requested)?;
+    let schedulers = apply(&mut settings)?;
     PgConfiguration
         .update(&mut tx, &settings)
         .await

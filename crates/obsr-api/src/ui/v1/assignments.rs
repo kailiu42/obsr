@@ -155,7 +155,12 @@ trait Section: Serialize + Sized {
 }
 
 impl Section for RoleBindings {
-    fn extract(users: Vec<PersonSpec>, groups: Vec<GroupSpec>, _: Vec<FlagSpec>) -> Self {
+    fn extract(mut users: Vec<PersonSpec>, mut groups: Vec<GroupSpec>, _: Vec<FlagSpec>) -> Self {
+        // Match canonical XML, including for PUT responses built before a DB reload.
+        users
+            .sort_unstable_by(|a, b| (a.role.as_str(), &a.login).cmp(&(b.role.as_str(), &b.login)));
+        groups
+            .sort_unstable_by(|a, b| (a.role.as_str(), &a.title).cmp(&(b.role.as_str(), &b.title)));
         Self {
             users: users
                 .into_iter()
@@ -201,7 +206,9 @@ impl Section for RoleBindings {
 }
 
 impl Section for BuildRules {
-    fn extract(_: Vec<PersonSpec>, _: Vec<GroupSpec>, flags: Vec<FlagSpec>) -> Self {
+    fn extract(_: Vec<PersonSpec>, _: Vec<GroupSpec>, mut flags: Vec<FlagSpec>) -> Self {
+        // Editable FlagKind variants follow XML order. Within a kind, rule order is semantic.
+        flags.sort_by_key(|flag| flag.kind);
         Self {
             flags: flags
                 .into_iter()

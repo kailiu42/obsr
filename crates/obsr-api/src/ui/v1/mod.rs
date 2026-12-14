@@ -10,3 +10,15 @@ pub(super) mod meta;
 pub(super) mod rebuild;
 pub(super) mod results;
 pub(super) mod sources;
+
+/// PostgreSQL text cannot represent a NUL, including one escaped on the wire.
+fn optional_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    use serde::Deserialize;
+    let value = Option::<String>::deserialize(deserializer)?;
+    if value.as_deref().is_some_and(|s| s.contains('\0')) {
+        return Err(serde::de::Error::custom("NUL is not allowed in text"));
+    }
+    Ok(value)
+}
