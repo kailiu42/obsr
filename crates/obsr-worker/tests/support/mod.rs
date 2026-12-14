@@ -316,7 +316,7 @@ pub(crate) fn assign(job: u64, lease: u64) -> AssignJob {
   <verifymd5>{revision}</verifymd5>
   <file>{RECIPE_NAME}</file>
   <config>Type: spec</config>
-  <bdep name="toolchain" version="1" release="1" arch="x86_64" project="Test" repository="standard" repoarch="x86_64" package="toolchain" binary="toolchain.rpm" hdrmd5="{BINARY_MD5}"/>
+  <bdep name="toolchain" version="1" release="1" arch="x86_64" project="Base" repository="standard" repoarch="x86_64" package="toolchain" binary="toolchain.rpm" hdrmd5="{BINARY_MD5}"/>
 </buildinfo>"#,
     );
     assignment(job, lease, 90, buildinfo)

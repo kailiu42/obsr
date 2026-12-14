@@ -160,10 +160,10 @@ impl StoreServer {
             downloads.binary(
                 &origin,
                 BinaryInput {
-                    project: "Test".into(),
+                    project: "Base".into(),
                     repository: "standard".into(),
                     arch: "x86_64".into(),
-                    package: "toolchain".into(),
+                    package: "toolchain:bootstrap".into(),
                     name: "toolchain".into(),
                     filename: "toolchain.rpm".into(),
                     hdrmd5: BINARY_MD5.into(),

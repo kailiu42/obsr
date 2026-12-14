@@ -12,6 +12,7 @@ sysrq=
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --root) root=$2; shift ;;
+        --rpmlist) rpmlist=$2; shift ;;
         --logfile) log=$2; shift ;;
         --kill) kill_build=yes ;;
         --sysrq) sysrq=$2; shift ;;
@@ -48,6 +49,11 @@ if [ -z "$recipe" ] || [ "$(cat "$recipe")" != 'Name: demo' ]; then
     exit 1
 fi
 
+read -r name archive <"$rpmlist"
+if [ "$name" != toolchain ] || [ "${archive##*/}" != toolchain.rpm ] || [ "$(cat "$archive")" != 'fixture build dependency' ]; then
+    printf '%s\n' 'remote RPM missing or corrupt in rpmlist' >>"$log"
+    exit 1
+fi
 mkdir -p "$root/.build.packages/RPMS/x86_64"
 trap 'exit 1' TERM
 trap 'rm -f "$pidfile"' EXIT

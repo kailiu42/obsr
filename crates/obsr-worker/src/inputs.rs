@@ -9,10 +9,7 @@ use std::{
 
 use md5::{Digest as _, Md5};
 use obsr_buildrecipe::recipe::RecipeType;
-use obsr_model::{
-    types::FileName,
-    xml::{BuildInfo, buildinfo::BuildDependency},
-};
+use obsr_model::{types::FileName, xml::buildinfo::BuildDependency};
 use obsr_proto::{
     capability::CapabilityToken,
     worker::v1::{BinaryInput, JobOutcome, ResolveInputsResponse, SourceInput},
@@ -276,7 +273,7 @@ fn binaries<'a>(
                 "resolved binary header MD5 differs from buildinfo",
             ));
         }
-        check_binary_pins(binary, dep, info)?;
+        check_binary_pins(binary, dep, plan)?;
         check_filename(&binary.filename)?;
         if !matches_binary_suffix(plan.dependencies, &binary.filename) {
             return Err(InputError::Manifest(
@@ -299,11 +296,26 @@ fn binaries<'a>(
 fn check_binary_pins(
     binary: &BinaryInput,
     dep: &BuildDependency,
-    info: &BuildInfo,
+    plan: &BuildPlan<'_>,
 ) -> Result<(), InputError> {
+    let info = plan.info;
     // The gateway reports the repository architecture, not the package
     // header's architecture (which may be all/noarch/any).
     let repoarch = dep.repoarch.as_ref().or(info.arch.as_ref());
+    // The scheduler preserves the RPM source name for remote targets.
+    // Only local RPM jobs pin the OBS producer returned by ResolveInputs.
+    let remote_rpm = plan.dependencies == RecipeType::Spec
+        && (dep
+            .project
+            .as_ref()
+            .zip(info.project.as_ref())
+            .is_some_and(|(a, b)| a != b)
+            || dep
+                .repository
+                .as_ref()
+                .zip(info.repository.as_ref())
+                .is_some_and(|(a, b)| a != b)
+            || repoarch != info.arch.as_ref());
     let pins = [
         (
             dep.project.as_ref().map(AsRef::as_ref),
@@ -321,7 +333,10 @@ fn check_binary_pins(
             "resolved binary repository architecture differs from buildinfo",
         ),
         (
-            dep.package.as_ref().map(AsRef::as_ref),
+            dep.package
+                .as_ref()
+                .filter(|_| !remote_rpm)
+                .map(AsRef::as_ref),
             binary.package.as_str(),
             "resolved binary producer differs from buildinfo",
         ),
@@ -367,6 +382,8 @@ fn check_filename(name: &str) -> Result<(), DataPlaneError> {
 
 #[cfg(test)]
 mod tests {
+    use obsr_model::xml::BuildInfo;
+
     use super::*;
 
     const ALPHA_MD5: &str = "2c1743a391305fbf367df8e4f069f9f9";
@@ -540,6 +557,54 @@ mod tests {
                 "resolved inputs are missing a build dependency"
             ))
         ));
+    }
+
+    #[test]
+    fn rpm_source_name_is_not_a_remote_producer_pin() {
+        let (mut info, mut resolved) = binary_fixture("demo.spec", "Type: spec", "toolchain.rpm");
+        info.project = Some("Test".parse().unwrap());
+        info.repository = Some("standard".parse().unwrap());
+        let dep = &mut info.build_dependencies[0];
+        dep.project = info.project.clone();
+        dep.repository = info.repository.clone();
+        dep.package = Some("toolchain".parse().unwrap());
+        dep.binary = Some("toolchain.rpm".parse().unwrap());
+        resolved.project = "Test".into();
+        resolved.repository = "standard".into();
+        resolved.package = "toolchain:bootstrap".into();
+        let mut manifest = ResolveInputsResponse {
+            binaries: vec![resolved],
+            ..Default::default()
+        };
+        assert!(matches!(
+            binaries(&plan(&info), &manifest),
+            Err(InputError::Manifest(
+                "resolved binary producer differs from buildinfo"
+            ))
+        ));
+        for (project, repository, arch) in [
+            ("Base", "standard", "x86_64"),
+            ("Test", "bootstrap", "x86_64"),
+            ("Test", "standard", "aarch64"),
+        ] {
+            let dep = &mut info.build_dependencies[0];
+            dep.project = Some(project.parse().unwrap());
+            dep.repository = Some(repository.parse().unwrap());
+            dep.repoarch = Some(arch.parse().unwrap());
+            let binary = &mut manifest.binaries[0];
+            binary.project = project.into();
+            binary.repository = repository.into();
+            binary.arch = arch.into();
+            binary.hdrmd5 = ALPHA_MD5.into();
+            assert!(binaries(&plan(&info), &manifest).is_ok());
+            manifest.binaries[0].hdrmd5 = OMEGA_MD5.into();
+            assert!(matches!(
+                binaries(&plan(&info), &manifest),
+                Err(InputError::Manifest(
+                    "resolved binary header MD5 differs from buildinfo"
+                ))
+            ));
+        }
     }
 
     #[test]
