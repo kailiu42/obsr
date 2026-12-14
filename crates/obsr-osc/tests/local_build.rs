@@ -258,16 +258,38 @@ async fn vm_chroot_uses_alternative_project_and_multibuild_flavor() -> Result<()
     ] {
         assert!(argv.lines().any(|arg| arg == flag), "{argv}");
     }
-    let cwd = dir.path().canonicalize()?;
-    assert!(
-        argv.lines()
-            .any(|arg| arg == format!("--root={}/root with spaces", cwd.display()))
-    );
+    let root = dir.path().canonicalize()?.join("root with spaces");
+    assert_vm_paths(&argv, &root, true);
     assert!(!argv.lines().any(|arg| arg == "--noinit"), "{argv}");
     assert_eq!(
         fs::read_to_string(dir.path().join(".osc/_last_buildroot"))?,
         "standard\nx86_64\nkvm\n"
     );
+    for backend in ["qemu", "lxc", "nspawn"] {
+        let output = command(
+            &dir,
+            &[
+                "build",
+                "--offline",
+                "--alternative-project",
+                "Alt",
+                "--vm-type",
+                backend,
+                "-M",
+                "blue",
+                "--root",
+                "root with spaces",
+                "standard",
+                "x86_64",
+                "pkg.spec",
+            ],
+        )
+        .output()
+        .await?;
+        assert_exit(&output, 0);
+        let argv = fs::read_to_string(dir.path().join("argv"))?;
+        assert_vm_paths(&argv, &root, backend == "qemu");
+    }
     fs::write(dir.path().join(".osc/_package"), "other\n")?;
     let output = command(
         &dir,
@@ -296,6 +318,32 @@ async fn vm_chroot_uses_alternative_project_and_multibuild_flavor() -> Result<()
         .verify()
         .expect("VM shell prepares inputs using the selected project and flavor");
     Ok(())
+}
+
+fn assert_vm_paths(argv: &str, root: &std::path::Path, disk_backed: bool) {
+    let mut expected = Vec::new();
+    if disk_backed {
+        for (flag, file) in [
+            ("--root", ".mount"),
+            ("--vm-disk", "img"),
+            ("--vm-swap", "swap"),
+            ("--logfile", ".build.log"),
+        ] {
+            expected.push(format!("{flag}={}", root.join(file).display()));
+        }
+    } else {
+        expected.push(format!("--root={}", root.display()));
+    }
+    let actual: Vec<_> = argv
+        .lines()
+        .filter(|arg| {
+            matches!(
+                arg.split_once('='),
+                Some(("--root" | "--vm-disk" | "--vm-swap" | "--logfile", _))
+            )
+        })
+        .collect();
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test]

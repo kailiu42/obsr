@@ -134,10 +134,44 @@ async fn quiet_explicit_source_can_be_downloaded_from_a_matching_flavor() {
 }
 
 #[tokio::test]
+async fn project_download_resolves_flavors_from_the_build_target() {
+    let server = ScriptedServer::start([
+        get(
+            "/source/P?deleted=0",
+            br#"<directory><entry name="pkg"/></directory>"#,
+        ),
+        get(
+            "/build/P/repo/x86_64",
+            br#"<directory>
+            <entry name="removed:release"/><entry name="pkg:debug"/>
+            <entry name="pkg"/><entry name="pkg:release"/>
+        </directory>"#,
+        ),
+        get(
+            "/build/P/repo/x86_64/pkg:release",
+            br#"<binarylist><binary filename="release.rpm" size="3"/></binarylist>"#,
+        ),
+        get("/build/P/repo/x86_64/pkg:release/release.rpm", b"rpm"),
+    ])
+    .await;
+    let dir = tempfile::tempdir().expect("test directory");
+    let output = invoke(&server, &dir, &["-M", "release", "P", "repo", "x86_64"]).await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(
+        fs::read(dir.path().join("binaries/release.rpm")).expect("release RPM"),
+        b"rpm"
+    );
+}
+
+#[tokio::test]
 async fn project_flavors_filter_the_package_list_before_listing_artifacts() {
     let server = ScriptedServer::start([
         get(
             "/source/P?deleted=0",
+            br#"<directory><entry name="pkg"/></directory>"#,
+        ),
+        get(
+            "/build/P/repo/x86_64",
             br#"<directory>
                 <entry name="pkg"/>
                 <entry name="pkg:release"/>
@@ -168,7 +202,7 @@ async fn project_flavors_filter_the_package_list_before_listing_artifacts() {
             "-M",
             "",
             "-M",
-            "release",
+            "rel*",
             "--sources",
             "--debuginfo",
             "P",
