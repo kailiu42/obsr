@@ -1,0 +1,33 @@
+/* Token classes emitted by @lezer/highlight's classHighlighter. */
+.tok-heading,
+.tok-keyword {
+  color: #643494;
+}
+
+.tok-typeName,
+.tok-variableName,
+.tok-variableName2 {
+  color: #165485;
+}
+
+.tok-string,
+.tok-string2 {
+  color: #006b4f;
+}
+
+.tok-propertyName,
+.tok-macroName,
+.tok-atom,
+.tok-bool,
+.tok-number {
+  color: #8a4100;
+}
+
+.tok-comment,
+.tok-meta {
+  color: #56616c;
+}
+
+.tok-invalid {
+  color: #a1262a;
+}

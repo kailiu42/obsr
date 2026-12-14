@@ -16,6 +16,18 @@ as the redirect and post-logout URLs with the identity provider. Keep client
 secrets and session keys on the API server. Without a web client the session
 endpoint reports login as unavailable.
 
+## Browsing projects and builds
+
+**Show all projects** remembers your choice in this browser. Open
+`/project?all=true` or `/project?all=false` to override it for a visit.
+Opening a shared link does not change the saved preference.
+
+**Refresh** requests a new snapshot in Build Results or Project Monitor.
+Live updates resume automatically. In a build log, jump to the previous or
+next error to pause following the tail. Navigation covers the latest 500
+errors still in the buffer, even with highlighting off. Turn **Follow**
+back on to return to live output.
+
 ## Contracts and checks
 
 `pnpm gen:api` regenerates `src/api/schema.gen.ts` from

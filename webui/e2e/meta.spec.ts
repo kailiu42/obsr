@@ -1,3 +1,4 @@
+import { expectHighlight } from "./support/editor";
 import { checkA11y, expect, test } from "./support/mockApi";
 
 const project = "/ui-api/v1/projects/Factory";
@@ -11,11 +12,15 @@ test("saving project metadata refreshes metadata, overview with repositories and
   await page.getByRole("link", { name: "Meta", exact: true }).click();
   const editor = page.getByRole("textbox", { name: "Project metadata" });
   await expect(editor).toHaveAttribute("aria-readonly", "true");
+  await expectHighlight(editor, "project", "name", '"Factory"');
   await page.getByRole("button", { name: "Edit" }).click();
+  await expect(editor).toBeEditable();
+  await expectHighlight(editor, "project", "name", '"Factory"');
   const content = '<project name="Factory"><title>Updated</title></project>';
   await editor.press("ControlOrMeta+a");
   await page.keyboard.insertText(content);
   await expect(editor).toHaveText(content);
+  await expectHighlight(editor, "title");
   await checkA11y(page);
 
   const reads: string[] = [];
@@ -61,21 +66,41 @@ test("server validation details are visible alongside the editable draft", async
   await expect(editor).toHaveText("<project>");
 });
 
-for (const [path, name, content] of [
-  ["/projects/Factory/prjconf", "Project configuration", "Macros:"],
+const prjconf = [
+  "# Build settings",
+  "Prefer: hello",
+  "Macros:",
+  "%_target %{_arch}",
+  ":Macros",
+].join("\n");
+
+for (const [path, name, content, tokens] of [
+  [
+    "/projects/Factory/prjconf",
+    "Project configuration",
+    prjconf,
+    ["# Build settings", "Prefer:", "Macros:", "%{_arch}", ":Macros"],
+  ],
   [
     "/projects/Factory/packages/hello/meta",
     "Package metadata",
     '<package name="hello"/>',
+    ["package", '"hello"'],
   ],
 ] as const) {
-  test(`${name} opens read-only and allows editing`, async ({ page }) => {
+  test(`${name} stays highlighted when editing`, async ({ page }) => {
+    if (content === prjconf)
+      await page.route(`${project}/prjconf`, (route) =>
+        route.fulfill({ json: { content }, headers: { ETag: '"v1"' } }),
+      );
     await page.goto(path);
     const editor = page.getByRole("textbox", { name });
-    await expect(editor).toHaveText(content);
+    await expect(editor).toHaveText(content, { useInnerText: true });
     await expect(editor).toHaveAttribute("aria-readonly", "true");
+    await expectHighlight(editor, ...tokens);
     await page.getByRole("button", { name: "Edit" }).click();
     await expect(editor).toBeEditable();
+    await expectHighlight(editor, ...tokens);
     await editor.hover();
     await checkA11y(page);
     await page.getByRole("button", { name: "Cancel" }).hover();

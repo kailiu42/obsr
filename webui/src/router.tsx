@@ -32,6 +32,10 @@ import {
   RouteErrorPage,
 } from "./pages/ErrorPages";
 import { ProjectListPage } from "./pages/project/ProjectListPage";
+import {
+  parseProjectListAll,
+  readProjectListPreference,
+} from "./pages/project/projectListPreference";
 import { ProjectOverviewPage } from "./pages/project/ProjectOverviewPage";
 import { ProjectRepositoriesPage } from "./pages/project/ProjectRepositoriesPage";
 import { ProjectMonitorPage } from "./pages/project/ProjectMonitorPage";
@@ -122,8 +126,12 @@ const routes = [
     getParentRoute,
     path: "/project",
     component: ProjectListPage,
-    loader: async () => {
-      await queryClient.ensureInfiniteQueryData(projectsOptions());
+    validateSearch: (search): { all?: unknown } => ({ all: search.all }),
+    loaderDeps: ({ search }) => ({ all: parseProjectListAll(search.all) }),
+    loader: async ({ deps: { all } }) => {
+      await queryClient.ensureInfiniteQueryData(
+        projectsOptions("", all ?? readProjectListPreference()),
+      );
     },
   }),
   createRoute({

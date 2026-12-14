@@ -10,6 +10,7 @@ import {
 import { packageOptions } from "../api/queries/packages";
 import { projectOptions } from "../api/queries/projects";
 import { CodeEditor, type EditorHandle } from "./CodeEditor";
+import { projectConfig, xmlSource } from "./languages";
 
 type Props = {
   project: string;
@@ -127,7 +128,7 @@ function SourceDocumentPage({ project, pkg, kind, canEdit }: Props) {
         key={base ? "draft" : "viewer"}
         ref={editor}
         label={label}
-        language={kind === "meta" ? "xml" : "text"}
+        language={kind === "meta" ? xmlSource : projectConfig}
         initialContent={(base ?? source.data).content}
         editable={canEdit && base !== null && !busy}
         validationError={validationError}

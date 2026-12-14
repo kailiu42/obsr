@@ -7,6 +7,7 @@ import {
 import { useId, useMemo } from "react";
 import type { Schema } from "../../api/client";
 import { BuildLogBadge, BuildStatusBadge } from "../../build/BuildStatusBadge";
+import { ResultsHeading } from "../../build/ResultsHeading";
 import { buildCodes, buildStatuses } from "../../build/status";
 import { useResultsStream } from "../../build/useResultsStream";
 import { VirtualTable } from "../../components/VirtualTable";
@@ -52,7 +53,8 @@ export function ProjectMonitorPage() {
   const { project } = useParams({ from });
   const { status, repository, arch, package: pkg } = useSearch({ from });
   const navigate = useNavigate({ from });
-  const results = useResultsStream(project, undefined, "matrix");
+  const stream = useResultsStream(project, undefined, "matrix");
+  const { data: results } = stream;
   if (!("rows" in results)) throw new Error("Expected a build result matrix");
   const { targets, rows } = results;
   const id = useId();
@@ -126,7 +128,7 @@ export function ProjectMonitorPage() {
 
   return (
     <section>
-      <h2>Project Monitor</h2>
+      <ResultsHeading title="Project Monitor" results={stream} />
       <details className="build-status-key">
         <summary>Build status key</summary>
         <dl>

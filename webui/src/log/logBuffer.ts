@@ -1,11 +1,16 @@
 import type { Schema } from "../api/client";
+import { isLogError } from "./logHighlight";
 
 const maxLines = 100_000;
 const maxBytes = 16 * 1024 * 1024;
 const pageSize = 256;
+export const maxLogErrors = 500;
 
 export type LogBuffer = {
   attempt: Schema["BuildLog"]["attempt"];
+  // A restart can keep the same attempt number; an archive continuation
+  // can change it without starting a new log.
+  generation: object;
   offset: number;
   truncated: boolean;
   firstLine: number;
@@ -14,17 +19,24 @@ export type LogBuffer = {
   // Share full pages across appends rather than copying 100k lines per event.
   // Keep line endings until display, including a possible trailing half of CRLF.
   pages: readonly (readonly string[])[];
+  // Keep the tentative tail separate so it cannot permanently displace an
+  // older complete error if appending to the tail changes its classification.
+  errorLines: readonly number[];
+  tailError: number | null;
 };
 
 export function restartLog(attempt: LogBuffer["attempt"]): LogBuffer {
   return {
     attempt,
+    generation: {},
     offset: 0,
     truncated: false,
     firstLine: 0,
     count: 0,
     bytes: 0,
     pages: [],
+    errorLines: [],
+    tailError: null,
   };
 }
 
@@ -89,6 +101,9 @@ function appendBytes(
     text = tail.pop() + text;
     count--;
   }
+  let errors: number[] | undefined;
+  let errorCount = buffer.errorLines.length;
+  let tailError: number | null = null;
   for (let start = 0; start < text.length;) {
     const newline = text.indexOf("\n", start);
     const stop = newline === -1 ? text.length : newline + 1;
@@ -96,7 +111,15 @@ function appendBytes(
       pages.push(tail);
       tail = [];
     }
-    tail.push(text.slice(start, stop));
+    const line = text.slice(start, stop);
+    tail.push(line);
+    if (isLogError(line)) {
+      const absolute = buffer.firstLine + count;
+      if (newline === -1) tailError = absolute;
+      else
+        (errors ??= buffer.errorLines.slice())[errorCount++ % maxLogErrors] =
+          absolute;
+    }
     count++;
     start = stop;
   }
@@ -115,14 +138,24 @@ function appendBytes(
     pages.splice(0, page);
     if (remaining) pages[0] = pages[0]!.slice(remaining);
   }
+  const firstLine = buffer.firstLine + drop;
+  const pivot = errorCount > maxLogErrors ? errorCount % maxLogErrors : 0;
+  let errorLines = errors ?? buffer.errorLines;
+  if (pivot)
+    errorLines = errorLines.slice(pivot).concat(errorLines.slice(0, pivot));
+  if (errorLines.length && errorLines[0]! < firstLine)
+    errorLines = errorLines.filter((line) => line >= firstLine);
   return {
     attempt: buffer.attempt,
+    generation: buffer.generation,
     offset: end,
     truncated: buffer.truncated || drop > 0,
-    firstLine: buffer.firstLine + drop,
+    firstLine,
     count: count - drop,
     bytes,
     pages,
+    errorLines,
+    tailError: tailError !== null && tailError >= firstLine ? tailError : null,
   };
 }
 

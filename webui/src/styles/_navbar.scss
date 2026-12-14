@@ -67,12 +67,12 @@
   }
 
   .dropdown-menu {
+    min-inline-size: min(16rem, 100vw - 2rem);
     max-inline-size: calc(100vw - 2rem);
     border-color: var(--navbar-themed-border);
     box-shadow: var(--bs-box-shadow);
   }
 
-  .dropdown-item,
   .dropdown-header {
     white-space: normal;
     overflow-wrap: anywhere;
@@ -80,6 +80,7 @@
 
   .dropdown-item {
     display: flex;
+    white-space: nowrap;
     min-block-size: var(--target-size);
     align-items: center;
     gap: 0.5rem;

@@ -24,17 +24,31 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function asMatrix(results: ReturnType<typeof useResultsStream> | undefined) {
+function asMatrix(
+  results: ReturnType<typeof useResultsStream>["data"] | undefined,
+) {
   if (!results || !("rows" in results)) throw new Error("Expected a matrix");
   return results;
 }
 
-async function start(view: "matrix" | "summary" = "matrix") {
+function gate() {
+  let open!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { open, ready };
+}
+
+function params(url: string) {
+  return new URL(url, location.origin).searchParams;
+}
+
+async function start(view: "matrix" | "summary" = "matrix", pkg?: string) {
   const stream = vi.spyOn(sse, "subscribe").mockImplementation(() => vi.fn());
-  const options = resultsOptions("Factory", undefined, view);
+  const options = resultsOptions("Factory", pkg, view);
   const initial = await queryClient.fetchQuery(options);
-  const { result } = renderHook(
-    () => useResultsStream("Factory", undefined, view),
+  const { result, unmount } = renderHook(
+    () => useResultsStream("Factory", pkg, view),
     {
       wrapper: ({ children }) => (
         <QueryClientProvider client={queryClient}>
@@ -44,10 +58,15 @@ async function start(view: "matrix" | "summary" = "matrix") {
     },
   );
   const [url, callbacks] = stream.mock.calls[0]!;
-  expect(new URL(url, location.origin).searchParams.get("since")).toBe(
-    initial.cursor,
-  );
-  return { stream, callbacks, result, initial, queryKey: options.queryKey };
+  expect(params(url).get("since")).toBe(initial.cursor);
+  return {
+    stream,
+    callbacks,
+    result,
+    initial,
+    unmount,
+    queryKey: options.queryKey,
+  };
 }
 
 it("patches a non-first cell and its details without replacing other rows or targets", async () => {
@@ -61,11 +80,11 @@ it("patches a non-first cell and its details without replacing other rows or tar
     });
   });
   await waitFor(() =>
-    expect(asMatrix(result.current).rows[0]?.details).toEqual({
+    expect(asMatrix(result.current.data).rows[0]?.details).toEqual({
       3: "Build failed",
     }),
   );
-  const after = asMatrix(result.current);
+  const after = asMatrix(result.current.data);
   expect(after.rows[0]?.codes).toEqual([
     "building",
     "succeeded",
@@ -86,9 +105,9 @@ it("patches a non-first cell and its details without replacing other rows or tar
     });
   });
   await waitFor(() =>
-    expect(asMatrix(result.current).rows[0]?.codes[3]).toBeNull(),
+    expect(asMatrix(result.current.data).rows[0]?.codes[3]).toBeNull(),
   );
-  expect(asMatrix(result.current).rows[0]?.details[3]).toBeUndefined();
+  expect(asMatrix(result.current.data).rows[0]?.details[3]).toBeUndefined();
 });
 
 it("patches target details and dirty state even when its status is unchanged", async () => {
@@ -103,9 +122,9 @@ it("patches target details and dirty state even when its status is unchanged", a
   act(() => {
     callbacks.onEvent({ event: "target", data: JSON.stringify(change) });
   });
-  await waitFor(() => expect(result.current.targets[3]).toEqual(change));
-  expect(result.current.targets[0]).toBe(initial.targets[0]);
-  expect(asMatrix(result.current).rows).toBe(asMatrix(initial).rows);
+  await waitFor(() => expect(result.current.data.targets[3]).toEqual(change));
+  expect(result.current.data.targets[0]).toBe(initial.targets[0]);
+  expect(asMatrix(result.current.data).rows).toBe(asMatrix(initial).rows);
 
   act(() => {
     callbacks.onEvent({
@@ -119,7 +138,7 @@ it("patches target details and dirty state even when its status is unchanged", a
     });
   });
   await waitFor(() =>
-    expect(result.current.targets[3]).toMatchObject({
+    expect(result.current.data.targets[3]).toMatchObject({
       state: "published",
       dirty: false,
       details: null,
@@ -147,9 +166,8 @@ it.each(["unknown package", "reset", "fallback"])(
           data: JSON.stringify({ ...change, package: "new" }),
         });
     });
-    await waitFor(() => expect(result.current.cursor).toBe("watermark+2"));
-    const url = new URL(stream.mock.calls[1]![0], location.origin);
-    expect(url.searchParams.get("since")).toBe("watermark+2");
+    await waitFor(() => expect(result.current.data.cursor).toBe("watermark+2"));
+    expect(params(stream.mock.calls[1]![0]).get("since")).toBe("watermark+2");
     expect(stream.mock.results[0]?.value).toHaveBeenCalledOnce();
   },
 );
@@ -187,7 +205,7 @@ it("refreshes summary counts only after two quiet seconds across target and resu
   );
   const { callbacks, result } = await start("summary");
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+  const refresh = vi.spyOn(queryClient, "fetchQuery");
   await act(async () => {
     callbacks.onEvent({ event: "result", data: JSON.stringify(change) });
     await vi.advanceTimersByTimeAsync(1_000);
@@ -201,14 +219,137 @@ it("refreshes summary counts only after two quiet seconds across target and resu
       } satisfies Schema["TargetEvent"]),
     });
     await vi.advanceTimersByTimeAsync(1_999);
-    expect(invalidate).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
-    expect(invalidate).toHaveBeenCalledOnce();
-    await invalidate.mock.results[0]?.value;
+    expect(refresh).toHaveBeenCalledOnce();
+    await refresh.mock.results[0]?.value;
     await vi.advanceTimersByTimeAsync(1);
   });
   vi.useRealTimers();
   await waitFor(() =>
-    expect(result.current.targets[0]).toMatchObject({ counts: { failed: 2 } }),
+    expect(result.current.data.targets[0]).toMatchObject({
+      counts: { failed: 2 },
+    }),
   );
+});
+
+it.each(["manual", "reset"])(
+  "coalesces manual refresh, the summary timer and stream callbacks when %s starts the fetch",
+  async (first) => {
+    let reads = 0;
+    const release = gate();
+    server.use(
+      http.get(path, async () => {
+        const read = ++reads;
+        if (read === 2) await release.ready;
+        return HttpResponse.json({ ...summary, cursor: `summary-${read}` });
+      }),
+    );
+    const { callbacks, stream, result, initial } = await start("summary");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await act(async () => {
+      callbacks.onEvent({ event: "result", data: JSON.stringify(change) });
+      if (first === "reset") callbacks.onEvent({ event: "reset", data: "" });
+      result.current.refresh();
+      result.current.refresh();
+      callbacks.onFallback();
+      callbacks.onEvent({ event: "reset", data: "" });
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(result.current.isRefreshing).toBe(true);
+    expect(result.current.data).toBe(initial);
+    expect(stream.mock.results[0]?.value).toHaveBeenCalledOnce();
+    expect(stream).toHaveBeenCalledOnce();
+    vi.useRealTimers();
+
+    await waitFor(() => expect(reads).toBe(2));
+    release.open();
+    await waitFor(() => expect(result.current.isRefreshing).toBe(false));
+    expect(result.current.data.cursor).toBe("summary-2");
+    expect(params(stream.mock.calls[1]![0]).get("since")).toBe("summary-2");
+    expect(reads).toBe(2);
+  },
+);
+
+it("keeps a failed package refresh retryable while resuming live updates at the last applied cursor", async () => {
+  const reads: [string | null, string | null][] = [];
+  server.use(
+    http.get(path, ({ request }) => {
+      const search = params(request.url);
+      reads.push([search.get("view"), search.get("package")]);
+      if (reads.length === 2) return new HttpResponse(null, { status: 503 });
+      return HttpResponse.json({
+        ...snapshot,
+        cursor: reads.length === 3 ? "retried" : snapshot.cursor,
+      });
+    }),
+  );
+  const { stream, callbacks, result } = await start("matrix", "hello");
+  act(() => {
+    callbacks.onEvent({
+      event: "result",
+      id: "applied+batch",
+      data: JSON.stringify(change),
+    });
+  });
+  await waitFor(() =>
+    expect(asMatrix(result.current.data).rows[0]?.codes[3]).toBe("failed"),
+  );
+  act(() => {
+    result.current.refresh();
+  });
+  await waitFor(() => expect(result.current.refreshFailed).toBe(true));
+  expect(result.current.isRefreshing).toBe(false);
+  expect(asMatrix(result.current.data).rows[0]?.codes[3]).toBe("failed");
+  const [resumedUrl, resumed] = stream.mock.calls[1]!;
+  expect(params(resumedUrl).get("since")).toBe("applied+batch");
+  expect(params(resumedUrl).get("package")).toBe("hello");
+  act(() => {
+    callbacks.onFallback();
+    resumed.onEvent({
+      event: "result",
+      data: JSON.stringify({ ...change, code: "succeeded" }),
+    });
+  });
+  await waitFor(() =>
+    expect(asMatrix(result.current.data).rows[0]?.codes[3]).toBe("succeeded"),
+  );
+  expect(result.current.refreshFailed).toBe(true);
+  expect(reads).toHaveLength(2);
+
+  act(() => {
+    result.current.refresh();
+  });
+  await waitFor(() => expect(result.current.data.cursor).toBe("retried"));
+  expect(result.current.refreshFailed).toBe(false);
+  expect(params(stream.mock.calls[2]![0]).get("since")).toBe("retried");
+  expect(reads).toEqual(Array.from({ length: 3 }, () => ["matrix", "hello"]));
+});
+
+it("does not reconnect or start another refresh after unmounting during a fetch", async () => {
+  server.use(http.get(path, () => HttpResponse.json(snapshot)));
+  const { callbacks, stream, result, unmount, initial } = await start();
+  const request = gate();
+  const release = gate();
+  server.use(
+    http.get(path, async () => {
+      request.open();
+      await release.ready;
+      return new HttpResponse(null, { status: 503 });
+    }),
+  );
+  const fetch = vi.spyOn(queryClient, "fetchQuery");
+  act(() => {
+    result.current.refresh();
+  });
+  await request.ready;
+  unmount();
+  release.open();
+  // Cancelling the last observer's fetch restores the cached snapshot.
+  await expect(fetch.mock.results[0]?.value).resolves.toBe(initial);
+  callbacks.onFallback();
+  result.current.refresh();
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(stream).toHaveBeenCalledOnce();
+  expect(stream.mock.results[0]?.value).toHaveBeenCalledOnce();
 });

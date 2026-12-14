@@ -1,13 +1,40 @@
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { xml } from "@codemirror/lang-xml";
 import {
-  defaultHighlightStyle,
+  type Language,
+  type LanguageSupport,
   syntaxHighlighting,
 } from "@codemirror/language";
 import { searchKeymap } from "@codemirror/search";
 import { Compartment, EditorState } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
+import { classHighlighter } from "@lezer/highlight";
 import { type Ref, useImperativeHandle, useLayoutEffect, useRef } from "react";
+import palette from "./editor-highlight.css?inline";
+
+const tokenStyles = new CSSStyleSheet();
+tokenStyles.replaceSync(palette);
+
+// Chromium can copy a selected token's color into a new inline style when
+// replacing rich text. Apply plain replacements through CodeMirror instead.
+const replaceSelectedText = EditorView.domEventHandlers({
+  beforeinput(event, view) {
+    if (
+      event.inputType !== "insertText" ||
+      !event.cancelable ||
+      event.isComposing ||
+      !event.data ||
+      view.state.readOnly ||
+      view.state.selection.main.empty
+    )
+      return false;
+    view.dispatch({
+      ...view.state.replaceSelection(event.data),
+      userEvent: "input.type",
+      scrollIntoView: true,
+    });
+    return true;
+  },
+});
 
 const theme = EditorView.theme({
   "&": {
@@ -24,6 +51,7 @@ const theme = EditorView.theme({
   ".cm-line": { paddingInline: "0.75rem" },
 });
 const mode = new Compartment();
+const highlighting = syntaxHighlighting(classHighlighter);
 const bindings = keymap.of([
   ...defaultKeymap,
   ...historyKeymap,
@@ -36,7 +64,7 @@ type Props = {
   ref: Ref<EditorHandle>;
   label: string;
   initialContent: string;
-  language: "xml" | "text";
+  language?: Language | LanguageSupport;
   editable: boolean;
   validationError?: string;
 };
@@ -59,10 +87,12 @@ export function CodeEditor({
 
   useLayoutEffect(() => {
     const node = host.current!;
-    // A shadow root lets CodeMirror adopt stylesheets under the site's strict CSP.
-    const root =
-      node.shadowRoot ??
-      node.attachShadow({ mode: "open", delegatesFocus: true });
+    let root = node.shadowRoot;
+    if (!root) {
+      // Share a static sheet across shadow trees, like CodeMirror's own theme.
+      root = node.attachShadow({ mode: "open", delegatesFocus: true });
+      root.adoptedStyleSheets = [tokenStyles];
+    }
     const editor = new EditorView({
       root,
       parent: root,
@@ -72,9 +102,7 @@ export function CodeEditor({
         lineNumbers(),
         history(),
         bindings,
-        language === "xml"
-          ? [xml(), syntaxHighlighting(defaultHighlightStyle)]
-          : [],
+        ...(language ? [language, highlighting, replaceSelectedText] : []),
         mode.of([]),
       ],
     });
