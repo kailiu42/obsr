@@ -1,6 +1,7 @@
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::process::Stdio;
+use std::path::Path;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -17,6 +18,24 @@ fn redact(text: &str, values: &[&str]) -> String {
         }
     }
     result
+}
+
+pub(super) async fn capture(cmd: &mut Command, private: &Path) -> Result<Output> {
+    if cmd.as_std().get_current_dir().is_none() {
+        cmd.current_dir(private);
+    }
+    for name in ["OSC_OIDC_CLIENT_SECRET", "OSC_ACCESS_TOKEN"] {
+        if !cmd.as_std().get_envs().any(|(key, _)| key == name) {
+            cmd.env_remove(name);
+        }
+    }
+    cmd.env("HOME", private)
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    timeout(Duration::from_secs(600), cmd.output())
+        .await
+        .context("command timed out")?
+        .with_context(|| format!("starting {}", cmd.as_std().get_program().to_string_lossy()))
 }
 
 impl Run {
@@ -52,23 +71,7 @@ impl Run {
     }
 
     pub(super) async fn exec(&self, cmd: &mut Command) -> Result<String> {
-        if cmd.as_std().get_current_dir().is_none() {
-            cmd.current_dir(&self.private);
-        }
-        for name in ["OSC_OIDC_CLIENT_SECRET", "OSC_ACCESS_TOKEN"] {
-            if !cmd.as_std().get_envs().any(|(key, _)| key == name) {
-                cmd.env_remove(name);
-            }
-        }
-        cmd.env("HOME", &self.private)
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        let output = timeout(Duration::from_secs(600), cmd.output())
-            .await
-            .context("command timed out")?
-            .with_context(|| {
-                format!("starting {}", cmd.as_std().get_program().to_string_lossy())
-            })?;
+        let output = capture(cmd, &self.private).await?;
         let stdout = self.scrub(&String::from_utf8_lossy(&output.stdout));
         let stderr = self.scrub(&String::from_utf8_lossy(&output.stderr));
         let mut log = OpenOptions::new()

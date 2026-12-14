@@ -87,8 +87,8 @@ enum Action {
 
 async fn run(cli: Cli) -> Result<ExitCode> {
     let command = match cli.command {
-        Action::E2e(e2e::Command::Run(args)) => {
-            return e2e::run(args, cli.root, cli.report_dir).await;
+        Action::E2e(command) => {
+            return e2e::execute(command, cli.root, cli.report_dir).await;
         }
         Action::Normalize { file } => {
             let body = std::fs::read(&file).with_context(|| file.display().to_string())?;

@@ -1,12 +1,54 @@
 use std::fs;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use reqwest::{Method, RequestBuilder, StatusCode};
+use reqwest::{Certificate, Client, Method, RequestBuilder, StatusCode, Url, redirect, retry};
 use tokio::process::Command;
 
 use super::Run;
 use crate::http;
+
+pub(super) fn client(ca: Option<&Path>) -> Result<Client> {
+    let mut client = Client::builder()
+        .no_proxy()
+        .retry(retry::never())
+        .redirect(redirect::Policy::none())
+        .timeout(Duration::from_secs(300));
+    if let Some(path) = ca {
+        client = client.tls_certs_merge(Certificate::from_pem_bundle(&fs::read(path)?)?);
+    }
+    Ok(client.build()?)
+}
+
+pub(super) async fn get(request: RequestBuilder, path: &str) -> Result<String> {
+    let response = request.send().await?;
+    ensure!(
+        response.status().is_success(),
+        "GET {path}: {}",
+        response.status()
+    );
+    Ok(response.text().await?)
+}
+
+pub(super) async fn set_download_url(request: RequestBuilder, download_url: &Url) -> Result<()> {
+    // The chart exposes the gateway but the instance setting lives in OBS.
+    // PUT only this setting; replay must still discover it through GET.
+    let root = download_url
+        .as_str()
+        .trim_end_matches('/')
+        .replace('&', "&amp;");
+    let status = request
+        .header("Content-Type", "application/xml")
+        .body(format!(
+            "<configuration><download_url>{root}</download_url></configuration>"
+        ))
+        .send()
+        .await?
+        .status();
+    ensure!(status.is_success(), "setting download_url: {status}");
+    Ok(())
+}
 
 impl Run {
     pub(super) async fn refresh(&mut self) -> Result<()> {
@@ -40,33 +82,15 @@ impl Run {
     }
 
     pub(super) async fn get(&self, path: &str) -> Result<String> {
-        let response = self.request(Method::GET, path).send().await?;
-        ensure!(
-            response.status().is_success(),
-            "GET {path}: {}",
-            response.status()
-        );
-        Ok(response.text().await?)
+        get(self.request(Method::GET, path), path).await
     }
 
     pub(super) async fn reset_projects(&self) -> Result<()> {
-        // The chart exposes the gateway but the instance setting lives in OBS.
-        // PUT only this setting; replay must still discover it through GET.
-        let root = self
-            .download_url
-            .as_str()
-            .trim_end_matches('/')
-            .replace('&', "&amp;");
-        let status = self
-            .admin_request(Method::PUT, "/configuration")
-            .header("Content-Type", "application/xml")
-            .body(format!(
-                "<configuration><download_url>{root}</download_url></configuration>"
-            ))
-            .send()
-            .await?
-            .status();
-        ensure!(status.is_success(), "setting download_url: {status}");
+        set_download_url(
+            self.admin_request(Method::PUT, "/configuration"),
+            &self.download_url,
+        )
+        .await?;
         for project in ["obsr-e2e:hello", "obsr-e2e:base"] {
             let status = self
                 .admin_request(Method::DELETE, &format!("/source/{project}?force=1"))

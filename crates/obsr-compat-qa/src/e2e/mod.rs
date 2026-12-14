@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use reqwest::{Certificate, Client, Url, redirect, retry};
+use reqwest::{Client, Url};
 
 use crate::http;
 
@@ -23,6 +23,41 @@ use crate::http;
 pub(crate) enum Command {
     /// Delete and recreate obsr-e2e:hello and obsr-e2e:base, then test both clients.
     Run(Args),
+    /// Download and verify the locked build dependencies and pack them into a newc archive.
+    BaseArchive(BaseArchiveArgs),
+    /// Seed the build base of a disposable instance and wait for the packages to be indexed.
+    SeedBase(SeedBaseArgs),
+}
+
+#[derive(clap::Args)]
+pub(crate) struct BaseArchiveArgs {
+    /// Directory for cached RPMs.
+    #[arg(long)]
+    cache: PathBuf,
+    /// Destination for the newc archive.
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(clap::Args)]
+pub(crate) struct SeedBaseArgs {
+    #[arg(long)]
+    api: String,
+    /// Public repository root to set on the disposable instance.
+    #[arg(long)]
+    download_url: String,
+    /// CA certificate bundle for the API.
+    #[arg(long)]
+    ca: Option<PathBuf>,
+    #[arg(long)]
+    archive: PathBuf,
+    #[arg(long)]
+    project: String,
+    /// Read the admin bearer token from standard input, never from the command line.
+    #[arg(long = "admin-token-stdin", required = true)]
+    _admin_token_stdin: bool,
+    #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u64).range(1..))]
+    poll_ms: u64,
 }
 
 #[derive(clap::Args)]
@@ -86,7 +121,20 @@ fn program(path: PathBuf) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(crate) async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> {
+pub(crate) async fn execute(
+    command: Command,
+    root: PathBuf,
+    artifacts: PathBuf,
+) -> Result<ExitCode> {
+    match command {
+        Command::Run(args) => return run(args, root, artifacts).await,
+        Command::BaseArchive(args) => base::base_archive(args, &root).await?,
+        Command::SeedBase(args) => base::seed_base(args, &root).await?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> {
     let root = root.canonicalize()?;
     let pending = pending::load(
         &args
@@ -97,14 +145,7 @@ pub(crate) async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result
     let download_url = http::credential_url(&args.download_url)?;
     let token_url = http::credential_url(&args.token_url)?;
     let ca = args.ca.map(fs::canonicalize).transpose()?;
-    let mut client = Client::builder()
-        .no_proxy()
-        .retry(retry::never())
-        .redirect(redirect::Policy::none())
-        .timeout(Duration::from_secs(300));
-    if let Some(path) = &ca {
-        client = client.tls_certs_merge(Certificate::from_pem_bundle(&fs::read(path)?)?);
-    }
+    let client = obs::client(ca.as_deref())?;
     let secret = fs::read_to_string(args.secret_file).context("reading obsr-ci secret")?;
     let secret = secret.trim_end();
     ensure!(!secret.is_empty(), "empty obsr-ci secret");
@@ -128,7 +169,7 @@ pub(crate) async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result
         engine: args.engine,
         osc: program(args.osc)?,
         python_osc: program(args.python_osc)?,
-        client: client.build()?,
+        client,
         token: String::new(),
         admin_token: String::new(),
         refresh_at: Instant::now(),

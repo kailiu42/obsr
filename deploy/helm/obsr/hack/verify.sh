@@ -211,6 +211,8 @@ done
 gateway_schemas="$tmp_dir/schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
 kubernetes_schemas='https://raw.githubusercontent.com/yannh/kubernetes-json-schema/8f3a9bddccbbf525cf0ec3580f752659011e1fa8/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json'
 gateway_values=(--values "$fixtures/gateway-values.yaml")
+dev_values=(--values "$chart_dir/../../kind/values-dev.yaml")
+dev_storage_values=("${dev_values[@]}" --values "$chart_dir/../../kind/values-storage.yaml")
 image_digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 
 render_case() {
@@ -295,9 +297,10 @@ for version in 1.34.0 1.37.0; do
     --values "$fixtures/ingress-traefik-values.yaml" --set rbac.create=false --set publisher.enabled=true
   render_case "$version" "$render_dir" scheduler "${scheduler_values[@]}"
   render_case "$version" "$render_dir" signer "${signer_values[@]}"
-  render_case "$version" "$render_dir" dev --values "$chart_dir/../../kind/values-dev.yaml"
-  render_case "$version" "$render_dir" dev-storage --values "$chart_dir/../../kind/values-dev.yaml" \
-    --values "$chart_dir/../../kind/values-storage.yaml"
+  render_case "$version" "$render_dir" dev "${dev_values[@]}"
+  render_case "$version" "$render_dir" dev-storage "${dev_storage_values[@]}"
+  render_case "$version" "$render_dir" dev-build "${dev_storage_values[@]}" \
+    --values "$chart_dir/../../kind/values-build.yaml"
   render_case "$version" "$render_dir" dev-worker --values "$chart_dir/../../kind/values-worker.yaml"
   validate_signer_policy_selector "$render_dir/dev.yaml" "$signer_policy"
   cp "$signer_policy" "$render_dir/"
@@ -305,7 +308,7 @@ for version in 1.34.0 1.37.0; do
   if [[ -n ${OBSR_ADMIN_BIN:-} ]]; then
     printf '\n==> Validate migration and API configuration (Kubernetes %s)\n' "$version"
     validate_config "$render_dir/gateway.yaml" admin check-migrate-config
-    for profile in gateway single scheduler dev; do
+    for profile in gateway single scheduler dev dev-build; do
       validate_config "$render_dir/$profile.yaml" api check-api-config
     done
     printf '\n==> Validate dispatcher configuration (Kubernetes %s)\n' "$version"
@@ -316,7 +319,9 @@ for version in 1.34.0 1.37.0; do
     validate_config "$render_dir/storage-gateway.yaml" srcstore check-srcstore-primary-config
     validate_config "$render_dir/storage-gateway.yaml" srcstore check-srcstore-archive-config
     validate_config "$render_dir/storage-gateway.yaml" repostore check-repostore-main-config
-    validate_config "$render_dir/storage-gateway.yaml" publisher check-publisher-main-config
+    for profile in storage-gateway dev-build; do
+      validate_config "$render_dir/$profile.yaml" publisher check-publisher-main-config
+    done
     validate_config "$render_dir/scheduler.yaml" scheduler check-scheduler-aarch64-config
     printf '\n==> Validate signer configuration (Kubernetes %s)\n' "$version"
     validate_config "$render_dir/signer.yaml" signer check-signer-config

@@ -1,30 +1,40 @@
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::Arc;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, post};
+use roxmltree::Document;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
 
 const SECRET: &str = "mock-client-secret";
 const TOKEN: &str = "mock-access-token";
 const ADMIN_TOKEN: &str = "mock-admin-token";
 const RPM: &str = "mock-1.0-1.x86_64.rpm";
+const SECOND_RPM: &str = "another-1.0-1.noarch.rpm";
+const SEED_PROJECT: &str = "quickstart-test:repo";
+const SEED_DOWNLOAD_URL: &str = "https://download.example.test/packages";
+const CLI_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
 enum Mode {
     Success,
     FailUpload,
     Unresolvable,
+    SeedArchive,
+    SeedFallback,
 }
 
 #[derive(Clone)]
@@ -35,18 +45,29 @@ struct Server {
     smoke_requests: Arc<AtomicUsize>,
     downloads: Arc<AtomicUsize>,
     corrupt_download: Arc<AtomicBool>,
+    seed_requests: Arc<Mutex<Vec<(Method, String)>>>,
 }
 
 async fn respond(State(server): State<Server>, request: Request) -> Response {
     let path = request.uri().path();
-    if path == format!("/x86_64/{RPM}") {
+    let rpm = if path.strip_prefix("/x86_64/") == Some(RPM) {
+        Some("abc")
+    } else if path.strip_prefix("/noarch/") == Some(SECOND_RPM) {
+        Some("hello")
+    } else {
+        None
+    };
+    if let Some(contents) = rpm {
         server.downloads.fetch_add(1, Ordering::SeqCst);
         return if server.corrupt_download.load(Ordering::SeqCst) {
             "corrupt"
         } else {
-            "abc"
+            contents
         }
         .into_response();
+    }
+    if matches!(server.mode, Mode::SeedArchive | Mode::SeedFallback) {
+        return respond_seed(&server, request).await;
     }
     if path == "/about" {
         server.smoke_requests.fetch_add(1, Ordering::SeqCst);
@@ -129,6 +150,128 @@ async fn respond(State(server): State<Server>, request: Request) -> Response {
     ([(header::CONTENT_TYPE, "application/xml")], body).into_response()
 }
 
+fn seed_build_path() -> String {
+    format!("/build/{SEED_PROJECT}/standard/x86_64/_repository")
+}
+
+fn valid_seed_meta(body: &[u8]) -> bool {
+    let Some(document) = std::str::from_utf8(body)
+        .ok()
+        .and_then(|xml| Document::parse(xml).ok())
+    else {
+        return false;
+    };
+    let project = document.root_element();
+    project.has_tag_name("project")
+        && project.attribute("name") == Some(SEED_PROJECT)
+        && project.children().any(|node| {
+            node.has_tag_name("person")
+                && node.attribute("userid") == Some("admin")
+                && node.attribute("role") == Some("maintainer")
+        })
+        && project.children().any(|node| {
+            node.has_tag_name("repository")
+                && node.attribute("name") == Some("standard")
+                && node
+                    .children()
+                    .any(|arch| arch.has_tag_name("arch") && arch.text() == Some("x86_64"))
+        })
+}
+
+async fn respond_seed(server: &Server, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let path = parts.uri.path();
+    server
+        .seed_requests
+        .lock()
+        .expect("seed request log")
+        .push((parts.method.clone(), path.to_owned()));
+    if parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        != Some(ADMIN_TOKEN)
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+
+    let build_path = seed_build_path();
+    if parts.method == Method::GET && path == build_path {
+        let poll = server.build_polls.fetch_add(1, Ordering::SeqCst);
+        let binaries = if matches!(server.mode, Mode::SeedArchive) && poll == 0 {
+            format!("<binary filename=\"{RPM}\"/>")
+        } else {
+            format!("<binary filename=\"{RPM}\"/><binary filename=\"{SECOND_RPM}\"/>")
+        };
+        return (
+            [(header::CONTENT_TYPE, "application/xml")],
+            format!("<binarylist>{binaries}</binarylist>"),
+        )
+            .into_response();
+    }
+    if parts.method != Method::PUT {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let body = axum::body::to_bytes(body, 4096)
+        .await
+        .expect("seed request body");
+    let archive_path = format!("{build_path}/base.cpio");
+    let valid = if path == "/configuration" {
+        std::str::from_utf8(&body)
+            .ok()
+            .and_then(|xml| Document::parse(xml).ok())
+            .is_some_and(|document| {
+                let root = document.root_element();
+                root.has_tag_name("configuration")
+                    && root.children().any(|node| {
+                        node.has_tag_name("download_url") && node.text() == Some(SEED_DOWNLOAD_URL)
+                    })
+            })
+    } else if path == format!("/source/{SEED_PROJECT}/_meta") {
+        valid_seed_meta(&body)
+    } else if path == format!("/source/{SEED_PROJECT}/_config") {
+        body.as_ref() == include_bytes!("../e2e/fixtures/base/prjconf")
+    } else if path == archive_path {
+        body.as_ref() == mock_archive().as_slice()
+    } else if path == format!("{build_path}/{RPM}") {
+        body.as_ref() == b"abc"
+    } else if path == format!("{build_path}/{SECOND_RPM}") {
+        body.as_ref() == b"hello"
+    } else {
+        false
+    };
+    if !valid {
+        StatusCode::BAD_REQUEST
+    } else if path == archive_path && matches!(server.mode, Mode::SeedFallback) {
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    } else {
+        StatusCode::OK
+    }
+    .into_response()
+}
+
+fn mock_archive() -> Vec<u8> {
+    let mut archive = Vec::new();
+    for (name, contents) in [
+        (RPM, &b"abc"[..]),
+        (SECOND_RPM, &b"hello"[..]),
+        ("TRAILER!!!", &b""[..]),
+    ] {
+        let size = contents.len();
+        let name_size = name.len() + 1;
+        write!(
+            archive,
+            "07070100000000000081a400000000000000000000000100000000{size:08x}00000000000000000000000000000000{name_size:08x}00000000{name}\0",
+        )
+        .expect("writing a mock archive to a Vec");
+        archive.resize(archive.len().next_multiple_of(4), 0);
+        archive.extend_from_slice(contents);
+        archive.resize(archive.len().next_multiple_of(4), 0);
+    }
+    archive
+}
+
 async fn token(body: String) -> Response {
     if ![
         "grant_type=client_credentials",
@@ -153,6 +296,7 @@ async fn server(mode: Mode) -> Result<Server> {
         smoke_requests: Arc::new(AtomicUsize::new(0)),
         downloads: Arc::new(AtomicUsize::new(0)),
         corrupt_download: Arc::new(AtomicBool::new(false)),
+        seed_requests: Arc::new(Mutex::new(Vec::new())),
     };
     let app = Router::new()
         .route("/token", post(token))
@@ -276,6 +420,70 @@ esac
             secret,
             pending,
         })
+    }
+
+    fn seed_archive(&self) -> Result<PathBuf> {
+        let lock = self.root.join("e2e/fixtures/base/rpms.lock");
+        writeln!(
+            fs::OpenOptions::new().append(true).open(lock)?,
+            "another-1.0-1.noarch\tnoarch/{SECOND_RPM}\t2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        )?;
+        let archive = self.root.join("mock.cpio");
+        fs::write(&archive, mock_archive())?;
+        Ok(archive)
+    }
+
+    fn base_cli(&self, subcommand: &str) -> tokio::process::Command {
+        let path = format!(
+            "{}:{}",
+            self.bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_obsr-compat-qa"));
+        command
+            .arg("--root")
+            .arg(&self.root)
+            .args(["e2e", subcommand])
+            .env("PATH", path)
+            .env("MOCK_BAD_SIGNATURE", self.root.join("bad-signature"))
+            .kill_on_drop(true);
+        command
+    }
+
+    fn seed_cli(&self, server: &Server, archive: &Path) -> tokio::process::Command {
+        let mut command = self.base_cli("seed-base");
+        command
+            .args([
+                "--api",
+                &server.origin,
+                "--download-url",
+                SEED_DOWNLOAD_URL,
+                "--project",
+                SEED_PROJECT,
+                "--admin-token-stdin",
+                "--poll-ms",
+                "1",
+                "--archive",
+            ])
+            .arg(archive);
+        command
+    }
+
+    async fn seed(&self, server: &Server, archive: &Path) -> Result<Output> {
+        let mut child = self
+            .seed_cli(server, archive)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().context("seed token stdin")?;
+        stdin.write_all(ADMIN_TOKEN.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        drop(stdin);
+        tokio::time::timeout(CLI_TIMEOUT, child.wait_with_output())
+            .await
+            .context("timed out waiting for seed-base")?
+            .context("waiting for seed-base")
     }
 
     fn run(&self, server: &Server, fail_whois: bool) -> Result<Output> {
@@ -524,5 +732,138 @@ async fn invalid_signature_is_never_cached_and_next_run_recovers() -> Result<()>
     assert_exit(&fixture.run(&server, false)?, 0);
     assert_eq!(fs::read(fixture.cache.join(RPM))?, b"abc");
     assert_eq!(server.downloads.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn base_archive_downloads_and_packages_verified_rpms() -> Result<()> {
+    let server = server(Mode::Success).await?;
+    let fixture = Fixture::new()?;
+    let input_archive = fixture.seed_archive()?;
+    let output_archive = fixture.root.join("base.cpio");
+    fs::remove_file(fixture.cache.join(RPM))?;
+    executable(
+        &fixture.bin.join("cpio"),
+        &format!(
+            r#"#!/bin/sh
+set -eu
+IFS= read -r first
+IFS= read -r second
+[ "$first" = '{RPM}' ] && [ "$second" = '{SECOND_RPM}' ] || exit 1
+if IFS= read -r extra; then exit 1; fi
+[ "$(cat "$first")" = abc ]
+[ "$(cat "$second")" = hello ]
+cat "$MOCK_ARCHIVE"
+"#
+        ),
+    )?;
+    let mut command = fixture.base_cli("base-archive");
+    command
+        .arg("--cache")
+        .arg(&fixture.cache)
+        .arg("--out")
+        .arg(&output_archive)
+        .env("MOCK_ARCHIVE", input_archive)
+        .env("OBSR_E2E_BASE_REPOSITORY", format!("{}/", server.origin));
+
+    server.corrupt_download.store(true, Ordering::SeqCst);
+    let output = tokio::time::timeout(CLI_TIMEOUT, command.output()).await??;
+    assert_exit(&output, 2);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("sha256 mismatch"),
+        "unexpected failure: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !output_archive.exists(),
+        "published an archive after a bad download"
+    );
+
+    server.corrupt_download.store(false, Ordering::SeqCst);
+    assert_exit(
+        &tokio::time::timeout(CLI_TIMEOUT, command.output()).await??,
+        0,
+    );
+    assert_eq!(fs::read(fixture.cache.join(RPM))?, b"abc");
+    assert_eq!(fs::read(fixture.cache.join(SECOND_RPM))?, b"hello");
+    assert_eq!(fs::read(output_archive)?, mock_archive());
+    assert_eq!(server.downloads.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
+fn assert_seed_requests(server: &Server, uploads: &[&str], polls: usize) {
+    let build_path = seed_build_path();
+    let mut expected = vec![
+        (Method::PUT, "/configuration".to_owned()),
+        (Method::PUT, format!("/source/{SEED_PROJECT}/_meta")),
+        (Method::PUT, format!("/source/{SEED_PROJECT}/_config")),
+    ];
+    expected.extend(
+        uploads
+            .iter()
+            .map(|file| (Method::PUT, format!("{build_path}/{file}"))),
+    );
+    expected.extend((0..polls).map(|_| (Method::GET, build_path.clone())));
+    assert_eq!(
+        *server.seed_requests.lock().expect("seed request log"),
+        expected,
+        "seed-base must configure the project before uploading and waiting for readiness"
+    );
+}
+
+#[tokio::test]
+async fn seed_base_uploads_archive_and_waits_for_all_locked_rpms() -> Result<()> {
+    let server = server(Mode::SeedArchive).await?;
+    let fixture = Fixture::new()?;
+    let archive = fixture.seed_archive()?;
+    assert_exit(&fixture.seed(&server, &archive).await?, 0);
+    assert_seed_requests(&server, &["base.cpio"], 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn seed_base_falls_back_to_uploading_individual_rpms() -> Result<()> {
+    let server = server(Mode::SeedFallback).await?;
+    let fixture = Fixture::new()?;
+    let archive = fixture.seed_archive()?;
+    assert_exit(&fixture.seed(&server, &archive).await?, 0);
+    assert_seed_requests(&server, &["base.cpio", RPM, SECOND_RPM], 1);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn seed_base_refuses_terminal_stdin_before_contacting_api() -> Result<()> {
+    use std::io::IsTerminal as _;
+
+    let server = server(Mode::SeedArchive).await?;
+    let fixture = Fixture::new()?;
+    let archive = fixture.seed_archive()?;
+    // The PTY master itself is a terminal, so no terminal emulator is needed.
+    let terminal = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/ptmx")?;
+    assert!(terminal.is_terminal(), "expected a terminal on stdin");
+    let output = tokio::time::timeout(
+        CLI_TIMEOUT,
+        fixture.seed_cli(&server, &archive).stdin(terminal).output(),
+    )
+    .await
+    .context("seed-base did not refuse terminal stdin")??;
+    assert_exit(&output, 2);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("refusing to read admin token from a terminal"),
+        "unexpected terminal refusal: {stderr}"
+    );
+    assert!(
+        server
+            .seed_requests
+            .lock()
+            .expect("seed request log")
+            .is_empty(),
+        "seed-base contacted the API before refusing terminal stdin"
+    );
     Ok(())
 }

@@ -13,8 +13,31 @@ const MAGIC_LEN: usize = 6;
 const HEADER_LEN: usize = MAGIC_LEN + 13 * 8;
 
 /// Compare member contents without comparing metadata such as timestamps or mode.
-pub(crate) fn normalize(mut input: &[u8]) -> Result<Normalized> {
+pub(crate) fn normalize(input: &[u8]) -> Result<Normalized> {
     let mut manifest = String::from("<cpio>");
+    for_each_member(input, |name, data| {
+        let size = data.len();
+        let md5 = lowercase_hex(&Md5::digest(data));
+        manifest.push_str("<member name=\"");
+        xml::escape_attribute(&mut manifest, name);
+        write!(manifest, "\" size=\"{size}\" md5=\"{md5}\"/>")?;
+        Ok(())
+    })?;
+    manifest.push_str("</cpio>");
+    // Member names are literal, not target-specific identifiers to rewrite.
+    xml::normalize(
+        manifest.as_bytes(),
+        &xml::Options::default(),
+        &Rewrites::default(),
+    )
+    .context("normalize cpio member manifest")
+}
+
+/// Visit each member in archive order without extracting anything to disk.
+pub(crate) fn for_each_member<'archive>(
+    mut input: &'archive [u8],
+    mut visit: impl FnMut(&'archive str, &'archive [u8]) -> Result<()>,
+) -> Result<()> {
     loop {
         let header = take(&mut input, HEADER_LEN, "header")?;
         let (size, name_size) = member_sizes(header)?;
@@ -38,24 +61,13 @@ pub(crate) fn normalize(mut input: &[u8]) -> Result<Normalized> {
                 input.iter().all(|&byte| byte == 0),
                 "unexpected data after cpio trailer"
             );
-            break;
+            return Ok(());
         }
 
         let data = take(&mut input, size, "member data")?;
         take_padding(&mut input, size)?;
-        let md5 = lowercase_hex(&Md5::digest(data));
-        manifest.push_str("<member name=\"");
-        xml::escape_attribute(&mut manifest, name);
-        write!(manifest, "\" size=\"{size}\" md5=\"{md5}\"/>")?;
+        visit(name, data)?;
     }
-    manifest.push_str("</cpio>");
-    // Member names are literal, not target-specific identifiers to rewrite.
-    xml::normalize(
-        manifest.as_bytes(),
-        &xml::Options::default(),
-        &Rewrites::default(),
-    )
-    .context("normalize cpio member manifest")
 }
 
 fn member_sizes(header: &[u8]) -> Result<(usize, usize)> {

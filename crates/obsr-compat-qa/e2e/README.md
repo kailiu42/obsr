@@ -10,6 +10,10 @@ It does not receive Admin privileges. Never install this overlay on
 a shared cluster. The worker uses nested Podman in a privileged pod; the
 storage shards use the kind local-path provisioner.
 
+For a developer environment with the Web UI and without the test identity,
+use the [Quickstart](../../../docs/quickstart.md). Do not run both at once:
+they use the same `obsr-dev` cluster name and `deploy/kind/.state` directory.
+
 ## Run from the repository root
 
 Use the prerequisites from [kind](../../../deploy/kind/README.md), Docker,
@@ -45,6 +49,17 @@ contains the JSON and Markdown summary, per-step logs and cluster diagnostics.
 The **Kind end-to-end** workflow runs daily at 04:41 UTC or on manual dispatch
 and retains that directory for 14 days.
 
+`env.sh deploy` layers the Helm profiles in this order:
+
+1. `deploy/kind/values-dev.yaml` configures the development services and
+   bootstraps the signer and its global key.
+2. `deploy/kind/values-storage.yaml` adds the source and repository shards.
+3. `deploy/kind/values-build.yaml`, shared with the Quickstart, enables
+   x86_64 scheduling and publication, and grants the API access to repostore.
+4. `values-e2e.yaml` applies the test identity mapping, disables the Web UI,
+   pins API and dispatcher replicas, and retains the storage smoke account
+   on the repostore allowlist.
+
 ## Interpret a run
 
 The runner sets the disposable instance's `download_url` through `/configuration`,
@@ -62,8 +77,7 @@ limit, whichever is shorter. A status change restarts that grace period.
 Verification containers map the domain from `--download-url` to `127.0.0.1`
 with `--add-host`; IP literals need no mapping.
 
-The kind profile bootstraps the signer and its global key. The e2e overlay enables
-the publisher alongside repostore. All steps in the default run are required.
+All steps in the default run are required.
 For local investigation, `--pending` accepts a TOML map of step IDs to tracking
 issues. A marked failure is `xfail`;
 only dependent checks are `skipped`. A marked success is `xpass` and emits a

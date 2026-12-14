@@ -40,11 +40,7 @@ tools() (
 )
 
 images() {
-    local target
-    for target in admin backend api publisher worker; do
-        "$engine" build -f "$repo/deploy/container/Containerfile" \
-            --target "$target" -t "obsr-$target:smoke" "$repo"
-    done
+    "$kind_script" build-images smoke admin backend api publisher worker
 }
 
 up() {
@@ -99,7 +95,8 @@ deploy() {
     owned_cluster || { printf '%s\n' 'Not an e2e-owned cluster.' >&2; return 1; }
     export KUBECONFIG=$state/kubeconfig
     "$kind_script" load-image obsr-admin:smoke obsr-backend:smoke obsr-api:smoke obsr-publisher:smoke obsr-worker:smoke
-    "$kind_script" deploy -f "$repo/deploy/kind/values-storage.yaml" -f "$here/values-e2e.yaml" \
+    "$kind_script" deploy -f "$repo/deploy/kind/values-storage.yaml" \
+        -f "$repo/deploy/kind/values-build.yaml" -f "$here/values-e2e.yaml" \
         --set-string global.image.registry= \
         --set-string migrations.image.tag=smoke --set-string api.image.tag=smoke \
         --set-string dispatcher.image.tag=smoke --set-string scheduler.image.tag=smoke \

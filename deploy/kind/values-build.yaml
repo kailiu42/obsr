@@ -1,0 +1,16 @@
+scheduler:
+  enabled: true
+  arches: [x86_64]
+
+publisher:
+  enabled: true
+
+repostore:
+  serviceAuth:
+    allowedServiceAccounts:
+      - system:serviceaccount:obsr:obsr-api
+
+networkPolicy:
+  allow:
+    repostore:
+      components: [api]
