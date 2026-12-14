@@ -273,6 +273,8 @@ async fn protected_flavor_only_lists_and_serves_artifacts_the_caller_can_read() 
         "app.rpm",
         "app_1_amd64.deb",
         "app-1-x86_64.pkg.tar.zst.sig",
+        "demo.orig-1-1-x86_64.pkg.tar.zst",
+        "demo.orig-1-1-x86_64.pkg.tar.zst.sig",
         "image.tar.gz",
         "report.xml",
     ];
@@ -282,6 +284,7 @@ async fn protected_flavor_only_lists_and_serves_artifacts_the_caller_can_read() 
         "app_1_amd64.buildinfo",
         "app_1.tar.gz",
         "app_1.orig-docs.tar.xz",
+        "demo_1.orig-docs.tar.xz",
         "app_1.orig.tar.gz.asc",
         "app_1-1.debian.tar.xz",
         "app_1-1.diff.gz",

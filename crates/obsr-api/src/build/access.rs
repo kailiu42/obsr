@@ -111,12 +111,12 @@ fn debian_source_or_debug(name: &str) -> bool {
     else {
         return false;
     };
-    if stem.ends_with(".orig") || stem.ends_with(".debian") || stem.contains(".orig-") {
-        return true;
-    }
-    // The underscore in an Arch x86_64.pkg stem is not a Debian version separator.
+    // Arch package names can themselves contain ".orig-" and "x86_64".
     if stem.ends_with(".pkg") {
         return false;
+    }
+    if stem.ends_with(".orig") || stem.ends_with(".debian") || stem.contains(".orig-") {
+        return true;
     }
     // Native Debian sources have no .orig or .debian marker: package_version.tar.*.
     stem.split_once('_').is_some_and(|(package, version)| {
