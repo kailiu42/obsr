@@ -37,6 +37,7 @@ pub(crate) struct Writer<'a> {
     pub epoch: &'a SchedulerEpoch,
     pub target: &'a Target,
     pub prepared: &'a Prepared,
+    pub config: &'a str,
     pub sign: bool,
     pub now: i64,
 }
@@ -65,9 +66,9 @@ impl Writer<'_> {
         let vrev = package.vrev.as_ref().map_or("0", |rev| rev.as_str());
         info.release =
             Some(buildinfo::release(&self.prepared.config, vrev, count).map_err(|e| anyhow!(e))?);
-        // Attach the potentially large merged configuration only to jobs
+        // Attach the potentially large configuration only to jobs
         // selected for dispatch, not every parsed recipe in the target.
-        info.config = Some(self.prepared.config_text.clone());
+        info.config = Some(self.config.to_owned());
         let buildinfo = xml::to_string(info)?;
         info.config = None;
         PgBuildJobs

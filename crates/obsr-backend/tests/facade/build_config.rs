@@ -14,6 +14,52 @@ use obsr_db::testing::TestDb;
 use obsr_model::types::Prp;
 use sqlx::PgTransaction;
 
+// Same expected bytes as the scheduler's queued build configuration.
+const EXPECTED_BUILD_CONFIG: &str = "\
+%define _project Factory:Branch
+
+### from Base
+%define _repository standard
+%define _is_this_project 0
+%define _is_in_project 0
+#!!line Base:0
+Prefer: base
+
+### from Tail
+%define _repository standard
+#!!line Tail:0
+Prefer: tail
+
+### from Shared
+%define _repository standard
+#!!line Shared:0
+Prefer: shared
+
+### from Side
+%define _repository standard
+#!!line Side:0
+Prefer: side
+
+### from Factory:Branch
+%define _repository standard
+%define _is_this_project 1
+%define _is_in_project 1
+#!!line Factory:Branch:0
+Type: spec
+Prefer: requested
+
+Macros:
+%vendor obs://build.example.test/Factory
+%_project Factory:Branch
+
+%distribution Factory:Branch
+%_project Factory:Branch
+
+### from Factory:Branch
+%_repository standard
+%fixture_macro enabled
+";
+
 #[tokio::test]
 async fn build_config_expands_only_tail_paths_and_uses_parent_vendor() -> Result<()> {
     use RepositoryPathKind::{HostSystem, Path};
@@ -48,24 +94,27 @@ async fn build_config_expands_only_tail_paths_and_uses_parent_vendor() -> Result
     let shared: Prp = "Shared/standard".parse()?;
     let tail: Prp = "Tail/standard".parse()?;
     let base: Prp = "Base/standard".parse()?;
+    let empty: Prp = "Empty/standard".parse()?;
     let skipped: Prp = "Skipped/standard".parse()?;
     let host: Prp = "Host/standard".parse()?;
-    let base_id = add_repository(&mut tx, &base, "base", &[]).await?;
-    add_repository(&mut tx, &skipped, "skipped", &[]).await?;
-    add_repository(&mut tx, &host, "host", &[]).await?;
-    add_repository(&mut tx, &side, "side", &[(Path, &skipped)]).await?;
-    add_repository(&mut tx, &shared, "shared", &[(Path, &base)]).await?;
-    add_repository(&mut tx, &tail, "tail", &[(Path, &shared)]).await?;
+    let base_id = add_repository(&mut tx, &base, Some("Prefer: base\n"), &[]).await?;
+    add_repository(&mut tx, &empty, None, &[]).await?;
+    add_repository(&mut tx, &skipped, Some("Prefer: skipped\n"), &[]).await?;
+    add_repository(&mut tx, &host, Some("Prefer: host\n"), &[]).await?;
+    add_repository(&mut tx, &side, Some("Prefer: side\n"), &[(Path, &skipped)]).await?;
+    add_repository(&mut tx, &shared, Some("Prefer: shared\n"), &[(Path, &base)]).await?;
+    add_repository(
+        &mut tx,
+        &tail,
+        Some("Prefer: tail\n"),
+        &[(Path, &empty), (Path, &shared), (HostSystem, &host)],
+    )
+    .await?;
     add_repository(
         &mut tx,
         &requested,
-        "requested",
-        &[
-            (Path, &side),
-            (Path, &shared),
-            (Path, &tail),
-            (HostSystem, &host),
-        ],
+        Some("Type: spec\nPrefer: requested\nMacros:\n%fixture_macro enabled\n"),
+        &[(Path, &side), (Path, &shared), (Path, &tail)],
     )
     .await?;
     tx.commit().await?;
@@ -78,12 +127,7 @@ async fn build_config_expands_only_tail_paths_and_uses_parent_vendor() -> Result
         ["base", "tail", "shared", "side", "requested"],
         "reverse the path and expand Shared when it becomes Tail's last entry, without adding it twice"
     );
-    assert!(
-        implicit
-            .lines()
-            .any(|line| line == "%vendor obs://build.example.test/Factory"),
-        "vendor must be the parent that owns the inherited signing key: {implicit}"
-    );
+    assert_eq!(implicit, EXPECTED_BUILD_CONFIG);
 
     let explicit = backend
         .build_config(project, repository, Some(&[side.clone(), tail, side]))
@@ -122,7 +166,7 @@ async fn build_config_distinguishes_missing_project_from_missing_repository() ->
     settings.name.clear();
     PgConfiguration.update(&mut tx, &settings).await?;
     let requested: Prp = "Factory/standard".parse()?;
-    add_repository(&mut tx, &requested, "requested", &[]).await?;
+    add_repository(&mut tx, &requested, Some("Prefer: requested\n"), &[]).await?;
     tx.commit().await?;
 
     let missing_repository = "unconfigured".parse()?;
@@ -183,7 +227,7 @@ async fn register_shards(tx: &mut PgTransaction<'_>) -> Result<()> {
 async fn add_repository(
     tx: &mut PgTransaction<'_>,
     prp: &Prp,
-    preference: &str,
+    config: Option<&str>,
     paths: &[(RepositoryPathKind, &Prp)],
 ) -> Result<i64> {
     let project = PgProjects.create(tx, prp.project()).await?;
@@ -213,17 +257,19 @@ async fn add_repository(
             },
         )
         .await?;
-    PgProjectConfigs
-        .commit(
-            tx,
-            project.id,
-            NewProjectConfig {
-                content: &format!("Prefer: {preference}\n"),
-                user_login: &"builder".parse()?,
-                comment: None,
-                request_id: None,
-            },
-        )
-        .await?;
+    if let Some(content) = config {
+        PgProjectConfigs
+            .commit(
+                tx,
+                project.id,
+                NewProjectConfig {
+                    content,
+                    user_login: &"builder".parse()?,
+                    comment: None,
+                    request_id: None,
+                },
+            )
+            .await?;
+    }
     Ok(project.id)
 }

@@ -56,8 +56,8 @@ pub struct Prepared {
     pub target: Prpa,
     /// Effective parsed project configuration.
     pub config: BuildConfig,
-    /// Merged configuration to send to the worker.
-    pub config_text: String,
+    /// Snapshot text by project, shared by all its repository layers.
+    pub(crate) configs: BTreeMap<i64, Option<String>>,
     /// Destination project's flag rules in declaration order.
     pub project_flags: Vec<FlagSpec>,
     /// Policy for building packages from project links.
@@ -497,7 +497,7 @@ impl Sources {
         };
         let mut snapshot = ProjectSnapshot::load(tx, target, path, selection).await?;
         let prpa = to_prpa(target);
-        let (mut config, config_text) = snapshot.config(&prpa, path)?;
+        let (mut config, _) = snapshot.config(&prpa, path)?;
         let project_flags = snapshot.take_project_flags(target.project_id)?;
         let flags = snapshot
             .projects
@@ -581,7 +581,7 @@ impl Sources {
             Prepared {
                 target: prpa,
                 config,
-                config_text,
+                configs: snapshot.configs,
                 project_flags,
                 linked_build: target.linked_build,
                 links: Vec::new(),
@@ -708,7 +708,7 @@ impl Sources {
         Ok(Prepared {
             target: prpa,
             config,
-            config_text,
+            configs: snapshot.configs,
             project_flags,
             linked_build: target.linked_build,
             links: links.into_iter().collect(),
