@@ -238,7 +238,7 @@ async fn replace_package_meta(
     append_meta_revision(tx, MetaOwner::Package(package_id), update).await
 }
 
-async fn append_meta_revision<T>(
+pub(super) async fn append_meta_revision<T>(
     tx: &mut PgTransaction<'_>,
     owner: MetaOwner,
     update: MetaUpdate<'_, T>,
@@ -292,7 +292,7 @@ pub(super) async fn undelete_package(
     Ok(())
 }
 
-async fn emit_package(
+pub(super) async fn emit_package(
     conn: &mut PgConnection,
     project: &ProjectName,
     package: &PackageName,
@@ -305,7 +305,7 @@ async fn emit_package(
     .await
 }
 
-async fn emit<T: EventPayload>(
+pub(super) async fn emit<T: EventPayload>(
     conn: &mut PgConnection,
     event: &T,
 ) -> Result<(), SourceServiceError> {

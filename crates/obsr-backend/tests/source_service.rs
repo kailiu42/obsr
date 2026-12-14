@@ -5,8 +5,9 @@ use futures_util::{TryStreamExt as _, stream};
 use md5::{Digest as _, Md5 as Md5Hasher};
 use obsr_backend::source::{
     BackendSourceService, BlobRead, ByteRange, CommitEntry, CommitOptions, CommitTarget,
-    ContentRange, DeferredOptions, FileListCommit, MetaUpdate, ReadOptions, SourceErrorKind,
-    SourceService, SourceStream, UploadFile, UploadTarget,
+    ContentRange, DeferredOptions, DeleteMode, DeleteOptions, FileListCommit, MetaRenderer,
+    MetaUpdate, ReadOptions, SourceErrorKind, SourceService, SourceServiceError, SourceStream,
+    UploadFile, UploadTarget,
 };
 use obsr_db::pool::Db;
 use obsr_db::source::Visibility;
@@ -31,6 +32,130 @@ use obsr_storage_client::routes::{SOURCE_EXPAND_PATH, SOURCE_READ_PATH, SOURCE_T
 use obsr_storage_client::v1::SOURCE_MTIME;
 use obsr_storage_client::{ServiceToken, ShardRouter, StorageClient};
 use reqwest::Method;
+
+#[path = "source_service/concurrency.rs"]
+mod concurrency;
+#[path = "source_service/packages.rs"]
+mod packages;
+#[path = "source_service/projects.rs"]
+mod projects;
+
+fn checked_options(user: &Login, mode: DeleteMode) -> DeleteOptions<'_> {
+    DeleteOptions {
+        mode,
+        user,
+        comment: Some("  delete audit  "),
+    }
+}
+
+// Make every normalized field observable without duplicating the API's XML serializer.
+struct Renderer;
+
+impl MetaRenderer for Renderer {
+    fn project(
+        &self,
+        name: &ProjectName,
+        spec: &ProjectMetaSpec,
+    ) -> Result<String, SourceServiceError> {
+        Ok(format!("{name}:{spec:?}"))
+    }
+
+    fn package(
+        &self,
+        project: &ProjectName,
+        name: &PackageName,
+        spec: &PackageMetaSpec,
+    ) -> Result<String, SourceServiceError> {
+        Ok(format!("{project}/{name}:{spec:?}"))
+    }
+}
+
+#[tokio::test]
+async fn failed_target_snapshot_rolls_back_detach_placeholder_revisions_and_events() {
+    use obsr_db::source::meta::RepositoryPathKind::Path;
+    use projects::{path, project_meta, repository};
+
+    struct RejectTarget;
+
+    impl MetaRenderer for RejectTarget {
+        fn project(
+            &self,
+            name: &ProjectName,
+            spec: &ProjectMetaSpec,
+        ) -> Result<String, SourceServiceError> {
+            if name.as_str() == "Base" {
+                return Err(SourceServiceError::new(
+                    SourceErrorKind::BadRequest,
+                    "render",
+                    "private diagnostic",
+                ));
+            }
+            Renderer.project(name, spec)
+        }
+
+        fn package(
+            &self,
+            project: &ProjectName,
+            name: &PackageName,
+            spec: &PackageMetaSpec,
+        ) -> Result<String, SourceServiceError> {
+            Renderer.package(project, name, spec)
+        }
+    }
+
+    let fixture = TestDb::start().await;
+    let db = fixture.db();
+    let shard = TestSrcstore::start(db).await;
+    register_other_shards(db).await;
+    let service = source_service(db, &shard);
+    let user = "owner".parse().expect("login");
+    let base = "Base".parse().expect("base");
+    let consumer = "Consumer".parse().expect("consumer");
+    let base_spec = project_meta(vec![repository("standard", vec![])]);
+    let consumer_spec = project_meta(vec![repository(
+        "standard",
+        vec![path(Path, "Base", "standard")],
+    )]);
+    for (name, spec) in [(&base, &base_spec), (&consumer, &consumer_spec)] {
+        service
+            .create_project(name, meta_update(spec, b"<project/>", &user))
+            .await
+            .expect("create project");
+    }
+    let error = service
+        .delete_project_checked(
+            &base,
+            checked_options(&user, DeleteMode::Force),
+            &RejectTarget,
+        )
+        .await
+        .expect_err("final rendering fails");
+    assert_eq!(error.kind, SourceErrorKind::Internal);
+    assert_eq!(error.code, "internal_error");
+    assert!(!error.summary.contains("private diagnostic"));
+    assert_eq!(
+        service.project_meta(&base).await.expect("still live"),
+        base_spec
+    );
+    assert_eq!(
+        service
+            .project_meta(&consumer)
+            .await
+            .expect("original path"),
+        consumer_spec
+    );
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM projects WHERE name = 'deleted'),
+                (SELECT count(*) FROM meta_revisions), (SELECT count(*) FROM events)",
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("read committed state");
+    assert_eq!(counts, (0, 2, 2));
+    drop(service);
+    drop(shard);
+    fixture.close().await;
+}
 
 const FILE: &[u8] = b"hello world";
 const FILE_MD5: &str = "5eb63bbbe01eeed093cb22bb8f5acdc3";

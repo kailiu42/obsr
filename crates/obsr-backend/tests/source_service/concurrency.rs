@@ -1,0 +1,209 @@
+use std::future::Future;
+use std::pin::pin;
+use std::time::Duration;
+
+use obsr_db::source::packages::DevelopmentPackage;
+use sqlx::{PgPool, PgTransaction};
+use tokio::time::{sleep, timeout};
+
+use super::*;
+
+const DEADLINE: Duration = Duration::from_secs(5);
+
+#[tokio::test]
+async fn project_delete_sees_development_reference_committed_by_waited_on_writer() {
+    let fixture = Fixture::start().await;
+    let spec = fixture.devel_spec();
+    let (write, delete) = run_in_lock_order(
+        fixture.db.db().pool(),
+        fixture.write_reference(&spec),
+        fixture.service.delete_project_checked(
+            &fixture.target,
+            checked_options(&fixture.user, DeleteMode::Normal),
+            &Renderer,
+        ),
+    )
+    .await;
+
+    write.expect("commit the new development reference");
+    let error = delete.expect_err("the committed development reference must prevent deletion");
+    assert_eq!(error.kind, SourceErrorKind::BadRequest);
+    assert_eq!(error.code, "delete_error");
+    fixture
+        .service
+        .project_meta(&fixture.target)
+        .await
+        .expect("the referenced project must remain live");
+    assert_eq!(fixture.read_consumer().await, spec);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn package_writer_cannot_reference_target_after_waiting_for_checked_delete() {
+    let fixture = Fixture::start().await;
+    let spec = fixture.devel_spec();
+    let (delete, write) = run_in_lock_order(
+        fixture.db.db().pool(),
+        fixture.service.delete_package_checked(
+            &fixture.target,
+            &fixture.package,
+            checked_options(&fixture.user, DeleteMode::Normal),
+            &Renderer,
+        ),
+        fixture.write_reference(&spec),
+    )
+    .await;
+
+    delete.expect("commit the checked package deletion");
+    let error = write.expect_err("the target archived while the writer waited");
+    assert_eq!(error.kind, SourceErrorKind::NotFound);
+    assert_eq!(error.code, "unknown_package");
+    assert_eq!(fixture.read_consumer().await, PackageMetaSpec::default());
+    fixture.close().await;
+}
+
+async fn run_in_lock_order(
+    pool: &PgPool,
+    first: impl Future<Output = Result<(), SourceServiceError>>,
+    second: impl Future<Output = Result<(), SourceServiceError>>,
+) -> (
+    Result<(), SourceServiceError>,
+    Result<(), SourceServiceError>,
+) {
+    timeout(DEADLINE, async {
+        let mut gate = pool.begin().await.expect("begin metadata audit gate");
+        // Pause the first operation at the revision insert, after it locks the
+        // reference target but before it commits (or archives the target).
+        sqlx::query("LOCK TABLE meta_revisions IN SHARE MODE")
+            .execute(&mut *gate)
+            .await
+            .expect("hold the audit gate");
+        let gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *gate)
+            .await
+            .expect("read the audit gate's backend PID");
+
+        let mut first = pin!(first);
+        let first_pid = tokio::select! {
+            result = &mut first => panic!("first operation bypassed the audit gate: {result:?}"),
+            pid = blocked_backend(&mut gate, gate_pid) => pid,
+        };
+        let mut second = pin!(second);
+        tokio::select! {
+            result = &mut second => panic!("second operation did not wait for the first: {result:?}"),
+            _ = blocked_backend(&mut gate, first_pid) => {}
+        }
+
+        gate.commit().await.expect("release the audit gate");
+        tokio::join!(first, second)
+    })
+    .await
+    .expect("observe both lock waits and finish both operations after releasing the gate")
+}
+
+async fn blocked_backend(gate: &mut PgTransaction<'_>, blocker_pid: i32) -> i32 {
+    loop {
+        // Inspect actual lock dependencies on the gate connection; the
+        // metadata writer and checked delete use separate connections.
+        if let Some(pid) = sqlx::query_scalar(
+            "SELECT pid FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(blocker_pid)
+        .fetch_optional(&mut **gate)
+        .await
+        .expect("inspect the metadata lock wait")
+        {
+            return pid;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+struct Fixture {
+    db: TestDb,
+    shard: TestSrcstore,
+    service: Arc<dyn SourceService>,
+    target: ProjectName,
+    consumer: ProjectName,
+    package: PackageName,
+    user: Login,
+}
+
+impl Fixture {
+    async fn start() -> Self {
+        let db = TestDb::start().await;
+        let shard = TestSrcstore::start(db.db()).await;
+        register_other_shards(db.db()).await;
+        let service = source_service(db.db(), &shard);
+        let target = "Base".parse().expect("target project name");
+        let consumer = "Consumer".parse().expect("consumer project name");
+        let package = "src".parse().expect("package name");
+        let user = "tester".parse().expect("user name");
+        for project in [&target, &consumer] {
+            service
+                .create_project(
+                    project,
+                    meta_update(&ProjectMetaSpec::default(), b"<project/>", &user),
+                )
+                .await
+                .expect("create project");
+            service
+                .create_package(
+                    project,
+                    &package,
+                    meta_update(&PackageMetaSpec::default(), b"<package/>", &user),
+                )
+                .await
+                .expect("create package");
+        }
+        Self {
+            db,
+            shard,
+            service,
+            target,
+            consumer,
+            package,
+            user,
+        }
+    }
+
+    fn devel_spec(&self) -> PackageMetaSpec {
+        PackageMetaSpec {
+            fields: PackageFields {
+                devel_package: Some(DevelopmentPackage {
+                    project: self.target.clone(),
+                    package: self.package.clone(),
+                }),
+                ..PackageFields::default()
+            },
+            ..PackageMetaSpec::default()
+        }
+    }
+
+    async fn write_reference(&self, spec: &PackageMetaSpec) -> Result<(), SourceServiceError> {
+        self.service
+            .put_package_meta(
+                &self.consumer,
+                &self.package,
+                meta_update(
+                    spec,
+                    b"<package><devel project=\"Base\" package=\"src\"/></package>",
+                    &self.user,
+                ),
+            )
+            .await
+    }
+
+    async fn read_consumer(&self) -> PackageMetaSpec {
+        self.service
+            .package_meta(&self.consumer, &self.package)
+            .await
+            .expect("read consumer metadata")
+    }
+
+    async fn close(self) {
+        drop(self.service);
+        drop(self.shard);
+        self.db.close().await;
+    }
+}

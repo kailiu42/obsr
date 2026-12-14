@@ -16,9 +16,10 @@ use obsr_storage_client::v1::{
 };
 
 use super::{
-    BlobInfo, BlobRead, ByteRange, CommitOptions, CommitTarget, FileDownload, FileListCommit,
-    FileUpload, MetaUpdate, ReadOptions, SourceErrorKind, SourceFuture, SourceService,
-    SourceServiceError, SourceStream, UploadFile, UploadTarget, build_error, listing, metadata,
+    BlobInfo, BlobRead, ByteRange, CommitOptions, CommitTarget, DeleteOptions, FileDownload,
+    FileListCommit, FileUpload, MetaRenderer, MetaUpdate, ReadOptions, SourceErrorKind,
+    SourceFuture, SourceService, SourceServiceError, SourceStream, UploadFile, UploadTarget,
+    build_error, deletion, listing, metadata,
 };
 use crate::backend::service_storage_client;
 
@@ -139,6 +140,17 @@ impl SourceService for BackendSourceService {
         Box::pin(metadata::delete_project(&self.db, project))
     }
 
+    fn delete_project_checked<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        options: DeleteOptions<'a>,
+        renderer: &'a dyn MetaRenderer,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(deletion::delete_project(
+            &self.db, project, options, renderer,
+        ))
+    }
+
     fn undelete_project<'a>(&'a self, project: &'a ProjectName) -> SourceFuture<'a, ()> {
         Box::pin(metadata::undelete_project(&self.db, project))
     }
@@ -185,6 +197,18 @@ impl SourceService for BackendSourceService {
         package: &'a PackageName,
     ) -> SourceFuture<'a, ()> {
         Box::pin(metadata::delete_package(&self.db, project, package))
+    }
+
+    fn delete_package_checked<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        options: DeleteOptions<'a>,
+        renderer: &'a dyn MetaRenderer,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(deletion::delete_package(
+            &self.db, project, package, options, renderer,
+        ))
     }
 
     fn undelete_package<'a>(

@@ -105,6 +105,22 @@ impl SourceServiceError {
         )
     }
 
+    pub(super) fn devel_dependency() -> Self {
+        Self::new(
+            SourceErrorKind::BadRequest,
+            "delete_error",
+            "another package depends on this development source",
+        )
+    }
+
+    pub(super) fn repo_dependency() -> Self {
+        Self::new(
+            SourceErrorKind::BadRequest,
+            "repo_dependency",
+            "a repository depends on this project",
+        )
+    }
+
     pub(super) fn bad_link(summary: impl Into<String>) -> Self {
         Self::new(SourceErrorKind::BadRequest, "broken_link", summary)
     }
