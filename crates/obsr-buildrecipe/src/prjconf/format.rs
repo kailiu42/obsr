@@ -160,19 +160,21 @@ pub(super) fn validate_formats<'config>(
     Ok(binary_format)
 }
 
-/// Normalizes the Debian recipe alias in composed configs, not in stored text.
-pub(super) fn normalize_recipe_aliases(mut config: String) -> String {
-    let mut in_macros = false;
+/// Normalizes literal aliases and returns the start of any trailing Macros block.
+pub(super) fn normalize_recipe_aliases(config: &mut String) -> Option<usize> {
+    let mut macro_block = None;
     let mut in_definition = false;
     let mut offset = 0;
     while let Some(line) = config[offset..].split_inclusive('\n').next() {
         let len = line.len();
         let raw = line.strip_suffix('\n').unwrap_or(line).as_bytes();
         let trimmed = trim_space(raw);
-        if in_macros {
-            in_macros = !trimmed.eq_ignore_ascii_case(b":Macros");
+        if macro_block.is_some() {
+            if trimmed.eq_ignore_ascii_case(b":Macros") {
+                macro_block = None;
+            }
         } else if trimmed.eq_ignore_ascii_case(b"Macros:") {
-            in_macros = true;
+            macro_block = Some(offset);
         } else if in_definition {
             if needed_for_build(raw).is_none() {
                 in_definition = raw.ends_with(b"\\");
@@ -194,5 +196,5 @@ pub(super) fn normalize_recipe_aliases(mut config: String) -> String {
         }
         offset += len;
     }
-    config
+    macro_block
 }

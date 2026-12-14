@@ -955,6 +955,51 @@ async fn debian_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()
 }
 
 #[tokio::test]
+async fn arch_repository_upload_has_no_split_package_owner() -> Result<()> {
+    let f = Fixture::start_inline(
+        r#"
+projects:
+  BuildRoot:
+    config: |
+      Type: arch
+      Required: helper
+    binaries:
+      helper: { source: repository, arch: any }
+    packages:
+      repository:
+        files:
+          PKGBUILD: |
+            pkgname=helper
+            pkgver=1
+            arch=('any')
+"#,
+    )
+    .await?;
+    let pkgbuild = b"pkgname=other\npkgver=2\narch=('any')\n";
+    for body in [pkgbuild.to_vec(), newc(&[("PKGBUILD", pkgbuild)])] {
+        let info = f
+            .checker
+            .buildinfo(post(Subject::RepositoryFlavor(String::new()), body.clone()))
+            .await?;
+        assert_eq!(info.error, None);
+        assert_eq!(info.package, None);
+        assert_eq!(dep(&info, "helper").notmeta, None);
+
+        let named = f
+            .checker
+            .buildinfo(post(Subject::Package("repository".into()), body))
+            .await?;
+        assert_eq!(named.error, None);
+        assert!(
+            named.build_dependencies.is_empty(),
+            "a named producer cannot require its own split output"
+        );
+    }
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn arch_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()> {
     let mut f = Fixture::start_inline(MULTIFORMAT_TARGETS).await?;
     let project = "ArchRoot";

@@ -16,9 +16,13 @@ use obsr_db::{
     },
     leader::LeaderElector,
     publish::{PgPublishedRepos, PublishedRepoRepository},
+    source::prjconf::{NewProjectConfig, PgProjectConfigs, ProjectConfigRepository},
     testing::terminate_advisory_lock_holder,
 };
-use obsr_model::types::{BuildOutcome, MultibuildName, PackageCode, RepoStateCode};
+use obsr_model::{
+    types::{BuildOutcome, JobId, MultibuildName, PackageCode, RepoStateCode},
+    xml::{self, BuildInfo},
+};
 use obsr_scheduler::conflict::ConflictCause;
 use serde_json::json;
 use wiremock::{
@@ -29,6 +33,55 @@ use wiremock::{
 const CHANGED_HDR: &str = "fedcba9876543210fedcba9876543210";
 const STARTER: &str = "Starter";
 const APP: &str = "app";
+const FORMAT_SWITCH: &str = r#"
+projects:
+  Starter:
+    config: "Type: spec"
+    packages:
+      app:
+        files:
+          app.spec: |
+            Name: app
+            Version: 1
+            Release: 1
+          app.dsc: |
+            Format: 3.0 (native)
+            Source: app
+            Version: 1
+"#;
+
+async fn set_starter_config(f: &Fixture, content: &str) -> Result<()> {
+    let mut tx = f.pool().begin().await?;
+    PgProjectConfigs
+        .commit(
+            &mut tx,
+            f.target(STARTER).project_id,
+            NewProjectConfig {
+                content,
+                user_login: &"fixture".parse()?,
+                comment: None,
+                request_id: None,
+            },
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn assert_recipe(f: &Fixture, job: JobId, file: &str) -> Result<()> {
+    let mut conn = f.pool().acquire().await?;
+    let inputs = PgBuildJobs
+        .dispatch_inputs(&mut conn, job)
+        .await?
+        .context("scheduled build inputs")?;
+    let info: BuildInfo = xml::from_str(&inputs.buildinfo)?;
+    assert_eq!(info.file.as_deref(), Some(file));
+    assert_eq!(
+        info.srcmd5.as_ref().map(|src| src.as_str()),
+        Some(OLD_SOURCE)
+    );
+    Ok(())
+}
 
 #[tokio::test]
 async fn path_import_during_check_keeps_jobs_and_defers_completion() -> Result<()> {
@@ -227,6 +280,102 @@ async fn first_build_pins_inputs_and_import_does_not_loop() -> Result<()> {
     assert_eq!(f.check(STARTER).await?.created, 0);
     assert_eq!(f.check(STARTER).await?.created, 0);
     assert_eq!(f.events("repo.finished").await?, [event.clone(), event]);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn format_change_rebuilds_a_completed_source_but_publish_flags_do_not() -> Result<()> {
+    let mut f = Fixture::start_inline(FORMAT_SWITCH).await?;
+    let app: MultibuildName = APP.parse()?;
+    assert_eq!(f.check(STARTER).await?.created, 1);
+    let rpm = f.claim(STARTER, APP).await?;
+    assert_recipe(&f, rpm.job.id, "app.spec").await?;
+    f.import(rpm, BuildOutcome::Succeeded).await?;
+    let checked = f.check(STARTER).await?;
+    assert_eq!(
+        checked.state.packstatus.packages[&app].code,
+        PackageCode::Succeeded
+    );
+    assert_eq!(f.events("repo.finished").await?.len(), 1);
+
+    set_starter_config(&f, "Type: spec\nPublishFlags: createempty\n").await?;
+    let checked = f.check(STARTER).await?;
+    assert_eq!(checked.created, 0);
+    assert_eq!(f.job_count(STARTER).await?, 1);
+    assert_eq!(f.events("repo.finished").await?.len(), 2);
+
+    // Neither the source tree nor its dependency metadata has changed.
+    set_starter_config(&f, "Type: dsc\nPublishFlags: createempty\n").await?;
+    let switched = f.check(STARTER).await?;
+    assert_eq!(switched.created, 1);
+    assert_eq!(
+        switched.state.packstatus.packages[&app].code,
+        PackageCode::Scheduled
+    );
+    assert_eq!(f.events("repo.finished").await?.len(), 2);
+    let deb = f.claim(STARTER, APP).await?;
+    assert_recipe(&f, deb.job.id, "app.dsc").await?;
+    f.import(deb, BuildOutcome::Succeeded).await?;
+
+    let checked = f.check(STARTER).await?;
+    assert_eq!(checked.created, 0);
+    assert_eq!(
+        checked.state.packstatus.packages[&app].code,
+        PackageCode::Succeeded
+    );
+    assert_eq!(f.events("repo.finished").await?.len(), 3);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn format_change_discards_a_leased_job_for_the_same_source() -> Result<()> {
+    let mut f = Fixture::start_inline(FORMAT_SWITCH).await?;
+    let app: MultibuildName = APP.parse()?;
+    assert_eq!(f.check(STARTER).await?.created, 1);
+    let rpm = f.claim(STARTER, APP).await?;
+    assert_recipe(&f, rpm.job.id, "app.spec").await?;
+
+    set_starter_config(&f, "Type: spec\nPublishFlags: createempty\n").await?;
+    assert_eq!(f.check(STARTER).await?.created, 0);
+    let mut conn = f.pool().acquire().await?;
+    let old = PgBuildJobs
+        .locate(&mut conn, rpm.job.id)
+        .await?
+        .context("RPM job")?;
+    assert_eq!(
+        old.cancel_mode, None,
+        "publish flags must not affect an active job"
+    );
+    drop(conn);
+
+    set_starter_config(&f, "Type: dsc\nPublishFlags: createempty\n").await?;
+    let checked = f.check(STARTER).await?;
+    assert_eq!(
+        checked.created, 0,
+        "the old worker still owns the runnable slot"
+    );
+    assert_eq!(
+        checked.state.packstatus.packages[&app].code,
+        PackageCode::Scheduled
+    );
+    assert!(f.events("repo.finished").await?.is_empty());
+    let mut tx = f.pool().begin().await?;
+    let old = PgBuildJobs
+        .locate(&mut tx, rpm.job.id)
+        .await?
+        .context("RPM job")?;
+    assert_eq!(old.cancel_mode, Some(CancelMode::Discard));
+    PgBuildJobs.release(&mut tx, rpm).await?;
+    tx.commit().await?;
+
+    assert_eq!(f.check(STARTER).await?.created, 1);
+    let replacement = f.claim(STARTER, APP).await?;
+    assert_ne!(replacement.job.id, rpm.job.id);
+    assert_recipe(&f, replacement.job.id, "app.dsc").await?;
+    assert_eq!(f.check(STARTER).await?.created, 0);
+    assert_eq!(f.job_count(STARTER).await?, 2);
     f.close().await;
     Ok(())
 }

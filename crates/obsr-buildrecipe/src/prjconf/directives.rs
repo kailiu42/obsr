@@ -39,10 +39,28 @@ const STANDARD_MACROS: &[u8] = b"
 /// preprocessing the config itself.
 #[must_use]
 pub fn read_config(arch: &[u8], config: &[u8]) -> BuildConfig {
+    parse_config(arch, config, |_| {})
+}
+
+/// Parses an OBSR project config, adapting the expanded Debian recipe alias.
+///
+/// Unlike [`read_config`], this accepts `Type: deb` even when obtained from a
+/// macro. It derives the binary type and defaults from the canonical `dsc` type.
+#[must_use]
+pub fn read_obsr_config(arch: &[u8], config: &[u8]) -> BuildConfig {
+    parse_config(arch, config, |config| {
+        if config.recipe_type == "deb" {
+            config.recipe_type = "dsc".into();
+        }
+    })
+}
+
+fn parse_config(arch: &[u8], config: &[u8], adapt: impl FnOnce(&mut BuildConfig)) -> BuildConfig {
     let mut result = initial_config(arch);
     if !config.is_empty() {
         read_directives(&mut result, config);
     }
+    adapt(&mut result);
     finalize(&mut result);
     result
 }

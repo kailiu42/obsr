@@ -2,7 +2,9 @@ use std::fmt::Write as _;
 
 use super::combine::{after_last_macro_close, from_scratch_prefix, last_open_macro_block};
 use super::format::normalize_recipe_aliases;
-use super::{combine_configs, truthy};
+use super::{combine_configs, read_config, truthy};
+
+const CPU_CONSTRAINTS_FEATURE: &str = "%define _obs_feature_exclude_cpu_constraints 1\n";
 
 /// Target repository and instance settings for rendering `_buildconfig`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,8 +38,61 @@ pub struct ConfigLayer<'config> {
 /// The OBSR Debian recipe alias is normalized in the rendered text.
 #[must_use]
 pub fn concat_configs(ctx: &BuildConfigContext<'_>, path: &[ConfigLayer<'_>]) -> String {
+    render_configs(ctx, path, "").0
+}
+
+/// Renders a build config for the architectures of an OBSR repository.
+///
+/// Makes the scheduler's feature macro available when it affects the config,
+/// and normalizes expanded Debian aliases when all the supplied architectures
+/// select Debian. The original macro expressions and bodies are preserved.
+#[must_use]
+pub fn concat_configs_for_arches<'arch>(
+    ctx: &BuildConfigContext<'_>,
+    path: &[ConfigLayer<'_>],
+    arches: impl IntoIterator<Item = &'arch [u8]>,
+) -> String {
+    let mut arches = arches.into_iter().peekable();
+    if arches.peek().is_none() {
+        return concat_configs(ctx, path);
+    }
+    let (mut text, macro_block) = render_configs(ctx, path, CPU_CONSTRAINTS_FEATURE);
+    let mut uses_feature = false;
+    let mut all_debian = true;
+    let mut aliased = false;
+    for arch in arches {
+        let config = read_config(arch, text.as_bytes());
+        aliased |= config.recipe_type == "deb";
+        all_debian &= matches!(config.recipe_type.as_slice(), b"dsc" | b"deb");
+        // Keep the stock srcserver output when this scheduler macro makes no
+        // difference to the parsed config.
+        if !uses_feature {
+            uses_feature =
+                config != read_config(arch, &text.as_bytes()[CPU_CONSTRAINTS_FEATURE.len()..]);
+        }
+        if uses_feature && !all_debian {
+            break;
+        }
+    }
+    if aliased && all_debian {
+        // Only the effective Type changes; its expression can still be used by
+        // subsequent directives, and obs-build must not read the override as a macro.
+        let at = macro_block.unwrap_or(text.len());
+        text.insert_str(at, "\nType: dsc\n");
+    }
+    if !uses_feature {
+        drop(text.drain(..CPU_CONSTRAINTS_FEATURE.len()));
+    }
+    text
+}
+
+fn render_configs(
+    ctx: &BuildConfigContext<'_>,
+    path: &[ConfigLayer<'_>],
+    preamble: &str,
+) -> (String, Option<usize>) {
     let project = ctx.project;
-    let mut config = format!("%define _project {project}\n");
+    let mut config = format!("{preamble}%define _project {project}\n");
     let config_init_len = config.len();
     let mut macros = String::new();
     append_project_macros(&mut macros, ctx);
@@ -115,7 +170,8 @@ pub fn concat_configs(ctx: &BuildConfigContext<'_>, path: &[ConfigLayer<'_>]) ->
     if !macros.is_empty() {
         write!(config, "\nMacros:\n{macros}").expect("formatting into a String is infallible");
     }
-    normalize_recipe_aliases(config)
+    let macro_block = normalize_recipe_aliases(&mut config);
+    (config, macro_block)
 }
 
 fn append_project_macros(macros: &mut String, ctx: &BuildConfigContext<'_>) {
@@ -184,10 +240,10 @@ pub fn merged_config<'a>(
     }
     let slices: Vec<_> = layers.iter().map(|layer| layer.as_bytes()).collect();
     let combined = combine_configs(&slices);
-    let mut text =
-        format!("%define _project {target}\n%define _obs_feature_exclude_cpu_constraints 1\n");
+    let mut text = format!("%define _project {target}\n{CPU_CONSTRAINTS_FEATURE}");
     write!(text, "{combined}").expect("formatting into a String is infallible");
-    Some(normalize_recipe_aliases(text))
+    normalize_recipe_aliases(&mut text);
+    Some(text)
 }
 
 /// Separates a scheduler config's leading `FromScratch:` line and its preamble.

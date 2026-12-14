@@ -51,6 +51,8 @@ pub struct Expanded {
     pub sccs: Vec<Vec<MultibuildName>>,
     /// Header source names used for ordering when different from the OBS package name.
     pub source_names: BTreeMap<MultibuildName, MultibuildName>,
+    /// Readiness keys for remote binaries whose worker pin names a different producer.
+    pub(crate) remote_sources: HashMap<String, MultibuildName>,
     /// Build inputs or rebuild-dependency expansion errors, keyed by OBS package name.
     ///
     /// The job writer adds the shared configuration and enqueue-time fields.
@@ -115,7 +117,7 @@ impl Expanded {
                     BinaryOrigin {
                         file: matched.then_some(stored.file.filename),
                         producer: stored.package,
-                        remote_rpm: !local && self.format == RepositoryFormat::Rpm,
+                        local,
                     },
                 );
             }
@@ -125,14 +127,25 @@ impl Expanded {
         }
         for info in self.packages.values_mut().filter_map(|r| r.as_mut().ok()) {
             for dep in &mut info.build_dependencies {
-                if let Some(origin) = dep.name.as_deref().and_then(|name| origins.get(name)) {
+                if let Some(name) = dep.name.as_deref()
+                    && let Some(origin) = origins.get(name)
+                {
                     dep.binary.clone_from(&origin.file);
                     match &origin.producer {
-                        Producer::Package(owner) if !origin.remote_rpm => {
-                            dep.package = Some(owner.clone());
+                        Producer::Package(owner)
+                            if (origin.local || self.format != RepositoryFormat::Rpm)
+                                && dep.package.as_ref() != Some(owner) =>
+                        {
+                            let source = dep.package.replace(owner.clone());
+                            if !origin.local
+                                && let Some(source) = source
+                                && !self.remote_sources.contains_key(name)
+                            {
+                                self.remote_sources.insert(name.to_owned(), source);
+                            }
                         }
                         Producer::Volatile => dep.package = None,
-                        // Remote RPM readiness still uses the physical header's source.
+                        // Remote RPM job XML retains the physical header's source.
                         Producer::Package(_) => {}
                     }
                 }
@@ -145,7 +158,7 @@ impl Expanded {
 struct BinaryOrigin {
     file: Option<FileName>,
     producer: Producer,
-    remote_rpm: bool,
+    local: bool,
 }
 
 #[derive(Debug)]
@@ -477,6 +490,7 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
         cycles: order.cycles,
         sccs: order.sccs,
         source_names: order.source_names,
+        remote_sources: HashMap::new(),
         packages,
         build_errors,
     })
@@ -596,7 +610,14 @@ fn solve_buildinfo(
         }
     }
     let hashes = load_repositories(input, &mut pool).map_err(BuildInfoIssue::Unavailable)?;
-    let previous_subpacks = subpackages(options.name, recipe, &hashes);
+    // A repository POST has no OBS producer. Its map key is not an Arch
+    // package identity; other recipe types look up the parsed source name.
+    let anonymous_arch = options.repository_upload && recipe.kind == RecipeType::Arch;
+    let previous_subpacks = if anonymous_arch {
+        &[][..]
+    } else {
+        subpackages(options.name, recipe, &hashes)
+    };
     let mut config = config_for_solv(&input.config).map_err(broken_config)?;
     if options.debug {
         config.expand_debug = 4; // Capture without printing user-controlled trace text.
@@ -644,7 +665,7 @@ fn solve_buildinfo(
         .as_ref()
         .expect("dependencies resolved after install checks")
         .lists;
-    let producers = if options.internal {
+    let producers = if options.internal && !anonymous_arch {
         let source = source_name(options.name, recipe);
         HashMap::from([(source, info.package.as_ref())])
     } else {

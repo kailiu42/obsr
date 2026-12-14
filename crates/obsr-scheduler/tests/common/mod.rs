@@ -609,6 +609,28 @@ impl Fixture {
         Ok(())
     }
 
+    pub async fn import_binary(
+        &self,
+        project: &str,
+        lease: JobLease,
+        binary: BinaryInfo,
+        format: RepositoryFormat,
+    ) -> Result<()> {
+        let mut tx = self.pool().begin().await?;
+        import_job(
+            &mut tx,
+            self.repo_shard,
+            lease,
+            BuildOutcome::Succeeded,
+            Some((binary, format)),
+        )
+        .await?;
+        let snapshot = read_solv(&mut tx, project, &self.target(project).target, format).await?;
+        tx.commit().await?;
+        self.solv.store(project, snapshot);
+        Ok(())
+    }
+
     pub async fn change_source(&self, project: &str, package: &str) -> Result<()> {
         self.commit_source(project, package, 2, NEW_SOURCE, None)
             .await
@@ -735,7 +757,7 @@ impl Fixture {
                     shard,
                     lease,
                     BuildOutcome::Succeeded,
-                    Some(binary),
+                    Some((binary, RepositoryFormat::Rpm)),
                 ))
             }),
         );
@@ -811,7 +833,7 @@ async fn import_job(
     shard: i64,
     lease: JobLease,
     outcome: BuildOutcome,
-    binary: Option<BinaryInfo>,
+    binary: Option<(BinaryInfo, RepositoryFormat)>,
 ) -> Result<()> {
     PgBuildJobs.commit_result(tx, lease, &outcome, &[]).await?;
     let mut claims = PgBuildJobs.claim_imports(tx, shard, 1).await?;
@@ -879,7 +901,7 @@ async fn import_job(
             )
             .await?;
     }
-    if let Some(binary) = binary {
+    if let Some((binary, format)) = binary {
         let target = &import.target;
         let generation = PgBinaries.full_generation(tx, target).await?;
         let file = binary_file(
@@ -888,18 +910,11 @@ async fn import_job(
                 id: import.job.id,
                 attempt: import.job.attempt,
             },
-            RepositoryFormat::Rpm,
+            format,
         )?;
         let producer = Producer::Package(import.package_name);
-        let (generation, entries) = replace_results(
-            tx,
-            target,
-            &producer,
-            &[file],
-            generation,
-            RepositoryFormat::Rpm,
-        )
-        .await?;
+        let (generation, entries) =
+            replace_results(tx, target, &producer, &[file], generation, format).await?;
         let changes: Vec<_> = entries.into_iter().map(FullChange::Select).collect();
         PgBinaries
             .update_full_entries(tx, target, &changes, generation)

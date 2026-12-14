@@ -17,14 +17,25 @@ use obsr_model::xml::{self, BuildInfo};
 
 const REQUESTED: &str = "Factory:Branch";
 
+async fn assigned_build_info(fixture: &Fixture, project: &str) -> Result<BuildInfo> {
+    let lease = fixture.claim(project, "app").await?;
+    let mut conn = fixture.pool().acquire().await?;
+    let inputs = PgBuildJobs
+        .dispatch_inputs(&mut conn, lease.job.id)
+        .await?
+        .context("assigned job")?;
+    Ok(xml::from_str(&inputs.buildinfo)?)
+}
+
 #[tokio::test]
-async fn inherited_debian_alias_is_canonical_only_in_the_queued_config() -> Result<()> {
+async fn inherited_macro_expanded_debian_alias_is_canonical_in_the_queued_config() -> Result<()> {
     let mut fixture = Fixture::start_inline(
         r#"
 projects:
   Base:
     config: |
-      Type: deb
+      %define recipe deb
+      Type: %{recipe}
       Repotype: debian
       Macros:
       %deb_build_profiles nocheck
@@ -44,7 +55,6 @@ projects:
     .await?;
     let checked = fixture.check("Branch").await?;
     assert_eq!(checked.created, 1, "{:?}", checked.state);
-    let lease = fixture.claim("Branch", "app").await?;
     let mut conn = fixture.pool().acquire().await?;
     let raw = PgProjectConfigs
         .get(&mut conn, fixture.target("Base").project_id, None)
@@ -52,24 +62,60 @@ projects:
         .context("stored project config")?;
     assert_eq!(
         raw.content,
-        "Type: deb\nRepotype: debian\nMacros:\n%deb_build_profiles nocheck\n"
+        "%define recipe deb\nType: %{recipe}\nRepotype: debian\nMacros:\n%deb_build_profiles nocheck\n"
     );
-    let inputs = PgBuildJobs
-        .dispatch_inputs(&mut conn, lease.job.id)
-        .await?
-        .context("assigned job")?;
     drop(conn);
-    let job: BuildInfo = xml::from_str(&inputs.buildinfo)?;
-    let text = job.config.context("worker config")?;
+    let job = assigned_build_info(&fixture, "Branch").await?;
+    let text = job.config.as_deref().context("worker config")?;
     assert!(text.contains("\nType: dsc\n"));
+    assert!(text.contains("\n%define recipe deb\nType: %{recipe}\n"));
     assert!(text.contains("\n%deb_build_profiles nocheck\n"));
-    let config = prjconf::read_config(ARCH.as_bytes(), text.as_bytes());
+    let arch = job.arch.as_ref().context("assigned architecture")?;
+    let config = prjconf::read_config(arch.as_str().as_bytes(), text.as_bytes());
+    assert_eq!(config.parse_error, None);
     assert_eq!(
         prjconf::effective_format(&config),
         Ok(prjconf::RepositoryFormat::Debian)
     );
     assert!(job.build_dependencies.is_empty());
     assert_eq!(job.file.as_deref(), Some("debian.control"));
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduler_feature_guarded_rpm_type_is_visible_in_the_queued_config() -> Result<()> {
+    let mut fixture = Fixture::start_inline(
+        r#"
+projects:
+  Main:
+    config: |
+      %if 0%{?_obs_feature_exclude_cpu_constraints}
+      Type: spec
+      %endif
+    packages:
+      app:
+        files:
+          app.spec: |
+            Name: app
+            Version: 1
+            Release: 1
+"#,
+    )
+    .await?;
+    let checked = fixture.check("Main").await?;
+    assert_eq!(checked.created, 1, "{:?}", checked.state);
+    let job = assigned_build_info(&fixture, "Main").await?;
+    let text = job.config.as_deref().context("worker config")?;
+    let arch = job.arch.as_ref().context("assigned architecture")?;
+    // ResolveInputs parses the stored job config independently of the scheduler.
+    let config = prjconf::read_config(arch.as_str().as_bytes(), text.as_bytes());
+    assert_eq!(config.parse_error, None);
+    assert_eq!(
+        prjconf::effective_format(&config),
+        Ok(prjconf::RepositoryFormat::Rpm)
+    );
+    assert_eq!(job.file.as_deref(), Some("app.spec"));
     fixture.close().await;
     Ok(())
 }

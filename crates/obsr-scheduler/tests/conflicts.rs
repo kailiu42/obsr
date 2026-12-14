@@ -4,7 +4,8 @@ mod common;
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
-use common::{ARCH, Fixture, binary};
+use common::{ARCH, Fixture, HDR, binary};
+use obsr_buildrecipe::prjconf::RepositoryFormat;
 use obsr_db::build::{
     binaries::{BinaryRepository, PgBinaries},
     meta::{BuildMetaRepository, PgBuildMeta},
@@ -218,6 +219,103 @@ async fn new_job_using_replaced_binary_retries() -> Result<()> {
 }
 
 #[tokio::test]
+async fn remote_debian_rebuild_blocks_by_header_source_and_pins_actual_producer() -> Result<()> {
+    let mut f = Fixture::start_inline(
+        r#"
+projects:
+  Upstream:
+    config: "Type: dsc"
+    packages:
+      wrapper:
+        files:
+          wrapper.dsc: |
+            Format: 3.0 (quilt)
+            Source: libfoo
+            Version: 1-2
+  Downstream:
+    config: "Type: dsc"
+    paths: [Upstream]
+    packages:
+      consumer:
+        files:
+          consumer.dsc: |
+            Format: 3.0 (quilt)
+            Source: consumer
+            Version: 1-2
+            Build-Depends: libfoo-dev
+"#,
+    )
+    .await?;
+    let upstream = "Upstream";
+    let downstream = "Downstream";
+    let producer = "wrapper";
+    let source = "libfoo";
+    let dependency = "libfoo-dev";
+    let consumer: MultibuildName = CONSUMER.parse()?;
+    let deb = |digest| {
+        let mut info = binary(dependency, source, digest);
+        info.arch = "all".into();
+        info
+    };
+
+    assert_eq!(f.check(upstream).await?.created, 1);
+    f.import_binary(
+        upstream,
+        f.claim(upstream, producer).await?,
+        deb(HDR),
+        RepositoryFormat::Debian,
+    )
+    .await?;
+    f.change_source(upstream, producer).await?;
+    let rebuilding = f.check(upstream).await?;
+    assert_eq!(rebuilding.created, 1);
+    assert_eq!(
+        rebuilding.state.lastcheck.context("upstream checkpoint")?["notready"],
+        serde_json::json!([source])
+    );
+
+    let blocked = f.check(downstream).await?;
+    assert_eq!(blocked.created, 0);
+    let status = &blocked.state.packstatus.packages[&consumer];
+    assert_eq!(status.code, PackageCode::Blocked);
+    assert_eq!(status.details.as_deref(), Some(dependency));
+    assert_eq!(f.job_count(downstream).await?, 0);
+
+    f.import_binary(
+        upstream,
+        f.claim(upstream, producer).await?,
+        deb(CHANGED_HDR),
+        RepositoryFormat::Debian,
+    )
+    .await?;
+    assert_eq!(
+        f.check(upstream).await?.state.state,
+        RepoStateCode::Finished
+    );
+    assert_eq!(f.check(downstream).await?.created, 1);
+    let info = scheduled_buildinfo(&f, downstream, CONSUMER).await?;
+    let dep = info
+        .build_dependencies
+        .iter()
+        .find(|dep| dep.name.as_deref() == Some(dependency))
+        .context("scheduled job must pin the upstream Debian dependency")?;
+    assert_eq!(
+        dep.package.as_ref().map(MultibuildName::as_str),
+        Some(producer)
+    );
+    assert_eq!(
+        dep.binary.as_ref().map(|file| file.as_str()),
+        Some("libfoo-dev_1-2_all.deb")
+    );
+    assert_eq!(
+        dep.hdrmd5.as_ref().map(|md5| md5.as_str()),
+        Some(CHANGED_HDR)
+    );
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn uploaded_dependency_in_search_path_retries_and_uses_header_without_source() -> Result<()> {
     let mut f = Fixture::start("first_build").await?;
     let project = "Starter";
@@ -229,15 +327,7 @@ async fn uploaded_dependency_in_search_path_retries_and_uses_header_without_sour
     let clean = f.check(project).await?;
     assert!(clean.stale.is_empty());
     assert_eq!(clean.created, 1);
-    let buildinfo: String = sqlx::query_scalar(
-        "SELECT buildinfo FROM build_jobs
-         WHERE repository_id = $1 AND arch = $2 AND package_name = 'app' AND state = 'scheduled'",
-    )
-    .bind(f.target(project).target.repository_id)
-    .bind(ARCH)
-    .fetch_one(f.pool())
-    .await?;
-    let info: BuildInfo = xml::from_str(&buildinfo)?;
+    let info = scheduled_buildinfo(&f, project, "app").await?;
     let dep = info
         .build_dependencies
         .iter()
@@ -283,16 +373,7 @@ async fn assert_consumer_pins_replacement(
     name: &str,
     producer: &str,
 ) -> Result<()> {
-    let buildinfo: String = sqlx::query_scalar(
-        "SELECT buildinfo FROM build_jobs
-         WHERE repository_id = $1 AND arch = $2 AND package_name = $3 AND state = 'scheduled'",
-    )
-    .bind(f.target(project).target.repository_id)
-    .bind(ARCH)
-    .bind(CONSUMER)
-    .fetch_one(f.pool())
-    .await?;
-    let info: BuildInfo = xml::from_str(&buildinfo)?;
+    let info = scheduled_buildinfo(f, project, CONSUMER).await?;
     let dep = info
         .build_dependencies
         .iter()
@@ -313,4 +394,17 @@ async fn assert_consumer_pins_replacement(
         Some(CHANGED_HDR)
     );
     Ok(())
+}
+
+async fn scheduled_buildinfo(f: &Fixture, project: &str, package: &str) -> Result<BuildInfo> {
+    let buildinfo: String = sqlx::query_scalar(
+        "SELECT buildinfo FROM build_jobs
+         WHERE repository_id = $1 AND arch = $2 AND package_name = $3 AND state = 'scheduled'",
+    )
+    .bind(f.target(project).target.repository_id)
+    .bind(ARCH)
+    .bind(package)
+    .fetch_one(f.pool())
+    .await?;
+    Ok(xml::from_str(&buildinfo)?)
 }

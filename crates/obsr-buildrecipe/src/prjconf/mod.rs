@@ -15,8 +15,11 @@ use bstr::BString;
 use serde::{Serialize, Serializer};
 
 pub use combine::combine_configs;
-pub use concat::{BuildConfigContext, ConfigLayer, concat_configs, merged_config, split_reset};
-pub use directives::read_config;
+pub use concat::{
+    BuildConfigContext, ConfigLayer, concat_configs, concat_configs_for_arches, merged_config,
+    split_reset,
+};
+pub use directives::{read_config, read_obsr_config};
 pub use format::{RepositoryFormat, effective_format};
 pub use search_path::SearchPath;
 pub(crate) use substitute::default_substitute;

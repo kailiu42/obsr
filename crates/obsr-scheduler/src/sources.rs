@@ -14,7 +14,7 @@ use moka::future::Cache;
 use obsr_buildrecipe::expand::{IntrepoOptions, MemRepo};
 use obsr_buildrecipe::findfile::find_recipe;
 use obsr_buildrecipe::prjconf::{
-    BuildConfig, RepositoryFormat, effective_format, merged_config, read_config,
+    BuildConfig, RepositoryFormat, effective_format, merged_config, read_obsr_config,
 };
 use obsr_buildrecipe::recipe::{
     PackageIncludes, RecipeContext, RecipeInfo, RecipeParser, RecipeType,
@@ -1257,7 +1257,7 @@ fn validate_architectures(
     last_project: &ProjectName,
 ) -> Result<RepositoryConfigs, SetupError> {
     let parse = |arch: &Arch| {
-        let config = read_config(arch.as_str().as_bytes(), text.as_bytes());
+        let config = read_obsr_config(arch.as_str().as_bytes(), text.as_bytes());
         if let Some(error) = config.parse_error {
             return Err(SetupError::ProjectConfig(error));
         }
@@ -1527,7 +1527,7 @@ mod tests {
     #[test]
     fn exclusive_arch_uses_the_configured_target_architecture() -> Result<()> {
         let arch = "x86_64".parse()?;
-        let config = read_config(b"x86_64", b"Target: aarch64-linux");
+        let config = read_obsr_config(b"x86_64", b"Target: aarch64-linux");
         let mut recipe = RecipeInfo::default();
         recipe.exclarch = Some(vec![BString::from("aarch64")]);
         assert!(!excludes_arch(&recipe, &arch, &config));
@@ -1551,7 +1551,7 @@ mod tests {
             ),
         ] {
             for (arch, excluded) in [(&native, false), (&foreign, true)] {
-                let config = read_config(arch.as_str().as_bytes(), b"");
+                let config = read_obsr_config(arch.as_str().as_bytes(), b"");
                 let info =
                     ProductionRecipe.parse(kind, &config, recipe, &RecipeContext::default())?;
                 assert_eq!(

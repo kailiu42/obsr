@@ -10,22 +10,26 @@ use crate::{
     },
     expand::{Expanded, expand},
     jobs::Writer,
-    meta::{Compared, MetaBatch, MetaRequest, Metadata, QuickChecks},
+    meta::{Compared, MetaBatch, MetaRequest, MetaSnapshot, Metadata, QuickChecks},
     policy::{self, PackageSigning, ResolvedKey},
     sources::{Prepared, SetupError, Sources},
 };
 use anyhow::{Context, Result, anyhow, bail};
-use obsr_buildrecipe::prjconf::{BuildConfigContext, ConfigLayer, SearchPath, concat_configs};
+use obsr_buildrecipe::prjconf::{
+    BuildConfigContext, ConfigLayer, SearchPath, concat_configs_for_arches, effective_format,
+    read_config,
+};
 use obsr_db::{
     advisory,
     build::{
         BuildError, SchedulerEpoch,
         binaries::{BinaryRepository, PgBinaries},
         jobs::{BuildJobRepository, BuildJobState, CancelMode, CancelOutcome, PgBuildJobs},
+        meta::{BuildMetaRepository, PgBuildMeta},
         prpa_state::{
             PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
         },
-        scheduling::{SchedulingTarget, TargetJob, list_target_jobs},
+        scheduling::{SchedulingTarget, list_target_jobs},
     },
     config::{ConfigurationRepository, PgConfiguration},
     events::{self, NewEvent},
@@ -54,7 +58,6 @@ use std::{
 const PUBLISH_REQUEST: &str = "publish-request";
 type Targets = BTreeMap<i64, SchedulingTarget>;
 type States = BTreeMap<i64, PrpaStateUpdate>;
-type Jobs<'a> = BTreeMap<&'a MultibuildName, &'a TargetJob>;
 type Comparisons = BTreeMap<MultibuildName, Compared>;
 
 pub struct Checked {
@@ -168,7 +171,26 @@ async fn job_config(
                 .unwrap_or_default(),
         })
         .collect();
-    Ok(concat_configs(&context, &layers))
+    let arch = target.target.arch.as_str().as_bytes();
+    let text = concat_configs_for_arches(&context, &layers, [arch]);
+    let config = read_config(arch, text.as_bytes());
+    if let Some(error) = config.parse_error {
+        bail!(
+            "queued build config for {} could not be parsed: {error}",
+            prepared.target
+        );
+    }
+    let expected = effective_format(&prepared.config).map_err(anyhow::Error::msg)?;
+    let format = effective_format(&config)
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("queued build config for {}", prepared.target))?;
+    if format != expected {
+        bail!(
+            "queued build config for {} selects {format:?}, but scheduling selected {expected:?}",
+            prepared.target
+        );
+    }
+    Ok(text)
 }
 
 fn build_info<'a>(expanded: &'a Expanded, name: &MultibuildName) -> Option<&'a BuildInfo> {
@@ -232,6 +254,7 @@ fn dependencies<'a>(
                 .iter()
                 .filter(|d| d.notmeta != Some(true))
                 .filter_map(|d| {
+                    let binary = d.name.as_deref()?;
                     let source = d.package.as_ref()?;
                     let project = d.project.as_ref()?;
                     let repository = d.repository.as_ref()?;
@@ -244,10 +267,10 @@ fn dependencies<'a>(
                     let source = if is_local {
                         expanded.source_names.get(source).unwrap_or(source)
                     } else {
-                        source
+                        expanded.remote_sources.get(binary).unwrap_or(source)
                     };
                     Some(Dependency {
-                        binary: d.name.as_deref()?,
+                        binary,
                         source,
                         local: is_local,
                         remote_notready: same_arch
@@ -264,12 +287,18 @@ fn dependencies<'a>(
         .collect()
 }
 
+fn exhaustion<'a>(previous: &'a Value, name: &MultibuildName, binary: &str) -> Option<&'a Value> {
+    let exhausted = &previous["exhausted"][name.as_str()];
+    (exhausted["binary"].as_str() == Some(binary)).then_some(exhausted)
+}
+
 struct Evaluation<'a> {
     target: &'a SchedulingTarget,
     prepared: &'a Prepared,
     expanded: &'a Expanded,
     previous: &'a Value,
-    jobs: Jobs<'a>,
+    metadata: &'a MetaSnapshot,
+    current_jobs: BTreeSet<&'a MultibuildName>,
     deps: BTreeMap<MultibuildName, Vec<Dependency<'a>>>,
 }
 impl Evaluation<'_> {
@@ -282,7 +311,7 @@ impl Evaluation<'_> {
         let prepared = self.prepared;
         let expanded = self.expanded;
         let (excluded, only) = crate::expand::build_filters(&prepared.config);
-        let summaries = checker.metadata.summaries(&checker.pool, target).await?;
+        let summaries = &self.metadata.summaries;
         let previous: QuickChecks = match self.previous.get("quick") {
             Some(value) => serde::Deserialize::deserialize(value)?,
             None => QuickChecks::new(),
@@ -304,18 +333,18 @@ impl Evaluation<'_> {
                 } else {
                     Recipe::Missing
                 };
-                let exhausted = &self.previous["exhausted"][name.as_str()];
                 let meta = compared.get(name);
-                let exhausted_at = exhausted["at"].as_i64().filter(|_| {
-                    package
-                        .srcmd5
-                        .as_ref()
-                        .is_some_and(|src| Some(src.as_str()) == exhausted["srcmd5"].as_str())
-                        && exhausted["meta_md5"].as_str().is_none_or(|digest| {
-                            meta.and_then(|m| m.job_meta.as_ref())
-                                .is_some_and(|m| m.md5.as_str() == digest)
+                let exhausted_at = exhaustion(self.previous, name, expanded.format.binary())
+                    .and_then(|exhausted| {
+                        exhausted["at"].as_i64().filter(|_| {
+                            package.srcmd5.as_ref().is_some_and(|src| {
+                                Some(src.as_str()) == exhausted["srcmd5"].as_str()
+                            }) && exhausted["meta_md5"].as_str().is_none_or(|digest| {
+                                meta.and_then(|m| m.job_meta.as_ref())
+                                    .is_some_and(|m| m.md5.as_str() == digest)
+                            })
                         })
-                });
+                    });
                 packages.insert(
                     name.clone(),
                     PackageInput {
@@ -325,10 +354,7 @@ impl Evaluation<'_> {
                         flags: &package.flags,
                         source_error: package.source_error(),
                         recipe,
-                        current_job: self.jobs.get(name).is_some_and(|job| {
-                            Some(&job.srcmd5) == package.srcmd5.as_ref()
-                                && job.cancel_mode != Some(CancelMode::Discard)
-                        }),
+                        current_job: self.current_jobs.contains(name),
                         expansion_error: expanded
                             .packages
                             .get(name)
@@ -381,7 +407,8 @@ impl Evaluation<'_> {
                         source,
                         dependencies: &info.build_dependencies,
                         subpackages: &info.subpackages,
-                        force_generate: !self.previous["exhausted"][name.as_str()].is_null(),
+                        force_generate: exhaustion(self.previous, name, expanded.format.binary())
+                            .is_some(),
                     },
                 );
             }
@@ -396,7 +423,8 @@ impl Evaluation<'_> {
                     MetaBatch {
                         requests: &requests,
                         previous: &previous,
-                        summaries: &summaries,
+                        summaries,
+                        formats: &self.metadata.formats,
                         now,
                         format: self.expanded.format,
                     },
@@ -527,10 +555,27 @@ impl Checker {
             Err(e) => return self.broken(epoch, target, old, e.to_string()).await,
         };
         let mut conn = self.pool.acquire().await?;
-        let by_package: Jobs<'_> = jobs.iter().map(|job| (&job.package_name, job)).collect();
         let replaced = expanded
-            .resolve_producers(&mut conn, &path, |name| by_package.contains_key(name))
+            .resolve_producers(&mut conn, &path, |name| {
+                jobs.binary_search_by(|job| job.package_name.cmp(name))
+                    .is_ok()
+            })
             .await?;
+        let mut current_jobs = BTreeSet::new();
+        let mut other_formats = BTreeSet::new();
+        for job in &jobs {
+            if self.metadata.job_format(&mut conn, job.job.id).await? != Some(expanded.format) {
+                other_formats.insert(job.job.id);
+            } else if job.cancel_mode != Some(CancelMode::Discard)
+                && prepared
+                    .packages
+                    .get(&job.package_name)
+                    .is_some_and(|p| p.srcmd5.as_ref() == Some(&job.srcmd5))
+            {
+                current_jobs.insert(&job.package_name);
+            }
+        }
+        let metadata = self.metadata.snapshot(&mut conn, target, previous).await?;
         let now = crate::clock(&mut conn).await?;
         drop(conn);
         let mut stale = BTreeSet::new();
@@ -542,7 +587,8 @@ impl Checker {
             prepared: &prepared,
             expanded: &expanded,
             previous,
-            jobs: by_package,
+            metadata: &metadata,
+            current_jobs,
             deps: dependencies(&expanded, &path, states),
         };
         let (mut result, compared) = evaluation.decide(self, now).await?;
@@ -635,29 +681,34 @@ impl Checker {
         let mut reserved = BTreeMap::new();
         for job in &current {
             let name = &job.package_name;
-            let cancel = match result.decisions.get(name) {
-                None | Some(Decision::Build(_)) => true,
-                Some(Decision::Status(status)) => match status.code {
-                    PackageCode::Disabled | PackageCode::Excluded | PackageCode::Locked => true,
-                    PackageCode::Blocked | PackageCode::Broken | PackageCode::Unresolvable => {
-                        job.state == BuildJobState::Scheduled
-                    }
-                    _ => prepared
-                        .packages
-                        .get(name)
-                        .is_some_and(|p| p.srcmd5.as_ref() != Some(&job.srcmd5)),
-                },
-                Some(Decision::NeedsMeta) => bail!("unresolved decision"),
-            };
+            let cancel = other_formats.contains(&job.job.id)
+                || match result.decisions.get(name) {
+                    None | Some(Decision::Build(_)) => true,
+                    Some(Decision::Status(status)) => match status.code {
+                        PackageCode::Disabled | PackageCode::Excluded | PackageCode::Locked => true,
+                        PackageCode::Blocked | PackageCode::Broken | PackageCode::Unresolvable => {
+                            job.state == BuildJobState::Scheduled
+                        }
+                        _ => prepared
+                            .packages
+                            .get(name)
+                            .is_some_and(|p| p.srcmd5.as_ref() != Some(&job.srcmd5)),
+                    },
+                    Some(Decision::NeedsMeta) => bail!("unresolved decision"),
+                };
             if !cancel {
                 continue;
             }
             let outcome = match job.state {
-                BuildJobState::Signing | BuildJobState::Finished => {
-                    PgBuildJobs
-                        .cancel(&mut tx, epoch, job.job, CancelMode::Discard)
-                        .await?
-                }
+                BuildJobState::Signing | BuildJobState::Finished => PgBuildJobs
+                    .cancel(&mut tx, epoch, job.job, CancelMode::Discard)
+                    .await
+                    .map_err(|error| match error {
+                        BuildError::InvalidTransition => {
+                            anyhow!(CheckConflict::new(ConflictCause::Jobs))
+                        }
+                        _ => error.into(),
+                    })?,
                 _ => {
                     PgBuildJobs
                         .cancel_package(&mut tx, epoch, &target.target, name, CancelMode::Discard)
@@ -686,9 +737,9 @@ impl Checker {
                         digests.insert(name.clone(), digest);
                     }
                     if status.code == PackageCode::Failed
-                        && !previous["exhausted"][name.as_str()].is_null()
+                        && let Some(record) = exhaustion(previous, &name, expanded.format.binary())
                     {
-                        exhausted.insert(name.clone(), &previous["exhausted"][name.as_str()]);
+                        exhausted.insert(name.clone(), record);
                     }
                     status
                 }
@@ -719,6 +770,18 @@ impl Checker {
                 Decision::NeedsMeta => return Err(anyhow!("missing comparison for {name}")),
             };
             statuses.insert(name, status);
+        }
+        // A wrong-format job is not a readiness blocker, but it may have
+        // imported between our metadata snapshot and the cancellation pass.
+        if result.state == RepoStateCode::Finished
+            && !other_formats.is_empty()
+            && PgBuildMeta
+                .list(&mut tx, &target.target)
+                .await?
+                .iter()
+                .ne(metadata.summaries.values())
+        {
+            stale.insert(ConflictCause::Meta);
         }
         // Serialize completion with Begin/Unpublish even without a publication
         // row. All final reads happen after waiting for this lock.
@@ -786,7 +849,7 @@ impl Checker {
             .iter()
             .filter_map(|(name, c)| c.quick.as_ref().map(|q| (name, q)))
             .collect();
-        let mut lastcheck = json!({"notready":result.notready,"quick":quick,"published_generation":published,"reserved":reserved,"jobs":digests,"exhausted":exhausted,"packagechange":changes});
+        let mut lastcheck = json!({"notready":result.notready,"quick":quick,"import_formats":metadata.formats,"published_generation":published,"reserved":reserved,"jobs":digests,"exhausted":exhausted,"packagechange":changes});
         if completion == Publication::Finished {
             let policy::Snapshot { policy, digest } =
                 publication_policy.context("finished check missing publication policy")?;
