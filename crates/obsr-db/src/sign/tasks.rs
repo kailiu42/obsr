@@ -3,8 +3,11 @@ use std::time::Duration;
 use futures_util::TryStreamExt;
 use obsr_model::types::{Attempt as JobAttempt, JobId};
 use sqlx::PgPool;
+use sqlx::types::Json;
 use time::OffsetDateTime;
 
+use super::SignedOutputs;
+use crate::build::jobs::ResultFile;
 use crate::dispatch::DispatchQueue;
 use crate::error::constraint;
 use crate::lease::{Attempt, Claim, LeaseLost};
@@ -73,10 +76,17 @@ pub struct SignTask {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SignOutcome<'data> {
-    /// Files were signed using the given OpenPGP fingerprint.
+    /// Legacy signing with no separate output manifest.
     Succeeded {
         /// Hexadecimal fingerprint of the key used.
         key_fingerprint: &'data str,
+    },
+    /// Signing produced attempt-specific companions or replacements.
+    SucceededWithOutputs {
+        /// Hexadecimal fingerprint of the key used.
+        key_fingerprint: &'data str,
+        /// Complete mapping from Worker files to signed outputs.
+        outputs: &'data SignedOutputs,
     },
     /// The attempt encountered a permanent signing failure.
     Failed {
@@ -165,6 +175,9 @@ pub enum SignTaskError {
     /// The fingerprint is not a supported OpenPGP fingerprint.
     #[error("signing key fingerprint must contain 40 or 64 hexadecimal digits")]
     InvalidFingerprint,
+    /// The signed outputs do not match the committed files or this attempt.
+    #[error("invalid signed outputs: {0}")]
+    InvalidOutputs(&'static str),
     /// The failure diagnostic contains a NUL byte.
     #[error("signing failure diagnostic must not contain a NUL byte")]
     InvalidDiagnostic,
@@ -202,35 +215,38 @@ impl PgSignTaskQueue {
     /// # Errors
     ///
     /// Returns [`SignTaskError::LeaseLost`] if the claim is stale or expired, or an error if
-    /// the fingerprint is invalid, the diagnostic contains a NUL byte, or storage fails.
+    /// the fingerprint or outputs are invalid, the diagnostic contains a NUL byte, or storage fails.
     pub async fn complete(
         &self,
         claim: &Claim<SignTask>,
         outcome: SignOutcome<'_>,
     ) -> Result<SignCompletion, SignTaskError> {
-        let (fingerprint, error) = match outcome {
-            SignOutcome::Succeeded { key_fingerprint } => {
-                if key_fingerprint.contains('\0') {
-                    return Err(SignTaskError::InvalidFingerprint);
-                }
-                (Some(key_fingerprint), None)
-            }
+        let (fingerprint, outputs, error) = match outcome {
+            SignOutcome::Succeeded { key_fingerprint } => (Some(key_fingerprint), None, None),
+            SignOutcome::SucceededWithOutputs {
+                key_fingerprint,
+                outputs,
+            } => (Some(key_fingerprint), Some(outputs), None),
             SignOutcome::Failed { error } => {
                 if error.contains('\0') {
                     return Err(SignTaskError::InvalidDiagnostic);
                 }
-                (None, Some(error))
+                (None, None, Some(error))
             }
         };
+        if fingerprint.is_some_and(|value| value.contains('\0')) {
+            return Err(SignTaskError::InvalidFingerprint);
+        }
         let mut tx = self.pool.begin().await?;
 
         // Job cancellation and repository deletion take job locks before task locks.
-        let shard = sqlx::query_scalar!(
+        let row = sqlx::query!(
             r#"
             WITH locked_job AS MATERIALIZED (
                 SELECT j.id, j.state, j.attempt
                 FROM sign_tasks AS t JOIN build_jobs AS j ON j.id = t.job_id
                 WHERE t.id = $1 AND t.attempt = $2 AND t.state = 'running'
+                  AND t.job_id = $5 AND t.job_attempt = $6
                   AND t.lease_expires_at > now()
                 FOR UPDATE OF j
             ), locked_task AS MATERIALIZED (
@@ -247,6 +263,7 @@ impl PgSignTaskQueue {
                         ELSE 'failed'
                     END,
                     key_fingerprint = CASE WHEN locked_task.needs_signing THEN $3 END,
+                    signed_outputs = CASE WHEN locked_task.needs_signing THEN $7::jsonb END,
                     last_error = CASE WHEN locked_task.needs_signing THEN $4::text ELSE t.last_error END,
                     lease_owner = NULL, lease_expires_at = NULL,
                     updated_at = clock_timestamp(), finished_at = clock_timestamp()
@@ -262,26 +279,44 @@ impl PgSignTaskQueue {
                 FROM settled
                 WHERE j.id = settled.job_id AND j.attempt = settled.job_attempt
                   AND j.state = 'signing' AND settled.state IN ('succeeded', 'failed')
-                RETURNING j.repo_shard_id
+                RETURNING j.repo_shard_id,
+                          CASE WHEN settled.state = 'succeeded' THEN j.manifest END AS manifest
             )
-            SELECT finished.repo_shard_id AS "repo_shard_id?"
+            SELECT finished.repo_shard_id AS "repo_shard_id?",
+                   finished.manifest AS "manifest?: Json<Vec<ResultFile>>"
             FROM settled LEFT JOIN finished ON true
             "#,
             claim.id,
             claim.attempt.number(),
             fingerprint,
             error,
+            claim.item.job_id.get(),
+            i32::try_from(claim.item.job_attempt.get()).map_err(|_| lost(claim))?,
+            outputs.map(Json) as _,
         )
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| lost(claim))?;
 
-        let completion = if let Some(shard) = shard {
+        let completion = if let Some(shard) = row.repo_shard_id {
+            // Validate against the exact locked submission before publishing either write.
+            let completion = if fingerprint.is_some() {
+                let Json(manifest) = row
+                    .manifest
+                    .ok_or(SignTaskError::InvalidOutputs("missing submission"))?;
+                if let Some(outputs) = outputs {
+                    outputs
+                        .validate(&manifest, claim.attempt.number())
+                        .map_err(SignTaskError::InvalidOutputs)?;
+                } else if SignedOutputs::requires_signing(&manifest) {
+                    return Err(SignTaskError::InvalidOutputs("missing signed files"));
+                }
+                SignCompletion::Succeeded
+            } else {
+                SignCompletion::Failed
+            };
             wakeup::notify(&mut tx, Topic::Dispatch, &format!("import:{shard}")).await?;
-            match outcome {
-                SignOutcome::Succeeded { .. } => SignCompletion::Succeeded,
-                SignOutcome::Failed { .. } => SignCompletion::Failed,
-            }
+            completion
         } else {
             SignCompletion::Cancelled
         };

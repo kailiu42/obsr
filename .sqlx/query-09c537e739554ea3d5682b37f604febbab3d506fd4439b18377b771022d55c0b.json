@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT repository_id, current_snapshot, generation, state, last_error, published_at,\n                    inputs, served_empty\n             FROM published_repos WHERE repository_id = $1",
+  "query": "SELECT repository_id, current_snapshot, generation, state, last_error, published_at,\n                    inputs, served_empty, policy_digest\n             FROM published_repos WHERE repository_id = $1",
   "describe": {
     "columns": [
       {
@@ -90,6 +90,17 @@
             "name": "served_empty"
           }
         }
+      },
+      {
+        "ordinal": 8,
+        "name": "policy_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "published_repos",
+            "name": "policy_digest"
+          }
+        }
       }
     ],
     "parameters": {
@@ -105,8 +116,9 @@
       true,
       true,
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "a5ab0f17c57c440dbd51af93cd43ba8a85db55b94489efbb74d6ba0fca5c2a69"
+  "hash": "09c537e739554ea3d5682b37f604febbab3d506fd4439b18377b771022d55c0b"
 }

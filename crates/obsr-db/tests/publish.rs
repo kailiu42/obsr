@@ -4,11 +4,11 @@ use obsr_db::advisory;
 use obsr_db::build::Target;
 use obsr_db::publish::{
     PgPublishWithdrawals, PgPublishedRepos, PublishError, PublishInputs, PublishState,
-    PublishWithdrawalRepository, PublishedRepoRepository,
+    PublishWithdrawalRepository, PublishedRepoRepository, SnapshotPublication,
 };
 use obsr_db::testing::TestDb;
 use obsr_db::transitions::StateMachine;
-use obsr_model::types::Arch;
+use obsr_model::types::{Arch, Sha256};
 
 #[path = "common/transitions.rs"]
 mod transitions;
@@ -167,6 +167,12 @@ async fn stale_publishers_cannot_switch_fail_or_unpublish_a_newer_snapshot() {
         ("x86_64".parse().expect("valid arch"), 5),
         ("aarch64".parse().expect("valid arch"), 8),
     ]);
+    let policy: Sha256 = "a".repeat(64).parse().expect("valid policy digest");
+    let snapshot = SnapshotPublication {
+        snapshot: "snapshot-2",
+        inputs: &inputs,
+        served_empty: true,
+    };
 
     let old = PgPublishedRepos
         .begin(&mut tx, repo)
@@ -179,7 +185,7 @@ async fn stale_publishers_cannot_switch_fail_or_unpublish_a_newer_snapshot() {
     assert!(current > old);
     assert!(matches!(
         PgPublishedRepos
-            .switch_snapshot(&mut tx, repo, old, "snapshot-old", &inputs, true)
+            .switch_snapshot_with_policy(&mut tx, repo, old, snapshot, &policy)
             .await,
         Err(PublishError::StaleGeneration)
     ));
@@ -194,9 +200,15 @@ async fn stale_publishers_cannot_switch_fail_or_unpublish_a_newer_snapshot() {
         Err(PublishError::StaleGeneration)
     ));
     let published = PgPublishedRepos
-        .switch_snapshot(&mut tx, repo, current, "snapshot-2", &inputs, true)
+        .switch_snapshot_with_policy(&mut tx, repo, current, snapshot, &policy)
         .await
         .expect("switch current snapshot");
+    assert!(matches!(
+        PgPublishedRepos
+            .switch_snapshot_with_policy(&mut tx, repo, published, snapshot, &policy)
+            .await,
+        Err(PublishError::StaleGeneration)
+    ));
     assert!(matches!(
         PgPublishedRepos.unpublish(&mut tx, repo, current).await,
         Err(PublishError::StaleGeneration)
@@ -216,6 +228,7 @@ async fn stale_publishers_cannot_switch_fail_or_unpublish_a_newer_snapshot() {
     assert_eq!(before.inputs, inputs);
     assert_eq!(before.state, PublishState::Published);
     assert!(before.served_empty);
+    assert_eq!(before.policy_digest.as_ref(), Some(&policy));
 
     let retry = PgPublishedRepos
         .begin(&mut tx, repo)
@@ -226,7 +239,11 @@ async fn stale_publishers_cannot_switch_fail_or_unpublish_a_newer_snapshot() {
         .await
         .expect("load in-flight operation")
         .expect("publication exists");
+    assert_eq!(publishing.current_snapshot, before.current_snapshot);
+    assert_eq!(publishing.inputs, before.inputs);
+    assert_eq!(publishing.published_at, before.published_at);
     assert!(publishing.served_empty);
+    assert_eq!(publishing.policy_digest, before.policy_digest);
     assert!(matches!(
         PgPublishedRepos
             .mark_failed(&mut tx, repo, retry, "metadata\0write failed")
@@ -248,6 +265,7 @@ async fn stale_publishers_cannot_switch_fail_or_unpublish_a_newer_snapshot() {
     assert_eq!(failed.inputs, before.inputs);
     assert_eq!(failed.published_at, before.published_at);
     assert!(failed.served_empty);
+    assert_eq!(failed.policy_digest, before.policy_digest);
 
     let pending = PgPublishedRepos
         .begin(&mut tx, repo)
@@ -265,7 +283,7 @@ async fn stale_publishers_cannot_switch_fail_or_unpublish_a_newer_snapshot() {
         .expect("clear current snapshot");
     assert!(matches!(
         PgPublishedRepos
-            .switch_snapshot(&mut tx, repo, pending, "snapshot-late", &inputs, true)
+            .switch_snapshot_with_policy(&mut tx, repo, pending, snapshot, &policy)
             .await,
         Err(PublishError::StaleGeneration)
     ));
@@ -283,6 +301,65 @@ async fn stale_publishers_cannot_switch_fail_or_unpublish_a_newer_snapshot() {
     assert_eq!(row.last_error, None);
     assert!(row.inputs.is_empty());
     assert!(!row.served_empty);
+    assert_eq!(row.policy_digest, None);
+    drop(reader);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn publication_can_switch_only_the_policy_and_legacy_publication_clears_it() {
+    let (db, repo) = fixture().await;
+    let pool = db.db().pool();
+    let inputs = PublishInputs::from([("x86_64".parse().expect("valid arch"), 5)]);
+    let snapshot = SnapshotPublication {
+        snapshot: "snapshot-policy",
+        inputs: &inputs,
+        served_empty: false,
+    };
+    let first: Sha256 = "a".repeat(64).parse().expect("valid first policy digest");
+    let second: Sha256 = "b".repeat(64).parse().expect("valid second policy digest");
+    let mut reader = pool.acquire().await.expect("open separate reader");
+
+    for policy in [Some(&first), Some(&second), None] {
+        let mut tx = pool.begin().await.expect("begin publisher transaction");
+        let publishing = PgPublishedRepos
+            .begin(&mut tx, repo)
+            .await
+            .expect("start publication");
+        let published = match policy {
+            Some(digest) => {
+                PgPublishedRepos
+                    .switch_snapshot_with_policy(&mut tx, repo, publishing, snapshot, digest)
+                    .await
+            }
+            None => {
+                PgPublishedRepos
+                    .switch_snapshot(
+                        &mut tx,
+                        repo,
+                        publishing,
+                        snapshot.snapshot,
+                        &inputs,
+                        snapshot.served_empty,
+                    )
+                    .await
+            }
+        }
+        .expect("switch snapshot");
+        tx.commit().await.expect("commit publication");
+
+        let served = PgPublishedRepos
+            .get(&mut reader, repo)
+            .await
+            .expect("read committed publication")
+            .expect("publication exists");
+        assert_eq!(served.generation, published);
+        assert_eq!(served.current_snapshot.as_deref(), Some(snapshot.snapshot));
+        assert_eq!(served.inputs, inputs);
+        assert_eq!(served.policy_digest.as_ref(), policy);
+    }
+    drop(reader);
+    db.close().await;
 }
 
 #[tokio::test]

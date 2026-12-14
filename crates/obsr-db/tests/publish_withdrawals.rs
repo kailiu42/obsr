@@ -4,11 +4,11 @@ use obsr_db::advisory;
 use obsr_db::build::Target;
 use obsr_db::build::binaries::{BinaryRepository, PgBinaries};
 use obsr_db::publish::{
-    AppliedWithdrawal, PgPublishWithdrawals, PublishError, PublishInputs,
-    PublishWithdrawalRepository, Withdrawal,
+    AppliedWithdrawal, PgPublishWithdrawals, PgPublishedRepos, PublishError, PublishInputs,
+    PublishWithdrawalRepository, PublishedRepoRepository, SnapshotPublication, Withdrawal,
 };
 use obsr_db::testing::TestDb;
-use obsr_model::types::{MultibuildName, Producer};
+use obsr_model::types::{MultibuildName, Producer, Sha256};
 use sqlx::PgTransaction;
 
 async fn fixture() -> (TestDb, i64, i64) {
@@ -234,6 +234,25 @@ async fn settlement_uses_captured_sequences_and_published_input_generations() {
             .expect("renew alpha's withdrawal after the import"),
         1
     );
+    let publishing = PgPublishedRepos
+        .begin(&mut tx, repo)
+        .await
+        .expect("start an operation for the captured snapshot");
+    let policy: Sha256 = "a".repeat(64).parse().expect("valid policy digest");
+    PgPublishedRepos
+        .switch_snapshot_with_policy(
+            &mut tx,
+            repo,
+            publishing,
+            SnapshotPublication {
+                snapshot: "snapshot-captured",
+                inputs: &old_inputs,
+                served_empty: false,
+            },
+            &policy,
+        )
+        .await
+        .expect("switch to the captured snapshot with its policy");
     assert_eq!(
         PgPublishWithdrawals
             .settle(&mut tx, repo, &captured, &old_inputs)
@@ -296,6 +315,111 @@ async fn settlement_uses_captured_sequences_and_published_input_generations() {
             .await
             .expect("check pending status after settlement")
     );
+    drop(reader);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn rollback_restores_publication_policy_and_withdrawals_together() {
+    let (db, repo, _) = fixture().await;
+    let pool = db.db().pool();
+    let target = target(repo, "x86_64");
+    let inputs = PublishInputs::from([(target.arch.clone(), 0)]);
+    let old_policy: Sha256 = "a".repeat(64).parse().expect("valid old policy digest");
+    let new_policy: Sha256 = "b".repeat(64).parse().expect("valid new policy digest");
+
+    let mut tx = pool.begin().await.expect("begin initial publication");
+    advisory::xact_lock(&mut tx, "publish", &repo.to_string())
+        .await
+        .expect("serialize publishers");
+    lock_requests(&mut tx, repo).await;
+    let publishing = PgPublishedRepos
+        .begin(&mut tx, repo)
+        .await
+        .expect("start initial publish");
+    PgPublishedRepos
+        .switch_snapshot_with_policy(
+            &mut tx,
+            repo,
+            publishing,
+            SnapshotPublication {
+                snapshot: "snapshot-old",
+                inputs: &inputs,
+                served_empty: false,
+            },
+            &old_policy,
+        )
+        .await
+        .expect("serve the initial policy");
+    PgPublishWithdrawals
+        .withdraw(&mut tx, &target, None)
+        .await
+        .expect("request a withdrawal for the next snapshot");
+    tx.commit().await.expect("commit initial publication");
+
+    let mut reader = pool.acquire().await.expect("open separate reader");
+    let before = PgPublishedRepos
+        .get(&mut reader, repo)
+        .await
+        .expect("read initial publication");
+    let [pending]: [Withdrawal; 1] = PgPublishWithdrawals
+        .list(&mut reader, repo, None)
+        .await
+        .expect("load committed withdrawal")
+        .try_into()
+        .expect("one withdrawal was requested");
+    let seq = pending.seq;
+
+    let mut tx = pool.begin().await.expect("begin replacement publication");
+    advisory::xact_lock(&mut tx, "publish", &repo.to_string())
+        .await
+        .expect("serialize publishers");
+    lock_requests(&mut tx, repo).await;
+    let publishing = PgPublishedRepos
+        .begin(&mut tx, repo)
+        .await
+        .expect("start replacement publish");
+    PgPublishedRepos
+        .switch_snapshot_with_policy(
+            &mut tx,
+            repo,
+            publishing,
+            SnapshotPublication {
+                snapshot: "snapshot-new",
+                inputs: &inputs,
+                served_empty: true,
+            },
+            &new_policy,
+        )
+        .await
+        .expect("switch snapshot before settlement");
+    assert_eq!(
+        PgPublishWithdrawals
+            .settle(&mut tx, repo, &[capture(pending)], &inputs)
+            .await
+            .expect("settle captured withdrawal in the switch transaction"),
+        1
+    );
+    tx.rollback()
+        .await
+        .expect("abort the entire switch transaction");
+
+    let after = PgPublishedRepos
+        .get(&mut reader, repo)
+        .await
+        .expect("read publication after rollback");
+    assert_eq!(
+        after, before,
+        "rollback restored the entire publication row"
+    );
+    let [row]: [Withdrawal; 1] = PgPublishWithdrawals
+        .list(&mut reader, repo, None)
+        .await
+        .expect("read withdrawal after rollback")
+        .try_into()
+        .expect("rollback preserved the captured withdrawal");
+    assert_eq!(row.seq, seq);
+    assert!(!row.applied, "rollback left the withdrawal pending");
     drop(reader);
     db.close().await;
 }

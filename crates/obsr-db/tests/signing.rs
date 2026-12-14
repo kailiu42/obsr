@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use obsr_db::build::jobs::{
     BuildJobRepository, BuildJobSelector, CancelMode, JobAttempt, NewBuildJob, PgBuildJobQueue,
-    PgBuildJobs,
+    PgBuildJobs, ResultFile,
 };
 use obsr_db::build::{SchedulerEpoch, Target};
 use obsr_db::dispatch::DispatchQueue;
@@ -18,11 +18,14 @@ use obsr_db::lease::Claim;
 use obsr_db::sign::{
     GlobalKeyInstall, NewSigningKey, PgSignTaskQueue, PgSigningKeys, PublicSigningKey,
     SignCompletion, SignDeferral, SignDeferred, SignOutcome, SignTask, SignTaskError,
-    SignTaskState, SigningKeyError, SigningKeyRepository, WrappedSecret,
+    SignTaskState, SignedFile, SignedFormat, SignedOutputs, SigningKeyError, SigningKeyRepository,
+    WrappedSecret,
 };
 use obsr_db::testing::{TestDb, expire_sign_task_lease};
 use obsr_db::wakeup::{self, PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
-use obsr_model::types::BuildOutcome;
+use obsr_model::types::{Attempt, BuildOutcome, JobId};
+use serde_json::Value;
+use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool, PgTransaction};
 use time::OffsetDateTime;
 use tokio::sync::Barrier;
@@ -1052,6 +1055,7 @@ async fn completion_finishes_live_jobs_and_cancels_tasks_for_cancelled_jobs() {
     let stored = settled(pool, failed.id).await;
     assert_eq!(stored.task_state, "failed");
     assert_eq!(stored.task_error.as_deref(), Some("signing refused"));
+    assert_eq!(stored.signed_outputs, None);
     assert_eq!(stored.job_state, "finished");
     assert_eq!(stored.result.as_deref(), Some("failed"));
     assert_eq!(stored.failure_reason.as_deref(), Some("signing refused"));
@@ -1069,6 +1073,296 @@ async fn completion_finishes_live_jobs_and_cancels_tasks_for_cancelled_jobs() {
     assert_eq!(stored.fingerprint, None);
     assert_eq!(stored.job_state, "cancelled");
     assert_eq!(stored.result, None);
+    drop(bus);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn malformed_signing_outputs_and_mismatched_claims_leave_the_lease_live() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let repo = repo_fixture(pool, "Validation").await;
+    let manifest = arch_result_files();
+    let jobs = seed_signing_jobs_with_manifest(pool, repo, 2, &manifest).await;
+    let queue = PgSignTaskQueue::new(test.db());
+    let claim = claim_one(&queue, repo.shard).await;
+    let bus = PgWakeupBus::connect(test.db())
+        .await
+        .expect("start dispatch listener");
+    let mut hints = bus
+        .subscribe(&[Topic::Dispatch])
+        .await
+        .expect("subscribe to dispatch");
+    let original = settled(pool, claim.id).await;
+    let valid = arch_outputs(&manifest, &claim);
+
+    let (_, other_job_id) = jobs
+        .into_iter()
+        .find(|&(id, _)| id != claim.id)
+        .expect("another signing job exists");
+    let mut wrong_job_id = claim.clone();
+    wrong_job_id.item.job_id = JobId::new(other_job_id);
+    let mut wrong_build_attempt = claim.clone();
+    wrong_build_attempt.item.job_attempt = Attempt::new(claim.item.job_attempt.get() - 1);
+    for mismatched in [&wrong_job_id, &wrong_build_attempt] {
+        assert!(
+            matches!(
+                queue.complete(mismatched, signed_with(V4, &valid)).await,
+                Err(SignTaskError::LeaseLost(lost))
+                    if lost.id == claim.id && lost.attempt == claim.attempt
+            ),
+            "reject a completion for a different build: {mismatched:?}",
+        );
+    }
+
+    assert!(
+        queue.complete(&claim, SIGNED).await.is_err(),
+        "legacy success must not bypass the Arch output requirement",
+    );
+    type Change = fn(&mut SignedOutputs);
+    let invalid: [(&str, Change); 9] = [
+        ("unknown version", |outputs| outputs.version += 1),
+        ("wrong signing attempt", |outputs| outputs.sign_attempt += 1),
+        ("empty list", |outputs| outputs.files.clear()),
+        ("missing signature", |outputs| {
+            outputs.files.remove(0);
+        }),
+        ("unknown source", |outputs| {
+            outputs.files[0].source_name = "missing.pkg.tar.zst".into();
+        }),
+        ("wrong source digest", |outputs| {
+            outputs.files[0].source_sha256 = outputs.files[0].sha256.clone();
+        }),
+        ("incorrect signature name", |outputs| {
+            outputs.files[0].name = outputs.files[0].source_name.clone();
+        }),
+        ("duplicate mapping", |outputs| {
+            outputs.files.push(outputs.files[0].clone());
+        }),
+        ("wrong format", |outputs| outputs.format = SignedFormat::Apk),
+    ];
+    for (case, change) in invalid {
+        let mut outputs = valid.clone();
+        change(&mut outputs);
+        assert!(
+            queue
+                .complete(&claim, signed_with(V4, &outputs))
+                .await
+                .is_err(),
+            "reject {case}: {outputs:?}",
+        );
+    }
+    assert_eq!(settled(pool, claim.id).await, original);
+    assert_dispatch_quiet(pool, &mut hints).await;
+
+    assert_eq!(
+        queue
+            .complete(&claim, signed_with(V4, &valid))
+            .await
+            .expect("the original lease accepts corrected outputs"),
+        SignCompletion::Succeeded,
+    );
+    assert_hint(&mut hints, "import", repo.shard).await;
+    drop(bus);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn signing_outputs_are_fenced_after_a_lock_wait_and_only_the_winner_is_persisted() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let repo = repo_fixture(pool, "OutputRace").await;
+    let manifest = arch_result_files();
+    let [(_, job_id)]: [_; 1] = seed_signing_jobs_with_manifest(pool, repo, 1, &manifest)
+        .await
+        .try_into()
+        .expect("one signing job");
+    let queue = PgSignTaskQueue::new(test.db());
+    let first = claim_one(&queue, repo.shard).await;
+    let first_outputs = arch_outputs(&manifest, &first);
+    let bus = PgWakeupBus::connect(test.db())
+        .await
+        .expect("start dispatch listener");
+    let mut hints = bus
+        .subscribe(&[Topic::Dispatch])
+        .await
+        .expect("subscribe to dispatch");
+
+    let mut blocker = pool.begin().await.expect("begin contended completion");
+    sqlx::query("SELECT id FROM build_jobs WHERE id = $1 FOR UPDATE")
+        .bind(job_id)
+        .execute(&mut *blocker)
+        .await
+        .expect("hold the job lock");
+    sqlx::query("SET LOCAL lock_timeout = '1s'")
+        .execute(&mut *blocker)
+        .await
+        .expect("bound the test's task update if lock order regresses");
+    let result = after_lock_release(
+        pool,
+        backend_pid(&mut blocker).await,
+        None,
+        queue.complete(&first, signed_with(V4, &first_outputs)),
+        async {
+            // The deadline is after the waiting transaction's start, but before acquisition.
+            sqlx::query("UPDATE sign_tasks SET lease_expires_at = clock_timestamp() WHERE id = $1")
+                .bind(first.id)
+                .execute(&mut *blocker)
+                .await?;
+            blocker.commit().await
+        },
+    )
+    .await;
+    assert!(
+        matches!(result, Err(SignTaskError::LeaseLost(_))),
+        "check lease expiry after acquiring the job lock: {result:?}",
+    );
+    let expired = settled(pool, first.id).await;
+    assert_eq!(expired.task_state, "running");
+    assert_eq!(expired.job_state, "signing");
+    assert_eq!(expired.fingerprint, None);
+    assert_eq!(expired.signed_outputs, None);
+    assert_dispatch_quiet(pool, &mut hints).await;
+
+    assert_eq!(
+        queue
+            .requeue_expired(&(), 1)
+            .await
+            .expect("reap the expired attempt"),
+        1,
+    );
+    assert_hint(&mut hints, "sign", repo.shard).await;
+    make_signing_task_due(pool, first.id).await;
+    let second = claim_one(&queue, repo.shard).await;
+    assert_eq!(second.id, first.id);
+    assert_eq!(second.attempt.number(), first.attempt.number() + 1);
+    assert!(
+        matches!(
+            queue
+                .complete(&first, signed_with(V4, &first_outputs))
+                .await,
+            Err(SignTaskError::LeaseLost(_))
+        ),
+        "a late signer must not settle another signer's running attempt",
+    );
+    let second_outputs = arch_outputs(&manifest, &second);
+    let mut competing_outputs = second_outputs.clone();
+    competing_outputs.files[0].size += 1;
+    let (left, right) = tokio::join!(
+        queue.complete(&second, signed_with(V4, &second_outputs)),
+        queue.complete(&second, signed_with(V6, &competing_outputs)),
+    );
+    let (fingerprint, outputs) = match (left, right) {
+        (Ok(SignCompletion::Succeeded), Err(SignTaskError::LeaseLost(_))) => (V4, &second_outputs),
+        (Err(SignTaskError::LeaseLost(_)), Ok(SignCompletion::Succeeded)) => {
+            (V6, &competing_outputs)
+        }
+        results => panic!("exactly one completion must win: {results:?}"),
+    };
+    assert_hint(&mut hints, "import", repo.shard).await;
+
+    for (claim, outputs) in [(&first, &first_outputs), (&second, outputs)] {
+        assert!(
+            matches!(
+                queue
+                    .complete(claim, signed_with(fingerprint, outputs))
+                    .await,
+                Err(SignTaskError::LeaseLost(_))
+            ),
+            "reject both late older attempts and replay of the winner",
+        );
+    }
+    let stored = settled(pool, second.id).await;
+    assert_eq!(stored.task_state, "succeeded");
+    assert_eq!(stored.job_state, "finished");
+    assert_eq!(stored.fingerprint.as_deref(), Some(fingerprint));
+    assert_eq!(
+        stored.signed_outputs,
+        Some(serde_json::to_value(outputs).expect("encode the winning outputs")),
+    );
+    assert_dispatch_quiet(pool, &mut hints).await;
+    drop(bus);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn signing_cancellation_and_rollback_do_not_publish_outputs_or_an_import_hint() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let repo = repo_fixture(pool, "OutputRollback").await;
+    let manifest = arch_result_files();
+    seed_signing_jobs_with_manifest(pool, repo, 2, &manifest).await;
+    let queue = PgSignTaskQueue::new(test.db());
+    let [rollback, cancelled]: [_; 2] = queue
+        .claim(&repo.shard, 2, LEASE, "signer")
+        .await
+        .expect("claim work")
+        .try_into()
+        .expect("two signing claims");
+    let bus = PgWakeupBus::connect(test.db())
+        .await
+        .expect("start dispatch listener");
+    let mut hints = bus
+        .subscribe(&[Topic::Dispatch])
+        .await
+        .expect("subscribe to dispatch");
+
+    // Abort at commit, after completion has done its writes and queued the notification.
+    sqlx::query(
+        "CREATE FUNCTION reject_signing_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE check_violation USING CONSTRAINT = 'reject_signing_commit';
+         END
+         $$",
+    )
+    .execute(pool)
+    .await
+    .expect("install a test-only commit failure");
+    sqlx::query(
+        "CREATE CONSTRAINT TRIGGER reject_signing_commit AFTER UPDATE ON build_jobs
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.state = 'finished')
+         EXECUTE FUNCTION reject_signing_commit()",
+    )
+    .execute(pool)
+    .await
+    .expect("defer the failure until commit");
+    let before = settled(pool, rollback.id).await;
+    let rollback_outputs = arch_outputs(&manifest, &rollback);
+    let result = queue
+        .complete(&rollback, signed_with(V4, &rollback_outputs))
+        .await;
+    assert!(
+        matches!(
+            &result,
+            Err(SignTaskError::Database(error)) if error.as_database_error()
+                .and_then(|db| db.constraint()) == Some("reject_signing_commit")
+        ),
+        "signing completion must surface the deferred commit failure: {result:?}",
+    );
+    assert_eq!(settled(pool, rollback.id).await, before);
+    assert_dispatch_quiet(pool, &mut hints).await;
+
+    let mut blocker = pool.begin().await.expect("begin cancelling the build");
+    cancel_job(&mut *blocker, &cancelled).await;
+    let cancelled_outputs = arch_outputs(&manifest, &cancelled);
+    assert_eq!(
+        after_lock_release(
+            pool,
+            backend_pid(&mut blocker).await,
+            None,
+            queue.complete(&cancelled, signed_with(V4, &cancelled_outputs)),
+            blocker.commit(),
+        )
+        .await
+        .expect("observe cancellation that commits before signing"),
+        SignCompletion::Cancelled,
+    );
+    let stored = settled(pool, cancelled.id).await;
+    assert_eq!(stored.task_state, "cancelled");
+    assert_eq!(stored.job_state, "cancelled");
+    assert_eq!(stored.fingerprint, None);
+    assert_eq!(stored.signed_outputs, None);
+    assert_dispatch_quiet(pool, &mut hints).await;
     drop(bus);
     test.close().await;
 }
@@ -2095,6 +2389,15 @@ fn seeded_finished_at() -> OffsetDateTime {
 }
 
 async fn seed_signing_jobs(pool: &PgPool, repo: Repo, count: i32) -> Vec<(i64, i64)> {
+    seed_signing_jobs_with_manifest(pool, repo, count, &[]).await
+}
+
+async fn seed_signing_jobs_with_manifest(
+    pool: &PgPool,
+    repo: Repo,
+    count: i32,
+    manifest: &[ResultFile],
+) -> Vec<(i64, i64)> {
     sqlx::query_as(
         "WITH jobs AS (
              INSERT INTO build_jobs
@@ -2102,7 +2405,8 @@ async fn seed_signing_jobs(pool: &PgPool, repo: Repo, count: i32) -> Vec<(i64, i
                   buildinfo, sign, epoch, state, attempt, result, manifest, manifest_digest,
                   committed_lease_id, committed_at, finished_at)
              SELECT $1, 'x86_64', 'pkg' || n, $2, 'job' || n, repeat('0', 32), '1-1', 1,
-                    '<buildinfo/>', true, 1, 'signing', 3, 'succeeded', '[]', sha256('[]'::bytea),
+                    '<buildinfo/>', true, 1, 'signing', 3, 'succeeded', $5::jsonb,
+                    sha256(convert_to(jsonb_build_array('succeeded', $5::jsonb)::text, 'UTF8')),
                     nextval('build_job_lease_seq'), $4::timestamptz, $4::timestamptz
              FROM generate_series(1, $3::integer) AS n
              RETURNING id, attempt, repo_shard_id
@@ -2114,9 +2418,52 @@ async fn seed_signing_jobs(pool: &PgPool, repo: Repo, count: i32) -> Vec<(i64, i
     .bind(repo.shard)
     .bind(count)
     .bind(seeded_finished_at())
+    .bind(Json(manifest))
     .fetch_all(pool)
     .await
     .expect("seed committed jobs with pending signing tasks")
+}
+
+fn arch_result_files() -> [ResultFile; 2] {
+    [
+        "pkg-1-1-x86_64.pkg.tar.zst",
+        "pkg-extra-1-1-x86_64.pkg.tar.zst",
+    ]
+    .map(|name| ResultFile {
+        name: name.into(),
+        size: 100,
+        md5: "0123456789abcdef0123456789abcdef"
+            .parse()
+            .expect("valid MD5"),
+        sha256: V6.parse().expect("valid source SHA-256"),
+    })
+}
+
+fn arch_outputs(manifest: &[ResultFile], claim: &Claim<SignTask>) -> SignedOutputs {
+    SignedOutputs {
+        version: 1,
+        format: SignedFormat::Arch,
+        sign_attempt: claim.attempt.number(),
+        files: manifest
+            .iter()
+            .map(|source| SignedFile {
+                source_name: source.name.clone(),
+                source_sha256: source.sha256.clone(),
+                name: format!("{}.sig", source.name),
+                size: 70,
+                sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+                    .parse()
+                    .expect("valid signature SHA-256"),
+            })
+            .collect(),
+    }
+}
+
+fn signed_with<'a>(key_fingerprint: &'a str, outputs: &'a SignedOutputs) -> SignOutcome<'a> {
+    SignOutcome::SucceededWithOutputs {
+        key_fingerprint,
+        outputs,
+    }
 }
 
 async fn claim_one(queue: &PgSignTaskQueue, shard: i64) -> Claim<SignTask> {
@@ -2144,10 +2491,13 @@ fn signing_job(claim: &Claim<SignTask>) -> JobAttempt {
     }
 }
 
-async fn cancel_job(pool: &PgPool, claim: &Claim<SignTask>) {
+async fn cancel_job<'executor>(
+    executor: impl sqlx::PgExecutor<'executor>,
+    claim: &Claim<SignTask>,
+) {
     sqlx::query("UPDATE build_jobs SET state = 'cancelled', result = NULL WHERE id = $1")
         .bind(claim.item.job_id.get())
-        .execute(pool)
+        .execute(executor)
         .await
         .expect("cancel job after it was claimed for signing");
 }
@@ -2156,6 +2506,7 @@ async fn cancel_job(pool: &PgPool, claim: &Claim<SignTask>) {
 struct StoredState {
     task_state: String,
     fingerprint: Option<String>,
+    signed_outputs: Option<Value>,
     task_error: Option<String>,
     attempt: i32,
     deferrals: i32,
@@ -2181,7 +2532,7 @@ impl StoredState {
 async fn settled(pool: &PgPool, task_id: i64) -> StoredState {
     sqlx::query_as(
         "SELECT t.state AS task_state, t.key_fingerprint AS fingerprint, t.last_error AS task_error,
-                t.attempt, t.deferrals, t.run_at, t.lease_owner, t.lease_expires_at,
+                t.signed_outputs, t.attempt, t.deferrals, t.run_at, t.lease_owner, t.lease_expires_at,
                 t.updated_at AS task_updated_at, t.finished_at AS task_finished_at,
                 j.state AS job_state, j.result, j.failure_reason, j.finished_at AS job_finished_at
          FROM sign_tasks AS t JOIN build_jobs AS j ON j.id = t.job_id
