@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test";
 import { anonymous, authenticated } from "../src/test/fixtures";
+import { pkg } from "../src/test/fixtures/p1";
 import { checkA11y, expect, test } from "./support/mockApi";
 
 const home = "home:alice";
@@ -178,6 +179,58 @@ test("creates a project and package, checks in source changes and rebuilds the p
     }),
   ).toBeVisible();
 });
+
+for (const [project, name] of [
+  ["Factory", "other"],
+  ["Base", "hello"],
+] as const) {
+  test(`Back discards the deletion draft from linked package ${project}/${name}`, async ({
+    page,
+  }) => {
+    // Both packages have hello.spec at revision 2, so base_rev alone cannot
+    // protect the original package from a confirmation opened on the link.
+    await page.route("/ui-api/v1/projects/Factory/packages/hello", (route) =>
+      route.fulfill({
+        json: {
+          ...pkg,
+          linkinfo: { project, package: name, rev: null, error: null },
+        },
+      }),
+    );
+    await page.route(
+      `/ui-api/v1/projects/${project}/packages/${name}`,
+      (route) => route.fulfill({ json: { ...pkg, name } }),
+    );
+    const commits: string[] = [];
+    page.on("request", (request) => {
+      if (
+        request.method() === "POST" &&
+        new URL(request.url()).pathname.endsWith("/commits")
+      )
+        commits.push(request.url());
+    });
+
+    const original = "/package/show/Factory/hello";
+    await page.goto(original);
+    const link = page.getByRole("link", { name: `${project}/${name}` });
+    await link.click();
+    await expect(page).toHaveURL(`/package/show/${project}/${name}`);
+    await expect(link).toHaveCount(0);
+    const remove = page.getByRole("button", { name: "Delete hello.spec" });
+    const dialog = page.getByRole("dialog", { name: "Delete file?" });
+    const message = dialog.getByLabel("Commit message");
+    await remove.click();
+    await message.fill("Remove from linked package only");
+
+    await page.goBack();
+    await expect(page).toHaveURL(original);
+    await expect(dialog).toHaveCount(0);
+    await expect(link).toBeVisible();
+    await remove.click();
+    await expect(message).toHaveValue("");
+    expect(commits).toEqual([]);
+  });
+}
 
 test("a project rebuild defaults to all targets", async ({ page, writes }) => {
   writes.seedFactory();
