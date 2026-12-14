@@ -14,7 +14,7 @@ use axum::{
 use build_control::{Call, FakeBuildControl};
 use obsr_api::SseOptions;
 use obsr_backend::BuildControlQuery;
-use obsr_model::types::{PackageCode, ProjectName, Prp};
+use obsr_model::types::{PackageCode, ProjectName, Prp, RepoName};
 use serde_json::json;
 use support::{ADMIN, ALICE, BOB, SourceApi, ui_session};
 use ui_builds::{EVENTS, Events, build_reads::FakeBuildReads, snapshot};
@@ -71,22 +71,34 @@ async fn fixture() -> (SourceApi, Arc<FakeBuildControl>, Arc<FakeBuildReads>) {
 }
 
 #[tokio::test]
-async fn requires_project_change_and_checks_visibility_then_command_then_permission() {
+async fn checks_visibility_then_command_then_permission() {
     let (api, control, _) = fixture().await;
+    create_project(&api, "Locked", "").await;
+    api.call(
+        Method::PUT,
+        "/source/Locked/pkg/_meta",
+        Some(ADMIN),
+        r#"<package><person userid="bob" role="maintainer"/></package>"#,
+    )
+    .await
+    .assert_ok();
     create_project(&api, "Locked", "<lock><enable/></lock>").await;
     create_project(&api, "Hidden", "<access><disable/></access>").await;
     create_project(&api, "home:bob", "").await;
 
-    let anonymous = api
-        .call(Method::POST, "/build/Example?cmd=rebuild", None, "")
-        .await;
-    anonymous.assert_api_xml(StatusCode::UNAUTHORIZED, "status.rng");
-    assert!(
-        anonymous.headers[header::WWW_AUTHENTICATE]
-            .to_str()
-            .expect("Bearer challenge")
-            .starts_with("Bearer ")
-    );
+    for uri in [
+        "/build/Example?cmd=rebuild",
+        "/build/Example?cmd=rebuild&package=pkg",
+    ] {
+        let anonymous = api.call(Method::POST, uri, None, "").await;
+        anonymous.assert_api_xml(StatusCode::UNAUTHORIZED, "status.rng");
+        assert!(
+            anonymous.headers[header::WWW_AUTHENTICATE]
+                .to_str()
+                .expect("Bearer challenge")
+                .starts_with("Bearer ")
+        );
+    }
     for (uri, token, status, code, summary) in [
         (
             "/build/Missing",
@@ -124,20 +136,6 @@ async fn requires_project_change_and_checks_visibility_then_command_then_permiss
             "No permission to execute command on project Example",
         ),
         (
-            "/build/Example?cmd=rebuild&package=pkg",
-            BOB,
-            StatusCode::FORBIDDEN,
-            "execute_cmd_no_permission",
-            "No permission to execute command on package pkg",
-        ),
-        (
-            "/build/Example?cmd=rebuild&package=absent",
-            BOB,
-            StatusCode::FORBIDDEN,
-            "execute_cmd_no_permission",
-            "No permission to execute command on package absent",
-        ),
-        (
             "/build/Example?cmd=restartbuild",
             BOB,
             StatusCode::FORBIDDEN,
@@ -152,23 +150,23 @@ async fn requires_project_change_and_checks_visibility_then_command_then_permiss
             "No permission to execute command on project Example",
         ),
         (
-            "/build/Example?cmd=unpublish&package=pkg",
-            BOB,
-            StatusCode::FORBIDDEN,
-            "execute_cmd_no_permission",
-            "No permission to execute command on package pkg",
-        ),
-        (
             "/build/Locked?cmd=rebuild",
             ADMIN,
             StatusCode::FORBIDDEN,
             "execute_cmd_no_permission",
             "No permission to execute command on project Locked",
         ),
+        (
+            "/build/Locked?cmd=rebuild&package=pkg",
+            BOB,
+            StatusCode::FORBIDDEN,
+            "execute_cmd_no_permission",
+            "No permission to execute command on package pkg",
+        ),
     ] {
-        let response = api.call(Method::POST, uri, Some(token), "").await;
-        response.assert_error(status, code);
-        assert!(response.text().contains(summary), "{}", response.text());
+        api.call(Method::POST, uri, Some(token), "")
+            .await
+            .assert_error_summary(status, code, summary);
     }
     assert!(control.take_calls().is_empty());
 
@@ -183,6 +181,105 @@ async fn requires_project_change_and_checks_visibility_then_command_then_permiss
         .assert_backend_ok();
         let query = BuildControlQuery::new(project.parse().expect("test project"));
         assert_eq!(control.take_calls(), [Call::Rebuild(query)]);
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn package_maintainer_can_dispatch_all_commands_for_package_and_flavor() {
+    let (api, control, _) = fixture().await;
+    let mut selection = BuildControlQuery::new("Example".parse().expect("test project"));
+    let repository: RepoName = "standard".parse().expect("test repository");
+    let prp = Prp::new(selection.project.clone(), repository.clone());
+    selection.repository = Some(repository);
+    selection.arch = Some("aarch64".parse().expect("test architecture"));
+    selection.code = Some(PackageCode::Failed);
+    selection.lastbuild = true;
+    let key = "l".parse().expect("valid sysrq key");
+
+    for (wire, package) in [("pkg", "pkg"), ("pkg%3Aflavor", "pkg:flavor")] {
+        selection.packages = vec![package.parse().expect("test package selector")];
+        let path = format!("/build/Example?repository=standard&arch=aarch64&package={wire}");
+        for (command, expected) in [
+            ("rebuild", Call::Rebuild(selection.clone())),
+            ("abortbuild", Call::Abort(selection.clone())),
+            ("restartbuild", Call::Restart(selection.clone())),
+            ("killbuild", Call::Abort(selection.clone())),
+            ("wipe", Call::Wipe(selection.clone())),
+            ("sendsysrq&sysrq=l", Call::Sysrq(selection.clone(), key)),
+        ] {
+            api.call(
+                Method::POST,
+                &format!("{path}&cmd={command}&code=failed&lastbuild"),
+                Some(BOB),
+                "",
+            )
+            .await
+            .assert_backend_ok();
+            assert_eq!(control.take_calls(), [expected], "{command}: {package}");
+        }
+
+        api.call(
+            Method::POST,
+            &format!("{path}&cmd=unpublish"),
+            Some(BOB),
+            "",
+        )
+        .await
+        .assert_backend_ok();
+        assert_eq!(
+            control.take_calls(),
+            [Call::Unpublish {
+                prp: prp.clone(),
+                arch: selection.arch.clone(),
+                packages: selection.packages.clone(),
+            }],
+            "unpublish: {package}"
+        );
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn denies_package_commands_before_dispatch_if_any_package_cannot_be_modified() {
+    let (api, control, _) = fixture().await;
+    api.call(
+        Method::PUT,
+        "/source/Example/other/_meta",
+        Some(ADMIN),
+        "<package/>",
+    )
+    .await
+    .assert_ok();
+    api.call(
+        Method::PUT,
+        "/source/Example/locked/_meta",
+        Some(ADMIN),
+        r#"<package><person userid="bob" role="maintainer"/><lock><enable/></lock></package>"#,
+    )
+    .await
+    .assert_ok();
+
+    for (packages, name) in [
+        ("pkg&package=other&package=absent", "other"),
+        ("absent%3Aflavor", "absent:flavor"),
+        ("pkg%2Fbad", "pkg/bad"),
+        ("", ""),
+        ("locked%3Aflavor", "locked:flavor"),
+    ] {
+        let response = api
+            .call(
+                Method::POST,
+                &format!("/build/Example?cmd=rebuild&package={packages}"),
+                Some(BOB),
+                "",
+            )
+            .await;
+        response.assert_error(StatusCode::FORBIDDEN, "execute_cmd_no_permission");
+        // The empty selector leaves a trailing space in the wire summary.
+        let xml = format!("<summary>No permission to execute command on package {name}</summary>");
+        assert!(response.text().contains(&xml), "{}", response.text());
+        assert!(control.take_calls().is_empty(), "{packages}");
     }
     api.close().await;
 }
