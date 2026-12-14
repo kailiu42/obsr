@@ -371,10 +371,10 @@ async fn sign_task_deferrals_preserve_existing_tasks() {
         .expect("read signing tasks after expansion");
     assert_eq!(expanded, expected, "expansion must only add zero deferrals");
 
-    let report = migrate::run(db)
+    MIGRATOR
+        .run_to(VALIDATE_DEFERRALS, db.pool())
         .await
         .expect("apply signing deferral validation");
-    assert!(report.newly_applied.contains(&VALIDATE_DEFERRALS));
     let validated: bool = sqlx::query_scalar(ATTEMPT_CHECK)
         .fetch_one(db.pool())
         .await
@@ -500,6 +500,205 @@ async fn served_empty_migrations_preserve_legacy_publications() {
         publications,
         [(Some("snapshot-1".to_owned()), false), (None, false)]
     );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn publication_artifacts_migrate_legacy_signing_and_publication_rows() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    const BEFORE_ARTIFACTS: i64 = 20261213140100;
+    const EXPAND_ARTIFACTS: i64 = 20261214120000;
+    const VALIDATE_ARTIFACTS: i64 = 20261214120100;
+    const CHECKS: &str = "SELECT convalidated FROM pg_constraint
+                         WHERE (conrelid = 'sign_tasks'::regclass
+                                AND conname = 'sign_tasks_signed_outputs_check')
+                            OR (conrelid = 'published_repos'::regclass
+                                AND conname = 'published_repos_policy_digest_check')";
+    const LEGACY_ROWS: &str = "SELECT
+        (SELECT jsonb_agg(to_jsonb(t) - 'signed_outputs' ORDER BY id)::text FROM sign_tasks t),
+        (SELECT jsonb_agg(to_jsonb(p) - 'policy_digest' ORDER BY repository_id)::text
+         FROM published_repos p)";
+    const SET_OUTPUTS: &str =
+        "UPDATE sign_tasks SET signed_outputs = $2::text::jsonb WHERE state = $1
+         RETURNING signed_outputs::text";
+    const SET_DIGEST: &str =
+        "UPDATE published_repos SET policy_digest = $2 WHERE state = $1 RETURNING policy_digest";
+
+    let fixture = TestDb::empty().await;
+    let pool = fixture.db().pool();
+    MIGRATOR
+        .run_to(BEFORE_ARTIFACTS, pool)
+        .await
+        .expect("apply migrations before publication artifacts");
+    sqlx::query(
+        "WITH shards AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src', 'source', 'https://src.test', 'https://src.test'),
+                    ('repo', 'results', 'https://repo.test', 'https://repo.test')
+             RETURNING id, kind
+         ), project AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT 'Test', s.id, r.id FROM shards s, shards r WHERE s.kind = 'src' AND r.kind = 'repo'
+             RETURNING id, repo_shard_id
+         ), repos AS (
+             INSERT INTO repositories (project_id, name)
+             SELECT id, repo.name FROM project CROSS JOIN (VALUES ('standard'), ('updates')) repo(name)
+             RETURNING id, name
+         ), jobs AS (
+             INSERT INTO build_jobs (
+                 repository_id, arch, package_name, repo_shard_id, job_name, srcmd5, versrel,
+                 bcnt, buildinfo, epoch, sign, state, attempt, result, manifest, manifest_digest,
+                 committed_lease_id, committed_at, finished_at
+             )
+             SELECT repos.id, 'x86_64', task.state, project.repo_shard_id, task.state,
+                    repeat('0', 32), '1-1', 1, '<buildinfo/>', 1, true,
+                    CASE WHEN task.state = 'pending' THEN 'signing' ELSE 'finished' END,
+                    3, 'succeeded', '[]', sha256('[]'::bytea), nextval('build_job_lease_seq'), now(), now()
+             FROM repos CROSS JOIN project CROSS JOIN (VALUES ('pending'), ('succeeded')) task(state)
+             WHERE repos.name = 'standard'
+             RETURNING id, attempt, repo_shard_id, job_name
+         ), tasks AS (
+             INSERT INTO sign_tasks (
+                 job_id, job_attempt, repo_shard_id, state, attempt, key_fingerprint, finished_at
+             )
+             SELECT id, attempt, repo_shard_id, job_name,
+                    CASE WHEN job_name = 'succeeded' THEN 1 ELSE 0 END,
+                    CASE WHEN job_name = 'succeeded' THEN repeat('a', 40) END,
+                    CASE WHEN job_name = 'succeeded' THEN now() END
+             FROM jobs
+         )
+         INSERT INTO published_repos (
+             repository_id, current_snapshot, generation, state, published_at, inputs, served_empty
+         )
+         SELECT id, CASE name WHEN 'standard' THEN 'snapshot-1' END, 1,
+                CASE name WHEN 'standard' THEN 'published' ELSE 'publishing' END,
+                CASE name WHEN 'standard' THEN now() END,
+                CASE name WHEN 'standard' THEN '{\"x86_64\":7}'::jsonb ELSE '{}'::jsonb END,
+                name = 'standard'
+         FROM repos",
+    )
+    .execute(pool)
+    .await
+    .expect("seed legacy signing tasks and publications");
+    let legacy: (String, String) = sqlx::query_as(LEGACY_ROWS)
+        .fetch_one(pool)
+        .await
+        .expect("read legacy rows before expansion");
+
+    MIGRATOR
+        .run_to(EXPAND_ARTIFACTS, pool)
+        .await
+        .expect("add artifact columns without validating existing rows");
+    let unvalidated: Vec<bool> = sqlx::query_scalar(CHECKS)
+        .fetch_all(pool)
+        .await
+        .expect("read artifact constraints after expansion");
+    assert_eq!(unvalidated, [false, false]);
+
+    for (state, outputs) in [
+        ("pending", "{}"),
+        ("succeeded", "[]"),
+        ("succeeded", "null"),
+    ] {
+        let error = sqlx::query(SET_OUTPUTS)
+            .bind(state)
+            .bind(outputs)
+            .execute(pool)
+            .await
+            .expect_err("reject outputs unless the task succeeded and the value is an object");
+        assert_eq!(
+            error.as_database_error().and_then(|db| db.constraint()),
+            Some("sign_tasks_signed_outputs_check"),
+            "task state {state}, outputs {outputs}: {error}",
+        );
+    }
+    let digest = "ab".repeat(32);
+    for (state, invalid_digest) in [
+        ("publishing", digest.as_str()),
+        ("published", &"A".repeat(64)),
+        ("published", &"g".repeat(64)),
+        ("published", &digest[..63]),
+        ("published", &format!("{digest}0")),
+    ] {
+        let error = sqlx::query(SET_DIGEST)
+            .bind(state)
+            .bind(invalid_digest)
+            .execute(pool)
+            .await
+            .expect_err("reject a malformed digest or a digest without a snapshot");
+        assert_eq!(
+            error.as_database_error().and_then(|db| db.constraint()),
+            Some("published_repos_policy_digest_check"),
+            "publication state {state}, digest {invalid_digest}: {error}",
+        );
+    }
+
+    MIGRATOR
+        .run_to(VALIDATE_ARTIFACTS, pool)
+        .await
+        .expect("validate both artifact constraints");
+    let validated: Vec<bool> = sqlx::query_scalar(CHECKS)
+        .fetch_all(pool)
+        .await
+        .expect("read artifact constraints after validation");
+    assert_eq!(validated, [true, true]);
+    let migrated: (String, String) = sqlx::query_as(LEGACY_ROWS)
+        .fetch_one(pool)
+        .await
+        .expect("read legacy rows after validation");
+    assert_eq!(migrated, legacy, "the upgrade must preserve legacy data");
+    let populated: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(signed_outputs) FROM sign_tasks),
+                (SELECT count(policy_digest) FROM published_repos)",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read upgraded artifact columns");
+    assert_eq!(populated, (0, 0), "legacy rows must not acquire artifacts");
+
+    let outputs: String = sqlx::query_scalar(SET_OUTPUTS)
+        .bind("succeeded")
+        .bind("{}")
+        .fetch_one(pool)
+        .await
+        .expect("store an object on a succeeded task");
+    assert_eq!(outputs, "{}");
+    let stored_digest: String = sqlx::query_scalar(SET_DIGEST)
+        .bind("published")
+        .bind(&digest)
+        .fetch_one(pool)
+        .await
+        .expect("store a policy digest on a served-empty snapshot");
+    assert_eq!(stored_digest, digest);
+
+    sqlx::query(
+        "UPDATE sign_tasks SET state = 'running', attempt = 1, lease_owner = 'legacy',
+             lease_expires_at = now() + interval '1 minute' WHERE state = 'pending'",
+    )
+    .execute(pool)
+    .await
+    .expect("claim the legacy signing task");
+    let legacy_write: (Option<String>, Option<String>) = sqlx::query_as(
+        "WITH completed AS (
+             UPDATE sign_tasks SET state = 'succeeded', lease_owner = NULL, lease_expires_at = NULL,
+                 key_fingerprint = repeat('b', 40), finished_at = now()
+             WHERE state = 'running'
+             RETURNING job_id, signed_outputs
+         ), finished AS (
+             UPDATE build_jobs j SET state = 'finished' FROM completed c WHERE j.id = c.job_id
+             RETURNING c.signed_outputs
+         ), switched AS (
+             UPDATE published_repos SET state = 'published', current_snapshot = 'snapshot-2',
+                 generation = generation + 1, published_at = now()
+             WHERE state = 'publishing'
+             RETURNING policy_digest
+         )
+         SELECT signed_outputs::text, policy_digest FROM finished CROSS JOIN switched",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("complete signing and switch a snapshot without writing either new column");
+    assert_eq!(legacy_write, (None, None));
     fixture.close().await;
 }
 

@@ -119,6 +119,9 @@ pub enum BuildError {
     /// A supplied value is outside the supported domain.
     #[error("invalid build input")]
     InvalidInput,
+    /// A required signing result was missing or inconsistent with the submission.
+    #[error("invalid signed outputs: {0}")]
+    InvalidSignedOutputs(&'static str),
     /// A stored or supplied JSON document could not be encoded or decoded.
     #[error(transparent)]
     Encoding(#[from] serde_json::Error),

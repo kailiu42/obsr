@@ -21,6 +21,7 @@ use crate::error::constraint;
 use crate::events::{self, NewEvent};
 use crate::lease::{Attempt as QueueAttempt, Claim};
 use crate::pool::Db;
+use crate::sign::{SignedFormat, SignedOutputs};
 use crate::transitions::StateMachine;
 use crate::wakeup::{self, Topic};
 
@@ -373,6 +374,41 @@ pub struct BuildImport {
     pub outcome: BuildOutcome,
     /// Verified staging entries.
     pub manifest: Vec<ResultFile>,
+    /// Fingerprint recorded by the successful signer for this build attempt.
+    pub key_fingerprint: Option<String>,
+    /// Winning signing attempt, distinct from the build attempt.
+    pub sign_attempt: Option<i32>,
+    // Keep malformed output local to this job instead of failing the shard's batch.
+    signed_outputs: Result<SignedOutputs, &'static str>,
+}
+
+impl BuildImport {
+    /// Returns the winning outputs for a format requiring per-package signatures.
+    /// Call before importing Arch or APK files; never substitute the original files.
+    ///
+    /// # Errors
+    /// Returns [`BuildError::InvalidSignedOutputs`] for missing, malformed or mismatched outputs.
+    pub fn signed_outputs(&self, expected: SignedFormat) -> Result<&SignedOutputs, BuildError> {
+        use BuildError::InvalidSignedOutputs;
+
+        let outputs = self
+            .signed_outputs
+            .as_ref()
+            .map_err(|reason| InvalidSignedOutputs(reason))?;
+        if outputs.format != expected {
+            return Err(InvalidSignedOutputs("unexpected package format"));
+        }
+        if self.key_fingerprint.is_none() {
+            return Err(InvalidSignedOutputs("missing key fingerprint"));
+        }
+        let attempt = self
+            .sign_attempt
+            .ok_or(InvalidSignedOutputs("missing signing attempt"))?;
+        outputs
+            .validate(&self.manifest, attempt)
+            .map_err(InvalidSignedOutputs)?;
+        Ok(outputs)
+    }
 }
 
 /// Read and write durable job state. Writes use the caller's PostgreSQL transaction.
@@ -1176,8 +1212,12 @@ impl BuildJobRepository for PgBuildJobs {
         let rows = sqlx::query!(
             r#"SELECT j.id, j.attempt, j.repository_id, j.arch, j.package_name, j.job_name,
                    j.srcmd5, j.verifymd5, j.meta, j.meta_md5,
-                   j.result AS "result!", j.manifest AS "manifest!: Json<Vec<ResultFile>>"
+                   j.result AS "result!", j.manifest AS "manifest!: Json<Vec<ResultFile>>",
+                   t.attempt AS "sign_attempt?", t.key_fingerprint AS "key_fingerprint?",
+                   t.signed_outputs AS "signed_outputs?"
                FROM repositories r JOIN build_jobs j ON j.repository_id = r.id
+               LEFT JOIN sign_tasks t ON t.job_id = j.id AND t.job_attempt = j.attempt
+                   AND t.state = 'succeeded'
                WHERE j.repo_shard_id = $1 AND j.state = 'finished'
                ORDER BY j.id LIMIT $2 FOR KEY SHARE OF r SKIP LOCKED FOR UPDATE OF j SKIP LOCKED"#,
             shard,
@@ -1201,6 +1241,13 @@ impl BuildJobRepository for PgBuildJobs {
                     meta_md5: row.meta_md5.map(Md5::try_from).transpose()?,
                     outcome: row.result.into(),
                     manifest: row.manifest.0,
+                    key_fingerprint: row.key_fingerprint,
+                    sign_attempt: row.sign_attempt,
+                    signed_outputs: row.signed_outputs.ok_or("missing signed files").and_then(
+                        |value| {
+                            serde_json::from_value(value).map_err(|_| "malformed signing manifest")
+                        },
+                    ),
                 })
             })
             .collect()

@@ -26,7 +26,10 @@ use obsr_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, Target};
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::leader::{LeaderElector, Leadership};
 use obsr_db::lease::Claim;
-use obsr_db::sign::{PgSignTaskQueue, SignCompletion, SignOutcome};
+use obsr_db::sign::{
+    PgSignTaskQueue, SignCompletion, SignDeferral, SignOutcome, SignTask, SignedFile, SignedFormat,
+    SignedOutputs,
+};
 use obsr_db::testing::{TestDb, expire_build_job_lease};
 use obsr_db::wakeup::{PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
 use obsr_model::types::{Attempt, BuildOutcome, JobId, Md5, MultibuildName, SrcMd5};
@@ -41,6 +44,7 @@ const DEADLINE: Duration = Duration::from_secs(5);
 const SRCMD5: &str = "0123456789abcdef0123456789abcdef";
 const JOB_META: &str = "abc\n";
 const JOB_META_MD5: &str = "900150983cd24fb0d6963f7d28e17f72";
+const SIGNING_FINGERPRINT: &str = "0123456789abcdef0123456789abcdef01234567";
 
 #[tokio::test]
 async fn import_claims_return_scheduled_source_checksums_and_meta() {
@@ -1479,6 +1483,8 @@ async fn signed_results_are_atomically_queued_and_retries_survive_a_signing_fail
     assert_eq!(imports[0].job, lease.job);
     assert_eq!(imports[0].outcome, BuildOutcome::Failed);
     assert_eq!(imports[0].manifest, manifest);
+    assert_eq!(imports[0].key_fingerprint, None);
+    assert_eq!(imports[0].sign_attempt, None);
     let mut other = fixture.begin().await;
     assert!(
         PgBuildJobs
@@ -1511,6 +1517,285 @@ async fn signed_results_are_atomically_queued_and_retries_survive_a_signing_fail
         task_state, "cancelled",
         "a pending signature must not outlive cancellation"
     );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn import_reads_arch_and_apk_outputs_without_rewriting_the_worker_commit() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.test.db().pool();
+    let signer = PgSignTaskQueue::new(fixture.test.db());
+    for (format, wrong_format, source_name, final_name) in [
+        (
+            SignedFormat::Arch,
+            SignedFormat::Apk,
+            "out-1-1-x86_64.pkg.tar.zst",
+            "out-1-1-x86_64.pkg.tar.zst.sig",
+        ),
+        (
+            SignedFormat::Apk,
+            SignedFormat::Arch,
+            "out-1-r0.apk",
+            "out-1-r0.apk",
+        ),
+    ] {
+        let manifest = [file("logfile"), file(source_name)];
+        let (lease, first_task) = fixture.queue_signing("signed", &manifest).await;
+        signer
+            .defer(&first_task, SignDeferral::Shutdown)
+            .await
+            .expect("release the first signing attempt");
+        let [task]: [_; 1] = signer
+            .claim(&fixture.shard, 1, LEASE, "replacement-signer")
+            .await
+            .expect("reclaim signing")
+            .try_into()
+            .expect("one signing task");
+        assert_eq!(task.id, first_task.id);
+        assert_eq!(task.attempt.number(), first_task.attempt.number() + 1);
+        let outputs = signed_outputs(&task, format, &manifest[1], final_name);
+        assert!(
+            signer
+                .complete(
+                    &task,
+                    SignOutcome::Succeeded {
+                        key_fingerprint: SIGNING_FINGERPRINT,
+                    },
+                )
+                .await
+                .is_err(),
+            "legacy success must not bypass required {format:?} outputs",
+        );
+        let original: Vec<u8> =
+            sqlx::query_scalar("SELECT manifest_digest FROM build_jobs WHERE id = $1")
+                .bind(lease.job.id.get())
+                .fetch_one(pool)
+                .await
+                .expect("read the committed manifest digest before signing");
+
+        assert_eq!(
+            signer
+                .complete(
+                    &task,
+                    SignOutcome::SucceededWithOutputs {
+                        key_fingerprint: SIGNING_FINGERPRINT,
+                        outputs: &outputs,
+                    },
+                )
+                .await
+                .expect("complete signing"),
+            SignCompletion::Succeeded,
+        );
+        assert_eq!(
+            fixture
+                .commit(lease, &BuildOutcome::Succeeded, &manifest)
+                .await
+                .expect("replay the original Worker commit"),
+            CommitStatus::AlreadyCommitted,
+        );
+        let mut changed = manifest.clone();
+        changed[1].size += 1;
+        assert!(matches!(
+            fixture
+                .commit(lease, &BuildOutcome::Succeeded, &changed)
+                .await,
+            Err(BuildError::Conflict)
+        ));
+
+        let mut signing_lock = fixture.begin().await;
+        sqlx::query("SELECT id FROM sign_tasks WHERE id = $1 FOR UPDATE")
+            .bind(task.id)
+            .execute(&mut *signing_lock)
+            .await
+            .expect("lock the successful signing task");
+        let mut tx = fixture.begin().await;
+        let [import]: [_; 1] = timeout(
+            DEADLINE,
+            PgBuildJobs.claim_imports(&mut tx, fixture.shard, 2),
+        )
+        .await
+        .expect("import must not wait for a signing task row lock")
+        .expect("claim the signed result")
+        .try_into()
+        .expect("exactly one finished build");
+        signing_lock
+            .rollback()
+            .await
+            .expect("release the signing task");
+        assert_eq!(import.job, lease.job);
+        assert_eq!(import.outcome, BuildOutcome::Succeeded);
+        assert_eq!(import.manifest, manifest);
+        assert_eq!(import.key_fingerprint.as_deref(), Some(SIGNING_FINGERPRINT));
+        assert_eq!(import.sign_attempt, Some(task.attempt.number()));
+        assert_eq!(
+            import
+                .signed_outputs(format)
+                .expect("read matching signed outputs"),
+            &outputs,
+        );
+        assert!(
+            import.signed_outputs(wrong_format).is_err(),
+            "reject signed outputs for the wrong repository format",
+        );
+        let after: Vec<u8> =
+            sqlx::query_scalar("SELECT manifest_digest FROM build_jobs WHERE id = $1")
+                .bind(lease.job.id.get())
+                .fetch_one(&mut *tx)
+                .await
+                .expect("read the manifest digest after signing and replay");
+        assert_eq!(after, original);
+        PgBuildJobs
+            .mark_imported(&mut tx, import.job)
+            .await
+            .expect("record a successful import");
+        tx.commit().await.expect("commit the import");
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn missing_corrupt_and_old_signing_outputs_are_rejected_per_import() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.test.db().pool();
+    let manifest = [file("out-1-r0.apk")];
+    let signer = PgSignTaskQueue::new(fixture.test.db());
+    let mut attempts = Vec::new();
+    for package in [
+        "missing",
+        "malformed",
+        "wrong-source",
+        "wrong-sign-attempt",
+        "old-build-attempt",
+        "valid",
+    ] {
+        let (lease, task) = fixture.queue_signing(package, &manifest).await;
+        let outputs = signed_outputs(&task, SignedFormat::Apk, &manifest[0], &manifest[0].name);
+        assert_eq!(
+            signer
+                .complete(
+                    &task,
+                    SignOutcome::SucceededWithOutputs {
+                        key_fingerprint: SIGNING_FINGERPRINT,
+                        outputs: &outputs,
+                    },
+                )
+                .await
+                .expect("store valid signed outputs before simulating damaged history"),
+            SignCompletion::Succeeded,
+        );
+        attempts.push(lease.job);
+    }
+    let [
+        missing_job,
+        malformed_job,
+        wrong_source_job,
+        wrong_sign_job,
+        old_job,
+        valid_job,
+    ]: [_; 6] = attempts.try_into().expect("six import candidates");
+    sqlx::query(
+        "UPDATE sign_tasks SET signed_outputs = CASE job_id
+             WHEN $1 THEN NULL
+             WHEN $2 THEN '{\"files\": false}'::jsonb
+             WHEN $3 THEN jsonb_set(signed_outputs, '{files,0,source_name}', '\"other.apk\"')
+             WHEN $4 THEN jsonb_set(signed_outputs, '{sign_attempt}', to_jsonb(attempt + 1))
+             ELSE signed_outputs
+         END WHERE job_id IN ($1, $2, $3, $4)",
+    )
+    .bind(missing_job.id.get())
+    .bind(malformed_job.id.get())
+    .bind(wrong_source_job.id.get())
+    .bind(wrong_sign_job.id.get())
+    .execute(pool)
+    .await
+    .expect("simulate missing, undecodable, and mismatched manifests");
+    sqlx::query("UPDATE build_jobs SET attempt = attempt + 1 WHERE id = $1")
+        .bind(old_job.id.get())
+        .execute(pool)
+        .await
+        .expect("expose a successful task from an older build attempt");
+    let current = JobAttempt {
+        id: old_job.id,
+        attempt: Attempt::new(old_job.attempt.get() + 1),
+    };
+
+    let rpm_manifest = [file("out.rpm")];
+    let (rpm, task) = fixture.queue_signing("legacy-rpm", &rpm_manifest).await;
+    assert_eq!(
+        signer
+            .complete(
+                &task,
+                SignOutcome::Succeeded {
+                    key_fingerprint: SIGNING_FINGERPRINT,
+                },
+            )
+            .await
+            .expect("legacy RPM can still finish with only a fingerprint"),
+        SignCompletion::Succeeded,
+    );
+    let mut tx = fixture.begin().await;
+    let [
+        missing,
+        malformed,
+        wrong_source,
+        wrong_sign,
+        old,
+        ready,
+        legacy,
+    ]: [_; 7] = PgBuildJobs
+        .claim_imports(&mut tx, fixture.shard, 10)
+        .await
+        .expect("corrupt signing rows must not abort the batch")
+        .try_into()
+        .expect("no job silently disappears");
+    assert_eq!(
+        [
+            missing.job,
+            malformed.job,
+            wrong_source.job,
+            wrong_sign.job,
+            old.job,
+            ready.job,
+            legacy.job,
+        ],
+        [
+            missing_job,
+            malformed_job,
+            wrong_source_job,
+            wrong_sign_job,
+            current,
+            valid_job,
+            rpm.job,
+        ],
+    );
+    assert_eq!(legacy.outcome, BuildOutcome::Succeeded);
+    assert_eq!(legacy.manifest, rpm_manifest);
+    assert_eq!(legacy.key_fingerprint.as_deref(), Some(SIGNING_FINGERPRINT));
+    assert_eq!(legacy.sign_attempt, Some(task.attempt.number()));
+    assert_eq!(
+        missing.key_fingerprint.as_deref(),
+        Some(SIGNING_FINGERPRINT)
+    );
+    assert_eq!(old.key_fingerprint, None);
+    assert_eq!(old.sign_attempt, None);
+    for import in [missing, malformed, wrong_source, wrong_sign, old] {
+        assert_eq!(import.manifest, manifest);
+        assert!(
+            import.signed_outputs(SignedFormat::Apk).is_err(),
+            "must not fall back to the unsigned manifest for {:?}",
+            import.job,
+        );
+    }
+    let outputs = ready
+        .signed_outputs(SignedFormat::Apk)
+        .expect("unrelated valid signed outputs remain available");
+    assert_eq!(outputs.files[0].source_sha256, manifest[0].sha256);
+    assert_ne!(outputs.files[0].sha256, manifest[0].sha256);
+    PgBuildJobs
+        .mark_imported(&mut tx, ready.job)
+        .await
+        .expect("import the valid job despite neighboring errors");
+    tx.commit().await.expect("commit the valid import");
     fixture.close().await;
 }
 
@@ -1746,6 +2031,30 @@ impl Fixture {
             .expect("one ready job")
     }
 
+    async fn queue_signing(
+        &self,
+        package: &str,
+        manifest: &[ResultFile],
+    ) -> (JobLease, Claim<SignTask>) {
+        let id = self.schedule(package, true).await;
+        let lease = self.claim_one().await.item.lease;
+        assert_eq!(lease.job.id, id);
+        assert_eq!(
+            self.commit(lease, &BuildOutcome::Succeeded, manifest)
+                .await
+                .expect("commit and enqueue a result for signing"),
+            CommitStatus::Accepted,
+        );
+        let [task]: [_; 1] = PgSignTaskQueue::new(self.test.db())
+            .claim(&self.shard, 1, LEASE, "signer")
+            .await
+            .expect("claim signature")
+            .try_into()
+            .expect("one signature");
+        assert_eq!(task.item.job_id, lease.job.id);
+        (lease, task)
+    }
+
     async fn start_build(&self, lease: JobLease) {
         let mut tx = self.begin().await;
         PgBuildJobs
@@ -1822,6 +2131,28 @@ fn file(name: &str) -> ResultFile {
         sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
             .parse()
             .expect("valid file SHA-256"),
+    }
+}
+
+fn signed_outputs(
+    task: &Claim<SignTask>,
+    format: SignedFormat,
+    source: &ResultFile,
+    final_name: &str,
+) -> SignedOutputs {
+    SignedOutputs {
+        version: 1,
+        format,
+        sign_attempt: task.attempt.number(),
+        files: vec![SignedFile {
+            source_name: source.name.clone(),
+            source_sha256: source.sha256.clone(),
+            name: final_name.into(),
+            size: 42,
+            sha256: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+                .parse()
+                .expect("valid signed SHA-256"),
+        }],
     }
 }
 
