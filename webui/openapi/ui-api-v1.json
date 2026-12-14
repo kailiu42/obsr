@@ -10,6 +10,34 @@
     "version": "1.0.0"
   },
   "paths": {
+    "/ui-api/v1/architectures": {
+      "get": {
+        "summary": "List the instance's architecture catalog for repository configuration.",
+        "operationId": "listArchitectures",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Architecture"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/auth/login": {
       "get": {
         "summary": "Begin login through a top-level browser navigation.",
@@ -143,6 +171,80 @@
         },
         "security": [
           {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "post": {
+        "summary": "Create a project with its initial build repositories.",
+        "operationId": "createProject",
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateProject"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Project created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid project metadata",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Project creation is not permitted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The project already exists",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
           {
             "sessionCookie": []
           }
@@ -359,6 +461,88 @@
             "sessionCookie": []
           }
         ]
+      },
+      "post": {
+        "summary": "Create a package in an existing project.",
+        "operationId": "createPackage",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePackage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Package created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PackageDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid package metadata",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Package creation is not permitted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The package already exists",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
       }
     },
     "/ui-api/v1/projects/{project}/packages/{package}": {
@@ -399,6 +583,171 @@
         },
         "security": [
           {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/blobs/{file}": {
+      "put": {
+        "summary": "Upload a source blob without changing the checked-in files.",
+        "operationId": "uploadSourceBlob",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "file",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceBlob"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Source blob exceeds the size limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/commits": {
+      "post": {
+        "summary": "Apply edits to the checked-in source tree and create a revision.",
+        "operationId": "commitSources",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceCommit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommittedSources"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid edits or missing file content",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The checked-in revision changed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
           {
             "sessionCookie": []
           }
@@ -451,6 +800,140 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SourceFiles"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/files/{file}": {
+      "get": {
+        "summary": "Stream a source file from the selected revision.",
+        "operationId": "getSourceFile",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "file",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rev",
+            "in": "query",
+            "description": "A revision number, digest or named source tree.",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"]
+            }
+          },
+          {
+            "name": "expand",
+            "in": "query",
+            "description": "Resolve source links.",
+            "required": false,
+            "schema": {
+              "type": ["boolean", "null"]
+            }
+          },
+          {
+            "name": "Range",
+            "in": "header",
+            "description": "A single byte range",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "206": {
+            "headers": {
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "416": {
+            "description": "Unsatisfiable range",
+            "headers": {
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -1062,6 +1545,205 @@
         ]
       }
     },
+    "/ui-api/v1/projects/{project}/rebuild": {
+      "post": {
+        "summary": "Schedule a rebuild and notify project result subscribers.",
+        "operationId": "rebuildPackages",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RebuildRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Rebuild accepted"
+          },
+          "400": {
+            "description": "Invalid request or unknown architecture",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Rebuild or CSRF authorization failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project, repository or package",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Build service unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/repositories": {
+      "put": {
+        "summary": "Replace repository names, architecture lists, and dependency paths.",
+        "operationId": "putProjectRepositories",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "The strong ETag from the last project metadata read",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplaceRepositories"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid repository metadata",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Project modification is not permitted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Stale ETag",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Missing If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/projects/{project}/results": {
       "get": {
         "summary": "Read project build results.",
@@ -1268,6 +1950,19 @@
   },
   "components": {
     "schemas": {
+      "Architecture": {
+        "type": "object",
+        "description": "A catalog entry and its current scheduler availability.",
+        "required": ["name", "available"],
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
       "BuildLog": {
         "type": "object",
         "required": [
@@ -1308,6 +2003,63 @@
           },
           "truncated_before": {
             "type": "boolean"
+          }
+        }
+      },
+      "CommittedSources": {
+        "type": "object",
+        "required": ["revision", "files"],
+        "properties": {
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceFile"
+            }
+          },
+          "revision": {
+            "$ref": "#/components/schemas/Revision"
+          }
+        }
+      },
+      "CreatePackage": {
+        "type": "object",
+        "required": ["name", "title", "description"],
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "CreateProject": {
+        "type": "object",
+        "required": ["name", "title", "description", "repositories"],
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RepositoryInput"
+            }
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": ["string", "null"]
           }
         }
       },
@@ -1511,6 +2263,12 @@
           "edit_meta": {
             "type": "boolean"
           },
+          "edit_sources": {
+            "type": "boolean"
+          },
+          "rebuild": {
+            "type": "boolean"
+          },
           "source_access": {
             "type": "boolean"
           }
@@ -1557,6 +2315,10 @@
           "locked": {
             "type": "boolean"
           },
+          "meta_etag": {
+            "type": "string",
+            "description": "Strong If-Match value for edits based on this repository list."
+          },
           "name": {
             "type": "string"
           },
@@ -1596,10 +2358,19 @@
         "type": "object",
         "required": ["edit_meta", "edit_prjconf"],
         "properties": {
+          "create_package": {
+            "type": "boolean"
+          },
+          "create_subproject": {
+            "type": "boolean"
+          },
           "edit_meta": {
             "type": "boolean"
           },
           "edit_prjconf": {
+            "type": "boolean"
+          },
+          "rebuild": {
             "type": "boolean"
           }
         }
@@ -1635,6 +2406,39 @@
           }
         ]
       },
+      "RebuildRequest": {
+        "type": "object",
+        "description": "Filters for a rebuild within a single project.",
+        "properties": {
+          "arch": {
+            "type": ["string", "null"],
+            "description": "Limit the rebuild to this configured architecture."
+          },
+          "packages": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Package names or flavors. Omit or leave empty to rebuild the whole selection."
+          },
+          "repository": {
+            "type": ["string", "null"],
+            "description": "Limit the rebuild to this configured repository."
+          }
+        }
+      },
+      "ReplaceRepositories": {
+        "type": "object",
+        "required": ["repositories"],
+        "properties": {
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RepositoryInput"
+            }
+          }
+        }
+      },
       "RepoStateCode": {
         "type": "string",
         "enum": [
@@ -1650,7 +2454,40 @@
           "publishfailed"
         ]
       },
+      "RepositoryInput": {
+        "type": "object",
+        "required": ["name", "archs", "paths"],
+        "properties": {
+          "archs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RepositoryPathInput"
+            }
+          }
+        }
+      },
       "RepositoryPath": {
+        "type": "object",
+        "required": ["project", "repository"],
+        "properties": {
+          "project": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          }
+        }
+      },
+      "RepositoryPathInput": {
         "type": "object",
         "required": ["project", "repository"],
         "properties": {
@@ -1868,11 +2705,60 @@
               "type": "string"
             }
           },
+          "home_project": {
+            "type": ["string", "null"],
+            "description": "Suggested home project when home creation is enabled."
+          },
           "login": {
             "type": "string"
           },
           "realname": {
             "type": ["string", "null"]
+          }
+        }
+      },
+      "SourceBlob": {
+        "type": "object",
+        "required": ["md5", "sha256", "size"],
+        "properties": {
+          "md5": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "SourceCommit": {
+        "type": "object",
+        "required": ["base_rev", "upsert", "delete"],
+        "properties": {
+          "base_rev": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The checked-in base revision, or zero for an empty history.",
+            "minimum": 0
+          },
+          "comment": {
+            "type": ["string", "null"]
+          },
+          "delete": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "upsert": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceUpsert"
+            },
+            "description": "Files to add or update; upsert and delete may contain at most 1,000 entries in total."
           }
         }
       },
@@ -1970,6 +2856,19 @@
             "type": "string"
           },
           "title": {
+            "type": "string"
+          }
+        }
+      },
+      "SourceUpsert": {
+        "type": "object",
+        "required": ["name", "md5"],
+        "properties": {
+          "md5": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "name": {
             "type": "string"
           }
         }

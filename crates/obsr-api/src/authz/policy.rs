@@ -85,16 +85,26 @@ impl<'subject> ProjectScope<'subject> {
         &self,
         package: &PackageName,
     ) -> Result<Authorized<CreatePackage>, Denial> {
-        let user = self.subject.authenticated_facts()?;
+        self.check_create_package()?;
         let project = self.project();
-        self.check_lock(LockMode::Enforce)?;
-        self.require(user, Permission::CreatePackage)?;
-        self.require(user, Permission::ChangeProject)?;
         Ok(Authorized::new(CreatePackage {
             project_id: project.id,
             project: project.name.clone(),
             package: package.clone(),
         }))
+    }
+
+    pub(crate) fn check_create_package(&self) -> Result<(), Denial> {
+        let user = self.subject.authenticated_facts()?;
+        self.check_lock(LockMode::Enforce)?;
+        self.require(user, Permission::CreatePackage)?;
+        self.require(user, Permission::ChangeProject)
+    }
+
+    pub(crate) fn can_create_subproject(&self) -> bool {
+        self.subject
+            .authenticated_facts()
+            .is_ok_and(|user| allows(user, Permission::CreateProject, &self.chain, None))
     }
 
     /// Authorizes a download using only the project's binary-download rules.

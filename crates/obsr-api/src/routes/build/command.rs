@@ -154,7 +154,7 @@ pub(crate) async fn post(
             selection.packages = packages;
             selection.lastbuild = query.flag("lastbuild");
             action
-                .run(commands(&state)?, selection, &repositories, &arches, &codes)
+                .run_combinations(commands(&state)?, selection, &repositories, &arches, &codes)
                 .await?;
             if matches!(action, BuildAction::Sysrq(_)) {
                 return Ok(backend_ok());
@@ -166,6 +166,19 @@ pub(crate) async fn post(
     Ok(backend_ok())
 }
 
+/// Validates source package names and dispatches a single, already authorized rebuild.
+pub(crate) async fn rebuild_selection(
+    state: &AppState,
+    project_id: i64,
+    selection: &BuildControlQuery,
+) -> Result<(), ApiError> {
+    check_packages(state, project_id, &selection.packages).await?;
+    BuildAction::Rebuild
+        .run(commands(state)?, selection)
+        .await?;
+    Ok(())
+}
+
 fn commands(state: &AppState) -> Result<&dyn BuildCommands, ApiError> {
     state
         .build_control
@@ -174,7 +187,7 @@ fn commands(state: &AppState) -> Result<&dyn BuildCommands, ApiError> {
 }
 
 impl BuildAction {
-    async fn run(
+    async fn run_combinations(
         &self,
         commands: &dyn BuildCommands,
         mut selection: BuildControlQuery,
@@ -188,17 +201,25 @@ impl BuildAction {
                 selection.arch = arch.cloned();
                 for code in choices(codes) {
                     selection.code = code.cloned();
-                    match self {
-                        Self::Rebuild => commands.rebuild(&selection).await?,
-                        Self::Abort => commands.abort(&selection).await?,
-                        Self::Restart => commands.restart(&selection).await?,
-                        Self::Wipe => commands.wipe(&selection).await?,
-                        Self::Sysrq(key) => commands.sysrq(&selection, *key).await?,
-                    }
+                    self.run(commands, &selection).await?;
                 }
             }
         }
         Ok(())
+    }
+
+    async fn run(
+        &self,
+        commands: &dyn BuildCommands,
+        selection: &BuildControlQuery,
+    ) -> Result<(), BackendError> {
+        match self {
+            Self::Rebuild => commands.rebuild(selection).await,
+            Self::Abort => commands.abort(selection).await,
+            Self::Restart => commands.restart(selection).await,
+            Self::Wipe => commands.wipe(selection).await,
+            Self::Sysrq(key) => commands.sysrq(selection, *key).await,
+        }
     }
 }
 

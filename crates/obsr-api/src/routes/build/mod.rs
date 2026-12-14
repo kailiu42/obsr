@@ -19,6 +19,8 @@ use serde::Deserialize;
 
 use crate::{app::AppState, error::ApiError, routes::files::file_name, source::invalid};
 
+pub(crate) use command::rebuild_selection;
+
 const FILE: &str = "/build/{project}/{repository}/{arch}/{package}/{file}";
 const BUILDINFO: &str = "/build/{project}/{repository}/{arch}/{package}/_buildinfo";
 

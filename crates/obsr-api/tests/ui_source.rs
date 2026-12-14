@@ -103,12 +103,26 @@ async fn browse_visible_projects_and_packages_and_report_edit_permissions() {
         )
         .await;
     }
+    let mut detail = get(&api, PROJECT).await;
+    let meta = api
+        .call(Method::GET, &format!("{PROJECT}/meta"), None, "")
+        .await;
+    meta.assert_status(StatusCode::OK);
     assert_eq!(
-        get(&api, PROJECT).await,
+        detail
+            .as_object_mut()
+            .expect("project detail")
+            .remove("meta_etag"),
+        Some(json!(
+            meta.headers[header::ETAG].to_str().expect("meta ETag")
+        ))
+    );
+    assert_eq!(
+        detail,
         json!({
             "name":"Demo", "title":"Demo title", "description":"Demo description", "url":"https://example.org",
             "locked":false, "repositories":[{"name":"testing", "archs":["x86_64"], "paths":[{"project":"Base","repository":"standard"}]}],
-            "permissions":{"edit_meta":false,"edit_prjconf":false}
+            "permissions":{"edit_meta":false,"edit_prjconf":false,"create_package":false,"create_subproject":false,"rebuild":false}
         })
     );
     let list = get(&api, &format!("{PROJECT}/packages")).await;
@@ -117,7 +131,7 @@ async fn browse_visible_projects_and_packages_and_report_edit_permissions() {
         get(&api, PACKAGE).await,
         json!({
             "name":"app", "title":"Application", "description":"Test package", "url":"https://example.org/app",
-            "current":null, "linkinfo":null, "permissions":{"edit_meta":false,"source_access":true}
+            "current":null, "linkinfo":null, "permissions":{"edit_meta":false,"source_access":true,"edit_sources":false,"rebuild":false}
         })
     );
 
@@ -133,7 +147,7 @@ async fn browse_visible_projects_and_packages_and_report_edit_permissions() {
         assert_eq!(body["locked"], locked);
         assert_eq!(
             body["permissions"],
-            json!({"edit_meta":!locked,"edit_prjconf":!locked})
+            json!({"edit_meta":!locked,"edit_prjconf":!locked,"create_package":!locked,"create_subproject":true,"rebuild":!locked})
         );
     }
     api.close().await;
@@ -220,8 +234,10 @@ async fn committed_revisions_files_and_links_respect_source_protection() {
     assert_eq!(get(&api, LINK).await.get("linkinfo"), Some(&Value::Null));
     for path in [
         format!("{PACKAGE}/files"),
+        format!("{PACKAGE}/files/foo"),
         format!("{PACKAGE}/revisions"),
         format!("{LINK}/files?expand=true"),
+        format!("{LINK}/files/foo?expand=true"),
         format!(
             "{LINK}/files?rev={}",
             expanded["srcmd5"].as_str().expect("expanded digest")

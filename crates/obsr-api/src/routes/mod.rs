@@ -8,6 +8,8 @@ pub(crate) mod projects;
 mod published;
 mod worker;
 
+pub(crate) use instance::architecture_catalog;
+
 use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::{get, post};

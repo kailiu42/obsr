@@ -154,6 +154,9 @@ fn documented() -> OpenApiRouter<AppState> {
         .routes(routes!(auth::login))
         .routes(routes!(auth::logout))
         .merge(v1::sources::router())
+        .merge(v1::create::router())
+        .merge(v1::commit::router())
+        .merge(v1::rebuild::router())
         .merge(v1::meta::router())
         .merge(v1::results::router())
         .merge(v1::logs::router())
@@ -166,15 +169,23 @@ pub(crate) fn router(state: &AppState) -> Router<AppState> {
             .route(CALLBACK_PATH, get(auth::callback))
             .route(LOGOUT_REDIRECT_PATH, get(auth::logout_redirect));
     }
+    protected(router, state).nest(
+        "/ui-api",
+        Router::new().fallback(|| async { no_store(ApiError::missing().into_problem()) }),
+    )
+}
+
+pub(crate) fn uploads(state: &AppState) -> Router<AppState> {
+    let (router, _) = v1::commit::uploads().split_for_parts();
+    protected(router, state)
+}
+
+fn protected(router: Router<AppState>, state: &AppState) -> Router<AppState> {
     router
         .method_not_allowed_fallback(|| async {
             crate::routes::method_not_allowed().await.into_problem()
         })
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate))
-        .nest(
-            "/ui-api",
-            Router::new().fallback(|| async { ApiError::missing().into_problem() }),
-        )
         .layer(middleware::map_response(|response: Response| async {
             // Extractor rejections are plain text and may echo request data.
             if matches!(

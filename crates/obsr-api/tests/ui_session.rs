@@ -463,6 +463,7 @@ async fn login_sets_session_and_mirrors_identity_without_persisting_plaintext_to
             "realname": "Alice Builder",
             "email": "alice@example.test",
             "global_roles": ["Staff"],
+            "home_project": "home:alice",
         })
     );
     assert_eq!(groups(pool).await, ["build", "site-staff"]);

@@ -85,6 +85,52 @@ fn public_operations_and_stream_payloads_are_documented() {
             "{method} {path}"
         );
     }
+    for (method, suffix, id) in [
+        ("get", "architectures", "listArchitectures"),
+        ("post", "projects", "createProject"),
+        (
+            "put",
+            "projects/{project}/repositories",
+            "putProjectRepositories",
+        ),
+        ("post", "projects/{project}/packages", "createPackage"),
+        (
+            "get",
+            "projects/{project}/packages/{package}/files/{file}",
+            "getSourceFile",
+        ),
+        (
+            "put",
+            "projects/{project}/packages/{package}/blobs/{file}",
+            "uploadSourceBlob",
+        ),
+        (
+            "post",
+            "projects/{project}/packages/{package}/commits",
+            "commitSources",
+        ),
+        ("post", "projects/{project}/rebuild", "rebuildPackages"),
+    ] {
+        let operation = &paths[format!("/ui-api/v1/{suffix}")][method];
+        assert_eq!(operation["operationId"], id);
+        assert_eq!(
+            operation["responses"]["default"]["$ref"],
+            "#/components/responses/Problem"
+        );
+        if method != "get" {
+            assert_eq!(operation["security"], json!([{"sessionCookie":[]}]));
+            assert!(
+                operation["parameters"]
+                    .as_array()
+                    .expect("parameters")
+                    .iter()
+                    .any(|p| {
+                        p["name"] == "X-CSRF-Token" && p["in"] == "header" && p["required"] == true
+                    }),
+                "{id}"
+            );
+        }
+    }
     assert!(paths.get("/ui-api/v1/auth/callback").is_none());
     assert!(paths.get("/ui-api/v1/auth/logout/redirect").is_none());
     for name in [

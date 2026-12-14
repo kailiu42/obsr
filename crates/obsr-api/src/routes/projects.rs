@@ -5,7 +5,7 @@ use axum::{
         FromRequest, Path, Query, Request, State,
         rejection::{PathRejection, QueryRejection},
     },
-    http::{StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -251,11 +251,9 @@ async fn put_config(
         &state,
         &actor,
         &project,
-        meta::Edit {
-            body: &body,
-            comment: query.comment.as_deref(),
-            if_match: None,
-        },
+        &body,
+        query.comment.as_deref(),
+        None,
     )
     .await?;
     // source_project_config_controller.rb:38 forwards the config write receipt.
@@ -266,7 +264,9 @@ pub(crate) async fn write_config(
     state: &AppState,
     actor: &Principal,
     project: &ProjectName,
-    edit: meta::Edit<'_>,
+    body: &[u8],
+    comment: Option<&str>,
+    if_match: Option<&HeaderValue>,
 ) -> Result<(), ApiError> {
     let Principal::User { login, .. } = actor else {
         return Err(Denial::Forbidden.into());
@@ -288,10 +288,10 @@ pub(crate) async fn write_config(
         )
     })?;
     let project = &authorized.target().name;
-    if let Some(expected) = edit.if_match {
+    if let Some(expected) = if_match {
         meta::check_match(expected, &config_content(state, project, None).await?)?;
     }
-    let content = str::from_utf8(edit.body)
+    let content = str::from_utf8(body)
         .ok()
         .filter(|content| !content.contains('\0'))
         .ok_or_else(|| invalid("Invalid project configuration text"))?;
@@ -302,7 +302,7 @@ pub(crate) async fn write_config(
             NewProjectConfig {
                 content,
                 user_login: login,
-                comment: edit.comment,
+                comment,
                 request_id: None,
             },
         )

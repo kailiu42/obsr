@@ -18,8 +18,8 @@ use axum::{
 use bytes::Bytes;
 use futures_util::{TryStreamExt, stream};
 use obsr_backend::source::{
-    FileDownload, FileListCommit, ReadOptions, SourceErrorKind, SourceServiceError, SourceStream,
-    UploadFile, UploadTarget,
+    ByteRange, FileDownload, FileListCommit, ReadOptions, SourceErrorKind, SourceServiceError,
+    SourceStream, UploadFile, UploadTarget,
 };
 use obsr_model::types::{FileName, PackageName, ProjectName, Rev, SrcMd5};
 use obsr_model::xml::{
@@ -36,6 +36,7 @@ use crate::{
     xml,
 };
 
+pub(crate) use links::authorize_stored_link;
 use params::SourceQuery;
 pub(crate) use params::{binary_flag, byte_range, read_options};
 
@@ -173,14 +174,34 @@ async fn download(
     if query.view.is_some() {
         return Err(unsupported("view"));
     }
-    let mut options = query.read();
-    if links::can_select_expansion(&package, &options) {
+    let download = open_source_file(
+        &state,
+        &subject,
+        (&project, &package, &name),
+        query.read(),
+        byte_range(&headers),
+        passthrough_error,
+    )
+    .await?;
+    download_response(download)
+}
+
+/// Open a file after checking every target involved in any selected link expansion.
+pub(crate) async fn open_source_file(
+    state: &AppState,
+    subject: &Subject,
+    (project, package, name): (&ProjectName, &PackageName, &FileName),
+    mut options: ReadOptions,
+    range: Option<ByteRange>,
+    map_error: impl Fn(SourceServiceError) -> ApiError,
+) -> Result<FileDownload, ApiError> {
+    if links::can_select_expansion(package, &options) {
         let directory = state
             .sources
-            .list_files(&project, &package, &options)
+            .list_files(project, package, &options)
             .await
-            .map_err(passthrough_error)?;
-        links::authorize(&state, &subject, &directory, &options).await?;
+            .map_err(&map_error)?;
+        links::authorize(state, subject, &directory, &options).await?;
         // Use exactly the immutable expansion checked above instead of resolving
         // an unpinned link again after its target may have changed.
         if directory
@@ -194,12 +215,11 @@ async fn download(
         options.expand = false;
         options.linkrev = None;
     }
-    let download = state
+    state
         .sources
-        .open_file(&project, &package, &name, &options, byte_range(&headers))
+        .open_file(project, package, name, &options, range)
         .await
-        .map_err(passthrough_error)?;
-    download_response(download)
+        .map_err(map_error)
 }
 
 pub(crate) fn download_response(download: FileDownload) -> Result<Response, ApiError> {
@@ -243,9 +263,7 @@ async fn upload(
         authorize_write(&state, &subject, &project, &package, FileWrite::Store).await?;
     let target = authorized.target();
     let name = file_name(file)?;
-    if name.as_str() == "_attribute" {
-        return Err(unsupported("_attribute"));
-    }
+    check_upload_name(&name)?;
     let query = SourceQuery::parse(request.uri())?;
     let upload_target = match query.revision() {
         Some("repository") => UploadTarget::Repository,
@@ -270,7 +288,16 @@ async fn upload(
     revision::write_response(&state, target.id, &directory).await
 }
 
-async fn upload_stream(
+/// Reject uploads to the pseudo-file reserved for the attribute API.
+pub(crate) fn check_upload_name(name: &FileName) -> Result<(), ApiError> {
+    if name.as_str() == "_attribute" {
+        return Err(unsupported("_attribute"));
+    }
+    Ok(())
+}
+
+/// Stream ordinary uploads and buffer only source XML that must be validated.
+pub(crate) async fn upload_stream(
     state: &AppState,
     subject: &Subject,
     target: &ModifyPackage,
@@ -379,8 +406,7 @@ pub(crate) async fn package_command(
             let entries = params::file_list(body)?;
             // file_list rejects duplicate names, so at most one _link needs authorization.
             if let Some(entry) = entries.iter().find(|entry| entry.name.as_str() == "_link") {
-                links::authorize_stored_link(state, subject, target, &entry.name, &entry.md5)
-                    .await?;
+                authorize_stored_link(state, subject, target, &entry.name, &entry.md5).await?;
             }
             let validate = query.withvalidate.unwrap_or_default();
             if validate {

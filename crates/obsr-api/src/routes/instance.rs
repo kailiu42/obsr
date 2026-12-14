@@ -52,7 +52,10 @@ async fn about() -> Result<Response, ApiError> {
     })
 }
 
-async fn architecture_catalog(state: &AppState) -> Result<Vec<StoredArchitecture>, ApiError> {
+/// Loads the instance's architecture names and current scheduling availability.
+pub(crate) async fn architecture_catalog(
+    state: &AppState,
+) -> Result<Vec<StoredArchitecture>, ApiError> {
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
     PgConfiguration
         .list_architectures(&mut conn)

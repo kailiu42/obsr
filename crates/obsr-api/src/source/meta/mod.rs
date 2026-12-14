@@ -1,12 +1,12 @@
 //! Project and package metadata, including atomic authorization of metadata changes.
 
-mod render;
+pub(crate) mod render;
 mod schema;
 mod spec;
 #[cfg(test)]
 mod tests;
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashMap};
 
 use axum::{
     Extension, Router,
@@ -22,7 +22,10 @@ use axum::{
 use obsr_backend::source::{MetaUpdate, SourceErrorKind, SourceServiceError};
 use obsr_db::{
     advisory,
-    source::meta::{FlagSpec, PersonSpec},
+    source::{
+        meta::{FlagSpec, PersonSpec, RepositoryPathKind, RepositorySpec},
+        projects::ProjectMetaSpec,
+    },
 };
 use obsr_model::{
     types::{FileName, FlagKind, FlagState, LocalRole, Login, PackageName, ProjectName, RevSpec},
@@ -36,7 +39,7 @@ use crate::{
     app::AppState,
     auth::Principal,
     authz::{
-        Denial, LockMode, Subject,
+        Denial, LockMode, ProjectScope, Subject,
         protection::{self, ExistingPackage},
     },
     error::{ApiError, XML_CONTENT_TYPE},
@@ -57,12 +60,22 @@ struct WriteQuery {
     comment: Option<String>,
 }
 
-/// XML allows unconditional creation or replacement. UI edits must match a
-/// representation the caller has read, and can never create a missing target.
+/// Controls whether a metadata write may create or replace its target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Precondition<'a> {
+    /// XML clients may create or replace in a single operation.
+    Unconditional,
+    /// Replace only the representation with the supplied strong ETag.
+    IfMatch(&'a HeaderValue),
+    /// Create a new resource without replacing a live target.
+    CreateOnly,
+}
+
+/// A metadata document with its write precondition and optional revision comment.
 pub(crate) struct Edit<'a> {
     pub(crate) body: &'a [u8],
     pub(crate) comment: Option<&'a str>,
-    pub(crate) if_match: Option<&'a HeaderValue>,
+    pub(crate) precondition: Precondition<'a>,
 }
 
 pub(crate) fn etag(content: &str) -> String {
@@ -71,7 +84,7 @@ pub(crate) fn etag(content: &str) -> String {
     format!("\"{digest}\"")
 }
 
-/// Compare the strong tag while holding the project's metadata write lock.
+/// Compare the supplied strong ETag with the rendered document's current tag.
 pub(crate) fn check_match(expected: &HeaderValue, content: &str) -> Result<(), ApiError> {
     if expected.as_bytes() != etag(content).as_bytes() {
         return Err(ApiError::new(
@@ -215,7 +228,7 @@ async fn put_project(
         Edit {
             body: &body,
             comment: query.comment.as_deref(),
-            if_match: None,
+            precondition: Precondition::Unconditional,
         },
     )
     .await?;
@@ -241,24 +254,17 @@ pub(crate) async fn write_project_meta(
     let tx = write_lock(state, project).await?;
     let actor = state.authz.subject_uncached(principal).await?;
     let previous = match state.authz.project(&actor, project).await {
+        Ok(_) if edit.precondition == Precondition::CreateOnly => return Err(project_exists()),
         Ok(scope) => {
-            let authorized = scope.modify(LockMode::Enforce).map_err(|denial| {
-                operation_denial(
-                    denial,
-                    "change_project_no_permission",
-                    "No permission to change project",
-                )
-            })?;
-            let previous = state
-                .sources
-                .project_meta(&authorized.target().name)
-                .await?;
-            if let Some(expected) = edit.if_match {
+            let previous = project_update_spec(state, &scope).await?;
+            if let Precondition::IfMatch(expected) = edit.precondition {
                 check_match(expected, &render::project(project, &previous)?)?;
             }
             Some(previous)
         }
-        Err(Denial::UnknownProject(_)) if edit.if_match.is_none() => {
+        Err(Denial::UnknownProject(_))
+            if !matches!(edit.precondition, Precondition::IfMatch(_)) =>
+        {
             let _authorized = state
                 .authz
                 .create_project(&actor, project)
@@ -299,19 +305,20 @@ pub(crate) async fn write_project_meta(
     let update = metadata_update(&spec, &xml, login, edit.comment);
     if previous.is_some() {
         state.sources.put_project_meta(project, update).await?;
-    } else {
-        state
-            .sources
-            .create_project(project, update)
-            .await
-            .map_err(|error| {
-                // A hidden project and a concurrent creation must not expose an existing object.
-                if error.code == "project_exists" {
-                    create_project_denial(Denial::Forbidden)
-                } else {
-                    error.into()
-                }
-            })?;
+    } else if let Err(error) = state.sources.create_project(project, update).await {
+        if error.code != "project_exists" {
+            return Err(error.into());
+        }
+        if edit.precondition == Precondition::CreateOnly {
+            // A writer outside the advisory lock may have won the race. Only
+            // report a conflict if the now-existing project is visible.
+            match state.authz.project(&actor, project).await {
+                Ok(_) => return Err(project_exists()),
+                Err(Denial::UnknownProject(_)) => {}
+                Err(denial) => return Err(denial.into()),
+            }
+        }
+        return Err(create_project_denial(Denial::Forbidden));
     }
     finish_write(state, project, tx).await?;
     // Key generation can take seconds; never hold the metadata lock while waiting.
@@ -325,6 +332,77 @@ pub(crate) async fn write_project_meta(
             );
         })?;
     Ok(xml)
+}
+
+async fn project_update_spec(
+    state: &AppState,
+    scope: &ProjectScope<'_>,
+) -> Result<ProjectMetaSpec, ApiError> {
+    let authorized = scope.modify(LockMode::Enforce).map_err(|denial| {
+        operation_denial(
+            denial,
+            "change_project_no_permission",
+            "No permission to change project",
+        )
+    })?;
+    Ok(state
+        .sources
+        .project_meta(&authorized.target().name)
+        .await?)
+}
+
+/// Replace the repository list without altering unrelated project or repository settings.
+pub(crate) async fn replace_project_repositories(
+    state: &AppState,
+    principal: &Principal,
+    project: &ProjectName,
+    expected: &HeaderValue,
+    mut repositories: Vec<RepositorySpec>,
+) -> Result<(), ApiError> {
+    let actor = state.authz.subject(principal).await?;
+    let scope = state.authz.project(&actor, project).await?;
+    let mut spec = project_update_spec(state, &scope).await?;
+    // The snapshot must match before deriving the new document. The write
+    // pipeline checks the same tag again under the metadata write lock.
+    check_match(expected, &render::project(project, &spec)?)?;
+
+    let mut previous: HashMap<_, _> = spec
+        .children
+        .repositories
+        .into_iter()
+        .map(|repo| {
+            (
+                repo.name,
+                (repo.rebuild, repo.block, repo.linked_build, repo.paths),
+            )
+        })
+        .collect();
+    for repo in &mut repositories {
+        if let Some((rebuild, block, linked_build, paths)) = previous.remove(&repo.name) {
+            repo.rebuild = rebuild;
+            repo.block = block;
+            repo.linked_build = linked_build;
+            repo.paths.extend(
+                paths
+                    .into_iter()
+                    .filter(|path| path.kind != RepositoryPathKind::Path),
+            );
+        }
+    }
+    spec.children.repositories = repositories;
+    let body = render::project(project, &spec)?;
+    write_project_meta(
+        state,
+        principal,
+        project,
+        Edit {
+            body: body.as_bytes(),
+            comment: None,
+            precondition: Precondition::IfMatch(expected),
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 async fn put_package(
@@ -346,7 +424,7 @@ async fn put_package(
         Edit {
             body: &body,
             comment: query.comment.as_deref(),
-            if_match: None,
+            precondition: Precondition::Unconditional,
         },
     )
     .await?;
@@ -370,6 +448,7 @@ pub(crate) async fn write_package_meta(
     let tx = write_lock(state, project).await?;
     let actor = state.authz.subject_uncached(principal).await?;
     let previous = match state.authz.package(&actor, project, package).await {
+        Ok(_) if edit.precondition == Precondition::CreateOnly => return Err(package_exists()),
         Ok(scope) => {
             let authorized = scope
                 .modify(LockMode::Enforce)
@@ -379,12 +458,14 @@ pub(crate) async fn write_package_meta(
                 .sources
                 .package_meta(&target.project, &target.package)
                 .await?;
-            if let Some(expected) = edit.if_match {
+            if let Precondition::IfMatch(expected) = edit.precondition {
                 check_match(expected, &render::package(project, package, &previous)?)?;
             }
             Some(previous)
         }
-        Err(Denial::UnknownPackage { .. }) if edit.if_match.is_none() => {
+        Err(Denial::UnknownPackage { .. })
+            if !matches!(edit.precondition, Precondition::IfMatch(_)) =>
+        {
             let scope = state.authz.project(&actor, project).await?;
             let _authorized = scope.create_package(package).map_err(package_meta_denial)?;
             None
@@ -417,7 +498,14 @@ pub(crate) async fn write_package_meta(
         state
             .sources
             .create_package(project, package, update)
-            .await?;
+            .await
+            .map_err(|error| {
+                if edit.precondition == Precondition::CreateOnly && error.code == "package_exists" {
+                    package_exists()
+                } else {
+                    error.into()
+                }
+            })?;
     }
     finish_write(state, project, tx).await?;
     Ok(xml)
@@ -634,6 +722,22 @@ fn check_name<T: Eq>(name: Option<&T>, expected: &T, resource: Schema) -> Result
 
 fn validation_failed(summary: impl Into<Cow<'static, str>>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "validation_failed", summary)
+}
+
+fn project_exists() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "project_exists",
+        "The project already exists",
+    )
+}
+
+fn package_exists() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "package_exists",
+        "The package already exists",
+    )
 }
 
 fn create_project_denial(denial: Denial) -> ApiError {

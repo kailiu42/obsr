@@ -130,7 +130,8 @@ struct RepositoryRef<'a> {
     repository: &'a RepoName,
 }
 
-pub(super) fn project(name: &ProjectName, spec: &ProjectMetaSpec) -> Result<String, ApiError> {
+/// Render the canonical project metadata document.
+pub(crate) fn project(name: &ProjectName, spec: &ProjectMetaSpec) -> Result<String, ApiError> {
     let fields = &spec.fields;
     let mut children = vec![
         Element::Title(&fields.title),
@@ -168,7 +169,8 @@ pub(super) fn project(name: &ProjectName, spec: &ProjectMetaSpec) -> Result<Stri
     .map_err(ApiError::internal)
 }
 
-pub(super) fn package(
+/// Render the canonical package metadata document.
+pub(crate) fn package(
     project: &ProjectName,
     name: &PackageName,
     spec: &PackageMetaSpec,
