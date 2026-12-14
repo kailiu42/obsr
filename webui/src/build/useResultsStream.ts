@@ -51,7 +51,7 @@ export function useResultsStream(
     let disconnect: (() => void) | undefined;
     let disposed = false;
     let refreshing = false;
-    let stopped = false;
+    let canResume = true;
 
     function closeStream() {
       clearTimeout(timer);
@@ -84,7 +84,7 @@ export function useResultsStream(
         } else if (!isCancelledError(error)) {
           return;
         }
-        if (!stopped) connect();
+        if (canResume) connect();
       } finally {
         refreshing = false;
       }
@@ -92,6 +92,13 @@ export function useResultsStream(
 
     function refresh() {
       void fetchSnapshot();
+    }
+
+    function reset() {
+      // Replaying this cursor would request another reset. Only a successful
+      // snapshot (and its new effect) can resume, even after manual retries.
+      canResume = false;
+      refresh();
     }
 
     function connect() {
@@ -110,7 +117,7 @@ export function useResultsStream(
             status === 403 ||
             status === 404
           ) {
-            stopped = true;
+            canResume = false;
             closeStream();
           } else {
             refresh();
@@ -118,7 +125,7 @@ export function useResultsStream(
         },
         onEvent({ event, data, id }) {
           if (closed) return;
-          if (event === "reset") return refresh();
+          if (event === "reset") return reset();
           if (event !== "result" && event !== "target") return;
           const current = currentSnapshot();
           if (!current) return;
@@ -135,7 +142,7 @@ export function useResultsStream(
               repository === change.repository && arch === change.arch,
           );
           const target = current.targets[column];
-          if (!target) return refresh();
+          if (!target) return reset();
           if ("state" in change) {
             if (id) since = id;
             if (
@@ -152,7 +159,7 @@ export function useResultsStream(
           }
 
           const index = current.rowIndex.get(change.package);
-          if (index === undefined) return refresh();
+          if (index === undefined) return reset();
           // The server attaches an ID only at the end of a batch.
           if (id) since = id;
           const row = current.rows[index]!;

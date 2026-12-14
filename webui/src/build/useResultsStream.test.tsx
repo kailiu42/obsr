@@ -172,6 +172,36 @@ it.each(["unknown package", "reset", "fallback"])(
   },
 );
 
+it.each([503, 429])(
+  "waits for a fresh snapshot after reset and HTTP %i before subscribing again",
+  async (status) => {
+    let reads = 0;
+    server.use(
+      http.get(path, () => {
+        reads++;
+        if (reads === 1) return HttpResponse.json(snapshot);
+        if (reads === 2) return new HttpResponse(null, { status });
+        return HttpResponse.json({ ...snapshot, cursor: "recovered" });
+      }),
+    );
+    const { callbacks, stream, result, initial } = await start();
+    act(() => callbacks.onEvent({ event: "reset", data: "" }));
+    await waitFor(() => expect(result.current.refreshFailed).toBe(true));
+    expect(result.current.isRefreshing).toBe(false);
+    expect(result.current.data).toBe(initial);
+    expect(stream.mock.results[0]?.value).toHaveBeenCalledOnce();
+    expect(stream).toHaveBeenCalledOnce();
+    expect(reads).toBe(2);
+
+    act(() => result.current.refresh());
+    await waitFor(() => expect(result.current.data.cursor).toBe("recovered"));
+    expect(result.current.refreshFailed).toBe(false);
+    expect(reads).toBe(3);
+    expect(stream).toHaveBeenCalledTimes(2);
+    expect(params(stream.mock.calls[1]![0]).get("since")).toBe("recovered");
+  },
+);
+
 it("rejects an old event even before cleanup when a fresh snapshot has the same cursor", async () => {
   server.use(http.get(path, () => HttpResponse.json(snapshot)));
   const { callbacks, initial, queryKey } = await start();
