@@ -59,8 +59,8 @@ pub(crate) fn uploads() -> OpenApiRouter<AppState> {
     ),
     security((), ("sessionCookie" = [])),
     responses(
-        (status = 200, body = [u8], content_type = "application/octet-stream", headers(("ETag" = String))),
-        (status = 206, body = [u8], content_type = "application/octet-stream",
+        (status = 200, content_type = "application/octet-stream", headers(("ETag" = String))),
+        (status = 206, content_type = "application/octet-stream",
             headers(("ETag" = String), ("Content-Range" = String))),
         (status = 416, description = "Unsatisfiable range", body = Problem<'_>,
             content_type = "application/problem+json", headers(("Content-Range" = String)))
@@ -122,7 +122,7 @@ struct SourceBlob {
         ("X-CSRF-Token" = String, Header)
     ),
     security(("sessionCookie" = [])),
-    request_body(content = [u8], content_type = "application/octet-stream"),
+    request_body(content_type = "application/octet-stream"),
     responses(
         (status = 200, body = SourceBlob),
         (status = 413, description = "Source blob exceeds the size limit", body = Problem<'_>,
