@@ -230,18 +230,160 @@ test("after three 503s, polls from the source byte cursor and reads the new atte
   ]);
 });
 
+test("highlights virtual rows and jumps among retained errors without following new output", async ({
+  page,
+}) => {
+  const previous = "[    2s] fatal error: earlier retained diagnostic\n";
+  const latest = "[   90s] \x1b[31merror: <em>later diagnostic</em>\x1b[0m\n";
+  const oversized = "[   91s] + Long command " + "é".repeat(2_049) + "\n";
+  const text =
+    "error: outside retained scrollback\n" +
+    "Early output\n".repeat(63) +
+    previous +
+    "Compiling source\n".repeat(99_931) +
+    "Processing files: hello\n" +
+    "Warning: unused flag\n" +
+    latest +
+    oversized;
+  const initialEnd = bytes(text);
+  let offset = initialEnd;
+  const requests: Route[] = [];
+  await page.route(
+    (url) => url.pathname === logPath,
+    (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      return route.fulfill({
+        json: query.has("tail_bytes")
+          ? {
+              ...liveLog,
+              start_offset: 0,
+              end_offset: initialEnd,
+              text,
+              truncated_before: false,
+            }
+          : {
+              ...liveLog,
+              attempt: null,
+              state: "archived",
+              job: succeeded,
+              start_offset: offset,
+              end_offset: offset,
+              text: "",
+              truncated_before: true,
+            },
+      });
+    },
+  );
+  await page.route(
+    (url) => url.pathname === `${logPath}/events`,
+    (route) => {
+      requests.push(route);
+    },
+  );
+  const id = () => `42:${liveLog.attempt}:${offset}`;
+  async function send(event: string) {
+    await expect.poll(() => requests.length).toBe(1);
+    await requests.shift()!.fulfill({
+      contentType: "text/event-stream",
+      body: `retry: 50\n${event}`,
+    });
+  }
+  function chunk(text: string) {
+    const data = { attempt: liveLog.attempt, offset, text };
+    offset += bytes(text);
+    return sse("chunk", data, id());
+  }
+
+  await page.goto(logPage);
+  const log = page.getByRole("log");
+  const rows = log.locator(".log-line");
+  const highlight = page.getByRole("checkbox", { name: "Highlight log" });
+  const previousError = page.getByRole("button", { name: "Previous error" });
+  const nextError = page.getByRole("button", { name: "Next error" });
+  const selected = log.locator("[data-error-selected]");
+  const distanceFromCenter = () =>
+    log.evaluate((element) => {
+      const row = element.querySelector("[data-error-selected]");
+      if (!row) return Number.MAX_SAFE_INTEGER;
+      const { top, height } = row.getBoundingClientRect();
+      const viewport = element.getBoundingClientRect();
+      const center = viewport.top + viewport.height / 2;
+      return Math.abs(top + height / 2 - center);
+    });
+  const rowLimit =
+    Math.ceil((await log.evaluate((el) => el.clientHeight)) / 22) + 18;
+
+  await expect(highlight).toBeChecked();
+  await expect(log.locator(".log-token-ansi-red")).toHaveText(
+    "error: <em>later diagnostic</em>",
+  );
+  await expect(log.locator("em")).toHaveCount(0);
+  await expect(log.locator(".log-token-warning")).toHaveText(
+    "Warning: unused flag",
+  );
+  await expect(log.locator(".log-token-processing")).toHaveText(
+    "Processing files: hello",
+  );
+  const longRow = rows.filter({ hasText: "Long command" });
+  await expect(longRow).toHaveText(oversized.trimEnd());
+  await expect(longRow.locator("span")).toHaveCount(0);
+  expect(await rows.count()).toBeLessThanOrEqual(rowLimit);
+
+  await send(chunk("First streamed update\n"));
+  await expect(log).toContainText("First streamed update");
+  await expect(
+    page.getByText("Earlier output is hidden", { exact: false }),
+  ).toBeVisible();
+  await highlight.uncheck();
+  await expect(log.locator(".log-token-ansi-red")).toHaveCount(0);
+  await previousError.click();
+  await expect(selected).toContainText("later diagnostic");
+  await expect(
+    page.getByRole("button", { name: "Follow", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText("Error 2 of 2", { exact: true })).toBeVisible();
+  await expect(nextError).toBeDisabled();
+
+  await previousError.click();
+  await expect(selected).toContainText("earlier retained diagnostic");
+  await expect(previousError).toBeDisabled();
+  await expect.poll(distanceFromCenter).toBeLessThan(2);
+  expect(await rows.count()).toBeLessThanOrEqual(rowLimit);
+
+  await send(
+    chunk("Additional output\n".repeat(7) + "error: newly streamed\n"),
+  );
+  await expect(page.getByText("Error 1 of 3", { exact: true })).toBeVisible();
+  await expect.poll(distanceFromCenter).toBeLessThan(2);
+  await nextError.click();
+  await expect(selected).toContainText("later diagnostic");
+  await expect(page.getByText("Error 2 of 3", { exact: true })).toBeVisible();
+
+  await send(sse("end", { attempt: liveLog.attempt, offset }, id()));
+  await expect(page.getByText("Build succeeded")).toBeVisible();
+  await expect(selected).toContainText("later diagnostic");
+});
+
 test("discards output on an SSE restart even when the new job reuses the attempt number", async ({
   page,
 }) => {
   const requests: Route[] = [];
+  const oldText = "error: Old job\n";
+  const oldLog = {
+    ...liveLog,
+    text: oldText,
+    start_offset: 0,
+    end_offset: bytes(oldText),
+    truncated_before: false,
+  };
   const resumedText = "Old job output\n";
-  const resumedId = `42:${liveLog.attempt}:${liveLog.end_offset + resumedText.length}`;
+  const resumedId = `42:${liveLog.attempt}:${oldLog.end_offset + resumedText.length}`;
   const restartedId = `43:${liveLog.attempt}:0`;
-  const newText = "New job output\n";
+  const newText = "error: New job output\n";
   const newId = `43:${liveLog.attempt}:${newText.length}`;
   await page.route(
     (url) => url.pathname === logPath,
-    (route) => route.fulfill({ json: liveLog }),
+    (route) => route.fulfill({ json: oldLog }),
   );
   await page.route(
     (url) => url.pathname === `${logPath}/events`,
@@ -260,13 +402,15 @@ test("discards output on an SSE restart even when the new job reuses the attempt
         "chunk",
         {
           attempt: liveLog.attempt,
-          offset: liveLog.end_offset,
+          offset: oldLog.end_offset,
           text: resumedText,
         } satisfies Schema["LogChunk"],
         resumedId,
       ),
   });
   await expect(log).toContainText("Old job output");
+  await page.getByRole("button", { name: "Previous error" }).click();
+  await expect(log.locator("[data-error-selected]")).toContainText("Old job");
   await expect.poll(() => requests.length).toBe(2);
   expect(await requests[1]!.request().headerValue("last-event-id")).toBe(
     resumedId,
@@ -291,6 +435,7 @@ test("discards output on an SSE restart even when the new job reuses the attempt
   });
   await expect(log).toContainText("New job output");
   await expect(log).not.toContainText("Old job output");
+  await expect(log.locator("[data-error-selected]")).toHaveCount(0);
   await expect(
     page.getByText("Earlier output is hidden", { exact: false }),
   ).toHaveCount(0);

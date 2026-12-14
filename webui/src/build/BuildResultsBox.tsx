@@ -1,6 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import type { Schema } from "../api/client";
 import { BuildLogBadge, BuildStatusBadge } from "./BuildStatusBadge";
+import { ResultsHeading } from "./ResultsHeading";
 import { buildCodes, getBuildStatus, isBuildCode } from "./status";
 import { useResultsStream } from "./useResultsStream";
 
@@ -43,12 +44,13 @@ export function BuildResultsBox({
   project: string;
   pkg?: string;
 }) {
-  const results = useResultsStream(project, pkg);
+  const stream = useResultsStream(project, pkg);
+  const { data: results } = stream;
   const row = "rows" in results ? results.rows[0] : undefined;
   const { targets } = results;
   return (
     <section className="build-results">
-      <h2>Build Results</h2>
+      <ResultsHeading title="Build Results" results={stream} />
       {targets.length === 0 ? (
         <p>No build targets configured.</p>
       ) : (

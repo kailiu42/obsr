@@ -106,3 +106,75 @@ test("loads another page of projects and resets the list when visibility changes
   await expect(home).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Load more" })).toHaveCount(0);
 });
+
+test("remembers project visibility across pages and reloads, with temporary URL overrides", async ({
+  page,
+}) => {
+  const requests: string[] = [];
+  await page.route(
+    (url) => url.pathname === "/ui-api/v1/projects",
+    (route) => {
+      const { searchParams } = new URL(route.request().url());
+      const all = searchParams.get("all") ?? "";
+      requests.push(all);
+      return route.fulfill({
+        json: {
+          items: [
+            { name: "Factory", title: "" },
+            ...(all === "true" ? [{ name: "home:alice", title: "" }] : []),
+          ],
+          next_cursor: null,
+        } satisfies Schema["ProjectPage"],
+      });
+    },
+  );
+  await page.goto("/project");
+  const toggle = page.getByRole("checkbox", { name: "Show all projects" });
+  const home = page.getByRole("link", { name: "home:alice", exact: true });
+  await toggle.check();
+  await expect(page).toHaveURL("/project");
+  await expect(home).toBeVisible();
+
+  await page.getByRole("link", { name: "Factory", exact: true }).click();
+  await expect(page).toHaveURL("/project/show/Factory");
+  await page
+    .getByRole("navigation", { name: "Places" })
+    .getByRole("link", { name: "Projects", exact: true })
+    .click();
+  await expect(toggle).toBeChecked();
+
+  requests.length = 0;
+  await page.reload();
+  await expect(toggle).toBeChecked();
+  await expect(home).toBeVisible();
+  expect(requests).toEqual(["true"]);
+
+  requests.length = 0;
+  await page.goto("/project?all=0");
+  await expect(toggle).not.toBeChecked();
+  await expect(home).toHaveCount(0);
+  expect(requests).toEqual(["false"]);
+  await page.goBack();
+  await expect(page).toHaveURL("/project");
+  await expect(toggle).toBeChecked();
+  await page.goForward();
+  await expect(page).toHaveURL("/project?all=0");
+  await expect(toggle).not.toBeChecked();
+
+  await toggle.click();
+  await expect(page).toHaveURL("/project?all=true");
+  await expect(home).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL("/project");
+  await page.goForward();
+  await expect(page).toHaveURL("/project?all=true");
+
+  await toggle.click();
+  await expect(page).toHaveURL("/project?all=false");
+  await page.goto("/project?all=1");
+  await expect(toggle).toBeChecked();
+  await expect(home).toBeVisible();
+  await page.goto("/project?all=invalid");
+  await expect(toggle).not.toBeChecked();
+  await expect(home).toHaveCount(0);
+});
