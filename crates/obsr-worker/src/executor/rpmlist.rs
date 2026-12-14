@@ -11,11 +11,12 @@ use obsr_model::xml::buildinfo::BuildDependency;
 /// Writes dependency paths in buildinfo order, followed by install flag lists.
 pub(super) fn render(info: &BuildInfo, packages: &BTreeMap<String, PathBuf>) -> Result<String> {
     let mut list = String::new();
-    let deps = &info.build_dependencies;
-    for dep in deps {
-        if dep.package.is_some() || is_extra_source(dep) {
-            continue;
-        }
+    let deps = || {
+        info.build_dependencies
+            .iter()
+            .filter(|dep| !is_extra_source(dep))
+    };
+    for dep in deps() {
         let name = dependency_name(dep)?;
         let path = packages
             .get(name)
@@ -40,7 +41,7 @@ pub(super) fn render(info: &BuildInfo, packages: &BTreeMap<String, PathBuf>) -> 
     ];
     for (key, flag) in directives {
         write!(list, "{key}: ").expect("writing to String cannot fail");
-        let mut names = deps.iter().filter(|dep| flag(dep) == Some(true));
+        let mut names = deps().filter(|dep| flag(dep) == Some(true));
         if let Some(dep) = names.next() {
             list.push_str(dependency_name(dep)?);
             for dep in names {
@@ -96,12 +97,22 @@ mod tests {
         let mut source = BuildDependency::default();
         source.name = Some("extra".into());
         source.repoarch = Some("src".parse().unwrap());
+        source.preinstall = Some(true);
         let mut product = BuildDependency::default();
         product.name = Some("product".into());
-        product.package = Some("product".parse().unwrap());
+        product.package = Some("product:flavor".parse().unwrap());
+        product.notmeta = Some(true);
+        product.preinstall = Some(true);
+        product.vminstall = Some(true);
+        product.runscripts = Some(true);
+        product.installonly = Some(true);
         info.build_dependencies = vec![zlib, bash, python, source, product];
-        let packages = [
+        let mut packages: BTreeMap<_, _> = [
             ("bash".into(), "/jobs/0/.pkgs/bash-1.x86_64.rpm".into()),
+            (
+                "product".into(),
+                "/jobs/0/.pkgs/product-2-any.pkg.tar.zst".into(),
+            ),
             ("python".into(), "/jobs/0/.pkgs/python_3_amd64.deb".into()),
             ("zlib".into(), "/jobs/0/.pkgs/zlib-2.x86_64.rpm".into()),
         ]
@@ -110,7 +121,8 @@ mod tests {
             render(&info, &packages).unwrap(),
             include_str!("../../tests/golden/rpmlist.txt")
         );
-        let missing = render(&info, &BTreeMap::new()).unwrap_err();
-        assert_eq!(missing.to_string(), "missing package: zlib");
+        packages.remove("product");
+        let missing = render(&info, &packages).unwrap_err();
+        assert_eq!(missing.to_string(), "missing package: product");
     }
 }

@@ -8,10 +8,14 @@ use std::{
 };
 
 use md5::{Digest as _, Md5};
-use obsr_model::{types::FileName, xml::BuildInfo};
+use obsr_buildrecipe::recipe::RecipeType;
+use obsr_model::{
+    types::FileName,
+    xml::{BuildInfo, buildinfo::BuildDependency},
+};
 use obsr_proto::{
     capability::CapabilityToken,
-    worker::v1::{JobOutcome, ResolveInputsResponse, SourceInput},
+    worker::v1::{BinaryInput, JobOutcome, ResolveInputsResponse, SourceInput},
 };
 use obsr_storage_client::worker::{ConflictKind, DataPlaneError, InputFile};
 use tokio::sync::watch;
@@ -19,6 +23,7 @@ use tokio::sync::watch;
 use crate::{
     Runtime,
     cache::{BinaryFile, detach_artifact, digest_eq, digest_reader, disk},
+    executor::BuildPlan,
 };
 
 const SOURCES: &str = ".build-srcdir";
@@ -74,12 +79,12 @@ pub(crate) fn classify(error: &DataPlaneError) -> Option<JobOutcome> {
 pub(crate) async fn prepare(
     runtime: &Runtime,
     root: &Path,
-    info: &BuildInfo,
+    plan: &BuildPlan<'_>,
     resolved: &ResolveInputsResponse,
     cap: &watch::Receiver<CapabilityToken>,
 ) -> Result<BTreeMap<String, PathBuf>, InputError> {
-    let sources = Source::check_manifest(info, &resolved.sources)?;
-    let binaries = binaries(info, resolved)?;
+    let sources = Source::check_manifest(plan, &resolved.sources)?;
+    let binaries = binaries(plan, resolved)?;
     let root = if root.is_absolute() {
         Cow::Borrowed(root)
     } else {
@@ -165,7 +170,7 @@ struct Source<'a> {
 
 impl<'a> Source<'a> {
     fn check_manifest(
-        info: &BuildInfo,
+        plan: &BuildPlan<'_>,
         sources: &'a [SourceInput],
     ) -> Result<Vec<Self>, InputError> {
         let mut inputs = Vec::with_capacity(sources.len());
@@ -185,17 +190,25 @@ impl<'a> Source<'a> {
         {
             return Err(InputError::Manifest("duplicate source filename"));
         }
-        if info.file.is_some() || info.specfile.is_some() {
-            let recipe = crate::executor::recipe_name(info)
-                .map_err(|_| InputError::Manifest("invalid build recipe name"))?;
-            if inputs
-                .binary_search_by(|source| source.record.name.as_str().cmp(recipe))
-                .is_err()
-            {
-                return Err(InputError::Manifest(
-                    "build recipe is missing from the source manifest",
-                ));
-            }
+        let info = plan.info;
+        let recipe = plan.name;
+        if inputs
+            .binary_search_by(|source| source.record.name.as_str().cmp(recipe))
+            .is_err()
+        {
+            return Err(InputError::Manifest(
+                "build recipe is missing from the source manifest",
+            ));
+        }
+        if recipe.ends_with("debian.control")
+            && !inputs
+                .iter()
+                .any(|source| source.record.name.ends_with(".obscpio") && source.record.size != 0)
+        {
+            // Only obs-build, inside the build root, expands the source tree.
+            return Err(InputError::Manifest(
+                "debian.control requires a nonempty .obscpio source archive",
+            ));
         }
         let mut revision = Md5::new();
         for source in &inputs {
@@ -223,9 +236,10 @@ impl<'a> Source<'a> {
 }
 
 fn binaries<'a>(
-    info: &BuildInfo,
+    plan: &BuildPlan<'_>,
     resolved: &'a ResolveInputsResponse,
 ) -> Result<Vec<BinaryFile<'a>>, InputError> {
+    let info = plan.info;
     let mut expected = HashMap::with_capacity(info.build_dependencies.len());
     for dependency in &info.build_dependencies {
         if dependency
@@ -242,27 +256,36 @@ fn binaries<'a>(
             .as_deref()
             .filter(|name| !name.is_empty())
             .ok_or(InputError::Manifest("build dependency lacks a name"))?;
-        let checksum = dependency
-            .hdrmd5
-            .as_ref()
-            .ok_or(InputError::Manifest("build dependency lacks a header MD5"))?;
-        if expected.insert(name, checksum).is_some() {
+        if expected.insert(name, dependency).is_some() {
             return Err(InputError::Manifest("duplicate build dependency name"));
         }
     }
     let mut binaries = Vec::with_capacity(resolved.binaries.len());
     for binary in &resolved.binaries {
-        let checksum = expected
+        let dep = expected
             .remove(binary.name.as_str())
             .ok_or(InputError::Manifest(
                 "unexpected or duplicate resolved binary",
             ))?;
+        let checksum = dep
+            .hdrmd5
+            .as_ref()
+            .ok_or(InputError::Manifest("build dependency lacks a header MD5"))?;
         if binary.hdrmd5 != checksum.as_str() {
             return Err(InputError::Manifest(
                 "resolved binary header MD5 differs from buildinfo",
             ));
         }
+        check_binary_pins(binary, dep, info)?;
         check_filename(&binary.filename)?;
+        if !matches_binary_suffix(plan.dependencies, &binary.filename) {
+            return Err(InputError::Manifest(
+                "resolved binary filename has the wrong package format",
+            ));
+        }
+        if binary.size == 0 {
+            return Err(InputError::Manifest("resolved binary is empty"));
+        }
         binaries.push(BinaryFile::try_from(binary)?);
     }
     if !expected.is_empty() {
@@ -271,6 +294,66 @@ fn binaries<'a>(
         ));
     }
     Ok(binaries)
+}
+
+fn check_binary_pins(
+    binary: &BinaryInput,
+    dep: &BuildDependency,
+    info: &BuildInfo,
+) -> Result<(), InputError> {
+    // The gateway reports the repository architecture, not the package
+    // header's architecture (which may be all/noarch/any).
+    let repoarch = dep.repoarch.as_ref().or(info.arch.as_ref());
+    let pins = [
+        (
+            dep.project.as_ref().map(AsRef::as_ref),
+            binary.project.as_str(),
+            "resolved binary project differs from buildinfo",
+        ),
+        (
+            dep.repository.as_ref().map(AsRef::as_ref),
+            binary.repository.as_str(),
+            "resolved binary repository differs from buildinfo",
+        ),
+        (
+            repoarch.map(AsRef::as_ref),
+            binary.arch.as_str(),
+            "resolved binary repository architecture differs from buildinfo",
+        ),
+        (
+            dep.package.as_ref().map(AsRef::as_ref),
+            binary.package.as_str(),
+            "resolved binary producer differs from buildinfo",
+        ),
+        (
+            dep.binary.as_ref().map(FileName::as_str),
+            binary.filename.as_str(),
+            "resolved binary filename differs from buildinfo",
+        ),
+    ];
+    for (pin, actual, error) in pins {
+        if pin.is_some_and(|pin| pin != actual) {
+            return Err(InputError::Manifest(error));
+        }
+    }
+    Ok(())
+}
+
+fn matches_binary_suffix(recipe: RecipeType, filename: &str) -> bool {
+    match recipe {
+        RecipeType::Spec => {
+            filename.ends_with(".rpm")
+                && ![".src.rpm", ".nosrc.rpm", ".patch.rpm"]
+                    .into_iter()
+                    .any(|suffix| filename.ends_with(suffix))
+        }
+        RecipeType::Dsc => filename.ends_with(".deb"),
+        RecipeType::Arch => [".pkg.tar.gz", ".pkg.tar.xz", ".pkg.tar.zst"]
+            .into_iter()
+            .any(|suffix| filename.ends_with(suffix)),
+        RecipeType::Apk => filename.ends_with(".apk"),
+        _ => false,
+    }
 }
 
 fn check_filename(name: &str) -> Result<(), DataPlaneError> {
@@ -284,8 +367,6 @@ fn check_filename(name: &str) -> Result<(), DataPlaneError> {
 
 #[cfg(test)]
 mod tests {
-    use obsr_proto::worker::v1::BinaryInput;
-
     use super::*;
 
     const ALPHA_MD5: &str = "2c1743a391305fbf367df8e4f069f9f9";
@@ -294,6 +375,18 @@ mod tests {
     const UNSORTED_MD5: &str = "7b3634fd387db2e47e865041a4a9098b";
     const ALPHA_SHA256: &str = "8ed3f6ad685b959ead7022518e1af76cd816f8e8ec7ccdda1ed4018e8f2223f8";
     const OMEGA_SHA256: &str = "304b4a90a76a1cbe4c112e074b30e75181f54df43d60f883597457844293b341";
+
+    fn source_info(name: &str) -> BuildInfo {
+        let mut info = BuildInfo::default();
+        info.arch = Some("x86_64".parse().unwrap());
+        info.config = Some(String::new());
+        info.file = Some(name.to_owned());
+        info
+    }
+
+    fn plan(info: &BuildInfo) -> BuildPlan<'_> {
+        BuildPlan::new(info).expect("valid build plan")
+    }
 
     fn source(name: &str, md5: &str, sha256: &str) -> SourceInput {
         SourceInput {
@@ -307,14 +400,14 @@ mod tests {
 
     #[test]
     fn verifies_the_upstream_source_list_in_filename_order() {
-        let mut info = BuildInfo::default();
+        let mut info = source_info("a.spec");
         info.srcmd5 = Some(SOURCE_LIST_MD5.try_into().expect("valid source revision"));
         let entries = [
             source("z.tar", OMEGA_MD5, OMEGA_SHA256),
             source("a.spec", ALPHA_MD5, ALPHA_SHA256),
         ];
         assert!(
-            Source::check_manifest(&info, &entries).is_ok(),
+            Source::check_manifest(&plan(&info), &entries).is_ok(),
             "falls back to srcmd5"
         );
         info.verifymd5 = Some(
@@ -324,7 +417,7 @@ mod tests {
         );
         assert!(
             matches!(
-                Source::check_manifest(&info, &entries),
+                Source::check_manifest(&plan(&info), &entries),
                 Err(InputError::Manifest(_))
             ),
             "verifymd5, when present, takes precedence and must describe the sorted list"
@@ -333,35 +426,54 @@ mod tests {
         let mut repeated = entries.clone();
         repeated[0].name = repeated[1].name.clone();
         assert!(matches!(
-            Source::check_manifest(&info, &repeated),
+            Source::check_manifest(&plan(&info), &repeated),
             Err(InputError::Manifest("duplicate source filename"))
         ));
         let mut escaped = entries;
         escaped[0].name = "../escape".to_owned();
         assert!(matches!(
-            Source::check_manifest(&info, &escaped),
+            Source::check_manifest(&plan(&info), &escaped),
             Err(InputError::Storage(DataPlaneError::InvalidName))
         ));
     }
 
     #[test]
     fn rejects_a_source_revision_that_does_not_contain_its_build_recipe() {
-        let mut info = BuildInfo::default();
+        let mut info = source_info("");
         info.verifymd5 = Some(SOURCE_LIST_MD5.try_into().expect("valid source list"));
-        info.file = Some(String::new());
         info.specfile = Some("a.spec".to_owned());
         let entries = [
             source("z.tar", OMEGA_MD5, OMEGA_SHA256),
             source("a.spec", ALPHA_MD5, ALPHA_SHA256),
         ];
-        assert!(Source::check_manifest(&info, &entries).is_ok());
+        assert!(Source::check_manifest(&plan(&info), &entries).is_ok());
         info.file = Some("missing.spec".to_owned());
         assert!(matches!(
-            Source::check_manifest(&info, &entries),
+            Source::check_manifest(&plan(&info), &entries),
             Err(InputError::Manifest(
                 "build recipe is missing from the source manifest"
             ))
         ));
+    }
+
+    #[test]
+    fn debian_control_requires_an_archive_for_the_source_tree() {
+        let mut info = source_info("_service:gen:debian.control");
+        let control = source("_service:gen:debian.control", ALPHA_MD5, ALPHA_SHA256);
+        let archive = source("source.obscpio", OMEGA_MD5, OMEGA_SHA256);
+        let listing = format!(
+            "{}  {}\n{}  {}\n",
+            control.md5, control.name, archive.md5, archive.name
+        );
+        let digest = u128::from_be_bytes(Md5::digest(listing).into());
+        info.verifymd5 = Some(format!("{digest:032x}").try_into().unwrap());
+        assert!(matches!(
+            Source::check_manifest(&plan(&info), std::slice::from_ref(&control)),
+            Err(InputError::Manifest(
+                "debian.control requires a nonempty .obscpio source archive"
+            ))
+        ));
+        assert!(Source::check_manifest(&plan(&info), &[control, archive]).is_ok());
     }
 
     #[tokio::test]
@@ -378,47 +490,196 @@ mod tests {
         assert_eq!(error.outcome(), Some(JobOutcome::Failed));
     }
 
-    #[test]
-    fn matches_binary_names_and_header_digests_one_to_one() {
-        let mut info = BuildInfo::default();
-        let mut dependency = obsr_model::xml::buildinfo::BuildDependency::default();
+    fn binary_fixture(recipe: &str, config: &str, filename: &str) -> (BuildInfo, BinaryInput) {
+        let mut info = source_info(recipe);
+        info.config = Some(config.to_owned());
+        let mut dependency = BuildDependency::default();
         dependency.name = Some("example".to_owned());
         dependency.hdrmd5 = Some(ALPHA_MD5.try_into().expect("pinned header digest"));
         info.build_dependencies.push(dependency);
         let resolved = BinaryInput {
+            arch: "x86_64".to_owned(),
             name: "example".to_owned(),
-            filename: "example-1.0-1.x86_64.rpm".to_owned(),
+            filename: filename.to_owned(),
             hdrmd5: ALPHA_MD5.to_owned(),
             sha256: ALPHA_SHA256.to_owned(),
             size: 5,
             url: "https://storage.example/opaque".to_owned(),
             ..BinaryInput::default()
         };
+        (info, resolved)
+    }
+
+    #[test]
+    fn matches_binary_names_and_header_digests_one_to_one() {
+        let (info, resolved) = binary_fixture("example.spec", "Type: spec", "example.rpm");
         let mut manifest = ResolveInputsResponse {
             sources: Vec::new(),
             binaries: vec![resolved.clone()],
         };
-        assert!(binaries(&info, &manifest).is_ok());
+        let plan = plan(&info);
+        assert!(binaries(&plan, &manifest).is_ok());
         manifest.binaries[0].hdrmd5 = OMEGA_MD5.to_owned();
         assert!(matches!(
-            binaries(&info, &manifest),
+            binaries(&plan, &manifest),
             Err(InputError::Manifest(
                 "resolved binary header MD5 differs from buildinfo"
             ))
         ));
         manifest.binaries = vec![resolved.clone(), resolved];
         assert!(matches!(
-            binaries(&info, &manifest),
+            binaries(&plan, &manifest),
             Err(InputError::Manifest(
                 "unexpected or duplicate resolved binary"
             ))
         ));
         manifest.binaries.clear();
         assert!(matches!(
-            binaries(&info, &manifest),
+            binaries(&plan, &manifest),
             Err(InputError::Manifest(
                 "resolved inputs are missing a build dependency"
             ))
+        ));
+    }
+
+    #[test]
+    fn matches_pinned_binary_location_not_package_header_architecture() {
+        let (mut info, mut resolved) =
+            binary_fixture("example.dsc", "Type: dsc", "example_1_all.deb");
+        let dep = &mut info.build_dependencies[0];
+        dep.project = Some("Base:Debian".parse().unwrap());
+        dep.repository = Some("standard".parse().unwrap());
+        dep.repoarch = Some("aarch64".parse().unwrap());
+        dep.arch = Some("all".parse().unwrap());
+        dep.package = Some("source:flavor".parse().unwrap());
+        dep.binary = Some(resolved.filename.as_str().parse().unwrap());
+        resolved.project = "Base:Debian".into();
+        resolved.repository = "standard".into();
+        resolved.arch = "aarch64".into();
+        resolved.package = "source:flavor".into();
+
+        let mut manifest = ResolveInputsResponse {
+            sources: Vec::new(),
+            binaries: vec![resolved.clone()],
+        };
+        let plan = plan(&info);
+        assert!(binaries(&plan, &manifest).is_ok());
+
+        type Field = fn(&mut BinaryInput) -> &mut String;
+        let mismatches: [(Field, &str, &str); 5] = [
+            (
+                |binary| &mut binary.project,
+                "Other",
+                "resolved binary project differs from buildinfo",
+            ),
+            (
+                |binary| &mut binary.repository,
+                "other",
+                "resolved binary repository differs from buildinfo",
+            ),
+            (
+                |binary| &mut binary.arch,
+                "all",
+                "resolved binary repository architecture differs from buildinfo",
+            ),
+            (
+                |binary| &mut binary.package,
+                "source:other",
+                "resolved binary producer differs from buildinfo",
+            ),
+            (
+                |binary| &mut binary.filename,
+                "replacement.deb",
+                "resolved binary filename differs from buildinfo",
+            ),
+        ];
+        for (field, replacement, error) in mismatches {
+            manifest.binaries[0] = resolved.clone();
+            *field(&mut manifest.binaries[0]) = replacement.into();
+            assert!(matches!(
+                binaries(&plan, &manifest),
+                Err(InputError::Manifest(message)) if message == error
+            ));
+        }
+    }
+
+    #[test]
+    fn validates_the_dependency_suffix_for_the_effective_recipe() {
+        for (recipe, config, filenames, wrong) in [
+            (
+                "example.spec",
+                "Type: spec",
+                &["example.rpm"][..],
+                "example.src.rpm",
+            ),
+            (
+                "example.spec",
+                "Type: spec\nBinaryType: deb\nBuildEngine: debbuild",
+                &["example.deb"],
+                "example.rpm",
+            ),
+            (
+                "example.spec",
+                "Type: spec\nBinaryType: deb\nBuildFlags: buildengine.spec:debbuild",
+                &["example.deb"],
+                "example.rpm",
+            ),
+            ("example.dsc", "Type: dsc", &["example.deb"], "example.rpm"),
+            (
+                "_service:gen:debian.control",
+                "Type: dsc",
+                &["example.deb"],
+                "example.apk",
+            ),
+            (
+                "_service:gen:PKGBUILD",
+                "Type: arch",
+                &[
+                    "example.pkg.tar.gz",
+                    "example.pkg.tar.xz",
+                    "example.pkg.tar.zst",
+                ],
+                "example.pkg.tar.zst.sig",
+            ),
+            ("APKBUILD", "Type: apk", &["example.apk"], "example.deb"),
+        ] {
+            let (info, resolved) = binary_fixture(recipe, config, wrong);
+            let plan = plan(&info);
+            let mut manifest = ResolveInputsResponse {
+                sources: Vec::new(),
+                binaries: vec![resolved],
+            };
+            assert!(matches!(
+                binaries(&plan, &manifest),
+                Err(InputError::Manifest(
+                    "resolved binary filename has the wrong package format"
+                ))
+            ));
+            for &filename in filenames {
+                manifest.binaries[0].filename = filename.to_owned();
+                assert!(binaries(&plan, &manifest).is_ok(), "{recipe}: {filename}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_binary_inputs_with_no_bytes_or_invalid_sha256() {
+        let (info, mut resolved) = binary_fixture("PKGBUILD", "Type: arch", "example.pkg.tar.zst");
+        let plan = plan(&info);
+        resolved.size = 0;
+        let mut manifest = ResolveInputsResponse {
+            sources: Vec::new(),
+            binaries: vec![resolved],
+        };
+        assert!(matches!(
+            binaries(&plan, &manifest),
+            Err(InputError::Manifest("resolved binary is empty"))
+        ));
+        manifest.binaries[0].size = 5;
+        manifest.binaries[0].sha256 = ALPHA_MD5.to_owned();
+        assert!(matches!(
+            binaries(&plan, &manifest),
+            Err(InputError::Storage(DataPlaneError::Protocol))
         ));
     }
 

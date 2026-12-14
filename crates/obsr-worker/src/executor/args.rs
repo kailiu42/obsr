@@ -1,19 +1,22 @@
-//! The P1 subset of the upstream worker's obs-build invocation.
+//! Render the upstream worker's obs-build invocation.
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use obsr_buildrecipe::prjconf::{self, BuildConfig, FlagValue};
-use obsr_model::xml::BuildInfo;
+use obsr_buildrecipe::recipe::RecipeType;
+use obsr_model::{types::FileName, xml::BuildInfo};
 
-use super::{VmType, rpmlist, vm};
+use super::{VmType, results, rpmlist, vm};
 use crate::{config::WorkerConfig, hostinfo};
 
-/// Rejects jobs outside P1 before resolving or downloading their inputs.
-pub(crate) fn validate(cfg: &WorkerConfig, info: &BuildInfo) -> Result<()> {
-    validate_job(&cfg.worker.hostarch, info)
+/// Rejects unsupported jobs before resolving or downloading their inputs.
+pub(crate) fn validate<'a>(cfg: &WorkerConfig, info: &'a BuildInfo) -> Result<BuildPlan<'a>> {
+    validate_job(&cfg.worker.hostarch, info)?;
+    BuildPlan::new(info)
 }
 
 fn validate_job(hostarch: &str, info: &BuildInfo) -> Result<()> {
@@ -65,7 +68,6 @@ fn validate_job(hostarch: &str, info: &BuildInfo) -> Result<()> {
     if let Some(error) = info.error.as_deref().filter(|error| !error.is_empty()) {
         bail!("buildinfo reports an error: {error}");
     }
-    recipe_name(info)?;
     CommandInfo::new(info)?.helper(hostarch)?;
     for dep in &info.build_dependencies {
         ensure!(
@@ -78,7 +80,7 @@ fn validate_job(hostarch: &str, info: &BuildInfo) -> Result<()> {
 }
 
 /// The recipe filename as materialized in `.build-srcdir`.
-pub(crate) fn recipe_name(info: &BuildInfo) -> Result<&str> {
+fn recipe(info: &BuildInfo) -> Result<(&str, RecipeType)> {
     let name = info
         .file
         .as_deref()
@@ -86,9 +88,8 @@ pub(crate) fn recipe_name(info: &BuildInfo) -> Result<&str> {
         .or(info.specfile.as_deref())
         .context("buildinfo has no recipe filename")?;
     ensure!(
-        !name.is_empty()
-            && !name.starts_with('.')
-            && !name.contains('/')
+        name.len() <= 255
+            && FileName::try_from(name).is_ok()
             && !name.chars().any(|ch| ch.is_whitespace() || ch.is_control()),
         "invalid recipe filename"
     );
@@ -97,17 +98,70 @@ pub(crate) fn recipe_name(info: &BuildInfo) -> Result<&str> {
     } else {
         name
     };
-    match kind {
-        "_delta" | "_ptf" | "_reproduciblecheck" | "_preinstallimage" | "preinstallimage" => {
-            bail!("{kind} builds are not supported");
+    ensure!(
+        !kind.starts_with("Dockerfile."),
+        "Dockerfile image builds are not supported"
+    );
+    match RecipeType::from_recipe_name(name.as_bytes()) {
+        Some(kind @ (RecipeType::Spec | RecipeType::Dsc | RecipeType::Arch | RecipeType::Apk)) => {
+            Ok((name, kind))
         }
-        _ if kind == "Dockerfile" || kind.starts_with("Dockerfile.") => {
-            bail!("Dockerfile image builds are not supported");
-        }
-        "PKGBUILD" | "APKBUILD" => Ok(name),
-        _ if kind.ends_with(".spec") || kind.ends_with(".dsc") => Ok(name),
-        _ => bail!("unsupported recipe {name:?}: P1 supports spec, dsc, PKGBUILD, and APKBUILD"),
+        _ => bail!("unsupported recipe {name:?}"),
     }
+}
+
+/// All phases use the same selected file and expanded project configuration.
+#[derive(Debug)]
+pub(crate) struct BuildPlan<'a> {
+    pub(crate) info: &'a BuildInfo,
+    pub(crate) name: &'a str,
+    pub(crate) dependencies: RecipeType,
+    kind: RecipeType,
+    config: BuildConfig,
+}
+
+impl<'a> BuildPlan<'a> {
+    pub(crate) fn new(info: &'a BuildInfo) -> Result<Self> {
+        let (name, kind) = recipe(info)?;
+        let arch = info.arch.as_ref().context("missing build architecture")?;
+        let text = info
+            .config
+            .as_deref()
+            .context("missing build configuration")?;
+        let config = prjconf::read_config(arch.as_str().as_bytes(), text.as_bytes());
+        let dependencies = check_format(kind, &config)?;
+        ensure!(config.modules.is_none(), "modularity is not supported");
+        Ok(Self {
+            info,
+            name,
+            kind,
+            config,
+            dependencies,
+        })
+    }
+}
+
+fn check_format(kind: RecipeType, config: &BuildConfig) -> Result<RecipeType> {
+    if let Some(error) = &config.parse_error {
+        bail!("invalid project configuration: {error}");
+    }
+    let debbuild = kind == RecipeType::Spec && effective_engine(kind, config) == Some(b"debbuild");
+    let dependencies = if debbuild { RecipeType::Dsc } else { kind };
+    let matches = match config.recipe_type.as_slice() {
+        b"UNDEFINED" => true,
+        b"dsc" | b"deb" => dependencies == RecipeType::Dsc,
+        b"arch" => kind == RecipeType::Arch,
+        _ => !matches!(kind, RecipeType::Dsc | RecipeType::Arch),
+    };
+    ensure!(matches, "project Type conflicts with build recipe");
+    let matches = match config.binarytype.as_slice() {
+        b"UNDEFINED" => true,
+        b"deb" => dependencies == RecipeType::Dsc,
+        b"arch" => dependencies == RecipeType::Arch,
+        _ => !matches!(dependencies, RecipeType::Dsc | RecipeType::Arch),
+    };
+    ensure!(matches, "project Binarytype conflicts with build recipe");
+    Ok(dependencies)
 }
 
 /// Identifies the build root (and VM files) for both builds and control commands.
@@ -134,18 +188,20 @@ fn disk_vm(vm: VmType) -> bool {
 
 /// The command and whether it exposes uninstalled package archives to the build.
 #[derive(Debug)]
-pub(super) struct Invocation {
+pub(super) struct Invocation<'a> {
     pub(super) argv: Vec<OsString>,
     pub(super) exposes_binary_archives: bool,
+    pub(super) layout: results::Layout,
+    pub(super) config: Cow<'a, [u8]>,
 }
 
 /// Inspects the recipe and renders argv, including the tool or cando helper at index zero.
-pub(super) fn build(
+pub(super) fn build<'a>(
     cfg: &WorkerConfig,
     root: &Path,
-    info: &BuildInfo,
+    plan: &BuildPlan<'a>,
     recipe: &[u8],
-) -> Result<Invocation> {
+) -> Result<Invocation<'a>> {
     render(
         &Settings {
             hostarch: &cfg.worker.hostarch,
@@ -159,7 +215,7 @@ pub(super) fn build(
             filesystem: &cfg.build.vm.filesystem,
         },
         root,
-        info,
+        plan,
         recipe,
     )
 }
@@ -225,20 +281,26 @@ impl<'a> CommandInfo<'a> {
     }
 }
 
-fn render(
+fn render<'a>(
     settings: &Settings<'_>,
     root: &Path,
-    info: &BuildInfo,
+    plan: &BuildPlan<'a>,
     recipe: &[u8],
-) -> Result<Invocation> {
+) -> Result<Invocation<'a>> {
+    let info = plan.info;
     let job = CommandInfo::new(info)?;
-    let recipe_name = recipe_name(info)?;
+    let recipe_name = plan.name;
     let features = inspect_recipe(recipe)?;
-    let prjconf = prjconf::read_config(job.arch.as_bytes(), job.config.as_bytes());
-    if let Some(error) = prjconf.parse_error.as_ref() {
-        bail!("invalid project configuration: {error}");
-    }
-    ensure!(prjconf.modules.is_none(), "modularity is not supported");
+    let prjconf = &plan.config;
+    let kind = plan.kind;
+    let engine = effective_engine(kind, prjconf);
+    // Normalize the OBSR alias without changing the stored project config
+    // or appending directives inside an open Macros: block.
+    let config = if prjconf.recipe_type == "deb" {
+        Cow::Owned(prjconf::combine_configs(&[job.config.as_bytes(), b"Type: dsc\n"]).into())
+    } else {
+        Cow::Borrowed(job.config.as_bytes())
+    };
     let enabled = |flag: &[u8]| prjconf.buildflag(flag).filter(|value| value.is_truthy());
 
     let mut args = Vec::with_capacity(52);
@@ -337,28 +399,28 @@ fn render(
     );
     Ok(Invocation {
         argv: args,
+        config,
+        layout: results::Layout::for_recipe(kind, engine),
         exposes_binary_archives: features.needs_binaries
-            || engine_needs_binaries(recipe_name, &prjconf),
+            || matches!(
+                (kind, engine),
+                (RecipeType::Spec, Some(b"mock")) | (RecipeType::Dsc, Some(b"debootstrap"))
+            ),
     })
 }
 
-fn engine_needs_binaries(recipe: &str, config: &BuildConfig) -> bool {
-    // obs-build's recipe_set_buildtype checks the global engine before the
-    // per-format flag. Only these two implicit archive consumers are in P1.
-    let (flag, exposed_engine) = if recipe.ends_with(".spec") {
-        (b"buildengine.spec".as_slice(), b"mock".as_slice())
-    } else if recipe.ends_with(".dsc") {
-        (b"buildengine.dsc".as_slice(), b"debootstrap".as_slice())
-    } else {
-        return false;
+fn effective_engine(kind: RecipeType, config: &BuildConfig) -> Option<&[u8]> {
+    let flag: &[u8] = match kind {
+        RecipeType::Spec => b"buildengine.spec",
+        RecipeType::Dsc => b"buildengine.dsc",
+        _ => return None,
     };
-    let engine = config
+    config
         .buildengine
         .as_ref()
         .map(|engine| engine.as_slice())
         .filter(|engine| !matches!(*engine, b"" | b"0" | b"UNDEFINED"))
-        .or_else(|| config.buildflag(flag).map(FlagValue::as_bytes));
-    engine == Some(exposed_engine)
+        .or_else(|| config.buildflag(flag).map(FlagValue::as_bytes))
 }
 
 #[derive(Debug, Default)]
@@ -412,6 +474,15 @@ mod tests {
     use obsr_model::xml::buildinfo::{BuildDependency, GeneratedDiffTarget, PreinstallImage};
 
     use super::*;
+
+    fn invocation<'a>(
+        settings: &Settings<'_>,
+        root: &Path,
+        info: &'a BuildInfo,
+        recipe: &[u8],
+    ) -> Result<Invocation<'a>> {
+        render(settings, root, &BuildPlan::new(info)?, recipe)
+    }
 
     fn job() -> BuildInfo {
         let mut info = BuildInfo::default();
@@ -479,7 +550,7 @@ mod tests {
             } else {
                 b"Name: @OBS_PACKAGE@"
             };
-            let invocation = render(&settings(vm_type), Path::new("/jobs/0"), &info, recipe)
+            let invocation = invocation(&settings(vm_type), Path::new("/jobs/0"), &info, recipe)
                 .expect("render OBS command");
             assert_eq!(
                 invocation.argv,
@@ -505,6 +576,12 @@ mod tests {
             ("sample.dsc", "Obs: needsbinariesforbuild\n", "", false),
             ("sample.spec", "", "BuildEngine: mock\n", true),
             ("sample.dsc", "", "BuildEngine: debootstrap\n", true),
+            (
+                "_service:scm:debian.control",
+                "",
+                "Type: dsc\nBuildEngine: debootstrap\n",
+                true,
+            ),
             ("PKGBUILD", "", "BuildEngine: mock\n", false),
             (
                 "sample.dsc",
@@ -527,12 +604,46 @@ mod tests {
         ] {
             info.file = Some(name.into());
             info.config = Some(config.into());
-            let invocation = render(&settings, Path::new("/jobs/0"), &info, recipe.as_bytes())
+            let invocation = invocation(&settings, Path::new("/jobs/0"), &info, recipe.as_bytes())
                 .expect("render job");
             assert_eq!(
                 invocation.exposes_binary_archives, exposed,
                 "{name}, {recipe:?}, {config:?}"
             );
+        }
+    }
+
+    #[test]
+    fn resolves_service_recipes_and_rejects_conflicting_formats() {
+        let mut info = job();
+        info.file = Some(String::new());
+        info.specfile = Some("_service:scm:debian.control".into());
+        info.config = Some("Type: deb\nMacros:\n%foo bar\n".into());
+        let root = Path::new("/jobs/1");
+        let invocation = invocation(&settings(VmType::Chroot), root, &info, b"").unwrap();
+        let parsed = prjconf::read_config(b"i586", &invocation.config);
+        assert_eq!(parsed.recipe_type, "dsc");
+        assert_eq!(parsed.binarytype, "deb");
+        assert_eq!(
+            invocation.argv.last().unwrap(),
+            "/jobs/1/.build-srcdir/_service:scm:debian.control"
+        );
+        info.file = Some("_service:scm:PKGBUILD".into());
+        assert!(BuildPlan::new(&info).is_err());
+        info.config = Some("Preinstall: pacman\n".into());
+        assert_eq!(
+            BuildPlan::new(&info).unwrap().dependencies,
+            RecipeType::Arch
+        );
+        for (name, config) in [
+            ("debian.control", "Type: dsc\nBinarytype: rpm"),
+            ("sample.dsc", "Type: arch"),
+            ("PKGBUILD", "Type: arch\nBinarytype: deb"),
+            ("sample.spec", "Type: deb"),
+        ] {
+            info.file = Some(name.into());
+            info.config = Some(config.into());
+            assert!(BuildPlan::new(&info).is_err());
         }
     }
 
@@ -550,9 +661,11 @@ mod tests {
             "image.productcompose",
             "mkosi.conf",
             "../sample.spec",
+            "debian/control",
+            "_service:scm:debian/control",
         ] {
             info.file = Some(recipe.into());
-            assert!(recipe_name(&info).is_err(), "{recipe}");
+            assert!(super::recipe(&info).is_err(), "{recipe}");
         }
     }
 

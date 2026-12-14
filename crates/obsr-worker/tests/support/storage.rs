@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -20,9 +21,77 @@ use tokio::task::JoinHandle;
 use super::tls::{self, Peer, Pki};
 use super::{BINARY, BINARY_MD5, RECIPE, RECIPE_NAME, hex_md5, hex_sha256};
 
-const BINARY_PATH: &str = "/input/toolchain.rpm";
-const RECIPE_PATH: &str = "/input/demo.spec";
-pub(super) const CHUNK: usize = 16;
+const FIXTURE_CHUNK: usize = 16;
+const REPLAY_CHUNK: usize = 256 * 1024;
+
+pub(super) struct ReplayInputs {
+    pub(super) sources: &'static [(&'static str, &'static [u8])],
+    pub(super) binaries: Vec<LockedBinary>,
+}
+
+pub(super) struct LockedBinary {
+    pub(super) record: BinaryInput,
+    pub(super) path: PathBuf,
+    pub(super) sha256: [u8; 32],
+}
+
+enum DownloadData {
+    Static(&'static [u8]),
+    File(PathBuf),
+}
+
+struct Download {
+    data: DownloadData,
+    repr_digest: String,
+    is_binary: bool,
+}
+
+#[derive(Default)]
+struct Downloads {
+    manifest: ResolveInputsResponse,
+    by_path: BTreeMap<String, Arc<Download>>,
+}
+
+impl Downloads {
+    fn source(&mut self, origin: &str, name: &str, bytes: &'static [u8]) {
+        let path = format!("/input/source/{}", self.manifest.sources.len());
+        self.manifest.sources.push(SourceInput {
+            name: name.into(),
+            md5: hex_md5(bytes),
+            sha256: hex_sha256(bytes),
+            size: bytes.len() as u64,
+            url: format!("{origin}{path}"),
+        });
+        self.by_path.insert(
+            path,
+            Arc::new(Download {
+                data: DownloadData::Static(bytes),
+                repr_digest: encode_repr_digest(&Sha256::digest(bytes).into()),
+                is_binary: false,
+            }),
+        );
+    }
+
+    fn binary(
+        &mut self,
+        origin: &str,
+        mut record: BinaryInput,
+        data: DownloadData,
+        sha256: &[u8; 32],
+    ) {
+        let path = format!("/input/binary/{}", self.manifest.binaries.len());
+        record.url = format!("{origin}{path}");
+        self.manifest.binaries.push(record);
+        self.by_path.insert(
+            path,
+            Arc::new(Download {
+                data,
+                repr_digest: encode_repr_digest(sha256),
+                is_binary: true,
+            }),
+        );
+    }
+}
 
 pub(crate) enum PatchFault {
     Disconnect(usize),
@@ -44,6 +113,8 @@ pub(crate) struct Seen {
 
 #[derive(Default)]
 struct StorageState {
+    downloads: BTreeMap<String, Arc<Download>>,
+    chunk: usize,
     // Upload bytes are isolated by job, just like the real staging directories.
     staged: BTreeMap<(u64, String), Vec<u8>>,
     binary_fetches: usize,
@@ -61,47 +132,70 @@ pub(super) struct Storage(Arc<Mutex<StorageState>>);
 pub(crate) struct StoreServer {
     state: Storage,
     pub(super) origin: String,
+    pub(super) chunk: usize,
+    inputs: ResolveInputsResponse,
     task: JoinHandle<()>,
 }
 
 impl StoreServer {
-    pub(super) async fn start(pki: &Pki) -> Self {
+    pub(super) async fn start(pki: &Pki, replay: Option<ReplayInputs>) -> Self {
         let (listener, address) = tls::bind().await;
-        let state = Storage(Arc::default());
+        let origin = format!("https://{address}");
+        let mut downloads = Downloads::default();
+        let chunk = if let Some(replay) = replay {
+            for &(name, bytes) in replay.sources {
+                downloads.source(&origin, name, bytes);
+            }
+            for binary in replay.binaries {
+                downloads.binary(
+                    &origin,
+                    binary.record,
+                    DownloadData::File(binary.path),
+                    &binary.sha256,
+                );
+            }
+            REPLAY_CHUNK
+        } else {
+            downloads.source(&origin, RECIPE_NAME, RECIPE);
+            downloads.binary(
+                &origin,
+                BinaryInput {
+                    project: "Test".into(),
+                    repository: "standard".into(),
+                    arch: "x86_64".into(),
+                    package: "toolchain".into(),
+                    name: "toolchain".into(),
+                    filename: "toolchain.rpm".into(),
+                    hdrmd5: BINARY_MD5.into(),
+                    sha256: hex_sha256(BINARY),
+                    size: BINARY.len() as u64,
+                    url: String::new(),
+                },
+                DownloadData::Static(BINARY),
+                &Sha256::digest(BINARY).into(),
+            );
+            FIXTURE_CHUNK
+        };
+        let state = Storage(Arc::new(Mutex::new(StorageState {
+            downloads: downloads.by_path,
+            chunk,
+            ..StorageState::default()
+        })));
         let router = Router::new()
-            .route(RECIPE_PATH, get(download))
-            .route(BINARY_PATH, get(download))
+            .route("/input/{kind}/{index}", get(download))
             .fallback(upload)
             .with_state(state.clone());
         Self {
             state,
-            origin: format!("https://{address}"),
+            origin,
+            chunk,
+            inputs: downloads.manifest,
             task: pki.http(listener, router),
         }
     }
 
     pub(super) fn inputs(&self) -> ResolveInputsResponse {
-        ResolveInputsResponse {
-            sources: vec![SourceInput {
-                name: RECIPE_NAME.into(),
-                md5: hex_md5(RECIPE),
-                sha256: hex_sha256(RECIPE),
-                size: RECIPE.len() as u64,
-                url: format!("{}{RECIPE_PATH}", self.origin),
-            }],
-            binaries: vec![BinaryInput {
-                project: "Test".into(),
-                repository: "standard".into(),
-                arch: "x86_64".into(),
-                package: "toolchain".into(),
-                name: "toolchain".into(),
-                filename: "toolchain.rpm".into(),
-                hdrmd5: BINARY_MD5.into(),
-                sha256: hex_sha256(BINARY),
-                size: BINARY.len() as u64,
-                url: format!("{}{BINARY_PATH}", self.origin),
-            }],
-        }
+        self.inputs.clone()
     }
 
     pub(crate) fn binary_fetches(&self) -> usize {
@@ -142,6 +236,18 @@ impl StoreServer {
 
     pub(crate) fn staged(&self, job: u64, name: &str) -> Vec<u8> {
         self.state.0.lock().expect("storage state").staged[&(job, name.into())].clone()
+    }
+
+    pub(crate) fn staged_names(&self, job: u64) -> Vec<String> {
+        self.state
+            .0
+            .lock()
+            .expect("storage state")
+            .staged
+            .keys()
+            .filter(|(id, _)| *id == job)
+            .map(|(_, name)| name.clone())
+            .collect()
     }
 
     pub(super) fn storage(&self) -> Storage {
@@ -191,22 +297,33 @@ async fn download(State(store): State<Storage>, request: Request) -> Response {
     if capability(request.headers()).is_none() {
         return unauthorized();
     }
-    let (data, advertised) = if request.uri().path() == BINARY_PATH {
-        const CORRUPT_BINARY: &[u8; BINARY.len()] = b"fixture BUILD dependency\n";
-        let (corrupt, gate) = {
-            let mut store = store.0.lock().expect("storage state");
-            store.binary_fetches += 1;
-            (store.corrupt_binary, store.binary_gate.take())
+    let (download, corrupt, gate) = {
+        let mut store = store.0.lock().expect("storage state");
+        let Some(download) = store.downloads.get(request.uri().path()).cloned() else {
+            return StatusCode::NOT_FOUND.into_response();
         };
-        if let Some((entered, release)) = gate {
-            let _ = entered.send(());
-            let _ = release.await;
+        if download.is_binary {
+            store.binary_fetches += 1;
+            (download, store.corrupt_binary, store.binary_gate.take())
+        } else {
+            store.source_fetches += 1;
+            (download, false, None)
         }
-        let data: &[u8] = if corrupt { CORRUPT_BINARY } else { BINARY };
-        (data, BINARY)
-    } else {
-        store.0.lock().expect("storage state").source_fetches += 1;
-        (RECIPE, RECIPE)
+    };
+    if let Some((entered, release)) = gate {
+        let _ = entered.send(());
+        let _ = release.await;
+    }
+    let data = match &download.data {
+        DownloadData::Static(_) if corrupt => {
+            const CORRUPT_BINARY: &[u8; BINARY.len()] = b"fixture BUILD dependency\n";
+            Bytes::from_static(CORRUPT_BINARY)
+        }
+        DownloadData::Static(bytes) => Bytes::from_static(bytes),
+        DownloadData::File(path) => match tokio::fs::read(path).await {
+            Ok(bytes) => Bytes::from(bytes),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        },
     };
 
     let etag = "\"fixture-representation\"";
@@ -232,15 +349,14 @@ async fn download(State(store): State<Storage>, request: Request) -> Response {
                         header::CONTENT_RANGE,
                         format!("bytes {start}-{}/{}", data.len() - 1, data.len()),
                     )],
-                    Bytes::from_static(&data[start..]),
+                    data.slice(start..),
                 )
                     .into_response()
             }
             _ => return StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
         }
     } else {
-        let digest = encode_repr_digest(&Sha256::digest(advertised).into());
-        ([(REPR_DIGEST, digest)], Bytes::from_static(data)).into_response()
+        ([(REPR_DIGEST, download.repr_digest.as_str())], data).into_response()
     };
     response
         .headers_mut()
@@ -273,7 +389,7 @@ async fn upload(
         .get(UPLOAD_OFFSET)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse().ok());
-    let fault = {
+    let (fault, chunk) = {
         let mut store = store.0.lock().expect("storage state");
         store.seen.push(Seen {
             method: parts.method.clone(),
@@ -294,7 +410,7 @@ async fn upload(
                     |bytes| offset_response(StatusCode::OK, bytes.len()),
                 );
             }
-            Method::PATCH => store.patches.pop_front(),
+            Method::PATCH => (store.patches.pop_front(), store.chunk),
             _ => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
         }
     };
@@ -303,7 +419,7 @@ async fn upload(
     {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
-    let Ok(bytes) = to_bytes(body, CHUNK).await else {
+    let Ok(bytes) = to_bytes(body, chunk).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     if let Some(PatchFault::Unauthorized { entered, release }) = fault {

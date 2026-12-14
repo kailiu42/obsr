@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use obsr_proto::capability::CAPABILITY_METADATA_KEY;
 use obsr_proto::worker::v1::session_request::Message as FromWorker;
@@ -13,6 +14,7 @@ use obsr_proto::worker::v1::{
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::transport::Server;
 use tonic::{Request, Response, Status, Streaming};
@@ -20,7 +22,7 @@ use tonic::{Request, Response, Status, Streaming};
 use super::idp::Credentials;
 use super::storage::{Storage, StoreServer};
 use super::tls::{self, Pki};
-use super::{capability, within};
+use super::{DEADLINE, capability, within};
 
 pub(crate) struct Session {
     pub(crate) hello: Hello,
@@ -100,7 +102,11 @@ impl Session {
     }
 
     pub(crate) async fn finished(&mut self, id: u64) -> JobFinished {
-        within(&format!("JobFinished for {id}"), async {
+        self.finished_within(id, DEADLINE).await
+    }
+
+    pub(crate) async fn finished_within(&mut self, id: u64, limit: Duration) -> JobFinished {
+        timeout(limit, async {
             loop {
                 match self.next().await {
                     FromWorker::JobStarted(started) if started.job_id == id => {
@@ -112,6 +118,7 @@ impl Session {
             }
         })
         .await
+        .unwrap_or_else(|_| panic!("timed out waiting for JobFinished for {id}"))
     }
 
     /// Round-trip a rejected frame to know earlier messages were handled, not
@@ -177,6 +184,7 @@ struct Gateway {
     inputs: ResolveInputsResponse,
     store: Storage,
     upload_origin: String,
+    upload_chunk: u32,
     journal: Arc<Mutex<Journal>>,
 }
 
@@ -198,6 +206,7 @@ impl GatewayServer {
             inputs: store.inputs(),
             store: store.storage(),
             upload_origin: store.origin.clone(),
+            upload_chunk: store.chunk.try_into().expect("upload chunk fits u32"),
             journal: Arc::clone(&journal),
         };
         let tls = pki.grpc();
@@ -444,7 +453,7 @@ impl WorkerGateway for Gateway {
         };
         Ok(Response::new(BeginUploadResponse {
             upload_url: format!("{}/upload/{job}/1", self.upload_origin),
-            max_chunk_bytes: super::storage::CHUNK as u32,
+            max_chunk_bytes: self.upload_chunk,
             expires_at,
         }))
     }

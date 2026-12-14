@@ -1,19 +1,23 @@
-use std::collections::BTreeMap;
-use std::ffi::CStr;
+mod debian;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CStr, OsStr};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use md5::{Digest, Md5};
+use obsr_buildrecipe::recipe::RecipeType;
 use obsr_model::xml::BuildInfo;
 use obsr_proto::dataplane::validate_result_name;
 use obsr_proto::worker::v1::JobOutcome;
 use rustix::fs::{
-    AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, fstat, open, openat, openat2, renameat,
-    statat,
+    AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, Stat, fstat, open, openat, openat2,
+    readlinkat, renameat, statat,
 };
 use rustix::io::Errno;
 
@@ -28,11 +32,18 @@ const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW);
+const FILE_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::CLOEXEC);
+const CONFINED: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_XDEV);
 
 pub(super) async fn collect(
     root: &Path,
     vm: VmType,
-    recipe: &str,
+    layout: Layout,
     info: &BuildInfo,
     code: Option<i32>,
     package_error: bool,
@@ -45,18 +56,24 @@ pub(super) async fn collect(
     if matches!(code, Some(3 | 4)) {
         return Ok(result);
     }
-    let recipe_kind = RecipeKind::for_name(recipe);
     let expected = info
         .genbuildreqs
         .as_ref()
         .and_then(|md5| u128::from_str_radix(md5.as_str(), 16).ok());
     let mount = vm::build_root(root, vm);
     let collected = tokio::task::spawn_blocking(move || {
-        collect_files(&mount, recipe_kind, expected, counter_sync, &mut result)?;
-        Ok::<_, anyhow::Error>(result)
+        collect_files(&mount, layout, expected, counter_sync, result)
     })
     .await?;
-    match collected {
+    let verified = async {
+        let (result, source_links) = collected?;
+        if result.outcome == JobOutcome::Succeeded && layout.is_debian() {
+            debian::verify(&result.files, &source_links).await?;
+        }
+        Ok::<_, anyhow::Error>(result)
+    }
+    .await;
+    match verified {
         Ok(result) => Ok(result),
         Err(error) => {
             process::note(root, &format!("invalid build results: {error:#}")).await?;
@@ -86,24 +103,39 @@ fn exit_result(code: Option<i32>, package_error: bool) -> BuildResult {
     }
 }
 
-#[derive(Clone, Copy)]
-enum RecipeKind {
+/// Result directories and primary package format for the selected build.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Layout {
     Rpm,
-    Deb,
+    NativeDeb,
+    Debbuild,
     Arch,
     Apk,
 }
 
-impl RecipeKind {
-    fn for_name(name: &str) -> Self {
-        if name.ends_with(".dsc") {
-            Self::Deb
-        } else if name.ends_with("PKGBUILD") {
-            Self::Arch
-        } else if name.ends_with("APKBUILD") {
-            Self::Apk
-        } else {
-            Self::Rpm
+impl Layout {
+    pub(super) fn for_recipe(kind: RecipeType, engine: Option<&[u8]>) -> Self {
+        match kind {
+            RecipeType::Dsc => Self::NativeDeb,
+            RecipeType::Spec if engine == Some(b"debbuild") => Self::Debbuild,
+            RecipeType::Arch => Self::Arch,
+            RecipeType::Apk => Self::Apk,
+            _ => Self::Rpm,
+        }
+    }
+
+    fn is_debian(self) -> bool {
+        matches!(self, Self::NativeDeb | Self::Debbuild)
+    }
+
+    fn is_primary(self, name: &str) -> bool {
+        match self {
+            Self::Rpm => name.ends_with(".rpm"),
+            Self::NativeDeb | Self::Debbuild => name.ends_with(".deb"),
+            Self::Arch => [".pkg.tar.gz", ".pkg.tar.xz", ".pkg.tar.zst"]
+                .iter()
+                .any(|&suffix| name.ends_with(suffix)),
+            Self::Apk => name.ends_with(".apk"),
         }
     }
 
@@ -113,22 +145,17 @@ impl RecipeKind {
                 if let Some(rpms) = child_dir(dir, c"RPMS")? {
                     staged.add_subdirs(&rpms)?;
                 }
-                staged.add_named_dir(dir, c"SRPMS")?;
+                staged.add_named_dir(dir, c"SRPMS", Origin::Packages)?;
             }
-            Self::Deb => {
-                // debbuild emits architecture subdirectories when it also
-                // produces SDEBS; native Debian builds put files in DEBS.
-                if let Some(sdebs) = child_dir(dir, c"SDEBS")? {
-                    if let Some(debs) = child_dir(dir, c"DEBS")? {
-                        staged.add_subdirs(&debs)?;
-                    }
-                    staged.add_files(&sdebs)?;
-                } else {
-                    staged.add_named_dir(dir, c"DEBS")?;
+            Self::NativeDeb => staged.add_named_dir(dir, c"DEBS", Origin::NativeDeb(dir))?,
+            Self::Debbuild => {
+                if let Some(debs) = child_dir(dir, c"DEBS")? {
+                    staged.add_subdirs(&debs)?;
                 }
+                staged.add_named_dir(dir, c"SDEBS", Origin::Other)?;
             }
-            Self::Arch => staged.add_named_dir(dir, c"ARCHPKGS")?,
-            Self::Apk => staged.add_named_dir(dir, c"APKS")?,
+            Self::Arch => staged.add_named_dir(dir, c"ARCHPKGS", Origin::Packages)?,
+            Self::Apk => staged.add_named_dir(dir, c"APKS", Origin::Packages)?,
         }
         Ok(())
     }
@@ -136,24 +163,27 @@ impl RecipeKind {
 
 fn collect_files(
     mount: &Path,
-    recipe: RecipeKind,
+    layout: Layout,
     expected: Option<u128>,
     counter_sync: bool,
-    result: &mut BuildResult,
-) -> Result<()> {
+    mut result: BuildResult,
+) -> Result<(BuildResult, BTreeSet<String>)> {
     let Some(dir) = result_dir(mount)? else {
         ensure!(
             result.outcome != JobOutcome::Succeeded,
             "obs-build produced no result directory"
         );
-        return Ok(());
+        return Ok((result, BTreeSet::new()));
     };
     if result.outcome == JobOutcome::Succeeded && !counter_sync && regular(&dir, MARKER)? {
         result.outcome = JobOutcome::Unchanged;
     }
 
     let other = child_dir(&dir, c"OTHER")?;
-    let mut staged = Stage::new(mount.parent().context("build root has no slot directory")?)?;
+    let mut staged = Stage::new(
+        mount.parent().context("build root has no slot directory")?,
+        layout,
+    )?;
     if let Some(other) = &other
         && let Some(changed) = generated_requirements(other, expected)?
     {
@@ -161,88 +191,101 @@ fn collect_files(
             result.outcome = JobOutcome::Genbuildreqs;
         }
         if result.outcome != JobOutcome::Unchanged {
-            staged.add(other, GENERATED)?;
+            staged.add_auxiliary(other, GENERATED)?;
         }
     }
     match result.outcome {
         JobOutcome::Succeeded => {
-            let generated_count = staged.files.len();
-            staged.add_files(&dir)?;
-            recipe.collect(&dir, &mut staged)?;
+            staged.add_files(&dir, Origin::Topdir)?;
+            layout.collect(&dir, &mut staged)?;
             if let Some(other) = &other {
-                staged.add_files(other)?;
+                staged.add_files(other, Origin::Other)?;
             }
             ensure!(
-                staged.files.len() > generated_count,
-                "obs-build produced no artifacts"
+                staged.primary,
+                "obs-build produced no primary package for {layout:?}"
             );
         }
         JobOutcome::Unchanged => {
             if let Some(other) = &other {
-                staged.add(other, c"_statistics")?;
+                staged.add_auxiliary(other, c"_statistics")?;
             }
         }
         _ => {}
     }
     result.files = staged.files;
-    Ok(())
+    Ok((result, staged.source_links))
 }
 
 fn result_dir(mount: &Path) -> Result<Option<OwnedFd>> {
     let base = open(mount, DIR_FLAGS, Mode::empty()).context("opening executed build root")?;
-    let path = mount.join(RESULT_DIR);
-    let metadata = match fs::symlink_metadata(&path) {
+    let metadata = match statat(&base, RESULT_DIR, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(Errno::NOENT) => return Ok(None),
         Err(error) => return Err(error).context("reading obs-build results directory"),
     };
-    if metadata.is_dir() {
-        return child_dir(&base, c".build.packages");
-    }
-    ensure!(metadata.is_symlink(), "result path is not a directory");
-
-    // Chroot and container obs-build make .build.packages a relative symlink
-    // to the recipe's topdir. Accept only that one local redirection; neither
-    // its target components nor anything below it may traverse another symlink.
-    let target = fs::read_link(&path).context("reading obs-build topdir link")?;
-    ensure!(
-        !target.as_os_str().is_empty()
-            && target
-                .components()
-                .all(|part| matches!(part, Component::Normal(_))),
-        "result directory link escapes the build root"
-    );
-    let flags = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV;
-    match openat2(&base, &target, DIR_FLAGS, Mode::empty(), flags) {
+    let target;
+    let path = match FileType::from_raw_mode(metadata.st_mode) {
+        FileType::Directory => Path::new(RESULT_DIR),
+        FileType::Symlink => {
+            // Chroot and container obs-build point .build.packages at their topdir.
+            target = readlinkat(&base, RESULT_DIR, Vec::new())
+                .context("reading obs-build topdir link")?;
+            let path = Path::new(OsStr::from_bytes(target.to_bytes()));
+            ensure!(
+                !path.as_os_str().is_empty()
+                    && path
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_))),
+                "result directory link escapes the build root"
+            );
+            path
+        }
+        _ => bail!("result path is not a directory"),
+    };
+    match openat2(&base, path, DIR_FLAGS, Mode::empty(), CONFINED) {
         Ok(dir) => Ok(Some(dir)),
         Err(Errno::NOENT) => Ok(None),
-        Err(Errno::LOOP | Errno::XDEV | Errno::NOTDIR) => bail!("unsafe result directory link"),
+        Err(Errno::LOOP | Errno::XDEV | Errno::NOTDIR) => bail!("unsafe result directory"),
         Err(error) => Err(error).context("opening obs-build topdir"),
     }
 }
 
 fn child_dir(dir: &OwnedFd, name: &CStr) -> Result<Option<OwnedFd>> {
-    match openat(dir, name, DIR_FLAGS, Mode::empty()) {
+    match openat2(dir, name, DIR_FLAGS, Mode::empty(), CONFINED) {
         Ok(dir) => Ok(Some(dir)),
-        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => Ok(None),
+        Err(Errno::NOENT) => Ok(None),
+        Err(Errno::NOTDIR | Errno::LOOP | Errno::XDEV) => {
+            bail!("unsafe result directory {name:?}")
+        }
         Err(error) => Err(error).with_context(|| format!("opening result directory {name:?}")),
     }
 }
 
-fn regular(dir: &OwnedFd, name: &CStr) -> Result<bool> {
+fn metadata(dir: &OwnedFd, name: &CStr) -> Result<Option<Stat>> {
     match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(meta) => Ok(meta.st_nlink == 1 && FileType::from_raw_mode(meta.st_mode).is_file()),
-        Err(Errno::NOENT) => Ok(false),
+        Ok(meta) => Ok(Some(meta)),
+        Err(Errno::NOENT) => Ok(None),
         Err(error) => Err(error).with_context(|| format!("inspecting result {name:?}")),
     }
+}
+
+fn regular(dir: &OwnedFd, name: &CStr) -> Result<bool> {
+    let Some(meta) = metadata(dir, name)? else {
+        return Ok(false);
+    };
+    ensure!(
+        meta.st_nlink == 1 && FileType::from_raw_mode(meta.st_mode).is_file(),
+        "unsafe result {name:?}"
+    );
+    Ok(true)
 }
 
 fn generated_requirements(dir: &OwnedFd, expected: Option<u128>) -> Result<Option<bool>> {
     if !regular(dir, GENERATED)? {
         return Ok(None);
     }
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let fd = openat(dir, GENERATED, flags, Mode::empty())?;
+    let fd = openat2(dir, GENERATED, FILE_FLAGS, Mode::empty(), CONFINED)?;
     let meta = fstat(&fd)?;
     ensure!(
         meta.st_nlink == 1 && FileType::from_raw_mode(meta.st_mode).is_file(),
@@ -271,28 +314,45 @@ fn generated_requirements(dir: &OwnedFd, expected: Option<u128>) -> Result<Optio
     Ok(Some(expected != Some(u128::from_be_bytes(hash))))
 }
 
+#[derive(Clone, Copy)]
+enum Origin<'a> {
+    Topdir,
+    Other,
+    Packages,
+    NativeDeb(&'a OwnedFd),
+}
+
 struct Stage {
     dir: OwnedFd,
     path: PathBuf,
+    layout: Layout,
     files: BTreeMap<String, PathBuf>,
+    source_links: BTreeSet<String>,
+    primary: bool,
 }
 
 impl Stage {
-    fn new(root: &Path) -> Result<Self> {
+    fn new(root: &Path, layout: Layout) -> Result<Self> {
         let path = root.join(".results");
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         let dir = open(&path, DIR_FLAGS, Mode::empty())?;
         Ok(Self {
             dir,
             path,
+            layout,
             files: BTreeMap::new(),
+            source_links: BTreeSet::new(),
+            primary: false,
         })
     }
 
-    fn add(&mut self, from: &OwnedFd, basename: &CStr) -> Result<()> {
-        if !regular(from, basename)? {
-            return Ok(());
-        }
+    fn add(
+        &mut self,
+        from: &OwnedFd,
+        basename: &CStr,
+        meta: &Stat,
+        origin: Origin<'_>,
+    ) -> Result<()> {
         let name = basename
             .to_str()
             .context("build result basename is not UTF-8")?;
@@ -302,33 +362,82 @@ impl Stage {
             "reserved build result basename {name}"
         );
         ensure!(
+            !(name.ends_with(".sig") || name.ends_with(".asc"))
+                || self.layout.is_debian() && upstream_signature(name),
+            "reserved build result signature {name}"
+        );
+        ensure!(
             !self.files.contains_key(name),
             "duplicate build result basename {name}"
         );
 
-        // Move out of the guest tree, without following any symlink or copying
-        // package data. Upload subsequently uses only paths in the staging dir.
-        renameat(from, basename, &self.dir, basename)?;
+        ensure!(
+            FileType::from_raw_mode(meta.st_mode).is_file(),
+            "non-regular build result {name}"
+        );
+        let primary = matches!(origin, Origin::Packages | Origin::NativeDeb(_))
+            && self.layout.is_primary(name);
+        ensure!(!primary || meta.st_size > 0, "empty primary package {name}");
+        match (meta.st_nlink, origin) {
+            (1, _) => {
+                // Move out of the guest tree without copying ordinary package data.
+                renameat(from, basename, &self.dir, basename)?;
+            }
+            (2, Origin::NativeDeb(topdir))
+                if !primary
+                    && ![".ddeb", ".changes", ".buildinfo"]
+                        .iter()
+                        .any(|&suffix| name.ends_with(suffix)) =>
+            {
+                self.copy_source_link(topdir, from, basename, meta)?;
+                self.source_links.insert(name.to_owned());
+            }
+            _ => bail!("unsafe hardlink on build result {name}"),
+        }
         ensure!(regular(&self.dir, basename)?, "unsafe staged result {name}");
+        self.primary |= primary;
         self.files.insert(name.to_owned(), self.path.join(name));
         Ok(())
     }
 
-    fn add_files(&mut self, dir: &OwnedFd) -> Result<()> {
+    fn add_auxiliary(&mut self, dir: &OwnedFd, name: &CStr) -> Result<()> {
+        if let Some(meta) = metadata(dir, name)? {
+            self.add(dir, name, &meta, Origin::Other)?;
+        }
+        Ok(())
+    }
+
+    fn add_files(&mut self, dir: &OwnedFd, origin: Origin<'_>) -> Result<()> {
         for entry in Dir::read_from(dir)? {
             let entry = entry?;
             let name = entry.file_name();
             if [MARKER, GENERATED, c".kiwitree", c".", c".."].contains(&name) {
                 continue;
             }
-            self.add(dir, name)?;
+            let Some(meta) = metadata(dir, name)? else {
+                continue;
+            };
+            let kind = FileType::from_raw_mode(meta.st_mode);
+            if kind.is_dir() {
+                continue;
+            }
+            // debbuild's own compatibility alias is not a result artifact.
+            if matches!(self.layout, Layout::Debbuild)
+                && matches!(origin, Origin::Topdir)
+                && kind == FileType::Symlink
+                && name == c"SPECS"
+                && readlinkat(dir, name, Vec::new())?.as_c_str() == c"SOURCES"
+            {
+                continue;
+            }
+            self.add(dir, name, &meta, origin)?;
         }
         Ok(())
     }
 
-    fn add_named_dir(&mut self, dir: &OwnedFd, name: &CStr) -> Result<()> {
+    fn add_named_dir(&mut self, dir: &OwnedFd, name: &CStr, origin: Origin<'_>) -> Result<()> {
         if let Some(dir) = child_dir(dir, name)? {
-            self.add_files(&dir)?;
+            self.add_files(&dir, origin)?;
         }
         Ok(())
     }
@@ -340,17 +449,120 @@ impl Stage {
             if name == c"." || name == c".." {
                 continue;
             }
-            self.add_named_dir(dir, name)?;
+            let Some(meta) = metadata(dir, name)? else {
+                continue;
+            };
+            if FileType::from_raw_mode(meta.st_mode).is_dir() {
+                self.add_named_dir(dir, name, Origin::Packages)?;
+            } else {
+                ensure!(
+                    meta.st_nlink == 1 && FileType::from_raw_mode(meta.st_mode).is_file(),
+                    "unsafe result architecture directory {name:?}"
+                );
+            }
         }
+        Ok(())
+    }
+
+    fn copy_source_link(
+        &self,
+        topdir: &OwnedFd,
+        from: &OwnedFd,
+        name: &CStr,
+        meta: &Stat,
+    ) -> Result<()> {
+        // The build has finished and its mounts have been released. obs-build
+        // links original .dsc inputs and their sources into native DEBS.
+        let source_flags = OFlags::PATH | OFlags::CLOEXEC;
+        let mut matched = false;
+        for dir in [c"SOURCES", c"SOURCES.DEB"] {
+            let Some(dir) = child_dir(topdir, dir)? else {
+                continue;
+            };
+            let fd = match openat2(&dir, name, source_flags, Mode::empty(), CONFINED) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) => continue,
+                Err(Errno::NOTDIR | Errno::LOOP | Errno::XDEV) => {
+                    bail!("unsafe Debian source companion {name:?}")
+                }
+                Err(error) => return Err(error).context("opening Debian source companion"),
+            };
+            if same_source(meta, &fstat(&fd)?) {
+                matched = true;
+                break;
+            }
+        }
+        ensure!(matched, "no confined Debian source companion for {name:?}");
+        let source = openat2(from, name, FILE_FLAGS, Mode::empty(), CONFINED)?;
+        ensure!(
+            same_source(meta, &fstat(&source)?),
+            "Debian source link changed for {name:?}"
+        );
+        let dest = openat(
+            &self.dir,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        let copied = io::copy(&mut File::from(source), &mut File::from(dest))?;
+        ensure!(
+            copied == u64::try_from(meta.st_size)?,
+            "Debian source size changed for {name:?}"
+        );
         Ok(())
     }
 }
 
+fn same_source(expected: &Stat, actual: &Stat) -> bool {
+    actual.st_nlink == 2
+        && actual.st_dev == expected.st_dev
+        && actual.st_ino == expected.st_ino
+        && FileType::from_raw_mode(actual.st_mode).is_file()
+}
+
+fn upstream_signature(name: &str) -> bool {
+    [
+        ".tar.gz.asc",
+        ".tar.bz2.asc",
+        ".tar.lzma.asc",
+        ".tar.xz.asc",
+    ]
+    .iter()
+    .filter_map(|&suffix| name.strip_suffix(suffix))
+    .filter_map(|stem| stem.rsplit_once(".orig"))
+    .any(|(package, component)| {
+        !package.is_empty()
+            && (component.is_empty() || component.len() > 1 && component.starts_with('-'))
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{MetadataExt, symlink};
 
     use super::*;
+
+    const ARCHIVE: &str = "demo_1.orig.tar.gz";
+    const DSC: &[u8] = b"Files:\n 900150983cd24fb0d6963f7d28e17f72 3 demo_1.orig.tar.gz\n";
+
+    fn write_result(topdir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+        let path = topdir.join(name);
+        fs::create_dir_all(path.parent().context("fixture directory")?)?;
+        fs::write(path, bytes)?;
+        Ok(())
+    }
+
+    async fn collect_success(root: &Path, layout: Layout) -> Result<BuildResult> {
+        collect(
+            root,
+            VmType::Chroot,
+            layout,
+            &BuildInfo::default(),
+            Some(0),
+            false,
+        )
+        .await
+    }
 
     #[test]
     fn maps_obs_build_exit_statuses() {
@@ -369,43 +581,62 @@ mod tests {
         }
     }
 
-    #[test]
-    fn collects_only_the_recipe_result_directories() -> Result<()> {
-        for (kind, kept, ignored) in [
-            (RecipeKind::Rpm, "RPMS/x86_64/test.rpm", "DEBS/test.deb"),
-            (RecipeKind::Deb, "DEBS/test.deb", "RPMS/x86_64/test.rpm"),
+    #[tokio::test]
+    async fn collects_only_the_recipe_result_directories() -> Result<()> {
+        for (recipe, engine, kept, ignored) in [
             (
-                RecipeKind::Deb,
-                "SDEBS/test.dsc",
-                "ARCHPKGS/test.pkg.tar.zst",
+                "test.spec",
+                None,
+                &["RPMS/x86_64/test.rpm"][..],
+                "DEBS/test.deb",
             ),
             (
-                RecipeKind::Arch,
-                "ARCHPKGS/test.pkg.tar.zst",
+                "_service:src:debian.control",
+                Some(b"debootstrap".as_slice()),
+                &["DEBS/test.deb", "DEBS/test.ddeb"][..],
+                "DEBS/amd64/ignored.deb",
+            ),
+            (
+                "test.spec",
+                Some(b"debbuild".as_slice()),
+                &["DEBS/amd64/test.deb", "SDEBS/test.tar.gz"][..],
+                "DEBS/ignored.deb",
+            ),
+            (
+                "_service:src:PKGBUILD",
+                None,
+                &[
+                    "ARCHPKGS/foo.pkg.tar.gz",
+                    "ARCHPKGS/bar.pkg.tar.xz",
+                    "ARCHPKGS/baz.pkg.tar.zst",
+                ][..],
                 "APKS/test.apk",
             ),
             (
-                RecipeKind::Apk,
-                "APKS/test.apk",
+                "APKBUILD",
+                None,
+                &["APKS/test.apk"][..],
                 "ARCHPKGS/test.pkg.tar.zst",
             ),
         ] {
             let root = tempfile::tempdir()?;
             let mount = vm::build_root(root.path(), VmType::Chroot);
             let packages = mount.join(RESULT_DIR);
-            for artifact in [kept, ignored, "OTHER/common.txt"] {
-                let path = packages.join(artifact);
-                fs::create_dir_all(path.parent().context("fixture directory")?)?;
-                fs::write(path, b"artifact")?;
+            for artifact in kept.iter().copied().chain([ignored, "OTHER/common.txt"]) {
+                write_result(&packages, artifact, b"artifact")?;
             }
-            let mut result = exit_result(Some(0), false);
-            collect_files(&mount, kind, None, false, &mut result)?;
+            if engine == Some(b"debbuild") {
+                fs::create_dir(packages.join("SOURCES"))?;
+                symlink("SOURCES", packages.join("SPECS"))?;
+            }
+            let kind = RecipeType::from_recipe_name(recipe.as_bytes()).context("recipe fixture")?;
+            let result = collect_success(root.path(), Layout::for_recipe(kind, engine)).await?;
+            assert_eq!(result.outcome, JobOutcome::Succeeded, "{recipe}");
             assert!(result.files.contains_key("common.txt"));
-            let basename = kept
-                .rsplit('/')
-                .next()
-                .context("expected artifact basename")?;
-            assert_eq!(fs::read(&result.files[basename])?, b"artifact", "{kept}");
+            for kept in kept {
+                let basename = kept.rsplit('/').next().context("expected basename")?;
+                assert_eq!(fs::read(&result.files[basename])?, b"artifact", "{kept}");
+            }
             let ignored = ignored
                 .rsplit('/')
                 .next()
@@ -415,34 +646,169 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn confines_chroot_topdir_and_excludes_links() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let outside = tempfile::tempdir()?;
-        let secret = outside.path().join("secret");
-        fs::write(&secret, b"outside")?;
+    #[tokio::test]
+    async fn confines_chroot_topdir_and_rejects_unexpected_links() -> Result<()> {
+        for attack in [
+            "none",
+            "topdir",
+            "nested",
+            "directory",
+            "symlink",
+            "hardlink",
+        ] {
+            let root = tempfile::tempdir()?;
+            let secret = root.path().join("secret");
+            fs::write(&secret, b"outside")?;
+            let mount = vm::build_root(root.path(), VmType::Chroot);
+            let topdir = mount.join("usr/src/packages");
+            write_result(&topdir, "RPMS/x86_64/good.rpm", b"inside")?;
+            fs::create_dir_all(topdir.join("OTHER"))?;
+            let packages = mount.join(RESULT_DIR);
+            match attack {
+                "topdir" => symlink(root.path(), &packages)?,
+                "nested" => {
+                    symlink("usr/src/packages", mount.join("alias"))?;
+                    symlink("alias", &packages)?;
+                }
+                _ => symlink("usr/src/packages", &packages)?,
+            }
+            match attack {
+                "directory" => symlink(root.path(), topdir.join("SRPMS"))?,
+                "symlink" => symlink(&secret, topdir.join("bad"))?,
+                "hardlink" => fs::hard_link(&secret, topdir.join("OTHER/hard"))?,
+                _ => {}
+            }
+            let result = collect_success(root.path(), Layout::Rpm).await?;
+            if attack == "none" {
+                assert_eq!(result.outcome, JobOutcome::Succeeded);
+                assert_eq!(fs::read(&result.files["good.rpm"])?, b"inside");
+            } else {
+                assert_eq!(result.outcome, JobOutcome::Failed, "{attack}");
+                assert!(result.files.is_empty(), "{attack}");
+            }
+            assert_eq!(fs::read(secret)?, b"outside");
+        }
+        Ok(())
+    }
 
-        let mount = vm::build_root(root.path(), VmType::Chroot);
-        let topdir = mount.join("usr/src/packages");
-        fs::create_dir_all(topdir.join("OTHER"))?;
-        let packages = mount.join(RESULT_DIR);
-        symlink("usr/src/packages", &packages)?;
-        fs::write(topdir.join("good"), b"inside")?;
-        symlink(&secret, topdir.join("bad"))?;
-        fs::hard_link(&secret, topdir.join("OTHER/hard"))?;
-        symlink(outside.path(), topdir.join("SRPMS"))?;
+    #[tokio::test]
+    async fn rejects_success_without_a_nonempty_primary_in_the_selected_layout() -> Result<()> {
+        for (layout, path, bytes) in [
+            (Layout::NativeDeb, "test.deb", b"not a primary".as_slice()),
+            (Layout::NativeDeb, "OTHER/test.deb", b"not a primary"),
+            (Layout::NativeDeb, "DEBS/test.ddeb", b"debug only"),
+            (Layout::NativeDeb, "DEBS/test.deb", b""),
+            (Layout::Debbuild, "SDEBS/test.deb", b"wrong directory"),
+            (Layout::Debbuild, "DEBS/test.deb", b"wrong directory"),
+            (Layout::Arch, "ARCHPKGS/test.deb", b"wrong format"),
+            (Layout::Arch, "ARCHPKGS/test.pkg.tar.zst", b""),
+            (Layout::Arch, "OTHER/_statistics", b"not a package"),
+        ] {
+            let root = tempfile::tempdir()?;
+            let mount = vm::build_root(root.path(), VmType::Chroot);
+            write_result(&mount.join(RESULT_DIR), path, bytes)?;
+            let result = collect_success(root.path(), layout).await?;
+            assert_eq!(result.outcome, JobOutcome::Failed, "{layout:?} {path}");
+            assert!(result.files.is_empty(), "{layout:?} {path}");
+        }
+        Ok(())
+    }
 
-        let mut result = exit_result(Some(0), false);
-        collect_files(&mount, RecipeKind::Rpm, None, false, &mut result)?;
-        assert_eq!(
-            result.files.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["good"]
-        );
+    #[tokio::test]
+    async fn copies_native_debian_source_hardlinks_into_private_single_link_results() -> Result<()>
+    {
+        for source_dir in ["SOURCES", "SOURCES.DEB"] {
+            let slot = tempfile::tempdir()?;
+            let topdir = vm::build_root(slot.path(), VmType::Chroot).join(RESULT_DIR);
+            write_result(&topdir, "DEBS/demo_1_amd64.deb", b"abc")?;
+            write_result(&topdir, "DEBS/demo_1_amd64.buildinfo", b"buildinfo")?;
+            write_result(
+                &topdir,
+                "DEBS/demo_1_amd64.changes",
+                b"Files:\n 900150983cd24fb0d6963f7d28e17f72 3 misc optional demo_1_amd64.deb\n",
+            )?;
+            for (name, bytes) in [("demo_1.dsc", DSC), (ARCHIVE, b"abc")] {
+                let source = format!("{source_dir}/{name}");
+                write_result(&topdir, &source, bytes)?;
+                fs::hard_link(topdir.join(source), topdir.join("DEBS").join(name))?;
+            }
 
-        fs::remove_file(&packages)?;
-        symlink(outside.path(), &packages)?;
-        assert!(result_dir(&mount).is_err());
-        assert_eq!(fs::read(secret)?, b"outside");
+            let result = collect_success(slot.path(), Layout::NativeDeb).await?;
+            assert_eq!(result.outcome, JobOutcome::Succeeded, "{source_dir}");
+            for (name, bytes) in [("demo_1.dsc", DSC), (ARCHIVE, b"abc")] {
+                let staged = &result.files[name];
+                let staged_meta = fs::metadata(staged)?;
+                let source_meta = fs::metadata(topdir.join(source_dir).join(name))?;
+                assert_eq!(fs::read(staged)?, bytes, "{name}");
+                assert_eq!(staged_meta.nlink(), 1, "{name}");
+                assert_ne!(staged_meta.ino(), source_meta.ino(), "{name}");
+                assert_eq!(source_meta.nlink(), 2, "{name}");
+            }
+            assert_eq!(
+                fs::read(&result.files["demo_1_amd64.buildinfo"])?,
+                b"buildinfo"
+            );
+            assert!(result.files.contains_key("demo_1_amd64.changes"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_debian_links_without_a_unique_declared_source() -> Result<()> {
+        for case in ["different_inode", "third_link", "undeclared", "debbuild"] {
+            let slot = tempfile::tempdir()?;
+            let layout = if case == "debbuild" {
+                Layout::Debbuild
+            } else {
+                Layout::NativeDeb
+            };
+            let topdir = vm::build_root(slot.path(), VmType::Chroot).join(RESULT_DIR);
+            let outputs = topdir.join(if case == "debbuild" {
+                "DEBS/amd64"
+            } else {
+                "DEBS"
+            });
+            write_result(&outputs, "demo_1_amd64.deb", b"abc")?;
+            let src_dir = topdir.join("SOURCES");
+            write_result(&src_dir, ARCHIVE, b"abc")?;
+            if case != "undeclared" {
+                write_result(&outputs, "demo_1.dsc", DSC)?;
+            }
+            let other = slot.path().join(ARCHIVE);
+            if case == "different_inode" {
+                fs::write(&other, b"abc")?;
+                fs::hard_link(&other, outputs.join(ARCHIVE))?;
+            } else {
+                fs::hard_link(src_dir.join(ARCHIVE), outputs.join(ARCHIVE))?;
+                if case == "third_link" {
+                    fs::hard_link(src_dir.join(ARCHIVE), &other)?;
+                }
+            }
+            let result = collect_success(slot.path(), layout).await?;
+            assert_eq!(result.outcome, JobOutcome::Failed, "{case}");
+            assert!(result.files.is_empty(), "{case}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_project_signature_sidecars_and_missing_changes_references() -> Result<()> {
+        for (name, bytes) in [
+            ("DEBS/demo.deb.asc", b"not a project signature".as_slice()),
+            ("OTHER/demo.deb.sig", b"not a project signature"),
+            (
+                "DEBS/demo.changes",
+                b"Files:\n 900150983cd24fb0d6963f7d28e17f72 3 misc optional missing.deb\n",
+            ),
+        ] {
+            let root = tempfile::tempdir()?;
+            let topdir = vm::build_root(root.path(), VmType::Chroot).join(RESULT_DIR);
+            write_result(&topdir, "DEBS/demo.deb", b"abc")?;
+            write_result(&topdir, name, bytes)?;
+            let result = collect_success(root.path(), Layout::NativeDeb).await?;
+            assert_eq!(result.outcome, JobOutcome::Failed, "{name}");
+            assert!(result.files.is_empty(), "{name}");
+        }
         Ok(())
     }
 
@@ -456,15 +822,14 @@ mod tests {
             fs::create_dir_all(&dir)?;
             fs::write(dir.join("same.rpm"), arch)?;
         }
-        let mut result = exit_result(Some(0), false);
-        let error = collect_files(&mount, RecipeKind::Rpm, None, false, &mut result)
+        let result = exit_result(Some(0), false);
+        let error = collect_files(&mount, Layout::Rpm, None, false, result)
             .expect_err("duplicate result basenames must not overwrite each other");
         assert!(
             error
                 .to_string()
                 .contains("duplicate build result basename same.rpm")
         );
-        assert!(result.files.is_empty());
         Ok(())
     }
 
@@ -485,16 +850,22 @@ mod tests {
             let mount = vm::build_root(root.path(), VmType::Chroot);
             let packages = mount.join(RESULT_DIR);
             fs::create_dir_all(packages.join("OTHER"))?;
-            fs::write(packages.join("test.rpm"), b"package")?;
+            write_result(&packages, "RPMS/x86_64/test.rpm", b"package")?;
             fs::write(packages.join("OTHER/_generated_buildreqs"), contents)?;
-            let mut result = exit_result(Some(0), false);
-            let actual = collect_files(&mount, RecipeKind::Rpm, expected, false, &mut result);
+            let actual = collect_files(
+                &mount,
+                Layout::Rpm,
+                expected,
+                false,
+                exit_result(Some(0), false),
+            );
             assert_eq!(
-                actual.ok().map(|()| result.outcome),
+                actual.as_ref().ok().map(|(result, _)| result.outcome),
                 outcome,
                 "{contents:?}"
             );
             if outcome == Some(JobOutcome::Genbuildreqs) {
+                let (result, _) = actual?;
                 assert_eq!(fs::read(&result.files["_generated_buildreqs"])?, contents);
                 assert!(!result.files.contains_key("test.rpm"));
             }
@@ -526,9 +897,9 @@ mod tests {
             fs::create_dir_all(packages.join("OTHER"))?;
             fs::write(packages.join("same_result_marker"), b"")?;
             fs::write(packages.join("OTHER/_statistics"), b"stat")?;
-            fs::write(packages.join("test.rpm"), b"package")?;
+            write_result(&packages, "RPMS/x86_64/test.rpm", b"package")?;
             let result =
-                collect(root.path(), VmType::Chroot, "test.spec", &info, code, false).await?;
+                collect(root.path(), VmType::Chroot, Layout::Rpm, &info, code, false).await?;
             assert_eq!(result.outcome, expected, "{code:?} {reason:?}");
             assert_eq!(
                 result.files.contains_key("test.rpm"),

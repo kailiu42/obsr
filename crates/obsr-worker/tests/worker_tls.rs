@@ -18,6 +18,7 @@ use tokio::sync::oneshot;
 use tokio::time::interval;
 use tonic::Status;
 
+use support::replay::{self, Scenario};
 use support::{
     BINARY, BINARY_MD5, Build, CommitReply, LOG_END, LOG_START, PatchFault, Published, Session,
     Worker, assign, cancel, renew, revision, within,
@@ -64,6 +65,47 @@ fn manifest(commit: &Published, expected_outcome: JobOutcome, names: &[&str]) {
         .collect();
     actual.sort_unstable();
     assert_eq!(actual, names, "job {} publication", commit.request.job_id);
+}
+
+#[tokio::test]
+#[ignore = "requires pinned obs-build and locked root packages in a disposable x86_64 container"]
+async fn real_obs_build_debian_dsc() {
+    real_obs_build(Scenario::Dsc).await;
+}
+
+#[tokio::test]
+#[ignore = "requires pinned obs-build and locked root packages in a disposable x86_64 container"]
+async fn real_obs_build_debian_control() {
+    real_obs_build(Scenario::Control).await;
+}
+
+#[tokio::test]
+#[ignore = "requires pinned obs-build and locked root packages in a disposable x86_64 container"]
+async fn real_obs_build_arch_split() {
+    real_obs_build(Scenario::Arch).await;
+}
+
+async fn real_obs_build(scenario: Scenario) {
+    let job = 1;
+    let (mut worker, job_assignment) = scenario.launch(job, LEASE).await;
+    let mut session = ready(&mut worker, 1).await;
+    session.send(ToWorker::AssignJob(job_assignment)).await;
+    assert_eq!(session.started(job).await.attempt, 1);
+    let finished = session.finished_within(job, replay::DEADLINE).await;
+    assert!(
+        finished.outcome() == JobOutcome::Succeeded && finished.committed,
+        "{finished:?}\n{}\nbuild log:\n{}",
+        worker.output(),
+        String::from_utf8_lossy(&worker.gateway.live_log(job))
+    );
+    let names = scenario.expected_results();
+    worker.gateway.check_publication(job, 1, |calls| {
+        manifest(calls[0], JobOutcome::Succeeded, names);
+    });
+    assert_eq!(worker.storage.staged_names(job), names);
+    scenario.check_packages(&worker, job);
+    worker.terminate();
+    assert!(worker.exited().await.success(), "{}", worker.output());
 }
 
 /// W3: accepted staging manifest precedes JobFinished; the log is live.

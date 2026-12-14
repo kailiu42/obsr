@@ -1,0 +1,1 @@
+Built from the OBSR split PKGBUILD fixture.
