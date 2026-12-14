@@ -24,6 +24,7 @@ use obsr_db::{
     advisory,
     source::{
         meta::{FlagSpec, PersonSpec, RepositoryPathKind, RepositorySpec},
+        packages::PackageMetaSpec,
         projects::ProjectMetaSpec,
     },
 };
@@ -76,6 +77,28 @@ pub(crate) struct Edit<'a> {
     pub(crate) body: &'a [u8],
     pub(crate) comment: Option<&'a str>,
     pub(crate) precondition: Precondition<'a>,
+}
+
+/// The revision and optional history comment for a structured replacement.
+pub(crate) struct ConditionalEdit<'a> {
+    pub(crate) expected: &'a HeaderValue,
+    pub(crate) comment: Option<&'a str>,
+}
+
+struct SpecEdit<'a, T> {
+    spec: T,
+    comment: Option<&'a str>,
+    precondition: Precondition<'a>,
+}
+
+impl<'a> ConditionalEdit<'a> {
+    fn with_spec<T>(self, spec: T) -> SpecEdit<'a, T> {
+        SpecEdit {
+            spec,
+            comment: self.comment,
+            precondition: Precondition::IfMatch(self.expected),
+        }
+    }
 }
 
 pub(crate) fn etag(content: &str) -> String {
@@ -249,22 +272,42 @@ pub(crate) async fn write_project_meta(
         .children
         .iter()
         .any(|child| matches!(child, ProjectChild::Access(_)));
-    let mut spec = spec::project(meta)?;
+    let edit = SpecEdit {
+        spec: spec::project(meta)?,
+        comment: edit.comment,
+        precondition: edit.precondition,
+    };
+    let (_, xml) =
+        write_project_spec(state, principal, login, project, edit, explicit_access).await?;
+    Ok(xml)
+}
+
+async fn write_project_spec(
+    state: &AppState,
+    principal: &Principal,
+    login: &Login,
+    project: &ProjectName,
+    edit: SpecEdit<'_, ProjectMetaSpec>,
+    explicit_access: bool,
+) -> Result<(ProjectMetaSpec, String), ApiError> {
+    let SpecEdit {
+        mut spec,
+        comment,
+        precondition,
+    } = edit;
 
     let tx = write_lock(state, project).await?;
     let actor = state.authz.subject_uncached(principal).await?;
     let previous = match state.authz.project(&actor, project).await {
-        Ok(_) if edit.precondition == Precondition::CreateOnly => return Err(project_exists()),
+        Ok(_) if precondition == Precondition::CreateOnly => return Err(project_exists()),
         Ok(scope) => {
             let previous = project_update_spec(state, &scope).await?;
-            if let Precondition::IfMatch(expected) = edit.precondition {
+            if let Precondition::IfMatch(expected) = precondition {
                 check_match(expected, &render::project(project, &previous)?)?;
             }
             Some(previous)
         }
-        Err(Denial::UnknownProject(_))
-            if !matches!(edit.precondition, Precondition::IfMatch(_)) =>
-        {
+        Err(Denial::UnknownProject(_)) if !matches!(precondition, Precondition::IfMatch(_)) => {
             let _authorized = state
                 .authz
                 .create_project(&actor, project)
@@ -302,14 +345,14 @@ pub(crate) async fn write_project_meta(
     spec::validate_project(state, &actor, project, &mut spec).await?;
     signing::require_key_admin(state, settings.enforce_project_keys, project).await?;
     let xml = render::project(project, &spec)?;
-    let update = metadata_update(&spec, &xml, login, edit.comment);
+    let update = metadata_update(&spec, &xml, login, comment);
     if previous.is_some() {
         state.sources.put_project_meta(project, update).await?;
     } else if let Err(error) = state.sources.create_project(project, update).await {
         if error.code != "project_exists" {
             return Err(error.into());
         }
-        if edit.precondition == Precondition::CreateOnly {
+        if precondition == Precondition::CreateOnly {
             // A writer outside the advisory lock may have won the race. Only
             // report a conflict if the now-existing project is visible.
             match state.authz.project(&actor, project).await {
@@ -331,7 +374,7 @@ pub(crate) async fn write_project_meta(
                 "project metadata committed but signing key enforcement failed"
             );
         })?;
-    Ok(xml)
+    Ok((spec, xml))
 }
 
 async fn project_update_spec(
@@ -351,24 +394,55 @@ async fn project_update_spec(
         .await?)
 }
 
+/// Amend a matching project metadata snapshot and return the committed spec and XML.
+pub(crate) async fn edit_project_spec(
+    state: &AppState,
+    principal: &Principal,
+    project: &ProjectName,
+    edit: ConditionalEdit<'_>,
+    amend: impl FnOnce(&mut ProjectMetaSpec),
+) -> Result<(ProjectMetaSpec, String), ApiError> {
+    let login = login(principal)?;
+    let actor = state.authz.subject(principal).await?;
+    let scope = state.authz.project(&actor, project).await?;
+    let mut spec = project_update_spec(state, &scope).await?;
+    check_match(edit.expected, &render::project(project, &spec)?)?;
+    amend(&mut spec);
+    write_project_spec(
+        state,
+        principal,
+        login,
+        project,
+        edit.with_spec(spec),
+        false,
+    )
+    .await
+}
+
 /// Replace the repository list without altering unrelated project or repository settings.
 pub(crate) async fn replace_project_repositories(
     state: &AppState,
     principal: &Principal,
     project: &ProjectName,
     expected: &HeaderValue,
-    mut repositories: Vec<RepositorySpec>,
+    repositories: Vec<RepositorySpec>,
 ) -> Result<(), ApiError> {
-    let actor = state.authz.subject(principal).await?;
-    let scope = state.authz.project(&actor, project).await?;
-    let mut spec = project_update_spec(state, &scope).await?;
-    // The snapshot must match before deriving the new document. The write
-    // pipeline checks the same tag again under the metadata write lock.
-    check_match(expected, &render::project(project, &spec)?)?;
+    edit_project_spec(
+        state,
+        principal,
+        project,
+        ConditionalEdit {
+            expected,
+            comment: None,
+        },
+        |spec| amend_repositories(&mut spec.children.repositories, repositories),
+    )
+    .await?;
+    Ok(())
+}
 
-    let mut previous: HashMap<_, _> = spec
-        .children
-        .repositories
+fn amend_repositories(current: &mut Vec<RepositorySpec>, mut repositories: Vec<RepositorySpec>) {
+    let mut previous: HashMap<_, _> = std::mem::take(current)
         .into_iter()
         .map(|repo| {
             (
@@ -389,20 +463,7 @@ pub(crate) async fn replace_project_repositories(
             );
         }
     }
-    spec.children.repositories = repositories;
-    let body = render::project(project, &spec)?;
-    write_project_meta(
-        state,
-        principal,
-        project,
-        Edit {
-            body: body.as_bytes(),
-            comment: None,
-            precondition: Precondition::IfMatch(expected),
-        },
-    )
-    .await?;
-    Ok(())
+    *current = repositories;
 }
 
 async fn put_package(
@@ -443,29 +504,40 @@ pub(crate) async fn write_package_meta(
     let meta: PackageMeta = parse_xml(edit.body, Schema::Package)?;
     check_name(meta.project.as_ref(), project, Schema::Project)?;
     check_name(meta.name.as_ref(), package, Schema::Package)?;
-    let mut spec = spec::package(project, package, meta)?;
+    let edit = SpecEdit {
+        spec: spec::package(project, package, meta)?,
+        comment: edit.comment,
+        precondition: edit.precondition,
+    };
+    let (_, xml) = write_package_spec(state, principal, login, project, package, edit).await?;
+    Ok(xml)
+}
 
+async fn write_package_spec(
+    state: &AppState,
+    principal: &Principal,
+    login: &Login,
+    project: &ProjectName,
+    package: &PackageName,
+    edit: SpecEdit<'_, PackageMetaSpec>,
+) -> Result<(PackageMetaSpec, String), ApiError> {
+    let SpecEdit {
+        mut spec,
+        comment,
+        precondition,
+    } = edit;
     let tx = write_lock(state, project).await?;
     let actor = state.authz.subject_uncached(principal).await?;
     let previous = match state.authz.package(&actor, project, package).await {
-        Ok(_) if edit.precondition == Precondition::CreateOnly => return Err(package_exists()),
+        Ok(_) if precondition == Precondition::CreateOnly => return Err(package_exists()),
         Ok(scope) => {
-            let authorized = scope
-                .modify(LockMode::Enforce)
-                .map_err(package_meta_denial)?;
-            let target = authorized.target();
-            let previous = state
-                .sources
-                .package_meta(&target.project, &target.package)
-                .await?;
-            if let Precondition::IfMatch(expected) = edit.precondition {
+            let previous = package_update_spec(state, &scope).await?;
+            if let Precondition::IfMatch(expected) = precondition {
                 check_match(expected, &render::package(project, package, &previous)?)?;
             }
             Some(previous)
         }
-        Err(Denial::UnknownPackage { .. })
-            if !matches!(edit.precondition, Precondition::IfMatch(_)) =>
-        {
+        Err(Denial::UnknownPackage { .. }) if !matches!(precondition, Precondition::IfMatch(_)) => {
             let scope = state.authz.project(&actor, project).await?;
             let _authorized = scope.create_package(package).map_err(package_meta_denial)?;
             None
@@ -488,7 +560,7 @@ pub(crate) async fn write_package_meta(
         .map_err(package_meta_denial)?;
     spec::validate_package(state, &actor, project, package, &mut spec).await?;
     let xml = render::package(project, package, &spec)?;
-    let update = metadata_update(&spec, &xml, login, edit.comment);
+    let update = metadata_update(&spec, &xml, login, comment);
     if previous.is_some() {
         state
             .sources
@@ -500,7 +572,7 @@ pub(crate) async fn write_package_meta(
             .create_package(project, package, update)
             .await
             .map_err(|error| {
-                if edit.precondition == Precondition::CreateOnly && error.code == "package_exists" {
+                if precondition == Precondition::CreateOnly && error.code == "package_exists" {
                     package_exists()
                 } else {
                     error.into()
@@ -508,7 +580,47 @@ pub(crate) async fn write_package_meta(
             })?;
     }
     finish_write(state, project, tx).await?;
-    Ok(xml)
+    Ok((spec, xml))
+}
+
+async fn package_update_spec(
+    state: &AppState,
+    scope: &crate::authz::PackageScope<'_>,
+) -> Result<PackageMetaSpec, ApiError> {
+    let authorized = scope
+        .modify(LockMode::Enforce)
+        .map_err(package_meta_denial)?;
+    let target = authorized.target();
+    Ok(state
+        .sources
+        .package_meta(&target.project, &target.package)
+        .await?)
+}
+
+/// Amend a matching package metadata snapshot and return the committed spec and XML.
+pub(crate) async fn edit_package_spec(
+    state: &AppState,
+    principal: &Principal,
+    project: &ProjectName,
+    package: &PackageName,
+    edit: ConditionalEdit<'_>,
+    amend: impl FnOnce(&mut PackageMetaSpec),
+) -> Result<(PackageMetaSpec, String), ApiError> {
+    let login = login(principal)?;
+    let actor = state.authz.subject(principal).await?;
+    let scope = state.authz.package(&actor, project, package).await?;
+    let mut spec = package_update_spec(state, &scope).await?;
+    check_match(edit.expected, &render::package(project, package, &spec)?)?;
+    amend(&mut spec);
+    write_package_spec(
+        state,
+        principal,
+        login,
+        project,
+        package,
+        edit.with_spec(spec),
+    )
+    .await
 }
 
 /// The metadata flag change requested by a project or package source command.

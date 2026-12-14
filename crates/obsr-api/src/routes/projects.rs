@@ -9,8 +9,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use obsr_backend::source::{SourceErrorKind, SourceServiceError};
-use obsr_db::source::{Visibility, prjconf::NewProjectConfig};
+use obsr_backend::source::{
+    DeleteMode, DeleteOptions, MetaRenderer, SourceErrorKind, SourceServiceError,
+};
+use obsr_db::source::{
+    Visibility, packages::PackageMetaSpec, prjconf::NewProjectConfig, projects::ProjectMetaSpec,
+};
 use obsr_model::{
     types::{PackageName, ProjectName, Rev},
     xml::{
@@ -27,7 +31,7 @@ use super::{
 use crate::{
     app::AppState,
     auth::Principal,
-    authz::{Denial, LockMode, Subject},
+    authz::{Authorized, Denial, LockMode, ModifyPackage, ModifyProject, Subject},
     error::ApiError,
     source::{
         self, api_ok, backend_ok, invalid,
@@ -335,16 +339,7 @@ async fn delete_project(
     path: Result<Path<ProjectName>, PathRejection>,
 ) -> Result<Response, ApiError> {
     let project = project_name(path)?;
-    let scope = state.authz.project(&subject, &project).await?;
-    let authorized = match scope.modify(LockMode::Enforce) {
-        Ok(target) => target,
-        Err(denial) => {
-            return Ok(denial.operation_response(
-                "delete_project_no_permission",
-                "No permission to delete this project",
-            ));
-        }
-    };
+    let authorized = authorize_delete_project(&state, &subject, &project).await?;
     state
         .sources
         .delete_project(&authorized.target().name)
@@ -369,24 +364,7 @@ async fn remove_package(
     project: &ProjectName,
     package: &PackageName,
 ) -> Result<Response, ApiError> {
-    if package.as_str() == "_project" {
-        state.authz.project(subject, project).await?;
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "delete_package_no_permission",
-            "_project package can not be deleted.",
-        ));
-    }
-    let scope = state.authz.package(subject, project, package).await?;
-    let authorized = match scope.modify(LockMode::Enforce) {
-        Ok(target) => target,
-        Err(denial) => {
-            return Ok(denial.operation_response(
-                "delete_package_no_permission",
-                format!("no permission to delete package {package} in project {project}"),
-            ));
-        }
-    };
+    let authorized = authorize_delete_package(state, subject, project, package).await?;
     let target = authorized.target();
     state
         .sources
@@ -395,6 +373,125 @@ async fn remove_package(
     state.authz.invalidate().await;
     // source_package_controller.rb:64 also defines the receipt for our deletepac alias.
     Ok(api_ok())
+}
+
+async fn authorize_delete_project(
+    state: &AppState,
+    subject: &Subject,
+    project: &ProjectName,
+) -> Result<Authorized<ModifyProject>, ApiError> {
+    let scope = state.authz.project(subject, project).await?;
+    scope.modify(LockMode::Enforce).map_err(|denial| {
+        meta::operation_denial(
+            denial,
+            "delete_project_no_permission",
+            "No permission to delete this project",
+        )
+    })
+}
+
+/// The synthetic package that holds project metadata is never deletable.
+pub(crate) fn package_deletable(package: &PackageName) -> bool {
+    package.as_str() != "_project"
+}
+
+async fn authorize_delete_package(
+    state: &AppState,
+    subject: &Subject,
+    project: &ProjectName,
+    package: &PackageName,
+) -> Result<Authorized<ModifyPackage>, ApiError> {
+    const CODE: &str = "delete_package_no_permission";
+    if !package_deletable(package) {
+        state.authz.project(subject, project).await?;
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            CODE,
+            "_project package can not be deleted.",
+        ));
+    }
+    let scope = state.authz.package(subject, project, package).await?;
+    scope.modify(LockMode::Enforce).map_err(|denial| {
+        let remap = matches!(denial, Denial::Locked | Denial::Forbidden);
+        let error = ApiError::from(denial);
+        if remap {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                CODE,
+                format!("no permission to delete package {package} in project {project}"),
+            )
+        } else {
+            error
+        }
+    })
+}
+
+/// Archive a project or package after refreshing authorization under its metadata write lock.
+pub(crate) async fn delete_checked(
+    state: &AppState,
+    actor: &Principal,
+    project: &ProjectName,
+    package: Option<&PackageName>,
+    mode: DeleteMode,
+    comment: Option<&str>,
+) -> Result<(), ApiError> {
+    let Principal::User { login, .. } = actor else {
+        return Err(Denial::Forbidden.into());
+    };
+    let tx = meta::write_lock(state, project).await?;
+    let subject = state.authz.subject_uncached(actor).await?;
+    let options = DeleteOptions {
+        mode,
+        user: login,
+        comment,
+    };
+    if let Some(package) = package {
+        let authorized = authorize_delete_package(state, &subject, project, package).await?;
+        let target = authorized.target();
+        state
+            .sources
+            .delete_package_checked(&target.project, &target.package, options, &DeletionRenderer)
+            .await?;
+    } else {
+        let authorized = authorize_delete_project(state, &subject, project).await?;
+        state
+            .sources
+            .delete_project_checked(&authorized.target().name, options, &DeletionRenderer)
+            .await?;
+    }
+    // Rotate the policy cache before letting another writer through the lock.
+    state.authz.invalidate().await;
+    tx.commit().await.map_err(ApiError::internal)?;
+    Ok(())
+}
+
+struct DeletionRenderer;
+
+impl MetaRenderer for DeletionRenderer {
+    fn project(
+        &self,
+        name: &ProjectName,
+        spec: &ProjectMetaSpec,
+    ) -> Result<String, SourceServiceError> {
+        meta::render::project(name, spec).map_err(deletion_render_error)
+    }
+
+    fn package(
+        &self,
+        project: &ProjectName,
+        name: &PackageName,
+        spec: &PackageMetaSpec,
+    ) -> Result<String, SourceServiceError> {
+        meta::render::package(project, name, spec).map_err(deletion_render_error)
+    }
+}
+
+fn deletion_render_error(error: ApiError) -> SourceServiceError {
+    SourceServiceError::new(
+        SourceErrorKind::Internal,
+        error.code(),
+        "Could not render deletion metadata",
+    )
 }
 
 #[derive(Deserialize)]

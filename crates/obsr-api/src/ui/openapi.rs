@@ -21,7 +21,7 @@ use super::{
     info(
         title = "OBSR UI API",
         version = "1.0.0",
-        description = "Browser sessions, projects, sources, build results and logs."
+        description = "Browser sessions, site administration, workers, projects, sources and build artifacts."
     ),
     components(schemas(
         Problem<'_>,
@@ -60,9 +60,14 @@ pub fn ui_openapi() -> OpenApi {
     );
     // Middleware can reject any operation, including redirects and SSE handshakes.
     for path in api.paths.paths.values_mut() {
-        for operation in [&mut path.get, &mut path.post, &mut path.put]
-            .into_iter()
-            .flatten()
+        for operation in [
+            &mut path.get,
+            &mut path.post,
+            &mut path.put,
+            &mut path.delete,
+        ]
+        .into_iter()
+        .flatten()
         {
             // With no JSON schema, utoipa cannot infer that the upload body is required.
             if let Some(RefOr::T(body)) = &mut operation.request_body

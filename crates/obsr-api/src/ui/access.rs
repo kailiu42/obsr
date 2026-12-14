@@ -253,6 +253,9 @@ struct SessionUser<'a> {
     email: Option<&'a str>,
     #[schema(value_type = Vec<String>)]
     global_roles: &'a [GlobalRole],
+    /// Whether the user can administer the instance.
+    #[schema(required = false)]
+    is_admin: bool,
     /// Suggested home project when home creation is enabled.
     home_project: Option<String>,
 }
@@ -267,6 +270,7 @@ struct SessionUser<'a> {
 )]
 pub(super) async fn current(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     live: Option<Extension<LiveSession>>,
     account: Option<Extension<Arc<Account>>>,
 ) -> Response {
@@ -283,6 +287,10 @@ pub(super) async fn current(
         Ok(expires) => expires,
         Err(error) => return ApiError::internal(error).into_problem(),
     };
+    let is_admin = match state.authz.subject(&principal).await {
+        Ok(subject) => subject.is_admin(),
+        Err(error) => return error.into_problem(),
+    };
     let home_project = match state.authz.settings().await {
         Ok(settings) => settings
             .allow_user_to_create_home_project
@@ -296,6 +304,7 @@ pub(super) async fn current(
             realname: account.user.realname.as_deref(),
             email: account.user.email.as_deref(),
             global_roles: &account.roles,
+            is_admin,
         }),
         csrf_token: Some(csrf::token(&live.row.csrf_secret, &live.hash.0)),
         expires_at: Some(expires),

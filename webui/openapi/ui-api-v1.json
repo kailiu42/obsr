@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "OBSR UI API",
-    "description": "Browser sessions, projects, sources, build results and logs.",
+    "description": "Browser sessions, site administration, workers, projects, sources and build artifacts.",
     "license": {
       "name": "GPL-2.0-or-later",
       "identifier": "GPL-2.0-or-later"
@@ -104,6 +104,88 @@
         },
         "security": [
           {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/configuration": {
+      "get": {
+        "summary": "Read the instance configuration.",
+        "operationId": "getConfiguration",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstanceConfiguration"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "Update instance settings as an administrator. Registration and password policy are ignored.",
+        "operationId": "putConfiguration",
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigurationEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Configuration updated"
+          },
+          "400": {
+            "description": "Invalid configuration",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Administrator or CSRF validation required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
           {
             "sessionCookie": []
           }
@@ -281,6 +363,493 @@
         },
         "security": [
           {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Delete a project. External package development references block even forced deletion.",
+        "operationId": "deleteProject",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "description": "Allow repository dependencies when deleting a project, or devel dependencies when deleting a package.",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "comment",
+            "in": "query",
+            "description": "Optional message for the metadata revision history.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Project deleted"
+          },
+          "400": {
+            "description": "Invalid request or blocking references",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Deletion or CSRF authorization failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Metadata write lock unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/flags": {
+      "get": {
+        "operationId": "getProjectFlags",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildRules"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "put": {
+        "operationId": "putProjectFlags",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BuildRules"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildRules"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Stale metadata",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Missing If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/key": {
+      "get": {
+        "summary": "Show the effective public signing key and available key operations.",
+        "operationId": "getProjectKey",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectKeyResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Key lookup unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "post": {
+        "summary": "Generate or extend the project's own signing key.",
+        "operationId": "changeProjectKey",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectKeyEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Project key updated"
+          },
+          "400": {
+            "description": "Invalid action or duration, or no own key to extend",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Project locked or authorization failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Key update conflict",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Signing service unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Retire only the project's own signing key; inherited keys are unaffected.",
+        "operationId": "deleteProjectKey",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Project key retired or already absent"
+          },
+          "400": {
+            "description": "Instance policy requires a project or ancestor key",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Deletion or CSRF authorization failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Key retirement conflict",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Signing service unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
           {
             "sessionCookie": []
           }
@@ -583,6 +1152,118 @@
         },
         "security": [
           {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Delete a package, requiring force to remove incoming development references.",
+        "operationId": "deletePackage",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "description": "Allow repository dependencies when deleting a project, or devel dependencies when deleting a package.",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "comment",
+            "in": "query",
+            "description": "Optional message for the metadata revision history.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Package deleted"
+          },
+          "400": {
+            "description": "Invalid request or blocking development references",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Deletion or CSRF authorization failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project or package not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Metadata write lock unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
           {
             "sessionCookie": []
           }
@@ -923,6 +1604,149 @@
         ]
       }
     },
+    "/ui-api/v1/projects/{project}/packages/{package}/flags": {
+      "get": {
+        "operationId": "getPackageFlags",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildRules"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "put": {
+        "operationId": "putPackageFlags",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BuildRules"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildRules"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Stale metadata",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Missing If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/projects/{project}/packages/{package}/meta": {
       "get": {
         "summary": "Read the current package metadata XML.",
@@ -1073,6 +1897,274 @@
           }
         },
         "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/binaries": {
+      "get": {
+        "summary": "List the artifacts of a visible package or build flavor for a configured target.",
+        "operationId": "listBuildBinaries",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "description": "Source package or `package:flavor` (not `_repository`).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repository",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/BuildBinary"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Package or build target not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/binaries/{filename}": {
+      "get": {
+        "summary": "Stream a single package artifact without buffering it in the API.",
+        "operationId": "downloadBuildBinary",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repository",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "filename",
+            "in": "path",
+            "description": "A single artifact filename",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Range",
+            "in": "header",
+            "description": "A single byte range",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"]
+            }
+          },
+          {
+            "name": "If-Range",
+            "in": "header",
+            "description": "Conditional ranges are served as full downloads",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Complete binary",
+            "headers": {
+              "Accept-Ranges": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Length": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                }
+              },
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Last-Modified": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {},
+              "application/x-rpm": {},
+              "application/x-debian-package": {}
+            }
+          },
+          "206": {
+            "description": "Partial binary",
+            "headers": {
+              "Accept-Ranges": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Length": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int64",
+                  "minimum": 0
+                }
+              },
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Last-Modified": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {},
+              "application/x-rpm": {},
+              "application/x-debian-package": {}
+            }
+          },
+          "400": {
+            "description": "Invalid artifact path",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Binary downloading is forbidden for this target",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Binary, package or build target not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "416": {
+            "description": "Unsatisfiable range",
+            "headers": {
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
           {
             "sessionCookie": []
           }
@@ -1372,6 +2464,149 @@
         },
         "security": [
           {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/roles": {
+      "get": {
+        "operationId": "getPackageRoles",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleBindings"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "put": {
+        "operationId": "putPackageRoles",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoleBindings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleBindings"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Stale metadata",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Missing If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
           {
             "sessionCookie": []
           }
@@ -1893,6 +3128,133 @@
         ]
       }
     },
+    "/ui-api/v1/projects/{project}/roles": {
+      "get": {
+        "operationId": "getProjectRoles",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleBindings"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "put": {
+        "operationId": "putProjectRoles",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoleBindings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleBindings"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Stale metadata",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Missing If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/session": {
       "get": {
         "summary": "Read the current browser session or the anonymous session state.",
@@ -1919,6 +3281,41 @@
           }
         ]
       }
+    },
+    "/ui-api/v1/workerstatus": {
+      "get": {
+        "summary": "Read a worker and scheduler snapshot with inaccessible assignments masked.",
+        "operationId": "getWorkerStatus",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerOverview"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Worker status unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -1935,6 +3332,45 @@
             "type": "string"
           }
         }
+      },
+      "ArchitectureJobCount": {
+        "type": "object",
+        "required": ["arch", "jobs"],
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "jobs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "BuildBinary": {
+        "type": "object",
+        "required": ["filename", "size", "mtime"],
+        "properties": {
+          "filename": {
+            "type": "string"
+          },
+          "mtime": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Modification time in Unix seconds.",
+            "minimum": 0
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Size in bytes.",
+            "minimum": 0
+          }
+        }
+      },
+      "BuildFlag": {
+        "type": "string",
+        "enum": ["build", "publish", "useforbuild", "debuginfo"]
       },
       "BuildLog": {
         "type": "object",
@@ -1979,6 +3415,39 @@
           }
         }
       },
+      "BuildRule": {
+        "type": "object",
+        "required": ["kind", "state"],
+        "properties": {
+          "arch": {
+            "type": ["string", "null"]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/BuildFlag"
+          },
+          "repository": {
+            "type": ["string", "null"]
+          },
+          "state": {
+            "$ref": "#/components/schemas/RuleState"
+          }
+        },
+        "additionalProperties": false
+      },
+      "BuildRules": {
+        "type": "object",
+        "required": ["flags"],
+        "properties": {
+          "flags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BuildRule"
+            },
+            "description": "Rules in evaluation order within each kind. Omit a rule to restore inheritance."
+          }
+        },
+        "additionalProperties": false
+      },
       "CommittedSources": {
         "type": "object",
         "required": ["revision", "files"],
@@ -1991,6 +3460,105 @@
           },
           "revision": {
             "$ref": "#/components/schemas/Revision"
+          }
+        }
+      },
+      "ConfigurationEdit": {
+        "type": "object",
+        "description": "Change only the settings supplied in this request.",
+        "properties": {
+          "admin_email": {
+            "type": ["string", "null"]
+          },
+          "allow_user_to_create_home_project": {
+            "type": ["boolean", "null"]
+          },
+          "anonymous": {
+            "type": ["boolean", "null"]
+          },
+          "api_url": {
+            "type": ["string", "null"]
+          },
+          "bugzilla_url": {
+            "type": ["string", "null"]
+          },
+          "cleanup_after_days": {
+            "type": ["integer", "null"],
+            "format": "int32",
+            "description": "Set to null to disable age-based cleanup."
+          },
+          "cleanup_empty_projects": {
+            "type": ["boolean", "null"]
+          },
+          "code_of_conduct": {
+            "type": ["string", "null"]
+          },
+          "default_access_disabled": {
+            "type": ["boolean", "null"]
+          },
+          "default_tracker": {
+            "type": ["string", "null"]
+          },
+          "description": {
+            "type": ["string", "null"]
+          },
+          "disable_publish_for_branches": {
+            "type": ["boolean", "null"]
+          },
+          "disallow_group_creation": {
+            "type": ["boolean", "null"]
+          },
+          "download_on_demand": {
+            "type": ["boolean", "null"]
+          },
+          "download_url": {
+            "type": ["string", "null"]
+          },
+          "enforce_project_keys": {
+            "type": ["boolean", "null"]
+          },
+          "gravatar": {
+            "type": ["boolean", "null"]
+          },
+          "hide_private_options": {
+            "type": ["boolean", "null"]
+          },
+          "http_proxy": {
+            "type": ["string", "null"]
+          },
+          "name": {
+            "type": ["string", "null"]
+          },
+          "no_proxy": {
+            "type": ["string", "null"]
+          },
+          "obs_url": {
+            "type": ["string", "null"]
+          },
+          "schedulers": {
+            "type": ["array", "null"],
+            "items": {
+              "type": "string"
+            },
+            "description": "Replace the enabled architecture list when supplied. An empty list disables all schedulers."
+          },
+          "theme": {
+            "type": ["string", "null"]
+          },
+          "title": {
+            "type": ["string", "null"]
+          },
+          "tos_url": {
+            "type": ["string", "null"]
+          },
+          "unlisted_projects_filter": {
+            "type": ["string", "null"]
+          },
+          "unlisted_projects_filter_description": {
+            "type": ["string", "null"]
+          },
+          "ymp_url": {
+            "type": ["string", "null"]
           }
         }
       },
@@ -2035,6 +3603,168 @@
             "type": ["string", "null"]
           }
         }
+      },
+      "EditableRole": {
+        "type": "string",
+        "enum": ["maintainer", "bugowner", "reader", "downloader"]
+      },
+      "GroupBinding": {
+        "type": "object",
+        "required": ["title", "role"],
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/EditableRole"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "InstanceConfiguration": {
+        "type": "object",
+        "required": [
+          "title",
+          "description",
+          "name",
+          "download_on_demand",
+          "enforce_project_keys",
+          "anonymous",
+          "default_access_disabled",
+          "allow_user_to_create_home_project",
+          "disallow_group_creation",
+          "registration",
+          "change_password",
+          "hide_private_options",
+          "gravatar",
+          "cleanup_empty_projects",
+          "disable_publish_for_branches",
+          "schedulers"
+        ],
+        "properties": {
+          "admin_email": {
+            "type": ["string", "null"]
+          },
+          "allow_user_to_create_home_project": {
+            "type": "boolean"
+          },
+          "anonymous": {
+            "type": "boolean"
+          },
+          "api_url": {
+            "type": ["string", "null"]
+          },
+          "bugzilla_url": {
+            "type": ["string", "null"]
+          },
+          "change_password": {
+            "type": "string",
+            "description": "Always `off`; password changes are managed by the identity provider."
+          },
+          "cleanup_after_days": {
+            "type": ["integer", "null"],
+            "format": "int32"
+          },
+          "cleanup_empty_projects": {
+            "type": "boolean"
+          },
+          "code_of_conduct": {
+            "type": ["string", "null"]
+          },
+          "default_access_disabled": {
+            "type": "boolean"
+          },
+          "default_tracker": {
+            "type": ["string", "null"]
+          },
+          "description": {
+            "type": "string"
+          },
+          "disable_publish_for_branches": {
+            "type": "boolean"
+          },
+          "disallow_group_creation": {
+            "type": "boolean"
+          },
+          "download_on_demand": {
+            "type": "boolean"
+          },
+          "download_url": {
+            "type": ["string", "null"]
+          },
+          "enforce_project_keys": {
+            "type": "boolean"
+          },
+          "gravatar": {
+            "type": "boolean"
+          },
+          "hide_private_options": {
+            "type": "boolean"
+          },
+          "http_proxy": {
+            "type": ["string", "null"]
+          },
+          "name": {
+            "type": "string"
+          },
+          "no_proxy": {
+            "type": ["string", "null"]
+          },
+          "obs_url": {
+            "type": ["string", "null"]
+          },
+          "registration": {
+            "type": "string",
+            "description": "Always `deny`; account registration is managed by the identity provider."
+          },
+          "schedulers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Architectures enabled for scheduling."
+          },
+          "theme": {
+            "type": ["string", "null"]
+          },
+          "title": {
+            "type": "string"
+          },
+          "tos_url": {
+            "type": ["string", "null"]
+          },
+          "unlisted_projects_filter": {
+            "type": ["string", "null"]
+          },
+          "unlisted_projects_filter_description": {
+            "type": ["string", "null"]
+          },
+          "ymp_url": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "KeyPermissions": {
+        "type": "object",
+        "required": ["create", "extend", "delete"],
+        "properties": {
+          "create": {
+            "type": "boolean",
+            "description": "Generate or replace the project's own key."
+          },
+          "delete": {
+            "type": "boolean",
+            "description": "Retire the project's own key, if permitted by instance policy."
+          },
+          "extend": {
+            "type": "boolean",
+            "description": "Extend the project's own key, if present."
+          }
+        }
+      },
+      "KeySource": {
+        "type": "string",
+        "enum": ["project", "ancestor", "global"]
       },
       "LogChunk": {
         "type": "object",
@@ -2233,6 +3963,10 @@
         "type": "object",
         "required": ["edit_meta", "source_access"],
         "properties": {
+          "delete": {
+            "type": "boolean",
+            "description": "Passes the permission and lock checks; dependencies can still block deletion."
+          },
           "edit_meta": {
             "type": "boolean"
           },
@@ -2312,6 +4046,57 @@
           }
         }
       },
+      "ProjectKeyEdit": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["create"]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["extend"]
+              },
+              "days": {
+                "type": ["integer", "null"],
+                "format": "int32",
+                "description": "Days to extend the key. Omit or supply zero for the signer's default.",
+                "maximum": 99999,
+                "minimum": 0
+              }
+            }
+          }
+        ]
+      },
+      "ProjectKeyResponse": {
+        "type": "object",
+        "required": ["key", "permissions"],
+        "properties": {
+          "key": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PublicProjectKey",
+                "description": "The effective signing key, including inherited keys. Null if none is available."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "permissions": {
+            "$ref": "#/components/schemas/KeyPermissions"
+          }
+        }
+      },
       "ProjectPage": {
         "type": "object",
         "required": ["items", "next_cursor"],
@@ -2336,6 +4121,10 @@
           },
           "create_subproject": {
             "type": "boolean"
+          },
+          "delete": {
+            "type": "boolean",
+            "description": "Passes the permission and lock checks; dependencies can still block deletion."
           },
           "edit_meta": {
             "type": "boolean"
@@ -2378,6 +4167,42 @@
             "$ref": "#/components/schemas/ResultSummary"
           }
         ]
+      },
+      "PublicProjectKey": {
+        "type": "object",
+        "required": [
+          "fingerprint",
+          "algorithm",
+          "expires_at",
+          "armored",
+          "source",
+          "source_project"
+        ],
+        "properties": {
+          "algorithm": {
+            "type": "string"
+          },
+          "armored": {
+            "type": "string",
+            "description": "ASCII-armored OpenPGP public key."
+          },
+          "expires_at": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "description": "Expiration in Unix seconds, or null if the key does not expire.",
+            "minimum": 0
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/KeySource"
+          },
+          "source_project": {
+            "type": ["string", "null"],
+            "description": "The project that owns the key, or null for a global fallback."
+          }
+        }
       },
       "RebuildRequest": {
         "type": "object",
@@ -2637,6 +4462,86 @@
           }
         }
       },
+      "RoleBindings": {
+        "type": "object",
+        "description": "Direct bindings only. Replacing these lists does not change group membership.",
+        "required": ["users", "groups"],
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GroupBinding"
+            }
+          },
+          "users": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UserBinding"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "RuleState": {
+        "type": "string",
+        "enum": ["enable", "disable"]
+      },
+      "SchedulerQueue": {
+        "type": "object",
+        "properties": {
+          "high": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "minimum": 0
+          },
+          "low": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "minimum": 0
+          },
+          "medium": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "minimum": 0
+          },
+          "next": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "SchedulerStatus": {
+        "type": "object",
+        "required": ["arch", "state"],
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "partition": {
+            "type": ["string", "null"]
+          },
+          "queue": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SchedulerQueue"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "start_time": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "description": "Unix timestamp in seconds, when known.",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
       "Session": {
         "type": "object",
         "required": ["user", "csrf_token", "expires_at", "login_url"],
@@ -2681,6 +4586,10 @@
           "home_project": {
             "type": ["string", "null"],
             "description": "Suggested home project when home creation is enabled."
+          },
+          "is_admin": {
+            "type": "boolean",
+            "description": "Whether the user can administer the instance."
           },
           "login": {
             "type": "string"
@@ -2906,6 +4815,142 @@
             }
           }
         ]
+      },
+      "UserBinding": {
+        "type": "object",
+        "required": ["login", "role"],
+        "properties": {
+          "login": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/EditableRole"
+          }
+        },
+        "additionalProperties": false
+      },
+      "WorkerCounts": {
+        "type": "object",
+        "required": ["online", "building", "available", "down", "dead", "away"],
+        "properties": {
+          "available": {
+            "type": "integer",
+            "description": "A worker with spare slots can count as both building and available.",
+            "minimum": 0
+          },
+          "away": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "building": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "dead": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "down": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "online": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "WorkerJob": {
+        "type": "object",
+        "required": ["worker_id", "host_arch", "arch", "start_time", "target"],
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "host_arch": {
+            "type": "string"
+          },
+          "start_time": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp in seconds.",
+            "minimum": 0
+          },
+          "target": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WorkerJobTarget",
+                "description": "Null when the assignment is not visible to the caller."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        }
+      },
+      "WorkerJobTarget": {
+        "type": "object",
+        "required": ["project", "repository", "package"],
+        "properties": {
+          "package": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          }
+        }
+      },
+      "WorkerOverview": {
+        "type": "object",
+        "required": [
+          "workers",
+          "building_job_count",
+          "building_jobs",
+          "waiting",
+          "blocked",
+          "schedulers"
+        ],
+        "properties": {
+          "blocked": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ArchitectureJobCount"
+            }
+          },
+          "building_job_count": {
+            "type": "integer",
+            "description": "Number of active assignments, including masked assignments and those on offline workers.",
+            "minimum": 0
+          },
+          "building_jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkerJob"
+            }
+          },
+          "schedulers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SchedulerStatus"
+            }
+          },
+          "waiting": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ArchitectureJobCount"
+            }
+          },
+          "workers": {
+            "$ref": "#/components/schemas/WorkerCounts"
+          }
+        }
       }
     },
     "responses": {

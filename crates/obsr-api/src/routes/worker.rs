@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use axum::{Extension, Router, extract::State, response::Response, routing::get};
 use obsr_backend::BackendErrorKind;
+use obsr_model::xml::WorkerStatus;
 
 use crate::{
     app::AppState,
@@ -18,12 +19,19 @@ pub(super) fn router() -> Router<AppState> {
         .route("/status/workerstatus", get(status))
 }
 
-/// Like upstream `worker_status.rb`, mask inaccessible assignments without
-/// dropping busy workers from the inventory.
 async fn status(
     State(state): State<AppState>,
     Extension(subject): Extension<Subject>,
 ) -> Result<Response, ApiError> {
+    xml::response(&visible_snapshot(&state, &subject).await?)
+}
+
+/// Like upstream `worker_status.rb`, mask inaccessible assignments without
+/// dropping busy workers from the inventory.
+pub(crate) async fn visible_snapshot(
+    state: &AppState,
+    subject: &Subject,
+) -> Result<WorkerStatus, ApiError> {
     let mut snapshot = state
         .workers
         .as_deref()
@@ -39,7 +47,7 @@ async fn status(
         .filter_map(|job| job.project.value())
     {
         if !visible.contains_key(project) {
-            let allowed = match state.authz.project(&subject, project).await {
+            let allowed = match state.authz.project(subject, project).await {
                 Ok(_) => true,
                 Err(Denial::UnknownProject(_)) => false,
                 Err(error) => return Err(error.into()),
@@ -56,5 +64,5 @@ async fn status(
     for worker in &mut snapshot.idle {
         worker.uri = None;
     }
-    xml::response(&snapshot)
+    Ok(snapshot)
 }

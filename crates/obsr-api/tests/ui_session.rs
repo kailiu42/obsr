@@ -463,6 +463,7 @@ async fn login_sets_session_and_mirrors_identity_without_persisting_plaintext_to
             "realname": "Alice Builder",
             "email": "alice@example.test",
             "global_roles": ["Staff"],
+            "is_admin": false,
             "home_project": "home:alice",
         })
     );
@@ -773,6 +774,7 @@ async fn two_api_instances_refresh_once_rotate_tokens_and_update_mirrored_groups
     assert_eq!(groups(pool).await, ["review", "site-admins"]);
     let data = current_user(send(&first, session(&cookie)).await).await;
     assert_eq!(data["user"]["global_roles"], json!(["Admin"]));
+    assert_eq!(data["user"]["is_admin"], true);
 
     let rotated = fixture.idp.last_tokens();
     let (refresh, id, sid) = stored_tokens(pool).await;
