@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -5,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context as _, Result, ensure};
 use bstr::BString;
 use obsr_buildrecipe::prjconf::{
-    BuildConfigContext, ConfigLayer, concat_configs, merged_config, read_config,
+    BuildConfigContext, ConfigLayer, SearchPath, concat_configs, merged_config, read_config,
 };
 use proptest::prelude::*;
 
@@ -119,7 +120,52 @@ fn layer_text() -> impl Strategy<Value = String> {
 const PROJECTS: &[&str] = &["Distro:Staging", "Distro", "other"];
 const REPOSITORIES: &[&str] = &["standard", "base"];
 
+fn repository_graph() -> impl Strategy<Value = (usize, Vec<Vec<usize>>)> {
+    (1usize..=6).prop_flat_map(|size| {
+        (
+            0..size,
+            prop::collection::vec(prop::collection::vec(0..size, 0..=6), size),
+        )
+    })
+}
+
+// BSSched/ProjPacks.pm::expandsearchpath, with graph nodes standing in for
+// existing project/repository pairs and the two namespaces of %done split out.
+fn oracle_search_path(root: usize, graph: &[Vec<usize>]) -> Vec<usize> {
+    let mut seen = vec![false; graph.len()];
+    let mut expanded = vec![false; graph.len()];
+    let mut result = Vec::new();
+    let mut path: VecDeque<_> = graph[root].iter().copied().collect();
+    path.push_front(root);
+    while let Some(target) = path.pop_front() {
+        if !seen[target] {
+            result.push(target);
+        }
+        seen[target] = true;
+        if path.is_empty() {
+            if expanded[target] {
+                break;
+            }
+            expanded[target] = true;
+            path.extend(graph[target].iter().copied());
+        }
+    }
+    result
+}
+
 proptest! {
+    #[test]
+    fn search_path_matches_perl_oracle((root, graph) in repository_graph()) {
+        let mut search = SearchPath::new(root);
+        let mut remaining = graph.len();
+        while let Some(tail) = search.next_tail() {
+            prop_assert!(remaining > 0, "too many lookups for {graph:?} from {root}");
+            remaining -= 1;
+            search.expand(graph[tail].iter().copied());
+        }
+        prop_assert_eq!(search.into_path(), oracle_search_path(root, &graph));
+    }
+
     #[test]
     fn concat_is_deterministic_and_skips_empty_dependency_configs(
         layers in prop::collection::vec(

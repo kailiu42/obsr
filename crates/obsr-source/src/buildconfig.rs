@@ -1,8 +1,8 @@
 //! Resolves project configuration layers and renders the OBS build configuration.
 
-use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use std::collections::{HashMap, hash_map::Entry};
 
-use obsr_buildrecipe::prjconf::{BuildConfigContext, ConfigLayer, concat_configs};
+use obsr_buildrecipe::prjconf::{BuildConfigContext, ConfigLayer, SearchPath, concat_configs};
 use obsr_db::config::{ConfigError, ConfigurationRepository, PgConfiguration};
 use obsr_db::sign::{PgSigningKeys, SigningKeyError, SigningKeyRepository};
 use obsr_db::source::meta::RepositoryPathKind;
@@ -99,53 +99,28 @@ async fn expand_path(
     project: &Project,
     repository: &RepoName,
 ) -> Result<Vec<Prp>, BuildConfigError> {
-    let mut pending = VecDeque::from([Prp::new(project.name.clone(), repository.clone())]);
-    let mut path = Vec::new();
-    // The value records whether a visited repository has also been expanded.
-    // An earlier sibling can still become the tail of a later path.
-    let mut visited = HashMap::new();
-    while let Some(prp) = pending.pop_front() {
-        let tail = pending.is_empty();
-        let first_seen = match visited.entry(prp.clone()) {
-            Entry::Vacant(entry) => {
-                entry.insert(tail);
-                true
-            }
-            Entry::Occupied(mut entry) => {
-                if !tail || *entry.get() {
-                    continue;
-                }
-                entry.insert(true);
-                false
-            }
-        };
-
-        if tail {
-            let name = prp.project();
-            let id = project_id(conn, project, name)
-                .await?
-                .ok_or_else(|| BuildConfigError::MissingProject(name.clone()))?;
-            let meta = PgProjects.load_meta(conn, id).await?;
-            if let Some(repo) = meta
-                .children
-                .repositories
-                .into_iter()
-                .find(|repo| &repo.name == prp.repository())
-            {
-                pending.extend(
-                    repo.paths
-                        .into_iter()
-                        .filter(|path| path.kind == RepositoryPathKind::Path)
-                        .map(|path| path.target),
-                );
-            }
-        }
-
-        if first_seen {
-            path.push(prp);
+    let mut search = SearchPath::new(Prp::new(project.name.clone(), repository.clone()));
+    while let Some(prp) = search.next_tail() {
+        let name = prp.project();
+        let id = project_id(conn, project, name)
+            .await?
+            .ok_or_else(|| BuildConfigError::MissingProject(name.clone()))?;
+        let meta = PgProjects.load_meta(conn, id).await?;
+        if let Some(repo) = meta
+            .children
+            .repositories
+            .into_iter()
+            .find(|repo| &repo.name == prp.repository())
+        {
+            search.expand(
+                repo.paths
+                    .into_iter()
+                    .filter(|path| path.kind == RepositoryPathKind::Path)
+                    .map(|path| path.target),
+            );
         }
     }
-    Ok(path)
+    Ok(search.into_path())
 }
 
 async fn project_id(

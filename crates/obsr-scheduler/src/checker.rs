@@ -12,6 +12,7 @@ use crate::{
     sources::{Prepared, SetupError, Sources},
 };
 use anyhow::{Context, Result, anyhow, bail};
+use obsr_buildrecipe::prjconf::{BuildConfigContext, ConfigLayer, SearchPath, concat_configs};
 use obsr_db::{
     advisory,
     build::{
@@ -23,22 +24,26 @@ use obsr_db::{
         },
         scheduling::{SchedulingTarget, TargetJob, list_target_jobs},
     },
+    config::{ConfigurationRepository, PgConfiguration},
     events::{self, NewEvent},
     publish::{PgPublishedRepos, PublishedRepoRepository},
     sign::{PgSigningKeys, SigningKeyRepository},
-    source::meta::RepositoryPathKind,
+    source::{
+        meta::RepositoryPathKind,
+        projects::{PgProjects, ProjectRepository},
+    },
 };
 use obsr_model::{
     events::{EventPayload, RepoFinishedV2},
     types::{
-        BlockMode, LinkedBuildMode, MultibuildName, PackageCode, PackageName, ProjectName, Prpa,
-        RebuildMode, RepoStateCode,
+        BlockMode, LinkedBuildMode, MultibuildName, PackageCode, PackageName, ProjectName, Prp,
+        Prpa, RebuildMode, RepoStateCode,
     },
     xml::{BuildInfo, buildinfo::BuildDependency},
 };
 use obsr_storage_client::StorageClient;
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -71,30 +76,97 @@ pub(crate) enum PathError {
     #[error("cross builds are not supported yet")]
     CrossBuild,
     #[error("repository {0} does not exist")]
-    Missing(obsr_model::types::Prp),
+    Missing(Prp),
 }
 
 pub(crate) fn search_path(id: i64, targets: &Targets) -> Result<Vec<SchedulingTarget>, PathError> {
-    let mut stack = vec![id];
-    let mut seen = BTreeSet::new();
-    let mut path = Vec::new();
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        let target = &targets[&id];
-        for dep in target.paths.iter().rev() {
-            if dep.kind == RepositoryPathKind::HostSystem {
-                return Err(PathError::CrossBuild);
-            }
-            if !targets.contains_key(&dep.repository_id) {
-                return Err(PathError::Missing(dep.target.clone()));
-            }
-            stack.push(dep.repository_id);
-        }
-        path.push(target.clone());
+    let ids = search_path_ids(id, targets, |target| {
+        target
+            .paths
+            .iter()
+            .map(|p| (p.kind, p.repository_id, &p.target))
+    })?;
+    Ok(ids.into_iter().map(|id| targets[&id].clone()).collect())
+}
+
+fn search_path_ids<'a, T, I>(
+    id: i64,
+    targets: &'a BTreeMap<i64, T>,
+    paths: impl Fn(&'a T) -> I,
+) -> Result<Vec<i64>, PathError>
+where
+    I: Iterator<Item = (RepositoryPathKind, i64, &'a Prp)>,
+{
+    if paths(&targets[&id]).any(|(kind, ..)| kind == RepositoryPathKind::HostSystem) {
+        return Err(PathError::CrossBuild);
     }
-    Ok(path)
+    let mut search = SearchPath::new(id);
+    while let Some(tail) = search.next_tail() {
+        // All direct path entries of an expanded tail enter the search path.
+        // Validate just those edges, while we still have their project names.
+        let deps = paths(&targets[&tail]).filter(|(kind, ..)| *kind == RepositoryPathKind::Path);
+        let mut missing = None;
+        search.expand(deps.map(|(_, repo, prp)| {
+            if !targets.contains_key(&repo) {
+                missing.get_or_insert(prp);
+            }
+            repo
+        }));
+        if let Some(prp) = missing {
+            return Err(PathError::Missing(prp.clone()));
+        }
+    }
+    Ok(search.into_path())
+}
+
+async fn vendor_project(
+    conn: &mut PgConnection,
+    target: &SchedulingTarget,
+    owner: Option<i64>,
+) -> Result<Option<ProjectName>> {
+    let Some(owner) = owner.filter(|&id| id != target.project_id) else {
+        return Ok(None);
+    };
+    for parent in target.project.parents() {
+        let parent = parent.parse()?;
+        if PgProjects
+            .get_by_name(conn, &parent)
+            .await?
+            .is_some_and(|row| row.id == owner)
+        {
+            return Ok(Some(parent));
+        }
+    }
+    Ok(None)
+}
+
+async fn job_config(
+    conn: &mut PgConnection,
+    target: &SchedulingTarget,
+    path: &[SchedulingTarget],
+    prepared: &Prepared,
+) -> Result<(bool, String)> {
+    let key = PgSigningKeys.resolve(conn, &target.project).await?;
+    let vendor = vendor_project(conn, target, key.as_ref().and_then(|k| k.project_id)).await?;
+    let instance = PgConfiguration.get(conn).await?;
+    let context = BuildConfigContext {
+        project: target.project.as_str(),
+        repository: target.repository.as_str(),
+        instance_name: &instance.name,
+        vendor_project: vendor.as_ref().unwrap_or(&target.project).as_str(),
+        download_url: None,
+    };
+    let layers: Vec<_> = path
+        .iter()
+        .map(|repo| ConfigLayer {
+            project: repo.project.as_str(),
+            repository: repo.repository.as_str(),
+            config: prepared.configs[&repo.project_id]
+                .as_deref()
+                .unwrap_or_default(),
+        })
+        .collect();
+    Ok((key.is_some(), concat_configs(&context, &layers)))
 }
 
 fn build_info<'a>(expanded: &'a Expanded, name: &MultibuildName) -> Option<&'a BuildInfo> {
@@ -511,22 +583,20 @@ impl Checker {
         }) {
             return Err(CheckConflict::new(ConflictCause::Jobs).into());
         }
-        let sign = if result
+        let (sign, config) = if result
             .decisions
             .values()
             .any(|d| matches!(d, Decision::Build(_)))
         {
-            PgSigningKeys
-                .resolve(&mut tx, &target.project)
-                .await?
-                .is_some()
+            job_config(&mut tx, target, &path, &prepared).await?
         } else {
-            false
+            (false, String::new())
         };
         let writer = Writer {
             epoch,
             target: &target.target,
             prepared: &prepared,
+            config: &config,
             sign,
             now: now.unix_timestamp(),
         };
@@ -714,6 +784,31 @@ impl Checker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_path_only_expands_tails_and_checks_the_destination_host() -> Result<()> {
+        use RepositoryPathKind::{HostSystem, Path};
+        let prp: Prp = "Base/standard".parse()?;
+        let mut targets = BTreeMap::from([
+            (1, vec![(Path, 2, &prp), (Path, 3, &prp)]),
+            (2, vec![(Path, 99, &prp)]),
+            (3, vec![(HostSystem, 98, &prp), (Path, 4, &prp)]),
+            (4, vec![]),
+        ]);
+        assert_eq!(
+            search_path_ids(1, &targets, |p| p.iter().copied())?,
+            [1, 2, 3, 4]
+        );
+        assert!(matches!(
+            search_path_ids(3, &targets, |p| p.iter().copied()),
+            Err(PathError::CrossBuild)
+        ));
+        targets.remove(&4);
+        assert!(
+            matches!(search_path_ids(1, &targets, |p| p.iter().copied()), Err(PathError::Missing(name)) if name == prp)
+        );
+        Ok(())
+    }
 
     #[test]
     fn only_local_inputs_are_invalidated_by_wipes_and_replacements() {
