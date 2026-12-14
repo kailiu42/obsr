@@ -30,8 +30,8 @@ pub use error::StoreError;
 pub use gc::{MIN_GC_GRACE, SweepStats};
 pub use path::VolumePath;
 pub use published::{
-    BuildReader, PrpDir, PrpLock, PublishArea, PublishedEntry, PublishedListEntry, SealedSnapshot,
-    SnapshotEntry, SnapshotName, StagedSnapshot,
+    BuildReader, PrpDir, PrpLock, PublishArea, PublishedEntry, PublishedFormat, PublishedKind,
+    PublishedListEntry, PublishedPath, SealedSnapshot, SnapshotEntry, SnapshotName, StagedSnapshot,
 };
 pub use read::{ObjectReader, ObjectStream};
 pub use volume::{Volume, VolumeIdentity, VolumeOptions};

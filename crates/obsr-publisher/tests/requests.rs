@@ -5,13 +5,14 @@ pub mod common;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use common::{Fixture, X86};
+use common::{ARM, Fixture, X86};
 use obsr_db::events::{self, EventConsumer, NewEvent};
 use obsr_db::publish::{PgPublishedRepos, PublishState, PublishedRepoRepository};
 use obsr_db::tasks::{PgTaskQueue, TaskHandler};
 use obsr_model::events::{EventPayload, RepoFinishedV1, RepoFinishedV2};
+use obsr_model::types::Sha256;
 use obsr_publisher::Publisher;
-use obsr_publisher::testing::consume;
+use obsr_publisher::testing::{consume, covered, sweep};
 
 async fn emit<E: EventPayload>(f: &Fixture, event: E) -> Result<()> {
     let mut tx = f.db().pool().begin().await?;
@@ -241,6 +242,80 @@ async fn recreated_repository_ignores_old_identity_and_unknown_versions_do_not_s
         task.item.payload,
         serde_json::json!({"repository_id":id, "fence":generation})
     );
+    f.close().await;
+    Ok(())
+}
+
+async fn checkpoint_policy(f: &Fixture, format: [&str; 3], dirty: bool) -> Result<Sha256> {
+    let (check, digest) = common::publication_checkpoint(f, format).await?;
+    sqlx::query(
+        "UPDATE prpa_state SET lastcheck = lastcheck || $2, dirty = $3 AND arch = $4
+         WHERE repository_id = $1",
+    )
+    .bind(f.id)
+    .bind(&check)
+    .bind(dirty)
+    .bind(X86)
+    .execute(f.db().pool())
+    .await?;
+    Ok(digest)
+}
+
+#[tokio::test]
+async fn sweep_retries_policy_only_demand_and_ack_rejects_an_uncovered_policy() -> Result<()> {
+    let f = Fixture::start().await?;
+    f.import(X86, 1).await?;
+    f.import(ARM, 1).await?;
+    f.publisher.publish(f.id, None).await?;
+    let legacy = f.status().await?;
+    let old_tree = f.current()?;
+    assert!(legacy.policy_digest.is_none());
+
+    let rpm = ["spec", "rpm", "rpm-md"];
+    checkpoint_policy(&f, rpm, true).await?;
+    let fence = Some(legacy.generation);
+    assert!(
+        !matches!(covered(&f.publisher, f.id, fence).await, Ok(true)),
+        "a dirty policy checkpoint was acknowledged despite unchanged binary generations"
+    );
+    let expected = checkpoint_policy(&f, rpm, false).await?;
+    assert!(!covered(&f.publisher, f.id, fence).await?);
+
+    let queue = PgTaskQueue::new(f.db());
+    let lease = Duration::from_secs(120);
+    sweep(&f.publisher).await?;
+    let claim = queue
+        .claim(&f.queue(), 1, lease, "policy")
+        .await?
+        .pop()
+        .context("sweep enqueues policy-only demand")?;
+    f.publisher.handle(&claim).await?;
+    queue.complete(&claim).await?;
+    let current = f.status().await?;
+    let current_tree = f.current()?;
+    assert_eq!(current.inputs, legacy.inputs);
+    assert_eq!(current.policy_digest.as_ref(), Some(&expected));
+    assert_ne!(current_tree, old_tree);
+    assert!(covered(&f.publisher, f.id, fence).await?);
+    sweep(&f.publisher).await?;
+    assert!(
+        queue
+            .claim(&f.queue(), 1, lease, "policy")
+            .await?
+            .is_empty()
+    );
+
+    checkpoint_policy(&f, ["dsc", "deb", "debian"], false).await?;
+    let fence = Some(current.generation);
+    assert!(!covered(&f.publisher, f.id, fence).await?);
+    assert!(
+        f.publisher.publish(f.id, fence).await.is_err(),
+        "a Debian policy must not fall back to rpm-md"
+    );
+    let failed = f.status().await?;
+    assert_eq!(failed.policy_digest, current.policy_digest);
+    assert_eq!(failed.current_snapshot, current.current_snapshot);
+    assert_eq!(f.current()?, current_tree);
     f.close().await;
     Ok(())
 }

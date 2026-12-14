@@ -50,12 +50,15 @@ async fn published_validators_ranges_and_pinned_reads_survive_a_flip() -> anyhow
     let repo = snapshot(&fixture, fixture.target.repository_id)?;
     let first = repo.join(FIRST).join("tree");
     fs::write(first.join("package.rpm"), RPM_1)?;
+    fs::write(first.join("replace.rpm"), b"old rpm")?;
     let package = format!("{PUBLIC}/package.rpm");
     let initial = anonymous(&fixture, &package).await;
     assert_eq!(initial.status(), StatusCode::OK);
-    assert!(!initial.headers().contains_key(header::CACHE_CONTROL));
+    assert_eq!(initial.headers()[header::CACHE_CONTROL], "no-cache");
     let package_tag = initial.headers()[header::ETAG].to_str()?.to_owned();
     assert_eq!(bytes(initial).await, RPM_1);
+    let old_rpm = anonymous(&fixture, &format!("{PUBLIC}/replace.rpm")).await;
+    let old_rpm_tag = old_rpm.headers()[header::ETAG].to_str()?.to_owned();
 
     let public = format!("{PUBLIC}/{REPOMD}");
     let internal = format!("{INTERNAL}/{REPOMD}");
@@ -71,6 +74,7 @@ async fn published_validators_ranges_and_pinned_reads_survive_a_flip() -> anyhow
     for path in [&public, &internal] {
         let head = request(&fixture, Method::HEAD, path, &[]).await;
         assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()[header::CACHE_CONTROL], "no-cache");
         assert_eq!(head.headers()[header::CONTENT_LENGTH], "8");
         assert_eq!(
             head.headers()[header::CONTENT_TYPE],
@@ -112,14 +116,34 @@ async fn published_validators_ranges_and_pinned_reads_survive_a_flip() -> anyhow
     let second = repo.join(SECOND).join("tree");
     fs::create_dir_all(second.join("repodata"))?;
     fs::write(second.join(REPOMD), b"new data")?;
+    fs::write(second.join("replace.rpm"), b"new rpm")?;
     fs::hard_link(first.join("package.rpm"), second.join("package.rpm"))?;
     symlink(SECOND, repo.join("next"))?;
     fs::rename(repo.join("next"), repo.join("current"))?;
+    // Old snapshots are still retained for GC, but no route may consult them.
+    assert!(first.join("repodata/repomd.xml.asc").is_file());
+    for root in [PUBLIC, INTERNAL] {
+        let removed = format!("{root}/{REPOMD}.asc");
+        let response = request(&fixture, Method::GET, &removed, &[]).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{removed}");
+        let replacement = request(
+            &fixture,
+            Method::GET,
+            &format!("{root}/replace.rpm"),
+            &[("if-none-match", &old_rpm_tag)],
+        )
+        .await;
+        assert_eq!(replacement.status(), StatusCode::OK);
+        assert_ne!(replacement.headers()[header::ETAG], old_rpm_tag);
+        assert_eq!(replacement.headers()[header::CACHE_CONTROL], "no-cache");
+        assert_eq!(bytes(replacement).await, "new rpm");
+    }
     fs::remove_dir_all(repo.join(FIRST))?;
     let new = anonymous(&fixture, &public).await;
     assert_ne!(new.headers()[header::ETAG], etag);
     assert_eq!(bytes(new).await, "new data");
     assert_eq!(bytes(pinned).await, "metadata");
+    assert_eq!(bytes(old_rpm).await, "old rpm");
     let linked = anonymous(&fixture, &package).await;
     assert_eq!(linked.headers()[header::ETAG], package_tag);
     assert_eq!(bytes(linked).await, RPM_1);
@@ -134,6 +158,7 @@ async fn published_indexes_are_json_for_services_and_safe_html_for_visitors() ->
     let repo = snapshot(&fixture, fixture.target.repository_id)?;
     let root = fixture.download(INTERNAL).await;
     assert_eq!(root.status(), StatusCode::OK);
+    assert_eq!(root.headers()[header::CACHE_CONTROL], "no-cache");
     assert_eq!(root.headers()[header::CONTENT_TYPE], "application/json");
     let entries: Vec<PublishedListEntry> = serde_json::from_slice(&bytes(root).await)?;
     let [dir] = entries.as_slice() else {
@@ -154,10 +179,34 @@ async fn published_indexes_are_json_for_services_and_safe_html_for_visitors() ->
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
     }
     let tree = repo.join(FIRST).join("tree");
+    for tail in [
+        "InRelease",
+        "Packages.gz",
+        "amd64/package_1_amd64.deb",
+        "x86_64/project.db",
+        "x86_64/package-1-1-any.pkg.tar.zst.sig",
+        "aarch64/APKINDEX.tar.gz",
+        "aarch64/project.rsa.pub",
+        "aarch64/package-1-r0.apk",
+    ] {
+        let path = tree.join(tail);
+        fs::create_dir_all(path.parent().context("tree entry parent")?)?;
+        fs::write(path, b"published")?;
+        for root in [PUBLIC, INTERNAL] {
+            let response = fixture.download(&format!("{root}/{tail}")).await;
+            assert_eq!(response.status(), StatusCode::OK, "{tail}");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-cache",
+                "{tail}"
+            );
+        }
+    }
     fs::write(tree.join("<b>&\"#?.rpm"), "payload")?;
     for path in [PUBLIC.to_owned(), format!("{PUBLIC}/")] {
         let response = anonymous(&fixture, &path).await;
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
         assert_eq!(
             response.headers()[header::CONTENT_TYPE],
             "text/html; charset=utf-8"

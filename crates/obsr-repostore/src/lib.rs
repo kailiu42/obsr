@@ -24,6 +24,8 @@ mod upload;
 mod wipe;
 mod writer;
 
+pub use signing::steps::{StepError, WrittenOutputs, complete_with_outputs, write_arch_outputs};
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

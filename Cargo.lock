@@ -4290,6 +4290,7 @@ dependencies = [
  "pgp 0.22.1",
  "proptest",
  "quint-connect",
+ "regex",
  "roxmltree",
  "serde",
  "serde_json",

@@ -8,6 +8,7 @@ use obsr_db::build::meta::{
     BuildMeta, BuildMetaContents, BuildMetaRepository as _, INLINE_META_LIMIT, PgBuildMeta,
     meta_md5,
 };
+use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMetaRepository as _};
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{ObjectReader, StoreError, Volume, VolumePath};
 use obsr_model::types::{BuildOutcome, Md5, MultibuildName, SrcMd5};
@@ -18,9 +19,10 @@ use time::OffsetDateTime;
 use crate::headers::lower_hex;
 use crate::state::RepostoreState;
 
-use super::extract::{self, GENERATED, InvalidResult, LOG, META};
+use super::extract::{self, GENERATED, InvalidResult, LOG, META, stage_file};
 
 const JOB_MARKER: &str = ".job";
+const SUCCESS_JOB_MARKER: &str = ".success-job";
 const PREPARED: &str = "prepared.json";
 const VIEW: &str = "view";
 const MARKER_LIMIT: u64 = 4096;
@@ -112,7 +114,7 @@ impl Journal {
                 let name = names.get(GENERATED).ok_or(InvalidResult(
                     "generated build requirements outcome is missing its result file",
                 ))?;
-                stage_file(volume, self.job, name, &self.path.join(GENERATED)?).await?;
+                stage_file(volume, self.job, &name.name, &self.path.join(GENERATED)?).await?;
                 let publish = Publish {
                     package: package.clone(),
                     action: Action::GeneratedReqs,
@@ -141,19 +143,28 @@ impl Journal {
             0
         };
         let meta = self
-            .metadata(volume, import, job_meta, names.get(META).copied(), failures)
+            .metadata(
+                volume,
+                import,
+                job_meta,
+                names.get(META).map(|file| file.name.as_str()),
+                failures,
+            )
             .await?;
         let view = self.path.join(VIEW)?;
         let existing = RepoLayout::package(id, arch, package)?;
+        let marker = job_marker(self.job);
+        let success_marker = view.join(SUCCESS_JOB_MARKER)?;
         let binaries = if matches!(archive, Archive::Success) {
             volume.ensure_tree(&view).await?;
-            for (&name, result) in names.iter().filter(|(name, _)| extract::catalogued(name)) {
-                stage_file(volume, self.job, result, &view.join(name)?).await?;
-            }
-            extract::binaries(volume, &state.root, &view, self.job, &names).await?
+            let files = extract::binaries(state, tx, &view, import, &names).await?;
+            write(volume, &success_marker, marker.as_bytes()).await?;
+            files
         } else {
             match volume.snapshot_tree(&existing, &view).await {
-                Ok(()) => {}
+                Ok(()) => {
+                    inherit_success_marker(volume, tx, target, package, &success_marker).await?;
+                }
                 Err(StoreError::NotFound) => volume.ensure_tree(&view).await?,
                 Err(error) => return Err(error.into()),
             }
@@ -169,16 +180,11 @@ impl Journal {
             )
             .await?;
         } else if let Some(name) = names.get(LOG) {
-            stage_file(volume, self.job, name, &logfile).await?;
+            stage_file(volume, self.job, &name.name, &logfile).await?;
         } else {
             write(volume, &logfile, b"").await?;
         }
-        write(
-            volume,
-            &view.join(JOB_MARKER)?,
-            job_marker(self.job).as_bytes(),
-        )
-        .await?;
+        write(volume, &view.join(JOB_MARKER)?, marker.as_bytes()).await?;
 
         let publish = Publish {
             package: package.clone(),
@@ -429,17 +435,30 @@ impl Journal {
     }
 }
 
-async fn stage_file(
+async fn inherit_success_marker(
     volume: &Volume,
-    job: JobAttempt,
-    source: &str,
-    dest: &VolumePath,
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    package: &MultibuildName,
+    marker: &VolumePath,
 ) -> Result<()> {
-    let source = extract::sealed_file(job, source)?;
-    volume
-        .link_replace(&source, dest)
-        .await
-        .map_err(extract::checked_file)?;
+    match volume.open_object(marker).await {
+        Ok(_) => return Ok(()),
+        Err(StoreError::NotFound) => {}
+        Err(error) => return Err(error.into()),
+    }
+    // A legacy view's `.job` may already identify a failed import rather than
+    // the build that produced the retained files.
+    let success = PgSuccessMeta
+        .get_many(tx, target, std::slice::from_ref(package))
+        .await?;
+    if let Some(success) = success.get(package) {
+        let previous = job_marker(JobAttempt {
+            id: success.metadata.job_id,
+            attempt: success.metadata.job_attempt,
+        });
+        write(volume, marker, previous.as_bytes()).await?;
+    }
     Ok(())
 }
 

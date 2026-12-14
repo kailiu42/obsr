@@ -282,8 +282,8 @@ shared filesystem such as NFS requires re-evaluating those guarantees.
 | S1 `Prepare` | Read and validate the original RPM header. | None. |
 | S2 `SignParams` | Ask `SignService` for signing parameters, then construct the hashed subpackets and compute the digest locally. | None. |
 | S3 `SignDigest` | Ask `SignService` to sign the digest and verify the signature before writeback. A backend error produces no writeback and no success. | None. |
-| S4 `WriteBack` | For each RPM, write a temporary file, fsync it, rename it over the original in the sealed job tree, and fsync the directory. Skip RPMs already bearing a valid project signature. Never modify a linked inode in place. | Valid signed RPMs on the volume. |
-| S5 `Complete` | After all files are durable, call `PgSignTaskQueue::complete`. Fence on the task attempt and lease and on the job still being `signing` on the expected job attempt. | Task success and job `signing → finished` in one transaction, with import notification. |
+| S4 `WriteBack` | Verify temporary outputs, fsync, rename and sync the directory. Replace RPMs by rename, skipping already valid ones. Store companions and replacements privately under `jobs/<job>/<job_attempt>/signed/<sign_attempt>/`. | Signed RPMs or an attempt-specific output set on the volume. |
+| S5 `Complete` | After all files are durable, call `PgSignTaskQueue::complete`. Fence on the task attempt and lease and on the job still being `signing` on the expected job attempt. | Winning output manifest, task success and job `signing → finished` in one transaction, with import notification. |
 | `CompleteFail` | For a permanent error such as an invalid RPM header, unsupported signing format, missing file or missing key, call `PgSignTaskQueue::complete` with a failure under the same fence. | Task failure and job `signing → finished` with a failure reason in one transaction, with import notification. |
 | `Defer` | On signer unavailability or orderly shutdown, release a live claim under the attempt and lease fence. | Return to pending without changing the job; increment `deferrals`, not the retry budget. |
 | `Recover` | Remove only this instance's temporary files. | None. |
@@ -302,8 +302,11 @@ claims immediately. A crash, unexpected signing error, or failure to
 persist a deferral leaves the claim for `Reap` to charge against the budget.
 A permanent error or exhaustion finishes the job as failed. The importer
 may archive the failure but must not link its binaries into `build/`, even
-if some files were already signed. Successful imports link only signed RPMs
-and request publication of the resulting inputs.
+if some files were already signed. `Import` reads only the winning manifest,
+not the directory listing. A private write by a stale actor cannot add or
+replace an imported file. A companion belongs to the same producer as its
+package but is not a build dependency. Failed and unchanged jobs retain
+the preceding successful producer and files.
 
 ### Publisher (OBSR-22)
 
@@ -317,11 +320,11 @@ Only `published/<repository_id>/<g>-<nonce>/tree/` is served; the sibling
 | P0 `Acquire` | Try the `publish` session lock keyed by `repository_id`. | Session-owned PostgreSQL lock; released on session loss. |
 | P1 `Recover` | Reconcile `current` to a fresh read of the PostgreSQL pointer under the volume lock. | Link only. |
 | P2 `Begin` | Check withdrawal and demand under the transaction lock below, then call `PgPublishedRepos::begin` for a fresh generation `g`. | `publishing(g)` in PostgreSQL. |
-| P3 `Stage` | Create `published/<repository_id>/.<g>-<nonce>.tmp/`. Hard-link RPMs for finished architectures from `build/` and carry other configured architectures forward from the last sealed snapshot. Omit RPMs covered by package or architecture withdrawals. | Unsealed directory. |
-| P4 `Meta` | Generate metadata with `createrepo_c`. | Unsealed directory. |
+| P3 `Stage` | Create `published/<repository_id>/.<g>-<nonce>.tmp/`. Filter new and carried groups by source permissions and withdrawals before merging identical targets. Reject conflicting contents and never carry files across formats. | Unsealed directory. |
+| P4 `Meta` | Select the policy's generator. Use `createrepo_c` for rpm-md; reject unavailable generators. | Unsealed directory. |
 | P5 `SignMeta` | Sign `repomd.xml` with `SignService`. An error must not allow sealing. | Unsealed directory. |
 | P6 `Seal` | Fsync the tree, rename it to `<g>-<nonce>` and fsync the parent directory. Do not write to the snapshot again. | Sealed snapshot. |
-| P7 `Switch` | Call `switch_snapshot(expected_generation = g)`. On `StaleGeneration`, abandon this round and leave its directory to GC. A failed run can call `mark_failed` with the same fence. | On success, the new pointer, its inputs, and the settlement of captured withdrawals commit in PostgreSQL. |
+| P7 `Switch` | Recheck demand, policy, permissions and key under the request lock. Fence the switch on `expected_generation = g`; leave stale trees to GC. | On success, the new pointer, policy digest, inputs and settlement of captured withdrawals commit together in PostgreSQL. |
 | P8 `Flip` | Under the volume lock, re-read the pointer, rename a temporary symlink over `current` (or remove `current` for a null pointer), then fsync the directory. | Link only. |
 | P9 `Ack` | Complete the task only when no finished architecture or selective withdrawal has unmet demand, or the whole request was withdrawn. | Request acknowledgement. |
 | P10 `GC` | Apply the deletion rule above under the volume lock. | Eligible directories moved out of the snapshot namespace. |
@@ -353,8 +356,10 @@ enqueues the `publish` task on `publish:<shard_id>` in one transaction,
 preserving the producer's fence. `Redeliver` corresponds to task retries
 and periodic scans for uncovered, non-withdrawn work. `Ack` uses a fresh
 check: demand remains if any finished architecture's `:full` generation
-exceeds its committed input, or if a selective withdrawal is still pending
-for a served snapshot. A duplicate with no demand needs no `Begin`.
+exceeds its committed input, the effective policy differs, or a selective
+withdrawal is still pending for a served snapshot. A duplicate with no
+demand needs no `Begin`. A checkpoint lacking both policy fields denotes
+legacy RPM; a partial or invalid policy cannot establish coverage.
 
 `Withdraw` records a selective withdrawal under the same request lock;
 `Stage` captures the withdrawal with the inputs it filters. A withdrawal
@@ -380,12 +385,12 @@ session rather than waiting forever for a file that cannot reappear.
 | Property | Contract |
 | --- | --- |
 | P-S1 | Both references, when present, target existing sealed snapshots with signed metadata and immutable contents. |
-| P-S2 | Imported RPMs have valid project signatures and do not become unsigned; every published RPM comes from the imported inputs captured at `Stage`. |
+| P-S2 | Import requires the complete winning signed set. Published packages and companions come from the captured inputs and are withdrawn together. |
 | P-S3 | Each job attempt finishes signing at most once, task success requires complete writeback, and stale attempts can write back only valid signatures and cannot defer a task. |
 | P-S4 | Each generation is fenced to the publisher that began it, and each directory is written only by its creator. |
 | P-S5 | GC removes only unreferenced, old-enough directories whose generation cannot win a CAS. |
 | P-S6 | The generation visible through `current` does not go backwards between unpublishes. |
-| P-S7 | Pointer divergence retains a pending flip or recovery; inputs newer than the committed snapshot and unapplied withdrawals retain a pending request or in-flight publication. |
+| P-S7 | Pointer divergence retains a pending flip or recovery; newer inputs, policy changes and unapplied withdrawals retain a pending request or in-flight publication. |
 | P-S8 | Writes follow the `sign_tasks`, `published_repos`, and shared `build_jobs` transition tables. |
 | P-S9 | A signing task that fails from budget exhaustion has had exactly `SIGN_ATTEMPTS` claims ended by `Reap`. |
 | P-L1 | With fair progress, `current` eventually remains equal to the PostgreSQL pointer. |
@@ -419,6 +424,10 @@ counterexample tests exercise these implementation requirements:
 | `complete_before_writeback` | Complete only after all RPMs have durable valid signatures (P-S2). |
 | `fail_open` | A signing error must not produce a writeback or a successful import of unsigned RPMs (P-S2). |
 | `ack_without_check` | Do not acknowledge new inputs or withdrawals on the strength of an older snapshot (P-S7). |
+| `import_uncommitted_outputs` | Never import private writebacks outside the winning set. |
+| `switch_old_policy` | Reject a sealed snapshot whose policy has changed. |
+| `ack_ignores_policy` | A policy-only change still needs publication. |
+| `withdraw_keeps_companion` | Removing a package must not leave an orphan signature. |
 | `defer_charges_budget` | A deferred claim must not count toward budget exhaustion (P-S9). |
 | `defer_unfenced` | A stale or expired claim must not change task state or budget on `Defer` (P-S3, P-S8). |
 
@@ -427,7 +436,7 @@ counterexample tests exercise these implementation requirements:
 | Setting | TLC safety | TLC liveness (components) | Simulation |
 | --- | --- | --- | --- |
 | Repository pairs | 1 | 1 | 1 |
-| Jobs and RPMs | 2 jobs, 1 RPM each | 2 jobs, 1 RPM each | 2 jobs, with a second RPM in job 1 |
+| Jobs and packages | 1 RPM job, 1 companion job | 1 RPM job, 1 companion job | Same, with a second RPM in job 1 |
 | Executors, signers, publishers | 2 of each | 2 of each | 2 of each |
 | `SIGN_ATTEMPTS`, `LEASE_TICKS`, `GRACE_TICKS` | 2, 2, 1 | 2, 2, 1 | 2, 2, 1 |
 | Total disturbances | 3 | 3 | 5 |
@@ -537,8 +546,9 @@ Publication uses `publish_progress` for P-L1, P-L2, and P-L4. The induction
 checks rank descent and enabled progress witnesses for each representative.
 The abstract state records pointer disagreement, unmet demand, and fuel.
 Unless the whole repository was withdrawn, demand includes both an
-imported input not yet visible and a selective withdrawal not yet applied.
-The concrete rank orders remaining disturbances, imports and withdrawals
+imported input not yet visible and a selective withdrawal not yet applied,
+as well as an uncovered change of policy.
+The concrete rank orders remaining disturbances, policy changes, imports and withdrawals
 as one digit, followed by remaining PG writes, disagreement, pending
 demand and the sum of actor phase ranks. The first digit reserves extra
 withdrawals for the epoch a whole `Unpublish` can open. Fuel starts at the
@@ -685,5 +695,6 @@ cargo xtask check-arch
   file fsync → rename → directory fsync before the corresponding
   PostgreSQL commit.
 * How the scheduler produces `repo.finished`; an import is assumed
-  eventually to produce a durable publication request. Non-RPM
-  formats such as deb, arch, and apk are not modeled.
+  eventually to produce a durable publication request. The model covers
+  companion ownership and policy coverage, not individual package codecs
+  or repository metadata formats.

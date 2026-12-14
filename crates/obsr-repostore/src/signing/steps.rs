@@ -34,6 +34,7 @@ use crate::upload::{self, ManifestError};
 use crate::{Repostore, RepostoreHandle};
 
 use super::breaker::Observation;
+pub use super::outputs::{WrittenOutputs, complete_with_outputs, write_arch_outputs};
 use super::rpm::{self, RpmFile};
 use super::select::{self, Artifact};
 
@@ -102,6 +103,12 @@ impl From<Status> for StepError {
             | Code::DataLoss => return Self::retry(error),
         };
         Self::Unavailable { code, error }
+    }
+}
+
+impl From<StoreError> for StepError {
+    fn from(error: StoreError) -> Self {
+        Self::retry(error)
     }
 }
 
@@ -268,6 +275,54 @@ pub(super) async fn load_observed(
     let state = &store.state;
     // Retain the fence from before observing the job in signing until settlement.
     let lock = state.attempt_lock(job.job_id, job.job_attempt);
+    let Some(SealedInputs {
+        project,
+        build_time,
+        files,
+    }) = sealed_inputs(store, claimed).await?
+    else {
+        return Ok(None);
+    };
+    for file in &files {
+        if !select::classify(&file.name).rpm_dispatchable() {
+            return Err(unsupported(&file.name));
+        }
+    }
+    let key = client
+        .prepare(project.as_str(), SignatureType::Binary, None)
+        .await
+        .map_err(StepError::from);
+    if !matches!(key, Err(StepError::Unavailable { .. })) {
+        *observation = Observation::Responded;
+    }
+    let key = key?;
+    Ok(Some(Task {
+        store: state.clone(),
+        job,
+        claim_number: claimed.attempt.number(),
+        lock,
+        project,
+        build_time,
+        key,
+        files,
+    }))
+}
+
+pub(super) struct SealedInputs {
+    pub(super) project: ProjectName,
+    pub(super) build_time: Option<u64>,
+    pub(super) files: Vec<CommitFile>,
+}
+
+pub(super) async fn sealed_inputs(
+    store: &Repostore,
+    claimed: &Claim<SignTask>,
+) -> Result<Option<SealedInputs>, StepError> {
+    let job = claimed.item;
+    let state = &store.state;
+    if job.repo_shard_id != state.shard.id.0 {
+        return Ok(None);
+    }
     let inputs = {
         let mut connection = state.db.pool().acquire().await.map_err(StepError::retry)?;
         PgBuildJobs
@@ -292,33 +347,18 @@ pub(super) async fn load_observed(
             ManifestError::Storage(error) => sealed_error(error, "manifest.json"),
             error => StepError::permanent(error.to_string()),
         })?;
-    for file in &manifest.files {
-        if validate_result_name(&file.name).is_err() {
-            return Err(StepError::permanent(
-                "invalid filename in the sealed manifest",
-            ));
-        }
-        if select::classify(&file.name) == Artifact::Unsupported {
-            return Err(unsupported(&file.name));
-        }
+    if manifest
+        .files
+        .iter()
+        .any(|file| validate_result_name(&file.name).is_err())
+    {
+        return Err(StepError::permanent(
+            "invalid filename in the sealed manifest",
+        ));
     }
-    let project = inputs.prpa.project().clone();
-    let key = client
-        .prepare(project.as_str(), SignatureType::Binary, None)
-        .await
-        .map_err(StepError::from);
-    if !matches!(key, Err(StepError::Unavailable { .. })) {
-        *observation = Observation::Responded;
-    }
-    let key = key?;
-    Ok(Some(Task {
-        store: state.clone(),
-        job,
-        claim_number: claimed.attempt.number(),
-        lock,
-        project,
+    Ok(Some(SealedInputs {
+        project: inputs.prpa.project().clone(),
         build_time: build_info.buildtime,
-        key,
         files: manifest.files,
     }))
 }
@@ -393,7 +433,7 @@ pub async fn prepare(task: &Task, name: &str) -> Result<Preparation, StepError> 
     let path = RepoLayout::job_file(task.job.job_id, task.job.job_attempt, name)
         .map_err(|error| sealed_error(error, name))?;
     let format = select::classify(name);
-    if format == Artifact::Unsupported {
+    if !format.rpm_dispatchable() {
         return Err(unsupported(name));
     }
     let reader = task
@@ -546,7 +586,7 @@ fn expected_created(requested: u32, key_created: u32, now: u32) -> Option<u32> {
     (key_created <= now).then(|| requested.clamp(key_created, now))
 }
 
-fn sealed_error(error: StoreError, name: &str) -> StepError {
+pub(super) fn sealed_error(error: StoreError, name: &str) -> StepError {
     match error {
         StoreError::NotFound | StoreError::UnexpectedEntry => {
             StepError::permanent(format!("sealed result {name} is missing or not regular"))
@@ -558,7 +598,7 @@ fn sealed_error(error: StoreError, name: &str) -> StepError {
     }
 }
 
-fn unsupported(name: &str) -> StepError {
+pub(super) fn unsupported(name: &str) -> StepError {
     StepError::permanent(format!("signing is not supported for result {name}"))
 }
 

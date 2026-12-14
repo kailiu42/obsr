@@ -1,12 +1,131 @@
 #![cfg(feature = "sign-testing")]
 
+use std::io::{self, Read};
+
 use obsr_storage_client::sign::PublicKeyInfo;
+use obsr_storage_client::sign::openpgp::{verify_armored_detached, verify_binary_detached};
 use obsr_storage_client::sign::proto::SignatureType;
 use obsr_storage_client::sign::testing::{Fault, TestSigner};
 use pgp::composed::{CleartextSignedMessage, Deserializable as _, DetachedSignature};
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::types::KeyDetails as _;
 use tonic::Code;
+
+const CREATED: u32 = 1_700_000_300;
+
+struct Chunks<'data> {
+    data: &'data [u8],
+    state: usize,
+    max: usize,
+}
+
+impl<'data> Chunks<'data> {
+    fn new(data: &'data [u8], max: usize) -> Self {
+        Self {
+            data,
+            state: 1,
+            max,
+        }
+    }
+}
+
+impl Read for Chunks<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.state = self
+            .state
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
+        let n = buffer.len().min(1 + self.state % self.max);
+        self.data.read(&mut buffer[..n])
+    }
+}
+
+#[tokio::test]
+async fn streamed_detached_is_byte_compatible_and_requires_the_source_and_pinned_key() {
+    let signer = TestSigner::new().await.expect("start test signer");
+    let client = signer.client();
+    let prepared = client
+        .prepare("Example", SignatureType::Binary, Some(CREATED))
+        .await
+        .expect("prepare");
+    let header = b"\xf0\0example\n\r\n\0 \t\ra line with more than one chunk";
+    let legacy = prepared
+        .clone()
+        .digest(header)
+        .expect("digest slice")
+        .sign(&client)
+        .await
+        .expect("sign slice");
+    let binary = legacy.to_binary().expect("binary signature");
+    let armored = legacy.to_armored().expect("armored signature");
+    let public_key = signer.public_key();
+    let fingerprint = prepared.fingerprint();
+
+    for maximum in [1, 17] {
+        let signed = prepared
+            .clone()
+            .digest_reader(&mut Chunks::new(header, maximum))
+            .expect("digest chunked source")
+            .sign(&client)
+            .await
+            .expect("sign streamed digest");
+        assert_eq!(signed.to_binary().expect("encode binary"), binary);
+        assert_eq!(signed.to_armored().expect("encode armor"), armored);
+
+        verify_binary_detached(
+            &mut Chunks::new(header, maximum),
+            &binary,
+            public_key,
+            fingerprint,
+        )
+        .expect("verify binary signature independently");
+        verify_armored_detached(
+            &mut Chunks::new(header, maximum),
+            &armored,
+            public_key,
+            fingerprint,
+        )
+        .expect("verify armored signature independently");
+    }
+
+    for (source, signature, expected) in [
+        (&header[..header.len() - 1], binary.as_slice(), fingerprint),
+        (
+            header.as_slice(),
+            binary.as_slice(),
+            "0000000000000000000000000000000000000000",
+        ),
+        (header.as_slice(), &binary[..binary.len() - 1], fingerprint),
+    ] {
+        assert_eq!(
+            verify_binary_detached(&mut Chunks::new(source, 3), signature, public_key, expected)
+                .expect_err("reject source, key or signature mismatch")
+                .code(),
+            Code::DataLoss
+        );
+    }
+    let mut appended = binary.clone();
+    appended.extend(&binary);
+    assert_eq!(
+        verify_binary_detached(&mut header.as_slice(), &appended, public_key, fingerprint)
+            .expect_err("reject a second signature packet")
+            .code(),
+        Code::DataLoss
+    );
+
+    struct BrokenSource;
+    impl Read for BrokenSource {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("injected source read error"))
+        }
+    }
+    assert_eq!(
+        verify_binary_detached(&mut BrokenSource, &binary, public_key, fingerprint)
+            .expect_err("distinguish read error from invalid signature")
+            .code(),
+        Code::Internal
+    );
+}
 
 #[tokio::test]
 async fn binary_and_armor_verify_independently_against_the_original_bytes() {
@@ -99,6 +218,176 @@ async fn cleartext_armor_round_trips_dashes_line_endings_and_trailing_whitespace
             .expect_err("reject modified text")
             .code(),
         Code::InvalidArgument
+    );
+}
+
+#[tokio::test]
+async fn streamed_cleartext_matches_legacy_armor_and_rechecks_raw_input() {
+    let signer = TestSigner::new().await.expect("start test signer");
+    let client = signer.client();
+    let prepared = client
+        .prepare("Example", SignatureType::Text, Some(CREATED))
+        .await
+        .expect("prepare");
+    let raw = "- item \t \r\n-😀 \t  \t tail\r \t\n- \rfinal\t  ";
+    let normalized = "- item \t \r\n-😀 \t  \t tail\n \t\n- \nfinal\t  ";
+    let canonical = "- item\r\n-😀 \t  \t tail\r\n\r\n-\r\nfinal";
+
+    let mut canonical_reader = canonical.as_bytes();
+    let expected = prepared
+        .clone()
+        .digest_text(canonical)
+        .expect("digest canonical bytes as legacy text")
+        .sign(&client)
+        .await
+        .expect("sign canonical bytes");
+    let expected_binary = expected.to_binary().expect("legacy packet");
+    let expected_packet =
+        DetachedSignature::from_bytes(expected_binary.as_slice()).expect("parse legacy packet");
+    expected_packet
+        .signature
+        .verify(expected.public_key(), &mut canonical_reader)
+        .expect("verify legacy packet");
+    let expected_armor =
+        CleartextSignedMessage::new_many(normalized, |_| Ok(vec![expected_packet.signature]))
+            .expect("legacy framing")
+            .to_armored_string(Default::default())
+            .expect("legacy armor");
+
+    for maximum in [1, 13] {
+        let signed = prepared
+            .clone()
+            .digest_cleartext_reader(&mut Chunks::new(raw.as_bytes(), maximum))
+            .expect("digest streamed UTF-8")
+            .sign(&client)
+            .await
+            .expect("sign streamed digest");
+        assert_eq!(
+            signed.to_binary().expect("encode signature"),
+            expected_binary
+        );
+
+        let mut armored = Vec::new();
+        signed
+            .write_cleartext(&mut Chunks::new(raw.as_bytes(), maximum), &mut armored)
+            .expect("stream original cleartext");
+        assert_eq!(armored, expected_armor.as_bytes());
+        let (parsed, _) = CleartextSignedMessage::from_armor(armored.as_slice())
+            .expect("independently parse armor");
+        assert_eq!(parsed.signed_text(), canonical);
+        parsed
+            .verify(signed.public_key())
+            .expect("independently verify cleartext");
+
+        for altered in [normalized, &raw[..raw.len() - 1], "- other body"] {
+            let mut rejected = Vec::new();
+            assert_eq!(
+                signed
+                    .write_cleartext(&mut Chunks::new(altered.as_bytes(), maximum), &mut rejected)
+                    .expect_err("reject mutated raw content")
+                    .code(),
+                Code::InvalidArgument
+            );
+            assert!(!rejected.ends_with(b"-----END PGP SIGNATURE-----\n"));
+        }
+    }
+
+    assert_eq!(
+        prepared
+            .digest_cleartext_reader(&mut Chunks::new(b"text\n\xf0\x9f", 1))
+            .expect_err("reject incomplete UTF-8 at EOF")
+            .code(),
+        Code::InvalidArgument
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "run explicitly to compare process peak RSS at 16 and 256 MiB"]
+async fn streaming_peak_rss_is_independent_of_input_size() {
+    const SIZE_ENV: &str = "OBSR_OPENPGP_RSS_MIB";
+    const RSS_PREFIX: &str = "OBSR_OPENPGP_RSS_KIB=";
+    if let Ok(size) = std::env::var(SIZE_ENV) {
+        let bytes = size.parse::<u64>().expect("size in MiB") * 1024 * 1024;
+        let signer = TestSigner::new().await.expect("start test signer");
+        let client = signer.client();
+        let binary = client
+            .prepare("Example", SignatureType::Binary, Some(CREATED))
+            .await
+            .expect("prepare binary");
+        let text = client
+            .prepare("Example", SignatureType::Text, Some(CREATED))
+            .await
+            .expect("prepare cleartext");
+        let (binary, text) = tokio::try_join!(
+            tokio::task::spawn_blocking(
+                move || binary.digest_reader(&mut io::repeat(0xf0).take(bytes))
+            ),
+            tokio::task::spawn_blocking(
+                move || text.digest_cleartext_reader(&mut io::repeat(b' ').take(bytes))
+            ),
+        )
+        .expect("join digest workers");
+        let (binary, text) = tokio::try_join!(
+            binary.expect("binary digest").sign(&client),
+            text.expect("cleartext digest").sign(&client),
+        )
+        .expect("sign both digests");
+        tokio::try_join!(
+            tokio::task::spawn_blocking(move || {
+                let packet = binary.to_binary().expect("serialize signature");
+                obsr_storage_client::sign::openpgp::verify_binary_detached_with_key(
+                    &mut io::repeat(0xf0).take(bytes),
+                    &packet,
+                    binary.public_key(),
+                )
+                .expect("verify streamed binary");
+            }),
+            tokio::task::spawn_blocking(move || {
+                text.write_cleartext(&mut io::repeat(b' ').take(bytes), &mut io::sink())
+                    .expect("stream a single whitespace run longer than the buffer");
+            }),
+        )
+        .expect("join verification and output workers");
+        let status = std::fs::read_to_string("/proc/self/status").expect("read process status");
+        let peak = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .and_then(|value| value.split_whitespace().next())
+            .expect("peak RSS");
+        println!("{RSS_PREFIX}{peak}");
+        return;
+    }
+
+    let peaks = [16, 256].map(|size| {
+        let result = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--ignored",
+                "--exact",
+                "streaming_peak_rss_is_independent_of_input_size",
+                "--nocapture",
+            ])
+            .env(SIZE_ENV, size.to_string())
+            .output()
+            .expect("measure RSS in a separate process");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success(),
+            "{size} MiB child failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&result.stderr),
+        );
+        stdout
+            .split_whitespace()
+            .find_map(|part| part.strip_prefix(RSS_PREFIX))
+            .expect("child produced peak RSS")
+            .parse::<u64>()
+            .expect("peak RSS in KiB")
+    });
+    let [small, large] = peaks;
+    println!("peak RSS: {small} KiB (16 MiB) → {large} KiB (256 MiB)");
+    assert!(
+        large <= small + 16 * 1024,
+        "peak RSS grew with input size: {small} KiB (16 MiB) → {large} KiB (256 MiB)"
     );
 }
 

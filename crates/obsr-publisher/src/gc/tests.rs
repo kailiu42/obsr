@@ -6,7 +6,7 @@ use tempfile::TempDir;
 
 use super::{
     Authority, Duration, GRACE, References, Result, Selection, SnapshotEntry, SnapshotName,
-    SystemTime, UNIX_EPOCH, eligible, sweep,
+    SystemTime, UNIX_EPOCH, grace_elapsed, sweep,
 };
 
 const REPOSITORY: i64 = 42;
@@ -33,7 +33,7 @@ proptest! {
             snapshot: pg.then(|| entry.name.clone()),
         };
         let references = References { authority: &authority, current: (!pg).then_some(&entry.name) };
-        prop_assert!(!eligible(&entry, &references, Some(Duration::ZERO), GRACE));
+        prop_assert!(references.protects(&entry));
     }
 
     #[test]
@@ -45,21 +45,17 @@ proptest! {
         let authority = Authority { generation: Some(generation), snapshot: None };
         let references = References { authority: &authority, current: None };
         let entry = entry(generation + ahead, 0, staged);
-        prop_assert!(!eligible(&entry, &references, Some(Duration::ZERO), GRACE));
+        prop_assert!(references.protects(&entry));
     }
 
     #[test]
     fn short_grace_and_clock_rollback_prevent_deletion(
         first_seen in 1..1_000_000u64,
         age in 0..GRACE.as_secs(),
-        staged in any::<bool>(),
     ) {
-        let authority = Authority { generation: None, snapshot: None };
-        let references = References { authority: &authority, current: None };
-        let entry = entry(1, 0, staged);
         let observed = Duration::from_secs(first_seen);
-        prop_assert!(!eligible(&entry, &references, Some(observed), observed + Duration::from_secs(age)));
-        prop_assert!(!eligible(&entry, &references, Some(observed), observed - Duration::from_nanos(1)));
+        prop_assert!(!grace_elapsed(Some(observed), observed + Duration::from_secs(age)));
+        prop_assert!(!grace_elapsed(Some(observed), observed - Duration::from_nanos(1)));
     }
 }
 
@@ -158,10 +154,12 @@ async fn sweep_uses_persisted_age_but_preserves_both_references_and_the_fence() 
 }
 
 #[tokio::test]
-async fn a_seal_published_between_sweeps_still_gets_a_full_grace_period() -> Result<()> {
+async fn both_staging_and_sealed_trees_get_a_full_grace_period_after_the_fence() -> Result<()> {
     let fixture = Fixture::new().await?;
     let sealed = entry(1, 7, false);
+    let staged = entry(1, 8, true);
     fixture.add(&sealed)?;
+    fixture.add(&staged)?;
     let start = UNIX_EPOCH + Duration::from_secs(24 * 60 * 60);
     let publishing = Authority {
         generation: Some(1),
@@ -176,9 +174,9 @@ async fn a_seal_published_between_sweeps_still_gets_a_full_grace_period() -> Res
         snapshot: None,
     };
     fixture.sweep(&unpublished, start + GRACE).await?;
-    assert!(fixture.exists(&sealed));
+    assert!(fixture.exists(&sealed) && fixture.exists(&staged));
     fixture.sweep(&unpublished, start + GRACE * 2).await?;
-    assert!(!fixture.exists(&sealed));
+    assert!(!fixture.exists(&sealed) && !fixture.exists(&staged));
     Ok(())
 }
 

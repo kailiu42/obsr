@@ -1,13 +1,13 @@
-//! rpm-md generation in a private, not-yet-visible tree (P4).
+//! Policy-selected metadata generation in a private, not-yet-visible tree (P4).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use obsr_model::types::{ProjectName, Prp};
 use tokio::{fs, process::Command, time::timeout};
 
-use crate::repo_file;
+use crate::{policy::RepoFormat, repo_file};
 
 const GENERATION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
@@ -23,26 +23,26 @@ impl Metadata {
     pub async fn write(
         self,
         tree: &Path,
-        generator: impl MetadataGenerator,
+        format: RepoFormat,
+        createrepo: &Path,
     ) -> Result<ProjectName> {
-        generator.generate(tree, &self).await?;
-        if let Some(base) = &self.download_url {
-            let contents = repo_file::render(base, &self.prp, &self.title)?;
-            fs::write(tree.join(format!("{}.repo", self.prp.project())), contents).await?;
+        match format {
+            RepoFormat::RpmMd => {
+                self.rpm_md(tree, createrepo).await?;
+                if let Some(base) = &self.download_url {
+                    let contents = repo_file::render(base, &self.prp, &self.title)?;
+                    fs::write(tree.join(format!("{}.repo", self.prp.project())), contents).await?;
+                }
+            }
+            RepoFormat::Debian | RepoFormat::Arch | RepoFormat::Apk => {
+                bail!("no repository metadata generator for {format:?}");
+            }
         }
         Ok(self.prp.into_parts().0)
     }
-}
 
-pub(crate) trait MetadataGenerator {
-    async fn generate(&self, tree: &Path, metadata: &Metadata) -> Result<()>;
-}
-
-pub(crate) struct CreateRepo<'a>(pub &'a Path);
-
-impl MetadataGenerator for CreateRepo<'_> {
-    async fn generate(&self, tree: &Path, metadata: &Metadata) -> Result<()> {
-        let mut command = Command::new(self.0);
+    async fn rpm_md(&self, tree: &Path, createrepo: &Path) -> Result<()> {
+        let mut command = Command::new(createrepo);
         command
             .kill_on_drop(true)
             .args([
@@ -56,11 +56,8 @@ impl MetadataGenerator for CreateRepo<'_> {
                 "20",
                 "--repo",
             ])
-            .arg(format!(
-                "obsrepository://{}/{}",
-                metadata.instance, metadata.prp
-            ));
-        if let Some(previous) = &metadata.previous_tree {
+            .arg(format!("obsrepository://{}/{}", self.instance, self.prp));
+        if let Some(previous) = &self.previous_tree {
             // createrepo_c's metadata locator appends repodata/repomd.xml.
             command.args(["--update", "--update-md-path"]).arg(previous);
         }
@@ -69,6 +66,35 @@ impl MetadataGenerator for CreateRepo<'_> {
             .context("createrepo_c timed out")?
             .context("running createrepo_c")?;
         ensure!(status.success(), "createrepo_c failed: {status}");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_unimplemented_format_never_runs_the_rpm_generator() -> Result<()> {
+        let tree = tempfile::tempdir()?;
+        for format in [RepoFormat::Debian, RepoFormat::Arch, RepoFormat::Apk] {
+            let error = Metadata {
+                prp: Prp::new("project".parse()?, "standard".parse()?),
+                title: String::new(),
+                instance: "obs.example".into(),
+                download_url: None,
+                previous_tree: None,
+            }
+            .write(tree.path(), format, Path::new("/bin/false"))
+            .await
+            .expect_err("unsupported repositories must fail closed");
+            assert!(
+                error
+                    .to_string()
+                    .contains("no repository metadata generator"),
+                "{error:#}"
+            );
+        }
         Ok(())
     }
 }

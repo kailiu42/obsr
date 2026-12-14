@@ -1,4 +1,4 @@
-// Replay the signing component with the simulation's two-RPM first job.
+// Replay a two-RPM job and a distinct job with attempt-scoped detached outputs.
 module sign_mbt {
   import publish_core.* from "./publish"
   import publish_bounds.SIM from "./publish"
@@ -9,9 +9,8 @@ module sign_mbt {
 
   // A claim includes resolving the project key. Reopening the shared volume
   // requires the last executor holding a handle to have dropped its task.
-  // Import unlinks the sealed tree, and a newer verified write fences older
-  // writers. A stale executor can still attempt settlement (including Defer),
-  // renewal or crash. The driver abstracts backoff by making the next claim due.
+  // In-place RPM writeback and isolated output writeback have distinct
+  // fencing rules. The driver abstracts backoff by making the next claim due.
   def runnable(e: Event): bool = all {
     allowed(faults, e.kind, SIM),
     canSign(state, rpc(e), SIM),
@@ -22,8 +21,9 @@ module sign_mbt {
       if (worker.job == 0 or not(Set("Prepare", "WriteBack").contains(e.kind))) true
       else {
         val row = state.jobs.get(worker.job)
-        (e.kind != "Prepare" or row.status != "done") and
-          (row.attempt == worker.attempt or row.signed == Set())
+        hasCompanions(worker.job) or
+          ((e.kind != "Prepare" or row.status != "done") and
+           (row.attempt == worker.attempt or row.signed == Set()))
       }
     },
   }

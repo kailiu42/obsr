@@ -9,8 +9,9 @@ use std::{
 };
 
 use obsr_filestore::{
-    ObjectReader, PrpLock, PublishArea, PublishedEntry, SnapshotEntry, SnapshotName, StoreError,
-    Volume, VolumeIdentity, VolumeOptions, VolumePath,
+    ObjectReader, PrpLock, PublishArea, PublishedEntry, PublishedFormat, PublishedKind,
+    PublishedPath, SnapshotEntry, SnapshotName, StoreError, Volume, VolumeIdentity, VolumeOptions,
+    VolumePath,
 };
 use obsr_model::types::{Arch, Attempt, JobId, MultibuildName};
 use proptest::{arbitrary::any, prop_assert, prop_assert_eq, proptest};
@@ -143,6 +144,108 @@ async fn publisher_verifies_repo_marker_without_taking_the_primary_lock() -> Tes
     Ok(())
 }
 
+#[test]
+fn artifact_paths_keep_formats_and_metadata_namespaces_separate() -> TestResult {
+    use PublishedFormat::{Apk, Arch as Pacman, Debian, RpmMd};
+    use PublishedKind::{Package, Signature, SourceOrDebug};
+
+    let arch: Arch = "i586".parse()?;
+    for (format, filename, path, kind) in [
+        (RpmMd, "foo.noarch.rpm", "noarch/foo.noarch.rpm", Package),
+        (RpmMd, "foo.src.rpm", "src/foo.src.rpm", SourceOrDebug),
+        (Debian, "foo_1_all.deb", "all/foo_1_all.deb", Package),
+        (
+            Debian,
+            "foo-dbgsym_1_amd64.ddeb",
+            "amd64/foo-dbgsym_1_amd64.ddeb",
+            SourceOrDebug,
+        ),
+        (
+            Debian,
+            "foo_1.orig.tar.xz",
+            "src/foo_1.orig.tar.xz",
+            SourceOrDebug,
+        ),
+        (
+            Pacman,
+            "foo-1-1-any.pkg.tar.zst",
+            "i686/foo-1-1-any.pkg.tar.zst",
+            Package,
+        ),
+        (
+            Pacman,
+            "foo-1-1-any.pkg.tar.zst.sig",
+            "i686/foo-1-1-any.pkg.tar.zst.sig",
+            Signature,
+        ),
+        (Apk, "foo-1-r0.apk", "x86/foo-1-r0.apk", Package),
+        (
+            Apk,
+            "foo-dbg-1-r0.apk",
+            "x86/foo-dbg-1-r0.apk",
+            SourceOrDebug,
+        ),
+    ] {
+        let artifact = PublishedPath::artifact(format, filename, &arch)?;
+        assert_eq!(artifact.as_str(), path);
+        assert_eq!(artifact.kind(), kind, "{filename}");
+    }
+
+    for (format, filename) in [
+        (RpmMd, "foo.repodata.rpm"),
+        (RpmMd, "foo..rpm"),
+        (RpmMd, "../foo.noarch.rpm"),
+        (RpmMd, "foo\\bar.noarch.rpm"),
+        (RpmMd, "foo\nbar.noarch.rpm"),
+        (RpmMd, "foo_1_all.deb"),
+        (Debian, "foo_1.deb"),
+        (Debian, "foo_1_src.deb"),
+        (Debian, "foo_1_amd64.changes"),
+        (Debian, "Release.gpg"),
+        (Pacman, "standard.db.tar.gz.sig"),
+        (Pacman, "foo-1-1-any.pkg.tar.lz4"),
+        (Pacman, "foo-1-r0.apk"),
+        (Apk, "APKINDEX.tar.gz"),
+        (Apk, "foo-1-r0.apk.sig"),
+    ] {
+        assert!(
+            matches!(
+                PublishedPath::artifact(format, filename, &arch),
+                Err(StoreError::InvalidPath)
+            ),
+            "{filename}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn build_reader_only_uses_legacy_marker_when_success_marker_is_absent() -> TestResult {
+    let (root, _volume, area) = initialize().await?;
+    let arch = "x86_64".parse()?;
+    let package = "package".parse()?;
+    let dir = root.path().join("build/41/x86_64/package");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join(".job"), b"601/3")?;
+    let reader = area.build_package(REPO, &arch, &package)?;
+    let job = JobId::new(601);
+    let attempt = Attempt::new(3);
+    assert!(reader.matches_job(job, attempt)?);
+
+    let success = dir.join(".success-job");
+    for bad in [b"601/".as_slice(), b"601/3\n"] {
+        fs::write(&success, bad)?;
+        assert!(!reader.matches_job(job, attempt)?, "{bad:?}");
+    }
+    fs::remove_file(&success)?;
+    symlink(".job", &success)?;
+    assert!(matches!(
+        reader.matches_job(job, attempt),
+        Err(StoreError::UnexpectedEntry)
+    ));
+    Ok(())
+}
+
 #[tokio::test]
 async fn build_reader_links_the_attempt_it_checked_even_after_a_view_exchange() -> TestResult {
     let (root, volume, area) = initialize().await?;
@@ -151,7 +254,7 @@ async fn build_reader_links_the_attempt_it_checked_even_after_a_view_exchange() 
     let dir = root.path().join("build/41/x86_64/package");
     let old_dir = dir.with_file_name("old");
     let name = "package-1-1.x86_64.rpm";
-    let dest: VolumePath = format!("x86_64/{name}").parse()?;
+    let dest = PublishedPath::artifact(PublishedFormat::RpmMd, name, &arch)?;
     let job = JobId::new(601);
     let attempt = Attempt::new(3);
 
@@ -164,14 +267,17 @@ async fn build_reader_links_the_attempt_it_checked_even_after_a_view_exchange() 
         "publisher writes only to published/"
     );
     fs::create_dir_all(&dir)?;
-    fs::write(dir.join(".job"), b"601/3")?;
+    fs::write(dir.join(".success-job"), b"601/3")?;
+    fs::write(dir.join(".job"), b"601/4")?;
     fs::write(dir.join(name), b"old")?;
     let reader = area.build_package(REPO, &arch, &package)?;
     assert!(reader.matches_job(job, attempt)?);
+    assert!(!reader.matches_job(job, Attempt::new(4))?);
 
     fs::rename(&dir, &old_dir)?;
     fs::create_dir(&dir)?;
-    fs::write(dir.join(".job"), b"601/4")?;
+    fs::write(dir.join(".job"), b"601/5")?;
+    fs::write(dir.join(".success-job"), b"601/5")?;
     fs::write(dir.join(name), b"new")?;
     assert!(
         !area
@@ -187,19 +293,24 @@ async fn build_reader_links_the_attempt_it_checked_even_after_a_view_exchange() 
         Err(StoreError::AlreadyExists)
     ));
     assert!(matches!(
-        stage.link_build(&reader, name, &dest, 4),
+        stage.link_build(&reader, &dest, 4),
         Err(StoreError::UnexpectedEntry)
     ));
+    let link = PublishedPath::artifact(PublishedFormat::RpmMd, "link.x86_64.rpm", &arch)?;
+    symlink(name, old_dir.join(link.filename()))?;
     assert!(matches!(
-        stage.link_build(&reader, "../package.rpm", &dest, 3),
-        Err(StoreError::InvalidPath)
-    ));
-    symlink(name, old_dir.join("link.rpm"))?;
-    assert!(matches!(
-        stage.link_build(&reader, "link.rpm", &dest, 3),
+        stage.link_build(&reader, &link, 3),
         Err(StoreError::UnexpectedEntry)
     ));
-    stage.link_build(&reader, name, &dest, 3)?;
+    let mut pinned = stage.link_build(&reader, &dest, 3)?;
+    assert_eq!(
+        pinned.metadata()?.ino(),
+        fs::metadata(old_dir.join(name))?.ino()
+    );
+    assert!(matches!(
+        stage.link_build(&reader, &dest, 3),
+        Err(StoreError::AlreadyExists)
+    ));
     stage.write_manifest(b"manifest")?;
     assert!(matches!(
         volume.open_published(REPO, None).await,
@@ -219,7 +330,46 @@ async fn build_reader_links_the_attempt_it_checked_even_after_a_view_exchange() 
     let mut bytes = Vec::new();
     downloaded.into_file().read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"old");
+    let mut verified = String::new();
+    pinned.read_to_string(&mut verified)?;
+    assert_eq!(verified, "old");
     assert_eq!(fs::read(dir.join(name))?, b"new");
+    Ok(())
+}
+
+#[tokio::test]
+async fn build_link_rejects_other_volumes_and_symlinked_destinations() -> TestResult {
+    let (root, _volume, area) = initialize().await?;
+    let (other, _other_volume, other_area) = initialize().await?;
+    let arch = "x86_64".parse()?;
+    let package = "package".parse()?;
+    let path = PublishedPath::artifact(PublishedFormat::Apk, "package-1-r0.apk", &arch)?;
+    for root in [&root, &other] {
+        let build = root.path().join("build/41/x86_64/package");
+        fs::create_dir_all(&build)?;
+        fs::write(build.join(".success-job"), b"601/3")?;
+        fs::write(build.join(path.filename()), b"apk")?;
+    }
+    let unrelated = other_area.build_package(REPO, &arch, &package)?;
+    let reopened = PublishArea::open(root.path())?;
+    let local = reopened.build_package(REPO, &arch, &package)?;
+    let repo = area.repository(REPO)?;
+    let stage = repo.stage(&FIRST.parse()?)?;
+    assert!(matches!(
+        stage.link_build(&unrelated, &path, 3),
+        Err(StoreError::CrossDevice)
+    ));
+
+    let destination_dir = stage.tree_path().join("x86_64");
+    symlink(other.path(), &destination_dir)?;
+    assert!(matches!(
+        stage.link_build(&local, &path, 3),
+        Err(StoreError::UnexpectedEntry)
+    ));
+    assert!(!other.path().join(path.filename()).exists());
+    fs::remove_file(destination_dir)?;
+    stage.link_build(&local, &path, 3)?;
+    assert_eq!(fs::read(stage.tree_path().join(path.as_str()))?, b"apk");
     Ok(())
 }
 
@@ -348,20 +498,42 @@ async fn download_confines_current_and_every_tree_component() -> TestResult {
 
 #[tokio::test]
 async fn carried_files_keep_the_same_inode_after_flip_and_collection() -> TestResult {
-    let (_root, volume, area) = initialize().await?;
+    let (root, volume, area) = initialize().await?;
     let repo = area.repository(REPO)?;
     let first: SnapshotName = FIRST.parse()?;
     let second: SnapshotName = SECOND.parse()?;
+    let arch = "i586".parse()?;
+    let package = "package".parse()?;
+    let archive = "package-1-1-i686.pkg.tar.zst";
+    let signature = "package-1-1-i686.pkg.tar.zst.sig";
+    let artifacts = [archive, signature]
+        .map(|name| PublishedPath::artifact(PublishedFormat::Arch, name, &arch));
+    let [archive_path, signature_path] = artifacts;
+    let paths = [archive_path?, signature_path?];
+    let build = root.path().join("build/41/i586/package");
+    fs::create_dir_all(&build)?;
+    fs::write(build.join(".success-job"), b"601/3")?;
+    fs::write(build.join(archive), b"package bytes")?;
+    fs::write(build.join(signature), b"signature bytes")?;
+    let reader = area.build_package(REPO, &arch, &package)?;
+    assert!(reader.matches_job(JobId::new(601), Attempt::new(3))?);
+
     let stage = repo.stage(&first)?;
     stage.write_manifest(b"first")?;
-    fs::write(stage.tree_path().join("repo.repo"), b"same inode")?;
+    for (path, bytes) in paths
+        .iter()
+        .zip([b"package bytes".as_slice(), b"signature bytes"])
+    {
+        stage.link_build(&reader, path, bytes.len() as u64)?;
+    }
     let source = stage.seal()?;
     repo.lock().await?.set_current(Some(&first))?;
-    let before = download(&volume, "repo.repo").await?;
+    let old_archive = download(&volume, paths[0].as_str()).await?;
+    let old_signature = download(&volume, paths[1].as_str()).await?;
 
-    let path = "repo.repo".parse()?;
     let stage = repo.stage(&second)?;
-    stage.link_snapshot(&source, &path, &path, before.len())?;
+    stage.link_snapshot(&source, &paths[0], old_archive.len())?;
+    stage.link_snapshot(&source, &paths[1], old_signature.len())?;
     stage.write_manifest(b"second")?;
     stage.seal()?;
 
@@ -373,14 +545,20 @@ async fn carried_files_keep_the_same_inode_after_flip_and_collection() -> TestRe
     })?;
     guard.reap_trash()?;
     assert!(matches!(repo.snapshot(&first), Err(StoreError::NotFound)));
-    let after = download(&volume, "repo.repo").await?;
-    assert_eq!(
-        (before.ino(), before.len(), before.mtime()),
-        (after.ino(), after.len(), after.mtime())
-    );
-    let mut contents = String::new();
-    before.into_file().read_to_string(&mut contents)?;
-    assert_eq!(contents, "same inode");
+    for ((path, before), expected) in paths
+        .iter()
+        .zip([old_archive, old_signature])
+        .zip(["package bytes", "signature bytes"])
+    {
+        let after = download(&volume, path.as_str()).await?;
+        assert_eq!(
+            (before.ino(), before.len(), before.mtime()),
+            (after.ino(), after.len(), after.mtime())
+        );
+        let mut contents = String::new();
+        before.into_file().read_to_string(&mut contents)?;
+        assert_eq!(contents, expected);
+    }
     Ok(())
 }
 

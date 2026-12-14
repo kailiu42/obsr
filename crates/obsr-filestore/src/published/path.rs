@@ -1,0 +1,233 @@
+//! Canonical, format-specific destinations for artifacts linked into a snapshot.
+
+use std::fmt;
+
+use obsr_model::types::Arch;
+
+use crate::{StoreError, path::valid_component};
+
+/// The format used to lay out a repository's published artifacts.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum PublishedFormat {
+    /// RPM packages with rpm-md metadata.
+    RpmMd,
+    /// Debian packages with APT metadata.
+    Debian,
+    /// Arch packages with pacman metadata.
+    Arch,
+    /// Alpine packages with apk metadata.
+    Apk,
+}
+
+/// The role of a file within a published artifact group.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum PublishedKind {
+    /// An installable package.
+    Package,
+    /// A source or debug payload subject to source access controls.
+    SourceOrDebug,
+    /// A detached signature accompanying a package.
+    Signature,
+}
+
+/// An artifact's canonical path relative to the served tree.
+///
+/// Only allowlisted build artifacts can be linked here; generators write their
+/// index, signature and key files separately.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct PublishedPath {
+    path: String,
+    slash: usize,
+    format: PublishedFormat,
+    kind: PublishedKind,
+}
+
+impl PublishedPath {
+    /// Identifies artifacts eligible for this format without choosing a destination.
+    ///
+    /// Eligibility is lexical, not proof that the payload, accompanying signature
+    /// or source references have been authenticated.
+    #[must_use]
+    pub fn classify(format: PublishedFormat, filename: &str) -> Option<PublishedKind> {
+        use PublishedKind::{Package, Signature, SourceOrDebug};
+
+        if !valid_component(filename)
+            || filename.starts_with('.')
+            || filename.contains('\\')
+            || filename.bytes().any(|byte| byte.is_ascii_control())
+        {
+            return None;
+        }
+        match format {
+            PublishedFormat::RpmMd => {
+                let stem = filename.strip_suffix(".rpm")?;
+                Some(
+                    if stem.ends_with(".src")
+                        || stem.ends_with(".nosrc")
+                        || stem.contains("-debuginfo-")
+                        || stem.contains("-debugsource-")
+                    {
+                        SourceOrDebug
+                    } else {
+                        Package
+                    },
+                )
+            }
+            PublishedFormat::Debian => {
+                if let Some(stem) = filename.strip_suffix(".deb") {
+                    let (name, _) = stem.split_once('_')?;
+                    Some(if name.ends_with("-dbgsym") {
+                        SourceOrDebug
+                    } else {
+                        Package
+                    })
+                } else if filename.ends_with(".ddeb") || debian_source(filename) {
+                    Some(SourceOrDebug)
+                } else {
+                    None
+                }
+            }
+            PublishedFormat::Arch => {
+                if let Some(archive) = filename.strip_suffix(".sig") {
+                    arch_stem(archive).map(|_| Signature)
+                } else {
+                    let stem = arch_stem(filename)?;
+                    Some(if package_name(stem, 3).ends_with("-debug") {
+                        SourceOrDebug
+                    } else {
+                        Package
+                    })
+                }
+            }
+            PublishedFormat::Apk => {
+                let stem = filename.strip_suffix(".apk")?;
+                Some(if package_name(stem, 2).ends_with("-dbg") {
+                    SourceOrDebug
+                } else {
+                    Package
+                })
+            }
+        }
+    }
+
+    /// Constructs the artifact destination from its basename and build architecture.
+    ///
+    /// RPM and Debian binaries use the architecture in their basename. Arch
+    /// and Alpine use the build architecture, including their i586 aliases.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the artifact or target architecture is not allowed in this tree.
+    pub fn artifact(
+        format: PublishedFormat,
+        filename: &str,
+        arch: &Arch,
+    ) -> Result<Self, StoreError> {
+        let kind = Self::classify(format, filename).ok_or(StoreError::InvalidPath)?;
+        let directory = match format {
+            PublishedFormat::RpmMd => filename
+                .strip_suffix(".rpm")
+                .and_then(|stem| stem.rsplit_once('.'))
+                .filter(|(name, _)| !name.is_empty())
+                .map(|(_, arch)| arch),
+            PublishedFormat::Debian if debian_source(filename) => Some("src"),
+            PublishedFormat::Debian => filename
+                .strip_suffix(".deb")
+                .or_else(|| filename.strip_suffix(".ddeb"))
+                .and_then(|stem| stem.rsplit_once('_'))
+                .and_then(|(prefix, arch)| {
+                    let (name, version) = prefix.split_once('_')?;
+                    (!name.is_empty() && !version.is_empty()).then_some(arch)
+                })
+                .filter(|arch| *arch != "src"),
+            PublishedFormat::Arch => Some(match arch.as_str() {
+                "i586" => "i686",
+                arch => arch,
+            }),
+            PublishedFormat::Apk => Some(match arch.as_str() {
+                "i586" => "x86",
+                arch => arch,
+            }),
+        }
+        .filter(|arch| artifact_directory(format, arch))
+        .ok_or(StoreError::InvalidPath)?;
+        Ok(Self {
+            path: format!("{directory}/{filename}"),
+            slash: directory.len(),
+            format,
+            kind,
+        })
+    }
+
+    /// Returns the canonical relative path.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.path
+    }
+
+    /// Returns the original basename, shared by the build and published trees.
+    #[must_use]
+    pub fn filename(&self) -> &str {
+        &self.path[self.slash + 1..]
+    }
+
+    /// Returns the format that permits this destination.
+    #[must_use]
+    pub fn format(&self) -> PublishedFormat {
+        self.format
+    }
+
+    /// Returns the artifact's classified role.
+    #[must_use]
+    pub fn kind(&self) -> PublishedKind {
+        self.kind
+    }
+
+    pub(super) fn directory(&self) -> &str {
+        &self.path[..self.slash]
+    }
+}
+
+impl fmt::Display for PublishedPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+fn artifact_directory(format: PublishedFormat, arch: &str) -> bool {
+    valid_component(arch)
+        && arch != "repodata"
+        && arch.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && arch.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || b == b'_'
+                || (format == PublishedFormat::Debian && b == b'-')
+        })
+}
+
+fn arch_stem(filename: &str) -> Option<&str> {
+    [".pkg.tar.gz", ".pkg.tar.xz", ".pkg.tar.zst"]
+        .into_iter()
+        .find_map(|suffix| filename.strip_suffix(suffix))
+        .filter(|stem| !stem.is_empty())
+}
+
+fn debian_source(filename: &str) -> bool {
+    [
+        ".dsc",
+        ".diff.gz",
+        ".tar.gz",
+        ".tar.bz2",
+        ".tar.xz",
+        ".tar.lzma",
+        ".tar.zst",
+    ]
+    .into_iter()
+    .any(|suffix| filename.ends_with(suffix))
+}
+
+fn package_name(stem: &str, suffix_fields: usize) -> &str {
+    stem.rsplitn(suffix_fields + 1, '-')
+        .nth(suffix_fields)
+        .unwrap_or(stem)
+}

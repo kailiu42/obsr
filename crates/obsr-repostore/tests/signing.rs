@@ -1,7 +1,11 @@
+#[path = "signing/import.rs"]
+mod import;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::io::{Read as _, Write as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
@@ -37,6 +41,8 @@ use crate::signing::{run_claim, run_with_intervals, steps};
 
 const RPM_NAME: &str = "payload.rpm";
 const LOG: &[u8] = b"build completed; result should be archived\n";
+const ARCH_NAME: &str = "nested/package-1-1-any.pkg.tar.zst";
+const ARCH_BYTES: &[u8] = b"the package is signed as opaque compressed bytes";
 
 async fn commit(fixture: &Fixture, artifacts: &[(&str, &'static [u8])]) -> Result<JobLease> {
     commit_with_buildtime(fixture, artifacts, 1_700_000_011).await
@@ -165,6 +171,179 @@ async fn verified_rpm(data: &[u8], client: &SignClient) -> Result<u32> {
         .created()
         .context("missing signature time")?
         .as_secs())
+}
+
+#[tokio::test]
+async fn a_durable_private_set_does_not_win_without_the_live_lease() -> Result<()> {
+    let fixture = Fixture::start().await?;
+    let signer = TestSigner::new().await?;
+    let client = signer.client();
+    let lease = commit(&fixture, &[(ARCH_NAME, ARCH_BYTES)]).await?;
+    let queue = PgSignTaskQueue::new(fixture.db());
+    let old = claim_one(&fixture, &queue).await?;
+    let original_manifest = RepoLayout::job_manifest(lease.job.id, lease.job.attempt)?;
+    let original_manifest = fixture.dir.path().join(original_manifest.as_str());
+    let worker_manifest = tokio::fs::read(&original_manifest).await?;
+
+    let abandoned = steps::write_arch_outputs(&fixture.store, &old, &client)
+        .await?
+        .context("write the initial signing attempt")?;
+    let sidecar = &abandoned.manifest().files[0].name;
+    let disk_path = |claim: &Claim<SignTask>| -> Result<PathBuf> {
+        let path = RepoLayout::signed_file(
+            lease.job.id,
+            lease.job.attempt,
+            claim.attempt.number(),
+            sidecar,
+        )?;
+        Ok(fixture.dir.path().join(path.as_str()))
+    };
+    let abandoned_path = disk_path(&old)?;
+    let abandoned_signature = tokio::fs::read(&abandoned_path).await?;
+    assert_eq!(fixture.state(lease).await?, BuildJobState::Signing);
+    assert!(!importer::import_one(&fixture.store.state).await?);
+
+    let winner = reclaim(&fixture, &queue, &old).await?;
+    let written = steps::write_arch_outputs(&fixture.store, &winner, &client)
+        .await?
+        .context("write the replacement signing attempt")?;
+    assert!(matches!(
+        steps::complete_with_outputs(&queue, &old, &abandoned).await,
+        Err(SignTaskError::LeaseLost(_))
+    ));
+    assert!(matches!(
+        steps::complete_with_outputs(&queue, &winner, &abandoned).await,
+        Err(SignTaskError::InvalidOutputs(_))
+    ));
+    assert_eq!(fixture.state(lease).await?, BuildJobState::Signing);
+
+    let winner_path = disk_path(&winner)?;
+    assert_ne!(
+        tokio::fs::metadata(&abandoned_path).await?.ino(),
+        tokio::fs::metadata(&winner_path).await?.ino(),
+        "the attempts must not share an inode"
+    );
+    let signature = tokio::fs::read(winner_path).await?;
+    let key = client.prepare(PROJECT, SignatureType::Binary, None).await?;
+    let packet = DetachedSignature::from_bytes(&signature[..])?;
+    packet.verify(&key.public_key().primary_key, ARCH_BYTES)?;
+    assert_eq!(
+        packet
+            .signature
+            .created()
+            .context("signature creation time")?
+            .as_secs(),
+        1_700_000_011
+    );
+    assert_eq!(tokio::fs::read(abandoned_path).await?, abandoned_signature);
+    assert_eq!(
+        steps::complete_with_outputs(&queue, &winner, &written).await?,
+        SignCompletion::Succeeded
+    );
+    assert!(matches!(
+        steps::complete_with_outputs(&queue, &winner, &written).await,
+        Err(SignTaskError::LeaseLost(_))
+    ));
+    let json: sqlx::types::Json<obsr_db::sign::SignedOutputs> =
+        sqlx::query_scalar("SELECT signed_outputs FROM sign_tasks WHERE id = $1")
+            .bind(winner.id)
+            .fetch_one(fixture.db().pool())
+            .await?;
+    assert_eq!(&json.0, written.manifest());
+    assert_eq!(fixture.state(lease).await?, BuildJobState::Finished);
+    assert_eq!(tokio::fs::read(original_manifest).await?, worker_manifest);
+    let source = RepoLayout::job_file(lease.job.id, lease.job.attempt, ARCH_NAME)?;
+    assert_eq!(
+        tokio::fs::read(fixture.dir.path().join(source.as_str())).await?,
+        ARCH_BYTES
+    );
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn arch_output_rejects_corruption_and_signer_faults_without_leaving_a_sidecar() -> Result<()>
+{
+    let fixture = Fixture::start().await?;
+    let signer = TestSigner::new().await?;
+    let client = signer.client();
+    let lease = commit(&fixture, &[(ARCH_NAME, ARCH_BYTES)]).await?;
+    let queue = PgSignTaskQueue::new(fixture.db());
+    let claim = claim_one(&fixture, &queue).await?;
+    let destination =
+        RepoLayout::signed_attempt(lease.job.id, lease.job.attempt, claim.attempt.number())?;
+
+    signer.set_fault(Fault::BadSignature);
+    assert!(matches!(
+        steps::write_arch_outputs(&fixture.store, &claim, &client).await,
+        Err(steps::StepError::Retry(_))
+    ));
+    signer.set_fault(Fault::MissingKey);
+    assert!(matches!(
+        steps::write_arch_outputs(&fixture.store, &claim, &client).await,
+        Err(steps::StepError::Permanent(_))
+    ));
+    signer.set_fault(Fault::None);
+    let source = RepoLayout::job_file(lease.job.id, lease.job.attempt, ARCH_NAME)?;
+    // A size check alone cannot detect changes to the sealed bytes.
+    tokio::fs::write(
+        fixture.dir.path().join(source.as_str()),
+        vec![0; ARCH_BYTES.len()],
+    )
+    .await?;
+    assert!(matches!(
+        steps::write_arch_outputs(&fixture.store, &claim, &client).await,
+        Err(steps::StepError::Permanent(error)) if error.contains("does not match its submission")
+    ));
+    assert!(!fixture.store.state.volume.tree_exists(&destination).await?);
+    assert_eq!(fixture.state(lease).await?, BuildJobState::Signing);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_verification_never_publishes_and_verified_outputs_cannot_be_replaced() -> Result<()>
+{
+    use obsr_filestore::StoreError;
+
+    let dir = tempfile::tempdir()?;
+    let volume = Volume::open(
+        dir.path(),
+        VolumeIdentity::new("repo", "main"),
+        VolumeOptions::default(),
+    )
+    .await?;
+    let path = "private/file.sig".parse()?;
+    let verify = |stage: &mut std::fs::File| {
+        let mut packet = [0; 11];
+        stage.read_exact(&mut packet)?;
+        if &packet != b"good packet" {
+            return Err(StoreError::Collision);
+        }
+        Ok(())
+    };
+    let mut rejected = volume.writer().await?;
+    rejected.write_chunk(b"evil packet").await?;
+    let failure = rejected.commit_new_verified(&path, verify).await;
+    assert!(matches!(failure, Err(StoreError::Collision)));
+    assert!(matches!(
+        volume.open_object(&path).await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(std::fs::read_dir(dir.path().join(".tmp"))?.next().is_none());
+
+    let mut first = volume.writer().await?;
+    first.write_chunk(b"good packet").await?;
+    first.commit_new_verified(&path, verify).await?;
+    let inode = volume.open_object(&path).await?.ino();
+    let mut replay = volume.writer().await?;
+    replay.write_chunk(b"good packet").await?;
+    assert!(matches!(
+        replay.commit_new_verified(&path, verify).await,
+        Err(StoreError::AlreadyExists)
+    ));
+    assert_eq!(volume.open_object(&path).await?.ino(), inode);
+    Ok(())
 }
 
 #[tokio::test]
@@ -534,6 +713,20 @@ async fn permanent_artifact_errors_finish_with_readable_build_diagnostics() -> R
             false,
             Fault::None,
             "signing is not supported for result disk.iso",
+        ),
+        (
+            ARCH_NAME,
+            ARCH_BYTES,
+            false,
+            Fault::None,
+            "signing is not supported for result nested/package-1-1-any.pkg.tar.zst",
+        ),
+        (
+            "package.apk",
+            ARCH_BYTES,
+            false,
+            Fault::None,
+            "signing is not supported for result package.apk",
         ),
         (
             RPM_NAME,

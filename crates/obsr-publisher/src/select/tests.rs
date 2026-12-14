@@ -1,0 +1,326 @@
+use std::io::Write as _;
+
+use obsr_db::build::binaries::{BinaryFile, BinaryKind, BinaryOrigin};
+use obsr_model::types::{Attempt, JobId};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+
+use super::*;
+
+const RPM: &str = "hello-1-1.noarch.rpm";
+const ARCH: &str = "hello-1-1-x86_64.pkg.tar.zst";
+const ARCH_SIG: &str = "hello-1-1-x86_64.pkg.tar.zst.sig";
+
+fn file(format: PublishedFormat, arch: &Arch, filename: &str, sha256: Sha256) -> Result<Artifact> {
+    Artifact::from_result(
+        format,
+        arch,
+        1,
+        BinaryFile {
+            filename: filename.parse()?,
+            kind: BinaryKind::Other,
+            sha256,
+            size: 3,
+            mtime: OffsetDateTime::UNIX_EPOCH,
+            origin: BinaryOrigin::Job {
+                id: JobId::new(1),
+                attempt: Attempt::new(1),
+            },
+        },
+    )
+}
+
+fn group(
+    format: PublishedFormat,
+    arch: &str,
+    package: &str,
+    filename: &str,
+    digest: &str,
+) -> Result<Group> {
+    let arch = arch.parse()?;
+    Ok(Group {
+        primary: file(format, &arch, filename, digest.repeat(64).parse()?)?,
+        signature: None,
+        arch,
+        package: package.parse()?,
+        job: Some((JobId::new(1), Attempt::new(1))),
+        from_build: true,
+    })
+}
+
+#[test]
+fn policy_applies_per_package_overrides_before_deduplication() -> Result<()> {
+    let mut document: Value =
+        serde_json::from_str(include_str!("../../tests/data/publication_policy_v1.json"))?;
+    let rules = &mut document["architectures"]["x86_64"];
+    rules["publish"] = json!(false);
+    rules["publishfilter"] = json!([]);
+    document.sort_all_objects();
+    use sha2::Digest as _;
+    let digest = hex::encode(sha2::Sha256::digest(serde_json::to_vec(&document)?));
+    let policy = PublicationPolicy::from_lastcheck(Some(&json!({
+        "publication_policy": document, "policy_digest": digest
+    })))?;
+    let format = PublishedFormat::Debian;
+    for (arch, package, filename, allowed) in [
+        ("x86_64", "private:flavor", "hello_1_amd64.deb", true),
+        ("x86_64", "private:flavor", "hello_1_amd64.ddeb", false),
+        ("x86_64", "other", "hello_1_amd64.deb", false),
+        ("aarch64", "private", "hello_1_arm64.deb", false),
+    ] {
+        let candidate = group(format, arch, package, filename, "a")?;
+        assert_eq!(
+            eligible(&candidate, format, &policy, &HashSet::new()),
+            allowed
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn publish_filter_excludes_the_group_if_either_basename_matches() -> Result<()> {
+    let format = PublishedFormat::Arch;
+    let mut pair = group(format, "x86_64", "hello", ARCH, "a")?;
+    pair.signature = Some(file(format, &pair.arch, ARCH_SIG, "b".repeat(64).parse()?)?);
+    assert!(filtered(&pair, &RegexSet::new([r"\.zst$"])?));
+    assert!(filtered(&pair, &RegexSet::new(["other", r"\.sig$"])?));
+    assert!(!filtered(&pair, &RegexSet::new(["^x86_64/", r"\.rpm$"])?));
+    Ok(())
+}
+
+#[test]
+fn identical_targets_preserve_all_origins_through_a_manifest_and_withdrawal() -> Result<()> {
+    let format = PublishedFormat::RpmMd;
+    let mut current = Manifest::new(RepoFormat::RpmMd, None);
+    current.inputs = [("x86_64".parse()?, 1), ("aarch64".parse()?, 2)].into();
+    current.groups = vec![
+        group(format, "x86_64", "hello", RPM, "a")?,
+        group(format, "aarch64", "hello", RPM, "a")?,
+    ];
+    current.sort_groups();
+    let mut carried = Manifest::read(&serde_json::to_vec(&current)?, &current.inputs, None)?;
+    let withdrawn = &carried.groups[0];
+    let withdrawn_arch = withdrawn.arch.clone();
+    let withdrawn_package = withdrawn.package.clone();
+    let excluded = HashSet::from([(&withdrawn_arch, Some(&withdrawn_package))]);
+    carried
+        .groups
+        .retain(|group| eligible(group, format, &PublicationPolicy::default(), &excluded));
+    let files = destinations(&carried.groups)?;
+    assert!(files.contains_key("noarch/hello-1-1.noarch.rpm"));
+    assert_eq!(carried.groups[0].arch.as_str(), "aarch64");
+    Ok(())
+}
+
+#[test]
+fn conflict_is_per_destination_not_per_basename() -> Result<()> {
+    let format = PublishedFormat::RpmMd;
+    let groups = [
+        group(format, "x86_64", "hello", RPM, "a")?,
+        group(format, "aarch64", "hello", RPM, "b")?,
+    ];
+    assert!(
+        destinations(&groups).is_err(),
+        "different bytes at the same path"
+    );
+
+    let format = PublishedFormat::Arch;
+    let groups = [
+        group(format, "x86_64", "hello", ARCH, "a")?,
+        group(format, "aarch64", "hello", ARCH, "b")?,
+    ];
+    let files = destinations(&groups)?;
+    assert!(files.contains_key(&format!("x86_64/{ARCH}")[..]));
+    assert!(files.contains_key(&format!("aarch64/{ARCH}")[..]));
+    Ok(())
+}
+
+#[test]
+fn withdrawing_one_signed_origin_drops_the_signature_with_its_package() -> Result<()> {
+    let format = PublishedFormat::Arch;
+    let mut normal = group(format, "x86_64", "hello", ARCH, "a")?;
+    normal.signature = Some(file(
+        format,
+        &normal.arch,
+        ARCH_SIG,
+        "b".repeat(64).parse()?,
+    )?);
+    let debug = "hello-debug-1-1-x86_64.pkg.tar.zst";
+    let mut protected = group(format, "x86_64", "hello:debug", debug, "c")?;
+    protected.signature = Some(file(
+        format,
+        &protected.arch,
+        &format!("{debug}.sig"),
+        "d".repeat(64).parse()?,
+    )?);
+    let arch = protected.arch.clone();
+    let flavor = protected.package.clone();
+    let excluded = HashSet::from([(&arch, Some(&flavor))]);
+    let mut groups = vec![normal, protected];
+    groups.retain(|group| eligible(group, format, &PublicationPolicy::default(), &excluded));
+    let files = destinations(&groups)?;
+    assert!(files.contains_key(&format!("x86_64/{ARCH}")[..]));
+    assert!(files.contains_key(&format!("x86_64/{ARCH_SIG}")[..]));
+    assert!(!files.contains_key(&format!("x86_64/{debug}")[..]));
+    assert!(!files.contains_key(&format!("x86_64/{debug}.sig")[..]));
+    Ok(())
+}
+
+#[test]
+fn manifest_rejects_missing_signature_remapped_target_and_wrong_policy() -> Result<()> {
+    let format = PublishedFormat::Arch;
+    let digest: Sha256 = "e".repeat(64).parse()?;
+    let mut manifest = Manifest::new(RepoFormat::Arch, Some(digest.clone()));
+    manifest.inputs.insert("x86_64".parse()?, 2);
+    let mut package = group(format, "x86_64", "hello", ARCH, "a")?;
+    package.signature = Some(file(
+        format,
+        &package.arch,
+        ARCH_SIG,
+        "b".repeat(64).parse()?,
+    )?);
+    manifest.groups.push(package);
+    let value = serde_json::to_value(&manifest)?;
+    let read = |value: &Value, policy| {
+        Manifest::read(&serde_json::to_vec(value)?, &manifest.inputs, policy)
+    };
+    assert!(read(&value, Some(&digest)).is_ok());
+    assert!(read(&value, None).is_err());
+    let mut missing = value.clone();
+    missing["groups"][0]["signature"] = Value::Null;
+    assert!(read(&missing, Some(&digest)).is_err());
+    let mut remapped = value;
+    remapped["groups"][0]["primary"]["target"] = json!(format!("aarch64/{ARCH}"));
+    assert!(read(&remapped, Some(&digest)).is_err());
+    Ok(())
+}
+
+#[test]
+fn legacy_manifest_derives_canonical_rpm_path_with_no_build_reopen() -> Result<()> {
+    let inputs = [("x86_64".parse()?, 5)].into();
+    let old = json!({
+        "inputs": &inputs,
+        "files": [{
+            "arch": "x86_64",
+            "package": "hello",
+            "filename": RPM,
+            "binary_id": 5,
+            "sha256": "e".repeat(64),
+            "size": 1024
+        }]
+    });
+    let decoded = Manifest::read(&serde_json::to_vec(&old)?, &inputs, None)?;
+    let group = &decoded.groups[0];
+    assert_eq!(group.primary.target, "noarch/hello-1-1.noarch.rpm");
+    assert!(
+        !group.from_build,
+        "legacy snapshots must survive build-view cleanup"
+    );
+    Ok(())
+}
+
+#[test]
+fn same_size_rebuild_with_new_bytes_disables_metadata_reuse() -> Result<()> {
+    let format = PublishedFormat::RpmMd;
+    let old = [group(format, "x86_64", "hello", RPM, "a")?];
+    let new = [group(format, "x86_64", "hello", RPM, "b")?];
+    assert!(!reusable(&old, &new));
+    Ok(())
+}
+
+#[test]
+fn content_verification_rejects_same_length_corruption() -> Result<()> {
+    use std::io::{Seek as _, SeekFrom};
+
+    let path = file(
+        PublishedFormat::RpmMd,
+        &"x86_64".parse()?,
+        RPM,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".parse()?,
+    )?;
+    for (bytes, valid) in [(b"abc", true), (b"bad", false)] {
+        let mut entry = tempfile::tempfile()?;
+        entry.write_all(bytes)?;
+        entry.seek(SeekFrom::Start(0))?;
+        assert_eq!(path.verify(entry, &mut [0; 2]).is_ok(), valid);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rotated_key_rejects_an_intact_package_and_sidecar() -> Result<()> {
+    use obsr_storage_client::sign::{proto::SignatureType, testing::TestSigner};
+    use sha2::Digest as _;
+    use std::io::Seek as _;
+
+    let signer = TestSigner::new().await?;
+    let client = signer.client();
+    let signed = client
+        .prepare("Example", SignatureType::Binary, None)
+        .await?
+        .digest(b"abc")?
+        .sign(&client)
+        .await?;
+    let packet = signed.to_binary()?;
+    let arch = "x86_64".parse()?;
+    let artifact = |name: &str, data: &[u8]| -> Result<_> {
+        let digest = hex::encode(sha2::Sha256::digest(data)).parse()?;
+        let mut item = file(PublishedFormat::Arch, &arch, name, digest)?;
+        item.size = data.len() as u64;
+        Ok(item)
+    };
+    let package = artifact(ARCH, b"abc")?;
+    let signature = artifact(ARCH_SIG, &packet)?;
+    let pinned = |data: &[u8]| -> Result<_> {
+        let mut fd = tempfile::tempfile()?;
+        fd.write_all(data)?;
+        fd.rewind()?;
+        Ok(fd)
+    };
+    package.verify_signed(
+        pinned(b"abc")?,
+        &signature,
+        pinned(&packet)?,
+        signer.public_key(),
+        signed.fingerprint(),
+    )?;
+    let rotated = TestSigner::with_seed(1_600_000_001).await?;
+    let key = rotated
+        .client()
+        .prepare("Example", SignatureType::Binary, None)
+        .await?;
+    assert!(
+        package
+            .verify_signed(
+                pinned(b"abc")?,
+                &signature,
+                pinned(&packet)?,
+                rotated.public_key(),
+                key.fingerprint()
+            )
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn source_rules_follow_the_base_package_but_not_a_generated_sibling() -> Result<()> {
+    assert_eq!(base_package(&"lib:python3".parse()?), "lib");
+    assert_eq!(base_package(&"_product:foo".parse()?), "_product:foo");
+    for suffix in [
+        "1.src",
+        "1.nosrc",
+        "debuginfo-1.x86_64",
+        "debugsource-1.x86_64",
+    ] {
+        let group = group(
+            PublishedFormat::RpmMd,
+            "x86_64",
+            "lib",
+            &format!("lib-{suffix}.rpm"),
+            "e",
+        )?;
+        assert!(group.source_sensitive(PublishedFormat::RpmMd), "{suffix}");
+    }
+    Ok(())
+}

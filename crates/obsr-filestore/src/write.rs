@@ -234,6 +234,53 @@ impl ObjectWriter {
         .await
     }
 
+    /// Verifies the staged bytes, syncs them, and renames the file without replacing a destination.
+    ///
+    /// The verifier receives a read-only descriptor before the file has any destination name.
+    ///
+    /// # Errors
+    ///
+    /// Fails on verification failure, an incomplete write, unsafe paths, an occupied
+    /// destination, or a filesystem error. Once the rename starts it cannot be cancelled.
+    pub async fn commit_new_verified<E>(
+        self,
+        path: &VolumePath,
+        verify: impl FnOnce(&mut File) -> Result<(), E> + Send + 'static,
+    ) -> Result<ObjectInfo, E>
+    where
+        E: From<StoreError> + Send + 'static,
+    {
+        let info = self.info();
+        let staged = self.staged.ok_or(StoreError::IncompleteWrite)?;
+        let mut staged = tokio::task::spawn_blocking(move || {
+            let volume = &staged.entry.volume;
+            let mut reader = open_regular(&volume.0.stage, &staged.entry.name, volume.0.device)?;
+            if reader.metadata().map_err(StoreError::from)?.len() != info.size {
+                return Err(StoreError::IncompleteWrite.into());
+            }
+            verify(&mut reader)?;
+            staged.file.sync_all().map_err(StoreError::from)?;
+            Ok::<_, E>(staged)
+        })
+        .await
+        .map_err(StoreError::from)??;
+
+        // Verification can scan a large source, so take the tree/path locks only for publication.
+        let locks = staged.entry.volume.lock_path(path).await;
+        let path = path.clone();
+        blocking(move || {
+            let _locks = locks;
+            let parent = staged.entry.volume.ensure_parent(&path)?;
+            let name = path.split_parent().1;
+            staged
+                .entry
+                .publish(&parent, name, RenameFlags::NOREPLACE)?;
+            Ok(info)
+        })
+        .await
+        .map_err(E::from)
+    }
+
     /// Durably replaces a file only if it still names the pinned regular file.
     ///
     /// Returns `false` without publishing if another writer replaced the inode.

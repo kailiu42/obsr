@@ -14,6 +14,7 @@ module publish_mbt {
     allowed(faults, e.kind, SIM) and canPub(p, e, SIM) and
       (e.kind != "GC" or aged.contains(e.j)))
   // Bias some steps toward reaching Seal/Switch before spending all faults.
+  // PolicyChange is a real write without an import or withdrawal.
   val forward = choices.filter(e =>
     not(crashes.contains(e.kind)) and not(disruptions.contains(e.kind)))
   action ReplayEvent = {

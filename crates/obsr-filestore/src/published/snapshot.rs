@@ -1,4 +1,5 @@
 use std::{
+    fs::File,
     io::{self, Read as _, Write as _},
     os::fd::OwnedFd,
     path::PathBuf,
@@ -6,24 +7,24 @@ use std::{
 };
 
 use obsr_model::types::{Arch, Attempt, JobId, MultibuildName};
-use rustix::fs::{self, AtFlags, Dev, Dir, FileType, RenameFlags};
+use rustix::fs::{self, AtFlags, Dev, Dir, FileType, Mode, OFlags, RenameFlags};
 
 use crate::{
-    StoreError, VolumePath,
-    layout::RepoLayout,
-    path::valid_component,
+    StoreError,
+    layout::{PACKAGE_SUCCESS_JOB, RepoLayout},
     volume::{
-        dot_entry, entry_stat, entry_type, new_directory, new_file, open_child, open_regular, walk,
+        FILE_FLAGS, check_device, dot_entry, entry_stat, entry_type, new_directory, new_file,
+        open_child, open_regular, walk,
     },
 };
 
-use super::{MANIFEST, PrpDir, PublishArea, SnapshotName, TREE, ensure_directory};
+use super::{MANIFEST, PrpDir, PublishArea, PublishedPath, SnapshotName, TREE, ensure_directory};
 
 /// A pinned, read-only package directory from the current build view.
 #[derive(Debug)]
 pub struct BuildReader {
+    area: PublishArea,
     dir: OwnedFd,
-    device: Dev,
 }
 
 impl PublishArea {
@@ -46,30 +47,42 @@ impl PublishArea {
         let dir = walk(&self.0.root, Some(path.as_str()), |parent, component| {
             open_child(parent, component, device)
         })?;
-        Ok(BuildReader { dir, device })
+        Ok(BuildReader {
+            area: self.clone(),
+            dir,
+        })
     }
 }
 
 impl BuildReader {
-    /// Checks the immutable attempt marker in the pinned build directory.
+    /// Checks which attempt produced the artifacts in the pinned build directory.
     ///
-    /// The caller must check the marker before linking any of that package view's RPMs.
+    /// Failed and unchanged imports preserve the successful artifact producer.
+    /// Only legacy views without that marker fall back to the last import marker.
+    /// The caller must check the producer before linking artifacts.
     ///
     /// # Errors
     ///
     /// Fails if the marker is missing, is not a regular file, or cannot be read.
     pub fn matches_job(&self, job: JobId, attempt: Attempt) -> Result<bool, StoreError> {
-        let expected = format!("{job}/{attempt}");
         // A signed i64, slash and unsigned u32 use no more than 31 ASCII bytes.
-        let mut actual = [0; 31];
-        let actual = &mut actual[..expected.len()];
-        let mut file = open_regular(&self.dir, ".job", self.device)?;
-        match file.read_exact(actual) {
+        const MAX_MARKER_LEN: usize = 31;
+        let mut expected = [0; MAX_MARKER_LEN];
+        let mut remaining = expected.as_mut_slice();
+        write!(remaining, "{job}/{attempt}")?;
+        let len = MAX_MARKER_LEN - remaining.len();
+        let mut actual = [0; MAX_MARKER_LEN];
+        let device = self.area.0.device;
+        let mut file = match open_regular(&self.dir, PACKAGE_SUCCESS_JOB, device) {
+            Err(StoreError::NotFound) => open_regular(&self.dir, ".job", device)?,
+            result => result?,
+        };
+        match file.read_exact(&mut actual[..len]) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
             Err(error) => return Err(error.into()),
         }
-        Ok(actual == expected.as_bytes() && file.read(&mut [0])? == 0)
+        Ok(actual[..len] == expected[..len] && file.read(&mut [0])? == 0)
     }
 }
 
@@ -164,29 +177,33 @@ impl StagedSnapshot {
         Ok(())
     }
 
-    /// Links an RPM from a package directory after its job marker has been checked.
+    /// Links an artifact from a package directory after its producer has been checked.
+    ///
+    /// Returns the pinned regular file linked into the tree so callers can verify it.
     ///
     /// # Errors
     ///
-    /// Fails for a non-RPM basename, missing or unsafe entries, a size mismatch,
+    /// Fails for a different volume, missing or unsafe entries, a size mismatch,
     /// an existing destination, or a filesystem error.
     pub fn link_build(
         &self,
         source: &BuildReader,
-        name: &str,
-        destination: &VolumePath,
+        path: &PublishedPath,
         size: u64,
-    ) -> Result<(), StoreError> {
-        if !valid_component(name) || !name.ends_with(".rpm") {
-            return Err(StoreError::InvalidPath);
-        }
-        if source.device != self.repo.device() {
+    ) -> Result<File, StoreError> {
+        let target = &self.repo.0.area;
+        if source.area.0.device != target.0.device
+            || (!Arc::ptr_eq(&source.area.0, &target.0)
+                && fs::fstat(&source.area.0.root)?.st_ino != fs::fstat(&target.0.root)?.st_ino)
+        {
             return Err(StoreError::CrossDevice);
         }
-        self.link(&source.dir, name, destination, size)
+        self.link(&source.dir, path, size)
     }
 
-    /// Carries over a file from an earlier sealed snapshot of this repository.
+    /// Carries over an artifact at the same typed path from an earlier snapshot.
+    ///
+    /// Returns the pinned regular file linked into the tree so callers can verify it.
     ///
     /// # Errors
     ///
@@ -195,10 +212,9 @@ impl StagedSnapshot {
     pub fn link_snapshot(
         &self,
         source: &SealedSnapshot,
-        source_path: &VolumePath,
-        destination: &VolumePath,
+        path: &PublishedPath,
         size: u64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<File, StoreError> {
         let device = self.repo.device();
         if source.repo.device() != device {
             return Err(StoreError::CrossDevice);
@@ -208,47 +224,30 @@ impl StagedSnapshot {
         {
             return Err(StoreError::InvalidPath);
         }
-        let (parent, name) = source_path.split_parent();
-        if parent.is_some() {
-            let dir = walk(&source.tree, parent, |parent, component| {
-                open_child(parent, component, device)
-            })?;
-            self.link(&dir, name, destination, size)
-        } else {
-            self.link(&source.tree, name, destination, size)
-        }
+        let dir = open_child(&source.tree, path.directory(), device)?;
+        self.link(&dir, path, size)
     }
 
-    fn link(
-        &self,
-        source: &OwnedFd,
-        name: &str,
-        destination: &VolumePath,
-        size: u64,
-    ) -> Result<(), StoreError> {
+    fn link(&self, source: &OwnedFd, path: &PublishedPath, size: u64) -> Result<File, StoreError> {
         let device = self.repo.device();
-        let origin = entry_stat(source, name, device)?;
+        let name = path.filename();
+        let file = fs::openat(source, name, OFlags::RDONLY | FILE_FLAGS, Mode::empty())?;
+        let origin = fs::fstat(&file)?;
+        check_device(&origin, device)?;
         if FileType::from_raw_mode(origin.st_mode) != FileType::RegularFile
             || u64::try_from(origin.st_size) != Ok(size)
         {
             return Err(StoreError::UnexpectedEntry);
         }
-        let (parent, dest_name) = destination.split_parent();
-        let dir = parent
-            .map(|parent| {
-                walk(&self.tree, Some(parent), |dir, component| {
-                    ensure_directory(dir, component, device)
-                })
-            })
-            .transpose()?;
-        let dest = dir.as_ref().unwrap_or(&self.tree);
-        fs::linkat(source, name, dest, dest_name, AtFlags::empty())?;
-        let linked = entry_stat(dest, dest_name, device)?;
+        let dest = ensure_directory(&self.tree, path.directory(), device)?;
+        fs::linkat(source, name, &dest, name, AtFlags::empty())?;
+        let linked = entry_stat(&dest, name, device)?;
+        // The source name may have changed after open; only retain the pinned inode.
         if linked.st_ino != origin.st_ino || u64::try_from(linked.st_size) != Ok(size) {
-            fs::unlinkat(dest, dest_name, AtFlags::empty())?;
+            fs::unlinkat(&dest, name, AtFlags::empty())?;
             return Err(StoreError::UnexpectedEntry);
         }
-        Ok(())
+        Ok(File::from(file))
     }
 
     /// Syncs the staged contents bottom-up, then atomically seals the snapshot.

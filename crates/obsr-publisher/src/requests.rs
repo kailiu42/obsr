@@ -11,7 +11,10 @@ use obsr_db::build;
 use obsr_db::events::{Event, EventConsumer};
 use obsr_db::lease::Claim;
 use obsr_db::pool::Db;
-use obsr_db::publish::{PgPublishedRepos, PublishError, PublishState, PublishedRepoRepository};
+use obsr_db::publish::{
+    PgPublishedRepos, PublishError, PublishInputs, PublishState, PublishedRepo,
+    PublishedRepoRepository,
+};
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_db::storage::{PgStorageShards, ShardKind, StorageShardRepository};
 use obsr_db::tasks::{
@@ -258,11 +261,21 @@ impl Publisher {
         {
             return Ok(false);
         }
+        self.needed(conn, id, row.as_ref()).await
+    }
+
+    async fn needed(
+        &self,
+        conn: &mut PgConnection,
+        id: i64,
+        row: Option<&PublishedRepo>,
+    ) -> Result<bool> {
         let serving = row
-            .as_ref()
             .is_some_and(|r| r.current_snapshot.is_some() && r.state != PublishState::Unpublished);
-        let inputs = row.map(|r| r.inputs).unwrap_or_default();
-        round::needed(conn, id, self.shard_id, &inputs, serving).await
+        let empty = PublishInputs::new();
+        let inputs = row.map_or(&empty, |r| &r.inputs);
+        let policy_digest = row.and_then(|r| r.policy_digest.as_ref());
+        round::needed(conn, id, self.shard_id, inputs, policy_digest, serving).await
     }
 
     pub(crate) async fn begin(&self, id: i64, fence: Option<i64>) -> Result<Option<i64>> {
@@ -283,8 +296,14 @@ impl Publisher {
     }
 
     pub(crate) async fn covered(&self, id: i64, fence: Option<i64>) -> Result<bool> {
-        let mut conn = self.db.pool().acquire().await?;
-        Ok(!self.pending(&mut conn, id, fence).await?)
+        let mut tx = self
+            .db
+            .pool()
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let covered = !self.pending(&mut tx, id, fence).await?;
+        tx.commit().await?;
+        Ok(covered)
     }
 
     /// Processes one durable request. Success means the queue may acknowledge it.
@@ -346,17 +365,12 @@ impl Publisher {
 
     async fn maintain(&self, id: i64) -> Result<()> {
         reconcile::recover(&self.area, &self.db, id).await?;
-        let mut conn = self.db.pool().acquire().await?;
-        if let Some(row) = PgPublishedRepos.get(&mut conn, id).await?
+        let mut tx = self.db.pool().begin().await?;
+        // The scan must enqueue against the same fence used to decide demand.
+        advisory::xact_lock(&mut tx, crate::PUBLISH_REQUEST, &id.to_string()).await?;
+        if let Some(row) = PgPublishedRepos.get(&mut tx, id).await?
             && row.state != PublishState::Unpublished
-            && round::needed(
-                &mut conn,
-                id,
-                self.shard_id,
-                &row.inputs,
-                row.current_snapshot.is_some(),
-            )
-            .await?
+            && self.needed(&mut tx, id, Some(&row)).await?
         {
             // Limit recovery work during a prolonged outage. Unlike scan hints,
             // outbox requests carry distinct production fences and never coalesce.
@@ -365,9 +379,10 @@ impl Publisher {
                 repository_id: id,
                 fence: Some(row.generation),
             }
-            .enqueue(&mut conn, self.shard_id, Some(&key))
+            .enqueue(&mut tx, self.shard_id, Some(&key))
             .await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 }

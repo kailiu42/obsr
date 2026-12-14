@@ -2,7 +2,7 @@
 
 use std::time::SystemTime;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use obsr_db::{
     pool::Db,
     publish::{PgPublishedRepos, PublishedRepoRepository},
@@ -50,16 +50,15 @@ pub(crate) async fn with_authority(
     apply: impl FnOnce(&PrpLock, &Authority) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let area = area.clone();
-    let Some(repository) =
-        tokio::task::spawn_blocking(move || area.existing_repository(id)).await??
-    else {
-        return Ok(());
-    };
-    let lock = match repository.lock().await {
-        Ok(lock) => lock,
-        // Another sweep retired the empty directory before we got its lock.
-        Err(StoreError::NotFound) => return Ok(()),
-        Err(error) => return Err(error).context("locking publication directory"),
+    let repository = tokio::task::spawn_blocking(move || area.existing_repository(id)).await??;
+    let lock = match repository {
+        Some(repository) => match repository.lock().await {
+            Ok(lock) => Some(lock),
+            // Another sweep can retire an empty directory before we lock it.
+            Err(StoreError::NotFound) => None,
+            Err(error) => return Err(error).context("locking publication directory"),
+        },
+        None => None,
     };
 
     // A round's earlier read may predate a committed Switch or Unpublish.
@@ -75,6 +74,15 @@ pub(crate) async fn with_authority(
             .map(|name| name.parse())
             .transpose()
             .context("invalid committed snapshot name")?,
+    };
+    let Some(lock) = lock else {
+        // A committed serving pointer is not covered when its volume tree
+        // has disappeared. Failing here leaves the durable request retryable.
+        ensure!(
+            authority.snapshot.is_none(),
+            "publication directory missing for committed snapshot"
+        );
+        return Ok(());
     };
     // Transfer the lock to the blocking operation so cancellation of the caller
     // cannot let another sweep or flip interleave with unfinished disk writes.

@@ -7,6 +7,7 @@
 
 mod gc;
 mod metadata;
+mod policy;
 mod reconcile;
 mod repo_file;
 mod requests;

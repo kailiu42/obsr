@@ -1,5 +1,6 @@
 //! Two sealed, independently importable successful builds on one real shard.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
@@ -10,6 +11,7 @@ use anyhow::{Context, Result, ensure};
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use md5::{Digest as _, Md5};
+use obsr_db::build::binaries::{BinaryKind, BinaryRepository as _, PgBinaries};
 use obsr_db::build::jobs::{
     BuildJobRepository, BuildJobSelector, CancelMode, JobAttempt, NewBuildJob, PgBuildJobQueue,
     PgBuildJobs,
@@ -19,6 +21,7 @@ use obsr_db::build::{SchedulerEpoch, Target, resolve_target};
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::leader::{LeaderElector, Leadership};
 use obsr_db::pool::Db;
+use obsr_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository as _, WrappedSecret};
 use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
 use obsr_db::source::packages::{PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
@@ -35,6 +38,7 @@ use obsr_repostore::{Repostore, VolumeSettings};
 use obsr_storage_client::server::auth::{
     AuthError, CallerAuthenticator, ServiceTokenVerifier, Verification,
 };
+use obsr_storage_client::sign::testing::TestSigner;
 use obsr_storage_client::v1::{CommitFile, CommitRequest, CommitResponse};
 use obsr_storage_client::{ShardEndpoint, ShardId, ShardKind};
 use sha2::Sha256;
@@ -47,11 +51,17 @@ const ARCH: &str = "x86_64";
 const REPO: &str = "standard";
 const CHECKSUM: &str = "0123456789abcdef0123456789abcdef";
 const SERVICE: &str = "fixture-service";
-type Rpm = (&'static str, &'static [u8]);
-static RPMS: [Rpm; 2] = [
+type PackageFile = (&'static str, &'static [u8]);
+static RPMS: [PackageFile; 2] = [
     ("first.rpm", include_bytes!("../data/fixture-1.rpm")),
     ("second.rpm", include_bytes!("../data/fixture-2.rpm")),
 ];
+const ARCH_PACKAGE: &str = "widget-1-1-x86_64.pkg.tar.gz";
+pub(super) const SIDECAR: &str = "widget-1-1-x86_64.pkg.tar.gz.sig";
+const ARCH_PACKAGES: [PackageFile; 1] = [(
+    ARCH_PACKAGE,
+    include_bytes!("../data/widget-1-1-x86_64.pkg.tar.gz"),
+)];
 
 struct InternalService;
 
@@ -71,8 +81,52 @@ pub(super) struct Job {
     pub attempt: JobAttempt,
     pub package: MultibuildName,
     pub task: i64,
-    pub rpms: &'static [Rpm],
+    pub files: &'static [PackageFile],
     pub ticks: u8,
+    pub linked_attempt: i32,
+}
+
+impl Job {
+    pub fn has_companion(&self) -> bool {
+        self.files[0].0 == ARCH_PACKAGE
+    }
+
+    pub fn attempts(&self, root: &Path) -> Result<BTreeMap<i32, bool>> {
+        let first = RepoLayout::signed_attempt(self.attempt.id, self.attempt.attempt, 1)?;
+        let path = root.join(first.as_str());
+        let path = path.parent().context("missing signed output parent")?;
+        let mut outputs = BTreeMap::new();
+        if !path.try_exists()? {
+            return Ok(outputs);
+        }
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            ensure!(
+                entry.file_type()?.is_dir(),
+                "not an attempt directory: {entry:?}"
+            );
+            let name = entry.file_name();
+            let attempt: i32 = name.to_str().context("non-UTF-8 attempt")?.parse()?;
+            ensure!(attempt > 0, "invalid output attempt {attempt}");
+            let mut written = false;
+            for file in fs::read_dir(entry.path())? {
+                let file = file?;
+                ensure!(
+                    file.file_name() == SIDECAR && file.file_type()?.is_file(),
+                    "unexpected signed output: {file:?}"
+                );
+                written = true;
+            }
+            outputs.insert(attempt, written);
+        }
+        Ok(outputs)
+    }
+
+    pub fn sidecar(&self, root: &Path, attempt: i32) -> Result<std::path::PathBuf> {
+        let file =
+            RepoLayout::signed_file(self.attempt.id, self.attempt.attempt, attempt, SIDECAR)?;
+        Ok(root.join(file.as_str()))
+    }
 }
 
 pub(super) struct Fixture {
@@ -155,10 +209,13 @@ impl Fixture {
         let dir = tempfile::tempdir()?;
         let shard = project.repo_shard_id;
         let store = open(db, dir.path(), shard).await?;
-        let seed = async |name: &str, rpms: &'static [Rpm]| {
-            commit(db, dir.path(), &store, &target, &epoch, name, rpms).await
+        let seed = async |name: &str, files: &'static [PackageFile]| {
+            commit(db, dir.path(), &store, &target, &epoch, name, files).await
         };
-        let jobs = [seed("alpha", &RPMS).await?, seed("beta", &RPMS[..1]).await?];
+        let jobs = [
+            seed("alpha", &RPMS).await?,
+            seed("beta", &ARCH_PACKAGES).await?,
+        ];
         Ok(Self {
             jobs,
             target,
@@ -172,6 +229,28 @@ impl Fixture {
 
     pub fn store(&self) -> &Repostore {
         self.store.as_ref().expect("store is open between steps")
+    }
+
+    pub async fn install_key(&self, signer: &TestSigner, fingerprint: &str) -> Result<()> {
+        let mut tx = self.pg.db().pool().begin().await?;
+        PgSigningKeys
+            .create_or_replace(
+                &mut tx,
+                None,
+                &NewSigningKey {
+                    fingerprint,
+                    algorithm: "RSA",
+                    key_size: 2048,
+                    user_id: "OBSR test signing key <signer@example.invalid>",
+                    public_key: signer.public_key(),
+                    ssl_certificate: None,
+                    expires_at: None,
+                },
+                &WrappedSecret::new("fixture".into(), vec![1]),
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn recover(&mut self, i: usize) -> Result<()> {
@@ -200,7 +279,7 @@ impl Fixture {
         Ok(())
     }
 
-    pub async fn import(&self, j: usize) -> Result<()> {
+    pub async fn import(&mut self, j: usize) -> Result<()> {
         let lock = self.isolate(j).await?;
         let job = &self.jobs[j - 1];
         let files = RepoLayout::job_files(job.attempt.id, job.attempt.attempt)?;
@@ -211,12 +290,24 @@ impl Fixture {
         // The importer removes the sealed tree. Retain inode identities
         // across the call so a copied/replaced package cannot pass as linked.
         let mut inodes = [0; RPMS.len()];
-        for (index, &(name, _)) in job.rpms.iter().enumerate() {
+        for (index, &(name, _)) in job.files.iter().enumerate() {
             inodes[index] = fs::metadata(files.join(name))?.ino();
+        }
+        let mut companions = BTreeMap::new();
+        if job.has_companion() {
+            for (attempt, written) in job.attempts(self.dir.path())? {
+                if written {
+                    let previous = companions.insert(
+                        fs::metadata(job.sidecar(self.dir.path(), attempt)?)?.ino(),
+                        attempt,
+                    );
+                    ensure!(previous.is_none(), "attempts shared a signature inode");
+                }
+            }
         }
         ensure!(steps::import_one(self.store()).await?);
         lock.rollback().await?;
-        for (index, &(name, _)) in job.rpms.iter().enumerate() {
+        for (index, &(name, _)) in job.files.iter().enumerate() {
             let path = view.join(name);
             if path.try_exists()? {
                 ensure!(
@@ -224,6 +315,33 @@ impl Fixture {
                     "not linked: {name}"
                 );
             }
+        }
+        let path = view.join(SIDECAR);
+        if path.try_exists()? {
+            let attempt = *companions
+                .get(&fs::symlink_metadata(path)?.ino())
+                .context("import did not link a private output")?;
+            let mut conn = self.pg.db().pool().acquire().await?;
+            let entries = PgBinaries
+                .list_package(&mut conn, target, &job.package.clone().into())
+                .await?;
+            let [package, signature] = entries.as_slice() else {
+                anyhow::bail!("expected package and sidecar: {entries:?}");
+            };
+            ensure!(
+                package.file.filename.as_str() == ARCH_PACKAGE
+                    && matches!(package.file.kind, BinaryKind::Package(_))
+            );
+            ensure!(
+                signature.file.filename.as_str() == SIDECAR
+                    && matches!(signature.file.kind, BinaryKind::Other)
+            );
+            let full = PgBinaries.list_full(&mut conn, target).await?;
+            ensure!(
+                full.iter()
+                    .all(|entry| entry.binary.file.filename.as_str() != SIDECAR)
+            );
+            self.jobs[j - 1].linked_attempt = attempt;
         }
         Ok(())
     }
@@ -289,7 +407,7 @@ async fn commit(
     target: &Target,
     epoch: &SchedulerEpoch,
     name: &str,
-    rpms: &'static [Rpm],
+    packages: &'static [PackageFile],
 ) -> Result<Job> {
     let package = name.parse()?;
     let meta = format!("{CHECKSUM}  {name}\n");
@@ -338,7 +456,7 @@ async fn commit(
     let incoming = root.join(RepoLayout::incoming_attempt(id, lease.job.attempt)?.as_str());
     fs::create_dir_all(&incoming)?;
     let mut files = Vec::new();
-    for (name, bytes) in rpms.iter().copied().chain([
+    for (name, bytes) in packages.iter().copied().chain([
         ("meta", meta.as_bytes()),
         ("logfile", b"build ok\n".as_slice()),
     ]) {
@@ -383,8 +501,9 @@ async fn commit(
         attempt: lease.job,
         package,
         task,
-        rpms,
+        files: packages,
         ticks: 0,
+        linked_attempt: 0,
     })
 }
 

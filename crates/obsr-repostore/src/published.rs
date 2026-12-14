@@ -185,8 +185,8 @@ async fn serve(
             | StoreError::CrossDevice => not_found(),
             other => internal_error(other),
         })?;
-    match entry {
-        PublishedEntry::Directory(entries) => Ok(match audience {
+    let mut response = match entry {
+        PublishedEntry::Directory(entries) => match audience {
             Audience::Service => Json(
                 entries
                     .into_iter()
@@ -199,20 +199,19 @@ async fn serve(
             )
             .into_response(),
             Audience::Public(path) => index(path, &entries).into_response(),
-        }),
+        },
         PublishedEntry::File(reader) => {
             if tail.ends_with('/') {
                 return Err(not_found().into());
             }
-            let mut response = serve_unindexed(reader, method, headers).await?;
-            if tail.starts_with("repodata/repomd.xml") {
-                response
-                    .headers_mut()
-                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-            }
-            Ok(response)
+            serve_unindexed(reader, method, headers).await?
         }
-    }
+    };
+    // Even a package basename can be replaced or withdrawn when current changes.
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    Ok(response)
 }
 
 fn index(path: &str, entries: &[PublishedListEntry]) -> Html<String> {

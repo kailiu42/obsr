@@ -108,7 +108,7 @@ async fn publishes_once_and_carries_over_only_the_last_finished_view() -> Result
 }
 
 #[tokio::test]
-async fn package_sourceaccess_and_arch_precedence_apply_before_linking() -> Result<()> {
+async fn package_sourceaccess_filters_before_deduplicating_same_content() -> Result<()> {
     let f = Fixture::start().await?;
     let mut protected = PackageMetaSpec::default();
     protected.children.flags.push(FlagSpec {
@@ -132,7 +132,7 @@ async fn package_sourceaccess_and_arch_precedence_apply_before_linking() -> Resu
     let mut files = vec![(FIRST, RPM1)];
     files.extend(private.map(|(_, name)| (name, RPM1)));
     f.replace(X86, 1, &files, RepoStateCode::Finished).await?;
-    f.replace(ARM, 2, &[(FIRST, RPM2)], RepoStateCode::Finished)
+    f.replace(ARM, 2, &[(FIRST, RPM1)], RepoStateCode::Finished)
         .await?;
     f.publisher.publish(f.id, None).await?;
     let tree = f.current()?.join("tree");
@@ -140,6 +140,25 @@ async fn package_sourceaccess_and_arch_precedence_apply_before_linking() -> Resu
     for (arch, name) in private {
         assert!(!tree.join(arch).join(name).try_exists()?, "leaked {name}");
     }
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn different_content_at_the_same_target_keeps_the_served_snapshot() -> Result<()> {
+    let f = Fixture::start().await?;
+    f.import(X86, 1).await?;
+    f.publisher.publish(f.id, None).await?;
+    let previous = f.current()?;
+    f.replace(ARM, 2, &[(FIRST, RPM2)], RepoStateCode::Finished)
+        .await?;
+    f.publisher
+        .publish(f.id, None)
+        .await
+        .expect_err("conflicting content must not be resolved by architecture precedence");
+    assert_eq!(f.current()?, previous);
+    assert_eq!(fs::read(previous.join("tree/noarch").join(FIRST))?, RPM1);
+    verify_metadata(&previous.join("tree"))?;
     f.close().await;
     Ok(())
 }

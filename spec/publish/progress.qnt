@@ -7,9 +7,10 @@ module publish_progress_relation {
 
   // Initially each input can be imported once and withdrawn once in each
   // of two publication epochs (the extra epoch needs a whole unpublish).
+  // One additional request can change policy without advancing any inputs.
   pure val actorRankRadix = ids.size() * 13 + 1
   pure val startProgress: Progress = {
-    fuel: ((TLC.budget + 3 * ids.size() + 1) * MAX_GEN - 1) * 4 * actorRankRadix,
+    fuel: ((TLC.budget + 3 * ids.size() + 2) * MAX_GEN - 1) * 4 * actorRankRadix,
     dirty: false, owed: false
   }
   pure def validProgress(a: Progress): bool = all {

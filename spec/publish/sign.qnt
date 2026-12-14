@@ -11,8 +11,8 @@ module signing {
   // tracked independently of the retry counter to check budget exhaustion.
   type SignJob = {
     status: str, task: str, attempt: int, deferrals: int, lease: int,
-    files: int, signed: Set[int],
-    archive: str, linked: Set[int], importedSigned: bool, finishes: int,
+    files: int, signed: Set[int], staged: int -> Set[int], winner: int,
+    archive: str, linked: Set[int], linkedAttempt: int, importedSigned: bool, finishes: int,
     reaped: int, exhausted: bool
   }
   type SignExecutor = { stage: str, job: int, attempt: int, file: int }
@@ -27,7 +27,8 @@ module signing {
   pure val signInit: SignState = {
     jobs: ids.mapBy(_ => {
       status: "signing", task: "pending", attempt: 0, deferrals: 0, lease: 0,
-      files: 1, signed: Set(), archive: "none", linked: Set(), importedSigned: true, finishes: 0,
+      files: 1, signed: Set(), staged: Map(), winner: 0,
+      archive: "none", linked: Set(), linkedAttempt: 0, importedSigned: true, finishes: 0,
       reaped: 0, exhausted: false
     }),
     executors: ids.mapBy(_ => signIdle),
@@ -43,16 +44,32 @@ module signing {
     ids.forall(j => Set("succeeded", "failed", "cancelled").contains(s.jobs.get(j).task))
 
   pure def allSigned(row: SignJob): bool = 1.to(row.files).subseteq(row.signed)
+  // Job 1 exercises in-place RPM signing; job 2 produces detached companions.
+  pure def hasCompanions(j: int): bool = j == 2
+  pure def attemptOutputs(row: SignJob, n: int): Set[int] =
+    if (row.staged.keys().contains(n)) row.staged.get(n) else Set()
 
-  // Import links the current inodes. A later rename in the sealed job tree
-  // cannot change those links, even if the writer no longer owns the task.
+  // Imported outputs record the actual supplying attempt, not just the number
+  // of signed files. A stale attempt can leave an equally complete directory.
   pure def ps2Sign(s: SignState): bool =
-    ids.forall(j => s.jobs.get(j).importedSigned)
+    ids.forall(j => {
+      val row = s.jobs.get(j)
+      if (row.archive == "success") all {
+        row.importedSigned,
+        row.linked == 1.to(row.files),
+        if (hasCompanions(j)) row.linkedAttempt == row.winner and row.winner > 0
+        else row.linkedAttempt == 0,
+      } else row.linked == Set() and row.linkedAttempt == 0
+    })
 
   pure def ps3(s: SignState): bool =
     s.lateWriteValid and s.deferFenced and ids.forall(j => {
       val row = s.jobs.get(j)
-      row.finishes <= 1 and (row.task != "succeeded" or allSigned(row))
+      row.finishes <= 1 and
+        (if (row.task != "succeeded") row.winner == 0
+         else if (hasCompanions(j)) row.winner == row.attempt and
+           attemptOutputs(row, row.winner) == 1.to(row.files)
+         else row.winner == 0 and allSigned(row))
     })
 
   pure def signEdges(s: SignState): Set[(str, str)] = s.taskEdges
@@ -118,12 +135,15 @@ module signing {
           val row = s.jobs.get(executor.job)
           not(liveSignLease(row, executor)) or row.lease < signLeaseTicks
         }
-      } else if (e.kind == "Prepare") executor.stage == "claimed"
+      } else if (e.kind == "Prepare") executor.stage == "claimed" and not(hasCompanions(executor.job))
       else if (e.kind == "Defer") Set("claimed", "prepared", "params").contains(executor.stage)
       else if (e.kind == "SignParams") executor.stage == "prepared" and signerOk(s)
       else if (e.kind == "SignDigest" or e.kind == "BackendError")
         executor.stage == "params" and signerOk(s)
-      else if (e.kind == "WriteBack") Set("digest", "badDigest").contains(executor.stage)
+      else if (e.kind == "WriteBack")
+        if (hasCompanions(executor.job))
+          executor.stage == "claimed" and signerOk(s) and s.jobs.get(executor.job).status == "signing"
+        else Set("digest", "badDigest").contains(executor.stage)
       else if (e.kind == "Complete") {
         executor.stage == "ready" or
           (executor.stage == "digest" and c.bugs.contains("complete_before_writeback"))
@@ -172,11 +192,19 @@ module signing {
       // contain no binary links and do not advance the imported version.
       val row = s.jobs.get(e.j)
       val success = row.task == "succeeded"
-      val linked = if (success) 1.to(row.files) else Set()
+      val sourceAttempt = if (success and hasCompanions(e.j)) {
+        if (c.bugs.contains("import_uncommitted_outputs"))
+          row.staged.keys().fold(row.winner, (n, other) => if (other < n) other else n)
+        else row.winner
+      } else 0
+      val linked = if (not(success)) Set()
+        else if (hasCompanions(e.j)) attemptOutputs(row, sourceAttempt)
+        else 1.to(row.files)
       val archived = row.with("status", "done")
         .with("archive", if (success) "success" else "failure")
         .with("linked", linked)
-        .with("importedSigned", linked.subseteq(row.signed))
+        .with("linkedAttempt", sourceAttempt)
+        .with("importedSigned", hasCompanions(e.j) or linked.subseteq(row.signed))
       writeSignJob(s, e.j, archived)
     } else if (e.kind == "SignCrash") {
       // The executor loses the token and scratch state; PG and renames survive.
@@ -210,13 +238,17 @@ module signing {
                          else executor.with("stage", "prepared")
           setExecutor(s, e.i, prepared)
         } else if (e.kind == "WriteBack") {
-          // OBSR-21: temp file, fsync, rename, fsync directory. There is no PG
-          // fencing at rename; an old attempt may still write a valid signature.
-          val good = executor.stage == "digest"
+          // The detached helper streams, verifies and installs the batch in
+          // this attempt's directory. No lease CAS has happened yet.
+          val detached = hasCompanions(j)
+          val good = detached or executor.stage == "digest"
           val late = row.status != "signing" or not(liveSignLease(row, executor))
           val files = Set(executor.file)
           val signed = if (good) row.signed.union(files) else row.signed.exclude(files)
-          val written = s.with("jobs", s.jobs.set(j, row.with("signed", signed)))
+          val disk = if (detached)
+            row.with("staged", row.staged.put(executor.attempt, 1.to(row.files)))
+            else row.with("signed", signed)
+          val written = s.with("jobs", s.jobs.set(j, disk))
             .with("lateWrite", s.lateWrite or late)
             .with("lateWriteValid", s.lateWriteValid and (not(late) or good))
           setExecutor(written, e.i, advanceRpm(executor, row))
@@ -242,7 +274,12 @@ module signing {
           val settled = if (not(liveSignLease(row, executor))) s
                         else if (row.status != "signing")
                           writeSignJob(s, j, row.with("task", "cancelled").with("lease", 0))
-                        else writeSignJob(s, j, finishSignJob(row, outcome))
+                        else {
+                          val committed = if (outcome == "succeeded" and hasCompanions(j))
+                            row.with("winner", executor.attempt)
+                            else row
+                          writeSignJob(s, j, finishSignJob(committed, outcome))
+                        }
           setExecutor(settled, e.i, signIdle)
         } else {
           // PgSignTaskQueue::renew may fail after expiry or reassignment.
