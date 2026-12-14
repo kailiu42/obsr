@@ -734,7 +734,7 @@
             }
           },
           "409": {
-            "description": "The checked-in revision changed",
+            "description": "stale_revision: reload the checked-in files. upload_pending: commit or discard the pending XML upload before retrying; reloading alone will not resolve it.",
             "content": {
               "application/problem+json": {
                 "schema": {
