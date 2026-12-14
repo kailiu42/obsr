@@ -205,7 +205,11 @@ export function PackageOverviewPage() {
                   <SourceTime seconds={current.time} />
                 </p>
               )}
-              <SourceFiles canEdit={canEdit} baseRev={current?.rev ?? 0} />
+              <SourceFiles
+                key={`${project}/${pkg}`}
+                canEdit={canEdit}
+                baseRev={current?.rev ?? 0}
+              />
             </>
           ) : (
             <p>This package has no revisions.</p>
