@@ -50,10 +50,30 @@ entries in the kind guide and use `https://build.obsr.test:8443` below.
 
 Set `OBSR_LIVE_PROJECT` to a quiet public project with a repository and
 architecture, or omit it to use the first public project. To create one,
-enable the kind storage profile, then as `alice` send an authenticated
-`PUT /source/home:alice/_meta`
-with a title, description, maintainer `alice` and a repository containing
-`<arch>x86_64</arch>`.
+enable the kind storage profile and use **Projects → Create Project** as
+`alice`. Enter `home:alice`, add a repository and select `x86_64`.
+
+### Build hello from the browser
+
+Follow the [kind quickstart](../docs/quickstart.md#start-obsr) through
+cluster setup. Trust the development CA in a dedicated browser profile.
+Sign in as `alice` at `https://build.obsr.localhost:8443`.
+
+1. Create `home:alice` as above, or open the existing project. Under
+   **Repositories**, configure `standard` for `x86_64` and add a path to
+   project `obsr-quickstart:base`, repository `standard`.
+2. On **Overview**, select **Create Package** and enter `obsr-e2e-hello`.
+3. Select **Add File**, choose `obsr-e2e-hello.spec` and `hello.sh` from
+   the [hello fixture](../crates/obsr-compat-qa/e2e/fixtures/hello/) together,
+   enter a commit message and commit. **Revisions** should show
+   one new revision with the message and `alice` as author.
+4. Open the spec from **Overview**, edit and save with a new message.
+   Check the new revision before continuing.
+5. From the package **Overview**, select **Trigger Rebuild** and choose
+   `standard` and `x86_64`. Acceptance does not mean success:
+   follow **Build Results** until `succeeded` and open the build log.
+
+### Run live checks
 
 ```sh
 export OBSR_LIVE_URL=https://build.obsr.localhost:8443

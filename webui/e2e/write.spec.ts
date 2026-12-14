@@ -1,0 +1,365 @@
+import type { Page } from "@playwright/test";
+import { anonymous, authenticated } from "../src/test/fixtures";
+import { checkA11y, expect, test } from "./support/mockApi";
+
+const home = "home:alice";
+const homeOverview = `/project/show/${home}`;
+const packageOverview = `/package/show/${home}/hello`;
+const sourcePath = `/projects/${home}/packages/hello/files`;
+const repository = "openSUSE_Tumbleweed";
+
+async function expectPath(page: Page, path: string) {
+  await expect(page).toHaveURL(
+    (url) => decodeURIComponent(url.pathname) === path,
+  );
+}
+
+async function expectRevision(page: Page, rev: number, comment: string) {
+  await page.getByRole("link", { name: "Revisions", exact: true }).click();
+  const list = page.getByRole("listitem").filter({
+    has: page.getByRole("link", { name: `Revision ${rev}`, exact: true }),
+  });
+  await expect(list.getByText(comment, { exact: true })).toBeVisible();
+  await expect(list.getByText("alice", { exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: /^Revision \d+$/ })).toHaveCount(
+    rev,
+  );
+}
+
+test("creates a project and package, checks in source changes and rebuilds the package", async ({
+  page,
+}) => {
+  await page.goto("/project");
+  await expect(
+    page
+      .getByRole("banner")
+      .getByRole("button", { name: "alice", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("link", { name: "Create Project", exact: true }).click();
+  await expectPath(page, "/project/new");
+  await expect(page.getByRole("textbox", { name: "Project name" })).toHaveValue(
+    home,
+  );
+  await page
+    .getByRole("textbox", { name: "Title", exact: true })
+    .fill("Alice Builds");
+  await page
+    .getByRole("textbox", { name: "Description" })
+    .fill("My personal build project");
+  await page.getByRole("button", { name: "Add repository" }).click();
+  await page.getByRole("textbox", { name: "Repository name" }).fill(repository);
+  await page.getByRole("checkbox", { name: "x86_64" }).check();
+  await page.getByRole("checkbox", { name: "aarch64" }).check();
+  await checkA11y(page);
+  await page
+    .getByRole("button", { name: "Create Project", exact: true })
+    .click();
+
+  await expectPath(page, homeOverview);
+  await expect(
+    page.getByRole("heading", { name: "Alice Builds" }),
+  ).toBeVisible();
+  await page.getByRole("link", { name: "Repositories", exact: true }).click();
+  const configured = page.getByRole("row").filter({ hasText: repository });
+  await expect(configured.getByRole("cell", { name: /x86_64/ })).toBeVisible();
+  await expect(configured.getByRole("cell", { name: /aarch64/ })).toBeVisible();
+  await page.getByRole("link", { name: "Overview", exact: true }).click();
+  await page.getByRole("link", { name: "Create Package", exact: true }).click();
+  await expectPath(page, `/package/new/${home}`);
+  await page.getByRole("textbox", { name: "Package name" }).fill("hello");
+  await page
+    .getByRole("textbox", { name: "Title", exact: true })
+    .fill("Hello world");
+  await checkA11y(page);
+  await page
+    .getByRole("button", { name: "Create Package", exact: true })
+    .click();
+  await expectPath(page, packageOverview);
+
+  await page.getByRole("link", { name: "Add File", exact: true }).click();
+  await expectPath(page, `${sourcePath}/new`);
+  await page.getByLabel("Files", { exact: true }).setInputFiles([
+    {
+      name: "hello.spec",
+      mimeType: "text/plain",
+      buffer: Buffer.from("Name: hello"),
+    },
+    {
+      name: "hello.c",
+      mimeType: "text/plain",
+      buffer: Buffer.from("int main(void) { return 0; }\n"),
+    },
+  ]);
+  await page
+    .getByRole("textbox", { name: "Commit message" })
+    .fill("Initial sources");
+  await checkA11y(page);
+  await page.getByRole("button", { name: "Commit files" }).click();
+  await expectPath(page, packageOverview);
+  const spec = page.getByRole("link", { name: "hello.spec", exact: true });
+  const source = page.getByRole("link", { name: "hello.c", exact: true });
+  await expect(spec).toBeVisible();
+  await expect(source).toBeVisible();
+  await expectRevision(page, 1, "Initial sources");
+
+  await page.getByRole("link", { name: "Overview", exact: true }).click();
+  await spec.click();
+  await expectPath(page, `${sourcePath}/hello.spec`);
+  const editor = page.getByRole("textbox", { name: "hello.spec", exact: true });
+  await expect(editor).toHaveText("Name: hello");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await editor.press("ControlOrMeta+a");
+  await page.keyboard.insertText("Name: hello-world");
+  await page
+    .getByRole("textbox", { name: "Commit message" })
+    .fill("Rename the spec package");
+  await checkA11y(page);
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByText("Changes saved")).toBeVisible();
+  await expect(editor).toHaveText("Name: hello-world");
+  await expectRevision(page, 2, "Rename the spec package");
+
+  await page.getByRole("link", { name: "Overview", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Delete hello.c", exact: true })
+    .click();
+  const deletion = page.getByRole("dialog", { name: "Delete file?" });
+  await deletion
+    .getByRole("textbox", { name: "Commit message" })
+    .fill("Drop the example program");
+  await checkA11y(page);
+  await deletion
+    .getByRole("button", { name: "Delete file", exact: true })
+    .click();
+  await expect(deletion).toBeHidden();
+  await expect(source).toHaveCount(0);
+  await expect(spec).toBeVisible();
+  await expectRevision(page, 3, "Drop the example program");
+  await page.getByRole("link", { name: "Revision 1", exact: true }).click();
+  await expect(source).toBeVisible();
+
+  await page.getByRole("link", { name: "View latest files" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Build Results" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("link", {
+      name: `succeeded: hello ${repository} x86_64 build log`,
+    }),
+  ).toBeVisible();
+  const rebuild = page.getByRole("button", { name: "Trigger Rebuild" });
+  await rebuild.click();
+  const dialog = page.getByRole("dialog", { name: "Trigger Rebuild" });
+  await dialog.getByLabel("Repository").selectOption(repository);
+  await dialog.getByLabel("Architecture").selectOption("x86_64");
+  await checkA11y(page);
+  const [request] = await Promise.all([
+    page.waitForRequest(
+      (request) =>
+        request.method() === "POST" &&
+        new URL(request.url()).pathname.endsWith("/rebuild"),
+    ),
+    dialog.getByRole("button", { name: "Trigger Rebuild" }).click(),
+  ]);
+  expect(request.postDataJSON()).toEqual({
+    repository,
+    arch: "x86_64",
+    packages: ["hello"],
+  });
+  await expect(page.getByText("Rebuild accepted.")).toBeVisible();
+  await expect(
+    page.getByRole("link", {
+      name: `scheduled: hello ${repository} x86_64 build log`,
+    }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("link", {
+      name: `succeeded: hello ${repository} aarch64 build log`,
+    }),
+  ).toBeVisible();
+});
+
+test("a project rebuild defaults to all targets", async ({ page, writes }) => {
+  writes.seedFactory();
+  await page.goto("/project/show/Factory");
+  for (const arch of ["x86_64", "aarch64"]) {
+    await expect(
+      page.getByRole("link", { name: `1 succeeded: standard ${arch}` }),
+    ).toBeVisible();
+  }
+  await page.getByRole("button", { name: "Trigger Rebuild" }).click();
+  const dialog = page.getByRole("dialog", { name: "Trigger Rebuild" });
+  await dialog.getByRole("button", { name: "Trigger Rebuild" }).click();
+  await expect(page.getByText("Rebuild accepted.")).toBeVisible();
+  for (const arch of ["x86_64", "aarch64"]) {
+    await expect(
+      page.getByRole("link", { name: `1 scheduled: standard ${arch}` }),
+    ).toBeVisible();
+  }
+});
+
+test("prefills a subproject namespace and creates the child", async ({
+  page,
+  writes,
+}) => {
+  writes.seedFactory();
+  await page.goto("/project/show/Factory");
+  await page.getByRole("link", { name: "Create Subproject" }).click();
+  await expect(page).toHaveURL(
+    (url) => url.searchParams.get("namespace") === "Factory",
+  );
+  const name = page.getByRole("textbox", { name: "Project name" });
+  await expect(name).toHaveValue("Factory:");
+  await name.fill("Factory:Staging");
+  await page.getByRole("button", { name: "Create Subproject" }).click();
+  await expectPath(page, "/project/show/Factory:Staging");
+  await expect(
+    page.getByRole("heading", { name: "Factory:Staging" }),
+  ).toBeVisible();
+});
+
+test("a concurrent repository edit must be reloaded before saving", async ({
+  page,
+  writes,
+}) => {
+  writes.seedFactory();
+  await page.goto("/repositories/Factory");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const path = page.getByRole("textbox", { name: "Path repository" });
+  await expect(path).toHaveValue("standard");
+  await path.fill("my-draft");
+
+  writes.replaceRepositories("Factory", [
+    {
+      name: "standard",
+      archs: ["x86_64"],
+      paths: [{ project: "Base", repository: "mirror" }],
+    },
+  ]);
+  const save = page.getByRole("button", { name: "Save", exact: true });
+  await save.click();
+  const reload = page.getByRole("button", { name: "Reload latest" });
+  await expect(reload).toBeVisible();
+  await expect(path).toHaveValue("my-draft");
+  await reload.click();
+  await expect(page.getByRole("link", { name: "Base/mirror" })).toBeVisible();
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(path).toHaveValue("mirror");
+  await path.fill("updated");
+  await save.click();
+  await expect(page.getByRole("link", { name: "Base/updated" })).toBeVisible();
+});
+
+for (const visitor of ["anonymous", "read-only"] as const) {
+  test(`${visitor} visitors cannot access project or package write actions`, async ({
+    page,
+    writes,
+  }) => {
+    writes.seedFactory(false);
+    const session =
+      visitor === "anonymous"
+        ? anonymous
+        : {
+            ...authenticated,
+            user: {
+              ...authenticated.user,
+              login: "viewer",
+              home_project: "home:viewer",
+            },
+          };
+    await page.route("/ui-api/v1/session", (route) =>
+      route.fulfill({ json: session }),
+    );
+    const banner = page.getByRole("banner");
+    await page.goto("/project");
+    if (visitor === "anonymous") {
+      await expect(banner.getByRole("link", { name: "Log In" })).toBeVisible();
+      await expect(
+        page.getByRole("link", { name: "Create Project" }),
+      ).toHaveCount(0);
+    } else {
+      await expect(
+        banner.getByRole("button", { name: "viewer", exact: true }),
+      ).toBeVisible();
+    }
+
+    await page.getByRole("link", { name: "Factory", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Factory distribution" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: "Create Subproject" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("link", { name: "Create Package" }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Trigger Rebuild" }),
+    ).toHaveCount(0);
+    await page.getByRole("link", { name: "Repositories", exact: true }).click();
+    await expect(
+      page.getByRole("table", { name: "Repositories for Factory" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Edit", exact: true }),
+    ).toHaveCount(0);
+    await page.getByRole("link", { name: "Overview", exact: true }).click();
+    await page.getByRole("link", { name: "hello", exact: true }).click();
+    await expect(
+      page.getByRole("heading", { name: "Hello world" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("link", { name: "Add File", exact: true }),
+    ).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /^Delete / })).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Trigger Rebuild" }),
+    ).toHaveCount(0);
+    await page.getByRole("link", { name: "hello.spec", exact: true }).click();
+    await expect(page.getByRole("link", { name: "Download" })).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Edit", exact: true }),
+    ).toHaveCount(0);
+
+    await page.goto("/package/new/Factory");
+    await expect(
+      page.getByText(
+        "You don’t have permission to create a package in this project.",
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("textbox", { name: "Package name" }),
+    ).toHaveCount(0);
+    await page.goto("/projects/Factory/packages/hello/files/new");
+    await expect(
+      page.getByText(
+        "You do not have permission to change this package’s sources.",
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Commit files" }),
+    ).toHaveCount(0);
+  });
+}
+
+test("shows a friendly explanation if the server denies project creation", async ({
+  page,
+  writes,
+}) => {
+  writes.denyProjectCreation();
+  await page.goto("/project");
+  await page.getByRole("link", { name: "Create Project", exact: true }).click();
+  const name = page.getByRole("textbox", { name: "Project name" });
+  await name.fill("Denied");
+  await page
+    .getByRole("button", { name: "Create Project", exact: true })
+    .click();
+  await expect(
+    page.getByText(
+      "You do not have permission to create this project. Ask a project maintainer for access.",
+      { exact: true },
+    ),
+  ).toBeVisible();
+  await expect(name).toHaveValue("Denied");
+  await expectPath(page, "/project/new");
+});

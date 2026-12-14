@@ -1,4 +1,7 @@
 export const keys = {
+  architectures: () => ["architectures"] as const,
+  fileContent: (project: string, pkg: string, name: string, rev: number) =>
+    ["project", project, "package", pkg, "content", name, rev] as const,
   projects: (q: string, all: boolean) => ["projects", q, all] as const,
   project: (project: string) => ["project", project, "overview"] as const,
   packages: (project: string) => ["project", project, "packages"] as const,

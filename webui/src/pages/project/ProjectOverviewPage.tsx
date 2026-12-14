@@ -4,6 +4,8 @@ import { useMemo, useState } from "react";
 import type { Schema } from "../../api/client";
 import { packagesOptions, projectOptions } from "../../api/queries/projects";
 import { BuildResultsBox } from "../../build/BuildResultsBox";
+import { RebuildButton } from "../../build/RebuildButton";
+import { useSession } from "../../auth";
 import { VirtualTable } from "../../components/VirtualTable";
 
 type PackageItem = Schema["SourceSummary"];
@@ -74,6 +76,8 @@ function Packages({ project }: { project: string }) {
 export function ProjectOverviewPage() {
   const { project } = useParams({ from: "/project/show/$project" });
   const { data } = useSuspenseQuery(projectOptions(project));
+  const { data: session } = useSession();
+  const { create_package, create_subproject, rebuild } = data.permissions;
   return (
     <>
       {data.title && <h2>{data.title}</h2>}
@@ -82,6 +86,33 @@ export function ProjectOverviewPage() {
       )}
       {data.locked && (
         <p className="alert alert-warning">This project is locked.</p>
+      )}
+      {session?.user && (
+        <div className="page-actions mb-3">
+          {create_package && (
+            <Link
+              className="btn btn-primary"
+              to="/package/new/$project"
+              params={{ project }}
+            >
+              Create Package
+            </Link>
+          )}
+          {create_subproject && (
+            <Link
+              className="btn btn-outline-secondary"
+              to="/project/new"
+              search={{ namespace: project }}
+            >
+              Create Subproject
+            </Link>
+          )}
+          <RebuildButton
+            key={project}
+            project={project}
+            canRebuild={rebuild ?? false}
+          />
+        </div>
       )}
       <div className="browse-overview">
         <div className="browse-results">

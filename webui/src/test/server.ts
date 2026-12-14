@@ -25,6 +25,25 @@ export function problemResponse(problem: Problem) {
 const base = "/ui-api/v1/projects/:project";
 const packagePath = `${base}/packages/:pkg`;
 export const server = setupServer(
+  http.get("/ui-api/v1/architectures", () =>
+    HttpResponse.json([
+      { name: "x86_64", available: true },
+      { name: "aarch64", available: true },
+    ]),
+  ),
+  http.post("/ui-api/v1/projects", () =>
+    HttpResponse.json(project, { status: 201 }),
+  ),
+  http.post(`${base}/packages`, () => HttpResponse.json(pkg, { status: 201 })),
+  http.put(`${base}/repositories`, () => HttpResponse.json(project)),
+  http.post(`${base}/rebuild`, () => new HttpResponse(null, { status: 202 })),
+  http.get(
+    `${packagePath}/files/:file`,
+    () =>
+      new HttpResponse("Name: hello\n", {
+        headers: { "Content-Type": "application/octet-stream" },
+      }),
+  ),
   http.get("/ui-api/v1/projects", () => HttpResponse.json(projects)),
   http.get(base, () => HttpResponse.json(project)),
   http.get(`${base}/packages`, () => HttpResponse.json(packages)),

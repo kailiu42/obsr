@@ -14,6 +14,7 @@ export const anonymous = {
 export const authenticated = {
   user: {
     login: "alice",
+    home_project: "home:alice",
     realname: "Alice Example",
     email: "alice@example.test",
     global_roles: ["User"],

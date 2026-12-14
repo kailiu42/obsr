@@ -2,6 +2,9 @@ import { useSuspenseQuery } from "@tanstack/react-query";
 import { Link, useParams, useSearch } from "@tanstack/react-router";
 import { filesOptions, packageOptions } from "../../api/queries/packages";
 import { BuildResultsBox } from "../../build/BuildResultsBox";
+import { RebuildButton } from "../../build/RebuildButton";
+import { useSession } from "../../auth";
+import { DeleteFileButton } from "./DeleteFileButton";
 
 const from = "/package/show/$project/$package";
 const modified = new Intl.DateTimeFormat(undefined, {
@@ -15,12 +18,28 @@ function SourceTime({ seconds }: { seconds: number }) {
   return <time dateTime={date.toISOString()}>{modified.format(date)}</time>;
 }
 
-function SourceFiles() {
+function SourceFiles({
+  canEdit: editable,
+  baseRev,
+}: {
+  canEdit: boolean;
+  baseRev: number;
+}) {
   const params = useParams({ from });
   const { rev } = useSearch({ from });
   const { data } = useSuspenseQuery(
     filesOptions(params.project, params.package, rev),
   );
+  // The listing and package can refetch independently. Never delete a
+  // version the user hasn't seen.
+  const canEdit = editable && data.rev === String(baseRev);
+  const selectedRev = rev === undefined ? undefined : (data.rev ?? rev);
+  const fileSearch = {
+    rev:
+      selectedRev && /^\d+$/.test(selectedRev)
+        ? Number(selectedRev)
+        : selectedRev,
+  };
   return (
     <>
       {rev !== undefined && (
@@ -47,24 +66,50 @@ function SourceFiles() {
             <thead>
               <tr>
                 <th scope="col">File</th>
-                <th scope="col" className="text-end">
+                <th scope="col" className="text-end text-nowrap">
                   Bytes
                 </th>
                 <th scope="col">Modified</th>
                 <th scope="col">MD5</th>
+                {canEdit && <th scope="col">Actions</th>}
               </tr>
             </thead>
             <tbody>
               {data.files.map((file) => (
                 <tr key={file.name}>
-                  <th scope="row">{file.name}</th>
+                  <th scope="row">
+                    <Link
+                      to={
+                        file.name.toLowerCase() === "new"
+                          ? "/projects/$project/packages/$package/files/show/$filename"
+                          : "/projects/$project/packages/$package/files/$filename"
+                      }
+                      params={{ ...params, filename: file.name }}
+                      search={fileSearch}
+                    >
+                      {file.name}
+                    </Link>
+                  </th>
                   <td className="text-end text-nowrap">
                     {bytes.format(file.size)}
                   </td>
                   <td>
                     <SourceTime seconds={file.mtime} />
                   </td>
-                  <td className="font-monospace small">{file.md5}</td>
+                  <td className="font-monospace small text-break">
+                    {file.md5}
+                  </td>
+                  {rev === undefined && (
+                    <td hidden={!canEdit}>
+                      <DeleteFileButton
+                        project={params.project}
+                        pkg={params.package}
+                        filename={file.name}
+                        baseRev={baseRev}
+                        canDelete={canEdit}
+                      />
+                    </td>
+                  )}
                 </tr>
               ))}
             </tbody>
@@ -86,9 +131,13 @@ export function PackageOverviewPage() {
       description,
       current,
       linkinfo,
-      permissions: { source_access: sourceAccess },
+      permissions: { source_access: sourceAccess, edit_sources, rebuild },
     },
   } = useSuspenseQuery(packageOptions(project, pkg));
+  const { data: session } = useSession();
+  const canEdit = Boolean(
+    session?.user && sourceAccess && edit_sources && rev === undefined,
+  );
   return (
     <>
       {title && <h2>{title}</h2>}
@@ -118,6 +167,25 @@ export function PackageOverviewPage() {
           {linkinfo.error && `: ${linkinfo.error}`}
         </p>
       )}
+      {session?.user && rev === undefined && (
+        <div className="page-actions mb-3">
+          {canEdit && (
+            <Link
+              className="btn btn-primary"
+              to="/projects/$project/packages/$package/files/new"
+              params={{ project, package: pkg }}
+            >
+              Add File
+            </Link>
+          )}
+          <RebuildButton
+            key={`${project}/${pkg}`}
+            project={project}
+            pkg={pkg}
+            canRebuild={rebuild ?? false}
+          />
+        </div>
+      )}
       <div className="browse-overview">
         <div className="browse-results">
           <BuildResultsBox project={project} pkg={pkg} />
@@ -137,7 +205,7 @@ export function PackageOverviewPage() {
                   <SourceTime seconds={current.time} />
                 </p>
               )}
-              <SourceFiles />
+              <SourceFiles canEdit={canEdit} baseRev={current?.rev ?? 0} />
             </>
           ) : (
             <p>This package has no revisions.</p>
