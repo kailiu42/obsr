@@ -6,7 +6,11 @@ import {
   type RouterHistory,
   type SearchSchemaInput,
 } from "@tanstack/react-router";
-import { queryClient } from "./api/client";
+import { queryClient, sessionOptions } from "./api/client";
+import { architecturesOptions } from "./api/queries/create";
+import { NewProjectPage } from "./pages/project/NewProjectPage";
+import { NewPackagePage } from "./pages/package/NewPackagePage";
+import { UploadFilesPage } from "./pages/package/UploadFilesPage";
 import {
   projectOptions,
   projectsOptions,
@@ -43,14 +47,77 @@ const rootRoute = createRootRoute({
 });
 const getParentRoute = () => rootRoute;
 const editor = () => import("./editor/SourceDocumentPage");
+const sourceFile = withTabs(
+  lazyRouteComponent(() => import("./editor/SourceFilePage"), "SourceFilePage"),
+);
+async function loadPackage(params: { project: string; package: string }) {
+  await queryClient.ensureQueryData(
+    packageOptions(params.project, params.package),
+  );
+}
 function text(value: unknown) {
   return typeof value === "string" || typeof value === "number"
     ? String(value)
     : undefined;
 }
 
+function revisionSearch(s: SearchSchemaInput & { rev?: number | string }): {
+  rev?: string;
+} {
+  return { rev: text(s.rev) };
+}
+
 const routes = [
   createRoute({ getParentRoute, path: "/", component: HomePage }),
+  createRoute({
+    getParentRoute,
+    path: "/project/new",
+    component: NewProjectPage,
+    validateSearch: (s): { namespace?: string } => ({
+      namespace: text(s.namespace),
+    }),
+    loaderDeps: ({ search }) => ({ namespace: search.namespace }),
+    loader: async ({ deps: { namespace } }) => {
+      const { user } = await queryClient.ensureQueryData(sessionOptions);
+      if (!user) return;
+      if (namespace) {
+        const parent = await queryClient.ensureQueryData(
+          projectOptions(namespace),
+        );
+        if (!parent.permissions.create_subproject) return;
+      }
+      await queryClient.prefetchQuery(architecturesOptions());
+    },
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/package/new/$project",
+    component: withTabs(NewPackagePage),
+    loader: async ({ params: { project } }) => {
+      await queryClient.ensureQueryData(projectOptions(project));
+    },
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/projects/$project/packages/$package/files/new",
+    component: withTabs(UploadFilesPage),
+    loader: ({ params }) => loadPackage(params),
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/projects/$project/packages/$package/files/$filename",
+    component: sourceFile,
+    validateSearch: revisionSearch,
+    loader: ({ params }) => loadPackage(params),
+  }),
+  // A source named "new" would otherwise open the upload form.
+  createRoute({
+    getParentRoute,
+    path: "/projects/$project/packages/$package/files/show/$filename",
+    component: sourceFile,
+    validateSearch: revisionSearch,
+    loader: ({ params }) => loadPackage(params),
+  }),
   createRoute({
     getParentRoute,
     path: "/project",
@@ -106,9 +173,7 @@ const routes = [
     getParentRoute,
     path: "/package/show/$project/$package",
     component: withTabs(PackageOverviewPage),
-    validateSearch: (
-      s: SearchSchemaInput & { rev?: number | string },
-    ): { rev?: string } => ({ rev: text(s.rev) }),
+    validateSearch: revisionSearch,
     loaderDeps: ({ search }) => ({ rev: search.rev }),
     loader: async ({ params: { project, package: pkg }, deps }) => {
       await Promise.all([

@@ -8,6 +8,14 @@ const pkg = `${packages}/{package}`;
 const log = `${pkg}/repositories/{repository}/{arch}/log`;
 
 it.each([
+  ["listArchitectures", "/ui-api/v1/architectures", "get"],
+  ["createProject", projects, "post"],
+  ["createPackage", packages, "post"],
+  ["putProjectRepositories", `${project}/repositories`, "put"],
+  ["uploadSourceBlob", `${pkg}/blobs/{file}`, "put"],
+  ["getSourceFile", `${pkg}/files/{file}`, "get"],
+  ["commitSources", `${pkg}/commits`, "post"],
+  ["rebuildPackages", `${project}/rebuild`, "post"],
   ["listProjects", projects, "get"],
   ["getProject", project, "get"],
   ["listPackages", packages, "get"],

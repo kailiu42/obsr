@@ -13,7 +13,14 @@ export const project = {
       paths: [{ project: "Base", repository: "standard" }],
     },
   ],
-  permissions: { edit_meta: true, edit_prjconf: true },
+  meta_etag: '"v1"',
+  permissions: {
+    edit_meta: true,
+    edit_prjconf: true,
+    create_subproject: true,
+    create_package: true,
+    rebuild: true,
+  },
 } satisfies Schema["ProjectDetail"];
 export const projects = {
   items: [{ name: project.name, title: project.title }],
@@ -35,7 +42,12 @@ export const pkg = {
   current,
   url: null,
   linkinfo: null,
-  permissions: { edit_meta: true, source_access: true },
+  permissions: {
+    edit_meta: true,
+    source_access: true,
+    edit_sources: true,
+    rebuild: true,
+  },
 } satisfies Schema["PackageDetail"];
 export const packages = {
   items: [{ name: pkg.name, title: pkg.title }],

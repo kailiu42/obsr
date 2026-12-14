@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import type { Schema } from "../../api/client";
 import { projectsOptions } from "../../api/queries/projects";
+import { useSession } from "../../auth";
 import { VirtualTable } from "../../components/VirtualTable";
 import { PageHeading } from "../PageHeading";
 
@@ -21,6 +22,7 @@ const columns = [
 ];
 
 export function ProjectListPage() {
+  const { data: session } = useSession();
   const [search, setSearch] = useState("");
   const [q, setQuery] = useState("");
   const [all, setAll] = useState(false);
@@ -42,6 +44,13 @@ export function ProjectListPage() {
   return (
     <>
       <PageHeading title="Public Projects" />
+      {session?.user && (
+        <div className="page-actions mb-3">
+          <Link className="btn btn-primary" to="/project/new">
+            Create Project
+          </Link>
+        </div>
+      )}
       <search>
         <form
           className="page-actions mb-3"

@@ -6,6 +6,7 @@ import { http, HttpResponse } from "msw";
 import { expect, test } from "vitest";
 import { queryClient, type Schema } from "../api/client";
 import { createAppRouter } from "../router";
+import { authenticated } from "../test/fixtures";
 import { files, pkg, project, revisions } from "../test/fixtures/p1";
 import { problemResponse, server } from "../test/server";
 
@@ -96,6 +97,46 @@ test("shows package metadata, source details and a broken source link", async ()
     "datetime",
     "1970-01-01T00:00:00.000Z",
   );
+});
+
+test("links a file named new to its resolved historical revision, not the upload form", async () => {
+  server.use(
+    http.get("/ui-api/v1/session", () => HttpResponse.json(authenticated)),
+    http.get(`${packagePath}/files`, () =>
+      HttpResponse.json({
+        ...files,
+        files: files.files.map((file) => ({ ...file, name: "new" })),
+      }),
+    ),
+  );
+  browse(`/package/show/Factory/hello?rev=${files.srcmd5}`);
+  expect(await screen.findByRole("link", { name: "new" })).toHaveAttribute(
+    "href",
+    "/projects/Factory/packages/hello/files/show/new?rev=2",
+  );
+  expect(screen.queryByRole("link", { name: "Add File" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /delete/i })).toBeNull();
+});
+
+test("service-generated files are readable but cannot be deleted", async () => {
+  server.use(
+    http.get("/ui-api/v1/session", () => HttpResponse.json(authenticated)),
+    http.get(`${packagePath}/files`, () =>
+      HttpResponse.json({
+        ...files,
+        files: files.files.map((file) => ({
+          ...file,
+          name: "_service:generated",
+        })),
+      }),
+    ),
+  );
+  browse("/package/show/Factory/hello");
+  await screen.findByRole("link", { name: "Add File" });
+  expect(
+    await screen.findByRole("link", { name: "_service:generated" }),
+  ).toBeVisible();
+  expect(screen.queryByRole("button", { name: /delete/i })).toBeNull();
 });
 
 test("shows source link errors without inventing a missing target", async () => {

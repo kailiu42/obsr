@@ -3,7 +3,6 @@ import { test as base, expect, type Page, type Route } from "@playwright/test";
 import { authenticated } from "../../src/test/fixtures";
 import {
   project,
-  projects,
   pkg,
   packages,
   revisions,
@@ -13,28 +12,20 @@ import {
   log,
   meta,
 } from "../../src/test/fixtures/p1";
+import { mockArchitectures, mockWrites } from "./mockWrites";
 export { expect };
 
-export async function mockProjects(page: Page) {
+export async function mockProjects(page: Page, writes = mockWrites()) {
   const documents = new Map<string, string>();
   await page.route("**/ui-api/v1/projects/**", handle);
   await page.route((url) => url.pathname === "/ui-api/v1/projects", handle);
   async function handle(route: Route) {
     const request = route.request();
     const { pathname, searchParams } = new URL(request.url());
-    const parts = pathname.split("/").slice(4);
+    const parts = pathname.split("/").slice(4).map(decodeURIComponent);
     const resource = parts.at(-1);
-    if (!parts.length) {
-      const q = searchParams.get("q")?.toLowerCase() ?? "";
-      return route.fulfill({
-        json: {
-          ...projects,
-          items: projects.items.filter((item) =>
-            item.name.toLowerCase().includes(q),
-          ),
-        },
-      });
-    }
+    const handled = writes.handle(route, parts, searchParams);
+    if (handled) return handled;
     if (parts.length === 1) return route.fulfill({ json: project });
     if (parts.length === 3 && parts[1] === "packages")
       return route.fulfill({ json: pkg });
@@ -86,8 +77,12 @@ export async function mockProjects(page: Page) {
     }
   }
 }
-export const test = base.extend({
-  page: async ({ page }, use) => {
+export const test = base.extend<{ writes: ReturnType<typeof mockWrites> }>({
+  writes: async ({ context }, use) => {
+    await context.route("/ui-api/v1/architectures", mockArchitectures);
+    await use(mockWrites());
+  },
+  page: async ({ page, writes }, use) => {
     await page.addInitScript(() => {
       window.cspViolations = [];
       document.addEventListener("securitypolicyviolation", (e) =>
@@ -97,7 +92,7 @@ export const test = base.extend({
     await page.route("/ui-api/v1/session", (route) =>
       route.fulfill({ json: authenticated }),
     );
-    await mockProjects(page);
+    await mockProjects(page, writes);
     await use(page);
     if (!page.isClosed())
       expect(await page.evaluate(() => window.cspViolations)).toEqual([]);
