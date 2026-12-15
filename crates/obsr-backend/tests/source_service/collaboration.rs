@@ -534,6 +534,74 @@ async fn diff_defaults_to_previous_revision_and_reverses_to_empty() -> anyhow::R
     Ok(())
 }
 
+#[tokio::test]
+async fn diff_uses_the_selected_floating_link_base_unless_orev_is_explicit() -> anyhow::Result<()> {
+    let f = Fixture::start().await?;
+    let upstream = address("Origin", "upstream");
+    let linked = address("Origin", "linked");
+    f.project(&upstream.project, &ProjectMetaSpec::default())
+        .await?;
+    f.package(&upstream, &PackageMetaSpec::default()).await?;
+    f.package(&linked, &PackageMetaSpec::default()).await?;
+    f.put(&upstream, "file.txt", EARLY, UploadTarget::Commit)
+        .await?;
+    f.put(&upstream, "file.txt", LATE, UploadTarget::Commit)
+        .await?;
+    let history = f
+        .service
+        .history(&upstream.project, &upstream.package)
+        .await?;
+    let first = &history.revisions[0].srcmd5;
+    let latest = &history.revisions[1].srcmd5;
+    for fixed in [false, true] {
+        let rev = if fixed { r#" rev="1""# } else { "" };
+        let link = format!("<link package=\"upstream\" baserev=\"{first}\"{rev}/>");
+        let name: FileName = "_link".parse()?;
+        f.service
+            .upload_file_authorized(
+                &linked.project,
+                &linked.package,
+                upload(&name, UploadTarget::Commit, commit(&f.user)),
+                Box::pin(stream::once(async move { Ok(Bytes::from(link)) })),
+                &Gate::Allow,
+            )
+            .await?;
+        for (expand, orev) in [(true, None), (false, None), (true, Some("latest"))] {
+            let options = DiffOptions {
+                old_package: Some(upstream.package.clone()),
+                expand,
+                linkrev: Some("base".parse()?),
+                orev: orev.map(str::parse).transpose()?,
+                ..diff(&linked)
+            };
+            let result = f.service.diff_sources(options, &Gate::Allow).await?;
+            let expected = if fixed || orev.is_some() {
+                latest
+            } else {
+                first
+            };
+            let old = result
+                .body
+                .lines()
+                .find(|line| line.trim_start().starts_with("<old "))
+                .expect("source diff includes its old revision");
+            assert!(
+                old.contains(&format!("srcmd5=\"{expected}\"")),
+                "{}",
+                result.body
+            );
+            if fixed || orev.is_some() {
+                assert!(result.body.contains("-later content\n"), "{}", result.body);
+                assert!(result.body.contains("+early content\n"), "{}", result.body);
+            } else {
+                assert!(!result.body.contains(r#"<file "#), "{}", result.body);
+            }
+        }
+    }
+    f.close().await;
+    Ok(())
+}
+
 enum Gate<'a> {
     Allow,
     DenyRead(&'a SourcePackage),

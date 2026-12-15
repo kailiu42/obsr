@@ -355,6 +355,18 @@ async fn select(state: &SrcstoreState, options: &DiffOptions) -> Result<(Side, S
     if implicit && !is_zero(&new_selection) {
         old_selection = previous(&new)?;
     }
+    if let Some(selection) = old_link_base(options, &old_name, &new) {
+        let old = side(
+            state,
+            &old_name,
+            &selection,
+            View::Raw,
+            None,
+            options.missingok,
+        )
+        .await?;
+        return Ok((old, new));
+    }
     let mut old = side(
         state,
         &old_name,
@@ -413,12 +425,37 @@ async fn select(state: &SrcstoreState, options: &DiffOptions) -> Result<(Side, S
                     new_linkrev,
                     options.missingok,
                 )
-                .await?
+                .await?;
+                if let Some(selection) = old_link_base(options, &old_name, &new) {
+                    old = side(
+                        state,
+                        &old_name,
+                        &selection,
+                        View::Raw,
+                        None,
+                        options.missingok,
+                    )
+                    .await?;
+                }
             }
             _ => {}
         }
     }
     Ok((old, new))
+}
+
+fn old_link_base(options: &DiffOptions, old: &SourcePackage, new: &Side) -> Option<Selection> {
+    // OBS compares against the exact /LINK input when linkrev is given and the
+    // caller names that floating link's target without selecting a revision.
+    if options.linkrev.is_none()
+        || options.orev.is_some()
+        || (options.old_project.is_none() && options.old_package.is_none())
+    {
+        return None;
+    }
+    let base = new.snapshot.as_ref()?.floating_link_base.as_ref()?;
+    (base.project == old.project && base.package == old.package)
+        .then(|| Selection::Tree(base.digest.clone()))
 }
 
 fn previous(side: &Side) -> Result<Selection, ApiError> {
