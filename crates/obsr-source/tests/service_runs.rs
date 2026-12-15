@@ -540,6 +540,82 @@ async fn missing_project_link_packages_do_not_inherit_services_and_fence_creatio
 }
 
 #[tokio::test]
+async fn same_project_package_link_fences_source_without_restarting_service_inheritance() {
+    use obsr_storage_client::v1::CommitPreview;
+
+    let f = Fixture::start().await;
+    let sibling = f.create_package(&f.project, "bar").await;
+    let linked = f.create_project("Linked").await;
+    f.create_package(&linked, sibling.name.as_str()).await;
+    let leaf = f.create_project("Leaf").await;
+    let leaf_pkg = f.create_package(&leaf, "base").await;
+    let source = f.put(&leaf_pkg, "base.txt", SOURCE).await;
+    f.checked_in(&leaf_pkg, CommitFiles::Full(vec![source]), Rev::new(1))
+        .await;
+    let link = f
+        .put(
+            &sibling,
+            "_link",
+            br#"<link project="Leaf" package="base"/>"#,
+        )
+        .await;
+    f.checked_in(&sibling, CommitFiles::Full(vec![link]), Rev::new(1))
+        .await;
+
+    // Neither Linked/bar nor Leaf/base is reachable by service inheritance
+    // for Demo/pkg. They would only be found by restarting it at Demo/bar.
+    f.link_projects(&f.project, &[&linked]).await;
+    for project in [&linked, &leaf] {
+        f.definition(project, &service_xml("not-inherited", "serveronly"))
+            .await;
+    }
+    let link = f
+        .put(&f.package, "_link", br#"<link package="bar"/>"#)
+        .await;
+    let src = f
+        .checked_in(
+            &f.package,
+            CommitFiles::Full(vec![link.clone()]),
+            Rev::new(1),
+        )
+        .await;
+    let preview = f.preview(&f.package).await;
+    assert!(preview.project_plan.steps().is_empty());
+    for dependency in [&sibling, &leaf_pkg] {
+        assert!(preview.authorization.iter().any(|target| {
+            target.project == dependency.project
+                && target.package.as_ref() == Some(&dependency.name)
+        }));
+    }
+    assert!(
+        f.tree(&f.package, &src)
+            .await
+            .expect("numbered tree")
+            .iter()
+            .all(|entry| entry.name() != "/SERVICE")
+    );
+    assert!(
+        f.find_run(RunSelector::Revision(f.package.id, Rev::new(1)))
+            .await
+            .is_none()
+    );
+
+    let proposed = request(CommitFiles::Full(vec![link]), CommitTarget::Revision);
+    let CommitPreview::Ready { fingerprint, .. } = f.preview_commit(&f.package, &proposed).await
+    else {
+        panic!("all files are present");
+    };
+    let edited = f.put(&sibling, "local.txt", b"changed source").await;
+    f.checked_in(&sibling, CommitFiles::Full(vec![edited]), Rev::new(2))
+        .await;
+    f.commit_with_plan(&f.package, &proposed, &fingerprint)
+        .await
+        .expect(StatusCode::CONFLICT);
+    assert_eq!(f.history(&f.package).await.len(), 1);
+    f.close().await;
+}
+
+#[tokio::test]
 async fn project_inheritance_follows_the_package_links_of_the_selected_revision() {
     let f = Fixture::start().await;
     let pkg = &f.package;
