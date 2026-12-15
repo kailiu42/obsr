@@ -1,20 +1,30 @@
 #[path = "support/source.rs"]
 pub mod support;
 
+use std::{pin::pin, time::Duration};
+
 use axum::{
     body::Body,
     http::{Method, StatusCode, header},
+};
+use obsr_db::source::{
+    Visibility,
+    packages::{PackageRepository, PgPackages},
+    projects::{PgProjects, ProjectRepository},
 };
 use obsr_model::xml::{
     self, Directory, PackageMeta, ProjectMeta, RevisionList, directory::DirectoryItem,
 };
 use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse, XML_BODY_LIMIT};
+use tokio::time::timeout;
 
 const PROJECT: &str = "/source/Core";
 const PROJECT_META: &str = "/source/Core/_meta";
 const PACKAGE: &str = "/source/Core/sources";
 const PACKAGE_META: &str = "/source/Core/sources/_meta";
 const CONFIG: &str = "/source/Core/_config";
+const DELETE_IF_EMPTY: &str = "/source/Core?cmd=deleteifempty";
+const FORCE_DELETE_IF_EMPTY: &str = "/source/Core?cmd=deleteifempty&force=1";
 const EMPTY_PROJECT: &str = "<project><title/><description/></project>";
 const EMPTY_PACKAGE: &str = "<package/>";
 
@@ -59,6 +69,7 @@ async fn source_reads_and_writes_require_a_bearer() {
         (Method::GET, "/source"),
         (Method::GET, PROJECT),
         (Method::DELETE, PROJECT),
+        (Method::POST, DELETE_IF_EMPTY),
         (Method::POST, "/source/Core?cmd=undelete"),
         (Method::GET, PROJECT_META),
         (Method::PUT, PROJECT_META),
@@ -242,6 +253,12 @@ async fn listing_deletion_and_restoration_obey_scope_and_deleted_presence() {
         (Method::DELETE, PROJECT, "", "delete_project_no_permission"),
         (
             Method::POST,
+            DELETE_IF_EMPTY,
+            "",
+            "delete_project_no_permission",
+        ),
+        (
+            Method::POST,
             "/source/Core?cmd=lock&comment=test",
             "",
             "cmd_execution_no_permission",
@@ -275,6 +292,11 @@ async fn listing_deletion_and_restoration_obey_scope_and_deleted_presence() {
     for (method, path, code) in [
         (Method::DELETE, "/source/Missing", "unknown_project"),
         (Method::POST, "/source/Missing?cmd=lock", "unknown_project"),
+        (
+            Method::POST,
+            "/source/Missing?cmd=deleteifempty",
+            "unknown_project",
+        ),
         (
             Method::POST,
             "/source/Missing?cmd=undelete",
@@ -427,6 +449,152 @@ async fn listing_deletion_and_restoration_obey_scope_and_deleted_presence() {
 }
 
 #[tokio::test]
+async fn delete_if_empty_checks_current_packages_without_changing_recursive_delete() {
+    let api = SourceApi::start().await;
+    create_core(&api).await;
+    api.call(
+        Method::POST,
+        "/source/Core?cmd=lock&comment=lock",
+        Some(ALICE),
+        "",
+    )
+    .await
+    .assert_ok();
+    for command in [DELETE_IF_EMPTY, FORCE_DELETE_IF_EMPTY] {
+        api.call(Method::POST, command, Some(ALICE), "")
+            .await
+            .assert_error(StatusCode::FORBIDDEN, "delete_project_no_permission");
+    }
+    api.call(
+        Method::POST,
+        "/source/Core?cmd=unlock&comment=unlock",
+        Some(ALICE),
+        "",
+    )
+    .await
+    .assert_ok();
+
+    api.call(Method::POST, DELETE_IF_EMPTY, Some(ALICE), "")
+        .await
+        .assert_ok();
+    api.call(Method::GET, PROJECT, Some(ALICE), "")
+        .await
+        .assert_error(StatusCode::NOT_FOUND, "unknown_project");
+
+    create_core(&api).await;
+    let empty = directory(&api.call(Method::GET, PROJECT, Some(ALICE), "").await);
+    assert!(empty.items.is_empty(), "the replacement must start empty");
+    api.call(Method::PUT, PACKAGE_META, Some(ALICE), EMPTY_PACKAGE)
+        .await
+        .assert_ok();
+
+    for command in [DELETE_IF_EMPTY, FORCE_DELETE_IF_EMPTY] {
+        api.call(Method::POST, command, Some(ALICE), "")
+            .await
+            .assert_error(StatusCode::BAD_REQUEST, "project_not_empty");
+        let packages = directory(&api.call(Method::GET, PROJECT, Some(ALICE), "").await);
+        assert_eq!(names(&packages), ["sources"], "{command}");
+        api.call(Method::GET, PACKAGE_META, Some(ALICE), "")
+            .await
+            .assert_api_xml(StatusCode::OK, "package.rng");
+    }
+
+    let project = "Core".parse().expect("valid project name");
+    let mut conn = api.db().pool().acquire().await.expect("acquire connection");
+    let live = PgProjects
+        .get_by_name(&mut conn, &project)
+        .await
+        .expect("look up replacement project")
+        .expect("replacement project is live");
+    api.call(Method::DELETE, PROJECT, Some(ALICE), "")
+        .await
+        .assert_ok();
+    api.call(Method::GET, PROJECT, Some(ALICE), "")
+        .await
+        .assert_error(StatusCode::NOT_FOUND, "unknown_project");
+    // An inaccessible project alone would also hide an unarchived package.
+    let packages = PgPackages
+        .list(&mut conn, live.id, Visibility::IncludeDeleted)
+        .await
+        .expect("list packages of archived project");
+    let [package] = packages.as_slice() else {
+        panic!("expected the original package, got {packages:?}");
+    };
+    assert_eq!(package.name.as_str(), "sources");
+    assert!(
+        package.deleted_at.is_some(),
+        "DELETE must archive the package"
+    );
+    drop(conn);
+    api.close().await;
+}
+
+#[tokio::test]
+async fn delete_if_empty_cannot_delete_a_replacement_after_authorizing_the_original() {
+    let api = SourceApi::start().await;
+    create_core(&api).await;
+    let project = "Core".parse().expect("valid project name");
+    let pool = api.db().pool();
+    let mut replace = pool.begin().await.expect("begin project replacement");
+    let original = PgProjects
+        .get_by_name(&mut replace, &project)
+        .await
+        .expect("look up original project")
+        .expect("original project is live");
+    PgProjects
+        .soft_delete(&mut replace, original.id)
+        .await
+        .expect("archive original project");
+    let replacement = PgProjects
+        .create(&mut replace, &project)
+        .await
+        .expect("stage same-name replacement");
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *replace)
+        .await
+        .expect("identify replacement transaction");
+
+    // Authorization sees the still-committed original; deletion must wait for
+    // its row lock. Publish the replacement only once that wait is observable.
+    let response = timeout(Duration::from_secs(5), async {
+        let mut request = pin!(api.call(Method::POST, DELETE_IF_EMPTY, Some(ALICE), ""));
+        tokio::select! {
+            response = &mut request => {
+                panic!("conditional deletion did not wait for the original project: {}", response.text());
+            }
+            () = async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                     WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(blocker)
+                .fetch_one(&mut *replace)
+                .await
+                .expect("observe deletion waiting for the replacement transaction")
+                {
+                    // Each round trip lets the request proceed toward the lock.
+                }
+            } => {}
+        }
+        replace.commit().await.expect("publish replacement project");
+        request.await
+    })
+    .await
+    .expect("complete conditional deletion after project replacement");
+    response.assert_error(StatusCode::NOT_FOUND, "unknown_project");
+
+    let mut conn = pool.acquire().await.expect("acquire connection");
+    let live = PgProjects
+        .get_by_name(&mut conn, &project)
+        .await
+        .expect("look up replacement after conditional deletion")
+        .expect("replacement project remains live");
+    assert_eq!(live.id, replacement.id);
+    drop(conn);
+    api.close().await;
+}
+
+#[tokio::test]
 async fn hidden_project_responses_are_identical_to_missing_project_responses() {
     let api = SourceApi::start().await;
     let paths = [
@@ -449,6 +617,9 @@ async fn hidden_project_responses_are_identical_to_missing_project_responses() {
         response.assert_error(StatusCode::NOT_FOUND, code);
         missing.push(response.body);
     }
+    let delete_if_empty = "/source/Shadow?cmd=deleteifempty";
+    let missing_delete = api.call(Method::POST, delete_if_empty, Some(BOB), "").await;
+    missing_delete.assert_error(StatusCode::NOT_FOUND, "unknown_project");
     api.call(
         Method::PUT,
         "/source/Shadow/_meta",
@@ -478,6 +649,12 @@ async fn hidden_project_responses_are_identical_to_missing_project_responses() {
             "GET {path} discloses project existence"
         );
     }
+    let hidden_delete = api.call(Method::POST, delete_if_empty, Some(BOB), "").await;
+    hidden_delete.assert_error(StatusCode::NOT_FOUND, "unknown_project");
+    assert_eq!(
+        hidden_delete.body, missing_delete.body,
+        "POST {delete_if_empty} discloses project existence"
+    );
     api.call(
         Method::PUT,
         "/source/Shadow/_meta",
