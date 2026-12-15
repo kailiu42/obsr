@@ -31,6 +31,9 @@ pub struct Args {
     /// Load this YAML file instead of /etc/obsr/publisher.yaml.
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
+    /// Check legacy snapshot provenance without starting or changing publication.
+    #[arg(long)]
+    check_search_provenance: bool,
 }
 
 pub async fn run(args: Args) -> Result<()> {
@@ -40,6 +43,13 @@ pub async fn run(args: Args) -> Result<()> {
         ..LoadOptions::default()
     })
     .context("load publisher configuration")?;
+    let database = DbOptions::from(&config.database).application_name("obsr-publisher");
+    if args.check_search_provenance {
+        let db = Db::connect(&database).await?;
+        let publisher = Publisher::open(db, &config.publisher).await?;
+        publisher.check_search_provenance().await?;
+        return Ok(());
+    }
     let _logging = init_logging(&LogOptions {
         service: "obsr-publisher",
         format: match config.log.format {
@@ -65,7 +75,6 @@ pub async fn run(args: Args) -> Result<()> {
         tokio::signal::ctrl_c().await
     };
     let stop_admin = CancellationToken::new();
-    let database = DbOptions::from(&config.database).application_name("obsr-publisher");
     let redis = heartbeat::configure(config.redis.as_ref(), DaemonKind::Publisher);
     let services = async {
         let (publisher, admin, ()) = tokio::join!(

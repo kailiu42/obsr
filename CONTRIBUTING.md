@@ -255,12 +255,19 @@ or a session pooler, not a transaction pooler.
    task ID was scanned. Queuing a request does not count as completion.
    All counts are progress observations, not a readiness check: a new HEAD
    or snapshot can appear behind the cursor even when `Pending` is zero.
-4. Deploy `srcstore` and `publisher` on all configured shards and let them
-   process the queue. Run another backfill sweep to pick up changes behind
-   the checkpoint or retry a failed request that has no completion marker.
-   If a legacy snapshot lacks verifiable producer identity, the publisher
-   requests republication. If that still cannot establish provenance,
-   rebuild and publish the affected packages before retrying the sweep.
+4. Upgrade `repostore` first, then `scheduler`, so new build files get
+   provenance at import. Let jobs scheduled before the upgrade drain.
+   Keep the old publisher running for withdrawals. On each repository
+   volume, run `obsr-backend publisher --check-search-provenance` with the
+   publisher's configuration. If the check reports missing or conflicting
+   evidence, rebuild and publish the affected packages or withdraw their
+   old results through the existing controls. Do not edit sealed snapshots.
+   Drain the old publishers and run the check again on every shard before
+   starting the new publisher. Never run old and new publishers concurrently
+   against the same volume.
+   Deploy `srcstore` on all source shards and let the consumers process the
+   queue. Run another backfill sweep to pick up changes behind the checkpoint
+   or retry requests that did not complete.
 5. For cutover, pause and drain writes that change source HEADs, publication
    pointers or which objects are live. Keep projection consumers running.
    With a single backfill operator, finish any interrupted sweep, then run

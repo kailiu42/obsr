@@ -223,7 +223,7 @@ async fn switch_rejects_recreated_producer_without_revealing_staged_facts() -> R
         .await?
         .context("project")?;
     PgPackages.soft_delete(&mut tx, f.package_id).await?;
-    PgPackages
+    let replacement = PgPackages
         .create(&mut tx, project.id, &PACKAGE.parse()?)
         .await?;
     tx.commit().await?;
@@ -238,6 +238,24 @@ async fn switch_rejects_recreated_producer_without_revealing_staged_facts() -> R
     );
     assert_eq!(name(&f.status().await?)?, name(&current)?);
     assert_eq!(search(&f, Resource::PublishedBinary).await?.matches, 0);
+
+    f.publisher.publish(f.id, None).await?;
+    assert_eq!(search(&f, Resource::PublishedBinary).await?.matches, 0);
+    assert!(!f.current()?.join("tree/noarch").join(SECOND).exists());
+
+    // Identical bytes are not proof of identity; only a genuinely new import
+    // (a different build attempt owned by the new package) makes v2 searchable.
+    f.import(X86, 2).await?;
+    f.publisher.publish(f.id, None).await?;
+    assert_binary(&f, SECOND, "2").await?;
+    let owner: i64 = sqlx::query_scalar(
+        "SELECT package_id FROM current_published_search_entries
+         WHERE repository_id = $1 AND kind = 'binary'",
+    )
+    .bind(f.id)
+    .fetch_one(f.db().pool())
+    .await?;
+    assert_eq!(owner, replacement.id);
     f.close().await;
     Ok(())
 }
@@ -251,15 +269,7 @@ async fn legacy_gap_requests_normal_republish_only_after_digest_verification() -
     erase_batch(&f, &row).await?;
     let path = f.current()?.join("manifest.json");
     // Install the exact old on-disk schema in this isolated volume.
-    let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
-    manifest["version"] = 1.into();
-    manifest
-        .as_object_mut()
-        .context("manifest")?
-        .remove("repository");
-    for group in manifest["groups"].as_array_mut().context("groups")? {
-        group.as_object_mut().context("group")?.remove("provenance");
-    }
+    let mut manifest = f.legacy_manifest()?;
     let good = serde_json::to_vec(&manifest)?;
     manifest["groups"][0]["primary"]["sha256"] = "0".repeat(64).into();
     fs::write(&path, serde_json::to_vec(&manifest)?)?;
@@ -278,6 +288,17 @@ async fn legacy_gap_requests_normal_republish_only_after_digest_verification() -
     );
 
     fs::write(path, good)?;
+    f.publisher.check_search_provenance().await?;
+    sqlx::query("DELETE FROM binary_provenance WHERE repository_id = $1")
+        .bind(f.id)
+        .execute(f.db().pool())
+        .await?;
+    let gap = f
+        .publisher
+        .check_search_provenance()
+        .await
+        .expect_err("missing exact receipt");
+    assert!(format!("{gap:#}").contains(FIRST));
     let error = f
         .publisher
         .backfill_search(f.id, row.generation, name(&row)?)

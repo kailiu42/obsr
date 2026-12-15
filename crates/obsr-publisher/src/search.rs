@@ -21,7 +21,7 @@ use sha2::{Digest as _, Sha256 as Hasher};
 use sqlx::PgConnection;
 use tokio::task;
 
-use crate::select::manifest::{Group, Manifest, Provenance, published_format};
+use crate::select::manifest::{Group, Manifest, Provenance, prove_groups, published_format};
 use crate::{Publisher, debian};
 
 const MAX_XML_BYTES: u64 = 32 * 1024 * 1024;
@@ -32,6 +32,61 @@ const MAX_DESC_BYTES: u64 = 1024 * 1024;
 pub(crate) struct LegacyProvenance;
 
 impl Publisher {
+    /// Checks the served snapshots on this volume before enabling search publication.
+    ///
+    /// This does not rewrite snapshots, publish, or settle withdrawals. Run it
+    /// again with old publishers drained before switching to the new publisher.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a captured snapshot changes during the scan, its
+    /// files cannot be verified, or any legacy file lacks matching evidence.
+    pub async fn check_search_provenance(&self) -> Result<()> {
+        let mut after = 0;
+        loop {
+            let page = PgPublishedRepos
+                .serving_snapshots(&mut *self.db.pool().acquire().await?, after, 128)
+                .await?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            for row in page {
+                after = row.repository_id;
+                if row.repo_shard_id != self.shard_id {
+                    continue;
+                }
+                let name: SnapshotName = row.snapshot.parse()?;
+                let area = self.area.clone();
+                let inputs = row.inputs.clone();
+                let digest = row.policy_digest.clone();
+                let id = row.repository_id;
+                let checked = task::spawn_blocking(move || {
+                    let sealed = area.repository(id)?.snapshot(&name)?;
+                    let manifest =
+                        Manifest::read(&sealed.read_manifest()?, &inputs, digest.as_ref())?;
+                    if manifest.legacy() {
+                        verify_artifacts(&sealed, &manifest)?;
+                    }
+                    Ok::<_, anyhow::Error>(manifest)
+                })
+                .await?;
+                let mut conn = self.db.pool().acquire().await?;
+                ensure!(
+                    PgSearchProjection
+                        .published_target(&mut conn, row.version())
+                        .await?
+                        .is_some_and(|target| target.repo_shard_id == self.shard_id),
+                    "repository {id} changed during provenance preflight; rescan this shard"
+                );
+                let context = || format!("checking repository {id}, snapshot {}", row.snapshot);
+                let mut manifest = checked.with_context(context)?;
+                prove_groups(&mut conn, id, &mut manifest.groups)
+                    .await
+                    .with_context(context)?;
+            }
+        }
+    }
+
     pub(crate) async fn search_pending(
         &self,
         conn: &mut PgConnection,

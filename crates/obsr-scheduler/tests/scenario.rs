@@ -4,19 +4,25 @@ mod common;
 use std::{collections::BTreeSet, time::Duration};
 
 use anyhow::{Context, Result};
-use common::{ARCH, Fixture, NEW_SOURCE, OLD_SOURCE, REPO, binary};
+use common::{ARCH, Fixture, HDR, NEW_SOURCE, OLD_SOURCE, REPO, binary};
+use obsr_buildrecipe::prjconf::RepositoryFormat;
 use obsr_db::{
     advisory,
     build::{
         BuildError, SchedulerEpoch,
+        binaries::{BinaryRepository, PgBinaries},
         jobs::{BuildJobRepository, BuildJobState, CancelMode, PgBuildJobs},
         meta::{BuildMetaContents, BuildMetaRepository, PgBuildMeta, meta_md5},
+        provenance::{BinaryEvidence, PgBinaryProvenance, ProvenanceMatch},
         prpa_state::{PgPrpaState, PrpaStateRepository},
         success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository},
     },
     leader::LeaderElector,
     publish::{PgPublishedRepos, PublishedRepoRepository},
-    source::prjconf::{NewProjectConfig, PgProjectConfigs, ProjectConfigRepository},
+    source::{
+        packages::{PackageRepository, PgPackages},
+        prjconf::{NewProjectConfig, PgProjectConfigs, ProjectConfigRepository},
+    },
     testing::terminate_advisory_lock_holder,
 };
 use obsr_model::{
@@ -212,7 +218,13 @@ async fn invalid_success_meta_only_breaks_its_consumer() -> Result<()> {
     let project = "Transitive";
     f.check(project).await?;
     let lease = f.claim(project, "provider").await?;
-    f.import(lease, BuildOutcome::Succeeded).await?;
+    f.import_binary(
+        project,
+        lease,
+        binary("provider-lib", "provider", HDR),
+        RepositoryFormat::Rpm,
+    )
+    .await?;
     let mut tx = f.pool().begin().await?;
     let provider: MultibuildName = "provider".parse()?;
     let consumer: MultibuildName = "consumer".parse()?;
@@ -466,6 +478,78 @@ async fn multibuild_golden_cases() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_linked_flavor_keeps_its_original_base_package_id() -> Result<()> {
+    let mut f = Fixture::start_inline(
+        r#"
+projects:
+  Base:
+    config: "Type: spec"
+    packages:
+      app:
+        files:
+          app.spec: |
+            Name: app
+            Version: 1
+            Release: 1
+          _multibuild: '<multibuild buildemptyflavor="false"><flavor>extra</flavor></multibuild>'
+  Destination:
+    config: "Type: spec"
+    link: Base
+    linkedbuild: all
+"#,
+    )
+    .await?;
+    let flavor = "app:extra";
+    assert_eq!(f.check("Destination").await?.created, 1);
+    let lease = f.claim("Destination", flavor).await?;
+
+    let base = APP.parse()?;
+    let project = f.target("Base").project_id;
+    let mut tx = f.pool().begin().await?;
+    let original = PgPackages
+        .get_by_name(&mut tx, project, &base)
+        .await?
+        .context("linked base package")?;
+    PgPackages.soft_delete(&mut tx, original.id).await?;
+    let replacement = PgPackages.create(&mut tx, project, &base).await?;
+    assert_ne!(replacement.id, original.id);
+    tx.commit().await?;
+
+    f.import_binary(
+        "Destination",
+        lease,
+        binary("app-extra", flavor, HDR),
+        RepositoryFormat::Rpm,
+    )
+    .await?;
+    let target = &f.target("Destination").target;
+    let mut conn = f.pool().acquire().await?;
+    let full = PgBinaries.list_full(&mut conn, target).await?;
+    let [entry] = full.as_slice() else {
+        anyhow::bail!("expected the linked flavor's output: {full:?}");
+    };
+    let producer = flavor.parse()?;
+    let evidence = BinaryEvidence {
+        binary_id: entry.binary.id,
+        target,
+        producer: &producer,
+        sha256: &entry.binary.file.sha256,
+        size: entry.binary.file.size,
+        job: Some(lease.job),
+    };
+    assert_eq!(
+        PgBinaryProvenance.verify(&mut conn, &[evidence]).await?,
+        [ProvenanceMatch::Verified {
+            package_id: original.id,
+            job: lease.job,
+        }]
+    );
+    drop(conn);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn support_installs_do_not_mask_explicit_rebuild_inputs() -> Result<()> {
     // Build.pm get_deps removes pure Support from tracked packages. With
     // ignorerebuildforsupport it also stops traversal through that package.
@@ -562,8 +646,13 @@ async fn meta_change_propagates_according_to_repository_rebuild_policy() -> Resu
     for project in ["Transitive", "Direct", "Local"] {
         assert_eq!(f.check(project).await?.created, 1);
         f.assert_expected(project, "provider_first").await?;
-        f.import(f.claim(project, "provider").await?, BuildOutcome::Succeeded)
-            .await?;
+        f.import_binary(
+            project,
+            f.claim(project, "provider").await?,
+            binary("provider-lib", "provider", HDR),
+            RepositoryFormat::Rpm,
+        )
+        .await?;
         assert_eq!(f.check(project).await?.created, 1);
         f.assert_expected(project, &format!("{project}_consumer_first"))
             .await?;
@@ -601,10 +690,13 @@ async fn meta_change_propagates_according_to_repository_rebuild_policy() -> Resu
             },
         )
         .await?;
-        f.import(f.claim(project, "provider").await?, BuildOutcome::Succeeded)
-            .await?;
-        f.update_solv(project, [binary("provider-lib", "provider", CHANGED_HDR)])
-            .await?;
+        f.import_binary(
+            project,
+            f.claim(project, "provider").await?,
+            binary("provider-lib", "provider", CHANGED_HDR),
+            RepositoryFormat::Rpm,
+        )
+        .await?;
         let checked = f.check(project).await?;
         if project == "Transitive" {
             assert_eq!(checked.created, 1);

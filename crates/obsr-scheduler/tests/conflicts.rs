@@ -175,8 +175,13 @@ async fn replaced_binary_of_idle_producer_retries() -> Result<()> {
     let mut f = Fixture::start("rebuild").await?;
     let project = "Local";
     assert_eq!(f.check(project).await?.created, 1);
-    f.import(f.claim(project, "provider").await?, BuildOutcome::Succeeded)
-        .await?;
+    f.import_binary(
+        project,
+        f.claim(project, "provider").await?,
+        binary("provider-lib", "provider", HDR),
+        RepositoryFormat::Rpm,
+    )
+    .await?;
     f.race_replace_solv(project, binary("provider-lib", "provider", CHANGED_HDR));
 
     assert_producer_conflict(&mut f, project).await?;

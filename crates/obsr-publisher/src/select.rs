@@ -41,9 +41,9 @@ pub(crate) mod manifest;
 mod tests;
 
 use checkpoints::{Checkpoints, ReadyStamp, participates};
-use debian::{BuildBinary, BuildSources};
+use debian::{BuildBinary, BuildCompanion, DebianResults};
 use manifest::{
-    Artifact, Group, Manifest, Provenance, debian_source_member, destinations, kind,
+    Artifact, Group, Manifest, Provenance, debian_source_member, destinations, kind, prove_groups,
     published_format, reusable,
 };
 
@@ -580,32 +580,27 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
             .flat_map(|(_, old)| old.groups.iter())
             .filter(|group| carried(group)),
     );
-    let check_publish = withdrawal_only || policy.digest().is_some();
     let producers = candidates
         .map(|group| &group.package)
         .chain(debian.binaries.iter().map(|binary| &binary.package));
     let permissions = package_permissions(&mut tx, &repo, producers).await?;
     let live = |arch: &Arch, package: &MultibuildName, sensitive: bool| {
-        let Some(permission) = permissions
-            .get(base_package(package))
-            .and_then(Option::as_ref)
-        else {
-            return false;
-        };
-        if check_publish && !live_publish(&repo, arch, &permission.flags) {
-            return false;
-        }
-        !sensitive || (!disabled(&repo.flags) && !disabled(&permission.flags))
-    };
-    let provenance = |arch: &Arch, package: &MultibuildName| {
         permissions
             .get(base_package(package))
             .and_then(Option::as_ref)
-            .map(|permission| Provenance {
-                package_id: permission.id,
-                path_repository_id: paths.get(arch).copied().flatten(),
+            .filter(|permission| {
+                live_publish(&repo, arch, &permission.flags)
+                    && (!sensitive || (!disabled(&repo.flags) && !disabled(&permission.flags)))
             })
+            .map(|permission| permission.id)
     };
+    let allowed = |group: &Group| live(&group.arch, &group.package, group.source_sensitive(format));
+    manifest.groups.retain(|group| allowed(group).is_some());
+    debian
+        .binaries
+        .retain(|binary| live(&binary.arch, &binary.package, binary.sensitive).is_some());
+    prove_groups(&mut tx, id, &mut manifest.groups).await?;
+
     let previous_groups: HashMap<_, _> = previous
         .iter()
         .flat_map(|(_, old)| &old.groups)
@@ -616,79 +611,80 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
             )
         })
         .collect();
-    let previous_origin = |arch: &Arch,
-                           package: &MultibuildName,
-                           filename: &FileName,
-                           binary_id: i64,
-                           job: Option<(JobId, Attempt)>| {
+    let fresh_path = |arch: &Arch,
+                      package: &MultibuildName,
+                      filename: &FileName,
+                      binary_id: i64,
+                      job: Option<(JobId, Attempt)>,
+                      package_id: i64| {
         previous_groups
             .get(&(arch, package, filename))
             .filter(|group| {
-                group.primary.binary_id == binary_id || (job.is_some() && job == group.job)
+                (group.primary.binary_id == binary_id || (job.is_some() && job == group.job))
+                    && group
+                        .provenance
+                        .is_none_or(|old| old.package_id == package_id)
             })
-            .map(|group| group.provenance)
+            .map_or_else(
+                || paths.get(arch).copied().flatten(),
+                |group| group.provenance.and_then(|old| old.path_repository_id),
+            )
     };
-    let unchanged_producer = |old: Option<Provenance>, live: Option<Provenance>| match (old, live) {
-        (Some(old), Some(live)) => old.package_id == live.package_id,
-        _ => true,
-    };
-    debian.binaries.retain_mut(|binary| {
-        if !live(&binary.arch, &binary.package, binary.sensitive) {
-            return false;
-        }
-        let live = provenance(&binary.arch, &binary.package);
-        if let Some(origin) = previous_origin(
-            &binary.arch,
-            &binary.package,
-            &binary.file.filename,
-            binary.binary_id,
-            match binary.file.origin {
-                BinaryOrigin::Job { id, attempt } => Some((id, attempt)),
-                _ => None,
-            },
-        ) {
-            binary.provenance = origin;
-            return unchanged_producer(origin, live);
-        }
-        binary.provenance = live;
-        true
-    });
-    let allowed = |group: &Group| live(&group.arch, &group.package, group.source_sensitive(format));
     manifest.groups.retain_mut(|group| {
-        if !allowed(group) {
+        let live_package_id = allowed(group);
+        let Some(origin) = &mut group.provenance else {
+            return true; // The staging gate rejects groups without a proof.
+        };
+        if live_package_id != Some(origin.package_id) {
             return false;
         }
-        let live = provenance(&group.arch, &group.package);
-        if let Some(origin) = previous_origin(
+        origin.path_repository_id = fresh_path(
             &group.arch,
             &group.package,
             &group.primary.filename,
             group.primary.binary_id,
             group.job,
-        ) {
-            // Reselecting a previously published build is not a fresh origin.
-            // In particular an old binary ID or attempt cannot acquire a newly
-            // created same-name source owner even in a normal republish.
-            group.provenance = origin;
-            return unchanged_producer(origin, live);
-        }
-        group.provenance = live;
+            origin.package_id,
+        );
         true
     });
-    let (previous, previous_tree) = if let Some((snapshot, old)) = previous {
+    if format == PublishedFormat::Debian {
+        debian.prove(&mut tx, id, &manifest.groups).await?;
+        debian.binaries.retain_mut(|binary| {
+            let job = binary.job().map(|job| (job.id, job.attempt));
+            let Some(origin) = &mut binary.provenance else {
+                return true;
+            };
+            if live(&binary.arch, &binary.package, binary.sensitive) != Some(origin.package_id) {
+                return false;
+            }
+            origin.path_repository_id = fresh_path(
+                &binary.arch,
+                &binary.package,
+                &binary.file.filename,
+                binary.binary_id,
+                job,
+                origin.package_id,
+            );
+            true
+        });
+    }
+    let (previous, previous_tree) = if let Some((snapshot, mut old)) = previous {
         let previous_tree = (manifest.format == RepoFormat::RpmMd
             && old.format == manifest.format
             && reusable(&old.groups, &manifest.groups))
         .then(|| snapshot.tree_path());
+        old.groups
+            .retain(|group| carried(group) && allowed(group).is_some());
+        // A v1 archive can establish its producer without a current build
+        // directory, but contains no saved path repository identity.
+        prove_groups(&mut tx, id, &mut old.groups).await?;
         manifest
             .groups
             .extend(old.groups.into_iter().filter(|group| {
-                carried(group)
-                    && allowed(group)
-                    && group.provenance.is_none_or(|origin| {
-                        provenance(&group.arch, &group.package)
-                            .is_some_and(|live| live.package_id == origin.package_id)
-                    })
+                group
+                    .provenance
+                    .is_none_or(|origin| allowed(group) == Some(origin.package_id))
             }));
         (Some(snapshot), previous_tree)
     } else {
@@ -854,12 +850,6 @@ fn permitted(
         })
 }
 
-#[derive(Default)]
-struct DebianResults {
-    sources: BuildSources,
-    binaries: Vec<BuildBinary>,
-}
-
 async fn add_results(
     conn: &mut PgConnection,
     target: &Target,
@@ -891,7 +881,11 @@ async fn add_results(
             if format == PublishedFormat::Debian && debian_source_member(&file.filename) {
                 let origin = file.origin;
                 let artifact = Artifact::from_result(format, &target.arch, binary.id, file)?;
-                companions.push((origin, artifact));
+                companions.push(BuildCompanion {
+                    origin,
+                    artifact,
+                    proof: None,
+                });
                 continue;
             }
             let Some(kind) = kind(format, &file.filename) else {

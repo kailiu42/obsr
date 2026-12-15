@@ -240,7 +240,10 @@ fn debian_source_manifest_keeps_complete_groups_across_filtering_and_withdrawals
 fn fresh_debian_source_resolves_only_its_own_attempt_and_referenced_basenames() -> Result<()> {
     use std::fs;
 
+    use obsr_db::build::{jobs::JobAttempt, provenance::ProvenanceMatch};
     use sha2::Digest as _;
+
+    use super::debian::BuildSources;
 
     const REPO: i64 = 41;
     let format = PublishedFormat::Debian;
@@ -274,30 +277,42 @@ fn fresh_debian_source_resolves_only_its_own_attempt_and_referenced_basenames() 
         id: JobId::new(1),
         attempt: Attempt::new(attempt),
     };
-    let companions = |arch: &Arch, attempt| -> Result<Vec<_>> {
-        Ok(vec![
-            (
-                with_attempt(attempt),
-                file(format, arch, UPSTREAM, reference_sha256.clone())?,
-            ),
-            (
-                with_attempt(attempt),
-                file(format, arch, UPSTREAM_SIG, reference_sha256.clone())?,
-            ),
-        ])
+    let companions = |arch: &Arch, attempt, package_id| -> Result<Vec<_>> {
+        [UPSTREAM, UPSTREAM_SIG]
+            .into_iter()
+            .map(|name| {
+                Ok(BuildCompanion {
+                    origin: with_attempt(attempt),
+                    artifact: file(format, arch, name, reference_sha256.clone())?,
+                    proof: Some(ProvenanceMatch::Verified {
+                        package_id,
+                        job: JobAttempt {
+                            id: JobId::new(1),
+                            attempt: Attempt::new(attempt),
+                        },
+                    }),
+                })
+            })
+            .collect()
     };
     let arch = groups[0].arch.clone();
     let package = groups[0].package.clone();
     let other_arch = "aarch64".parse()?;
-    sources.insert(&other_arch, package.clone(), companions(&other_arch, 1)?);
-    sources.insert(&arch, "other".parse()?, companions(&arch, 1)?);
-    sources.insert(&arch, package.clone(), companions(&arch, 2)?);
+    sources.insert(&other_arch, package.clone(), companions(&other_arch, 1, 1)?);
+    sources.insert(&arch, "other".parse()?, companions(&arch, 1, 1)?);
+    sources.insert(&arch, package.clone(), companions(&arch, 2, 1)?);
     let missing = sources
         .resolve(&area, REPO, &mut groups, &no_filters, &mut buffer)
         .expect_err("a different arch, producer or attempt cannot supply source members");
     assert!(missing.to_string().contains(UPSTREAM));
 
-    sources.insert(&arch, package, companions(&arch, 1)?);
+    sources.insert(&arch, package.clone(), companions(&arch, 1, 2)?);
+    let wrong_owner = sources
+        .resolve(&area, REPO, &mut groups, &no_filters, &mut buffer)
+        .expect_err("matching bytes and job cannot substitute a different source owner");
+    assert!(wrong_owner.to_string().contains("build provenance"));
+
+    sources.insert(&arch, package, companions(&arch, 1, 1)?);
     sources.resolve(&area, REPO, &mut groups, &no_filters, &mut buffer)?;
     let files = destinations(&groups)?;
     assert!(files.contains_key(format!("src/{UPSTREAM}").as_str()));

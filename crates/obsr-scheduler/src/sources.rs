@@ -133,6 +133,14 @@ impl PreparedPackage {
         )
     }
 
+    pub(crate) fn producer_id(&self) -> Result<i64> {
+        Ok(self.scheduled_source_ids()?.package)
+    }
+
+    fn scheduled_source_ids(&self) -> Result<SourceIds> {
+        self.source_ids.context("missing scheduled source package")
+    }
+
     pub(crate) fn has_expanded_service(&self) -> bool {
         self.expansion.as_ref().is_some_and(|expanded| {
             expanded
@@ -1271,9 +1279,7 @@ impl Sources {
         let mut sources = JobSources::default();
         let mut seen = BTreeSet::new();
         for (name, package) in jobs {
-            let ids = package
-                .source_ids
-                .context("missing scheduled source package")?;
+            let ids = package.scheduled_source_ids()?;
             if !seen.insert(ids.package) {
                 continue;
             }
