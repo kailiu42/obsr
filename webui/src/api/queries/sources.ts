@@ -9,7 +9,7 @@ import {
 import { keys } from "../keys";
 import { ProblemError } from "../problem";
 import { invalidatePermissions } from "../problemMessage";
-import { packageOptions } from "./packages";
+import { invalidateLatestSources, packageOptions } from "./packages";
 
 const filePath =
   "/ui-api/v1/projects/{project}/packages/{package}/files/{file}";
@@ -193,13 +193,10 @@ export function useCommitSources(project: string, pkg: string) {
     },
     async onSuccess(_data, _changes, _result, { client }) {
       await Promise.all([
-        client.invalidateQueries({ queryKey: keys.package(project, pkg) }),
+        invalidateLatestSources(client, project, pkg),
         client.invalidateQueries({
-          queryKey: keys.files(project, pkg, "latest"),
-          exact: true,
+          queryKey: keys.serviceStatus(project, pkg),
         }),
-        client.invalidateQueries({ queryKey: keys.revisions(project, pkg) }),
-        client.invalidateQueries({ queryKey: keys.results(project) }),
       ]);
     },
   });

@@ -34,6 +34,14 @@ For a build flavor such as `app:debug`, use that row in the project
 and the other package tabs open the source package `app`.
 Permission to view the list does not guarantee download access.
 
+On the latest package **Overview**, **Source Services** shows the current
+revision and the ordered steps of its run. **Run Services** requests a run;
+watch the panel for the outcome or choose **Refresh Status**. A successful
+run does not commit its output. Choose **Merge Results** to commit the
+displayed result to a new revision. If the revision changed, review the
+new result before trying again. If an upload is pending, commit or discard
+it with `osc` before merging.
+
 ## Managing projects and the site
 
 Use **Repositories** to set build flags for each repository and

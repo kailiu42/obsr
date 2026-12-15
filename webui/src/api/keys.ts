@@ -21,6 +21,10 @@ export const keys = {
     ["project", project, "package", pkg, "files", rev] as const,
   revisions: (project: string, pkg: string) =>
     ["project", project, "package", pkg, "revisions"] as const,
+  serviceStatus: (project: string, pkg: string) =>
+    ["project", project, "package", pkg, "services"] as const,
+  services: (project: string, pkg: string, login: string | null) =>
+    [...keys.serviceStatus(project, pkg), login] as const,
   results: (project: string) => ["project", project, "results"] as const,
   document: (
     project: string,

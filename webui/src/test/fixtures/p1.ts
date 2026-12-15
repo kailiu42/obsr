@@ -64,6 +64,16 @@ export const revisions = {
   ],
   next_before: null,
 } satisfies Schema["RevisionPage"];
+export const idleServices: Schema["SourceServiceStatus"] = {
+  revision: current.rev,
+  runId: null,
+  mark: null,
+  state: "idle",
+  steps: [],
+  error: null,
+  canRun: false,
+  canMerge: false,
+};
 export const files = {
   rev: String(current.rev),
   vrev: current.vrev,

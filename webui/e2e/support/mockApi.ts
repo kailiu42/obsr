@@ -6,6 +6,7 @@ import {
   pkg,
   packages,
   revisions,
+  idleServices,
   files,
   matrix,
   summary,
@@ -45,7 +46,10 @@ export async function mockProjects(page: Page, writes = mockWrites()) {
       }
       case "revisions":
         return route.fulfill({ json: revisions });
+      case "services":
+        return route.fulfill({ json: idleServices });
       case "events":
+        if (parts.at(-2) === "services") return route.fulfill({ status: 204 });
         return route.fulfill({
           contentType: "text/event-stream",
           body: ": connected\n\n",
