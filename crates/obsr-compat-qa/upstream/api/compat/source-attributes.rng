@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Source attribute collections wrap attrib.xsd's attribute records and may
+     qualify an instance with a binary. The endpoint emits issues before values. -->
+<element name="attributes" xmlns="http://relaxng.org/ns/structure/1.0">
+  <zeroOrMore>
+    <element name="attribute">
+      <attribute name="name"/>
+      <attribute name="namespace"/>
+      <optional><attribute name="binary"/></optional>
+      <zeroOrMore>
+        <element name="issue">
+          <attribute name="name"/>
+          <attribute name="tracker"/>
+        </element>
+      </zeroOrMore>
+      <zeroOrMore><element name="value"><text/></element></zeroOrMore>
+    </element>
+  </zeroOrMore>
+</element>

@@ -1,0 +1,4 @@
+<collection matches="2">
+  <package project='home:alice:q0-search-hidden' name='q0-search_alpha'/>
+  <package project='home:alice:q0-search-public' name='q0-search_alpha'/>
+</collection>

@@ -1,0 +1,9 @@
+<attributes>
+  <attribute namespace="Q0SourceSearch" name="Ordered">
+    <value>package-a</value>
+  </attribute>
+  <attribute namespace="Q0SourceSearch" name="Single">
+    <value>too</value>
+    <value>many</value>
+  </attribute>
+</attributes>

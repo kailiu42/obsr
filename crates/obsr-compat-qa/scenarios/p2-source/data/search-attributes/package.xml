@@ -1,0 +1,6 @@
+<package name="attrib-probe" project="home:alice:q0-search-attributes">
+  <title>Attribute probe</title>
+  <description>Both users are package maintainers, but only Alice may write the Ordered attribute.</description>
+  <person userid="alice" role="maintainer"/>
+  <person userid="bob" role="maintainer"/>
+</package>

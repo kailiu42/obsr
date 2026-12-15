@@ -1,0 +1,1 @@
+<status code="illegal_xpath_error"><summary>Error found searching elements 'package' with xpath predicate: 'ancestor::project/@name='home:{{login:alice}}:q0-search-public''.</summary></status>

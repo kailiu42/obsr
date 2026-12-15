@@ -1,3 +1,25 @@
+# OBSR-219 v1, 1A–5A (p2-source). These are the decision boundaries, not
+# wildcard allowances. Replay on the oracle must reproduce every observation.
+# 1A service-tree/tree-history, service-modes/reject-literal-default:
+#    compare validated mark references; no extra completion rev. Omitted
+#    mode is valid. Local osc selection is not server schema validation.
+# 2A service-tree/tree-first-file-download: only the download step may use
+#    the controlled proxy. A file match does not prove Job isolation.
+# 3A service-modes, source-copy-branch, search-xpath/reject-unknown-function:
+#    only the five non-SCM services, standalone source operations and bounded
+#    queries are in scope. No general exemption for errors or empty matches.
+# 4A token-lifecycle/list-fresh-bound-token, list-triggered-bound-token,
+#    list-disabled-token and token-runservice/list-default-service-token,
+#    list-triggered-service-token: OBS echoes the credential, OBSR must mask
+#    it. wrong-type-dedicated-route and different-project-parameter-ignored
+#    must not authorize a different action or scope. revoked-token-rejected:
+#    OBS 404 not_found vs OBSR 403 invalid_token. Signed triggers are limited
+#    to the bound target and operation; HTTP success cannot prove key storage.
+# 5A token-release/missing-release-package-empty-success: require a package.
+#    matching-manual-repository-empty-success must select, not skip, that
+#    target. explicit-unconfigured-target must not transfer to an unconfigured
+#    destination. No exception for missing bytes or the wrong target.
+
 [[differences]]
 scenario = "p1/breaking"
 step = "basic"

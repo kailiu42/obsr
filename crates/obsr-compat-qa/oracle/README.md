@@ -40,13 +40,26 @@ crates/obsr-compat-qa/oracle/up.sh
 crates/obsr-compat-qa/oracle/down.sh
 ```
 
-Run `down.sh` even if startup fails. It captures service logs to
-`target/compat-oracle/compose.log` before removing the Compose project and
-its volumes. The checkout, bootstrap logs, and `images.json` remain in the
+Run `down.sh` even if startup fails. It removes the Compose project and
+its volumes. Service logging is disabled, the Rails log directory and the
+seeded MariaDB working copy use tmpfs, and teardown never exports Compose
+logs. The checkout, bootstrap logs, and `images.json` remain in the
 ignored target directory. Registry images follow the upstream Compose tags;
 `images.json` records the digest for each service actually started. For the
 locally built frontend it records the content-addressed image ID instead of
 a registry digest.
+
+For `p2-source` set `OBSR_COMPAT_P2_SOURCE=1` before startup. The backend
+serves the fixed archive on the private Compose network. `services.sh`
+installs the missing service RPMs into that container only, checking the
+locked SHA-256 values and RPM signatures. The cache is
+`target/compat-oracle/rpms/`; if a repository retires a package, supply the
+matching archive there or review a new lock and recordings together.
+`images.json` includes the five installed service package versions.
+
+To reuse an existing local build of the pinned frontend, set
+`OBSR_COMPAT_FRONTEND_IMAGE` to its local image name. This skips the build
+and pulls; all the other images must already be available locally.
 
 For a compatible non-Docker provider, set `OBSR_COMPAT_COMPOSE` (for example
 `podman compose`) and use the same settings for both scripts. It is split

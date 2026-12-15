@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SearchController#package wraps the public package metadata in a collection. -->
+<grammar xmlns="http://relaxng.org/ns/structure/1.0"
+         datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+  <include href="../package.rng">
+    <start>
+      <element name="collection" ns="">
+        <attribute name="matches"><data type="nonNegativeInteger"/></attribute>
+        <zeroOrMore><ref name="package-element"/></zeroOrMore>
+      </element>
+    </start>
+  </include>
+</grammar>

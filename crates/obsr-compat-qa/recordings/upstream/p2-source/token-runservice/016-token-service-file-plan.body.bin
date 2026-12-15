@@ -1,0 +1,1 @@
+<services><service name="verify_file"><param name="file">payload</param><param name="verifier">sha256</param><param name="checksum">6607925962df139fddf9711efc3ec5299f9fb9c09db98c928bf8ed3b0da7385c</param></service></services>

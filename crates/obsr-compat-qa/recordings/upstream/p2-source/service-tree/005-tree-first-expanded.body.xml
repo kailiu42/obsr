@@ -1,0 +1,9 @@
+<directory name="chain" rev="2" vrev="2" srcmd5="c31f2b0b28d4c10e240e51ad91a0ce2b">
+  <serviceinfo code="succeeded" lsrcmd5="0fdf7973c71e19c5d9cbb38a3b5f89ff"/>
+  <entry name="_service" md5="8f62d2d5f9d2c2d3a2564924889c13eb" size="959" mtime="1797302818"/>
+  <entry name="_service:download_files:service-input.tar" md5="ec8c4f340f9644b3f98de19cb2537803" size="10240" mtime="1797301986"/>
+  <entry name="_service:extract_file:payload.txt" md5="6c754c6892ede56395d5b870ed4cd6ff" size="48" mtime="946684800"/>
+  <entry name="_service:recompress:download_files:service-input.tar.gz" md5="09e916b391de7d8d6ac21573935d7490" size="328" mtime="1797302819"/>
+  <entry name="_service:set_version:chain.spec" md5="25425a62dc20116293efa5842c2f59ff" size="202" mtime="1797302819"/>
+  <entry name="chain.spec" md5="c1b3d8b6a2d854519d7ea51f4a7e1608" size="202" mtime="1797302678"/>
+</directory>

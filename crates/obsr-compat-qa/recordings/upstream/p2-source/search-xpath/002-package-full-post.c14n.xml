@@ -1,0 +1,1 @@
+<collection matches="1"><package name="q0-search_alpha" project="home:{{login:alice}}:q0-search-public"><title>Search match 100% complete</title><description>Two distinct people and roles in the same package.</description><person role="bugowner" userid="{{login:bob}}"></person><person role="maintainer" userid="{{login:alice}}"></person></package></collection>

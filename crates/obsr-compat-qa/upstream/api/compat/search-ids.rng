@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The Rails project, package and repository ID searches emit name-only rows. -->
+<element name="collection" xmlns="http://relaxng.org/ns/structure/1.0"
+         datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+  <attribute name="matches"><data type="nonNegativeInteger"/></attribute>
+  <choice>
+    <zeroOrMore>
+      <element name="project"><attribute name="name"/></element>
+    </zeroOrMore>
+    <zeroOrMore>
+      <element name="package"><attribute name="name"/><attribute name="project"/></element>
+    </zeroOrMore>
+    <zeroOrMore>
+      <element name="repository"><attribute name="name"/><attribute name="project"/></element>
+    </zeroOrMore>
+  </choice>
+</element>

@@ -1,0 +1,11 @@
+<project name="home:alice:q0-aggregate-origin">
+  <title>Aggregate origin</title>
+  <description>Origin repository for a mapped aggregate</description>
+  <person userid="alice" role="maintainer"/>
+  <publish>
+    <disable/>
+  </publish>
+  <repository name="origin-repo">
+    <arch>x86_64</arch>
+  </repository>
+</project>

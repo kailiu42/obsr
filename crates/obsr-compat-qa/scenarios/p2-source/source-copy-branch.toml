@@ -1,0 +1,195 @@
+id = "p2-source/source-copy-branch"
+description = "Copy a historical source revision to a new package, then branch from the source and check conflict atomicity"
+tags = ["source", "copy", "branch"]
+
+[[setup]]
+kind = "http"
+name = "remove-old-destination-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-copy-destination?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "remove-old-origin-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-copy-origin?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-origin-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-copy-origin/_meta", body = '<project name="home:alice:q0-copy-origin"><title>Copy and branch origin</title><description>Historical source fixture</description></project>', headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-destination-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-copy-destination/_meta", body = '<project name="home:alice:q0-copy-destination"><title>Copy and branch destination</title><description>Source collaboration fixture</description></project>', headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-origin-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-copy-origin/original/_meta", body = '<package project="home:alice:q0-copy-origin" name="original"><title>Original package</title><description>Two revisions of one file</description></package>', headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "seed-historical-source"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-copy-origin/original/message.txt", body = "historical content\n", headers = { "content-type" = "text/plain" } }
+capture = { old_rev = "/revision/@rev" }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "seed-current-source"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-copy-origin/original/message.txt", body = "current content\n", headers = { "content-type" = "text/plain" } }
+capture = { current_rev = "/revision/@rev" }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "copy-to-new-target"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-copy-destination/copied?cmd=copy&oproject=home:alice:q0-copy-origin&opackage=original&orev={{old_rev}}&comment=copy%20historical%20source" }
+expect = { status = 200, schema = "compat/source-revision.rng" }
+capture = { copied_rev = "/revision/@rev" }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "read-copied-revision"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-copy-destination/copied/message.txt?rev={{copied_rev}}" }
+expect = { status = 200, media_type = "application/octet-stream", body_md5 = "0c2d6a4515fdc60aaa8953c8fd9b55a3" }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "read-original-after-copy"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-copy-origin/original/message.txt" }
+expect = { status = 200, media_type = "application/octet-stream", body_md5 = "172c5015496090405dce7ed6cf4c6d23" }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "branch-missingok-rejects-existing-source"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-copy-origin/original?cmd=branch&target_project=home:alice:q0-copy-destination&target_package=branched&missingok=1&ignoredevel=1", headers = { Accept = "application/xml" } }
+expect = { status = 400, media_type = "application/xml", error_code = "not_missing", schema = "status.rng" }
+headers = ["x-opensuse-errorcode"]
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "branch-from-source"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-copy-origin/original?cmd=branch&target_project=home:alice:q0-copy-destination&target_package=branched&rev={{old_rev}}&ignoredevel=1" }
+expect = { status = 200, schema = "compat/source-branch-status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-branch-link"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-copy-destination/branched/_link" }
+expect = { status = 200, schema = "link.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "branch-conflict"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-copy-origin/original?cmd=branch&target_project=home:alice:q0-copy-destination&target_package=branched&rev={{current_rev}}&ignoredevel=1", headers = { Accept = "application/xml" } }
+expect = { status = 400, media_type = "application/xml", error_code = "double_branch_package", schema = "status.rng" }
+headers = ["x-opensuse-errorcode"]
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-branch-link-after-conflict"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-copy-destination/branched/_link" }
+expect = { status = 200, schema = "link.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-unchanged-branch-content"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-copy-destination/branched/message.txt?expand=1" }
+expect = { status = 200, body_md5 = "0c2d6a4515fdc60aaa8953c8fd9b55a3" }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "force-branch-from-current-revision"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-copy-origin/original?cmd=branch&target_project=home:alice:q0-copy-destination&target_package=branched&rev={{current_rev}}&ignoredevel=1&force=1" }
+expect = { status = 200, schema = "compat/source-branch-status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-forced-branch-link"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-copy-destination/branched/_link" }
+expect = { status = 200, schema = "link.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-forced-branch-content"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-copy-destination/branched/message.txt?expand=1" }
+expect = { status = 200, body_md5 = "172c5015496090405dce7ed6cf4c6d23" }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "copy-and-keep-target-link"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-copy-destination/branched?cmd=copy&oproject=home:alice:q0-copy-origin&opackage=original&orev={{old_rev}}&expand=1&keeplink=1&comment=copy%20and%20keep%20branch" }
+expect = { status = 200, schema = "compat/source-revision.rng" }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "read-kept-branch-link"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-copy-destination/branched/_link" }
+expect = { status = 200, schema = "link.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-kept-branch-content"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-copy-destination/branched/message.txt?expand=1" }
+expect = { status = 200, body_md5 = "0c2d6a4515fdc60aaa8953c8fd9b55a3" }
+body = { kind = "bytes" }
+
+[[teardown]]
+kind = "http"
+name = "remove-destination-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-copy-destination?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "remove-origin-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-copy-origin?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

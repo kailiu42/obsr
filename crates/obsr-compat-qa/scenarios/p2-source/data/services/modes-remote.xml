@@ -1,0 +1,37 @@
+<services>
+  <service name="extract_file">
+    <param name="archive">service-input.tar</param>
+    <param name="files">q0/payload.txt</param>
+    <param name="outfilename">omitted.txt</param>
+  </service>
+  <service name="extract_file" mode="trylocal">
+    <param name="archive">service-input.tar</param>
+    <param name="files">q0/payload.txt</param>
+    <param name="outfilename">trylocal.txt</param>
+  </service>
+  <service name="extract_file" mode="localonly">
+    <param name="archive">service-input.tar</param>
+    <param name="files">q0/payload.txt</param>
+    <param name="outfilename">localonly.txt</param>
+  </service>
+  <service name="extract_file" mode="serveronly">
+    <param name="archive">service-input.tar</param>
+    <param name="files">q0/payload.txt</param>
+    <param name="outfilename">serveronly.txt</param>
+  </service>
+  <service name="extract_file" mode="manual">
+    <param name="archive">service-input.tar</param>
+    <param name="files">q0/payload.txt</param>
+    <param name="outfilename">manual.txt</param>
+  </service>
+  <service name="extract_file" mode="disabled">
+    <param name="archive">service-input.tar</param>
+    <param name="files">q0/payload.txt</param>
+    <param name="outfilename">disabled.txt</param>
+  </service>
+  <service name="extract_file" mode="buildtime">
+    <param name="archive">service-input.tar</param>
+    <param name="files">q0/payload.txt</param>
+    <param name="outfilename">buildtime.txt</param>
+  </service>
+</services>

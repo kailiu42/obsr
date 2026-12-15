@@ -75,8 +75,8 @@ name and remove it with `DELETE /source/<project>?force=1` in both `setup`
 and `teardown`, so names embedded in file contents and checksums are stable.
 Only setup DELETEs may use `expect = { allow_not_found = true }` for 2xx or 404.
 
-**Use disposable test deployments only.** `--suite smoke --suite p1 --suite p2` runs all
-suites serially in one report. P1 deletes and recreates its projects, imports
+**Use disposable test deployments only.** `--suite smoke --suite p1 --suite p2` runs the
+original suites serially in one report. P1 deletes and recreates its projects, imports
 fixture RPMs into `home:alice:compat-base`, and exercises account and group
 changes on `compat-disposable` and `compat-members`. Reserve those names for
 the harness. Set `OBSR_COMPAT_OBSR_ALICE_TOKEN` and `OBSR_COMPAT_OBSR_BOB_TOKEN`
@@ -93,6 +93,53 @@ The oracle isolates its web process's visibility cache from background jobs,
 uses the development signer's public key for global fallback
 and runs the configuration write job synchronously for web requests so the
 source server sees each change before the next request.
+
+### P2 source oracle
+
+Run separately on a fresh [local oracle](oracle/README.md). Reserve the
+`home:alice:q0-*` projects and the scenario-owned token descriptions. Never
+set the token opt-in for a shared server or enable HTTP tracing. From the
+repository root:
+
+```sh
+(
+  set -e
+  trap 'crates/obsr-compat-qa/oracle/down.sh' EXIT
+  OBSR_COMPAT_P2_SOURCE=1 crates/obsr-compat-qa/oracle/up.sh
+  export OBSR_COMPAT_TOKEN_ORACLE=1
+  cargo run -p obsr-compat-qa --locked -- record --target upstream \
+    --suite p2-source --out target/compat/q0 --oracle-images target/compat-oracle/images.json
+  cargo run -p obsr-compat-qa --locked -- replay --target upstream \
+    --suite p2-source --recordings target/compat/q0
+  cargo run -p obsr-compat-qa --locked -- check-recordings \
+    --suite p2-source --recordings target/compat/q0
+)
+```
+
+`check-recordings` without arguments also checks the committed baseline
+offline. Token creation and list responses are **not** snapshots: only
+allowlisted assertions survive in the recordings. Real credentials stay
+in the session, outside captures, schema files, reports and logs. Teardown
+revokes leftover tokens by exact description. Discard the instance after
+an interrupted run.
+
+The service-tree scenarios verify each side's file bytes and revision
+references before comparing logical runs. The original checksums remain in
+the recordings. `tests/fixtures/p2-source/tree-vectors.toml` fixes the clock
+and inputs for an independent calculation. The source of the wire rules is
+OBS `d0db5019`, `src/backend/BSSrcServer/{Service,Link}.pm` and
+`src/backend/BSSrcrep.pm`; see each manifest for the actual commit, image
+digests and RPM versions.
+
+Local selection is a separate upstream CLI observation. Run
+`python3 crates/obsr-compat-qa/tests/p2_source_osc_modes.py /path/to/osc`
+on Linux with bubblewrap and the Python dependencies of the pinned
+`osc` checkout (`5471c710`, reported version `1.28.0`). It compares
+exit status, output streams and generated files for seven commands against
+`tests/fixtures/p2-source/modes-osc.json`. The probes identify which
+services `osc` selects; the real service binaries run in the OBS oracle.
+
+### Polling
 
 For asynchronous GET steps, set `until = [{ selector = "//result/@dirty",
 absent = true }, { selector = "//result/@arch", equals = "x86_64" }]`.
@@ -127,6 +174,9 @@ unless a scenario explicitly declares `unrecorded = "reason"`.
   replay; a violation in a live upstream response is reported as a warning.
   `expect.oracle_schema` selects a documented upstream wire variant for
   oracle responses only. Saved baselines still have to validate offline.
+- `expect.media_type` checks the normalized response type, `expect.body_md5`
+  pins exact fixture bytes, and `expect.error_code` checks both the XML
+  status code and the selected `x-opensuse-errorcode` header.
 
 Targets live under `targets/<target>.toml`. Scenarios name logical identities;
 the target maps those names to anonymous, Basic, bearer, or OAuth client
@@ -222,7 +272,7 @@ The following cases are **untestable** with deterministic replay inputs:
 The Compatibility workflow runs nightly, on demand, and on `main` pushes
 that change this crate. It is not a pull-request gate. It compares the pinned
 upstream oracle with the checked-in smoke and P1 baselines and uploads fresh
-recordings, reports, and oracle logs. To refresh the baseline, review the raw
+recordings, reports, and bootstrap diagnostics. To refresh the baseline, review the raw
 responses and the report from a successful oracle run before replacing
 the corresponding directory under `recordings/upstream/`.
 

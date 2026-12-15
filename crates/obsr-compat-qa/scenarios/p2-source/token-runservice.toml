@@ -1,0 +1,228 @@
+id = "p2-source/token-runservice"
+description = "Unbound default service token and observed service reruns"
+tags = ["token", "service", "stateful"]
+token_scope = "p2-source-token-runservice"
+
+[[setup]]
+kind = "http"
+name = "remove-stale-token"
+identity = "alice"
+request = { method = "GET", path = "/person/alice/token" }
+token = { action = "cleanup" }
+body = { kind = "xml" }
+
+[[setup]]
+kind = "http"
+name = "remove-old-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-token-service?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-token-service/_meta", headers = { "content-type" = "application/xml" }, body = '<project name="home:alice:q0-token-service"><title>Token service</title><description/><person userid="alice" role="maintainer"/></project>' }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-token-service/observed/_meta", headers = { "content-type" = "application/xml" }, body = '<package name="observed" project="home:alice:q0-token-service"><title>Token service package</title><description/></package>' }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "upload-payload"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-token-service/observed/payload", body = "token-service\n" }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "upload-service"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-token-service/observed/_service", headers = { "content-type" = "application/xml" }, body = '<services><service name="verify_file"><param name="file">payload</param><param name="verifier">sha256</param><param name="checksum">6607925962df139fddf9711efc3ec5299f9fb9c09db98c928bf8ed3b0da7385c</param></service></services>' }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "settle-initial-run"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-token-service/observed?rev=2" }
+expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+capture = { token-initial-mark = "/directory/serviceinfo/@xsrcmd5" }
+until = [
+    { selector = "/directory/@rev", equals = "2" },
+    { selector = "/directory/serviceinfo/@code", equals = "succeeded" },
+]
+timeout = 20
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "token-initial-by-mark"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-token-service/observed?rev={{token-initial-mark}}" }
+expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+
+[[steps]]
+kind = "http"
+name = "create-default-service-token"
+identity = "alice"
+request = { method = "POST", path = "/person/alice/token" }
+token = { action = "create" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "list-default-service-token"
+identity = "alice"
+request = { method = "GET", path = "/person/alice/token" }
+token = { action = "list", state = "fresh" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "no-package-parameter"
+identity = "anonymous"
+request = { method = "POST", path = "/trigger/runservice?project=home:alice:q0-token-service" }
+token = { action = "trigger" }
+expect = { status = 400, error_code = "missing_parameter" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "unknown-package"
+identity = "anonymous"
+request = { method = "POST", path = "/trigger?project=home:alice:q0-token-service&package=missing" }
+token = { action = "trigger" }
+expect = { status = 404, error_code = "unknown_package" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "rejected-service-calls-not-triggered"
+identity = "alice"
+request = { method = "GET", path = "/person/alice/token" }
+token = { action = "list", state = "fresh" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "accept-generic-service-run"
+identity = "anonymous"
+request = { method = "POST", path = "/trigger?project=home:alice:q0-token-service&package=observed" }
+token = { action = "trigger" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "generic-run-produced-new-revision"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-token-service/observed?rev=3" }
+expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+capture = { token-generic-mark = "/directory/serviceinfo/@xsrcmd5" }
+until = [
+    { selector = "/directory/@rev", equals = "3" },
+    { selector = "/directory/serviceinfo/@code", equals = "succeeded" },
+]
+timeout = 20
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "token-generic-by-mark"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-token-service/observed?rev={{token-generic-mark}}" }
+expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+
+[[steps]]
+kind = "http"
+name = "accept-dedicated-service-run"
+identity = "anonymous"
+request = { method = "POST", path = "/trigger/runservice?project=home:alice:q0-token-service&package=observed" }
+token = { action = "trigger" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "dedicated-run-produced-new-revision"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-token-service/observed?rev=4" }
+expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+capture = { token-dedicated-mark = "/directory/serviceinfo/@xsrcmd5" }
+until = [
+    { selector = "/directory/@rev", equals = "4" },
+    { selector = "/directory/serviceinfo/@code", equals = "succeeded" },
+]
+timeout = 20
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "token-dedicated-by-mark"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-token-service/observed?rev={{token-dedicated-mark}}" }
+expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+
+[[steps]]
+kind = "http"
+name = "token-service-history"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-token-service/observed/_history" }
+expect = { status = 200, schema = "revisionlist.rng" }
+body = { kind = "xml", mask = ["/revisionlist/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "token-service-file-payload"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-token-service/observed/payload?rev=2" }
+expect = { status = 200, body_md5 = "a51d86df222d33bf706bd9bd70030feb" }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "token-service-file-plan"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-token-service/observed/_service?rev=2" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "list-triggered-service-token"
+identity = "alice"
+request = { method = "GET", path = "/person/alice/token" }
+token = { action = "list", state = "triggered" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[teardown]]
+kind = "http"
+name = "revoke-remaining-token"
+identity = "alice"
+request = { method = "GET", path = "/person/alice/token" }
+token = { action = "cleanup" }
+body = { kind = "xml" }
+
+[[teardown]]
+kind = "http"
+name = "remove-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-token-service?force=1" }
+body = { kind = "ignore" }

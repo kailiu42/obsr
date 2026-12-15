@@ -1,0 +1,1 @@
+<services><service name="extract_file"><param name="archive">service-input.tar</param><param name="files">q0/payload.txt</param></service><service name="verify_file"><param name="file">_service:extract_file:payload.txt</param><param name="verifier">sha256</param><param name="checksum">0000000000000000000000000000000000000000000000000000000000000000</param></service></services>

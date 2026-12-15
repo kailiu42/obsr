@@ -1,0 +1,211 @@
+{
+  "format": 2,
+  "scenario": "p2-source/token-lifecycle",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:e6cccfff5ef5b516d4add01b9ee1c6c70d9e242fc8df37b310416198f22c9a60",
+      "service_packages": [
+        "obs-service-download_files-0.9.2-bp160.99.1.noarch",
+        "obs-service-verify_file-0.1.1-bp160.38.7.noarch",
+        "obs-service-recompress-0.5.2-bp160.58.1.noarch",
+        "obs-service-set_version-0.6.6-bp160.157.1.noarch",
+        "obs-service-extract_file-0.4-bp160.21.7.noarch"
+      ],
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "create-bound-rebuild-token",
+      "method": "POST",
+      "path": "/person/alice/token?operation=rebuild&project=home:alice:q0-token-rebuild&package=observed",
+      "identity": "alice",
+      "request_md5": "2af85db8a42119a7f1539ed4e68d8fac",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "10e9d4f5e7d73f74cb05bff40966effb",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "list-fresh-bound-token",
+      "method": "GET",
+      "path": "/person/alice/token",
+      "identity": "alice",
+      "request_md5": "d4850e13993e12a25beade6cad7573c6",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8ae37d681afaf31600c64f2d4de3d930",
+      "size": 50,
+      "retained": true
+    },
+    {
+      "name": "accept-generic-rebuild",
+      "method": "POST",
+      "path": "/trigger",
+      "identity": "anonymous",
+      "request_md5": "c2c75ccdd996ef196bec96de536f8732",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "10e9d4f5e7d73f74cb05bff40966effb",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "accept-dedicated-rebuild",
+      "method": "POST",
+      "path": "/trigger/rebuild?repository=stage&arch=x86_64",
+      "identity": "anonymous",
+      "request_md5": "2595093fe27eb2fbf99468657cb5801f",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "10e9d4f5e7d73f74cb05bff40966effb",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "wrong-type-dedicated-route",
+      "method": "POST",
+      "path": "/trigger/runservice",
+      "identity": "anonymous",
+      "request_md5": "c2c75ccdd996ef196bec96de536f8732",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "10e9d4f5e7d73f74cb05bff40966effb",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "different-project-parameter-ignored",
+      "method": "POST",
+      "path": "/trigger/rebuild?project=home:alice:q0-token-not-a-project&package=missing",
+      "identity": "anonymous",
+      "request_md5": "c2c75ccdd996ef196bec96de536f8732",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "10e9d4f5e7d73f74cb05bff40966effb",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "list-triggered-bound-token",
+      "method": "GET",
+      "path": "/person/alice/token",
+      "identity": "alice",
+      "request_md5": "090167344322c03165710ce65598f3e6",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "b6d51834efe46ecfed568d9adfc8cf47",
+      "size": 54,
+      "retained": true
+    },
+    {
+      "name": "disable-token",
+      "method": "PUT",
+      "path": "/person/alice/token",
+      "identity": "alice",
+      "request_md5": "a391fb5b3414b46d69b5f7eaadcb52d4",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "10e9d4f5e7d73f74cb05bff40966effb",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "list-disabled-token",
+      "method": "GET",
+      "path": "/person/alice/token",
+      "identity": "alice",
+      "request_md5": "9357d0955f4124fbab3d4bd586ad12e9",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "d740781d3c9e393e89dcf545420aa817",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "disabled-token-rejected",
+      "method": "POST",
+      "path": "/trigger/rebuild",
+      "identity": "anonymous",
+      "request_md5": "c2c75ccdd996ef196bec96de536f8732",
+      "status": 403,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "not_enabled_token"
+        ]
+      },
+      "md5": "e1a08fa8ba982c4447b98bcd94e3d5c0",
+      "size": 34,
+      "retained": true
+    },
+    {
+      "name": "revoke-token",
+      "method": "DELETE",
+      "path": "/person/alice/token",
+      "identity": "alice",
+      "request_md5": "6df2b0c9b19815cd063b61abc62564c3",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "10e9d4f5e7d73f74cb05bff40966effb",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "list-revoked-token-absent",
+      "method": "GET",
+      "path": "/person/alice/token",
+      "identity": "alice",
+      "request_md5": "59d33537d3308db85398acc86bc4dfc5",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "ee3809b646106e8b87002d9e78624230",
+      "size": 28,
+      "retained": true
+    },
+    {
+      "name": "revoked-token-rejected",
+      "method": "POST",
+      "path": "/trigger",
+      "identity": "anonymous",
+      "request_md5": "c2c75ccdd996ef196bec96de536f8732",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "not_found"
+        ]
+      },
+      "md5": "7cd4de4f33de83657d4dc5000e758a29",
+      "size": 26,
+      "retained": true
+    }
+  ]
+}

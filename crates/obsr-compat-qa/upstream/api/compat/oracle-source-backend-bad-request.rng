@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- OBS's source API reports some backend bad requests with a numeric status code
+     and the origin attribute added by the frontend proxy. -->
+<element name="status" xmlns="http://relaxng.org/ns/structure/1.0">
+  <attribute name="code"><value>400</value></attribute>
+  <attribute name="origin"><value>backend</value></attribute>
+  <element name="summary"><text/></element>
+  <optional><element name="details"><text/></element></optional>
+</element>

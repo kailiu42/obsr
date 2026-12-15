@@ -1,0 +1,291 @@
+id = "p2-source/search-xpath"
+description = "Search full metadata and IDs; bind role predicates to one relationship and filter hidden matches before pagination"
+tags = ["p2-source", "search", "stateful"]
+
+[[setup]]
+kind = "http"
+name = "reset-hidden-project"
+identity = "admin"
+request = { method = "DELETE", path = "/source/home:alice:q0-search-hidden?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "reset-public-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-search-public?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+# Create the hidden match first: it must not consume a page slot.
+[[setup]]
+kind = "http"
+name = "create-hidden-project"
+identity = "admin"
+request = { method = "PUT", path = "/source/home:alice:q0-search-hidden/_meta", body_file = "data/search-xpath/hidden-project.xml", headers = { "content-type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-hidden-package"
+identity = "admin"
+request = { method = "PUT", path = "/source/home:alice:q0-search-hidden/q0-search_alpha/_meta", body_file = "data/search-xpath/hidden-package.xml", headers = { "content-type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-public-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-search-public/_meta", body_file = "data/search-xpath/public-project.xml", headers = { "content-type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-public-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-search-public/q0-search_alpha/_meta", body_file = "data/search-xpath/public-package.xml", headers = { "content-type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-wildcard-decoy"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-search-public/q0-searchXalpha/_meta", body_file = "data/search-xpath/wildcard-decoy.xml", headers = { "content-type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+# ([starts-with(@name,'home:alice:q0-search-') and not(ends-with(@name,'-hidden'))])
+[[steps]]
+kind = "http"
+name = "project-full"
+identity = "admin"
+request = { method = "GET", path = "/search/project?match=%28%5Bstarts-with%28%40name%2C%27home%3Aalice%3Aq0-search-%27%29%20and%20not%28ends-with%28%40name%2C%27-hidden%27%29%29%5D%29", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/search-projects.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/collection/@matches", equals = "1" },
+    { selector = "/collection/project/@name", equals = "home:alice:q0-search-public" },
+    { selector = "/collection/project/title", equals = "Public compatibility search project" },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "package-full-post"
+identity = "bob"
+request = { method = "POST", path = "/search/package?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20%40name%21%3D%27q0-searchXalpha%27", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/search-packages.rng" }
+body = { kind = "xml" }
+
+# The substring must ignore case but treat the underscore literally.
+[[steps]]
+kind = "http"
+name = "contains-literal-underscore"
+identity = "bob"
+request = { method = "GET", path = "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20contains%28%40name%2C%27Q0-SEARCH_%27%29", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/search-ids.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/collection/@matches", equals = "1" },
+    { selector = "/collection/package/@name", equals = "q0-search_alpha" },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "contains-literal-percent"
+identity = "bob"
+request = { method = "GET", path = "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20contains%28title%2C%27100%25%27%29", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/search-ids.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/collection/@matches", equals = "1" },
+    { selector = "/collection/package/@name", equals = "q0-search_alpha" },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "project-id-legacy"
+identity = "bob"
+request = { method = "GET", path = "/search/project_id?match=%40name%3D%27home%3Aalice%3Aq0-search-public%27", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/search-ids.rng" }
+body = { kind = "xml" }
+
+# Two names match before pagination. An offset past both rows is empty
+# regardless of database row order.
+[[steps]]
+kind = "http"
+name = "package-id-legacy-offset"
+identity = "bob"
+request = { method = "GET", path = "/search/package_id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20%28%40name%3D%27q0-search_alpha%27%20or%20%40name%3D%27q0-searchXalpha%27%29&limit=1&offset=2", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/search-ids.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/collection/@matches", equals = "2" },
+    { selector = "/collection/*", absent = true },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "repository-id"
+identity = "bob"
+request = { method = "GET", path = "/search/repository/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20%40name%3D%27q0-search%27", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/search-ids.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/collection/@matches", equals = "1" },
+    { selector = "/collection/repository/@name", equals = "q0-search" },
+]
+timeout = 10
+interval = 1
+
+# Both relationships satisfy the existence check but represent one package.
+[[steps]]
+kind = "http"
+name = "role-existence-deduplicates"
+identity = "alice"
+request = { method = "GET", path = "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20boolean%28person%2F%40role%29", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/search-ids.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/collection/@matches", equals = "1" },
+    { selector = "/collection/package/@name", equals = "q0-search_alpha" },
+]
+timeout = 10
+interval = 1
+
+# The same package has Alice as maintainer and Bob as bugowner. Only Bob
+# satisfies both parts of the bugowner predicate on the same row.
+[[steps]]
+kind = "http"
+name = "role-same-row"
+identity = "alice"
+request = { method = "GET", path = "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20person%5B%40userid%3D%27bob%27%20and%20%40role%3D%27bugowner%27%5D", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/search-ids.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/collection/@matches", equals = "1" },
+    { selector = "/collection/package/@name", equals = "q0-search_alpha" },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "role-cannot-mix-rows"
+identity = "alice"
+request = { method = "GET", path = "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20person%5B%40userid%3D%27alice%27%20and%20%40role%3D%27bugowner%27%5D", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/search-ids.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/collection/@matches", equals = "0" },
+    { selector = "/collection/*", absent = true },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "project-matches-exclude-hidden-before-limit"
+identity = "bob"
+request = { method = "GET", path = "/search/project/id?match=starts-with%28%40name%2C%27home%3Aalice%3Aq0-search-%27%29&limit=1", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/search-ids.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/collection/@matches", equals = "1" },
+    { selector = "/collection/project/@name", equals = "home:alice:q0-search-public" },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "package-matches-exclude-hidden-before-limit"
+identity = "bob"
+request = { method = "GET", path = "/search/package/id?match=%40name%3D%27q0-search_alpha%27%20and%20starts-with%28%40project%2C%27home%3Aalice%3Aq0-search-%27%29&limit=1", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/search-ids.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/collection/@matches", equals = "1" },
+    { selector = "/collection/package/@project", equals = "home:alice:q0-search-public" },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "admin-package-matches-include-hidden"
+identity = "admin"
+request = { method = "GET", path = "/search/package/id?match=%40name%3D%27q0-search_alpha%27%20and%20starts-with%28%40project%2C%27home%3Aalice%3Aq0-search-%27%29", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/search-ids.rng" }
+body = { kind = "xml", unordered = ["/collection"] }
+until = [
+    { selector = "/collection/@matches", equals = "2" },
+    { selector = "/collection/package[@project='home:alice:q0-search-hidden']/@name", equals = "q0-search_alpha" },
+    { selector = "/collection/package[@project='home:alice:q0-search-public']/@name", equals = "q0-search_alpha" },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "full-search-requires-match"
+identity = "bob"
+request = { method = "GET", path = "/search/package", headers = { Accept = "application/xml" } }
+expect = { status = 400, media_type = "application/xml", error_code = "empty_match", schema = "status.rng" }
+body = { kind = "xml" }
+headers = ["x-opensuse-errorcode"]
+
+[[steps]]
+kind = "http"
+name = "reject-malformed-xpath"
+identity = "bob"
+request = { method = "GET", path = "/search/project/id?match=%28", headers = { Accept = "application/xml" } }
+expect = { status = 400, media_type = "application/xml", error_code = "illegal_xpath_error", schema = "status.rng" }
+body = { kind = "xml" }
+headers = ["x-opensuse-errorcode"]
+
+[[steps]]
+kind = "http"
+name = "reject-unknown-function"
+identity = "bob"
+request = { method = "GET", path = "/search/package/id?match=q0-unknown%28%40name%29", headers = { Accept = "application/xml" } }
+expect = { status = 400, media_type = "application/xml", error_code = "illegal_xpath_error", schema = "status.rng" }
+body = { kind = "xml" }
+headers = ["x-opensuse-errorcode"]
+
+[[steps]]
+kind = "http"
+name = "reject-unsupported-axis"
+identity = "bob"
+request = { method = "GET", path = "/search/package/id?match=ancestor%3A%3Aproject%2F%40name%3D%27home%3Aalice%3Aq0-search-public%27", headers = { Accept = "application/xml" } }
+expect = { status = 400, media_type = "application/xml", error_code = "illegal_xpath_error", schema = "status.rng" }
+body = { kind = "xml" }
+headers = ["x-opensuse-errorcode"]
+
+[[teardown]]
+kind = "http"
+name = "remove-hidden-project"
+identity = "admin"
+request = { method = "DELETE", path = "/source/home:alice:q0-search-hidden?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "remove-public-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-search-public?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

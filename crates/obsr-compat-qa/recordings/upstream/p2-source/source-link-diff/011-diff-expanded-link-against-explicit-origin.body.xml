@@ -1,0 +1,24 @@
+<sourcediff key="467232a99f8b629b350c9b4925504fa8">
+  <old project="home:alice:q0-link-diff" package="origin" rev="3" srcmd5="c161288d4c7af858be8e09de2ed9a5b8"/>
+  <new project="home:alice:q0-link-diff" package="linked" rev="4" srcmd5="159c08528e15f187a301aff24cb33082"/>
+  <files>
+    <file state="added">
+      <new name="local-alpha.txt" md5="3aaffdedba1132e929d0352f48e54d9d" size="12"/>
+      <diff lines="2">@@ -0,0 +1,1 @@
++local alpha
+</diff>
+    </file>
+    <file state="added">
+      <new name="local-beta.txt" md5="e5b76f588b1e462894f7ec3ed0294858" size="11"/>
+      <diff lines="2">@@ -0,0 +1,1 @@
++local beta
+</diff>
+    </file>
+    <file state="added">
+      <new name="local-excluded.txt" md5="72bae47debd726daa4d62d884c57bcf8" size="28"/>
+      <diff lines="2">@@ -0,0 +1,1 @@
++not selected locally either
+</diff>
+    </file>
+  </files>
+</sourcediff>

@@ -12,6 +12,8 @@ use crate::report::{Report, Status, StepReport};
 use crate::rewrite::Rewrites;
 use crate::scenario::{self, Body, Scenario, Step};
 use crate::schema::{Validation, Validator};
+use crate::service_tree;
+use crate::token;
 use crate::xml;
 
 pub(crate) struct Harness<'root> {
@@ -47,6 +49,7 @@ impl<'root> Harness<'root> {
                 &mut target,
                 scenario,
                 provenance.upstream.is_some(),
+                &self.validator,
             )
             .await
             else {
@@ -56,7 +59,7 @@ impl<'root> Harness<'root> {
             let canonicals: Vec<_> = scenario
                 .steps
                 .iter()
-                .zip(&responses)
+                .zip(&responses.steps)
                 .map(|(step, response)| {
                     let mut result = StepReport::new(&scenario.id, &step.name);
                     let canonical = checked(&mut result, |result| {
@@ -85,7 +88,7 @@ impl<'root> Harness<'root> {
                 recording::save(
                     out,
                     scenario,
-                    &responses,
+                    &responses.steps,
                     &canonicals,
                     &provenance,
                     &rewrites,
@@ -118,6 +121,7 @@ impl<'root> Harness<'root> {
                 &mut target,
                 scenario,
                 target_name == "upstream",
+                &self.validator,
             )
             .await
             else {
@@ -125,11 +129,13 @@ impl<'root> Harness<'root> {
             };
             let left = Side {
                 responses: &baseline.steps,
+                tree: &baseline.tree,
                 rewrites: &baseline.rewrites,
                 oracle: baseline.provenance.upstream.is_some(),
             };
             let right = Side {
-                responses: &right,
+                responses: &right.steps,
+                tree: &right.tree,
                 rewrites: &rewrites,
                 oracle: target_name == "upstream",
             };
@@ -167,6 +173,7 @@ impl<'root> Harness<'root> {
                 &mut left_target,
                 scenario,
                 left_name == "upstream",
+                &self.validator,
             )
             .await
             else {
@@ -177,6 +184,7 @@ impl<'root> Harness<'root> {
                 &mut right_target,
                 scenario,
                 right_name == "upstream",
+                &self.validator,
             )
             .await
             else {
@@ -186,12 +194,14 @@ impl<'root> Harness<'root> {
                 &mut report,
                 scenario,
                 Side {
-                    responses: &left,
+                    responses: &left.steps,
+                    tree: &left.tree,
                     rewrites: &left_rewrites,
                     oracle: left_name == "upstream",
                 },
                 Side {
-                    responses: &right,
+                    responses: &right.steps,
+                    tree: &right.tree,
                     rewrites: &right_rewrites,
                     oracle: right_name == "upstream",
                 },
@@ -331,18 +341,20 @@ impl<'root> Harness<'root> {
         right: Side<'_>,
     ) {
         let start = report.steps.len();
-        for ((step, lhs), rhs) in scenario
+        for (index, ((step, lhs), rhs)) in scenario
             .steps
             .iter()
             .zip(left.responses)
             .zip(right.responses)
+            .enumerate()
         {
             let mut result = StepReport::new(&scenario.id, &step.name);
             let mut valid_left = false;
             checked(&mut result, |result| {
                 self.inspect(result, step, lhs, left.oracle)
                     .context("validate left response")?;
-                let lhs_normalized = normalize_response(result, step, lhs, left.rewrites)
+                let lhs_normalized = left
+                    .normalize(result, index, step, lhs)
                     .context("normalize left response")?;
                 valid_left = result.status == Status::Pass;
                 let allowed = !right.oracle
@@ -351,7 +363,8 @@ impl<'root> Harness<'root> {
                         .allows_status(&scenario.id, &step.name, lhs.status, rhs.status);
                 self.inspect_response(result, step, rhs, Source::live(right.oracle), allowed)
                     .context("validate right response")?;
-                let rhs_normalized = normalize_response(result, step, rhs, right.rewrites)
+                let rhs_normalized = right
+                    .normalize(result, index, step, rhs)
                     .context("normalize right response")?;
                 let mut strict = Known::default();
                 compare::compare(
@@ -403,6 +416,31 @@ impl<'root> Harness<'root> {
         source: Source,
         allowed: bool,
     ) -> Result<()> {
+        token::validate_recording(step, response)?;
+        if let Some(media_type) = &step.expect.media_type {
+            ensure!(
+                response.media_type.as_ref() == Some(media_type),
+                "unexpected response media type (expected {media_type})"
+            );
+        }
+        if let Some(md5) = &step.expect.body_md5 {
+            ensure!(response.md5 == *md5, "response bytes differ from fixture");
+        }
+        if let Some(code) = &step.expect.error_code {
+            let body = response.body.as_deref().context("missing error body")?;
+            ensure!(
+                xml::capture(body, "/status/@code")? == *code,
+                "unexpected XML error code"
+            );
+            ensure!(
+                response
+                    .headers
+                    .get("x-opensuse-errorcode")
+                    .map(Vec::as_slice)
+                    == Some(std::slice::from_ref(code)),
+                "unexpected X-Opensuse-Errorcode"
+            );
+        }
         if !allowed
             && let Some(expected) = step.expect.status
             && expected != response.status
@@ -464,8 +502,26 @@ impl Source {
 
 struct Side<'a> {
     responses: &'a [Response],
+    tree: &'a service_tree::Validated,
     rewrites: &'a Rewrites,
     oracle: bool,
+}
+
+impl Side<'_> {
+    fn normalize(
+        &self,
+        report: &mut StepReport,
+        index: usize,
+        step: &Step,
+        response: &Response,
+    ) -> Result<Option<xml::Normalized>> {
+        if let Body::Xml(options) = &step.body
+            && let Some(body) = self.tree.comparison_body(index, response)
+        {
+            return xml::normalize(&body, options, self.rewrites).map(Some);
+        }
+        normalize_response(report, step, response, self.rewrites)
+    }
 }
 
 fn normalize_response(
@@ -500,12 +556,19 @@ fn checked<T>(report: &mut StepReport, f: impl FnOnce(&mut StepReport) -> Result
     }
 }
 
+struct Live {
+    steps: Vec<Response>,
+    tree: service_tree::Validated,
+}
+
 async fn live(
     report: &mut Report,
     target: &mut Target,
     scenario: &Scenario,
     oracle: bool,
-) -> Option<Vec<Response>> {
+    validator: &Validator,
+) -> Option<Live> {
+    let mut tokens = token::Session::new(scenario.token_scope.as_deref(), oracle, validator);
     let mut variables = BTreeMap::new();
     let result = run_steps(
         target,
@@ -513,6 +576,7 @@ async fn live(
         &scenario.setup,
         &mut variables,
         Phase::Setup,
+        &mut tokens,
     )
     .await;
     let result = match result {
@@ -523,6 +587,7 @@ async fn live(
                 &scenario.steps,
                 &mut variables,
                 Phase::Measure,
+                &mut tokens,
             )
             .await
         }
@@ -534,6 +599,7 @@ async fn live(
         &scenario.teardown,
         &mut variables,
         Phase::Teardown,
+        &mut tokens,
     )
     .await;
     for error in [result.as_ref().err(), cleanup.as_ref().err()]
@@ -558,7 +624,16 @@ async fn live(
         report.steps.push(step);
     }
     match (result, cleanup) {
-        (Ok(responses), Ok(_)) => Some(responses),
+        (Ok(steps), Ok(_)) => match service_tree::validate(scenario, &steps) {
+            Ok(tree) => Some(Live { steps, tree }),
+            Err(error) => {
+                let mut step = StepReport::new(&scenario.id, "service-tree");
+                step.status = Status::ChecksumMismatch;
+                step.details.push(format!("{error:#}"));
+                report.steps.push(step);
+                None
+            }
+        },
         _ => None,
     }
 }
@@ -585,11 +660,12 @@ async fn run_steps(
     steps: &[Step],
     variables: &mut BTreeMap<String, String>,
     phase: Phase,
+    tokens: &mut token::Session<'_>,
 ) -> Result<Vec<Response>> {
     let mut responses = Vec::new();
     let mut cleanup_errors = Vec::new();
     for step in steps {
-        let result = request(target, scenario, step, variables, phase)
+        let result = request(target, scenario, step, variables, phase, tokens)
             .await
             .with_context(|| FailedStep(step.name.clone()));
         match result {
@@ -613,8 +689,10 @@ async fn request(
     step: &Step,
     variables: &mut BTreeMap<String, String>,
     phase: Phase,
+    tokens: &mut token::Session<'_>,
 ) -> Result<Response> {
-    let response = crate::poll::execute(target, step, &scenario.directory, variables).await?;
+    let response =
+        crate::poll::execute(target, step, &scenario.directory, variables, tokens).await?;
     if !matches!(phase, Phase::Measure) {
         let status = response.status;
         ensure!(

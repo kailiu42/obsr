@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Package branch success includes both the names in OBS's branch API
+     example and the legacy names retained by BranchPackage. -->
+<element name="status" xmlns="http://relaxng.org/ns/structure/1.0">
+  <attribute name="code"><value>ok</value></attribute>
+  <element name="summary"><text/></element>
+  <element name="data"><attribute name="name"><value>target_project</value></attribute><text/></element>
+  <element name="data"><attribute name="name"><value>target_package</value></attribute><text/></element>
+  <element name="data"><attribute name="name"><value>project</value></attribute><text/></element>
+  <element name="data"><attribute name="name"><value>package</value></attribute><text/></element>
+  <element name="data"><attribute name="name"><value>targetproject</value></attribute><text/></element>
+  <element name="data"><attribute name="name"><value>targetpackage</value></attribute><text/></element>
+  <element name="data"><attribute name="name"><value>sourceproject</value></attribute><text/></element>
+  <element name="data"><attribute name="name"><value>sourcepackage</value></attribute><text/></element>
+</element>

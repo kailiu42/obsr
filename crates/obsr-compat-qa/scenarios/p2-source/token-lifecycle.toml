@@ -1,0 +1,173 @@
+id = "p2-source/token-lifecycle"
+description = "Bound rebuild token lifecycle, trigger dispatch and scope"
+tags = ["token", "stateful"]
+token_scope = "p2-source-token-lifecycle"
+
+[[setup]]
+kind = "http"
+name = "remove-stale-token"
+identity = "alice"
+request = { method = "GET", path = "/person/alice/token" }
+token = { action = "cleanup" }
+body = { kind = "xml" }
+
+[[setup]]
+kind = "http"
+name = "remove-old-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-token-rebuild?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-token-rebuild/_meta", headers = { "content-type" = "application/xml" }, body = '<project name="home:alice:q0-token-rebuild"><title>Token rebuild</title><description/><person userid="alice" role="maintainer"/><build><disable/></build><repository name="stage"><arch>x86_64</arch></repository></project>' }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-token-rebuild/observed/_meta", headers = { "content-type" = "application/xml" }, body = '<package name="observed" project="home:alice:q0-token-rebuild"><title>Token rebuild package</title><description/></package>' }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "upload-source"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-token-rebuild/observed/payload", body = "token-rebuild\n" }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "create-bound-rebuild-token"
+identity = "alice"
+request = { method = "POST", path = "/person/alice/token?operation=rebuild&project=home:alice:q0-token-rebuild&package=observed" }
+token = { action = "create" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "list-fresh-bound-token"
+identity = "alice"
+request = { method = "GET", path = "/person/alice/token" }
+token = { action = "list", state = "fresh" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "accept-generic-rebuild"
+identity = "anonymous"
+request = { method = "POST", path = "/trigger" }
+token = { action = "trigger" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "accept-dedicated-rebuild"
+identity = "anonymous"
+request = { method = "POST", path = "/trigger/rebuild?repository=stage&arch=x86_64" }
+token = { action = "trigger", header = "gitlab" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "wrong-type-dedicated-route"
+identity = "anonymous"
+request = { method = "POST", path = "/trigger/runservice" }
+token = { action = "trigger" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "different-project-parameter-ignored"
+identity = "anonymous"
+request = { method = "POST", path = "/trigger/rebuild?project=home:alice:q0-token-not-a-project&package=missing" }
+token = { action = "trigger" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "list-triggered-bound-token"
+identity = "alice"
+request = { method = "GET", path = "/person/alice/token" }
+token = { action = "list", state = "triggered" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "disable-token"
+identity = "alice"
+request = { method = "PUT", path = "/person/alice/token" }
+token = { action = "update", enabled = false }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "list-disabled-token"
+identity = "alice"
+request = { method = "GET", path = "/person/alice/token" }
+token = { action = "list", state = "disabled" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "disabled-token-rejected"
+identity = "anonymous"
+request = { method = "POST", path = "/trigger/rebuild" }
+token = { action = "trigger" }
+expect = { status = 403, error_code = "not_enabled_token" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "revoke-token"
+identity = "alice"
+request = { method = "DELETE", path = "/person/alice/token" }
+token = { action = "revoke" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "list-revoked-token-absent"
+identity = "alice"
+request = { method = "GET", path = "/person/alice/token" }
+token = { action = "list", state = "absent" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "revoked-token-rejected"
+identity = "anonymous"
+request = { method = "POST", path = "/trigger" }
+token = { action = "trigger" }
+expect = { status = 404, error_code = "not_found" }
+body = { kind = "xml" }
+
+[[teardown]]
+kind = "http"
+name = "revoke-remaining-token"
+identity = "alice"
+request = { method = "GET", path = "/person/alice/token" }
+token = { action = "cleanup" }
+body = { kind = "xml" }
+
+[[teardown]]
+kind = "http"
+name = "remove-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-token-rebuild?force=1" }
+body = { kind = "ignore" }

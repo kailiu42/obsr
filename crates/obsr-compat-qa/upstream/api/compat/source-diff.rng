@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Structured text-file diff as shown in OBS's diff API example and
+     source diff cassettes. The public schema set has no sourcediff grammar. -->
+<grammar xmlns="http://relaxng.org/ns/structure/1.0"
+         datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+  <start>
+    <element name="sourcediff">
+      <attribute name="key"><ref name="md5"/></attribute>
+      <element name="old"><ref name="revision"/></element>
+      <element name="new"><ref name="revision"/></element>
+      <element name="files">
+        <zeroOrMore>
+          <element name="file">
+            <choice>
+              <group>
+                <attribute name="state"><value>added</value></attribute>
+                <element name="new"><ref name="file"/></element>
+                <ref name="delta"/>
+              </group>
+              <group>
+                <attribute name="state"><value>deleted</value></attribute>
+                <element name="old"><ref name="file"/></element>
+                <ref name="delta"/>
+              </group>
+              <group>
+                <attribute name="state"><value>changed</value></attribute>
+                <element name="old"><ref name="file"/></element>
+                <element name="new"><ref name="file"/></element>
+                <ref name="delta"/>
+              </group>
+              <group>
+                <attribute name="state"><value>renamed</value></attribute>
+                <element name="old"><ref name="file"/></element>
+                <element name="new"><ref name="file"/></element>
+              </group>
+            </choice>
+          </element>
+        </zeroOrMore>
+      </element>
+    </element>
+  </start>
+  <define name="revision">
+    <attribute name="project"><text/></attribute>
+    <attribute name="package"><text/></attribute>
+    <!-- linkdiff resolves both sides to source hashes before invoking diff. -->
+    <attribute name="rev">
+      <choice><data type="nonNegativeInteger"/><ref name="md5"/></choice>
+    </attribute>
+    <attribute name="srcmd5"><ref name="md5"/></attribute>
+  </define>
+  <define name="file">
+    <attribute name="name"><text/></attribute>
+    <attribute name="md5"><ref name="md5"/></attribute>
+    <attribute name="size"><data type="nonNegativeInteger"/></attribute>
+  </define>
+  <define name="delta">
+    <element name="diff">
+      <attribute name="lines"><data type="nonNegativeInteger"/></attribute>
+      <optional><attribute name="shown"><data type="nonNegativeInteger"/></attribute></optional>
+      <text/>
+    </element>
+  </define>
+  <define name="md5">
+    <data type="string"><param name="pattern">[0-9a-f]{32}</param></data>
+  </define>
+</grammar>

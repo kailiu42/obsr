@@ -1,0 +1,470 @@
+{
+  "format": 2,
+  "scenario": "p2-source/search-attributes",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:e6cccfff5ef5b516d4add01b9ee1c6c70d9e242fc8df37b310416198f22c9a60",
+      "service_packages": [
+        "obs-service-download_files-0.9.2-bp160.99.1.noarch",
+        "obs-service-verify_file-0.1.1-bp160.38.7.noarch",
+        "obs-service-recompress-0.5.2-bp160.58.1.noarch",
+        "obs-service-set_version-0.6.6-bp160.157.1.noarch",
+        "obs-service-extract_file-0.4-bp160.21.7.noarch"
+      ],
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "create-namespace",
+      "method": "PUT",
+      "path": "/attribute/Q0SourceSearch/_meta",
+      "identity": "admin",
+      "request_md5": "5f40bff8a3e048d5c98014813d7cc03f",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "read-namespace",
+      "method": "GET",
+      "path": "/attribute/Q0SourceSearch/_meta",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "6f223ab4416949dd27dcfaf4a9a883c2",
+      "size": 79,
+      "retained": true
+    },
+    {
+      "name": "create-ordered-definition",
+      "method": "PUT",
+      "path": "/attribute/Q0SourceSearch/Ordered/_meta",
+      "identity": "alice",
+      "request_md5": "159db4810c2437d2901d14df5e42c2f6",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "create-fixed-count-definition",
+      "method": "POST",
+      "path": "/attribute/Q0SourceSearch/Single/_meta",
+      "identity": "alice",
+      "request_md5": "0f9309095299e42c3470ee133e7ad164",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "list-namespace-definitions",
+      "method": "GET",
+      "path": "/attribute/Q0SourceSearch",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "fd26c30ecf30243775fd0e1f13582288",
+      "size": 86,
+      "retained": true
+    },
+    {
+      "name": "read-ordered-definition",
+      "method": "GET",
+      "path": "/attribute/Q0SourceSearch/Ordered/_meta",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "56672ebb1fe4534f83660269c3a034a3",
+      "size": 566,
+      "retained": true
+    },
+    {
+      "name": "set-project-attribute",
+      "method": "POST",
+      "path": "/source/home:alice:q0-search-attributes/_attribute",
+      "identity": "alice",
+      "request_md5": "0f39137f559f9377f72fc0f2d574ac83",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "read-project-value-order",
+      "method": "GET",
+      "path": "/source/home:alice:q0-search-attributes/_attribute/Q0SourceSearch:Ordered",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "4986cbf3cc6f6b45a6be3064c4d56a16",
+      "size": 156,
+      "retained": true
+    },
+    {
+      "name": "search-project-by-attribute",
+      "method": "GET",
+      "path": "/search/project/id?match=%40name%3D%27home%3Aalice%3Aq0-search-attributes%27%20and%20attribute%2F%40name%3D%27Q0SourceSearch%3AOrdered%27",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "d286ddabcdcaf3656278404b3aaa81a6",
+      "size": 90,
+      "retained": true
+    },
+    {
+      "name": "search-package-by-project-attribute",
+      "method": "GET",
+      "path": "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-attributes%27%20and%20project%2Fattribute%2F%40name%3D%27Q0SourceSearch%3AOrdered%27",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "47423cc606d2c41ec26ab4b8b8a45d62",
+      "size": 113,
+      "retained": true
+    },
+    {
+      "name": "with-default-does-not-create-missing-instance",
+      "method": "GET",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered?with_default=1",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "240fcc953e6ce7766d2c364d41550251",
+      "size": 14,
+      "retained": true
+    },
+    {
+      "name": "create-empty-package-instance",
+      "method": "POST",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered",
+      "identity": "alice",
+      "request_md5": "74b969daaf64cc77ecb4d0b72ad7cf66",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "read-empty-instance",
+      "method": "GET",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "5b33af2b24215836c378e84e550e1f4b",
+      "size": 84,
+      "retained": true
+    },
+    {
+      "name": "with-default-fills-existing-empty-instance",
+      "method": "GET",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered?with_default=1",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8ef3bd13e4ef472dc8c53180bd747f9a",
+      "size": 156,
+      "retained": true
+    },
+    {
+      "name": "set-package-attributes",
+      "method": "POST",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/_attribute",
+      "identity": "alice",
+      "request_md5": "457c394025c36debe18aaece02876270",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "with-project-appends-instead-of-overriding",
+      "method": "GET",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered?with_project=1&with_default=1",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "b1fbaa5441a347c6aadc98bc480ee208",
+      "size": 285,
+      "retained": true
+    },
+    {
+      "name": "search-package-by-own-attribute",
+      "method": "GET",
+      "path": "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-attributes%27%20and%20attribute%2F%40name%3D%27Q0SourceSearch%3ASingle%27",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "47423cc606d2c41ec26ab4b8b8a45d62",
+      "size": 113,
+      "retained": true
+    },
+    {
+      "name": "replace-with-client-appended-values",
+      "method": "POST",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered",
+      "identity": "alice",
+      "request_md5": "60c406ebe90ee4c979f1b3f4a29bf274",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "reject-disallowed-value",
+      "method": "POST",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered",
+      "identity": "alice",
+      "request_md5": "cb9ad813f76dd388f537058ea36589a8",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "Value 'not-allowed' is not allowed. Please use one of: default-z, default-a, project-z, project-a, package-z, package-a, appended, binary-z, binary-a"
+        ]
+      },
+      "md5": "09c9c69f22599c820b93cc050ef95128",
+      "size": 354,
+      "retained": true
+    },
+    {
+      "name": "reject-whole-batch-on-wrong-count",
+      "method": "POST",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/_attribute",
+      "identity": "alice",
+      "request_md5": "b23ced994f02217264d811b3d9d53c0c",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "has 2 values, but only 1 are allowed"
+        ]
+      },
+      "md5": "bcb3e0473d3150a221f57e6da21dc785",
+      "size": 128,
+      "retained": true
+    },
+    {
+      "name": "reject-update-without-type-permission",
+      "method": "POST",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered",
+      "identity": "bob",
+      "request_md5": "44f7723709413e62071b35c842b47451",
+      "status": 403,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "create_attrib_not_authorized"
+        ]
+      },
+      "md5": "62297eae871b6046b5a498a0a0ba2dd7",
+      "size": 129,
+      "retained": true
+    },
+    {
+      "name": "reject-delete-without-type-permission",
+      "method": "DELETE",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 403,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "change_attribute_no_permission"
+        ]
+      },
+      "md5": "bf79d8d6d6ab3d250e1a19a8ee8797e5",
+      "size": 125,
+      "retained": true
+    },
+    {
+      "name": "rejected-writes-preserve-ordered-values",
+      "method": "GET",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "b9c139122af8d4762f5249d5106807b5",
+      "size": 184,
+      "retained": true
+    },
+    {
+      "name": "rejected-batch-preserves-fixed-count-value",
+      "method": "GET",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Single",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "5a5b2963f1f05d806abb83ce7e4021d8",
+      "size": 125,
+      "retained": true
+    },
+    {
+      "name": "set-binary-attribute",
+      "method": "POST",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/q0-bin/_attribute/Q0SourceSearch:Ordered",
+      "identity": "alice",
+      "request_md5": "65e3a27f35e44ae456fea1ca54b70b7b",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "read-binary-value-order",
+      "method": "GET",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/q0-bin/_attribute/Q0SourceSearch:Ordered",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "74befb51324df9060c474f81dabaf6e1",
+      "size": 170,
+      "retained": true
+    },
+    {
+      "name": "other-binary-has-no-instance",
+      "method": "GET",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/q0-other-bin/_attribute/Q0SourceSearch:Ordered?with_default=1",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "240fcc953e6ce7766d2c364d41550251",
+      "size": 14,
+      "retained": true
+    },
+    {
+      "name": "delete-binary-attribute",
+      "method": "DELETE",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/q0-bin/_attribute/Q0SourceSearch:Ordered",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "binary-deletion-removes-only-binary-instance",
+      "method": "GET",
+      "path": "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "b9c139122af8d4762f5249d5106807b5",
+      "size": 184,
+      "retained": true
+    },
+    {
+      "name": "delete-definition-legacy",
+      "method": "DELETE",
+      "path": "/attribute/Q0SourceSearch/Single",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "read-deleted-definition",
+      "method": "GET",
+      "path": "/attribute/Q0SourceSearch/Single/_meta",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "unknown_attribute"
+        ]
+      },
+      "md5": "956a8e63400973c3bd11975185f3a81d",
+      "size": 109,
+      "retained": true
+    },
+    {
+      "name": "delete-namespace-legacy",
+      "method": "DELETE",
+      "path": "/attribute/Q0SourceSearch",
+      "identity": "admin",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    }
+  ]
+}

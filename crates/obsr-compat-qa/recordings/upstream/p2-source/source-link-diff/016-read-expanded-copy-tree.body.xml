@@ -1,0 +1,8 @@
+<directory name="expanded" rev="1" vrev="1" srcmd5="1ecd75ce6a94e01cdddc38dac75fbcb6">
+  <entry name="alpha.txt" md5="7af10899c738ba7bb5172ddc92de9325" size="18" mtime="1797302763"/>
+  <entry name="beta.txt" md5="d0bb17c8b84a79d0ddf41197eb6d855d" size="17" mtime="1797302764"/>
+  <entry name="excluded.txt" md5="84612afde2f60fedf516e624b7c4d716" size="32" mtime="1797302765"/>
+  <entry name="local-alpha.txt" md5="3aaffdedba1132e929d0352f48e54d9d" size="12" mtime="1797302770"/>
+  <entry name="local-beta.txt" md5="e5b76f588b1e462894f7ec3ed0294858" size="11" mtime="1797302771"/>
+  <entry name="local-excluded.txt" md5="72bae47debd726daa4d62d884c57bcf8" size="28" mtime="1797302772"/>
+</directory>

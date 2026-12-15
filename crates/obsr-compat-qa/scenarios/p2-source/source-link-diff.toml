@@ -1,0 +1,201 @@
+id = "p2-source/source-link-diff"
+description = "Write a pinned source link, copy its expansion, and compare diff and linkdiff as text bytes and structured XML"
+tags = ["source", "link", "copy", "diff"]
+
+[[setup]]
+kind = "http"
+name = "remove-old-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-link-diff?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-link-diff/_meta", body = '<project name="home:alice:q0-link-diff"><title>Link and diff</title><description>Source and local changes</description></project>', headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-origin-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-link-diff/origin/_meta", body = '<package project="home:alice:q0-link-diff" name="origin"><title>Origin</title><description>Base files for the link</description></package>', headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "seed-alpha"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-link-diff/origin/alpha.txt", body = "alpha from origin\n", headers = { "content-type" = "text/plain" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "seed-beta"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-link-diff/origin/beta.txt", body = "beta from origin\n", headers = { "content-type" = "text/plain" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "seed-excluded-file"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-link-diff/origin/excluded.txt", body = "not selected by the diff filter\n", headers = { "content-type" = "text/plain" } }
+capture = { baseline_rev = "/revision/@rev" }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "advance-origin"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-link-diff/origin/alpha.txt", body = "alpha at origin HEAD\n", headers = { "content-type" = "text/plain" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-link-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-link-diff/linked/_meta", body = '<package project="home:alice:q0-link-diff" name="linked"><title>Link</title><description>Pinned source plus local additions</description></package>', headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+# Like osc linkpac, upload the control file rather than invoking a server command.
+[[steps]]
+kind = "http"
+name = "write-link"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-link-diff/linked/_link", body = '<link project="home:alice:q0-link-diff" package="origin" rev="{{baseline_rev}}" cicount="copy"/>', headers = { "content-type" = "application/xml" } }
+expect = { status = 200, schema = "compat/source-revision.rng" }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "read-link"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-link-diff/linked/_link" }
+expect = { status = 200, schema = "link.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-pinned-base-file"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-link-diff/linked/alpha.txt?expand=1" }
+expect = { status = 200, media_type = "application/octet-stream", body_md5 = "7af10899c738ba7bb5172ddc92de9325" }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "add-local-alpha"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-link-diff/linked/local-alpha.txt", body = "local alpha\n", headers = { "content-type" = "text/plain" } }
+expect = { status = 200, schema = "compat/source-revision.rng" }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "add-local-beta"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-link-diff/linked/local-beta.txt", body = "local beta\n", headers = { "content-type" = "text/plain" } }
+expect = { status = 200, schema = "compat/source-revision.rng" }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "add-unselected-local-file"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-link-diff/linked/local-excluded.txt", body = "not selected locally either\n", headers = { "content-type" = "text/plain" } }
+expect = { status = 200, schema = "compat/source-revision.rng" }
+capture = { linked_rev = "/revision/@rev" }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+# Two distinct file[]= values distinguish Rails array handling from taking
+# only one value; the repeated alpha also pins deduplication.
+[[steps]]
+kind = "http"
+name = "diff-from-empty-text"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-link-diff/origin?cmd=diff&orev=0&rev={{baseline_rev}}&unified=1&filelimit=0&tarlimit=0&file%5B%5D=alpha.txt&file%5B%5D=beta.txt&file%5B%5D=alpha.txt" }
+expect = { status = 200, media_type = "text/plain", body_md5 = "97ea08c5afa266f220b85b8e8282ad0b" }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "diff-from-empty-xml"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-link-diff/origin?cmd=diff&orev=0&rev={{baseline_rev}}&view=xml&file%5B%5D=alpha.txt&file%5B%5D=beta.txt&file%5B%5D=alpha.txt" }
+expect = { status = 200, media_type = "text/xml", schema = "compat/source-diff.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "diff-to-empty-xml"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-link-diff/origin?cmd=diff&orev={{baseline_rev}}&rev=0&view=xml&file%5B%5D=alpha.txt&file%5B%5D=beta.txt" }
+expect = { status = 200, media_type = "text/xml", schema = "compat/source-diff.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "diff-defaults-to-previous-revision"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-link-diff/origin?cmd=diff&view=xml" }
+expect = { status = 200, media_type = "text/xml", schema = "compat/source-diff.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "diff-expanded-link-against-explicit-origin"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-link-diff/linked?cmd=diff&oproject=home:alice:q0-link-diff&opackage=origin&orev={{baseline_rev}}&rev={{linked_rev}}&expand=1&view=xml" }
+expect = { status = 200, media_type = "text/xml", schema = "compat/source-diff.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "linkdiff-text"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-link-diff/linked?cmd=linkdiff&rev={{linked_rev}}&unified=1&file%5B%5D=local-alpha.txt&file%5B%5D=local-beta.txt&file%5B%5D=local-alpha.txt" }
+expect = { status = 200, media_type = "text/plain", body_md5 = "77eef3d04625d6b16d3e47b555311ded" }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "linkdiff-xml"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-link-diff/linked?cmd=linkdiff&rev={{linked_rev}}&view=xml&file%5B%5D=local-alpha.txt&file%5B%5D=local-beta.txt&file%5B%5D=local-alpha.txt" }
+expect = { status = 200, media_type = "text/xml", schema = "compat/source-diff.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "linkdiff-rejects-empty-revision"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-link-diff/linked?cmd=linkdiff&rev=0", headers = { Accept = "application/xml" } }
+expect = { status = 400, schema = "compat/oracle-source-backend-bad-request.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "copy-expanded-link"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-link-diff/expanded?cmd=copy&oproject=home:alice:q0-link-diff&opackage=linked&orev={{linked_rev}}&expand=1" }
+expect = { status = 200, schema = "compat/source-revision.rng" }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "read-expanded-copy-tree"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-link-diff/expanded" }
+expect = { status = 200, schema = "directory.xsd" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+
+[[teardown]]
+kind = "http"
+name = "remove-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-link-diff?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

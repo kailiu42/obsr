@@ -1,0 +1,1 @@
+<aggregatelist resign="true"><aggregate project="home:{{login:alice}}:q0-aggregate-origin"><package>original</package><nosources></nosources><repository source="origin-repo" target="destination-repo"></repository></aggregate></aggregatelist>

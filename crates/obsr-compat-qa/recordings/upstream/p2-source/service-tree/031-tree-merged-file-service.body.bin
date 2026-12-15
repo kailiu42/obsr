@@ -1,0 +1,6 @@
+<services>
+  <service name="set_version" mode="buildtime">
+    <param name="file">chain.spec</param>
+    <param name="version">3.0</param>
+  </service>
+</services>

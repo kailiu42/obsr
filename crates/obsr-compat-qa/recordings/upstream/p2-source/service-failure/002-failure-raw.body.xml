@@ -1,0 +1,7 @@
+<directory name="demo" rev="2" vrev="2" srcmd5="e07a787a725e1669676d9305303ae34a">
+  <serviceinfo code="failed" xsrcmd5="1e384540b949498f32063a5d0fc4a181">
+    <error>service error: service verify_file failed:</error>
+  </serviceinfo>
+  <entry name="_service" md5="9b5569f902fa69efd87a0e1bf6e338ec" size="379" mtime="1797302689"/>
+  <entry name="service-input.tar" md5="ec8c4f340f9644b3f98de19cb2537803" size="10240" mtime="1797302679"/>
+</directory>

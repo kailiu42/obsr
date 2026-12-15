@@ -1,0 +1,5 @@
+<project name="home:alice:q0-search-attributes">
+  <title>Compatibility attribute project</title>
+  <description>Independent project, package and binary attribute scopes.</description>
+  <person userid="alice" role="maintainer"/>
+</project>

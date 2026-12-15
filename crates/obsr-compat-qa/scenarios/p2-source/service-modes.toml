@@ -1,0 +1,257 @@
+id = "p2-source/service-modes"
+description = "Select active server modes on commit and explicit rerun; reject the default literal and do not schedule an inactive-only plan"
+tags = ["p2-source", "source", "service"]
+
+[[setup]]
+kind = "http"
+name = "reset-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-service-modes?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-service-modes/_meta", body = '<project name="home:alice:q0-service-modes"><title>Remote service modes</title><description/><person userid="alice" role="maintainer"/></project>', headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-service-modes/matrix/_meta", body = '<package project="home:alice:q0-service-modes" name="matrix"><title>Remote mode matrix</title><description/></package>', headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-inactive-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-service-modes/inactive/_meta", body = '<package project="home:alice:q0-service-modes" name="inactive"><title>No remote modes</title><description/></package>', headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "seed-archive"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-service-modes/matrix/service-input.tar", body_file = "data/services/service-input.tar", headers = { "Content-Type" = "application/octet-stream" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "commit-matrix"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-service-modes/matrix/_service", body_file = "data/services/modes-remote.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "wait-after-commit"
+identity = "bob"
+request = { method = "POST", path = "/source/home:alice:q0-service-modes/matrix?cmd=waitservice" }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "omitted-on-commit"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-service-modes/matrix/_service:extract_file:omitted.txt?rev=2&expand=1" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "trylocal-on-commit"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-service-modes/matrix/_service:extract_file:trylocal.txt?rev=2&expand=1" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "serveronly-on-commit"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-service-modes/matrix/_service:extract_file:serveronly.txt?rev=2&expand=1" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "no-localonly-on-commit"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-service-modes/matrix/_service:extract_file:localonly.txt?rev=2&expand=1" }
+expect = { status = 404, schema = "status.rng" }
+headers = ["x-opensuse-errorcode"]
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "no-manual-on-commit"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-service-modes/matrix/_service:extract_file:manual.txt?rev=2&expand=1" }
+expect = { status = 404, schema = "status.rng" }
+headers = ["x-opensuse-errorcode"]
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "no-disabled-on-commit"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-service-modes/matrix/_service:extract_file:disabled.txt?rev=2&expand=1" }
+expect = { status = 404, schema = "status.rng" }
+headers = ["x-opensuse-errorcode"]
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "no-buildtime-on-commit"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-service-modes/matrix/_service:extract_file:buildtime.txt?rev=2&expand=1" }
+expect = { status = 404, schema = "status.rng" }
+headers = ["x-opensuse-errorcode"]
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "remote-rerun"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-service-modes/matrix?cmd=runservice" }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "wait-after-rerun"
+identity = "bob"
+request = { method = "POST", path = "/source/home:alice:q0-service-modes/matrix?cmd=waitservice" }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "omitted-on-rerun"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-service-modes/matrix/_service:extract_file:omitted.txt?rev=3&expand=1" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "trylocal-on-rerun"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-service-modes/matrix/_service:extract_file:trylocal.txt?rev=3&expand=1" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "serveronly-on-rerun"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-service-modes/matrix/_service:extract_file:serveronly.txt?rev=3&expand=1" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "no-localonly-on-rerun"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-service-modes/matrix/_service:extract_file:localonly.txt?rev=3&expand=1" }
+expect = { status = 404, schema = "status.rng" }
+headers = ["x-opensuse-errorcode"]
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "no-manual-on-rerun"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-service-modes/matrix/_service:extract_file:manual.txt?rev=3&expand=1" }
+expect = { status = 404, schema = "status.rng" }
+headers = ["x-opensuse-errorcode"]
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "no-disabled-on-rerun"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-service-modes/matrix/_service:extract_file:disabled.txt?rev=3&expand=1" }
+expect = { status = 404, schema = "status.rng" }
+headers = ["x-opensuse-errorcode"]
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "no-buildtime-on-rerun"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-service-modes/matrix/_service:extract_file:buildtime.txt?rev=3&expand=1" }
+expect = { status = 404, schema = "status.rng" }
+headers = ["x-opensuse-errorcode"]
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "reject-literal-default"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-service-modes/inactive/_service", body = '<services><service name="extract_file" mode="default"/></services>', headers = { "Content-Type" = "application/xml" } }
+expect = { status = 400, schema = "status.rng" }
+headers = ["x-opensuse-errorcode"]
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "rejected-service-not-stored"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-service-modes/inactive/_service" }
+expect = { status = 404, schema = "status.rng" }
+headers = ["x-opensuse-errorcode"]
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "commit-inactive-modes"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-service-modes/inactive/_service", body = '<services><service name="extract_file" mode="localonly"/><service name="extract_file" mode="buildtime"/><service name="extract_file" mode="manual"/><service name="extract_file" mode="disabled"/></services>', headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "inactive-directory"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-service-modes/inactive?rev=1" }
+expect = { status = 200, schema = "directory.xsd" }
+until = [{ selector = "/directory/serviceinfo", absent = true }]
+timeout = 5
+interval = 1
+body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+
+[[steps]]
+kind = "http"
+name = "inactive-rerun"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-service-modes/inactive?cmd=runservice" }
+expect = { status = 404, schema = "status.rng" }
+headers = ["x-opensuse-errorcode"]
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "inactive-wait"
+identity = "bob"
+request = { method = "POST", path = "/source/home:alice:q0-service-modes/inactive?cmd=waitservice" }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[teardown]]
+kind = "http"
+name = "delete-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-service-modes?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

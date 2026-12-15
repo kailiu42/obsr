@@ -1,0 +1,4 @@
+<package name="q0-search_alpha" project="home:alice:q0-search-hidden">
+  <title>Hidden search match</title>
+  <description>Shares a package name with the public project.</description>
+</package>

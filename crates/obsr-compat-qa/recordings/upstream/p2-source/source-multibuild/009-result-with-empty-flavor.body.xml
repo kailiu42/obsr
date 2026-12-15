@@ -1,0 +1,10 @@
+<resultlist state="6cd940e47888bb0b78591b57315e855c">
+  <result project="home:alice:q0-multibuild" repository="standard" arch="x86_64" code="unpublished" state="unpublished">
+    <status package="multiflavor" code="unresolvable">
+      <details>nothing provides compat-absent</details>
+    </status>
+    <status package="multiflavor:extras" code="unresolvable">
+      <details>nothing provides compat-absent</details>
+    </status>
+  </result>
+</resultlist>

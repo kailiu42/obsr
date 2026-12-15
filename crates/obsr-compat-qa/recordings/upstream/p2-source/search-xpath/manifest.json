@@ -1,0 +1,271 @@
+{
+  "format": 2,
+  "scenario": "p2-source/search-xpath",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:e6cccfff5ef5b516d4add01b9ee1c6c70d9e242fc8df37b310416198f22c9a60",
+      "service_packages": [
+        "obs-service-download_files-0.9.2-bp160.99.1.noarch",
+        "obs-service-verify_file-0.1.1-bp160.38.7.noarch",
+        "obs-service-recompress-0.5.2-bp160.58.1.noarch",
+        "obs-service-set_version-0.6.6-bp160.157.1.noarch",
+        "obs-service-extract_file-0.4-bp160.21.7.noarch"
+      ],
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "project-full",
+      "method": "GET",
+      "path": "/search/project?match=%28%5Bstarts-with%28%40name%2C%27home%3Aalice%3Aq0-search-%27%29%20and%20not%28ends-with%28%40name%2C%27-hidden%27%29%29%5D%29",
+      "identity": "admin",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "10b955d2a649284faf4c05fcb511a7dc",
+      "size": 431,
+      "retained": true
+    },
+    {
+      "name": "package-full-post",
+      "method": "POST",
+      "path": "/search/package?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20%40name%21%3D%27q0-searchXalpha%27",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "45c312368757fb2707e5b4ce73890c57",
+      "size": 342,
+      "retained": true
+    },
+    {
+      "name": "contains-literal-underscore",
+      "method": "GET",
+      "path": "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20contains%28%40name%2C%27Q0-SEARCH_%27%29",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "caaf32f788f73d800dc1db59d84f2213",
+      "size": 112,
+      "retained": true
+    },
+    {
+      "name": "contains-literal-percent",
+      "method": "GET",
+      "path": "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20contains%28title%2C%27100%25%27%29",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "caaf32f788f73d800dc1db59d84f2213",
+      "size": 112,
+      "retained": true
+    },
+    {
+      "name": "project-id-legacy",
+      "method": "GET",
+      "path": "/search/project_id?match=%40name%3D%27home%3Aalice%3Aq0-search-public%27",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "1dd686a60501bcfb0237ae0f228fc1e1",
+      "size": 86,
+      "retained": true
+    },
+    {
+      "name": "package-id-legacy-offset",
+      "method": "GET",
+      "path": "/search/package_id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20%28%40name%3D%27q0-search_alpha%27%20or%20%40name%3D%27q0-searchXalpha%27%29&limit=1&offset=2",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "3accf1a2473d049e7ab2299107bc4ed5",
+      "size": 38,
+      "retained": true
+    },
+    {
+      "name": "repository-id",
+      "method": "GET",
+      "path": "/search/repository/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20%40name%3D%27q0-search%27",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "982d4c4bbf012f956c49f288df5cddc5",
+      "size": 109,
+      "retained": true
+    },
+    {
+      "name": "role-existence-deduplicates",
+      "method": "GET",
+      "path": "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20boolean%28person%2F%40role%29",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "caaf32f788f73d800dc1db59d84f2213",
+      "size": 112,
+      "retained": true
+    },
+    {
+      "name": "role-same-row",
+      "method": "GET",
+      "path": "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20person%5B%40userid%3D%27bob%27%20and%20%40role%3D%27bugowner%27%5D",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "caaf32f788f73d800dc1db59d84f2213",
+      "size": 112,
+      "retained": true
+    },
+    {
+      "name": "role-cannot-mix-rows",
+      "method": "GET",
+      "path": "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-public%27%20and%20person%5B%40userid%3D%27alice%27%20and%20%40role%3D%27bugowner%27%5D",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "12ef275d1b14bcafa6ee87960ecc9866",
+      "size": 38,
+      "retained": true
+    },
+    {
+      "name": "project-matches-exclude-hidden-before-limit",
+      "method": "GET",
+      "path": "/search/project/id?match=starts-with%28%40name%2C%27home%3Aalice%3Aq0-search-%27%29&limit=1",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "1dd686a60501bcfb0237ae0f228fc1e1",
+      "size": 86,
+      "retained": true
+    },
+    {
+      "name": "package-matches-exclude-hidden-before-limit",
+      "method": "GET",
+      "path": "/search/package/id?match=%40name%3D%27q0-search_alpha%27%20and%20starts-with%28%40project%2C%27home%3Aalice%3Aq0-search-%27%29&limit=1",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "caaf32f788f73d800dc1db59d84f2213",
+      "size": 112,
+      "retained": true
+    },
+    {
+      "name": "admin-package-matches-include-hidden",
+      "method": "GET",
+      "path": "/search/package/id?match=%40name%3D%27q0-search_alpha%27%20and%20starts-with%28%40project%2C%27home%3Aalice%3Aq0-search-%27%29",
+      "identity": "admin",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "02c47ecdb36a74a5a8abfa7d8995b04e",
+      "size": 186,
+      "retained": true
+    },
+    {
+      "name": "full-search-requires-match",
+      "method": "GET",
+      "path": "/search/package",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "empty_match"
+        ]
+      },
+      "md5": "9b44d8ad6aade4b6845b0f1a7b3979d6",
+      "size": 96,
+      "retained": true
+    },
+    {
+      "name": "reject-malformed-xpath",
+      "method": "GET",
+      "path": "/search/project/id?match=%28",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "illegal_xpath_error"
+        ]
+      },
+      "md5": "49bcc36789658ec6e699b64e53dd94a0",
+      "size": 135,
+      "retained": true
+    },
+    {
+      "name": "reject-unknown-function",
+      "method": "GET",
+      "path": "/search/package/id?match=q0-unknown%28%40name%29",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "illegal_xpath_error"
+        ]
+      },
+      "md5": "942001cc219f65aefc5d2f0df3eb1e92",
+      "size": 151,
+      "retained": true
+    },
+    {
+      "name": "reject-unsupported-axis",
+      "method": "GET",
+      "path": "/search/package/id?match=ancestor%3A%3Aproject%2F%40name%3D%27home%3Aalice%3Aq0-search-public%27",
+      "identity": "bob",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "illegal_xpath_error"
+        ]
+      },
+      "md5": "0e59f84586a39cfa4af5d4f0f101a2be",
+      "size": 187,
+      "retained": true
+    }
+  ]
+}

@@ -1,0 +1,339 @@
+id = "p2-source/service-tree"
+description = "Run five non-SCM services, verify revision and link trees, rerun unchanged input and merge while retaining buildtime configuration"
+tags = ["p2-source", "source", "service"]
+
+[[setup]]
+kind = "http"
+name = "reset-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-services?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-services/_meta", body = '<project name="home:alice:q0-services"><title>Service trees</title><description/><person userid="alice" role="maintainer"/></project>', headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-chain"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-services/chain/_meta", body = '<package project="home:alice:q0-services" name="chain"><title>Service chain</title><description/></package>', headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-linked"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-services/linked/_meta", body = '<package project="home:alice:q0-services" name="linked"><title>Linked service tree</title><description/></package>', headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "tree-seed"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-services/chain/chain.spec?comment=seed%20spec", body_file = "data/services/chain.spec", headers = { "Content-Type" = "application/octet-stream" } }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "tree-first-commit"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-services/chain/_service?comment=commit%20service%20chain", body_file = "data/services/chain.xml", headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "tree-first-raw"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain?rev=2" }
+expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
+until = [{ selector = "/directory/@rev", equals = "2" }, { selector = "/directory/serviceinfo/@code", equals = "succeeded" }]
+timeout = 25
+interval = 1
+body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+capture = { tree_first_mark = "/directory/serviceinfo/@xsrcmd5" }
+
+[[steps]]
+kind = "http"
+name = "tree-first-by-mark"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain?rev={{tree_first_mark}}" }
+expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+
+[[steps]]
+kind = "http"
+name = "tree-first-expanded"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain?rev=2&expand=1" }
+expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+
+[[steps]]
+kind = "http"
+name = "tree-first-info"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain?view=info&rev=2&nofilename=1" }
+expect = { status = 200, oracle_schema = "compat/oracle-service-sourceinfo.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "tree-first-file-service"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain/_service?rev=2" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "tree-first-file-spec"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain/chain.spec?rev=2" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "tree-first-file-download"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain/_service:download_files:service-input.tar?rev=2&expand=1" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "tree-first-file-compress"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain/_service:recompress:download_files:service-input.tar.gz?rev=2&expand=1" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "tree-first-file-extract"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain/_service:extract_file:payload.txt?rev=2&expand=1" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "tree-first-file-version"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain/_service:set_version:chain.spec?rev=2&expand=1" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "rerun-service"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-services/chain?cmd=runservice" }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "tree-rerun-raw"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain?rev=3" }
+expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
+until = [{ selector = "/directory/@rev", equals = "3" }, { selector = "/directory/serviceinfo/@code", equals = "succeeded" }]
+timeout = 25
+interval = 1
+body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+capture = { tree_rerun_mark = "/directory/serviceinfo/@xsrcmd5" }
+
+[[steps]]
+kind = "http"
+name = "tree-rerun-by-mark"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain?rev={{tree_rerun_mark}}" }
+expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+
+[[steps]]
+kind = "http"
+name = "tree-rerun-expanded"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain?rev=3&expand=1" }
+expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+
+[[steps]]
+kind = "http"
+name = "tree-rerun-info"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain?view=info&rev=3&nofilename=1" }
+expect = { status = 200, oracle_schema = "compat/oracle-service-sourceinfo.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "tree-rerun-file-download"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain/_service:download_files:service-input.tar?rev=3&expand=1" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "tree-rerun-file-compress"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain/_service:recompress:download_files:service-input.tar.gz?rev=3&expand=1" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "tree-rerun-file-extract"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain/_service:extract_file:payload.txt?rev=3&expand=1" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "tree-rerun-file-version"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain/_service:set_version:chain.spec?rev=3&expand=1" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "tree-history"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain/_history" }
+expect = { status = 200, schema = "revisionlist.rng" }
+body = { kind = "xml", mask = ["/revisionlist/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "create-source-link"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-services/linked/_link?comment=link%20service%20result", body = '<link package="chain" rev="3"/>', headers = { "Content-Type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "tree-linked-raw"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/linked?rev=1" }
+expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-pinned-link-directory.rng" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+
+[[steps]]
+kind = "http"
+name = "tree-linked-expanded"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/linked?rev=1&expand=1" }
+expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-pinned-link-directory.rng" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
+
+[[steps]]
+kind = "http"
+name = "tree-linked-info"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/linked?view=info&rev=1&nofilename=1" }
+expect = { status = 200, oracle_schema = "compat/oracle-service-sourceinfo.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "tree-linked-file-link"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/linked/_link?rev=1" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "wait-before-merge"
+identity = "bob"
+request = { method = "POST", path = "/source/home:alice:q0-services/chain?cmd=waitservice" }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "tree-merge"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-services/chain?cmd=mergeservice&comment=merge%20generated%20files" }
+expect = { status = 200 }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "tree-merged-raw"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain?rev=4" }
+expect = { status = 200, schema = "directory.xsd" }
+body = { kind = "xml", mask = ["/directory/entry/@mtime"] }
+
+[[steps]]
+kind = "http"
+name = "tree-merged-file-service"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain/_service?rev=4" }
+expect = { status = 200, schema = "service.rng" }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "tree-merged-file-spec"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain/chain.spec?rev=4" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "tree-merged-file-download"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain/service-input.tar?rev=4" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "tree-merged-file-compress"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain/service-input.tar.gz?rev=4" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "tree-merged-file-extract"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain/payload.txt?rev=4" }
+expect = { status = 200 }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "tree-merged-history"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-services/chain/_history" }
+expect = { status = 200, schema = "revisionlist.rng" }
+body = { kind = "xml", mask = ["/revisionlist/revision/time"] }
+
+[[teardown]]
+kind = "http"
+name = "delete-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-services?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

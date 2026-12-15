@@ -1,0 +1,11 @@
+<project name="home:alice:q0-aggregate-destination">
+  <title>Aggregate destination</title>
+  <description>Different repository name from the origin</description>
+  <person userid="alice" role="maintainer"/>
+  <publish>
+    <disable/>
+  </publish>
+  <repository name="destination-repo">
+    <arch>x86_64</arch>
+  </repository>
+</project>
