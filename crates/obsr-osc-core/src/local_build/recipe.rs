@@ -473,9 +473,14 @@ impl Recipe {
         self.kind
     }
 
-    /// Fingerprint the checkout, recipe, effective configuration, and actual upload.
+    /// Start the snapshot fingerprint before the buildinfo request consumes the upload.
     #[must_use]
-    pub fn fingerprint(&self, checkout: &Path, config: &[u8], upload: &[u8]) -> [u8; 32] {
+    pub fn fingerprint(
+        &self,
+        checkout: &Path,
+        config: &[u8],
+        upload: &[u8],
+    ) -> SnapshotFingerprint {
         let mut digest = Sha256::new();
         for path in [checkout, &self.path] {
             digest.update((path.components().count() as u64).to_le_bytes());
@@ -489,7 +494,21 @@ impl Recipe {
             digest.update((bytes.len() as u64).to_le_bytes());
             digest.update(bytes);
         }
-        digest.finalize().into()
+        SnapshotFingerprint(digest)
+    }
+}
+
+/// Digest state binding buildinfo to a specific checkout, recipe, config and upload.
+#[derive(Debug)]
+pub struct SnapshotFingerprint(Sha256);
+
+impl SnapshotFingerprint {
+    /// Include the unparsed buildinfo bytes and finish the snapshot fingerprint.
+    #[must_use]
+    pub fn finish(mut self, info: &[u8]) -> [u8; 32] {
+        self.0.update((info.len() as u64).to_le_bytes());
+        self.0.update(info);
+        self.0.finalize().into()
     }
 }
 

@@ -8,6 +8,7 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use obsr_osc_core::local_build::deps::api_cache_key;
 use obsr_osc_core::testing::{ScriptedServer, ScriptedStep};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -272,6 +273,62 @@ async fn debian_resolves_epoch_all_and_cross_repository_inputs_then_rebuilds_off
             .verify()
             .expect("offline hits and corruption sent no requests");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn offline_rejects_changed_install_flags_in_cached_buildinfo() -> Result<()> {
+    let info = br#"<buildinfo><arch>x86_64</arch><bdep name="obsr-fixture-deb" epoch="1" version="2.0~rc1" release="3" arch="amd64" project="Deps" repository="R" hdrmd5="9f7c69aeb22f5a1affa8b7a91c890549" preinstall="1"/></buildinfo>"#;
+    let server = ScriptedServer::start(prep_steps(DEB_CONFIG, info, DSC).into_iter().chain([
+        ScriptedStep::new(
+            "GET",
+            "/build/Deps/R/x86_64/_repository?view=cpio&binary=obsr-fixture-deb",
+            200,
+            cpio(&[("obsr-fixture-deb.deb", DEB)]),
+        ),
+    ]))
+    .await;
+    let dir = setup(&server)?;
+    fs::write(dir.path().join("pkg.dsc"), DSC)?;
+    let output = command(&dir, &["build", "standard", "x86_64", "pkg.dsc"])
+        .output()
+        .await?;
+    assert_exit(&output, 0);
+    let list = assert_executor(&dir, "pkg.dsc", DEB_CONFIG)?;
+    assert!(list.contains("preinstall: obsr-fixture-deb\n"));
+    fs::remove_file(dir.path().join("argv"))?;
+
+    let snapshot = dir
+        .path()
+        .join("cache/build-metadata")
+        .join(api_cache_key(&format!("{}/", server.uri())))
+        .join("P/standard/x86_64/pkg/snapshot");
+    let mut bytes = fs::read(&snapshot).with_context(|| format!("read {}", snapshot.display()))?;
+    let flag = br#"preinstall="1""#;
+    let start = bytes
+        .windows(flag.len())
+        .position(|window| window == flag)
+        .context("preinstall flag in saved buildinfo")?;
+    bytes[start + flag.len() - 2] = b'0';
+    fs::write(snapshot, bytes)?;
+
+    let output = command(
+        &dir,
+        &["build", "--offline", "standard", "x86_64", "pkg.dsc"],
+    )
+    .output()
+    .await?;
+    assert_exit(&output, 1);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("--offline") && error.contains("corrupt"),
+        "{error}"
+    );
+    assert!(
+        !dir.path().join("argv").exists(),
+        "executor ran with corrupt metadata"
+    );
+    server.verify().expect("offline rejection sent no requests");
     Ok(())
 }
 
