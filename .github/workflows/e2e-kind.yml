@@ -62,9 +62,11 @@ jobs:
           echo "$GITHUB_WORKSPACE/target/compat/e2e/bin" >> "$GITHUB_PATH"
       - name: Build harness and osc
         run: cargo build --locked -p obsr-compat-qa -p obsr-osc
-      - name: Check APT failure diagnostics and source filtering
+      - name: Check Debian APT and oracle assertions
         if: matrix.scenario == 'debian'
-        run: python3 -B -m unittest discover -s "$COMPAT_ROOT/e2e/container" -p test_verify_apt.py
+        run: |
+          python3 -B -m unittest discover -s "$COMPAT_ROOT/e2e/container" -p test_verify_apt.py
+          python3 -B -m unittest discover -s "$COMPAT_ROOT/e2e/fixtures/debian/oracle"
       - name: Build admin image
         uses: ./.github/actions/build-image
         with:
