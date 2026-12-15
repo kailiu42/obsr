@@ -492,9 +492,150 @@
         }
       }
     },
-    "serviceRunner": { "allOf": [{ "$ref": "#/$defs/componentBase" }] }
+    "serviceRunner": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "image", "sandbox", "transfer", "sourceService", "proxy"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "image": {
+          "$ref": "#/$defs/image",
+          "not": { "required": ["tag"] }
+        },
+        "resources": { "type": "object" },
+        "sandbox": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "namespace": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/dnsLabel" }] },
+            "runtimeClass": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/dnsLabel" }] },
+            "runtimeHandler": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/dnsLabel" }] },
+            "offlineImage": { "$ref": "#/$defs/optionalPinnedImage" },
+            "downloadImage": { "$ref": "#/$defs/optionalPinnedImage" },
+            "isolatedNodesVerified": { "type": "boolean" },
+            "networkIsolationVerified": { "type": "boolean" },
+            "deadlineSeconds": { "type": "integer", "minimum": 1, "maximum": 300 },
+            "fileBytes": { "type": "integer", "minimum": 1, "maximum": 536870912 },
+            "fileCount": { "type": "integer", "minimum": 1, "maximum": 4096 }
+          },
+          "required": ["namespace", "runtimeClass", "runtimeHandler", "offlineImage", "downloadImage",
+                       "isolatedNodesVerified", "networkIsolationVerified", "deadlineSeconds", "fileBytes", "fileCount"]
+        },
+        "transfer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["clusterIP", "tlsSecret", "caBundle"],
+          "properties": {
+            "clusterIP": { "$ref": "#/$defs/optionalIpv4" },
+            "tlsSecret": { "$ref": "#/$defs/optionalReference" },
+            "caBundle": { "type": "string" }
+          }
+        },
+        "sourceService": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "disabledPrograms": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "enum": ["download_files", "verify_file", "recompress", "set_version", "extract_file"] }
+            }
+          }
+        },
+        "controllerEgress": { "type": "array", "items": { "type": "object" } },
+        "proxy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "clusterIP", "tlsSecret", "allowedOrigins", "dns", "protectedCIDRs"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "resources": { "type": "object" },
+            "clusterIP": { "$ref": "#/$defs/optionalIpv4" },
+            "tlsSecret": { "$ref": "#/$defs/optionalReference" },
+            "allowedOrigins": {
+              "type": "array",
+              "maxItems": 64,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?(:[1-9][0-9]{0,4})?/?$",
+                "maxLength": 268
+              }
+            },
+            "dns": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["namespace", "podLabels", "serviceIP"],
+              "properties": {
+                "namespace": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/dnsLabel" }] },
+                "podLabels": { "$ref": "#/$defs/stringMap" },
+                "serviceIP": { "$ref": "#/$defs/optionalIpv4" }
+              }
+            },
+            "protectedCIDRs": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|[12]?[0-9])$"
+              }
+            }
+          },
+          "if": { "properties": { "enabled": { "const": true } } },
+          "then": {
+            "properties": {
+              "clusterIP": { "minLength": 1 },
+              "tlsSecret": { "minLength": 1 },
+              "allowedOrigins": { "minItems": 1 },
+              "protectedCIDRs": { "minItems": 1 },
+              "dns": {
+                "properties": {
+                  "namespace": { "minLength": 1 },
+                  "podLabels": { "minProperties": 1 },
+                  "serviceIP": { "minLength": 1 }
+                }
+              }
+            }
+          }
+        }
+      },
+      "if": { "properties": { "enabled": { "const": true } } },
+      "then": {
+        "properties": {
+          "image": { "required": ["digest"] },
+          "sandbox": {
+            "properties": {
+              "namespace": { "minLength": 1 },
+              "runtimeClass": { "minLength": 1 },
+              "runtimeHandler": { "minLength": 1 },
+              "offlineImage": { "minLength": 1 },
+              "isolatedNodesVerified": { "const": true },
+              "networkIsolationVerified": { "const": true }
+            }
+          },
+          "transfer": {
+            "properties": {
+              "clusterIP": { "minLength": 1 },
+              "tlsSecret": { "minLength": 1 },
+              "caBundle": { "pattern": "^\\s*(-----BEGIN CERTIFICATE-----\\r?\\n[A-Za-z0-9+/=\\r\\n]+-----END CERTIFICATE-----\\s*)+$" }
+            }
+          }
+        }
+      }
+    }
   },
   "$defs": {
+    "optionalIpv4": {
+      "type": "string",
+      "pattern": "^(((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]))?$",
+      "not": { "pattern": "^(0|127|169\\.254|22[4-9]|23[0-9]|24[0-9]|25[0-5])\\." }
+    },
+    "optionalPinnedImage": {
+      "type": "string",
+      "maxLength": 512,
+      "pattern": "^(([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(:[0-9]{1,5})?(/[a-z0-9]([a-z0-9._-]*[a-z0-9])?)+@sha256:[a-f0-9]{64})?$",
+      "anyOf": [{ "const": "" }, { "pattern": "^[^/]+[.:][^/]+/" }]
+    },
     "dnsLabel": {
       "type": "string",
       "maxLength": 63,

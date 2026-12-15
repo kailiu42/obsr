@@ -13,6 +13,7 @@ fn fixture() -> (Workspace, Plan) {
         ("obsr-api", &[("config", "build")]),
         ("obsr-backend-server", &[("obsr-proto", "normal")]),
         ("obsr-webui", &[]),
+        ("obsr-service-runner", &[("helper", "normal")]),
         ("obsr-proto", &[]),
         ("config", &[("model", "normal"), ("unrelated", "dev")]),
         ("recipe", &[("model", "normal"), ("helper", "dev")]),
@@ -57,18 +58,42 @@ fn fixture() -> (Workspace, Plan) {
 #[test]
 fn selects_only_affected_jobs() -> Result<()> {
     let (workspace, plan) = fixture();
-    let all = "admin backend publisher api webui";
+    let all = "admin backend publisher api webui service-runner source-services";
+    let rust = all;
     for (path, images, jobs) in [
         ("README.md", "", ""),
         ("crates/unrelated/lib.rs", "", ""),
         ("crates/obsr-api/src/lib.rs", "api", ""),
-        ("crates/model/src/lib.rs", "admin api", "helm kani fuzz"),
-        ("crates/helper/src/lib.rs", "", "kani"),
+        (
+            "crates/model/src/lib.rs",
+            "admin api service-runner source-services",
+            "helm kani fuzz",
+        ),
+        (
+            "crates/helper/src/lib.rs",
+            "service-runner source-services",
+            "kani",
+        ),
+        (
+            "crates/obsr-service-runner/src/main.rs",
+            "service-runner source-services",
+            "",
+        ),
         ("crates/recipe/fuzz/Cargo.toml", "", "kani fuzz"),
         ("crates/obsr-proto/x.proto", "backend publisher", "proto"),
-        ("crates/unrelated/Cargo.toml", all, ""),
+        ("crates/unrelated/Cargo.toml", rust, ""),
         ("deploy/container/Containerfile", all, ""),
         ("deploy/container/check.sh", all, "helm"),
+        (
+            "deploy/container/source-services/rpms.tsv",
+            "source-services",
+            "",
+        ),
+        (
+            "deploy/container/source-services/smoke.sh",
+            "source-services",
+            "",
+        ),
         ("deploy/kind/run.sh", "", "helm"),
         ("deploy/helm/chart.yaml", "", "helm"),
         ("webui/security-headers.json", "webui", ""),
@@ -76,8 +101,8 @@ fn selects_only_affected_jobs() -> Result<()> {
         (".github/actions/setup-kani/action.yml", "", "kani"),
         (".github/workflows/ci.yml", "", "helm proto kani fuzz"),
         (".github/workflows/images.yml", all, ""),
-        ("Cargo.lock", all, "helm proto kani fuzz"),
-        ("crates/model-old/src/lib.rs", all, "helm proto kani fuzz"),
+        ("Cargo.lock", rust, "helm proto kani fuzz"),
+        ("crates/model-old/src/lib.rs", rust, "helm proto kani fuzz"),
         ("xtask/src/main.rs", all, "helm proto kani fuzz"),
     ] {
         let result = select(&workspace, &plan, path)?;

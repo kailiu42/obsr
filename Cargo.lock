@@ -4415,7 +4415,30 @@ dependencies = [
 name = "obsr-service-runner"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
  "clap",
+ "futures-util",
+ "metrics",
+ "obsr-config",
+ "obsr-db",
+ "obsr-model",
+ "obsr-storage-client",
+ "obsr-telemetry",
+ "reqwest",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]

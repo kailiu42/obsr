@@ -3,13 +3,13 @@
 Build from the repository root with a running Docker daemon and Buildx, or
 with Podman using Buildah 1.38 or newer. Cold builds need registry and package
 repository access (Docker Hub, SUSE, Rust, plus npm for `webui` and
-openSUSE:Tools for `worker`). Node.js 24 and pnpm 12.29.0 are installed inside
-the asset build stage; no host Node.js, pnpm, or prebuilt frontend assets
-are needed.
+openSUSE:Tools for `worker` and `source-services`). Node.js 24 and pnpm
+12.29.0 are installed inside the asset build stage; no host Node.js, pnpm,
+or prebuilt frontend assets are needed.
 
 ```sh
 tag=dev-$(git rev-parse --short=12 HEAD)
-for target in admin backend publisher api webui; do
+for target in admin backend publisher api webui service-runner source-services; do
   image=ghcr.io/kailiu42/obsr-$target:$tag
   docker buildx build --load -f deploy/container/Containerfile \
     --target "$target" -t "$image" .
@@ -73,16 +73,18 @@ the same origin; `obsr-webui` only serves static content.
 ## Image contract
 
 - Image names follow their binaries: `obsr-admin`, `obsr-backend`,
-  `obsr-api`, `obsr-webui`, and `obsr-worker`. Entrypoints are
-  `/usr/bin/obsr-<name>` with no default arguments. The migrate hook uses
-  `admin`; backend role templates pass `imageName: backend` to the chart's
-  image helper. The `obsr-publisher` image runs `/usr/bin/obsr-backend`
-  with the `publisher` subcommand supplied by the chart. Only this
-  backend variant adds `createrepo_c` and its runtime libraries.
-- The `admin`, `backend`, `publisher`, `api`, and `webui` images declare numeric
-  `USER 10001:10001` and contain no setuid files.
-  They support a read-only root filesystem and dropped capabilities. Mount
-  an `emptyDir` at `/tmp` in the workload if it requires temporary writes.
+  `obsr-api`, `obsr-webui`, `obsr-service-runner`, and `obsr-worker`.
+  Entrypoints are `/usr/bin/obsr-<name>` with no default arguments. The
+  migrate hook uses `admin`; backend role templates pass `imageName: backend`
+  to the chart's image helper. The `obsr-publisher` image runs
+  `/usr/bin/obsr-backend` with the `publisher` subcommand supplied by the
+  chart. Only this backend variant adds `createrepo_c` and its runtime
+  libraries.
+- The `admin`, `backend`, `publisher`, `api`, `webui`, `service-runner`, and
+  `source-services` images declare numeric `USER 10001:10001` and contain
+  no setuid files. They support a read-only root filesystem and dropped
+  capabilities. Mount an `emptyDir` at `/tmp` in the workload if it
+  requires temporary writes.
 - The **worker is the exception**: it runs as UID 0 on `bci-base`, with
   signature-verified, version-pinned obs-build, Podman and QEMU with KVM
   support. Its Podman storage uses `vfs` for nested containers. Run builds
@@ -94,6 +96,14 @@ the same origin; `obsr-webui` only serves static content.
   from `/usr/share/obsr/webui`.
 - Software licenses and third-party notices are in `/usr/share/licenses/obsr`.
   The Web UI image includes `THIRD-PARTY-NOTICES.txt` for its JS dependencies.
+- The controller uses the `service-runner` image. Its Jobs use a separate,
+  digest-pinned `source-services` image with no default command or control-plane
+  credentials. The five supported upstream programs are installed under
+  `/usr/lib/obs/service`; the Job launcher invokes only those five and discards
+  raw program logs. Their licenses, verified RPM inventory and corresponding
+  source are shipped under `/usr/share/licenses/obsr/source-services` and
+  `/usr/share/obsr/source-services`. The image smoke test uses a local HTTPS
+  fixture and requires `openssl` on the build host.
 - Dependabot groups `bci-base` and `bci-micro` digest updates for the
   current tag in one PR. Review both pins; if only one index was rebuilt,
   the other digest stays unchanged. The image build rejects different
@@ -119,6 +129,11 @@ bash deploy/container/bci-pins.sh freshness 14
 To add an image, include its binary in the build and add a final target named
 after the binary suffix. Add the target to the image workflow and smoke-test it.
 Install any component-specific runtime tools only in the image that uses them.
+
+For `source-services` updates, use the approved openSUSE:Tools 16.0 RPM
+versions and matching source RPMs. Update [`rpms.tsv`](source-services/rpms.tsv)
+after checking signatures against the trusted project key and computing both
+SHA-256 digests. Treat key rotation as a separate trust decision.
 
 ## GHCR publication
 

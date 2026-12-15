@@ -296,3 +296,60 @@ worker:
       vm_type: kvm
 serviceRunner:
   enabled: false
+  # Digest-pinned obsr-service-runner image; also used for Job transfers.
+  image: {}
+  resources: {}
+  sandbox:
+    # Dedicated, chart-managed namespace. Never use it for other workloads.
+    namespace: ""
+    # Existing isolated RuntimeClass and the exact configured handler.
+    runtimeClass: ""
+    runtimeHandler: ""
+    # Full image references ending in @sha256:<digest>.
+    offlineImage: ""
+    downloadImage: ""
+    # Confirm the RuntimeClass selects exclusively tainted, isolated Linux
+    # nodes (including local disk accounting and kubelet Pod PID limit
+    # <= 128). No cloud/node metadata, workload identity, credential
+    # injection or mesh sidecars. Audit sandbox Jobs, Pods and Secrets at
+    # metadata level so arguments and tickets are not logged.
+    isolatedNodesVerified: false
+    # Confirm ingress and egress isolation, including Service DNAT,
+    # same-node/node-local traffic, and all protected network ranges.
+    networkIsolationVerified: false
+    deadlineSeconds: 300
+    fileBytes: 536870912
+    fileCount: 4096
+  transfer:
+    # Reserve an IPv4 Service IP so Jobs do not need DNS.
+    clusterIP: ""
+    # Existing Secret with tls.crt and tls.key. The cert needs the
+    # <release>-service-runner.<release-namespace>.svc DNS SAN.
+    tlsSecret: ""
+    # Public PEM trust bundle copied into the sandbox namespace (no key).
+    caBundle: ""
+  sourceService:
+    disabledPrograms: []
+  # With networkPolicy.egress.enabled, allow the controller to reach DNS,
+  # the Kubernetes API, PostgreSQL and Valkey (if configured). The chart
+  # allows the controller to reach source storage separately.
+  controllerEgress: []
+  proxy:
+    enabled: false
+    resources: {}
+    clusterIP: ""
+    # Existing Secret with tls.crt and tls.key. The cert needs the
+    # <release>-service-runner-proxy.<release-namespace>.svc DNS SAN, trusted
+    # by transfer.caBundle.
+    tlsSecret: ""
+    # Exact HTTPS origins, optionally including a port, not host patterns.
+    allowedOrigins: []
+    # Explicit trusted DNS Service IP plus its serving Pod selector.
+    dns:
+      serviceIP: ""
+      namespace: ""
+      podLabels: {}
+    # All otherwise-public IPv4 Pod, Service, node, control plane, cloud,
+    # and private application CIDRs. Private/special ranges are denied
+    # automatically; include actual cluster ranges here regardless.
+    protectedCIDRs: []

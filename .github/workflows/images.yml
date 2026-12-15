@@ -44,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJSON(needs.changes.result == 'success' && needs.changes.outputs.images || '["admin","backend","publisher","api","webui"]') }}
+        target: ${{ fromJSON(needs.changes.result == 'success' && needs.changes.outputs.images || '["admin","backend","publisher","api","webui","service-runner","source-services"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -126,7 +126,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [admin, backend, publisher, api, webui]
+        target: [admin, backend, publisher, api, webui, service-runner, source-services]
         native:
           - arch: amd64
             runner: ubuntu-24.04
@@ -200,13 +200,15 @@ jobs:
       - name: Validate indexes and publish tags
         shell: bash
         run: |
-          targets=(admin backend publisher api webui)
+          targets=(admin backend publisher api webui service-runner source-services)
           declare -A descriptions=(
             [admin]='OBSR administration and database migrations'
             [backend]='OBSR backend server'
             [publisher]='OBSR signed rpm-md repository publisher'
             [api]='OBSR API server'
             [webui]='OBSR Web UI'
+            [service-runner]='OBSR source service controller'
+            [source-services]='Upstream OBS source services for isolated Jobs'
           )
           declare -A amd64 arm64 existing
           while read -r target digest; do
@@ -286,6 +288,11 @@ jobs:
                 publisher) flag="--set-string publisher.image.digest=$digest" ;;
                 api) flag="--set-string api.image.digest=$digest" ;;
                 webui) flag="--set-string webui.image.digest=$digest" ;;
+                service-runner) flag="--set-string serviceRunner.image.digest=$digest" ;;
+                source-services)
+                  pinned="ghcr.io/$NAMESPACE/obsr-source-services@$digest"
+                  flag="--set-string serviceRunner.sandbox.offlineImage=$pinned --set-string serviceRunner.sandbox.downloadImage=$pinned"
+                  ;;
               esac
               printf '| %s | %s | %s | %s |\n' "\`$ref\`" "\`$digest\`" "\`$flag\`" "$status"
             done

@@ -152,6 +152,7 @@ fixtures="$chart_dir/ci"
 storage_values=(--values "$fixtures/storage-values.yaml")
 scheduler_values=("${storage_values[@]}" --values "$fixtures/scheduler-values.yaml" --set networkPolicy.egress.enabled=true)
 signer_values=(--values "$fixtures/signer-values.yaml")
+service_runner_values=("${storage_values[@]}" --values "$fixtures/service-runner-values.yaml")
 expect_schema_error_args /signer/kek/existingSecret --set signer.enabled=true
 expect_schema_error_args /signer/globalKey/userId "${signer_values[@]}" --set signer.globalKey.enabled=true
 expect_schema_error_args /routing/routes/sign/component "${signer_values[@]}" \
@@ -175,6 +176,42 @@ expect_schema_error_args /routing/routes/download/component "${storage_values[@]
   --set publisher.enabled=true --set routing.routes.download.component=srcstore
 expect_schema_error_args /publisher/config/publisher/max_concurrency "${storage_values[@]}" \
   --set publisher.enabled=true --set publisher.config.publisher.max_concurrency=0
+expect_schema_error_args /serviceRunner/image --set serviceRunner.enabled=true
+expect_schema_error_args /serviceRunner/sandbox/runtimeClass "${service_runner_values[@]}" \
+  --set-string serviceRunner.sandbox.runtimeClass=
+expect_schema_error_args /serviceRunner/sandbox/networkIsolationVerified "${service_runner_values[@]}" \
+  --set serviceRunner.sandbox.networkIsolationVerified=false
+expect_schema_error_args /serviceRunner/sandbox/isolatedNodesVerified "${service_runner_values[@]}" \
+  --set serviceRunner.sandbox.isolatedNodesVerified=false
+expect_schema_error_args /serviceRunner/sandbox/offlineImage "${service_runner_values[@]}" \
+  --set-string serviceRunner.sandbox.offlineImage=registry.example.test/source-services:latest
+expect_schema_error_args /serviceRunner/image "${service_runner_values[@]}" \
+  --set-string serviceRunner.image.tag=latest
+expect_schema_error_args /serviceRunner/sandbox/fileBytes "${service_runner_values[@]}" \
+  --set serviceRunner.sandbox.fileBytes=536870913
+expect_schema_error_args /serviceRunner/proxy/allowedOrigins/0 "${service_runner_values[@]}" \
+  --set serviceRunner.proxy.enabled=true --set-string 'serviceRunner.proxy.allowedOrigins[0]=https://*.example.test'
+expect_schema_error_args /serviceRunner/proxy/dns/podLabels "${service_runner_values[@]}" \
+  --set serviceRunner.proxy.enabled=true --set-json 'serviceRunner.proxy.dns.podLabels={}' \
+  --set 'serviceRunner.proxy.dns.podLabels.k8s-app=null'
+
+expect_runner_render_error() {
+  local expected=$1
+  shift
+  if "$helm" template check "$chart_dir" --namespace obsr --kube-version 1.34.0 \
+      "${service_runner_values[@]}" "$@" > "$schema_error" 2>&1 ||
+      ! grep -Fq "$expected" "$schema_error"; then
+    printf 'Expected source runner rendering to reject %s.\n' "$expected" >&2
+    cat "$schema_error" >&2
+    exit 1
+  fi
+}
+expect_runner_render_error 'serviceRunner.sandbox.namespace must be a dedicated' \
+  --set-string serviceRunner.sandbox.namespace=obsr
+expect_runner_render_error 'serviceRunner requires networkPolicy.enabled' \
+  --set networkPolicy.enabled=false
+expect_runner_render_error 'requires a digest-pinned serviceRunner.sandbox.downloadImage' \
+  --set serviceRunner.proxy.enabled=true --set-string serviceRunner.sandbox.downloadImage=
 
 consumer_chart="$tmp_dir/consumer"
 cp -R "$chart_dir/tests/consumer" "$consumer_chart"
@@ -297,6 +334,11 @@ for version in 1.34.0 1.37.0; do
     --values "$fixtures/ingress-traefik-values.yaml" --set rbac.create=false --set publisher.enabled=true
   render_case "$version" "$render_dir" scheduler "${scheduler_values[@]}"
   render_case "$version" "$render_dir" signer "${signer_values[@]}"
+  render_case "$version" "$render_dir" service-runner "${service_runner_values[@]}"
+  render_case "$version" "$render_dir" service-runner-proxy "${service_runner_values[@]}" \
+    --set serviceRunner.proxy.enabled=true
+  python3 "$chart_dir/tests/service_runner_contract.py" "$render_dir/default.yaml" \
+    "$render_dir/service-runner.yaml" "$render_dir/service-runner-proxy.yaml"
   render_case "$version" "$render_dir" dev "${dev_values[@]}"
   render_case "$version" "$render_dir" dev-storage "${dev_storage_values[@]}"
   render_case "$version" "$render_dir" dev-build "${dev_storage_values[@]}" \

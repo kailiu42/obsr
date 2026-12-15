@@ -1,0 +1,272 @@
+{{- if .Values.serviceRunner.enabled -}}
+{{- $root := . -}}
+{{- $runner := .Values.serviceRunner -}}
+{{- $namespace := $runner.sandbox.namespace -}}
+{{- $transferHost := include "obsr.serviceRunner.host" (dict "root" . "component" "serviceRunner") -}}
+{{- $proxyHost := include "obsr.serviceRunner.host" (dict "root" . "component" "service-runner-proxy") -}}
+{{- $runnerImage := include "obsr.serviceRunner.image" . -}}
+{{- range $kind := list "job" "pod" }}
+{{- $job := eq $kind "job" }}
+{{- $name := printf "source-service-%s-%s" $namespace $kind }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - operations: [CREATE, UPDATE]
+        apiGroups: [{{ ternary "batch" "" $job | quote }}]
+        apiVersions: [v1]
+        resources: {{ ternary (list "jobs") (list "pods" "pods/ephemeralcontainers") $job | mustToJson }}
+        scope: Namespaced
+  variables:
+    - name: pod
+      expression: {{ ternary "object.spec.template.spec" "object.spec" $job }}
+    - name: meta
+      expression: {{ ternary "object.spec.template.metadata" "object.metadata" $job }}
+    - name: jobName
+      expression: {{ ternary "object.metadata.name" "object.metadata.ownerReferences[0].name" $job }}
+    - name: receive
+      expression: variables.pod.initContainers[0]
+    - name: service
+      expression: variables.pod.initContainers[1]
+    - name: send
+      expression: variables.pod.containers[0]
+    - name: program
+      expression: variables.service.args[0]
+    - name: download
+      expression: variables.program == 'download_files'
+    - name: recompress
+      expression: variables.program == 'recompress'
+  validations:
+    {{- if $job }}
+    - expression: >-
+        request.operation != 'CREATE' ||
+        request.userInfo.username == {{ include "obsr.serviceRunner.identity" $root | mustToJson }}
+      message: Only the source service controller can create sandbox Jobs.
+    - expression: >-
+        object.spec.parallelism == 1 && object.spec.completions == 1 &&
+        object.spec.backoffLimit == 0 && object.spec.podReplacementPolicy == 'Failed' &&
+        object.spec.ttlSecondsAfterFinished == 60 &&
+        object.spec.activeDeadlineSeconds == {{ $runner.sandbox.deadlineSeconds }} &&
+        (!has(object.spec.suspend) || !object.spec.suspend) &&
+        (!has(object.spec.manualSelector) || !object.spec.manualSelector) &&
+        !has(object.spec.managedBy) && !has(object.spec.podFailurePolicy) &&
+        (!has(object.spec.completionMode) || object.spec.completionMode == 'NonIndexed')
+      message: Sandbox Jobs must execute one bounded step without retries.
+    - expression: >-
+        (!has(object.metadata.annotations) || size(object.metadata.annotations) == 0) &&
+        (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
+        object.metadata.labels['app.kubernetes.io/name'] == 'obsr-source-service-job' &&
+        object.metadata.labels['app.kubernetes.io/instance'] == {{ $root.Release.Name | mustToJson }} &&
+        object.metadata.labels['obsr.io/network'] == variables.meta.labels['obsr.io/network']
+      message: Sandbox Jobs must use the controller labels without annotations or owner references.
+    {{- else }}
+    - expression: >-
+        request.subResource == '' &&
+        (request.operation != 'CREATE' || request.userInfo.username in
+          ['system:serviceaccount:kube-system:job-controller', 'system:kube-controller-manager']) &&
+        size(object.metadata.ownerReferences) == 1 &&
+        object.metadata.ownerReferences[0].apiVersion == 'batch/v1' &&
+        object.metadata.ownerReferences[0].kind == 'Job' &&
+        object.metadata.ownerReferences[0].controller &&
+        (request.operation != 'CREATE' || !has(variables.pod.nodeName) || variables.pod.nodeName == '')
+      message: Only the Kubernetes Job controller may create sandbox Pods, without a preset node or ephemeral containers.
+    {{- end }}
+    - expression: >-
+        variables.jobName.matches('^obsr-ss-[a-f0-9]{32}$') &&
+        (!has(variables.meta.annotations) || size(variables.meta.annotations) == 0) &&
+        variables.meta.labels['app.kubernetes.io/name'] == 'obsr-source-service-job' &&
+        variables.meta.labels['app.kubernetes.io/instance'] == {{ $root.Release.Name | mustToJson }} &&
+        variables.meta.labels['obsr.io/network'] == (variables.download ? 'download' : 'offline')
+      message: The sandbox identity and network access label must match the approved step.
+    - expression: >-
+        variables.pod.serviceAccountName == 'runner' &&
+        has(variables.pod.automountServiceAccountToken) && !variables.pod.automountServiceAccountToken &&
+        has(variables.pod.enableServiceLinks) && !variables.pod.enableServiceLinks &&
+        (!has(variables.pod.imagePullSecrets) || size(variables.pod.imagePullSecrets) == 0) &&
+        variables.pod.os.name == 'linux' &&
+        variables.pod.restartPolicy == 'Never' &&
+        variables.pod.terminationGracePeriodSeconds == 5 &&
+        variables.pod.activeDeadlineSeconds == {{ $runner.sandbox.deadlineSeconds }} &&
+        (!has(variables.pod.hostNetwork) || !variables.pod.hostNetwork) &&
+        (!has(variables.pod.hostPID) || !variables.pod.hostPID) &&
+        (!has(variables.pod.hostIPC) || !variables.pod.hostIPC) &&
+        (!has(variables.pod.shareProcessNamespace) || !variables.pod.shareProcessNamespace) &&
+        (!has(variables.pod.ephemeralContainers) || size(variables.pod.ephemeralContainers) == 0)
+      message: Sandbox Pods cannot use credentials, host or shared namespaces, or ephemeral containers.
+    - expression: >-
+        variables.pod.runtimeClassName == {{ $runner.sandbox.runtimeClass | mustToJson }} &&
+        variables.pod.schedulerName == 'default-scheduler' &&
+        !has(variables.pod.affinity) && !has(variables.pod.priorityClassName) &&
+        (!has(variables.pod.priority) || variables.pod.priority == 0) &&
+        size(variables.pod.nodeSelector) == 1 &&
+        variables.pod.nodeSelector['obsr.io.node-restriction.kubernetes.io/source-service'] ==
+          {{ $runner.sandbox.runtimeClass | mustToJson }} &&
+        variables.pod.tolerations.exists(t,
+          t.key == 'obsr.io/source-service' && t.operator == 'Equal' &&
+          t.value == 'true' && t.effect == 'NoSchedule') &&
+        size(variables.pod.tolerations) <= 3 &&
+        variables.pod.tolerations.all(t,
+          (t.key == 'obsr.io/source-service' && t.operator == 'Equal' && t.value == 'true' && t.effect == 'NoSchedule')
+          {{- if not $job }}
+          || (t.key in ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'] &&
+            t.operator == 'Exists' && t.effect == 'NoExecute' && has(t.tolerationSeconds) && t.tolerationSeconds <= 300)
+          {{- end }})
+      message: Sandbox scheduling is restricted to the dedicated runtime and nodes.
+    - expression: >-
+        variables.pod.dnsPolicy == 'None' &&
+        variables.pod.dnsConfig.nameservers == ['127.0.0.1'] &&
+        (!has(variables.pod.dnsConfig.searches) || size(variables.pod.dnsConfig.searches) == 0) &&
+        (!has(variables.pod.dnsConfig.options) || size(variables.pod.dnsConfig.options) == 0) &&
+        variables.pod.hostAliases[0].ip == {{ $runner.transfer.clusterIP | mustToJson }} &&
+        variables.pod.hostAliases[0].hostnames == [{{ $transferHost | mustToJson }}] &&
+        {{- if $runner.proxy.enabled }}
+        (variables.download
+          ? size(variables.pod.hostAliases) == 2 &&
+            variables.pod.hostAliases[1].ip == {{ $runner.proxy.clusterIP | mustToJson }} &&
+            variables.pod.hostAliases[1].hostnames == [{{ $proxyHost | mustToJson }}]
+          : size(variables.pod.hostAliases) == 1)
+        {{- else }}
+        !variables.download && size(variables.pod.hostAliases) == 1
+        {{- end }}
+      message: No DNS is available in the sandbox; only pinned transfer and approved proxy aliases are allowed.
+    - expression: >-
+        variables.pod.securityContext.runAsNonRoot &&
+        variables.pod.securityContext.runAsUser == 65532 &&
+        variables.pod.securityContext.runAsGroup == 65532 &&
+        variables.pod.securityContext.fsGroup == 65532 &&
+        variables.pod.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+        (!has(variables.pod.securityContext.supplementalGroups) || size(variables.pod.securityContext.supplementalGroups) == 0) &&
+        (!has(variables.pod.securityContext.sysctls) || size(variables.pod.securityContext.sysctls) == 0) &&
+        !has(variables.pod.securityContext.seLinuxOptions) &&
+        !has(variables.pod.securityContext.windowsOptions) &&
+        (!has(variables.pod.securityContext.appArmorProfile) || variables.pod.securityContext.appArmorProfile.type == 'RuntimeDefault')
+      message: The sandbox uses a fixed nonroot UID, GID, and runtime security profiles.
+    - expression: >-
+        size(variables.pod.initContainers) == 2 && size(variables.pod.containers) == 1 &&
+        variables.receive.name == 'receive' && variables.service.name == 'service' && variables.send.name == 'send'
+      message: A sandbox Pod may contain only the three fixed containers.
+    {{- range $container := list "receive" "service" "send" }}
+    - expression: >-
+        [variables.{{ $container }}].all(c,
+          c.imagePullPolicy == 'IfNotPresent' &&
+          c.terminationMessagePolicy == 'File' && c.terminationMessagePath == '/dev/termination-log' &&
+          (!has(c.ports) || size(c.ports) == 0) &&
+          (!has(c.envFrom) || size(c.envFrom) == 0) &&
+          (!has(c.volumeDevices) || size(c.volumeDevices) == 0) &&
+          (!has(c.stdin) || !c.stdin) && (!has(c.tty) || !c.tty) &&
+          !has(c.lifecycle) && !has(c.livenessProbe) && !has(c.readinessProbe) && !has(c.startupProbe) &&
+          !has(c.restartPolicy) &&
+          !c.securityContext.allowPrivilegeEscalation && !c.securityContext.privileged &&
+          c.securityContext.readOnlyRootFilesystem &&
+          c.securityContext.capabilities.drop == ['ALL'] &&
+          (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
+          !has(c.securityContext.runAsUser) && !has(c.securityContext.runAsGroup) &&
+          !has(c.securityContext.runAsNonRoot) && !has(c.securityContext.seLinuxOptions) &&
+          !has(c.securityContext.seccompProfile) && !has(c.securityContext.windowsOptions) &&
+          !has(c.securityContext.appArmorProfile) &&
+          (!has(c.securityContext.procMount) || c.securityContext.procMount == 'Default') &&
+          size(c.resources.requests) == 3 && size(c.resources.limits) == 3 &&
+          c.resources.requests['cpu'] == '100m' && c.resources.limits['cpu'] == '1' &&
+          c.resources.requests['memory'] == '64Mi' && c.resources.limits['memory'] == '512Mi' &&
+          c.resources.requests['ephemeral-storage'] == '16Mi' && c.resources.limits['ephemeral-storage'] == '2Gi' &&
+          (!has(c.resources.claims) || size(c.resources.claims) == 0) &&
+          c.env.all(e, !has(e.valueFrom)))
+      message: Only the three restricted containers with fixed resource budgets and no injected credentials may run.
+    {{- end }}
+    - expression: >-
+        variables.receive.image == {{ $runnerImage | mustToJson }} &&
+        variables.send.image == {{ $runnerImage | mustToJson }} &&
+        variables.receive.command == ['/usr/bin/obsr-service-runner'] && variables.receive.args == ['receive'] &&
+        variables.send.command == ['/usr/bin/obsr-service-runner'] && variables.send.args == ['send'] &&
+        (!has(variables.receive.workingDir) || variables.receive.workingDir == '') &&
+        (!has(variables.send.workingDir) || variables.send.workingDir == '') &&
+        size(variables.receive.env) == (variables.recompress ? 6 : 5) &&
+        size(variables.send.env) == 5 &&
+        {{ include "obsr.serviceRunner.transferEnv" (dict "root" $root "container" "variables.receive") | nindent 8 | trim }} &&
+        {{ include "obsr.serviceRunner.transferEnv" (dict "root" $root "container" "variables.send") | nindent 8 | trim }} &&
+        (!variables.recompress ||
+          (variables.receive.env[5].name == 'OBSR_WORK_COPY' && variables.receive.env[5].value == '/work'))
+      message: Transfer containers must use the pinned runner and its bounded file exchange commands.
+    - expression: >-
+        (variables.download
+          {{- if $runner.proxy.enabled }}
+          ? variables.service.image == {{ $runner.sandbox.downloadImage | mustToJson }} &&
+            size(variables.service.env) == 3 && variables.service.env[2].name == 'HTTPS_PROXY' &&
+            variables.service.env[2].value == {{ include "obsr.serviceRunner.proxyURL" $root | mustToJson }}
+          {{- else }}
+          ? false
+          {{- end }}
+          : variables.service.image == {{ $runner.sandbox.offlineImage | mustToJson }} &&
+            size(variables.service.env) == 2 &&
+            variables.program in ['verify_file', 'recompress', 'set_version', 'extract_file']) &&
+        variables.service.command == ['/usr/bin/obsr-source-service'] &&
+        variables.service.env[0].name == 'HOME' && variables.service.env[0].value == '/nonexistent' &&
+        variables.service.env[1].name == 'CURL_HOME' && variables.service.env[1].value == '/etc/obsr/source-services' &&
+        variables.service.workingDir == (variables.recompress ? '/work' : '/input') &&
+        size(variables.service.args) >= 3 &&
+        variables.service.args[1] == '--outdir' && variables.service.args[2] == '/output'
+      message: The source service uses a fixed executable and image, direct arguments, and the matching network mode.
+    - expression: >-
+        size(variables.pod.volumes) == (variables.recompress ? 7 : 6) &&
+        variables.pod.volumes.all(v,
+          (v.name in ['input', 'output', 'tmp', 'work'] && has(v.emptyDir) &&
+            (!has(v.emptyDir.medium) || v.emptyDir.medium == '') &&
+            v.emptyDir.sizeLimit == (v.name == 'tmp' ? '128Mi' : (v.name == 'output' ? '896Mi' : '512Mi')) &&
+            (v.name != 'work' || variables.recompress))
+          || (v.name == 'transfer-ca' && has(v.configMap) &&
+            v.configMap.name == 'source-service-transfer-ca' && v.configMap.defaultMode == 292 &&
+            (!has(v.configMap.optional) || !v.configMap.optional) &&
+            size(v.configMap.items) == 1 && v.configMap.items[0].key == 'ca.crt' &&
+            v.configMap.items[0].path == 'ca.crt' && !has(v.configMap.items[0].mode))
+          || (v.name in ['input-ticket', 'output-ticket'] && has(v.secret) &&
+            v.secret.secretName == variables.jobName + (v.name == 'input-ticket' ? '-input' : '-output') &&
+            v.secret.defaultMode == 288 && (!has(v.secret.optional) || !v.secret.optional) &&
+            size(v.secret.items) == 1 && v.secret.items[0].key == 'token' &&
+            v.secret.items[0].path == 'token' && !has(v.secret.items[0].mode)))
+      message: Only size-limited scratch, the fixed public CA, and this Job's two one-shot ticket volumes are allowed.
+    - expression: >-
+        size(variables.receive.volumeMounts) == (variables.recompress ? 4 : 3) &&
+        {{ include "obsr.serviceRunner.mount" (dict "container" "variables.receive" "name" "input" "path" "/input") | nindent 8 | trim }} &&
+        {{ include "obsr.serviceRunner.mount" (dict "container" "variables.receive" "name" "input-ticket" "path" "/ticket" "readOnly" true) | nindent 8 | trim }} &&
+        {{ include "obsr.serviceRunner.mount" (dict "container" "variables.receive" "name" "transfer-ca" "path" "/trust" "readOnly" true) | nindent 8 | trim }} &&
+        (!variables.recompress ||
+          {{ include "obsr.serviceRunner.mount" (dict "container" "variables.receive" "name" "work" "path" "/work") | nindent 10 | trim }}) &&
+        size(variables.send.volumeMounts) == 3 &&
+        {{ include "obsr.serviceRunner.mount" (dict "container" "variables.send" "name" "output" "path" "/output" "readOnly" true) | nindent 8 | trim }} &&
+        {{ include "obsr.serviceRunner.mount" (dict "container" "variables.send" "name" "output-ticket" "path" "/ticket" "readOnly" true) | nindent 8 | trim }} &&
+        {{ include "obsr.serviceRunner.mount" (dict "container" "variables.send" "name" "transfer-ca" "path" "/trust" "readOnly" true) | nindent 8 | trim }}
+      message: The one-shot tickets must only be mounted by the corresponding transfer containers.
+    - expression: >-
+        size(variables.service.volumeMounts) == (variables.recompress ? 5 : (variables.download ? 4 : 3)) &&
+        {{ include "obsr.serviceRunner.mount" (dict "container" "variables.service" "name" "input" "path" "/input" "readOnly" true) | nindent 8 | trim }} &&
+        {{ include "obsr.serviceRunner.mount" (dict "container" "variables.service" "name" "output" "path" "/output") | nindent 8 | trim }} &&
+        {{ include "obsr.serviceRunner.mount" (dict "container" "variables.service" "name" "tmp" "path" "/tmp") | nindent 8 | trim }} &&
+        (!variables.download ||
+          {{ include "obsr.serviceRunner.mount" (dict "container" "variables.service" "name" "transfer-ca" "path" "/trust" "readOnly" true) | nindent 10 | trim }}) &&
+        (!variables.recompress ||
+          ({{ include "obsr.serviceRunner.mount" (dict "container" "variables.service" "name" "work" "path" "/work") | nindent 11 | trim }} &&
+           {{ include "obsr.serviceRunner.mount" (dict "container" "variables.service" "name" "input" "path" "/work/.old" "old" true "readOnly" true) | nindent 11 | trim }}))
+      message: The source service must not mount transfer tickets or other credentials.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $namespace | quote }}
+{{- end }}
+{{- end }}
