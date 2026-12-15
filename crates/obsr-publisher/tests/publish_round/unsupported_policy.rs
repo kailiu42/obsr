@@ -203,6 +203,116 @@ pub(super) async fn record_withdrawal(
     Ok(())
 }
 
+async fn searchable_binaries(f: &Fixture) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT filename FROM current_published_search_entries
+         WHERE repository_id = $1 AND kind = 'binary'",
+    )
+    .bind(f.id)
+    .fetch_all(f.db().pool())
+    .await?)
+}
+
+#[tokio::test]
+async fn package_withdrawal_settles_while_a_new_rpm_is_missing_provenance() -> Result<()> {
+    let f = Fixture::start().await?;
+    let target = f.target(X86)?;
+    let first_generation = f.import_signed(X86, 1).await?;
+    let first_policy = set_policy(&f, RPM_MD, &[X86]).await?;
+    f.publisher.publish(f.id, None).await?;
+    let before = f.status().await?;
+    let tree = f.root().join("current/tree");
+    assert_eq!(
+        before.inputs,
+        PublishInputs::from([(target.arch.clone(), first_generation)])
+    );
+    assert_eq!(before.policy_digest.as_ref(), Some(&first_policy));
+    assert_eq!(
+        fs::read(tree.join("noarch").join(FIRST))?,
+        fs::read(f.build(X86).join(FIRST))?
+    );
+    assert_eq!(searchable_binaries(&f).await?, [format!("noarch/{FIRST}")]);
+
+    f.import_signed(X86, 2).await?;
+    let rpm2 = fs::read(f.build(X86).join(SECOND))?;
+    // Use another producer so a withdrawal for A cannot exclude B during selection.
+    let packages: &[crate::common::PackageResults<'_>] =
+        &[(PACKAGE, &[]), (FLAVOR, &[(SECOND, &rpm2)])];
+    let unproven = f
+        .replace_packages(X86, 2, packages, RepoStateCode::Finished)
+        .await?;
+    f.replace(ARM, 2, &[], RepoStateCode::Finished).await?;
+    let new_policy = set_policy(&f, RPM_MD, &[X86, ARM]).await?;
+    assert!(unproven > first_generation);
+    assert_ne!(new_policy, first_policy);
+
+    // Simulate an import from before receipts, leaving the RPM and its result row intact.
+    let deleted = sqlx::query(
+        "DELETE FROM binary_provenance p USING binaries b
+         WHERE p.binary_id = b.id AND b.repository_id = $1 AND b.arch = $2 AND b.filename = $3",
+    )
+    .bind(f.id)
+    .bind(X86)
+    .bind(SECOND)
+    .execute(f.db().pool())
+    .await?;
+    assert_eq!(deleted.rows_affected(), 1, "remove only B's live receipt");
+    f.publisher.check_search_provenance().await?;
+
+    let package = PACKAGE.parse()?;
+    record_withdrawal(&f, &target, Some(&package)).await?;
+    let mut expected = withdrawals(&f).await?;
+    let [pending] = expected.as_mut_slice() else {
+        anyhow::bail!("expected one package withdrawal, got {expected:?}");
+    };
+    assert!(!pending.applied);
+    assert_eq!(pending.full_generation, unproven);
+    pending.applied = true;
+
+    let fence = Some(before.generation);
+    f.publisher
+        .publish(f.id, fence)
+        .await
+        .expect_err("settling the withdrawal must not acknowledge B's publication demand");
+    let after = f.status().await?;
+    assert_eq!(after.state, PublishState::Published);
+    assert!(after.generation > before.generation);
+    assert_ne!(after.current_snapshot, before.current_snapshot);
+    assert!(after.served_empty);
+    assert_eq!(after.inputs, before.inputs);
+    assert_eq!(after.policy_digest, before.policy_digest);
+    assert_eq!(withdrawals(&f).await?, expected);
+    assert_eq!(
+        f.current()?,
+        f.root().join(
+            after
+                .current_snapshot
+                .context("sealed withdrawal snapshot")?
+        )
+    );
+    assert!(!tree.join("noarch").join(FIRST).try_exists()?);
+    assert!(!tree.join("noarch").join(SECOND).try_exists()?);
+    verify_metadata(&tree)?;
+    assert!(searchable_binaries(&f).await?.is_empty());
+    #[cfg(feature = "testing")]
+    assert!(!covered(&f.publisher, f.id, fence).await?);
+
+    let proven = f
+        .replace_packages(X86, 2, packages, RepoStateCode::Finished)
+        .await?;
+    assert!(proven > unproven);
+    set_policy(&f, RPM_MD, &[X86, ARM]).await?;
+    f.publisher.publish(f.id, fence).await?;
+    let published = f.status().await?;
+    assert_eq!(published.inputs[&target.arch], proven);
+    assert_eq!(published.policy_digest, Some(new_policy));
+    assert!(!tree.join("noarch").join(FIRST).try_exists()?);
+    assert_eq!(fs::read(tree.join("noarch").join(SECOND))?, rpm2);
+    assert_eq!(searchable_binaries(&f).await?, [format!("noarch/{SECOND}")]);
+    f.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn withdrawals_switch_only_sealed_rpms_without_acknowledging_completed_apk() -> Result<()> {
     const FLAVOR_RPM: &str = "obsr-repostore-fixture-flavor-1-1.noarch.rpm";
@@ -312,13 +422,7 @@ async fn withdrawals_switch_only_sealed_rpms_without_acknowledging_completed_apk
         assert_eq!(fs::read(noarch.join(SECOND))?, rpm2);
         verify_metadata(&tree)?;
         assert_eq!(withdrawals(&f).await?, expected, "settle the captured seq");
-        let searchable: Vec<String> = sqlx::query_scalar(
-            "SELECT filename FROM current_published_search_entries
-             WHERE repository_id = $1 AND kind = 'binary'",
-        )
-        .bind(f.id)
-        .fetch_all(f.db().pool())
-        .await?;
+        let searchable = searchable_binaries(&f).await?;
         let expected: BTreeSet<_> = names
             .iter()
             .map(|name| format!("noarch/{}", name.to_string_lossy()))
