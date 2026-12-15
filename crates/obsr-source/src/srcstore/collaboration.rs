@@ -60,8 +60,7 @@ pub(super) async fn command(
     Ok(match action.as_str() {
         "preview" => {
             let request = decode(body)?;
-            let draft = Draft::read(&state, &request).await?;
-            Json(draft.preview(&request)?).into_response()
+            Json(preview_mutation(&state, &request).await?).into_response()
         }
         "prepare" | "apply" => {
             let GuardedMutation {
@@ -75,41 +74,14 @@ pub(super) async fn command(
                     "incorrect source collaboration phase",
                 ));
             }
-            let draft = Draft::read(&state, &request).await.map_err(|error| {
-                // Once approved, a disappearing or newly conflicting source is a stale operation.
-                let (status, body) = error.into_parts();
-                if matches!(
-                    status,
-                    StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST | StatusCode::CONFLICT
-                ) {
-                    conflict()
-                } else {
-                    ApiError::new(status, body.error, body.message)
-                }
-            })?;
-            let current = draft.preview(&request)?;
-            if current.fingerprint != preview || state.shard().id.0 != current.target_shard {
-                return Err(conflict());
-            }
-            let prepared = draft.prepare(&state, &request, &preview).await?;
+            let staged = stage_mutation(&state, request, &preview).await?;
             if let Some((approved, xml)) = apply {
-                if approved != prepared.fingerprint || xml.fingerprint != current.metadata {
-                    return Err(conflict());
-                }
-                Json(draft.apply(&state, &request, prepared, xml).await?).into_response()
+                let mut tx = state.db().pool().begin().await.map_err(database_error)?;
+                let revision = staged.register(&mut tx, &approved, xml).await?;
+                tx.commit().await.map_err(database_error)?;
+                Json(revision).into_response()
             } else {
-                Json(PreparedMutation {
-                    fingerprint: prepared.fingerprint,
-                    read: prepared
-                        .commit
-                        .scan()
-                        .authorization()
-                        .iter()
-                        .chain(&prepared.commit.expansion_guards().access)
-                        .cloned()
-                        .collect(),
-                })
-                .into_response()
+                Json(staged.authorization()).into_response()
             }
         }
         _ => {
@@ -119,6 +91,114 @@ pub(super) async fn command(
             ));
         }
     })
+}
+
+/// Resolves the real source and destination preconditions before authorizing a mutation.
+///
+/// # Errors
+/// Returns a source selection, metadata or storage error.
+pub async fn preview_mutation(
+    state: &SrcstoreState,
+    request: &SourceMutation,
+) -> Result<MutationPreview, ApiError> {
+    Draft::read(state, request).await?.preview(request)
+}
+
+/// Stages source blobs on the destination shard without publishing any target state.
+///
+/// The trusted caller authorizes the preview before staging. Perform this work
+/// before beginning the transaction that will publish the result.
+///
+/// # Errors
+/// Returns a conflict if the approved preview changed or the shard no longer owns
+/// the target, or a verification or storage error if staging fails.
+pub async fn stage_mutation(
+    state: &SrcstoreState,
+    request: SourceMutation,
+    approved_preview: &Sha256,
+) -> Result<StagedMutation, ApiError> {
+    let draft = Draft::read(state, &request).await.map_err(|error| {
+        let (status, body) = error.into_parts();
+        if matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST | StatusCode::CONFLICT
+        ) {
+            conflict()
+        } else {
+            ApiError::new(status, body.error, body.message)
+        }
+    })?;
+    let current = draft.preview(&request)?;
+    if &current.fingerprint != approved_preview || state.shard().id.0 != current.target_shard {
+        return Err(conflict());
+    }
+    let prepared = draft.prepare(state, &request, approved_preview).await?;
+    Ok(StagedMutation {
+        state: state.clone(),
+        request,
+        draft,
+        prepared,
+        metadata: current.metadata,
+    })
+}
+
+/// A staged source mutation whose immutable blobs are ready for transactional registration.
+pub struct StagedMutation {
+    state: SrcstoreState,
+    request: SourceMutation,
+    draft: Draft,
+    prepared: Prepared,
+    metadata: Sha256,
+}
+
+impl std::fmt::Debug for StagedMutation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedMutation")
+            .field("target", &self.draft.target.name)
+            .field("fingerprint", &self.prepared.fingerprint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StagedMutation {
+    /// Returns the fingerprint and service/link dependencies still requiring authorization.
+    #[must_use]
+    pub fn authorization(&self) -> PreparedMutation {
+        let commit = &self.prepared.commit;
+        PreparedMutation {
+            fingerprint: self.prepared.fingerprint.clone(),
+            read: commit
+                .scan()
+                .authorization()
+                .iter()
+                .chain(&commit.expansion_guards().access)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Registers the authorized source in a caller-owned transaction on the storage database.
+    ///
+    /// Call before taking locks that would invert the name/project/package lock order.
+    /// The caller commits this together with its other writes, or rolls back all of them.
+    /// This method performs no blob I/O.
+    ///
+    /// # Errors
+    /// Returns a conflict for stale approval or dependencies, or a metadata/database
+    /// error during registration. The caller must roll back the transaction on error.
+    pub async fn register(
+        self,
+        tx: &mut PgTransaction<'_>,
+        approved: &Sha256,
+        xml: RenderedMetadata,
+    ) -> Result<MutationResult, ApiError> {
+        if approved != &self.prepared.fingerprint || xml.fingerprint != self.metadata {
+            return Err(conflict());
+        }
+        self.draft
+            .register(tx, &self.state, &self.request, self.prepared, xml)
+            .await
+    }
 }
 
 /// Read-only normalized metadata plan. The writer re-derives and checks its fingerprint.
@@ -817,8 +897,9 @@ impl Draft {
         Ok(Some(link))
     }
 
-    async fn apply(
+    async fn register(
         self,
+        tx: &mut PgTransaction<'_>,
         state: &SrcstoreState,
         request: &SourceMutation,
         prepared: Prepared,
@@ -843,9 +924,8 @@ impl Draft {
                 .insert(self.target.name.project.clone());
         }
         self.meta.lock_inputs(&mut lock);
-        let mut tx = state.db().pool().begin().await.map_err(database_error)?;
         if !Scan::lock_inputs(
-            &mut tx,
+            tx,
             self.target.project_id(),
             self.target.package_id(),
             lock,
@@ -855,25 +935,25 @@ impl Draft {
         {
             return Err(conflict());
         }
-        let target = Destination::load(&mut tx, &self.target.name).await?;
+        let target = Destination::load(tx, &self.target.name).await?;
         if target.fingerprint() != self.target.fingerprint()
-            || !prepared.commit.scan().is_current(&mut tx).await?
+            || !prepared.commit.scan().is_current(tx).await?
         {
             return Err(conflict());
         }
         for guard in guards {
-            if !guard.is_current(&mut tx).await? {
+            if !guard.is_current(tx).await? {
                 return Err(conflict());
             }
         }
-        let meta = Metadata::load(&mut tx, request, &target, &self.source).await?;
+        let meta = Metadata::load(tx, request, &target, &self.source).await?;
         if meta.fingerprint() != xml.fingerprint {
             return Err(conflict());
         }
-        let persisted = register_metadata(&mut tx, request, &target, meta.normalize(), xml).await?;
+        let persisted = register_metadata(tx, request, &target, meta.normalize(), xml).await?;
         let revision = commit::register_collaboration(
             state,
-            &mut tx,
+            tx,
             request,
             &target.name,
             persisted,
@@ -881,7 +961,6 @@ impl Draft {
             prepared.commit,
         )
         .await?;
-        tx.commit().await.map_err(database_error)?;
         Ok(MutationResult {
             source: self.source,
             target: target.name,
