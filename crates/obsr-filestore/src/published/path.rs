@@ -53,6 +53,7 @@ pub struct PublishedPath {
     slash: usize,
     format: PublishedFormat,
     kind: PublishedKind,
+    build_filename: Option<String>,
 }
 
 impl PublishedPath {
@@ -79,11 +80,7 @@ impl PublishedPath {
     pub fn classify(format: PublishedFormat, filename: &str) -> Option<PublishedKind> {
         use PublishedKind::{Package, Signature, SourceOrDebug};
 
-        if !valid_component(filename)
-            || filename.starts_with('.')
-            || filename.contains('\\')
-            || filename.bytes().any(|byte| byte.is_ascii_control())
-        {
+        if !safe_artifact_basename(filename) {
             return None;
         }
         match format {
@@ -101,20 +98,9 @@ impl PublishedPath {
                     },
                 )
             }
-            PublishedFormat::Debian => {
-                if let Some(stem) = filename.strip_suffix(".deb") {
-                    let (name, _) = stem.split_once('_')?;
-                    Some(if format.is_debug_package(name) {
-                        SourceOrDebug
-                    } else {
-                        Package
-                    })
-                } else if filename.ends_with(".ddeb") || debian_source(filename) {
-                    Some(SourceOrDebug)
-                } else {
-                    None
-                }
-            }
+            PublishedFormat::Debian => debian_binary_parts(filename)
+                .map(|(stem, suffix)| debian_binary_kind(stem, suffix))
+                .or_else(|| debian_source(filename).then_some(SourceOrDebug)),
             PublishedFormat::Arch => {
                 if let Some(archive) = filename.strip_suffix(".sig") {
                     arch_stem(archive).map(|_| Signature)
@@ -159,9 +145,8 @@ impl PublishedPath {
                 .filter(|(name, _)| !name.is_empty())
                 .map(|(_, arch)| arch),
             PublishedFormat::Debian if debian_source(filename) => Some("src"),
-            PublishedFormat::Debian => filename
-                .strip_suffix(".deb")
-                .or_else(|| filename.strip_suffix(".ddeb"))
+            PublishedFormat::Debian => debian_binary_parts(filename)
+                .map(|(stem, _)| stem)
                 .and_then(|stem| stem.rsplit_once('_'))
                 .and_then(|(prefix, arch)| {
                     let (name, version) = prefix.split_once('_')?;
@@ -181,7 +166,32 @@ impl PublishedPath {
             slash: directory.len(),
             format,
             kind,
+            build_filename: None,
         })
+    }
+
+    /// Constructs a Debian binary destination while retaining its original build basename.
+    ///
+    /// The canonical basename determines the destination architecture; `arch` is the
+    /// OBS build architecture.
+    ///
+    /// # Errors
+    ///
+    /// Fails for unsafe basenames, mismatched binary suffixes, an invalid canonical
+    /// destination, or a remap that would make a debug artifact an ordinary package.
+    pub fn debian_binary(original: &str, canonical: &str, arch: &Arch) -> Result<Self, StoreError> {
+        let (stem, suffix) = debian_build_binary_parts(original).ok_or(StoreError::InvalidPath)?;
+        if debian_binary_parts(canonical).map(|(_, suffix)| suffix) != Some(suffix) {
+            return Err(StoreError::InvalidPath);
+        }
+        let mut path = Self::artifact(PublishedFormat::Debian, canonical, arch)?;
+        if path.kind == PublishedKind::Package
+            && debian_binary_kind(stem, suffix) == PublishedKind::SourceOrDebug
+        {
+            return Err(StoreError::InvalidPath);
+        }
+        path.build_filename = (original != canonical).then(|| original.to_owned());
+        Ok(path)
     }
 
     /// Returns the canonical relative path.
@@ -190,10 +200,16 @@ impl PublishedPath {
         &self.path
     }
 
-    /// Returns the original basename, shared by the build and published trees.
+    /// Returns the canonical basename in the published tree.
     #[must_use]
     pub fn filename(&self) -> &str {
         &self.path[self.slash + 1..]
+    }
+
+    pub(super) fn build_filename(&self) -> &str {
+        self.build_filename
+            .as_deref()
+            .unwrap_or_else(|| self.filename())
     }
 
     /// Returns the format that permits this destination.
@@ -216,6 +232,31 @@ impl PublishedPath {
 impl fmt::Display for PublishedPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+fn safe_artifact_basename(filename: &str) -> bool {
+    valid_component(filename)
+        && !filename.starts_with('.')
+        && !filename.contains('\\')
+        && !filename.bytes().any(|byte| byte.is_ascii_control())
+}
+
+pub(super) fn debian_build_binary_parts(filename: &str) -> Option<(&str, &str)> {
+    debian_binary_parts(filename).filter(|_| safe_artifact_basename(filename))
+}
+
+fn debian_binary_parts(filename: &str) -> Option<(&str, &str)> {
+    let (stem, suffix) = filename.rsplit_once('.')?;
+    matches!(suffix, "deb" | "ddeb").then_some((stem, suffix))
+}
+
+fn debian_binary_kind(stem: &str, suffix: &str) -> PublishedKind {
+    let name = stem.split_once('_').map_or(stem, |(name, _)| name);
+    if suffix == "ddeb" || PublishedFormat::Debian.is_debug_package(name) {
+        PublishedKind::SourceOrDebug
+    } else {
+        PublishedKind::Package
     }
 }
 

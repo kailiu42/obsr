@@ -98,10 +98,12 @@ fn binary_record(
     let package = field(&fields, "Package")?;
     let version = field(&fields, "Version")?;
     ensure!(
-        filename
-            .split_once('_')
-            .is_some_and(|(name, _)| name == package)
-            && field(&fields, "Architecture")? == arch
+        filename.split_once('_').is_some_and(|(name, rest)| {
+            name == package
+                && rest.rsplit_once('_').is_some_and(|(value, _)| {
+                    value == super::filename_version(version) || value == version
+                })
+        }) && field(&fields, "Architecture")? == arch
             && sources::valid_package(package)
             && sources::valid_version(version),
         "invalid Debian identity for {target}"

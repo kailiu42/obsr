@@ -19,7 +19,10 @@ use crate::{
     },
 };
 
-use super::{MANIFEST, PrpDir, PublishArea, PublishedPath, SnapshotName, TREE, ensure_directory};
+use super::{
+    MANIFEST, PrpDir, PublishArea, PublishedPath, SnapshotName, TREE, ensure_directory,
+    path::debian_build_binary_parts,
+};
 
 /// A pinned, read-only package directory from the current build view.
 #[derive(Debug)]
@@ -94,7 +97,20 @@ impl BuildReader {
     ///
     /// Fails if the artifact is missing, is not a regular file, or crosses a filesystem.
     pub fn open_artifact(&self, path: &PublishedPath) -> Result<File, StoreError> {
-        open_regular(&self.dir, path.filename(), self.area.0.device)
+        open_regular(&self.dir, path.build_filename(), self.area.0.device)
+    }
+
+    /// Opens a Debian binary by its build basename before its canonical destination is known.
+    ///
+    /// The caller must check the successful producer with [`Self::matches_job`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the name is not a safe `.deb` or `.ddeb` basename, or if the entry
+    /// is missing, is not a regular file, or crosses a filesystem.
+    pub fn open_debian_binary(&self, filename: &str) -> Result<File, StoreError> {
+        debian_build_binary_parts(filename).ok_or(StoreError::InvalidPath)?;
+        open_regular(&self.dir, filename, self.area.0.device)
     }
 }
 
@@ -210,7 +226,7 @@ impl StagedSnapshot {
         {
             return Err(StoreError::CrossDevice);
         }
-        self.link(&source.dir, path, size)
+        self.link(&source.dir, path.build_filename(), path, size)
     }
 
     /// Carries over an artifact at the same typed path from an earlier snapshot.
@@ -237,13 +253,23 @@ impl StagedSnapshot {
             return Err(StoreError::InvalidPath);
         }
         let dir = open_child(&source.tree, path.directory(), device)?;
-        self.link(&dir, path, size)
+        self.link(&dir, path.filename(), path, size)
     }
 
-    fn link(&self, source: &OwnedFd, path: &PublishedPath, size: u64) -> Result<File, StoreError> {
+    fn link(
+        &self,
+        source: &OwnedFd,
+        source_name: &str,
+        path: &PublishedPath,
+        size: u64,
+    ) -> Result<File, StoreError> {
         let device = self.repo.device();
-        let name = path.filename();
-        let file = fs::openat(source, name, OFlags::RDONLY | FILE_FLAGS, Mode::empty())?;
+        let file = fs::openat(
+            source,
+            source_name,
+            OFlags::RDONLY | FILE_FLAGS,
+            Mode::empty(),
+        )?;
         let origin = fs::fstat(&file)?;
         check_device(&origin, device)?;
         if FileType::from_raw_mode(origin.st_mode) != FileType::RegularFile
@@ -252,11 +278,12 @@ impl StagedSnapshot {
             return Err(StoreError::UnexpectedEntry);
         }
         let dest = ensure_directory(&self.tree, path.directory(), device)?;
-        fs::linkat(source, name, &dest, name, AtFlags::empty())?;
-        let linked = entry_stat(&dest, name, device)?;
+        let dest_name = path.filename();
+        fs::linkat(source, source_name, &dest, dest_name, AtFlags::empty())?;
+        let linked = entry_stat(&dest, dest_name, device)?;
         // The source name may have changed after open; only retain the pinned inode.
         if linked.st_ino != origin.st_ino || u64::try_from(linked.st_size) != Ok(size) {
-            fs::unlinkat(&dest, name, AtFlags::empty())?;
+            fs::unlinkat(&dest, dest_name, AtFlags::empty())?;
             return Err(StoreError::UnexpectedEntry);
         }
         Ok(File::from(file))

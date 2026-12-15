@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use axum::body::{Body, to_bytes};
-use axum::http::{Request, StatusCode};
+use axum::http::{Request, Response, StatusCode};
 use obsr_db::build::SchedulerEpoch;
 use obsr_db::build::binaries::{BinaryRepository as _, PgBinaries};
 use obsr_db::build::prpa_state::{
@@ -21,16 +21,51 @@ use tower::ServiceExt as _;
 
 use super::{ARCH, Fixture, PROJECT, REPO, hex};
 
+enum DebianPolicy<'a> {
+    Unrestricted,
+    SourceAccessDisabled,
+    PublishFilter(&'a str),
+}
+
 impl Fixture {
     pub(crate) async fn publish_debian(
         &self,
         client: &SignClient,
         files: &[(&str, &[u8])],
     ) -> Result<()> {
+        self.publish_debian_with_policy(client, files, DebianPolicy::Unrestricted)
+            .await
+    }
+
+    pub(crate) async fn publish_debian_without_source_access(
+        &self,
+        client: &SignClient,
+        files: &[(&str, &[u8])],
+    ) -> Result<()> {
+        self.publish_debian_with_policy(client, files, DebianPolicy::SourceAccessDisabled)
+            .await
+    }
+
+    pub(crate) async fn publish_debian_with_filter(
+        &self,
+        client: &SignClient,
+        files: &[(&str, &[u8])],
+        pattern: &str,
+    ) -> Result<()> {
+        self.publish_debian_with_policy(client, files, DebianPolicy::PublishFilter(pattern))
+            .await
+    }
+
+    async fn publish_debian_with_policy(
+        &self,
+        client: &SignClient,
+        files: &[(&str, &[u8])],
+        policy: DebianPolicy<'_>,
+    ) -> Result<()> {
         let leader = self.scheduling_leadership().await?;
         let job = self.commit_build(files, false, &leader).await?;
         self.import(job).await?;
-        let shard = self.mark_debian_ready(&leader).await?;
+        let shard = self.mark_debian_ready(&leader, policy).await?;
         let publisher = Publisher::new(
             self.db.db().clone(),
             PublishArea::open(&self.repo_root())?,
@@ -42,7 +77,7 @@ impl Fixture {
     }
 
     // Model the scheduler's finished checkpoint over the imported build and actual key.
-    async fn mark_debian_ready(&self, leader: &Leadership) -> Result<i64> {
+    async fn mark_debian_ready(&self, leader: &Leadership, rules: DebianPolicy<'_>) -> Result<i64> {
         let db = self.db.db();
         let arch = &self.target.arch;
         let mut tx = db.pool().begin().await?;
@@ -56,6 +91,10 @@ impl Fixture {
             .await?
             .context("fixture signing key")?;
         let generation = PgBinaries.full_generation(&mut tx, &self.target).await?;
+        let publishfilter = match rules {
+            DebianPolicy::PublishFilter(pattern) => json!([pattern.as_bytes()]),
+            _ => json!([]),
+        };
         let architectures = BTreeMap::from([(
             ARCH,
             json!({
@@ -65,12 +104,12 @@ impl Fixture {
                 "packages": {},
                 "patterntype": [],
                 "publish": true,
-                "publishfilter": [],
+                "publishfilter": publishfilter,
                 "publishflags": [],
                 "registryurl": [],
                 "repotype": [],
                 "repourl": [],
-                "sourceaccess": true,
+                "sourceaccess": !matches!(rules, DebianPolicy::SourceAccessDisabled),
             }),
         )]);
         let mut policy = json!({
@@ -126,10 +165,20 @@ impl Fixture {
     }
 
     pub(crate) async fn published_bytes(&self, name: &str) -> Result<axum::body::Bytes> {
-        let request = Request::get(format!("/repositories/Test:/Signing/{REPO}/{name}"))
-            .body(Body::empty())?;
-        let response = self.store.router().oneshot(request).await?;
+        let response = self.published_response(name).await?;
         assert_eq!(response.status(), StatusCode::OK, "published {name}");
         Ok(to_bytes(response.into_body(), 2 * 1024 * 1024).await?)
+    }
+
+    pub(crate) async fn assert_not_published(&self, name: &str) -> Result<()> {
+        let response = self.published_response(name).await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "published {name}");
+        Ok(())
+    }
+
+    async fn published_response(&self, name: &str) -> Result<Response<Body>> {
+        let request = Request::get(format!("/repositories/Test:/Signing/{REPO}/{name}"))
+            .body(Body::empty())?;
+        Ok(self.store.router().oneshot(request).await?)
     }
 }

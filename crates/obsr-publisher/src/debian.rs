@@ -27,6 +27,46 @@ pub(crate) struct Group {
 pub(crate) type Fields = BTreeMap<String, String>;
 const MAX_FIELD: usize = 256 * 1024;
 
+// Build aliases can contain underscores too. Use the same rule when
+// reconstructing a sealed path as when selecting a new build.
+pub(crate) fn needs_header_name(filename: &str) -> bool {
+    let Some(stem) = filename
+        .strip_suffix(".deb")
+        .or_else(|| filename.strip_suffix(".ddeb"))
+    else {
+        return false;
+    };
+    let mut parts = stem.split('_');
+    !matches!((parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(package), Some(version), Some(arch), None)
+            if sources::valid_package(package) && sources::valid_version(version)
+                && arch.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                && arch.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+}
+
+/// Debug results have no indexed package header. Read their control file
+/// only after the producer and the original basename have passed filtering.
+pub(crate) fn debug_filename(file: std::fs::File, extension: &str) -> Result<String> {
+    let fields = control::binary(file)?;
+    let name = field(&fields, "Package")?;
+    let version = field(&fields, "Version")?;
+    let arch = field(&fields, "Architecture")?;
+    ensure!(
+        sources::valid_package(name) && sources::valid_version(version),
+        "invalid debug control"
+    );
+    ensure!(
+        extension == "ddeb" || obsr_filestore::PublishedFormat::Debian.is_debug_package(name),
+        "unindexed ordinary Debian binary"
+    );
+    let version = filename_version(version);
+    Ok(format!("{name}_{version}_{arch}.{extension}"))
+}
+
+fn filename_version(version: &str) -> &str {
+    version.split_once(':').map_or(version, |(_, value)| value)
+}
+
 /// Parse one Deb822 paragraph. Preserve continuation indentation, including the
 /// dot lines in descriptions. A second paragraph would inject an index record.
 pub(crate) fn parse(bytes: &[u8]) -> Result<Fields> {

@@ -204,6 +204,7 @@ fn artifact_paths_keep_formats_and_metadata_namespaces_separate() -> TestResult 
         (RpmMd, "foo\\bar.noarch.rpm"),
         (RpmMd, "foo\nbar.noarch.rpm"),
         (RpmMd, "foo_1_all.deb"),
+        (Debian, "build-output.deb"),
         (Debian, "foo_1.deb"),
         (Debian, "foo_1_src.deb"),
         (Debian, "foo_1_amd64.changes"),
@@ -223,6 +224,133 @@ fn artifact_paths_keep_formats_and_metadata_namespaces_separate() -> TestResult 
                 Err(StoreError::InvalidPath)
             ),
             "{filename}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn debian_binary_remaps_preserve_suffixes_and_debug_classification() -> TestResult {
+    use PublishedFormat::Debian;
+    use PublishedKind::{Package, SourceOrDebug};
+
+    let arch = "x86_64".parse()?;
+    assert_eq!(
+        PublishedPath::classify(Debian, "build-output.deb"),
+        Some(Package)
+    );
+    assert_eq!(
+        PublishedPath::classify(Debian, "build-output-dbgsym.deb"),
+        Some(SourceOrDebug)
+    );
+
+    let path = PublishedPath::debian_binary("debug.ddeb", "hello-dbgsym_2.10-3_amd64.ddeb", &arch)?;
+    assert_eq!(path.as_str(), "amd64/hello-dbgsym_2.10-3_amd64.ddeb");
+    assert_eq!(path.kind(), SourceOrDebug);
+
+    for (original, canonical) in [
+        ("../build-output.deb", "hello_2.10-3_amd64.deb"),
+        ("build\\output.deb", "hello_2.10-3_amd64.deb"),
+        ("build\noutput.deb", "hello_2.10-3_amd64.deb"),
+        (".build-output.deb", "hello_2.10-3_amd64.deb"),
+        ("build-output.dsc", "hello_2.10-3_amd64.deb"),
+        ("build-output.deb", "../hello_2.10-3_amd64.deb"),
+        ("build-output.deb", "hello_2.10-3.deb"),
+        ("build-output.deb", "hello_2.10-3_amd64.ddeb"),
+        ("build-output.ddeb", "hello-dbgsym_2.10-3_amd64.deb"),
+        ("build-output-dbgsym.deb", "hello_2.10-3_amd64.deb"),
+    ] {
+        assert!(
+            matches!(
+                PublishedPath::debian_binary(original, canonical, &arch),
+                Err(StoreError::InvalidPath)
+            ),
+            "{original:?} -> {canonical:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn remapped_debian_binary_uses_build_name_only_for_build_io() -> TestResult {
+    let (root, _volume, area) = initialize().await?;
+    let arch = "x86_64".parse()?;
+    let package = "hello".parse()?;
+    let build = root.path().join("build/41/x86_64/hello");
+    const ORIGINAL: &str = "build-output.deb";
+    const CANONICAL: &str = "hello_2.10-3_amd64.deb";
+    fs::create_dir_all(&build)?;
+    fs::write(build.join(".success-job"), b"601/3")?;
+    fs::write(build.join(ORIGINAL), b"deb")?;
+    fs::write(build.join(CANONICAL), b"bad")?;
+    let reader = area.build_package(REPO, &arch, &package)?;
+    assert!(reader.matches_job(JobId::new(601), Attempt::new(3))?);
+    let path = PublishedPath::debian_binary(ORIGINAL, CANONICAL, &arch)?;
+    assert_eq!(path.filename(), CANONICAL);
+    assert_eq!(path.as_str(), "amd64/hello_2.10-3_amd64.deb");
+    let inode = fs::metadata(build.join(ORIGINAL))?.ino();
+    assert_eq!(reader.open_artifact(&path)?.metadata()?.ino(), inode);
+
+    let repo = area.repository(REPO)?;
+    let stage = repo.stage(&FIRST.parse()?)?;
+    assert_eq!(
+        stage.link_build(&reader, &path, 3)?.metadata()?.ino(),
+        inode
+    );
+    stage.write_manifest(b"manifest")?;
+    let sealed = stage.seal()?;
+    fs::remove_file(build.join(ORIGINAL))?;
+    let mut bytes = Vec::new();
+    sealed.open_artifact(&path)?.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"deb");
+
+    let next = repo.stage(&SECOND.parse()?)?;
+    assert_eq!(
+        next.link_snapshot(&sealed, &path, 3)?.metadata()?.ino(),
+        inode
+    );
+    assert_eq!(
+        fs::metadata(next.tree_path().join(path.as_str()))?.ino(),
+        inode
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn debian_header_reader_accepts_only_safe_regular_binaries_in_the_pinned_build() -> TestResult
+{
+    let (root, _volume, area) = initialize().await?;
+    let arch = "x86_64".parse()?;
+    let package = "hello".parse()?;
+    let build = root.path().join("build/41/x86_64/hello");
+    let old = build.with_file_name("old");
+    fs::create_dir_all(&build)?;
+    fs::write(build.join(".success-job"), b"601/3")?;
+    fs::write(build.join("debug.ddeb"), b"old")?;
+    fs::write(build.join("hello.dsc"), b"source")?;
+    symlink("debug.ddeb", build.join("link.ddeb"))?;
+    let reader = area.build_package(REPO, &arch, &package)?;
+    assert!(reader.matches_job(JobId::new(601), Attempt::new(3))?);
+
+    fs::rename(&build, &old)?;
+    fs::create_dir(&build)?;
+    fs::write(build.join("debug.ddeb"), b"new")?;
+    let mut bytes = Vec::new();
+    reader
+        .open_debian_binary("debug.ddeb")?
+        .read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"old");
+    assert!(matches!(
+        reader.open_debian_binary("link.ddeb"),
+        Err(StoreError::UnexpectedEntry)
+    ));
+    for invalid in ["hello.dsc", "../hello/debug.ddeb", ".debug.ddeb"] {
+        assert!(
+            matches!(
+                reader.open_debian_binary(invalid),
+                Err(StoreError::InvalidPath)
+            ),
+            "{invalid}"
         );
     }
     Ok(())

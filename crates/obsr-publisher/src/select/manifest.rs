@@ -198,6 +198,14 @@ impl Group {
     pub(super) fn source_sensitive(&self, format: PublishedFormat) -> bool {
         (format == PublishedFormat::Arch && !self.primary.arch_installable)
             || kind(format, &self.primary.filename) == Some(PublishedKind::SourceOrDebug)
+            || (format == PublishedFormat::Debian
+                && self
+                    .primary
+                    .target
+                    .split_once('/')
+                    .is_some_and(|(_, name)| {
+                        PublishedPath::classify(format, name) == Some(PublishedKind::SourceOrDebug)
+                    }))
     }
 
     pub(super) fn validate(&self, format: PublishedFormat) -> Result<()> {
@@ -279,19 +287,32 @@ impl Artifact {
         file: BinaryFile,
     ) -> Result<Self> {
         let path = PublishedPath::artifact(format, file.filename.as_str(), arch)?;
-        Ok(Self {
-            arch_installable: format == PublishedFormat::Arch
+        Ok(Self::at_path(binary_id, file, path))
+    }
+
+    pub(super) fn at_path(binary_id: i64, file: BinaryFile, path: PublishedPath) -> Self {
+        Self {
+            arch_installable: path.format() == PublishedFormat::Arch
                 && matches!(file.kind, BinaryKind::Package(_)),
             filename: file.filename,
             binary_id,
             sha256: file.sha256,
             size: file.size,
             target: path.as_str().to_owned(),
-        })
+        }
     }
 
     pub(super) fn path(&self, format: PublishedFormat, arch: &Arch) -> Result<PublishedPath> {
-        let path = PublishedPath::artifact(format, self.filename.as_str(), arch)?;
+        let name = self.filename.as_str();
+        let path = if format == PublishedFormat::Debian && crate::debian::needs_header_name(name) {
+            let (_, canonical) = self
+                .target
+                .split_once('/')
+                .context("invalid Debian destination")?;
+            PublishedPath::debian_binary(name, canonical, arch)?
+        } else {
+            PublishedPath::artifact(format, name, arch)?
+        };
         ensure!(
             path.as_str() == self.target,
             "invalid snapshot destination {} for {}",

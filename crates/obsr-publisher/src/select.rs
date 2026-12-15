@@ -38,7 +38,7 @@ mod manifest;
 mod tests;
 
 use checkpoints::{Checkpoints, ReadyStamp, participates};
-use debian::BuildSources;
+use debian::{BuildBinary, BuildSources};
 use manifest::{
     Artifact, Group, Manifest, debian_source_member, destinations, kind, published_format, reusable,
 };
@@ -178,7 +178,7 @@ pub(crate) struct Selection {
     manifest: Manifest,
     verification_key: Option<String>,
     previous: Option<SealedSnapshot>,
-    sources: BuildSources,
+    debian: DebianResults,
     filters: HashMap<Arch, RegexSet>,
     metadata: Metadata,
     applied: Vec<AppliedWithdrawal>,
@@ -434,7 +434,7 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
 
     withdrawals.retain(|w| applies(w, &manifest.inputs));
     let excluded = withdrawn_groups(&withdrawals);
-    let mut sources = BuildSources::default();
+    let mut debian = DebianResults::default();
     if !withdrawal_only {
         for (arch, ready) in ready {
             if !excluded.contains(&(&arch, None))
@@ -453,12 +453,23 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
                     format,
                     &excluded,
                     &mut manifest.groups,
-                    &mut sources,
+                    &mut debian,
                 )
                 .await?;
             }
         }
     }
+    debian.binaries.retain(|binary| {
+        permitted(
+            &binary.arch,
+            &binary.package,
+            binary.sensitive,
+            policy,
+            &excluded,
+        ) && !filters
+            .get(&binary.arch)
+            .is_some_and(|filter| filter.is_match(binary.file.filename.as_str()))
+    });
     let eligible = |group: &Group| {
         eligible(group, format, policy, &excluded)
             && !filters
@@ -474,18 +485,24 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
             .filter(|group| carried(group)),
     );
     let check_publish = withdrawal_only || policy.digest().is_some();
-    let permissions =
-        package_permissions(&mut tx, &repo, format, check_publish, candidates).await?;
-    let allowed = |group: &Group| {
+    let producers = candidates
+        .filter(|group| check_publish || group.source_sensitive(format))
+        .map(|group| &group.package)
+        .chain(debian.binaries.iter().map(|binary| &binary.package));
+    let permissions = package_permissions(&mut tx, &repo, producers).await?;
+    let live = |arch: &Arch, package: &MultibuildName, sensitive: bool| {
         let flags = permissions
-            .get(base_package(&group.package))
+            .get(base_package(package))
             .and_then(Option::as_deref);
-        if check_publish && !flags.is_some_and(|flags| live_publish(&repo, &group.arch, flags)) {
+        if check_publish && !flags.is_some_and(|flags| live_publish(&repo, arch, flags)) {
             return false;
         }
-        !group.source_sensitive(format)
-            || (!disabled(&repo.flags) && flags.is_some_and(|f| !disabled(f)))
+        !sensitive || (!disabled(&repo.flags) && flags.is_some_and(|f| !disabled(f)))
     };
+    debian
+        .binaries
+        .retain(|binary| live(&binary.arch, &binary.package, binary.sensitive));
+    let allowed = |group: &Group| live(&group.arch, &group.package, group.source_sensitive(format));
     manifest.groups.retain(allowed);
     let (previous, previous_tree) = if let Some((snapshot, old)) = previous {
         let previous_tree = (manifest.format == RepoFormat::RpmMd
@@ -501,7 +518,6 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
     } else {
         (None, None)
     };
-    manifest.sort_groups();
     let applied = withdrawals
         .iter()
         .filter(|w| !w.applied)
@@ -528,7 +544,7 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
         manifest,
         verification_key,
         previous,
-        sources,
+        debian,
         filters,
         applied,
         metadata,
@@ -631,19 +647,40 @@ fn eligible(
     policy: &PublicationPolicy,
     excluded: &WithdrawnGroups<'_>,
 ) -> bool {
-    !excluded.contains(&(&group.arch, None))
-        && !excluded.contains(&(&group.arch, Some(&group.package)))
-        && policy.architecture(&group.arch).is_none_or(|rules| {
-            let package = rules.packages.get(base_package(&group.package));
+    permitted(
+        &group.arch,
+        &group.package,
+        group.source_sensitive(format),
+        policy,
+        excluded,
+    )
+}
+
+fn permitted(
+    arch: &Arch,
+    producer: &MultibuildName,
+    sensitive: bool,
+    policy: &PublicationPolicy,
+    excluded: &WithdrawnGroups<'_>,
+) -> bool {
+    !excluded.contains(&(arch, None))
+        && !excluded.contains(&(arch, Some(producer)))
+        && policy.architecture(arch).is_none_or(|rules| {
+            let package = rules.packages.get(base_package(producer));
             rules.access
                 && rules.binarydownload
                 && package.map_or(rules.publish, |p| p.publish)
-                && (!group.source_sensitive(format)
-                    || (rules.sourceaccess && package.is_none_or(|p| p.sourceaccess)))
+                && (!sensitive || (rules.sourceaccess && package.is_none_or(|p| p.sourceaccess)))
                 && !rules.publishflags.iter().any(|flag| {
-                    flag.strip_prefix(b"excludepublish:") == Some(group.package.as_str().as_bytes())
+                    flag.strip_prefix(b"excludepublish:") == Some(producer.as_str().as_bytes())
                 })
         })
+}
+
+#[derive(Default)]
+struct DebianResults {
+    sources: BuildSources,
+    binaries: Vec<BuildBinary>,
 }
 
 async fn add_results(
@@ -653,7 +690,7 @@ async fn add_results(
     format: PublishedFormat,
     excluded: &WithdrawnGroups<'_>,
     groups: &mut Vec<Group>,
-    sources: &mut BuildSources,
+    debian: &mut DebianResults,
 ) -> Result<()> {
     ensure!(
         status.format == 1,
@@ -690,6 +727,18 @@ async fn add_results(
                 *job.get_or_insert((id, attempt)) == (id, attempt),
                 "inconsistent job identity for {producer}"
             );
+            if format == PublishedFormat::Debian && !file.filename.as_str().ends_with(".dsc") {
+                // A result basename is not necessarily a repository filename.
+                // Delay destination choice until both permission checks pass.
+                debian.binaries.push(BuildBinary::new(
+                    target.arch.clone(),
+                    package.clone(),
+                    binary.id,
+                    file,
+                    kind,
+                ));
+                continue;
+            }
             let file = Artifact::from_result(format, &target.arch, binary.id, file)?;
             if kind == PublishedKind::Signature {
                 let primary = file
@@ -710,7 +759,9 @@ async fn add_results(
                 .iter()
                 .any(|file| file.filename.as_str().ends_with(".dsc"))
         {
-            sources.insert(&target.arch, package.clone(), companions);
+            debian
+                .sources
+                .insert(&target.arch, package.clone(), companions);
         }
         for primary in originals {
             let signature = signatures.remove(primary.filename.as_str());
@@ -785,13 +836,11 @@ fn live_publish(repo: &Repository, arch: &Arch, package: &[FlagSpec]) -> bool {
 async fn package_permissions<'a>(
     conn: &mut PgConnection,
     repo: &Repository,
-    format: PublishedFormat,
-    check_publish: bool,
-    groups: impl Iterator<Item = &'a Group>,
+    producers: impl Iterator<Item = &'a MultibuildName>,
 ) -> Result<BTreeMap<PackageName, Option<Vec<FlagSpec>>>> {
     let mut allowed = BTreeMap::new();
-    for group in groups.filter(|group| check_publish || group.source_sensitive(format)) {
-        let base = base_package(&group.package);
+    for producer in producers {
+        let base = base_package(producer);
         if allowed.contains_key(base) {
             continue;
         }
@@ -851,7 +900,13 @@ impl Selection {
                     fingerprint.context("missing signing key")?,
                 )?;
             }
-            self.sources.resolve(
+            for binary in self.debian.binaries {
+                self.manifest.groups.push(binary.resolve(area, id)?);
+            }
+        }
+        self.manifest.sort_groups();
+        if format == PublishedFormat::Debian {
+            self.debian.sources.resolve(
                 area,
                 id,
                 &mut self.manifest.groups,
