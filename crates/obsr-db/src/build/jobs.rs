@@ -1334,6 +1334,15 @@ impl BuildJobRepository for PgBuildJobs {
     }
 }
 
+fn producer_base_name(producer: &MultibuildName) -> &str {
+    let name = producer.as_str();
+    // Generated products and patchinfos contain a colon in the source name itself.
+    match name.split_once(':') {
+        Some((base, _)) if !matches!(base, "_product" | "_patchinfo") => base,
+        _ => name,
+    }
+}
+
 async fn create_job(
     tx: &mut PgTransaction<'_>,
     epoch: &SchedulerEpoch,
@@ -1345,12 +1354,6 @@ async fn create_job(
         return Err(BuildError::InvalidInput);
     }
     if let Some(package_id) = package_id {
-        let producer = job.package_name.as_str();
-        // Generated products and patchinfos contain a colon in the source name itself.
-        let base = producer
-            .split_once(':')
-            .filter(|(base, _)| !matches!(*base, "_product" | "_patchinfo"))
-            .map_or(producer, |(base, _)| base);
         // Lock in the source mutation order: project before package.
         sqlx::query_scalar!(
             "WITH live_project AS MATERIALIZED (
@@ -1360,7 +1363,7 @@ async fn create_job(
              SELECT k.id FROM live_project p JOIN packages k ON k.project_id = p.id
              WHERE k.id = $1 AND k.name = $2 AND k.deleted_at IS NULL FOR SHARE OF k",
             package_id,
-            base,
+            producer_base_name(job.package_name),
         )
         .fetch_optional(&mut **tx)
         .await?
@@ -2049,6 +2052,20 @@ fn job_write(error: sqlx::Error) -> BuildError {
 #[cfg(test)]
 mod tests {
     use super::CancelMode::{BadHost, Discard, Kill};
+    use super::{MultibuildName, producer_base_name};
+
+    #[test]
+    fn producer_base_name_strips_flavors_but_keeps_generated_package_names() {
+        for (name, base) in [
+            ("example", "example"),
+            ("example:debug", "example"),
+            ("_product:edition", "_product:edition"),
+            ("_patchinfo:update", "_patchinfo:update"),
+        ] {
+            let producer: MultibuildName = name.parse().expect("valid build producer");
+            assert_eq!(producer_base_name(&producer), base, "{name}");
+        }
+    }
 
     #[test]
     fn cancellation_cannot_restore_an_earlier_result() {
