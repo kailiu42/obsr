@@ -1,4 +1,6 @@
+use obsr_db::source::{attributes::Scope, meta_revisions::MetaOwner};
 use obsr_model::types::{PackageName, ProjectName};
+use obsr_model::xml::attribute::Attributes;
 
 /// Authorization for a specific write and its target.
 #[derive(Debug)]
@@ -65,4 +67,19 @@ pub struct ModifyPackage {
     pub project: ProjectName,
     /// Name of the existing package.
     pub package: PackageName,
+}
+
+/// The owner and immutable batch authorized for replacement.
+#[derive(Debug)]
+pub(crate) struct ReplaceAttributes<'a> {
+    pub(crate) owner: MetaOwner,
+    pub(crate) batch: &'a Attributes,
+}
+
+/// The exact instance authorized for deletion.
+#[derive(Debug)]
+pub(crate) struct DeleteAttribute<'a> {
+    pub(crate) scope: Scope,
+    pub(crate) namespace: &'a str,
+    pub(crate) name: &'a str,
 }

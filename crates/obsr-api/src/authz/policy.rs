@@ -1,13 +1,21 @@
 use obsr_db::{
     config::Configuration,
-    source::meta::{GroupSpec, PersonSpec},
+    source::{
+        attributes::Scope,
+        meta::{GroupSpec, PersonSpec},
+        meta_revisions::MetaOwner,
+    },
 };
-use obsr_model::types::{Arch, FlagKind, FlagState, LocalRole, PackageName, ProjectName, RepoName};
+use obsr_model::{
+    types::{Arch, FlagKind, FlagState, LocalRole, Login, PackageName, ProjectName, RepoName},
+    xml::attribute::{Attributes, Definition, Namespace, Rule},
+};
 
 use super::{
     Denial, Subject,
     authorized::{
-        Authorized, CreatePackage, CreateProject, DeleteProjectKey, ModifyPackage, ModifyProject,
+        Authorized, CreatePackage, CreateProject, DeleteAttribute, DeleteProjectKey, ModifyPackage,
+        ModifyProject, ReplaceAttributes,
     },
     facts::{PackageFacts, ProjectFacts, SubjectFacts},
     flags::{self, FlagRules},
@@ -43,9 +51,8 @@ impl<'subject> ProjectScope<'subject> {
     /// Denies inactive or unauthorized subjects and modifications blocked by a lock.
     pub fn modify(&self, lock: LockMode) -> Result<Authorized<ModifyProject>, Denial> {
         let user = self.subject.authenticated_facts()?;
+        self.check_modify(user, lock)?;
         let project = self.project();
-        self.check_lock(lock)?;
-        self.require(user, Permission::ChangeProject)?;
         Ok(Authorized::new(ModifyProject {
             id: project.id,
             name: project.name.clone(),
@@ -166,6 +173,11 @@ impl<'subject> ProjectScope<'subject> {
         Ok(())
     }
 
+    fn check_modify(&self, user: &SubjectFacts, lock: LockMode) -> Result<(), Denial> {
+        self.check_lock(lock)?;
+        self.require(user, Permission::ChangeProject)
+    }
+
     fn require(&self, user: &SubjectFacts, permission: Permission) -> Result<(), Denial> {
         if allows(user, permission, &self.chain, None) {
             Ok(())
@@ -236,6 +248,17 @@ impl<'subject> PackageScope<'subject> {
     /// Denies inactive or unauthorized subjects and modifications blocked by either lock.
     pub fn modify(&self, lock: LockMode) -> Result<Authorized<ModifyPackage>, Denial> {
         let user = self.project.subject.authenticated_facts()?;
+        self.check_modify(user, lock)?;
+        let project = self.project.project();
+        Ok(Authorized::new(ModifyPackage {
+            id: self.package.id,
+            project_id: project.id,
+            project: project.name.clone(),
+            package: self.package.name.clone(),
+        }))
+    }
+
+    fn check_modify(&self, user: &SubjectFacts, lock: LockMode) -> Result<(), Denial> {
         self.project.check_lock(lock)?;
         if lock == LockMode::Enforce && self.rules().locked() {
             return Err(Denial::Locked);
@@ -248,13 +271,7 @@ impl<'subject> PackageScope<'subject> {
         ) {
             return Err(Denial::Forbidden);
         }
-        let project = self.project.project();
-        Ok(Authorized::new(ModifyPackage {
-            id: self.package.id,
-            project_id: project.id,
-            project: project.name.clone(),
-            package: self.package.name.clone(),
-        }))
+        Ok(())
     }
 
     /// Resolves the most specific package rule before consulting project rules.
@@ -268,7 +285,151 @@ impl<'subject> PackageScope<'subject> {
     }
 }
 
+/// An existing, visible container for source attributes.
+#[derive(Debug)]
+pub(crate) enum AttributeContainer<'subject> {
+    Project(ProjectScope<'subject>),
+    Package(PackageScope<'subject>),
+}
+
+impl<'subject> AttributeContainer<'subject> {
+    /// Resolves the exact scope for a validated binary selector.
+    pub(crate) fn scope(&self, binary: Option<String>) -> Scope {
+        let (project, package) = self.parts();
+        Scope {
+            project_id: project.id(),
+            package_id: package.map(PackageScope::id),
+            binary,
+        }
+    }
+
+    /// Binds replacement to this container and the complete authorized batch.
+    ///
+    /// The lookup must return the stored definition locked by the write transaction.
+    pub(crate) fn replace_attributes<'a, 'catalog>(
+        &self,
+        batch: &'a Attributes,
+        mut definition: impl FnMut(&str, &str) -> Option<&'catalog Definition>,
+    ) -> Result<Authorized<ReplaceAttributes<'a>>, Denial> {
+        let (project, package) = self.parts();
+        let user = project.subject.authenticated_facts()?;
+        let admin = permission::is_admin(user);
+        let mut can_modify = None;
+        for item in &batch.attributes {
+            if item.binary.is_some() && package.is_none() {
+                return Err(Denial::Forbidden);
+            }
+            let definition = definition(&item.namespace, &item.name)
+                .filter(|def| def.namespace == item.namespace && def.name == item.name)
+                .ok_or(Denial::CreateAttribute)?;
+            if admin {
+                continue;
+            }
+            let allowed = if definition.modifiable_by.is_empty() {
+                *can_modify.get_or_insert_with(|| self.can_modify(user))
+            } else {
+                definition.modifiable_by.iter().any(|rule| {
+                    matches_attribute_principal(user, rule)
+                        || rule.role.is_some_and(|role| self.has_role(user, role))
+                })
+            };
+            if !allowed {
+                return Err(Denial::CreateAttribute);
+            }
+        }
+        let owner = package.map_or_else(
+            || MetaOwner::Project(project.id()),
+            |p| MetaOwner::Package(p.id()),
+        );
+        Ok(Authorized::new(ReplaceAttributes { owner, batch }))
+    }
+
+    /// Binds deletion to the given binary scope and the stored definition's name.
+    pub(crate) fn delete_attribute<'a>(
+        &self,
+        binary: Option<String>,
+        definition: &'a Definition,
+    ) -> Result<Authorized<DeleteAttribute<'a>>, Denial> {
+        let (project, package) = self.parts();
+        let user = project.subject.authenticated_facts()?;
+        if binary.is_some() && package.is_none() {
+            return Err(Denial::Forbidden);
+        }
+        let allowed = permission::is_admin(user)
+            || if definition.modifiable_by.is_empty() {
+                self.can_modify(user)
+            } else {
+                definition.modifiable_by.iter().any(|rule| {
+                    rule.user.as_ref().is_none_or(|login| login == &user.login)
+                        && rule
+                            .group
+                            .as_ref()
+                            .is_none_or(|group| user.groups.contains(group))
+                        && rule.role.is_none_or(|role| self.has_role(user, role))
+                })
+            };
+        if !allowed {
+            return Err(Denial::ChangeAttribute(user.login.clone()));
+        }
+        Ok(Authorized::new(DeleteAttribute {
+            scope: self.scope(binary),
+            namespace: &definition.namespace,
+            name: &definition.name,
+        }))
+    }
+
+    fn parts(&self) -> (&ProjectScope<'subject>, Option<&PackageScope<'subject>>) {
+        match self {
+            Self::Project(project) => (project, None),
+            Self::Package(package) => (package.project(), Some(package)),
+        }
+    }
+
+    fn can_modify(&self, user: &SubjectFacts) -> bool {
+        match self {
+            Self::Project(project) => project.check_modify(user, LockMode::Enforce),
+            Self::Package(package) => package.check_modify(user, LockMode::Enforce),
+        }
+        .is_ok()
+    }
+
+    fn has_role(&self, user: &SubjectFacts, role: LocalRole) -> bool {
+        let (project, package) = self.parts();
+        let grants = |assigned| assigned == role;
+        let project = project.project();
+        // OBS checks exact local roles on the package and its owning project;
+        // implicit home ownership and namespace-level permissions are not roles here.
+        package.is_some_and(|p| any_role(user, &p.package.people, &p.package.groups, grants))
+            || any_role(user, &project.people, &project.groups, grants)
+    }
+}
+
 impl Subject {
+    /// Checks the stored namespace and old type rules, never the proposed rules.
+    #[must_use]
+    pub(crate) fn can_manage_attribute_type(
+        &self,
+        login: &Login,
+        namespace: &Namespace,
+        old: Option<&Definition>,
+    ) -> bool {
+        self.authenticated_facts().is_ok_and(|user| {
+            &user.login == login
+                && (permission::is_admin(user)
+                    || namespace
+                        .modifiable_by
+                        .iter()
+                        .any(|rule| matches_attribute_principal(user, rule))
+                    || old.is_some_and(|def| {
+                        def.namespace == namespace.name
+                            && def
+                                .modifiable_by
+                                .iter()
+                                .any(|rule| matches_attribute_principal(user, rule))
+                    }))
+        })
+    }
+
     /// Requires an active administrator.
     ///
     /// # Errors
@@ -374,4 +535,12 @@ fn any_role(
         || groups
             .iter()
             .any(|group| grants(group.role) && user.groups.contains(&group.title))
+}
+
+fn matches_attribute_principal(user: &SubjectFacts, rule: &Rule) -> bool {
+    rule.user.as_ref() == Some(&user.login)
+        || rule
+            .group
+            .as_ref()
+            .is_some_and(|group| user.groups.contains(group))
 }
