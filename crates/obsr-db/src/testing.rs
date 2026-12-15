@@ -4,12 +4,14 @@
 use std::env;
 use std::fmt;
 use std::path::Path;
+use std::pin::Pin;
 use std::time::Duration;
 
 use sqlx::Postgres;
 use sqlx::migrate::MigrateDatabase;
 use testcontainers_modules::postgres::Postgres as PostgresImage;
 use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
+use tokio::io::AsyncBufRead;
 use url::Url;
 
 use crate::migrate;
@@ -149,6 +151,16 @@ impl TestDb {
     /// Borrows the database handle.
     pub fn db(&self) -> &Db {
         &self.db
+    }
+
+    /// Follows PostgreSQL stderr from startup for the standard Docker fixture.
+    ///
+    /// Returns `None` for an external server or TLS fixture.
+    pub fn follow_docker_stderr(&self) -> Option<Pin<Box<dyn AsyncBufRead + Send>>> {
+        match &self.resource {
+            Resource::Container(container) => Some(container.stderr(true)),
+            Resource::Tls(_) | Resource::External(_) => None,
+        }
     }
 
     /// Returns the test URL for opening additional sessions or running a CLI.

@@ -1,5 +1,7 @@
 //! Database reads for target discovery, scheduling, and dispatch scoring.
 
+use std::collections::BTreeMap;
+
 use obsr_model::types::{
     Arch, BlockMode, BuildOutcome, JobId, LinkedBuildMode, MultibuildName, PackageName,
     ProjectKind, ProjectName, Prp, RebuildMode, RepoName, Rev, SrcMd5, VRev,
@@ -324,6 +326,52 @@ pub async fn load_project_build_inputs(
         flags,
         packages,
     }))
+}
+
+/// Reads explicit package-level `Publish` and `SourceAccess` rules in stored position order.
+///
+/// Returns `None` for a missing or deleted project. Packages without matching rules
+/// are omitted, so a live project can return an empty map. The read uses one
+/// statement on the supplied connection and sees its uncommitted changes.
+///
+/// # Errors
+///
+/// Returns an error if the query fails or a stored package name or rule is invalid.
+pub async fn load_package_publication_flags(
+    conn: &mut PgConnection,
+    project_id: i64,
+) -> Result<Option<BTreeMap<PackageName, Vec<FlagSpec>>>, BuildError> {
+    let rows = sqlx::query!(
+        r#"SELECT rules.name AS "package?", rules.kind AS "kind?",
+                  rules.state AS "state?", rules.repository, rules.arch
+           FROM projects project
+           LEFT JOIN (
+               SELECT package.project_id, package.name, flag.kind, flag.state,
+                      flag.repository, flag.arch, flag.position
+               FROM packages package
+               JOIN flags flag ON flag.project_id = package.project_id AND flag.package_id = package.id
+               WHERE package.deleted_at IS NULL AND flag.kind IN ('publish', 'sourceaccess')
+           ) rules ON rules.project_id = project.id
+           WHERE project.id = $1 AND project.deleted_at IS NULL
+           ORDER BY rules.name, rules.position"#,
+        project_id,
+    )
+    .fetch_all(conn)
+    .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+
+    let mut packages = BTreeMap::<_, Vec<_>>::new();
+    for row in rows {
+        // Only the unmatched row of a live project lacks these three fields.
+        if let (Some(package), Some(kind), Some(state)) = (row.package, row.kind, row.state) {
+            packages.entry(package.try_into()?).or_default().push(
+                meta::decode_flag(kind, state, row.repository, row.arch).map_err(meta_error)?,
+            );
+        }
+    }
+    Ok(Some(packages))
 }
 
 async fn load_project_links(
