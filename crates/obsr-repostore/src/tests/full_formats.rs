@@ -4,6 +4,7 @@ use obsr_db::source::packages::PackageMetaSpec;
 use obsr_model::types::{FlagKind, FlagState, Producer};
 use obsr_solv::expander::{ExpandRequest, Expander};
 use obsr_solv::{BinaryInfo, DistType, RepoOrder};
+use obsr_storage_client::sign::testing::TestSigner;
 
 use super::*;
 
@@ -86,6 +87,7 @@ async fn deb_import_preserves_the_header_source_and_multiarch_for_expansion() ->
 async fn arch_split_owners_and_winner_changes_survive_incremental_and_cold_solv()
 -> anyhow::Result<()> {
     let mut fixture = Fixture::start().await?;
+    let signer = TestSigner::new().await?;
     let response = send(
         &fixture.app,
         Method::PUT,
@@ -101,17 +103,17 @@ async fn arch_split_owners_and_winner_changes_survive_incremental_and_cold_solv(
     // This producer would sort before the flavored build and the upload.
     fixture.package = "a-disabled".parse()?;
     disable_current_package(&fixture).await?;
-    import(&fixture, &[("disabled.pkg.tar.xz", ARCH_XZ)]).await?;
+    import_arch(&fixture, &signer, &[("disabled.pkg.tar.xz", ARCH_XZ)]).await?;
     assert_eq!(catalog(&fixture).await?[0].binary.id, volatile_id);
 
     fixture.package = "pkg:feature".parse()?;
-    let lease = import(
+    let lease = import_arch(
         &fixture,
+        &signer,
         &[
             ("older.pkg.tar.gz", ARCH_GZ),
             ("winner.pkg.tar.xz", ARCH_XZ),
             ("split.pkg.tar.zst", ARCH_ZST),
-            ("split.pkg.tar.zst.sig", b"detached signature"),
         ],
     )
     .await?;
@@ -187,7 +189,7 @@ async fn arch_split_owners_and_winner_changes_survive_incremental_and_cold_solv(
         assert_eq!(result.packages, ["obsr-fixture-arch", "obsr-fixture-split"]);
     }
 
-    import(&fixture, &[("older.pkg.tar.gz", ARCH_GZ)]).await?;
+    import_arch(&fixture, &signer, &[("older.pkg.tar.gz", ARCH_GZ)]).await?;
     let records = arch_packages(&solv_bytes(&fixture).await)?;
     let [(binary, owner)] = records.as_slice() else {
         panic!("superseded winner and removed split must not stay in solv: {records:?}");
@@ -229,6 +231,32 @@ async fn arch_split_owners_and_winner_changes_survive_incremental_and_cold_solv(
     assert_eq!(records[0].1, None);
     fixture.close().await;
     Ok(())
+}
+
+async fn import_arch(
+    fixture: &Fixture,
+    signer: &TestSigner,
+    binaries: &[(&str, &'static [u8])],
+) -> anyhow::Result<JobLease> {
+    let (lease, _) = signing::import::signed(fixture, signer, binaries).await?;
+    assert!(importer::import_one(&fixture.store.state).await?);
+    assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
+    let mut conn = fixture.db().pool().acquire().await?;
+    let results = PgBinaries
+        .list_package(&mut conn, &fixture.target, &fixture.package.clone().into())
+        .await?;
+    for (name, _) in binaries {
+        let signature = format!("{name}.sig");
+        assert!(
+            results.iter().any(|row| {
+                row.file.filename.as_str() == signature
+                    && row.file.kind == BinaryKind::Other
+                    && row.file.origin.job_id() == Some(lease.job.id)
+            }),
+            "missing winning sidecar {signature}"
+        );
+    }
+    Ok(lease)
 }
 
 async fn import(fixture: &Fixture, binaries: &[(&str, &'static [u8])]) -> anyhow::Result<JobLease> {
