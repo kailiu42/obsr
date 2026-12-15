@@ -308,6 +308,33 @@ async fn oversized_body_and_failed_auth_quota_preserve_obs_error_wire_format() {
     let client = "192.0.2.10:1000"
         .parse::<SocketAddr>()
         .expect("socket address");
+    // Webhook POSTs bypass Bearer, but not the streaming limit or client IP quota.
+    let webhook = |body| {
+        Request::post("/trigger/webhook")
+            .extension(ConnectInfo(
+                "192.0.2.12:1000".parse::<SocketAddr>().expect("socket"),
+            ))
+            .body(body)
+            .expect("webhook request")
+    };
+    let oversized = router
+        .clone()
+        .oneshot(webhook(Body::from("123456789")))
+        .await
+        .expect("webhook");
+    let limited = router
+        .clone()
+        .oneshot(webhook(Body::empty()))
+        .await
+        .expect("webhook");
+    assert_status(
+        oversized,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "request_too_large",
+    )
+    .await;
+    assert_status(limited, StatusCode::TOO_MANY_REQUESTS, "too_many_requests").await;
+
     let make_request = |peer| {
         Request::get("/person/alice")
             .extension(ConnectInfo(peer))

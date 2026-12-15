@@ -11,7 +11,10 @@ use axum::{
 use ipnet::IpNet;
 use obsr_backend::source::SourceService;
 use obsr_config::components::ApiConfig;
-use obsr_db::redis::Redis;
+use obsr_db::{
+    auth::trigger_tokens::{PgTriggerTokens, TriggerTokenRepository},
+    redis::Redis,
+};
 use obsr_telemetry::{Health, MetricsHandle};
 use sqlx::{Connection, PgPool, postgres::PgPoolOptions};
 use tokio::sync::Semaphore;
@@ -35,6 +38,7 @@ use crate::{
     error::ApiError,
     middleware as api_middleware, routes,
     signing::ProjectKeys,
+    trigger::Keys,
     ui,
     ui::sse::{Sse, SseOptions, hub::ResultsHub},
 };
@@ -83,6 +87,7 @@ pub(crate) struct StateInner {
     pub(crate) sources: Arc<dyn SourceService>,
     pub(crate) meta_locks: PgPool,
     pub(crate) bearer: Bearer,
+    pub(crate) trigger_keys: Option<Keys>,
     pub(crate) authz: Authz,
     pub(crate) ui: Option<ui::Bff>,
     pub(crate) resource: Url,
@@ -154,6 +159,7 @@ impl Api {
                 sources,
                 meta_locks,
                 bearer,
+                trigger_keys: config.trigger_tokens.as_ref().map(Keys::new).transpose()?,
                 authz,
                 ui,
                 resource,
@@ -164,6 +170,25 @@ impl Api {
                 max_body_size: config.api.max_body_size.get(),
             }),
         }))
+    }
+
+    /// Check the operation key ring before accepting traffic, including disabled tokens.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if storage is unavailable or a referenced key was removed.
+    pub async fn check_trigger_keys(&self) -> anyhow::Result<()> {
+        let mut conn = self.0.pool.acquire().await?;
+        let referenced = PgTriggerTokens.key_ids(&mut conn).await?;
+        anyhow::ensure!(
+            referenced.iter().all(|id| self
+                .0
+                .trigger_keys
+                .as_ref()
+                .is_some_and(|keys| keys.contains(id))),
+            "missing operation token key still referenced by stored tokens"
+        );
+        Ok(())
     }
 
     /// Configures public key lookup and optional signer-backed administration.
@@ -258,6 +283,7 @@ impl Api {
             .fallback(|| async { ApiError::missing() })
             .method_not_allowed_fallback(routes::method_not_allowed)
             .layer(access)
+            .merge(routes::trigger::router(state))
             .merge(ui::router(state))
             .layer(DefaultBodyLimit::disable())
             // Rebox the limited body at the router boundary so the auth middleware
@@ -271,6 +297,10 @@ impl Api {
                     .layer(SetSensitiveRequestHeadersLayer::new([
                         header::AUTHORIZATION,
                         header::COOKIE,
+                        HeaderName::from_static("x-gitlab-token"),
+                        HeaderName::from_static("x-obs-signature"),
+                        HeaderName::from_static("x-hub-signature-256"),
+                        HeaderName::from_static("x-pagure-signature-256"),
                     ]))
                     .layer(SetSensitiveResponseHeadersLayer::new([
                         header::SET_COOKIE,

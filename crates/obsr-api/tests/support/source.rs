@@ -1,10 +1,11 @@
-use std::{fs, num::NonZeroUsize, sync::Arc};
+use std::{fmt::Write as _, fs, num::NonZeroUsize, os::unix::fs::PermissionsExt as _, sync::Arc};
 
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use obsr_api::Api;
 use obsr_backend::{source::BackendSourceService, testing::TestSourceStore};
 use obsr_config::{EnvSource, FileSource, LoadOptions, components::ApiConfig};
@@ -29,6 +30,11 @@ pub const ALICE: &str = "source-alice";
 pub const BOB: &str = "source-bob";
 pub const ADMIN: &str = "source-admin";
 pub const XML_BODY_LIMIT: usize = 4096;
+
+pub struct TriggerRing<'a> {
+    pub active: &'a str,
+    pub keys: &'a [(&'a str, [u8; 32])],
+}
 
 const API_XML: &str = "application/xml; charset=utf-8";
 // See crates/obsr-compat-qa/recordings/upstream/p1/{build-results,buildinfo}/manifest.json.
@@ -75,12 +81,8 @@ impl SourceApi {
             tx.commit().await.expect("commit shard setup");
         }
         let store = TestSourceStore::start(db.db()).await;
-        let sources = BackendSourceService::connect(db.db().clone(), store.token_path())
-            .expect("connect to the real source store");
         let (idp, config) = Self::identity().await;
-        let api = Api::new(&config, db.db().pool().clone(), None, Arc::new(sources))
-            .expect("assemble source API with test services");
-        let router = configure(api, db.db()).router();
+        let router = configure(source_replica(&config, db.db(), &store), db.db()).router();
         Self {
             router,
             idp,
@@ -90,6 +92,18 @@ impl SourceApi {
     }
 
     pub async fn identity() -> (MockServer, ApiConfig) {
+        Self::identity_config(None).await
+    }
+
+    pub async fn identity_with_keys(ring: TriggerRing<'_>) -> (MockServer, ApiConfig) {
+        Self::identity_config(Some(ring)).await
+    }
+
+    pub fn trigger_config(&self, ring: Option<TriggerRing<'_>>) -> ApiConfig {
+        config(&format!("{}/realm/", self.idp.uri()), ring)
+    }
+
+    async fn identity_config(ring: Option<TriggerRing<'_>>) -> (MockServer, ApiConfig) {
         let idp = MockServer::start().await;
         let issuer = format!("{}/realm/", idp.uri());
         Mock::given(method("GET"))
@@ -119,11 +133,15 @@ impl SourceApi {
                 .await;
         }
 
-        (idp, config(&issuer))
+        (idp, config(&issuer, ring))
     }
 
     pub fn db(&self) -> &Db {
         self.db.db()
+    }
+
+    pub fn replica(&self, config: &ApiConfig) -> Api {
+        source_replica(config, self.db(), &self.store)
     }
 
     /// Resolve the same account through the XML API before opening a browser session.
@@ -144,25 +162,34 @@ impl SourceApi {
         token: Option<&str>,
         body: impl Into<Body>,
     ) -> TestResponse {
+        Self::call_on(&self.router, method, uri, token, body).await
+    }
+
+    pub async fn call_on(
+        router: &Router,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        body: impl Into<Body>,
+    ) -> TestResponse {
         let mut request = Request::builder().method(method).uri(uri);
         if let Some(token) = token {
             request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
         }
-        self.send(request.body(body.into()).expect("HTTP request"))
-            .await
+        Self::send_to(router, request.body(body.into()).expect("HTTP request")).await
     }
 
     pub async fn send_raw(&self, request: Request<Body>) -> axum::response::Response {
-        self.router
-            .clone()
-            .oneshot(request)
-            .await
-            .expect("infallible API router")
+        raw_response(&self.router, request).await
     }
 
     pub async fn send(&self, request: Request<Body>) -> TestResponse {
+        Self::send_to(&self.router, request).await
+    }
+
+    pub async fn send_to(router: &Router, request: Request<Body>) -> TestResponse {
         let context = format!("{} {}", request.method(), request.uri());
-        let (parts, body) = self.send_raw(request).await.into_parts();
+        let (parts, body) = raw_response(router, request).await.into_parts();
         let body = to_bytes(body, 1 << 20)
             .await
             .expect("read API response body");
@@ -186,6 +213,21 @@ impl SourceApi {
     }
 }
 
+fn source_replica(config: &ApiConfig, db: &Db, store: &TestSourceStore) -> Api {
+    let sources = BackendSourceService::connect(db.clone(), store.token_path())
+        .expect("connect to the real source store");
+    Api::new(config, db.pool().clone(), None, Arc::new(sources))
+        .expect("assemble source API with test services")
+}
+
+async fn raw_response(router: &Router, request: Request<Body>) -> axum::response::Response {
+    router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("infallible API router")
+}
+
 pub struct TestResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -196,6 +238,43 @@ pub struct TestResponse {
 impl TestResponse {
     pub fn text(&self) -> &str {
         std::str::from_utf8(&self.body).expect("UTF-8 API response")
+    }
+
+    /// Parse a create receipt without dumping the credential on failure.
+    pub fn issued_trigger_token(&self) -> (i64, String) {
+        assert_eq!(self.status, StatusCode::OK, "{}", self.context);
+        assert!(self.headers[header::CONTENT_TYPE] == API_XML);
+        assert!(self.headers[header::CACHE_CONTROL] == "no-store");
+        let receipt: ApiStatus = model_xml::from_str_strict(self.text())
+            .unwrap_or_else(|_| panic!("{}: invalid token create receipt", self.context));
+        assert_eq!(receipt.code, "ok");
+        let mut id = None;
+        let mut token = None;
+        for item in receipt.items {
+            if let StatusItem::Data(data) = item {
+                match data.name.as_str() {
+                    "id" => {
+                        let parsed = data
+                            .value
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|&id| id > 0)
+                            .expect("positive token ID");
+                        assert!(id.replace(parsed).is_none(), "duplicate token ID");
+                    }
+                    "token" => {
+                        assert!(token.replace(data.value).is_none(), "duplicate token value")
+                    }
+                    _ => panic!("unexpected data in token create receipt"),
+                }
+            }
+        }
+        (
+            id.expect("token ID"),
+            token
+                .filter(|token| !token.is_empty())
+                .expect("issued token"),
+        )
     }
 
     pub fn assert_status(&self, expected: StatusCode) {
@@ -339,13 +418,33 @@ impl TestResponse {
     }
 }
 
-fn config(issuer: &str) -> ApiConfig {
+fn config(issuer: &str, ring: Option<TriggerRing<'_>>) -> ApiConfig {
     let dir = tempfile::tempdir().expect("isolated API config directory");
     let secret = dir.path().join("introspection-secret");
     fs::write(&secret, "local-test-credential").expect("write fixture introspection secret");
     let keys = dir.path().join("session-keys");
     fs::write(&keys, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
         .expect("write fixture session key ring");
+    let mut trigger_config = String::new();
+    if let Some(TriggerRing { active, keys }) = ring {
+        writeln!(
+            trigger_config,
+            "trigger_tokens:\n  active_kid: '{active}'\n  keys:"
+        )
+        .expect("write trigger key ring settings");
+        for (kid, material) in keys {
+            let path = dir.path().join(format!("trigger-{kid}"));
+            fs::write(&path, STANDARD.encode(material)).expect("write fixture trigger key");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .expect("set fixture trigger key permissions");
+            writeln!(
+                trigger_config,
+                "    - kid: '{kid}'\n      key_file: '{}'",
+                path.display()
+            )
+            .expect("write trigger key entry");
+        }
+    }
     let config_file = dir.path().join("api.yaml");
     fs::write(
         &config_file,
@@ -375,7 +474,7 @@ oidc:
     client_secret_file: '{}'
     scopes: [openid]
     session_keys_file: '{}'
-",
+{trigger_config}",
             secret.display(),
             secret.display(),
             keys.display()

@@ -45,7 +45,7 @@ use obsr_model::{
 };
 use real_builds::Build;
 use sha2::{Digest, Sha256};
-use support::{ADMIN, BOB, SourceApi, TestResponse};
+use support::{ADMIN, BOB, SourceApi, TestResponse, TriggerRing};
 use tempfile::NamedTempFile;
 use time::OffsetDateTime;
 use tokio::{sync::Notify, time::timeout};
@@ -901,29 +901,108 @@ async fn commands_append_scoped_scheduler_events() -> Result<()> {
         let url = format!("/build/Factory?cmd={cmd}&package=hello");
         let response = request(&router, Request::post(url), StatusCode::OK).await?;
         support::xml::validate(&response, "status.rng");
-        // Concurrent test transactions can hold back the outbox snapshot xmin.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let batch = consumer.begin(NonZeroU32::MIN).await?;
-                if let Some(event) = batch.events().first() {
-                    assert_eq!(event.kind, kind, "{cmd}");
-                    assert_eq!(u16::try_from(event.version), Ok(version), "{cmd}");
-                    assert_eq!(event.payload["project"], "Factory");
-                    assert_eq!(event.payload["package"], "hello");
-                    assert_eq!(event.payload["repository"], "standard");
-                    assert_eq!(event.payload["arch"], "x86_64");
-                    if let Some(mode) = mode {
-                        assert_eq!(event.payload["mode"], mode, "{cmd}");
-                    }
-                    return batch.commit().await;
-                }
-                batch.commit().await?;
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .with_context(|| format!("{cmd} did not emit a {kind} scheduler event"))??;
+        let event = scheduler_event(&consumer, kind, version)
+            .await
+            .with_context(|| format!("{cmd} did not emit a {kind} scheduler event"))?;
+        assert_eq!(event["project"], "Factory");
+        assert_eq!(event["package"], "hello");
+        assert_eq!(event["repository"], "standard");
+        assert_eq!(event["arch"], "x86_64");
+        if let Some(mode) = mode {
+            assert_eq!(event["mode"], mode, "{cmd}");
+        }
     }
     build.close().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn operation_token_appends_the_scoped_scheduler_rebuild_event() -> Result<()> {
+    let build = Build::start().await?;
+    let (_idp, config) = SourceApi::identity_with_keys(TriggerRing {
+        active: "current",
+        keys: &[("current", [0x42; 32])],
+    })
+    .await;
+    let router = build.replica(&config, None)?;
+    let (_, token) = SourceApi::call_on(
+        &router,
+        Method::POST,
+        "/person/admin/token?operation=rebuild",
+        Some(ADMIN),
+        Body::empty(),
+    )
+    .await
+    .issued_trigger_token();
+    let kind = RepoRebuildV1::TYPE;
+    let consumer =
+        EventConsumer::register(build.db.db().pool(), kind, Some(&[kind.to_owned()])).await?;
+    let rejected = SourceApi::send_to(
+        &router,
+        Request::post("/trigger/rebuild?project=Factory&package=hello:debug&repository=missing")
+            .header(header::AUTHORIZATION, format!("Token {token}"))
+            .body(Body::empty())?,
+    )
+    .await;
+    assert!(
+        !rejected.text().contains(&token),
+        "rejected rebuild echoed the credential"
+    );
+    rejected.assert_error(StatusCode::NOT_FOUND, "unknown_repository");
+    let response = SourceApi::send_to(
+        &router,
+        Request::post(
+            "/trigger/rebuild?project=Factory&package=hello:debug\
+             &filter_source_repository=standard&architecture=x86_64",
+        )
+        .header(header::AUTHORIZATION, format!("Token {token}"))
+        .body(Body::empty())?,
+    )
+    .await;
+    assert!(
+        !response.text().contains(&token),
+        "rebuild echoed the credential"
+    );
+    response.assert_ok();
+
+    let event = scheduler_event(&consumer, kind, RepoRebuildV1::VERSION).await?;
+    assert!(
+        !event.to_string().contains(&token),
+        "scheduler event contains the credential"
+    );
+    assert_eq!(event["project"], "Factory");
+    assert_eq!(event["repository"], "standard");
+    assert_eq!(event["arch"], "x86_64");
+    assert_eq!(event["package"], "hello:debug");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE kind = $1")
+        .bind(kind)
+        .fetch_one(build.db.db().pool())
+        .await?;
+    assert_eq!(count, 1, "rejected selection must not emit a rebuild");
+    build.close().await;
+    Ok(())
+}
+
+async fn scheduler_event(
+    consumer: &EventConsumer,
+    kind: &str,
+    version: u16,
+) -> Result<serde_json::Value> {
+    // Concurrent test transactions can hold back the outbox snapshot xmin.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let batch = consumer.begin(NonZeroU32::MIN).await?;
+            if let Some(event) = batch.events().first() {
+                assert_eq!(event.kind, kind);
+                assert_eq!(u16::try_from(event.version), Ok(version), "{kind}");
+                let payload = event.payload.clone();
+                batch.commit().await?;
+                return Ok(payload);
+            }
+            batch.commit().await?;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("no {kind} scheduler event"))?
 }

@@ -26,7 +26,7 @@ pub(super) async fn find_user(conn: &mut PgConnection, login: &Login) -> Result<
         .ok_or_else(ApiError::missing)
 }
 
-fn can_edit(actor: &Subject, user: &User) -> bool {
+pub(super) fn can_edit(actor: &Subject, user: &User) -> bool {
     actor.user_id() == Some(user.id) || actor.is_admin()
 }
 

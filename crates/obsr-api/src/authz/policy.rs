@@ -188,10 +188,11 @@ impl<'subject> PackageScope<'subject> {
         chain: Vec<ProjectFacts>,
         package: PackageFacts,
     ) -> Self {
-        Self {
-            project: ProjectScope::new(subject, chain),
-            package,
-        }
+        Self::from_project(ProjectScope::new(subject, chain), package)
+    }
+
+    pub(super) fn from_project(project: ProjectScope<'subject>, package: PackageFacts) -> Self {
+        Self { project, package }
     }
 
     /// Reuse the owning project's policy facts for project-only checks.
