@@ -1,0 +1,107 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.id AS project_id, p.name AS project, k.name AS package, p.src_shard_id,\n                      head.id AS \"revision_id?\", head.rev AS \"rev?\", head.srcmd5 AS \"srcmd5?\",\n                      (b.revision_id IS NOT NULL) AS \"complete!\"\n               FROM packages k JOIN projects p ON p.id = k.project_id\n               LEFT JOIN LATERAL (\n                   SELECT id, rev, srcmd5 FROM source_revisions\n                   WHERE package_id = k.id ORDER BY rev DESC LIMIT 1\n               ) head ON true\n               LEFT JOIN source_search_batches b ON b.package_id = k.id AND b.revision_id = head.id\n               WHERE k.id = $1 AND k.deleted_at IS NULL AND p.deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "project_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "project",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "package",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "src_shard_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "src_shard_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "revision_id?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "rev?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "rev"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "srcmd5?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "srcmd5"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "complete!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "f0d1477e2c32b8da129ffd7e3a1e249511c3b19c186f081cc15d5ad0735de2fd"
+}
