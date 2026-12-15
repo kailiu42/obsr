@@ -416,9 +416,18 @@ fn buildinfo(body: &[u8], headers: &BTreeMap<&str, String>, stored_recipe: bool)
     }
     let mut dependencies = HashSet::new();
     let mut replacements = Vec::new();
+    let mut preinstalled_curl = false;
+    let mut preinstalled_ca_certificates = false;
     for dep in root.children().filter(|node| node.has_tag_name("bdep")) {
         let name = dep.attribute("name").context("unnamed build dependency")?;
         dependencies.insert(name);
+        if dep.attribute("preinstall") == Some("1") {
+            match name {
+                "curl" => preinstalled_curl = true,
+                "ca-certificates" => preinstalled_ca_certificates = true,
+                _ => {}
+            }
+        }
         if let Some(expected) = headers.get(name) {
             let checksum = dep
                 .attribute_node("hdrmd5")
@@ -435,6 +444,11 @@ fn buildinfo(body: &[u8], headers: &BTreeMap<&str, String>, stored_recipe: bool)
             && dependencies.contains("obsr-data")
             && !dependencies.contains("obsr-wrong-arch"),
         "buildinfo did not select the x86_64 dependencies"
+    );
+    ensure!(preinstalled_curl, "buildinfo did not preinstall curl");
+    ensure!(
+        preinstalled_ca_certificates,
+        "buildinfo did not preinstall ca-certificates"
     );
     // Only the two independently built inputs have volatile .PKGINFO
     // contents. Verify their references first; leave locked-base hashes and
@@ -864,6 +878,8 @@ mod tests {
             <bdep name="obsr-lib" hdrmd5="first" preinstall="1"/>
             <bdep name="obsr-data" hdrmd5="shared"/>
             <bdep name="filesystem" hdrmd5="shared"/>
+            <bdep name="curl" preinstall="1"/>
+            <bdep name="ca-certificates" preinstall="1"/>
         </buildinfo>"#;
         let upstream =
             BTreeMap::from([("obsr-lib", "first".into()), ("obsr-data", "shared".into())]);
@@ -888,11 +904,49 @@ mod tests {
             normalized
         );
 
-        let different = different.replace("preinstall", "vminstall");
+        let different = different.replace(
+            "hdrmd5=\"second\" preinstall",
+            "hdrmd5=\"second\" vminstall",
+        );
         assert_ne!(
             buildinfo(different.as_bytes(), &candidate, true)?,
             normalized
         );
+        Ok(())
+    }
+
+    #[test]
+    fn buildinfo_requires_preinstalled_curl_and_ca_certificates() -> anyhow::Result<()> {
+        let curl = r#"<bdep name="curl" preinstall="1"/>"#;
+        let certificates = r#"<bdep name="ca-certificates" preinstall="1"/>"#;
+        let response = |curl, certificates| {
+            format!(
+                r#"<buildinfo>
+                    <bdep name="obsr-lib"/>
+                    <bdep name="obsr-data"/>
+                    <bdep name="ca-certificates-utils" preinstall="1"/>
+                    {curl}
+                    {certificates}
+                </buildinfo>"#
+            )
+        };
+        let headers = BTreeMap::new();
+        buildinfo(response(curl, certificates).as_bytes(), &headers, false)?;
+
+        for (curl, certificates, missing) in [
+            (curl, "", "ca-certificates"),
+            (curl, r#"<bdep name="ca-certificates"/>"#, "ca-certificates"),
+            ("", certificates, "curl"),
+            (r#"<bdep name="curl"/>"#, certificates, "curl"),
+        ] {
+            let body = response(curl, certificates);
+            let error = buildinfo(body.as_bytes(), &headers, false)
+                .expect_err("buildinfo must reject an incomplete preinstall closure");
+            assert_eq!(
+                error.to_string(),
+                format!("buildinfo did not preinstall {missing}")
+            );
+        }
         Ok(())
     }
 }
