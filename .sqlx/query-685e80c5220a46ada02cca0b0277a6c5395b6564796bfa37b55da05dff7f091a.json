@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO artifact_transfers\n                 (operation_key, kind, source_package_id, source_revision_id, plan)\n             VALUES (sha256($1), $2, $3, $4, $5)\n             ON CONFLICT (operation_key) WHERE state <> 'aborted' DO NOTHING RETURNING id",
+  "query": "INSERT INTO artifact_transfers\n                 (operation_key, kind, source_package_id, source_revision_id, plan, frozen_conditions)\n             VALUES (sha256($1), $2, $3, $4, $5, $6)\n             ON CONFLICT (operation_key) WHERE state <> 'aborted' DO NOTHING RETURNING id",
   "describe": {
     "columns": [
       {
@@ -21,6 +21,7 @@
         "Text",
         "Int8",
         "Int8",
+        "Jsonb",
         "Jsonb"
       ]
     },
@@ -28,5 +29,5 @@
       false
     ]
   },
-  "hash": "3432bbbe1b54bf154950c60796a0524d47a0f5b6fe9c7aa83eccc0415d967e49"
+  "hash": "685e80c5220a46ada02cca0b0277a6c5395b6564796bfa37b55da05dff7f091a"
 }

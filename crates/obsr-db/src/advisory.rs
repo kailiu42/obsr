@@ -41,6 +41,25 @@ pub async fn xact_lock(
     Ok(())
 }
 
+/// Attempts an exclusive transaction lock without waiting on a competing writer.
+///
+/// # Errors
+///
+/// Returns the database error if PostgreSQL cannot check the lock.
+pub(crate) async fn try_xact_lock(
+    tx: &mut PgTransaction<'_>,
+    namespace: &str,
+    name: &str,
+) -> Result<bool, sqlx::Error> {
+    let key = lock_key(namespace, name);
+    sqlx::query_scalar!(
+        r#"SELECT pg_try_advisory_xact_lock($1) AS "acquired!""#,
+        key
+    )
+    .fetch_one(&mut **tx)
+    .await
+}
+
 /// Waits for an exclusive advisory lock on a dedicated PostgreSQL session.
 ///
 /// # Errors

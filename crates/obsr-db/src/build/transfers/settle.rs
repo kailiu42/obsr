@@ -1,9 +1,9 @@
 //! The short, database-only part of the transfer protocol.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use super::{
-    Conflict, Fenced, InputFile, InvalidInput, Receipt, Selection, Transfer, TransferError,
-    TransferPlan, TransferTarget, arch, inputs, sources,
+    Conflict, Fenced, InputFile, InvalidInput, PreparedTree, Receipt, Selection, Transfer,
+    TransferError, TransferPlan, TransferTarget, arch, evidence, inputs, prepared, sources,
 };
 use crate::{
     advisory,
@@ -109,112 +109,6 @@ pub(super) fn validate(
     Ok(())
 }
 
-async fn lock_inputs(tx: &mut PgTransaction<'_>, plan: &TransferPlan) -> Result<(), TransferError> {
-    let mut generations = BTreeMap::new();
-    for (repo, arch, generation) in plan
-        .inputs
-        .iter()
-        .map(|i| (i.repository_id, &i.arch, i.generation))
-        .chain(
-            plan.targets
-                .iter()
-                .map(|t| (t.repository_id, &t.arch, t.generation)),
-        )
-    {
-        if generations
-            .insert((repo, arch.as_str()), generation)
-            .is_some_and(|old| old != generation)
-        {
-            return Err(Conflict);
-        }
-    }
-    let repos: Vec<_> = generations.keys().map(|k| k.0).collect();
-    let packages: Vec<_> = plan
-        .inputs
-        .iter()
-        .map(|i| i.package_id)
-        .chain(plan.targets.iter().filter_map(|t| t.package_id))
-        .chain([plan.source_package_id])
-        .collect();
-    sqlx::query!(
-        "SELECT id FROM projects WHERE deleted_at IS NULL
-         AND (id IN (SELECT project_id FROM repositories WHERE id=ANY($1))
-              OR id IN (SELECT project_id FROM packages WHERE id=ANY($2)))
-         ORDER BY id FOR UPDATE",
-        &repos,
-        &packages,
-    )
-    .fetch_all(&mut **tx)
-    .await?;
-    sqlx::query!(
-        "SELECT id FROM packages WHERE id=ANY($1) ORDER BY id FOR UPDATE",
-        &packages
-    )
-    .fetch_all(&mut **tx)
-    .await?;
-    for ((repo, arch), generation) in generations {
-        sqlx::query!(
-            "SELECT r.id FROM repositories r JOIN repository_architectures a ON a.repository_id=r.id
-             JOIN projects p ON p.id=r.project_id WHERE r.id=$1 AND a.arch=$2
-             AND p.deleted_at IS NULL FOR KEY SHARE OF r,a", repo, arch,
-        )
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(Conflict)?;
-        // Absent rows are fenced by the zero-generation CAS on replacement.
-        let actual = sqlx::query_scalar!(
-            "SELECT generation FROM prpa_full_state WHERE repository_id=$1 AND arch=$2 FOR UPDATE",
-            repo,
-            arch
-        )
-        .fetch_optional(&mut **tx)
-        .await?
-        .unwrap_or(0);
-        if actual != generation {
-            return Err(Conflict);
-        }
-    }
-    for t in &plan.targets {
-        for &n in &t.inputs {
-            let i = &plan.inputs[n];
-            match plan.kind {
-                TransferKind::Release => {
-                    if t.arch != i.arch {
-                        return Err(Conflict);
-                    }
-                    sqlx::query!(
-                        "SELECT position FROM repository_release_targets
-                         WHERE repository_id=$1 AND target_repository_id=$2 FOR SHARE",
-                        i.repository_id,
-                        t.repository_id,
-                    )
-                    .fetch_optional(&mut **tx)
-                    .await?
-                    .ok_or(Conflict)?;
-                }
-                TransferKind::Aggregate => {
-                    sqlx::query!(
-                        "SELECT position FROM aggregate_inputs
-                         WHERE revision_id=$1 AND repository_id=$2 AND arch=$3
-                           AND source_repository_id=$4 AND source_arch=$5
-                           AND (source_package IS NULL OR source_package=$6) LIMIT 1 FOR SHARE",
-                        plan.source_revision_id,
-                        t.repository_id,
-                        t.arch.as_str(),
-                        i.repository_id,
-                        i.arch.as_str(),
-                        i.producer.as_str(),
-                    )
-                    .fetch_optional(&mut **tx)
-                    .await?
-                    .ok_or(Conflict)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 async fn append<E: EventPayload>(
     tx: &mut PgTransaction<'_>,
     event: E,
@@ -302,25 +196,77 @@ async fn install(
     Ok((replaced, manifest))
 }
 
-pub(super) async fn apply(
+pub(super) async fn verified(
     tx: &mut PgTransaction<'_>,
     transfer: &Transfer,
-) -> Result<(), TransferError> {
-    let plan = &transfer.plan;
-    let receipts=sqlx::query_scalar!(r#"SELECT receipt AS "receipt!: Json<Receipt>" FROM artifact_transfer_targets WHERE transfer_id=$1 AND receipt IS NOT NULL ORDER BY position"#,transfer.id).fetch_all(&mut **tx).await?;
-    if receipts.len() != plan.targets.len()
-        || receipts.iter().any(|r| r.attempt != transfer.attempt)
+) -> Result<(Vec<Json<Receipt>>, Vec<PreparedTree>), TransferError> {
+    let rows = sqlx::query!(
+        r#"SELECT receipt AS "receipt!: Json<Receipt>",
+                  prepared_tree AS "prepared_tree?: Json<PreparedTree>"
+           FROM artifact_transfer_targets
+           WHERE transfer_id=$1 AND receipt IS NOT NULL ORDER BY position"#,
+        transfer.id,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    if rows.len() != transfer.plan.targets.len()
+        || rows.iter().any(|r| r.receipt.attempt != transfer.attempt)
     {
         return Err(Fenced);
     }
-    lock_inputs(tx, plan).await?;
-    let mut originals = HashMap::new();
-    for input in &plan.inputs {
-        for (identity, file) in input.files.iter().zip(inputs::load(tx, input).await?) {
-            originals.insert(identity.binary_id, file);
+    let mut receipts = Vec::with_capacity(rows.len());
+    let mut trees = Vec::new();
+    for row in rows {
+        receipts.push(row.receipt);
+        if let Some(Json(tree)) = row.prepared_tree {
+            trees.push(tree);
+        } else if transfer.plan.kind == TransferKind::Release {
+            return Err(Conflict);
         }
     }
-    let destinations = sources::register(tx, plan).await?;
+    Ok((receipts, trees))
+}
+
+pub(super) async fn fence_writers(
+    tx: &mut PgTransaction<'_>,
+    plan: &TransferPlan,
+) -> Result<(), TransferError> {
+    // Import locks results before taking this fence, but wipe takes it first.
+    // Never wait for a writer while holding the result locks it might need.
+    for group in plan
+        .targets
+        .chunk_by(|a, b| a.repository_id == b.repository_id && a.arch == b.arch)
+    {
+        let target = &group[0];
+        let name = format!("{}/{}", target.repository_id, target.arch);
+        if !advisory::try_xact_lock(tx, "repository-writer", &name).await? {
+            return Err(TransferError::WriterBusy);
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn apply(
+    tx: &mut PgTransaction<'_>,
+    transfer: &Transfer,
+    receipts: &[Json<Receipt>],
+    trees: &[PreparedTree],
+) -> Result<(), TransferError> {
+    let plan = &transfer.plan;
+    let mut loaded = Vec::with_capacity(plan.inputs.len());
+    for input in &plan.inputs {
+        loaded.push(inputs::load_with_origins(tx, input).await?);
+    }
+    let trees = prepared::validate_set_with_inputs(tx, transfer, trees, &loaded).await?;
+    let mut originals = HashMap::new();
+    let mut input_origins = Vec::with_capacity(plan.inputs.len());
+    for (input, (files, origins)) in plan.inputs.iter().zip(loaded) {
+        for (identity, file) in input.files.iter().zip(files) {
+            originals.insert(identity.binary_id, file);
+        }
+        input_origins.push(origins);
+    }
+    let destinations = sources::register(tx, transfer, &trees).await?;
     let mut last_repository = None;
     let mut start = 0;
     // Canonical order groups producers by target. Resolve all replacements
@@ -347,12 +293,26 @@ pub(super) async fn apply(
         for (offset, files) in manifests.into_iter().enumerate() {
             let pos = start + offset;
             let (package, revision) = destinations[pos];
-            let data = serde_json::to_value(files)?;
+            let data = serde_json::to_value(&files)?;
+            let position = i32::try_from(pos).map_err(|_| InvalidInput)?;
             sqlx::query!(
                 "UPDATE artifact_transfer_targets SET package_id=$3, revision_id=$4, generation=$5, files=$6
                  WHERE transfer_id=$1 AND position=$2 RETURNING position",
-                transfer.id,i32::try_from(pos).map_err(|_|InvalidInput)?,package,revision,next,data,
+                transfer.id,position,package,revision,next,data,
             ).fetch_one(&mut **tx).await?;
+            evidence::write(
+                tx,
+                transfer,
+                position,
+                next,
+                &receipts[pos],
+                &files,
+                evidence::EvidenceInputs {
+                    originals: &originals,
+                    origins: &input_origins,
+                },
+            )
+            .await?;
         }
         start += group.len();
         if last_repository != Some(t.repository_id) {

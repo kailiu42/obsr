@@ -10,8 +10,11 @@ use time::OffsetDateTime;
 use super::Visibility;
 use super::meta::{self, MetaError, ProjectMetaChildren};
 use super::references::{self, DetachedReferrers, ProjectReferrers};
+use crate::advisory;
 use crate::error::{constraint, sqlstate};
 use crate::storage::{ShardError, resolve_project_shards};
+
+pub(crate) const PROJECT_NAME_LOCK: &str = "source-project-name";
 
 /// A project record. IDs distinguish different incarnations of a reused name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -459,6 +462,9 @@ impl ProjectRepository for PgProjects {
         tx: &mut PgTransaction<'_>,
         name: &ProjectName,
     ) -> Result<Project, ProjectError> {
+        // Source readers also lock missing names: a new ancestor can change
+        // inherited signing and authorization without changing a descendant row.
+        advisory::xact_lock(tx, PROJECT_NAME_LOCK, name.as_str()).await?;
         let (src_shard_id, repo_shard_id) = resolve_project_shards(tx, name).await?;
         let id = sqlx::query_scalar!(
             "INSERT INTO projects (name, src_shard_id, repo_shard_id)

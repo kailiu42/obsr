@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, state, plan AS \"plan!: Json<TransferPlan>\", attempt\n               FROM artifact_transfers WHERE operation_key = sha256($1)\n                 AND state <> 'aborted' AND plan = $2",
+  "query": "SELECT id, state, plan AS \"plan!: Json<TransferPlan>\", attempt\n               FROM artifact_transfers WHERE operation_key = sha256($1)\n                 AND state <> 'aborted' AND plan = $2\n                 AND (state = 'committed' OR frozen_conditions = $3)",
   "describe": {
     "columns": [
       {
@@ -51,6 +51,7 @@
     "parameters": {
       "Left": [
         "Bytea",
+        "Jsonb",
         "Jsonb"
       ]
     },
@@ -61,5 +62,5 @@
       false
     ]
   },
-  "hash": "8850e705950cfa75c02d4595841610df8fe30c57f6ba1fb32d55f445934552d2"
+  "hash": "5bae04fa204469b21854a74038e9a5189c90318d192d810993dfc91952e22fa1"
 }

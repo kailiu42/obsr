@@ -79,14 +79,10 @@ async fn release_reselects_a_volatile_fallback_and_deselects_an_unchanged_binary
             }];
         }
     }
-    PgTransfers
-        .verify(pool, &lease, &verified)
+    verify(pool, &lease, &verified)
         .await
         .expect("verify the fallback and removal");
-    PgTransfers
-        .commit(pool, &lease)
-        .await
-        .expect("commit the new release");
+    commit(pool, &lease).await.expect("commit the new release");
 
     let mut conn = pool.acquire().await.expect("inspect the new release");
     let selected = PgBinaries
@@ -137,12 +133,10 @@ async fn existing_full_selection_from_another_target_rolls_back_the_release() {
         name: FULL_NAME.parse().expect("valid app selection name"),
         binary_id: fixture.plan.inputs[0].files[0].binary_id,
     }];
-    PgTransfers
-        .verify(pool, &lease, &verified)
+    verify(pool, &lease, &verified)
         .await
         .expect("verify the receipt before resolving live target IDs");
-    let error = PgTransfers
-        .commit(pool, &lease)
+    let error = commit(pool, &lease)
         .await
         .expect_err("the selected row belongs to the source repository, not the destination");
     assert!(

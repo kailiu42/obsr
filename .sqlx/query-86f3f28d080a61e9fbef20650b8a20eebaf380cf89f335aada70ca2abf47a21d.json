@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT package_id AS \"package_id!\",revision_id AS \"revision_id!\",\n                generation AS \"generation!\",receipt AS \"receipt!: Json<Receipt>\",\n                files AS \"files!: Json<Vec<InputFile>>\"\n            FROM artifact_transfer_targets d JOIN artifact_transfers t ON t.id=d.transfer_id\n            WHERE t.id=$1 AND t.state='committed' ORDER BY d.position",
+  "query": "SELECT package_id AS \"package_id!\",revision_id AS \"revision_id!\",\n            generation AS \"generation!\",receipt AS \"receipt!: Json<Receipt>\",\n            files AS \"files!: Json<Vec<InputFile>>\"\n        FROM artifact_transfer_targets d JOIN artifact_transfers t ON t.id=d.transfer_id\n        WHERE t.id=$1 AND t.state='committed' ORDER BY d.position",
   "describe": {
     "columns": [
       {
@@ -72,5 +72,5 @@
       true
     ]
   },
-  "hash": "2202f8a9195a4edaf38532758ae2d4930f92a1cdc7ddfefb384750a6aca43398"
+  "hash": "86f3f28d080a61e9fbef20650b8a20eebaf380cf89f335aada70ca2abf47a21d"
 }

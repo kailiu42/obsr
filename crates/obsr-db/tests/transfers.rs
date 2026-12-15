@@ -2,11 +2,20 @@
 
 #[path = "transfers/arch.rs"]
 mod arch;
+#[path = "transfers/evidence.rs"]
+mod evidence;
 #[path = "transfers/full.rs"]
 mod full;
+#[path = "transfers/guards.rs"]
+mod guards;
+#[path = "transfers/prepared.rs"]
+mod prepared;
 #[path = "transfers/provenance.rs"]
 mod provenance;
+#[path = "transfers/settlement.rs"]
+mod settlement;
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use obsr_db::build::Target;
@@ -15,14 +24,18 @@ use obsr_db::build::binaries::{
     FullEntry, PgBinaries,
 };
 use obsr_db::build::transfers::{
-    CommittedTarget, InputFile, Lease, OutputFile, PgTransfers, Receipt, Selection, Signature,
-    TransferError, TransferInput, TransferPlan, TransferTarget,
+    CommittedTarget, InputFile, Lease, OutputFile, PgTransfers, PreparedFile, PreparedTree,
+    Receipt, Selection, Signature, TargetSelection, Transfer, TransferError, TransferInput,
+    TransferPlan, TransferTarget,
 };
 use obsr_db::pool::{Db, DbOptions};
 use obsr_db::publish::{PgPublishedRepos, PublishInputs, PublishedRepoRepository};
+use obsr_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedSecret};
 use obsr_db::source::revisions::{NewRevision, PgSources, SourceRepository, TreeEntry};
 use obsr_db::testing::TestDb;
-use obsr_model::types::{Attempt, JobId, Producer, Rev, Sha256, TransferKind, TransferState};
+use obsr_model::types::{
+    Attempt, JobId, Producer, Rev, Sha256, SrcMd5, TransferKind, TransferState,
+};
 use serde_json::{Value, json};
 use sqlx::{PgPool, PgTransaction};
 use time::OffsetDateTime;
@@ -32,6 +45,7 @@ const SRCMD5: &str = "0123456789abcdef0123456789abcdef";
 const MD5: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SHA: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const SELECTION: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+const TARGET_SIGNER: &str = "9C9C9C9C9C9C9C9C9C9C9C9C9C9C9C9C9C9C9C9C";
 const RPM: &str = "app-1-1.noarch.rpm";
 const FULL_NAME: &str = "app.rpm";
 const ATTEMPT: i32 = 1;
@@ -47,6 +61,10 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Self {
+        Self::start_in("Release").await
+    }
+
+    async fn start_in(destination: &str) -> Self {
         let db = TestDb::start().await;
         let mut tx = db.db().pool().begin().await.expect("begin fixture");
         let (package, shard, source_repo, destination_project, standard, updates): (
@@ -65,12 +83,12 @@ impl Fixture {
              ), projects AS (
                  INSERT INTO projects (name, src_shard_id, repo_shard_id)
                  SELECT name, s.id, r.id FROM shards s CROSS JOIN shards r
-                 CROSS JOIN (VALUES ('Build'), ('Release')) names(name)
+                 CROSS JOIN (VALUES ('Build'), ($1::text)) names(name)
                  WHERE s.kind = 'src' AND r.kind = 'repo' RETURNING id, name
              ), repos AS (
                  INSERT INTO repositories (project_id, name)
                  SELECT p.id, r.name FROM projects p JOIN
-                     (VALUES ('Build', 'staging'), ('Release', 'standard'), ('Release', 'updates'))
+                     (VALUES ('Build', 'staging'), ($1, 'standard'), ($1, 'updates'))
                      r(project, name) ON r.project = p.name
                  ORDER BY r.name
                  RETURNING id, name
@@ -87,9 +105,10 @@ impl Fixture {
              )
              SELECT package.id, shards.id, s.id, p.id, a.id, b.id
              FROM package, shards, projects p, repos s, repos a, repos b
-             WHERE shards.kind = 'repo' AND p.name = 'Release' AND s.name = 'staging'
+             WHERE shards.kind = 'repo' AND p.name = $1 AND s.name = 'staging'
                    AND a.name = 'standard' AND b.name = 'updates'",
         )
+        .bind(destination)
         .fetch_one(&mut *tx)
         .await
         .expect("create a source and two manual release destinations");
@@ -316,8 +335,7 @@ fn receipts(plan: &TransferPlan, lease: &Lease) -> Vec<Receipt> {
 }
 
 async fn register_and_claim(pool: &PgPool, plan: &TransferPlan) -> Lease {
-    let transfer = PgTransfers
-        .register(pool, plan.clone())
+    let transfer = register(pool, plan.clone())
         .await
         .expect("register the transfer");
     PgTransfers
@@ -328,11 +346,141 @@ async fn register_and_claim(pool: &PgPool, plan: &TransferPlan) -> Lease {
 
 async fn register_and_verify(pool: &PgPool, plan: &TransferPlan) -> Lease {
     let lease = register_and_claim(pool, plan).await;
-    PgTransfers
-        .verify(pool, &lease, &receipts(plan, &lease))
+    verify(pool, &lease, &receipts(plan, &lease))
         .await
         .expect("verify every target");
     lease
+}
+
+async fn register(pool: &PgPool, plan: TransferPlan) -> Result<Transfer, TransferError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let frozen = PgTransfers
+        .freeze(&mut tx, &plan, TargetSelection::All)
+        .await?;
+    tx.commit().await?;
+    PgTransfers.register(pool, plan, frozen, Value::Null).await
+}
+
+async fn prepared_trees(pool: &PgPool, lease: &Lease) -> Vec<PreparedTree> {
+    let transfer = PgTransfers
+        .get(pool, lease.id)
+        .await
+        .expect("load verified fixture plan");
+    let plan = transfer.plan;
+    if plan.kind == TransferKind::Aggregate {
+        return Vec::new();
+    }
+    let raw_srcmd5: SrcMd5 = SRCMD5.parse().expect("valid source digest");
+    let mut conn = pool.acquire().await.expect("read fixture source");
+    let files: Vec<_> = PgSources
+        .get_tree(&mut conn, plan.source_package_id, &raw_srcmd5)
+        .await
+        .expect("read source tree")
+        .expect("fixture source tree exists")
+        .into_iter()
+        .map(|entry| {
+            let TreeEntry::File {
+                name,
+                md5,
+                sha256,
+                size,
+            } = entry
+            else {
+                panic!("ordinary tree fixture contains a virtual entry");
+            };
+            PreparedFile {
+                name,
+                md5,
+                sha256,
+                size,
+            }
+        })
+        .collect();
+    let target_srcmd5 = PreparedTree::content_digest(&files).expect("hash fixture source tree");
+    let mut seen = BTreeSet::new();
+    let mut trees = Vec::new();
+    for target in plan.targets {
+        let target_project_id: i64 =
+            sqlx::query_scalar("SELECT project_id FROM repositories WHERE id = $1")
+                .bind(target.repository_id)
+                .fetch_one(&mut *conn)
+                .await
+                .expect("get destination project");
+        if seen.insert(target_project_id) {
+            trees.push(PreparedTree {
+                transfer_id: lease.id,
+                attempt: lease.attempt,
+                target_project_id,
+                target_package: "released-app".parse().expect("valid release package name"),
+                expected_package_id: target.package_id,
+                expected_head_id: target.head_id,
+                source_package_id: plan.source_package_id,
+                source_revision_id: plan.source_revision_id,
+                raw_srcmd5: raw_srcmd5.clone(),
+                effective_srcmd5: raw_srcmd5.clone(),
+                target_srcmd5: target_srcmd5.clone(),
+                files: files.clone(),
+            });
+        }
+    }
+    trees
+}
+
+async fn verify(pool: &PgPool, lease: &Lease, receipts: &[Receipt]) -> Result<(), TransferError> {
+    let trees = prepared_trees(pool, lease).await;
+    PgTransfers.verify(pool, lease, receipts, &trees).await
+}
+
+async fn commit(pool: &PgPool, lease: &Lease) -> Result<(), TransferError> {
+    PgTransfers
+        .commit_checked(pool, lease, async |_, _, _| Ok(()))
+        .await
+        .map(|_| ())
+}
+
+async fn require_target_signing(fixture: &mut Fixture) {
+    let pool = fixture.pool().clone();
+    let mut tx = pool.begin().await.expect("begin target signing setup");
+    PgSigningKeys
+        .create_or_replace(
+            &mut tx,
+            Some(fixture.destination_project),
+            &NewSigningKey {
+                fingerprint: TARGET_SIGNER,
+                algorithm: "RSA",
+                key_size: 4096,
+                user_id: "release signing fixture",
+                public_key: "fixture public key",
+                ssl_certificate: None,
+                expires_at: None,
+            },
+            &WrappedSecret::new("fixture-kek".to_owned(), vec![1]),
+        )
+        .await
+        .expect("install destination project's signing key");
+    tx.commit().await.expect("commit target signing key");
+
+    let mut tx = pool.begin().await.expect("begin signing preflight");
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .expect("use a consistent signing preflight snapshot");
+    let frozen = PgTransfers
+        .freeze(&mut tx, &fixture.plan, TargetSelection::All)
+        .await
+        .expect("resolve destination signing policy");
+    tx.commit().await.expect("close signing preflight");
+    for target in &mut fixture.plan.targets {
+        target.policy_digest = Some(
+            frozen
+                .policy_digest(target)
+                .expect("required signing")
+                .clone(),
+        );
+    }
 }
 
 async fn event_payloads(pool: &PgPool, kind: &str) -> Vec<(i16, Value)> {
@@ -350,8 +498,8 @@ async fn concurrent_registration_canonicalizes_targets_but_rejects_a_conflicting
     let mut reversed = fixture.plan.clone();
     reversed.targets.reverse();
     let (left, right) = tokio::join!(
-        PgTransfers.register(pool, fixture.plan.clone()),
-        PgTransfers.register(pool, reversed),
+        register(pool, fixture.plan.clone()),
+        register(pool, reversed),
     );
     let first = left.expect("register release");
     assert_eq!(right.expect("replay reordered targets").id, first.id);
@@ -360,7 +508,7 @@ async fn concurrent_registration_canonicalizes_targets_but_rejects_a_conflicting
     let mut changed = fixture.plan.clone();
     changed.actor = "another-maintainer".parse().expect("valid actor");
     assert!(matches!(
-        PgTransfers.register(pool, changed).await,
+        register(pool, changed).await,
         Err(TransferError::Conflict)
     ));
     assert_eq!(
@@ -375,7 +523,7 @@ async fn concurrent_registration_canonicalizes_targets_but_rejects_a_conflicting
     let mut duplicate = fixture.plan.clone();
     duplicate.targets.push(fixture.plan.targets[0].clone());
     assert!(matches!(
-        PgTransfers.register(pool, duplicate).await,
+        register(pool, duplicate).await,
         Err(TransferError::InvalidInput)
     ));
     let lease = PgTransfers
@@ -432,10 +580,10 @@ async fn aggregate_imports_an_upstream_build_without_becoming_a_release() {
     .bind(revision)
     .bind(plan.targets[0].repository_id)
     .bind(plan.inputs[0].repository_id)
-    .bind("app:other")
+    .bind(plan.inputs[0].producer.as_str())
     .execute(&mut *tx)
     .await
-    .expect("configure a different flavor in the upstream repository");
+    .expect("configure exact upstream flavor");
     tx.commit().await.expect("commit aggregate definition");
     plan.kind = TransferKind::Aggregate;
     plan.source_package_id = package;
@@ -447,8 +595,13 @@ async fn aggregate_imports_an_upstream_build_without_becoming_a_release() {
     destination.head_id = Some(revision);
 
     let lease = register_and_verify(pool, &plan).await;
+    sqlx::query("UPDATE aggregate_inputs SET source_package = 'app:other' WHERE revision_id = $1")
+        .bind(revision)
+        .execute(pool)
+        .await
+        .expect("change the upstream flavor after preflight");
     assert!(matches!(
-        PgTransfers.commit(pool, &lease).await,
+        commit(pool, &lease).await,
         Err(TransferError::Conflict)
     ));
     sqlx::query("UPDATE aggregate_inputs SET source_package = $1 WHERE revision_id = $2")
@@ -457,10 +610,7 @@ async fn aggregate_imports_an_upstream_build_without_becoming_a_release() {
         .execute(pool)
         .await
         .expect("configure the exact upstream flavor");
-    PgTransfers
-        .commit(pool, &lease)
-        .await
-        .expect("import aggregate files");
+    commit(pool, &lease).await.expect("import aggregate files");
     let results = PgTransfers
         .results(pool, lease.id)
         .await
@@ -499,8 +649,7 @@ async fn aggregate_imports_an_upstream_build_without_becoming_a_release() {
 async fn competing_claims_and_recovery_fence_the_old_owner_and_receipts() {
     let fixture = Fixture::start().await;
     let pool = fixture.pool();
-    let transfer = PgTransfers
-        .register(pool, fixture.plan.clone())
+    let transfer = register(pool, fixture.plan.clone())
         .await
         .expect("register recoverable release");
     assert_eq!(
@@ -532,7 +681,7 @@ async fn competing_claims_and_recovery_fence_the_old_owner_and_receipts() {
     let old_receipts = receipts(&fixture.plan, &prior);
     assert!(
         matches!(
-            PgTransfers.verify(pool, &prior, &old_receipts[..1]).await,
+            verify(pool, &prior, &old_receipts[..1]).await,
             Err(TransferError::InvalidInput)
         ),
         "one target's receipt cannot verify a two-target transfer"
@@ -541,13 +690,12 @@ async fn competing_claims_and_recovery_fence_the_old_owner_and_receipts() {
     foreign[1].transfer_id += 1;
     assert!(
         matches!(
-            PgTransfers.verify(pool, &prior, &foreign).await,
+            verify(pool, &prior, &foreign).await,
             Err(TransferError::Fenced)
         ),
         "receipts from another transfer cannot verify this transfer"
     );
-    PgTransfers
-        .verify(pool, &prior, &old_receipts)
+    verify(pool, &prior, &old_receipts)
         .await
         .expect("verify the first attempt");
     assert!(
@@ -582,33 +730,29 @@ async fn competing_claims_and_recovery_fence_the_old_owner_and_receipts() {
     assert_eq!(next.attempt, prior.attempt + 1);
     for result in [
         PgTransfers.renew(pool, &prior, LEASE_SECONDS).await,
-        PgTransfers.verify(pool, &prior, &old_receipts).await,
-        PgTransfers.commit(pool, &prior).await,
+        verify(pool, &prior, &old_receipts).await,
+        commit(pool, &prior).await,
         PgTransfers.abort(pool, &prior).await,
     ] {
         assert!(matches!(result, Err(TransferError::Fenced)), "{result:?}");
     }
     assert!(
         matches!(
-            PgTransfers.verify(pool, &next, &old_receipts).await,
+            verify(pool, &next, &old_receipts).await,
             Err(TransferError::Fenced)
         ),
         "the new owner cannot reuse old receipts"
     );
     assert!(
-        PgTransfers.commit(pool, &next).await.is_err(),
+        commit(pool, &next).await.is_err(),
         "previously verified work must be verified again after takeover"
     );
-    PgTransfers
-        .verify(pool, &next, &receipts(&fixture.plan, &next))
+    verify(pool, &next, &receipts(&fixture.plan, &next))
         .await
         .expect("verify the new attempt");
+    commit(pool, &next).await.expect("commit recovered work");
     PgTransfers
-        .commit(pool, &next)
-        .await
-        .expect("commit recovered work");
-    PgTransfers
-        .commit(pool, &next)
+        .commit_checked(pool, &next, async |_, _, _| Err(TransferError::Conflict))
         .await
         .expect("replay after losing reply");
     let released = PgTransfers
@@ -704,7 +848,7 @@ async fn aborted_target_conflict_allows_one_concurrent_replan() {
         .expect("advance second target generation");
     tx.commit().await.expect("commit concurrent target update");
     assert!(matches!(
-        PgTransfers.commit(pool, &lease).await,
+        commit(pool, &lease).await,
         Err(TransferError::Conflict)
     ));
     assert_no_release_import(pool, &fixture).await;
@@ -716,8 +860,8 @@ async fn aborted_target_conflict_allows_one_concurrent_replan() {
     let mut updated = fixture.plan.clone();
     updated.targets[1].generation = newer_target;
     let (a, b) = tokio::join!(
-        PgTransfers.register(pool, updated.clone()),
-        PgTransfers.register(pool, updated.clone()),
+        register(pool, updated.clone()),
+        register(pool, updated.clone()),
     );
     let retry = a.expect("register with refreshed generation");
     assert_ne!(retry.id, lease.id);
@@ -731,24 +875,20 @@ async fn aborted_target_conflict_allows_one_concurrent_replan() {
         TransferState::Aborted
     );
     let retry_lease = register_and_verify(pool, &updated).await;
-    let (first, second) = tokio::join!(
-        PgTransfers.commit(pool, &retry_lease),
-        PgTransfers.commit(pool, &retry_lease),
-    );
+    let (first, second) = tokio::join!(commit(pool, &retry_lease), commit(pool, &retry_lease),);
     first.expect("commit replan");
     second.expect("replay concurrent commit");
     assert_eq!(event_payloads(pool, "artifact.transferred").await.len(), 1);
     assert_eq!(event_payloads(pool, "repo.finished").await.len(), 2);
     assert_eq!(
-        PgTransfers
-            .register(pool, updated)
+        register(pool, updated)
             .await
             .expect("deduplicate success")
             .id,
         retry.id
     );
     assert!(matches!(
-        PgTransfers.register(pool, fixture.plan.clone()).await,
+        register(pool, fixture.plan.clone()).await,
         Err(TransferError::Conflict)
     ));
     fixture.db.close().await;
@@ -767,7 +907,7 @@ async fn commit_rejects_stale_input_generation() {
         .expect("advance input generation");
     tx.commit().await.expect("commit concurrent input update");
     assert!(matches!(
-        PgTransfers.commit(pool, &lease).await,
+        commit(pool, &lease).await,
         Err(TransferError::Conflict)
     ));
     assert_no_release_import(pool, &fixture).await;
@@ -807,6 +947,13 @@ async fn assert_no_release_import(pool: &PgPool, fixture: &Fixture) {
             .is_empty()
     );
     assert!(event_payloads(pool, "repo.finished").await.is_empty());
+    assert!(
+        event_payloads(pool, "source.changed")
+            .await
+            .iter()
+            .all(|(_, payload)| payload["package"] != "released-app"),
+        "failed settlement must not publish a destination source change"
+    );
 }
 
 #[tokio::test]
@@ -821,8 +968,7 @@ async fn second_publish_intent_failure_rolls_back_every_target_and_can_be_retrie
     .execute(pool)
     .await
     .expect("reject one destination's outbox insert");
-    let error = PgTransfers
-        .commit(pool, &lease)
+    let error = commit(pool, &lease)
         .await
         .expect_err("the rejected intent must fail the entire commit");
     assert!(
@@ -854,8 +1000,7 @@ async fn second_publish_intent_failure_rolls_back_every_target_and_can_be_retrie
         .execute(pool)
         .await
         .expect("restore the outbox");
-    PgTransfers
-        .commit(pool, &lease)
+    commit(pool, &lease)
         .await
         .expect("retry unchanged receipts");
     let results = PgTransfers
@@ -886,7 +1031,7 @@ async fn second_publish_intent_failure_rolls_back_every_target_and_can_be_retrie
         1,
         "two repositories must share one release revision"
     );
-    assert_eq!(history[0].srcmd5.as_str(), SRCMD5);
+    let source_digest = SRCMD5.parse().expect("valid fixture source checksum");
     for result in &results {
         assert_eq!(
             (result.package_id, result.revision_id),
@@ -899,11 +1044,7 @@ async fn second_publish_intent_failure_rolls_back_every_target_and_can_be_retrie
             .await
             .expect("load released tree"),
         PgSources
-            .get_tree(
-                &mut conn,
-                fixture.plan.source_package_id,
-                &history[0].srcmd5
-            )
+            .get_tree(&mut conn, fixture.plan.source_package_id, &source_digest)
             .await
             .expect("load input tree")
     );
@@ -1007,30 +1148,27 @@ async fn release_preserves_volatile_uploads_and_fences_publication_by_snapshot_g
         index(&mut tx, first, &Producer::Volatile, &upload, "uploaded.rpm").await;
     tx.commit().await.expect("commit volatile upload");
     fixture.plan.targets[0].generation = uploaded_generation;
-    let policy: Sha256 = SELECTION
-        .parse()
-        .expect("valid target signing policy digest");
-    fixture.plan.targets[0].policy_digest = Some(policy.clone());
+    require_target_signing(&mut fixture).await;
     let pool = fixture.pool();
     let lease = register_and_claim(pool, &fixture.plan).await;
     let mut signed = receipts(&fixture.plan, &lease);
     assert!(matches!(
-        PgTransfers.verify(pool, &lease, &signed).await,
+        verify(pool, &lease, &signed).await,
         Err(TransferError::InvalidInput)
     ));
-    let rpm_receipt = signed
-        .iter_mut()
-        .find(|receipt| receipt.repository_id == first)
-        .expect("signed target receipt");
-    rpm_receipt.signature = Some(Signature {
-        policy_digest: policy,
-        fingerprint: "ABCD1234".to_owned(),
-        sign_attempt: 1,
-        signed_outputs: None,
-    });
-    rpm_receipt.files[0].sha256 = SELECTION.parse().expect("valid signed RPM digest");
-    PgTransfers
-        .verify(pool, &lease, &signed)
+    for (rpm_receipt, target) in signed.iter_mut().zip(&fixture.plan.targets) {
+        rpm_receipt.signature = Some(Signature {
+            policy_digest: target
+                .policy_digest
+                .clone()
+                .expect("target requires signing"),
+            fingerprint: TARGET_SIGNER.to_owned(),
+            sign_attempt: 1,
+            signed_outputs: None,
+        });
+        rpm_receipt.files[0].sha256 = SELECTION.parse().expect("valid signed RPM digest");
+    }
+    verify(pool, &lease, &signed)
         .await
         .expect("verify legacy RPM re-signing without a signed output manifest");
 
@@ -1059,10 +1197,7 @@ async fn release_preserves_volatile_uploads_and_fences_publication_by_snapshot_g
         .expect("read existing publication");
     tx.commit().await.expect("commit the serving pointer");
 
-    PgTransfers
-        .commit(pool, &lease)
-        .await
-        .expect("commit release");
+    commit(pool, &lease).await.expect("commit release");
     let results = PgTransfers
         .results(pool, lease.id)
         .await
