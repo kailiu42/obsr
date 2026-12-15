@@ -15,7 +15,9 @@ use tokio_util::sync::CancellationToken;
 use crate::lease::Claim;
 use crate::wakeup::{Subscription, Topic, Wakeup, WakeupBus};
 
-use super::queue::{PgTaskQueue, Task, TaskError, TaskFailure, lease_micros};
+use super::queue::{
+    PgTaskQueue, Task, TaskError, TaskFailure, lease_micros, require_generic_queue,
+};
 
 const REAP_BATCH: u32 = 1_000;
 
@@ -82,9 +84,11 @@ impl TaskRunner {
     ///
     /// # Errors
     ///
-    /// Returns an error if the lease or polling interval is invalid or concurrency
-    /// exceeds the runtime's semaphore capacity.
+    /// Returns [`TaskError::ReservedQueue`] for the source service queue, or an
+    /// error if the lease or polling interval is invalid or concurrency exceeds
+    /// the runtime's semaphore capacity.
     pub fn new(queue: PgTaskQueue, mut options: TaskRunnerOptions) -> Result<Self, TaskError> {
+        require_generic_queue(&options.queue)?;
         options.lease = Duration::from_micros(lease_micros(options.lease)?.cast_unsigned());
         if options.poll_interval.is_zero() {
             return Err(TaskError::InvalidPollInterval);

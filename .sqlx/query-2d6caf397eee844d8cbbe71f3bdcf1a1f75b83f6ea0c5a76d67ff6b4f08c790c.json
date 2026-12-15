@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT sha256(convert_to(jsonb_build_array($1::bigint,$2::int,$3::text,$4::text)::text,'UTF8')) AS \"digest!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "digest!",
+        "type_info": "Bytea",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2d6caf397eee844d8cbbe71f3bdcf1a1f75b83f6ea0c5a76d67ff6b4f08c790c"
+}

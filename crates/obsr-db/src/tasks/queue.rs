@@ -11,6 +11,8 @@ use crate::lease::{Attempt, Claim, LeaseLost};
 use crate::pool::Db;
 use crate::wakeup::{self, Topic};
 
+pub(crate) const SOURCE_SERVICE_QUEUE: &str = "source.service.v1";
+
 /// Task submitted to a named queue.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
@@ -78,6 +80,9 @@ pub enum TaskError {
     /// The attempt is stale, has expired, or has already ended.
     #[error(transparent)]
     LeaseLost(#[from] LeaseLost),
+    /// The queue requires a domain-specific operation to update the task and its source run together.
+    #[error("{SOURCE_SERVICE_QUEUE} requires the dedicated source service operation")]
+    ReservedQueue,
     /// The lease duration does not fit in a positive number of PostgreSQL microseconds.
     #[error("lease duration must be between one and {max} microseconds", max = i64::MAX)]
     InvalidLease,
@@ -101,8 +106,27 @@ pub enum TaskError {
 ///
 /// # Errors
 ///
-/// Returns an error if PostgreSQL cannot enqueue the task or notify listeners.
+/// Returns [`TaskError::ReservedQueue`] for source service tasks, or an error
+/// if PostgreSQL cannot enqueue the task or notify listeners.
 pub async fn enqueue(connection: &mut PgConnection, task: &NewTask<'_>) -> Result<i64, TaskError> {
+    require_generic_queue(task.queue)?;
+    enqueue_pending(connection, task).await
+}
+
+/// Adds a source service task and wakeup to the transaction creating its run.
+pub(crate) async fn enqueue_service(
+    connection: &mut PgConnection,
+    payload: &Value,
+) -> Result<i64, TaskError> {
+    let mut task = NewTask::new(SOURCE_SERVICE_QUEUE, SOURCE_SERVICE_QUEUE, payload);
+    task.max_attempts = 3;
+    enqueue_pending(connection, &task).await
+}
+
+async fn enqueue_pending(
+    connection: &mut PgConnection,
+    task: &NewTask<'_>,
+) -> Result<i64, TaskError> {
     let row = sqlx::query!(
         r#"SELECT id AS "id!", inserted AS "inserted!"
            FROM obsr_task_enqueue($1, $2, $3, $4, $5, $6, $7)"#,
@@ -141,10 +165,12 @@ impl PgTaskQueue {
     ///
     /// # Errors
     ///
-    /// Returns an error if PostgreSQL cannot enqueue or commit the task.
+    /// Returns [`TaskError::ReservedQueue`] for source service tasks, or an error
+    /// if PostgreSQL cannot enqueue or commit the task.
     pub async fn enqueue(&self, task: &NewTask<'_>) -> Result<i64, TaskError> {
+        require_generic_queue(task.queue)?;
         let mut tx = self.pool.begin().await?;
-        let id = enqueue(&mut tx, task).await?;
+        let id = enqueue_pending(&mut tx, task).await?;
         tx.commit().await?;
         Ok(id)
     }
@@ -246,14 +272,17 @@ impl PgTaskQueue {
     ///
     /// # Errors
     ///
-    /// Returns [`TaskError::LeaseLost`] if the attempt no longer holds the lease,
-    /// or an error if PostgreSQL cannot update the task.
+    /// Returns [`TaskError::ReservedQueue`] for source service tasks,
+    /// [`TaskError::LeaseLost`] if the attempt no longer holds the lease, or an
+    /// error if PostgreSQL cannot update the task.
     pub async fn complete(&self, claim: &Claim<Task>) -> Result<(), TaskError> {
+        require_generic_queue(&claim.item.queue)?;
         let result = sqlx::query!(
             r"
             WITH locked AS MATERIALIZED (
                 SELECT id, lease_expires_at FROM tasks
                 WHERE id = $1 AND attempt = $2 AND state = 'running' AND lease_expires_at > now()
+                    AND queue <> $3
                 FOR UPDATE
             )
             UPDATE tasks AS t
@@ -263,6 +292,7 @@ impl PgTaskQueue {
             ",
             claim.id,
             claim.attempt.number(),
+            SOURCE_SERVICE_QUEUE,
         )
         .execute(&self.pool)
         .await?;
@@ -276,9 +306,11 @@ impl PgTaskQueue {
     ///
     /// # Errors
     ///
-    /// Returns [`TaskError::LeaseLost`] if the attempt no longer holds the lease,
-    /// or an error if PostgreSQL cannot settle the task.
+    /// Returns [`TaskError::ReservedQueue`] for source service tasks,
+    /// [`TaskError::LeaseLost`] if the attempt no longer holds the lease, or an
+    /// error if PostgreSQL cannot settle the task.
     pub async fn fail(&self, claim: &Claim<Task>, failure: &TaskFailure) -> Result<(), TaskError> {
+        require_generic_queue(&claim.item.queue)?;
         let (message, retry) = match failure {
             TaskFailure::Retry(message) => (message, true),
             TaskFailure::Permanent(message) => (message, false),
@@ -308,7 +340,8 @@ impl PgTaskQueue {
 
     /// Handles expired work, respecting the attempt limit and pending-key supersession.
     ///
-    /// Locked rows or keys are skipped; the return value counts tasks actually handled.
+    /// Source service tasks and locked rows or keys are skipped. The return
+    /// value counts tasks actually handled.
     ///
     /// # Errors
     ///
@@ -390,6 +423,13 @@ impl DispatchQueue for PgTaskQueue {
     async fn requeue_expired(&self, _: &(), limit: u32) -> Result<u64, TaskError> {
         PgTaskQueue::requeue_expired(self, limit).await
     }
+}
+
+pub(super) fn require_generic_queue(queue: &str) -> Result<(), TaskError> {
+    if queue == SOURCE_SERVICE_QUEUE {
+        return Err(TaskError::ReservedQueue);
+    }
+    Ok(())
 }
 
 pub(super) fn lease_micros(lease: Duration) -> Result<i64, TaskError> {

@@ -1,0 +1,182 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.id, s.package_id, s.revision_id, r.rev, r.srcmd5, s.mark,\n            s.plan, s.project_versions, s.plan_digest, s.actor, s.task_id, s.error, s.finished_at,\n            CASE WHEN s.result IS NOT NULL THEN 'succeeded' WHEN s.error IS NOT NULL THEN 'failed'\n                 ELSE t.state END AS \"state!\"\n        FROM source_service_runs s JOIN source_revisions r ON r.id=s.revision_id\n        LEFT JOIN tasks t ON t.id=s.task_id\n        WHERE s.id=$1 OR (s.package_id=$2 AND (s.revision_id=(\n            SELECT id FROM source_revisions WHERE package_id=$2 AND rev=$3\n        ) OR s.mark=$4))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "package_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "package_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "revision_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "revision_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "rev",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "rev"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "srcmd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "srcmd5"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "mark",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "mark"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "plan",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "plan"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "project_versions",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "project_versions"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "plan_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "plan_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "actor",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "actor"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "task_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "task_id"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "error"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "finished_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "state!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "cd191a26648e9c6a9c4578e068ae06371e31213b338c37dd6171f5c0f5a05476"
+}

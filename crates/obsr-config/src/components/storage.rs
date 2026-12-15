@@ -8,7 +8,7 @@ use crate::{
     Component, ComponentConfig, Validate, ValidationIssues,
     sections::{
         CapabilityPublicKeyConfig, DatabaseConfig, Duration, LogConfig, ProbesConfig, RedisConfig,
-        ServiceAuthConfig, names, validate_base_url, validate_capability_keys,
+        ServiceAuthConfig, SourceServicePolicy, names, validate_base_url, validate_capability_keys,
         validate_http_endpoint,
     },
 };
@@ -31,6 +31,9 @@ pub struct SrcstoreConfig {
     pub redis: Option<RedisConfig>,
     /// Source shard settings.
     pub storage: StorageConfig,
+    /// Source service policy. Download egress is denied unless explicitly configured.
+    #[serde(default)]
+    pub source_service: SourceServicePolicy,
 }
 
 impl ComponentConfig for SrcstoreConfig {
@@ -44,6 +47,7 @@ impl Validate for SrcstoreConfig {
             redis.validate(issues);
         }
         self.storage.validate(issues);
+        self.source_service.validate(issues);
     }
 }
 

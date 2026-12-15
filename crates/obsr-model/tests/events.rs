@@ -1,8 +1,9 @@
 use obsr_model::events::{
     AbortMode, BuildCancelledV1, BuildFinishedV1, Event, EventPayload, ProjectChange,
     ProjectChangedV1, RepoAbortV1, RepoAbortV2, RepoFinishedV1, RepoFinishedV2, RepoRebuildV1,
-    RepoScanV1, RepoWipeV1, SourceChange, SourceChangedV1,
+    RepoScanV1, RepoWipeV1, SourceChange, SourceChangedV1, SourceServiceChangedV1,
 };
+use obsr_model::service::{ServiceMark, ServiceRunId};
 use obsr_model::types::{
     Attempt, BuildOutcome, JobId, PackageCode, ProjectName, Prpa, PublicationGeneration,
     RepositoryId, Rev,
@@ -68,6 +69,42 @@ fn source_changed_v1() {
         expected,
         Event::SourceChangedV1,
     );
+}
+
+const SOURCE_SERVICE_V1: &str = include_str!("data/events/source.service.changed.v1.json");
+
+#[test]
+fn source_service_changed_v1() {
+    assert_eq!(SourceServiceChangedV1::VERSION, 1);
+    assert_golden(
+        "source.service.changed",
+        SOURCE_SERVICE_V1,
+        SourceServiceChangedV1::new(
+            project(),
+            "hello".parse().expect("valid package name"),
+            Rev::new(42),
+            ServiceRunId::new(17).expect("positive run ID"),
+            ServiceMark(
+                "0123456789abcdef0123456789abcdef"
+                    .parse()
+                    .expect("valid mark"),
+            ),
+        ),
+        Event::SourceServiceChangedV1,
+    );
+}
+
+#[test]
+fn source_service_invalidation_rejects_invalid_identity() {
+    let golden: Value = serde_json::from_str(SOURCE_SERVICE_V1).expect("valid golden JSON");
+    for (field, invalid) in [("run_id", json!(0)), ("mark", json!("not-a-checksum"))] {
+        let mut payload = golden.clone();
+        payload[field] = invalid;
+        assert!(
+            Event::decode("source.service.changed", 1, payload).is_err(),
+            "accepted invalid {field}"
+        );
+    }
 }
 
 #[test]

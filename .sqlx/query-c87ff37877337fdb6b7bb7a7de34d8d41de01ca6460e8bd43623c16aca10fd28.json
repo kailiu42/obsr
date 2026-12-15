@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH stamp AS MATERIALIZED (SELECT clock_timestamp() AS at)\n        UPDATE tasks t SET state=$4, last_error=$5, updated_at=stamp.at,\n            finished_at=CASE WHEN $4='pending' THEN NULL ELSE stamp.at END,\n            run_at=CASE WHEN $4='pending' THEN stamp.at + make_interval(secs => 5 * power(2,t.attempt-1) * (0.5+random()/2)) ELSE run_at END,\n            lease_expires_at=NULL,lease_owner=NULL\n        FROM stamp WHERE t.id=$1 AND t.attempt=$2 AND t.state=$3\n            AND (($6::text IS NULL AND t.lease_expires_at<=stamp.at)\n                OR (t.lease_owner=$6 AND t.lease_expires_at>stamp.at))\n        RETURNING t.finished_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "finished_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "c87ff37877337fdb6b7bb7a7de34d8d41de01ca6460e8bd43623c16aca10fd28"
+}

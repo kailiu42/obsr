@@ -159,6 +159,110 @@ async fn expiry_fences_and_retries_only_until_the_attempt_limit() {
     test.close().await;
 }
 
+#[tokio::test]
+async fn source_service_leases_are_shared_but_only_dedicated_operations_settle_them() {
+    const SERVICE_QUEUE: &str = "source.service.v1";
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let queue = PgTaskQueue::new(test.db());
+    let payload = json!({"run_id": 1});
+    let task = NewTask::new(SERVICE_QUEUE, SERVICE_QUEUE, &payload);
+    assert!(matches!(
+        TaskRunner::new(
+            queue.clone(),
+            TaskRunnerOptions::new(SERVICE_QUEUE, "worker")
+        ),
+        Err(TaskError::ReservedQueue)
+    ));
+    assert!(matches!(
+        queue.enqueue(&task).await,
+        Err(TaskError::ReservedQueue)
+    ));
+    let mut tx = pool.begin().await.expect("begin caller transaction");
+    assert!(matches!(
+        enqueue(&mut tx, &task).await,
+        Err(TaskError::ReservedQueue)
+    ));
+    tx.commit().await.expect("commit caller transaction");
+
+    // Seed the isolated task fixture; source service tests exercise domain enqueue and settlement.
+    let service_id: i64 = sqlx::query_scalar(
+        "INSERT INTO tasks (queue, kind, payload, state, max_attempts)
+         VALUES ($1, $1, $2, 'pending', 3) RETURNING id",
+    )
+    .bind(SERVICE_QUEUE)
+    .bind(&payload)
+    .fetch_one(pool)
+    .await
+    .expect("seed service task");
+    let mut service = claim_one(&queue, SERVICE_QUEUE).await;
+    assert_eq!(service.id, service_id, "generic enqueue did not add a task");
+    let renewed = queue
+        .renew(&service, Duration::from_secs(60))
+        .await
+        .expect("renew source service lease");
+    assert!(renewed > service.lease_expires_at);
+    let retry = TaskFailure::Retry("transient".into());
+    assert!(matches!(
+        queue.complete(&service).await,
+        Err(TaskError::ReservedQueue)
+    ));
+    assert!(matches!(
+        queue.fail(&service, &retry).await,
+        Err(TaskError::ReservedQueue)
+    ));
+
+    // A caller changing the in-memory queue must not bypass the database fence.
+    service.item.queue = "generic".into();
+    assert!(matches!(
+        queue.complete(&service).await,
+        Err(TaskError::LeaseLost(_))
+    ));
+    assert!(matches!(
+        queue.fail(&service, &retry).await,
+        Err(TaskError::LeaseLost(_))
+    ));
+
+    let generic_id = queue
+        .enqueue(&NewTask::new("generic", "job", &Value::Null))
+        .await
+        .expect("enqueue generic task");
+    assert_eq!(claim_one(&queue, "generic").await.id, generic_id);
+    sqlx::query(
+        "UPDATE tasks
+         SET lease_expires_at = now() - CASE WHEN id = $1 THEN interval '2 seconds'
+                                             ELSE interval '1 second' END
+         WHERE id IN ($1, $2)",
+    )
+    .bind(service_id)
+    .bind(generic_id)
+    .execute(pool)
+    .await
+    .expect("expire service lease before generic lease");
+    assert_eq!(
+        queue.requeue_expired(1).await.expect("reap generic task"),
+        1
+    );
+    assert_first_backoff(&test, generic_id).await;
+    assert_eq!(state(&test, service_id).await, ("running".into(), None));
+    assert_eq!(
+        queue.requeue_expired(1).await.expect("skip service task"),
+        0
+    );
+
+    sqlx::query(
+        "UPDATE tasks SET state = 'succeeded', lease_owner = NULL, lease_expires_at = NULL,
+                          finished_at = now() - interval '8 days' WHERE id = $1",
+    )
+    .bind(service_id)
+    .execute(pool)
+    .await
+    .expect("simulate an old terminal service task");
+    assert_eq!(queue.purge().await.expect("purge terminal service task"), 1);
+    assert_eq!(state(&test, generic_id).await.0, "pending");
+    test.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn unique_pending_work_survives_concurrent_enqueue_and_supersedes_expired_attempts() {
     let test = TestDb::start().await;

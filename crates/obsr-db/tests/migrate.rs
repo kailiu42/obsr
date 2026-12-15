@@ -703,6 +703,67 @@ async fn publication_artifacts_migrate_legacy_signing_and_publication_rows() {
 }
 
 #[tokio::test]
+async fn service_upgrade_preserves_legacy_revisions_and_rejects_foreign_packages() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    let fixture = TestDb::empty().await;
+    let pool = fixture.db().pool();
+    MIGRATOR
+        .run_to(20261214120100, pool)
+        .await
+        .expect("previous source schema");
+    let (original, other, revision): (i64, i64, i64) = sqlx::query_as(
+        "WITH shards AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src','source','https://src.test','https://src.test'),
+                    ('repo','results','https://repo.test','https://repo.test') RETURNING id, kind
+         ), project AS (
+             INSERT INTO projects (name,src_shard_id,repo_shard_id)
+             SELECT 'Test',s.id,r.id FROM shards s,shards r WHERE s.kind='src' AND r.kind='repo'
+             RETURNING id
+         ), pkgs AS (
+             INSERT INTO packages (project_id,name)
+             SELECT id,unnest(ARRAY['original','other']) FROM project RETURNING id,name
+         ), trees AS (
+             INSERT INTO source_trees (package_id,srcmd5)
+             SELECT id,repeat('a',32) FROM pkgs WHERE name='original' RETURNING *
+         ), rev AS (
+             INSERT INTO source_revisions (package_id,rev,srcmd5,user_login)
+             SELECT package_id,1,srcmd5,'alice' FROM trees RETURNING id,package_id
+         ) SELECT rev.package_id,pkgs.id,rev.id FROM rev,pkgs WHERE pkgs.name='other'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("legacy commit");
+    migrate::run(fixture.db())
+        .await
+        .expect("upgrade preserved sources");
+    let row: (i64, String, Option<i64>) = sqlx::query_as(
+        "SELECT r.package_id,r.srcmd5,s.id FROM source_revisions r
+         LEFT JOIN source_service_runs s ON s.revision_id=r.id WHERE r.id=$1",
+    )
+    .bind(revision)
+    .fetch_one(pool)
+    .await
+    .expect("read old revision");
+    assert_eq!(row, (original, "a".repeat(32), None));
+    let err = sqlx::query(
+        "INSERT INTO source_service_runs
+            (package_id,revision_id,mark,plan,project_versions,plan_digest,actor,error,finished_at)
+         VALUES ($1,$2,repeat('b',32),'[]','[]',repeat('c',64),'alice','policy',now())",
+    )
+    .bind(other)
+    .bind(revision)
+    .execute(pool)
+    .await
+    .expect_err("cross-package revision");
+    assert!(
+        err.as_database_error()
+            .is_some_and(|e| e.is_foreign_key_violation())
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn schema_checks_do_not_migrate_and_allow_newer_versions() {
     let fixture = TestDb::empty().await;
     let db = fixture.db();
@@ -750,6 +811,8 @@ async fn schema_checks_do_not_migrate_and_allow_newer_versions() {
         "meta_revisions",
         "meta_revision_files",
         "project_config_revisions",
+        "project_service_revisions",
+        "source_service_runs",
         "users",
         "user_identities",
         "user_global_roles",

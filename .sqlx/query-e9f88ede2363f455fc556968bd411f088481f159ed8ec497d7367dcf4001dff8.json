@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO projects (name, src_shard_id, repo_shard_id)\n         VALUES ('SourceTest', (SELECT id FROM storage_shards WHERE kind = 'src'),\n                 (SELECT id FROM storage_shards WHERE kind = 'repo'))\n         RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e9f88ede2363f455fc556968bd411f088481f159ed8ec497d7367dcf4001dff8"
+}

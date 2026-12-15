@@ -4,9 +4,11 @@ pub mod meta;
 pub mod meta_revisions;
 pub mod packages;
 pub mod prjconf;
+pub mod project_services;
 pub mod projects;
 pub mod references;
 pub mod revisions;
+pub mod services;
 
 /// Selects whether listings also return soft-deleted records.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

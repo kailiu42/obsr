@@ -5,5 +5,6 @@
 //! RFC-0001 §4; OBSR-3.
 
 pub mod events;
+pub mod service;
 pub mod types;
 pub mod xml;

@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.rev FROM source_revisions r JOIN source_tree_entries e\n        ON e.package_id=r.package_id AND e.srcmd5=r.srcmd5\n        WHERE r.package_id=$1 AND r.id=$2 AND e.name='/SERVICE' AND e.md5=$3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "rev",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "rev"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8f644e0c6b4d3fe81da1150b6ad88402dd2d56e6f9bac4dff839b67402716e35"
+}

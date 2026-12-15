@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO source_service_runs (id,package_id,revision_id,mark,plan,project_versions,plan_digest,actor,task_id)\n       VALUES ($1,$2,$3,$4,$5,$6,encode(sha256(convert_to(jsonb_build_array($5::jsonb,$6::jsonb)::text,'UTF8')),'hex'),$7,$8)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "edc3dc3f5a777d69f48186e69625a3e5f9a5bf436d41153a8dec6082480e97f8"
+}
