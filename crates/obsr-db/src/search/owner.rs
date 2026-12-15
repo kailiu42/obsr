@@ -42,7 +42,7 @@ pub enum Development {
     /// Only consider the original container and its project scopes.
     #[default]
     Ignore,
-    /// Also consider the live, visible development chain.
+    /// Follow development links only to live, visible, source-readable packages.
     Follow,
 }
 
@@ -413,7 +413,7 @@ walk AS (
                target.project_id, target.id, c.development_depth + 1, c.seen || target.id
           FROM candidates c
           JOIN visible_packages source ON source.id = c.package_id
-          JOIN visible_packages target ON target.id = source.devel_package_id
+          JOIN visible_packages target ON target.id = source.devel_package_id AND target.readable
          WHERE $6::boolean AND $7::text IS NULL AND NOT target.id = ANY (c.seen)
     )
     SELECT origin_project_id, origin_package_id, publication_project_id,

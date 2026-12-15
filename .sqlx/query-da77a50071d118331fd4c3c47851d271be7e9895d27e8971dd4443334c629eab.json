@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH task_page AS MATERIALIZED (\n            SELECT id, payload FROM tasks\n            WHERE queue = 'search.backfill.v1' AND state IN ('pending', 'running')\n              AND id > $1 AND id <= $2\n            ORDER BY id LIMIT $3\n        )\n        SELECT max(t.id) AS last_id,\n               count(*) FILTER (WHERE NOT CASE t.payload->>'kind'\n                   WHEN 'source' THEN EXISTS (\n                       SELECT FROM packages k JOIN projects p ON p.id = k.project_id\n                       WHERE k.id = (t.payload->>'package_id')::bigint\n                         AND k.deleted_at IS NULL AND p.deleted_at IS NULL\n                         AND (SELECT id FROM source_revisions WHERE package_id = k.id\n                              ORDER BY rev DESC LIMIT 1) = (t.payload->>'revision_id')::bigint\n                   )\n                   WHEN 'published' THEN EXISTS (\n                       SELECT FROM published_repos pr JOIN repositories r ON r.id = pr.repository_id\n                       JOIN projects p ON p.id = r.project_id\n                       WHERE pr.repository_id = (t.payload->>'repository_id')::bigint\n                         AND pr.generation = (t.payload->>'generation')::bigint\n                         AND pr.current_snapshot = t.payload->>'snapshot' AND p.deleted_at IS NULL\n                   )\n                   ELSE false\n               END) AS \"stale!\"\n        FROM task_page t\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "last_id",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "stale!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "da77a50071d118331fd4c3c47851d271be7e9895d27e8971dd4443334c629eab"
+}

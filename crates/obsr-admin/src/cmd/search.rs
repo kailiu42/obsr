@@ -23,7 +23,7 @@ enum SearchCommand {
     Preflight,
     /// Resume discovery and enqueue missing source and publication projections.
     Backfill {
-        /// Number of object IDs scanned per transaction.
+        /// Maximum number of object or task IDs scanned per transaction.
         #[arg(long, default_value_t = 250, value_parser = parse_batch_size)]
         batch_size: u32,
     },
@@ -44,6 +44,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 .context("apply migrations before backfill")?;
             loop {
                 if let Some(report) = backfill::scan_batch(&db, batch_size).await? {
+                    println!("Sweep progress only (not a readiness check):");
                     println!("Pending: {}", report.pending);
                     println!("Completed: {}", report.completed);
                     println!("Stale: {}", report.stale);

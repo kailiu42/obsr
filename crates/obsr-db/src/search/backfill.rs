@@ -39,6 +39,8 @@ pub enum BackfillRequest {
 }
 
 /// Outcomes observed during a complete discovery sweep.
+///
+/// Counts record progress across pages, not a single snapshot or search readiness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Report {
@@ -48,7 +50,7 @@ pub struct Report {
     pub completed: i64,
     /// New tasks committed during this sweep, included in `pending`.
     pub enqueued: i64,
-    /// Active tasks whose version is no longer current at the end of the sweep.
+    /// Active tasks whose version was no longer current when scanned.
     pub stale: i64,
 }
 
@@ -64,31 +66,57 @@ pub enum BackfillError {
     Database(#[from] sqlx::Error),
 }
 
+#[derive(Clone, Copy, Default, sqlx::Type)]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
+enum Phase {
+    #[default]
+    Source,
+    Published,
+    Stale,
+}
+
+impl Phase {
+    fn next(self) -> Option<Self> {
+        match self {
+            Self::Source => Some(Self::Published),
+            Self::Published => Some(Self::Stale),
+            Self::Stale => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Cursor {
-    published: bool,
+    phase: Phase,
     after_id: i64,
     ceiling_id: Option<i64>,
     pending: i64,
     completed: i64,
     enqueued: i64,
+    stale: i64,
 }
 
-struct Page {
+struct TargetPage {
     last_id: Option<i64>,
     pending: i64,
     completed: i64,
     enqueued: i64,
 }
 
+struct TaskPage {
+    last_id: Option<i64>,
+    stale: i64,
+}
+
 /// Commits one bounded page of discovery, resuming the database checkpoint.
 ///
 /// Returns a report when the sweep finishes and resets its checkpoint. At the
-/// start of each scope, the cursor takes an upper ID bound so a sweep can
-/// finish while producers are active. Start another sweep to pick up changes
-/// behind that cursor. A rolled-back batch leaves both work and checkpoint
-/// unchanged. A terminal task without a completion marker is eligible for a
-/// fresh task on the next sweep.
+/// start of each phase (source revisions, publications, and active tasks),
+/// the cursor takes an upper ID bound so a sweep can finish while producers
+/// are active. A sweep does not capture changes behind the cursor; start
+/// another sweep to discover them. A rolled-back batch leaves both work and
+/// checkpoint unchanged. A terminal task without a completion marker is
+/// eligible for a fresh task on the next sweep.
 ///
 /// # Errors
 ///
@@ -102,67 +130,90 @@ pub async fn scan_batch(db: &Db, batch_size: u32) -> Result<Option<Report>, Back
     // pending-to-running transition. Workers never take this lock.
     let mut cursor = sqlx::query_as!(
         Cursor,
-        "SELECT published, after_id, ceiling_id, pending, completed, enqueued
-         FROM search_backfill_cursor WHERE singleton FOR UPDATE"
+        r#"SELECT phase AS "phase: Phase", after_id, ceiling_id, pending, completed, enqueued, stale
+           FROM search_backfill_cursor WHERE singleton FOR UPDATE"#
     )
     .fetch_one(&mut *tx)
     .await?;
     let ceiling = match cursor.ceiling_id {
         Some(ceiling) => ceiling,
-        None if cursor.published => {
-            sqlx::query_scalar!("SELECT max(repository_id) FROM published_repos")
+        None => match cursor.phase {
+            Phase::Source => {
+                sqlx::query_scalar!("SELECT max(id) FROM packages")
+                    .fetch_one(&mut *tx)
+                    .await?
+            }
+            Phase::Published => {
+                sqlx::query_scalar!("SELECT max(repository_id) FROM published_repos")
+                    .fetch_one(&mut *tx)
+                    .await?
+            }
+            Phase::Stale => {
+                sqlx::query_scalar!(
+                    "SELECT max(id) FROM tasks
+                 WHERE queue = 'search.backfill.v1' AND state IN ('pending', 'running')"
+                )
                 .fetch_one(&mut *tx)
                 .await?
-                .unwrap_or_default()
+            }
         }
-        None => sqlx::query_scalar!("SELECT max(id) FROM packages")
-            .fetch_one(&mut *tx)
-            .await?
-            .unwrap_or_default(),
+        .unwrap_or_default(),
     };
-    let page = scan_page(
-        &mut tx,
-        cursor.published,
-        cursor.after_id,
-        ceiling,
-        i64::from(batch_size),
-    )
-    .await?;
-    if page.enqueued > 0 {
-        wakeup::notify(&mut tx, Topic::Tasks, QUEUE).await?;
-    }
-    cursor.completed += page.completed;
-    cursor.pending += page.pending;
-    cursor.enqueued += page.enqueued;
+    let limit = i64::from(batch_size);
+    let last_id = match cursor.phase {
+        phase @ (Phase::Source | Phase::Published) => {
+            let page = scan_targets(
+                &mut tx,
+                matches!(phase, Phase::Published),
+                cursor.after_id,
+                ceiling,
+                limit,
+            )
+            .await?;
+            if page.enqueued > 0 {
+                wakeup::notify(&mut tx, Topic::Tasks, QUEUE).await?;
+            }
+            cursor.completed += page.completed;
+            cursor.pending += page.pending;
+            cursor.enqueued += page.enqueued;
+            page.last_id
+        }
+        Phase::Stale => {
+            let page = scan_tasks(&mut tx, cursor.after_id, ceiling, limit).await?;
+            cursor.stale += page.stale;
+            page.last_id
+        }
+    };
 
     let mut report = None;
-    if let Some(id) = page.last_id.filter(|id| *id < ceiling) {
+    if let Some(id) = last_id.filter(|id| *id < ceiling) {
         cursor.after_id = id;
         cursor.ceiling_id = Some(ceiling);
-    } else if cursor.published {
+    } else if let Some(phase) = cursor.phase.next() {
+        cursor.phase = phase;
+        cursor.after_id = 0;
+        cursor.ceiling_id = None;
+    } else {
         report = Some(Report {
             completed: cursor.completed,
             pending: cursor.pending,
             enqueued: cursor.enqueued,
-            stale: stale_tasks(&mut tx).await?,
+            stale: cursor.stale,
         });
         cursor = Cursor::default();
-    } else {
-        cursor.published = true;
-        cursor.after_id = 0;
-        cursor.ceiling_id = None;
     }
     sqlx::query!(
         "UPDATE search_backfill_cursor
-         SET published = $1, after_id = $2, ceiling_id = $3,
-             pending = $4, completed = $5, enqueued = $6
+         SET phase = $1, after_id = $2, ceiling_id = $3,
+             pending = $4, completed = $5, enqueued = $6, stale = $7
          WHERE singleton",
-        cursor.published,
+        cursor.phase as _,
         cursor.after_id,
         cursor.ceiling_id,
         cursor.pending,
         cursor.completed,
         cursor.enqueued,
+        cursor.stale,
     )
     .execute(&mut *tx)
     .await?;
@@ -170,17 +221,17 @@ pub async fn scan_batch(db: &Db, batch_size: u32) -> Result<Option<Report>, Back
     Ok(report)
 }
 
-async fn scan_page(
+async fn scan_targets(
     tx: &mut PgConnection,
     published: bool,
     after_id: i64,
     ceiling: i64,
     limit: i64,
-) -> Result<Page, sqlx::Error> {
+) -> Result<TargetPage, sqlx::Error> {
     // Limit the ID range before touching projections or inspecting task state.
     // The key includes the full requested version, not just the object ID.
     sqlx::query_as!(
-        Page,
+        TargetPage,
         r#"
         WITH package_page AS (
             SELECT id, project_id, deleted_at FROM packages
@@ -245,29 +296,44 @@ async fn scan_page(
     .await
 }
 
-async fn stale_tasks(tx: &mut PgConnection) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar!(
+async fn scan_tasks(
+    tx: &mut PgConnection,
+    after_id: i64,
+    ceiling: i64,
+    limit: i64,
+) -> Result<TaskPage, sqlx::Error> {
+    sqlx::query_as!(
+        TaskPage,
         r#"
-        SELECT count(*) AS "stale!" FROM tasks t
-        WHERE t.queue = 'search.backfill.v1' AND t.state IN ('pending', 'running')
-          AND NOT CASE t.payload->>'kind'
-            WHEN 'source' THEN EXISTS (
-                SELECT FROM packages k JOIN projects p ON p.id = k.project_id
-                WHERE k.id = (t.payload->>'package_id')::bigint
-                  AND k.deleted_at IS NULL AND p.deleted_at IS NULL
-                  AND (SELECT id FROM source_revisions WHERE package_id = k.id
-                       ORDER BY rev DESC LIMIT 1) = (t.payload->>'revision_id')::bigint
-            )
-            WHEN 'published' THEN EXISTS (
-                SELECT FROM published_repos pr JOIN repositories r ON r.id = pr.repository_id
-                JOIN projects p ON p.id = r.project_id
-                WHERE pr.repository_id = (t.payload->>'repository_id')::bigint
-                  AND pr.generation = (t.payload->>'generation')::bigint
-                  AND pr.current_snapshot = t.payload->>'snapshot' AND p.deleted_at IS NULL
-            )
-            ELSE false
-          END
-        "#
+        WITH task_page AS MATERIALIZED (
+            SELECT id, payload FROM tasks
+            WHERE queue = 'search.backfill.v1' AND state IN ('pending', 'running')
+              AND id > $1 AND id <= $2
+            ORDER BY id LIMIT $3
+        )
+        SELECT max(t.id) AS last_id,
+               count(*) FILTER (WHERE NOT CASE t.payload->>'kind'
+                   WHEN 'source' THEN EXISTS (
+                       SELECT FROM packages k JOIN projects p ON p.id = k.project_id
+                       WHERE k.id = (t.payload->>'package_id')::bigint
+                         AND k.deleted_at IS NULL AND p.deleted_at IS NULL
+                         AND (SELECT id FROM source_revisions WHERE package_id = k.id
+                              ORDER BY rev DESC LIMIT 1) = (t.payload->>'revision_id')::bigint
+                   )
+                   WHEN 'published' THEN EXISTS (
+                       SELECT FROM published_repos pr JOIN repositories r ON r.id = pr.repository_id
+                       JOIN projects p ON p.id = r.project_id
+                       WHERE pr.repository_id = (t.payload->>'repository_id')::bigint
+                         AND pr.generation = (t.payload->>'generation')::bigint
+                         AND pr.current_snapshot = t.payload->>'snapshot' AND p.deleted_at IS NULL
+                   )
+                   ELSE false
+               END) AS "stale!"
+        FROM task_page t
+        "#,
+        after_id,
+        ceiling,
+        limit,
     )
     .fetch_one(tx)
     .await
@@ -387,7 +453,8 @@ pub async fn preflight(db: &Db) -> Result<Preflight, sqlx::Error> {
                    ('source_search_channel_binaries', 'source_search_channel_binaries_lookup'),
                    ('source_search_channels', 'source_search_channels_lookup'),
                    ('source_search_issues', 'source_search_issues_lookup'),
-                   ('tasks', 'tasks_search_backfill_active_idx')
+                   ('tasks', 'tasks_search_backfill_active_idx'),
+                   ('tasks', 'tasks_search_backfill_id_idx')
         )
         SELECT e.table_name AS "table!", e.index_name AS "name!",
                i.indisvalid AND i.indisready AND i.indislive AS "valid?"
