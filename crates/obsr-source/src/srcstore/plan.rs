@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use axum::http::StatusCode;
 use md5::Digest as _;
-use obsr_db::source::packages::{PackageRepository, PgPackages};
+use obsr_db::advisory;
+use obsr_db::source::packages::{PackageError, PackageRepository, PgPackages};
 use obsr_db::source::project_services::{PgProjectServices, ProjectServiceRepository};
 use obsr_db::source::projects::{PgProjects, ProjectError, ProjectRepository};
 use obsr_db::source::revisions::{
@@ -26,7 +27,7 @@ use super::routes::lower_hex;
 use super::state::{database_error, not_found};
 use crate::link::spec::{self, TargetRef};
 
-const MAX_INHERITANCE_DEPTH: usize = 64;
+const MAX_INHERITED_INPUTS: usize = 64;
 
 /// Read the numbered revision and dependency identities for a run or merge.
 ///
@@ -47,8 +48,17 @@ pub(super) async fn preview(
     if package.as_str() == "_project" {
         let mut scan = Scan::default();
         let mut steps = Vec::new();
-        scan.visit_projects(&mut conn, project.clone(), &mut steps)
-            .await?;
+        scan.walk(
+            state,
+            &mut conn,
+            Visit {
+                project: project.clone(),
+                selection: None,
+            },
+            None,
+            &mut steps,
+        )
+        .await?;
         scan.plan = ServicePlan::new(steps).map_err(invalid_plan)?;
         return Ok(ServicePlanPreview {
             fingerprint: scan.fingerprint(None, None)?,
@@ -94,24 +104,49 @@ pub(super) struct Scan {
     projects: BTreeMap<ProjectName, Option<ProjectInput>>,
     packages: Vec<PackageInput>,
     hops: Vec<ServiceTarget>,
-    visited: HashSet<i64>,
+    linked_results: BTreeSet<(i64, Rev)>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Visit {
+    project: ProjectName,
+    selection: Option<Selection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Selection {
+    package: PackageName,
+    target: TargetRef,
+    source_chain: bool,
+}
+
+#[derive(Debug)]
 struct ProjectInput {
     id: i64,
-    definition: Option<Rev>,
+    shard: i64,
+    links: Vec<ProjectName>,
+    services: Option<ProjectServicesInput>,
+}
+
+#[derive(Debug)]
+struct ProjectServicesInput {
+    rev: Option<Rev>,
     links: Vec<ProjectName>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct PackageInput {
     project: ProjectName,
     package: PackageName,
     target: TargetRef,
     project_id: Option<i64>,
-    package_id: Option<i64>,
-    snapshot: Option<LinkedRevision>,
+    snapshot: PackageSnapshot,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PackageSnapshot {
+    id: Option<i64>,
+    revision: Option<LinkedRevision>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -145,63 +180,21 @@ impl Scan {
             None => Vec::new(),
         };
         scan.package_steps = steps.len();
-        scan.visit_projects(conn, project.clone(), &mut steps)
-            .await?;
-        let mut link = read_link(state, package, entries).await?;
-        let mut from = (project.clone(), package.clone());
-        let mut pinned = None;
-        while let Some(spec) = link {
-            if scan.packages.len() == MAX_INHERITANCE_DEPTH {
-                return Err(invalid_plan("package service inheritance is too deep"));
-            }
-            let target_project = spec.project.unwrap_or_else(|| from.0.clone());
-            let target_package = spec.package.map_or_else(
-                || from.1.clone(),
-                |name| PackageName::try_from(name.as_str()).expect("validated link target"),
-            );
-            let target = match pinned.take() {
-                Some(digest) => TargetRef::Tree(digest),
-                None => {
-                    match TargetRef::parse(spec.rev.as_ref().map_or("latest", |rev| rev.as_str())) {
-                        Ok(target) => target,
-                        Err(_) => break,
-                    }
-                }
-            };
-            if scan.packages.iter().any(|input| {
-                input.project == target_project
-                    && input.package == target_package
-                    && input.target == target
-            }) {
-                break;
-            }
-            let (input, shard) =
-                PackageInput::read(conn, target_project, target_package, target).await?;
-            scan.hops.push(ServiceTarget {
-                project: input.project.clone(),
-                package: Some(input.package.clone()),
-            });
-            scan.cross_shard_link |= shard.is_some_and(|shard| shard != state.shard().id.0);
-            if input.package_id.is_some() {
-                scan.visit_projects(conn, input.project.clone(), &mut steps)
-                    .await?;
-            }
-            link = match (input.package_id, &input.snapshot, shard) {
-                (Some(id), Some(snapshot), Some(shard)) if shard == state.shard().id.0 => {
-                    let mut entries = read_tree(conn, id, &snapshot.digest).await?;
-                    if let Some(inner) = marker(&entries, PseudoEntry::Link)
-                        && let Some(local) = marker(&entries, PseudoEntry::Local)
-                    {
-                        pinned = Some(inner.clone().into());
-                        entries = read_tree(conn, id, &local.clone().into()).await?;
-                    }
-                    read_link(state, &input.package, &entries).await?
-                }
-                _ => None,
-            };
-            from = (input.project.clone(), input.package.clone());
-            scan.packages.push(input);
-        }
+        scan.walk(
+            state,
+            conn,
+            Visit {
+                project: project.clone(),
+                selection: Some(Selection {
+                    package: package.clone(),
+                    target: TargetRef::Latest,
+                    source_chain: true,
+                }),
+            },
+            Some(entries),
+            &mut steps,
+        )
+        .await?;
         scan.plan = ServicePlan::new(steps).map_err(invalid_plan)?;
         Ok(scan)
     }
@@ -215,40 +208,145 @@ impl Scan {
             .is_some())
     }
 
-    async fn visit_projects(
+    /// Existing source resources read to resolve this plan, in first-visit order.
+    pub(super) fn authorization(&self) -> &[ServiceTarget] {
+        &self.hops
+    }
+
+    async fn walk(
         &mut self,
+        state: &SrcstoreState,
         conn: &mut PgConnection,
-        root: ProjectName,
+        root: Visit,
+        mut candidate: Option<&[TreeEntry]>,
         steps: &mut Vec<ServiceStep>,
     ) -> Result<(), ApiError> {
         let mut pending = vec![root];
-        while let Some(name) = pending.pop() {
-            if self.projects.contains_key(&name) {
+        let mut seen = HashSet::new();
+        while let Some(visit) = pending.pop() {
+            if !seen.insert(visit.clone()) {
                 continue;
             }
-            let project = PgProjects
-                .get_by_name(conn, &name)
-                .await
-                .map_err(database_error)?;
+            self.load_project(conn, &visit.project).await?;
+            if let Some(selection) = &visit.selection {
+                let link = if let Some(entries) = candidate.take() {
+                    // A cycle through project links must see the candidate, not old HEAD.
+                    seen.insert(Visit {
+                        project: visit.project.clone(),
+                        selection: Some(selection.for_project_link()),
+                    });
+                    link_visit(state, &visit.project, selection, entries, None).await?
+                } else {
+                    if selection.source_chain {
+                        self.cross_shard_link |= self.is_remote(state, &visit.project);
+                    }
+                    let Some(index) = self
+                        .resolve_package(conn, &visit.project, selection)
+                        .await?
+                    else {
+                        continue;
+                    };
+                    let input = &self.packages[index];
+                    let remote = self.is_remote(state, &input.project);
+                    if selection.source_chain {
+                        self.cross_shard_link |= remote;
+                        if let (Some(id), Some(rev)) = (
+                            input.snapshot.id,
+                            input.snapshot.revision.as_ref().and_then(|row| row.rev),
+                        ) {
+                            self.linked_results.insert((id, rev));
+                        }
+                    }
+                    // When a package is inherited from a project link, the metadata
+                    // traversal below already visits the actual package. Follow its
+                    // link here only if this is also the root's source chain.
+                    if !remote && (selection.source_chain || input.project == visit.project) {
+                        input.link(state, conn, selection).await?
+                    } else {
+                        None
+                    }
+                };
+                if let Some(link) = link {
+                    pending.push(link);
+                }
+            }
+            if let Some(project) = self.visit_project(conn, &visit.project, steps).await? {
+                let selection = visit.selection.as_ref().map(Selection::for_project_link);
+                let service_links = project.services.iter().flat_map(|services| &services.links);
+                // Push in reverse so metadata links precede service links, which
+                // in turn precede the package's own _link.
+                pending.extend(
+                    project
+                        .links
+                        .iter()
+                        .chain(service_links)
+                        .rev()
+                        .map(|name| Visit {
+                            project: name.clone(),
+                            selection: selection.clone(),
+                        }),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn is_remote(&self, state: &SrcstoreState, name: &ProjectName) -> bool {
+        self.projects
+            .get(name)
+            .and_then(Option::as_ref)
+            .is_some_and(|project| project.shard != state.shard().id.0)
+    }
+
+    async fn load_project(
+        &mut self,
+        conn: &mut PgConnection,
+        name: &ProjectName,
+    ) -> Result<(), ApiError> {
+        if self.projects.contains_key(name) {
+            return Ok(());
+        }
+        if self.projects.len() == MAX_INHERITED_INPUTS {
+            return Err(invalid_plan("too many inherited service projects"));
+        }
+        let project = PgProjects
+            .get_by_name(conn, name)
+            .await
+            .map_err(database_error)?;
+        let input = match project {
+            Some(project) => Some(ProjectInput {
+                id: project.id,
+                shard: project.src_shard_id,
+                links: project_links(conn, project.id).await?,
+                services: None,
+            }),
+            None => None,
+        };
+        if input.is_some() {
             self.hops.push(ServiceTarget {
                 project: name.clone(),
                 package: None,
             });
-            let Some(project) = project else {
-                self.projects.insert(name, None);
-                continue;
-            };
-            if !self.visited.insert(project.id) {
-                continue;
-            }
-            if self.visited.len() > MAX_INHERITANCE_DEPTH {
-                return Err(invalid_plan("too many inherited service projects"));
-            }
-            let links = project_links(conn, project.id).await?;
+        }
+        self.projects.insert(name.clone(), input);
+        Ok(())
+    }
+
+    async fn visit_project(
+        &mut self,
+        conn: &mut PgConnection,
+        name: &ProjectName,
+        steps: &mut Vec<ServiceStep>,
+    ) -> Result<Option<&ProjectInput>, ApiError> {
+        let Some(project) = self.projects.get_mut(name).and_then(Option::as_mut) else {
+            return Ok(None);
+        };
+        if project.services.is_none() {
             let definition = PgProjectServices
                 .get(conn, project.id, None)
                 .await
                 .map_err(database_error)?;
+            let mut links = Vec::new();
             if let Some(definition) = &definition
                 && let Some(bytes) = &definition.content
             {
@@ -262,52 +360,134 @@ impl Scan {
                     project_id: project.id,
                     rev: definition.rev,
                 });
-                // OBS gives project metadata links priority over service links, regardless
-                // of where the latter appear among the document's local service entries.
-                pending.extend(
-                    document
-                        .links()
-                        .iter()
-                        .rev()
-                        .map(|link| link.project.clone()),
-                );
+                links.extend(document.links().iter().map(|link| link.project.clone()));
             }
-            pending.extend(links.iter().rev().cloned());
-            self.projects.insert(
-                name,
-                Some(ProjectInput {
-                    id: project.id,
-                    definition: definition.map(|definition| definition.rev),
-                    links,
-                }),
-            );
+            project.services = Some(ProjectServicesInput {
+                rev: definition.map(|definition| definition.rev),
+                links,
+            });
         }
-        Ok(())
+        Ok(Some(project))
     }
 
+    async fn resolve_package(
+        &mut self,
+        conn: &mut PgConnection,
+        project: &ProjectName,
+        selection: &Selection,
+    ) -> Result<Option<usize>, ApiError> {
+        let mut pending = vec![project.clone()];
+        let mut seen = HashSet::new();
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            self.load_project(conn, &name).await?;
+            let project = self.projects[&name].as_ref();
+            let index = if let Some(index) = self.packages.iter().position(|input| {
+                input.project == name
+                    && input.package == selection.package
+                    && input.target == selection.target
+            }) {
+                index
+            } else {
+                if self.packages.len() == MAX_INHERITED_INPUTS {
+                    return Err(invalid_plan("too many inherited service packages"));
+                }
+                let project_id = project.map(|project| project.id);
+                let snapshot =
+                    PackageSnapshot::read(conn, project_id, &selection.package, &selection.target)
+                        .await?;
+                if snapshot.id.is_some() {
+                    let hop = ServiceTarget {
+                        project: name.clone(),
+                        package: Some(selection.package.clone()),
+                    };
+                    if !self.hops.contains(&hop) {
+                        self.hops.push(hop);
+                    }
+                }
+                let index = self.packages.len();
+                self.packages.push(PackageInput {
+                    project: name,
+                    package: selection.package.clone(),
+                    target: selection.target.clone(),
+                    project_id,
+                    snapshot,
+                });
+                index
+            };
+            if self.packages[index].snapshot.id.is_some() {
+                return Ok(Some(index));
+            }
+            if let Some(project) = project {
+                pending.extend(project.links.iter().rev().cloned());
+            }
+        }
+        Ok(None)
+    }
+
+    /// Fence missing names and lock project rows before package rows, in stable order.
+    /// The caller still locks its own package to read HEAD when there are no other packages.
     pub(super) async fn lock_projects<'scan>(
         tx: &mut PgTransaction<'_>,
-        root: i64,
+        root_project: i64,
+        root_package: i64,
         scans: impl IntoIterator<Item = &'scan Self>,
     ) -> Result<bool, ApiError> {
-        let mut ids = BTreeSet::from([root]);
+        let mut missing_projects = BTreeSet::new();
+        let mut project_ids = BTreeSet::from([root_project]);
+        let mut package_ids = BTreeSet::from([root_package]);
+        let mut missing_package = false;
         for scan in scans {
-            ids.extend(scan.projects.values().flatten().map(|input| input.id));
-            ids.extend(scan.packages.iter().filter_map(|input| input.project_id));
-        }
-        // The ordinary package commit lock already protects the parent against both
-        // definition writes and deletion, without serializing unrelated packages.
-        if ids.len() == 1 {
-            return Ok(true);
-        }
-        for id in ids {
-            match PgProjects.lock(tx, id).await {
-                Ok(_) => {}
-                Err(ProjectError::NotFound) if id != root => return Ok(false),
-                Err(ProjectError::NotFound) => {
-                    return Err(not_found("project_not_found", "source project not found"));
+            for (name, input) in &scan.projects {
+                match input {
+                    Some(project) => {
+                        project_ids.insert(project.id);
+                    }
+                    None => {
+                        missing_projects.insert(name);
+                    }
                 }
-                Err(err) => return Err(database_error(err)),
+            }
+            for input in &scan.packages {
+                if let Some(id) = input.snapshot.id {
+                    package_ids.insert(id);
+                } else if input.project_id.is_some() {
+                    missing_package = true;
+                }
+            }
+        }
+        for name in missing_projects {
+            advisory::xact_lock(tx, "source-project-name", name.as_str())
+                .await
+                .map_err(database_error)?;
+        }
+        // A missing package has no row to lock. Its creator or restorer takes
+        // a shared lock on the parent, so take an exclusive lock on that parent.
+        // Without a missing package, same-project commits can share their parent lock.
+        if project_ids.len() > 1 || missing_package {
+            for id in project_ids {
+                match PgProjects.lock(tx, id).await {
+                    Ok(_) => {}
+                    Err(ProjectError::NotFound) if id != root_project => return Ok(false),
+                    Err(ProjectError::NotFound) => {
+                        return Err(not_found("project_not_found", "source project not found"));
+                    }
+                    Err(err) => return Err(database_error(err)),
+                }
+            }
+        }
+        if package_ids.len() > 1 {
+            for id in package_ids {
+                match PgPackages.lock(tx, id).await {
+                    Ok(_) => {}
+                    Err(PackageError::NotFound) if id != root_package => return Ok(false),
+                    Err(PackageError::NotFound) => {
+                        return Err(not_found("package_not_found", "source package not found"));
+                    }
+                    Err(err) => return Err(database_error(err)),
+                }
             }
         }
         Ok(true)
@@ -320,15 +500,20 @@ impl Scan {
                 .await
                 .map_err(database_error)?;
             match (input, project) {
-                (Some(input), Some(project)) if input.id == project.id => {
-                    let definition = PgProjectServices
-                        .get(conn, project.id, None)
-                        .await
-                        .map_err(database_error)?;
-                    if input.definition != definition.map(|definition| definition.rev)
-                        || input.links != project_links(conn, project.id).await?
-                    {
+                (Some(input), Some(project))
+                    if input.id == project.id && input.shard == project.src_shard_id =>
+                {
+                    if input.links != project_links(conn, project.id).await? {
                         return Ok(false);
+                    }
+                    if let Some(services) = &input.services {
+                        let definition = PgProjectServices
+                            .get(conn, project.id, None)
+                            .await
+                            .map_err(database_error)?;
+                        if services.rev != definition.map(|definition| definition.rev) {
+                            return Ok(false);
+                        }
                     }
                 }
                 (None, None) => {}
@@ -336,15 +521,10 @@ impl Scan {
             }
         }
         for input in &self.packages {
-            let current = PackageInput::read(
-                conn,
-                input.project.clone(),
-                input.package.clone(),
-                input.target.clone(),
-            )
-            .await?
-            .0;
-            if *input != current {
+            let current =
+                PackageSnapshot::read(conn, input.project_id, &input.package, &input.target)
+                    .await?;
+            if input.snapshot != current {
                 return Ok(false);
             }
         }
@@ -362,9 +542,14 @@ impl Scan {
             .map(|(name, input)| {
                 (
                     name,
-                    input
-                        .as_ref()
-                        .map(|input| (input.id, input.definition, &input.links)),
+                    input.as_ref().map(|input| {
+                        (
+                            input.id,
+                            input.shard,
+                            input.services.as_ref().map(|services| services.rev),
+                            &input.links,
+                        )
+                    }),
                 )
             })
             .collect::<Vec<_>>();
@@ -381,10 +566,11 @@ impl Scan {
                     &input.project,
                     &input.package,
                     input.project_id,
-                    input.package_id,
+                    input.snapshot.id,
                     selector,
                     input
                         .snapshot
+                        .revision
                         .as_ref()
                         .map(|snapshot| (snapshot.rev, &snapshot.digest)),
                 )
@@ -410,11 +596,7 @@ impl Scan {
         head: Option<&SourceRevision>,
     ) -> Result<bool, ApiError> {
         let root = head.map(|head| (package_id, head.rev));
-        let inherited = self
-            .packages
-            .iter()
-            .filter_map(|input| Some((input.package_id?, input.snapshot.as_ref()?.rev?)));
-        for (package, rev) in root.into_iter().chain(inherited) {
+        for (package, rev) in root.into_iter().chain(self.linked_results.iter().copied()) {
             if services::get(conn, RunSelector::Revision(package, rev))
                 .await
                 .map_err(database_error)?
@@ -427,27 +609,53 @@ impl Scan {
     }
 }
 
+impl Selection {
+    fn for_project_link(&self) -> Self {
+        Self {
+            source_chain: false,
+            ..self.clone()
+        }
+    }
+}
+
 impl PackageInput {
+    async fn link(
+        &self,
+        state: &SrcstoreState,
+        conn: &mut PgConnection,
+        selection: &Selection,
+    ) -> Result<Option<Visit>, ApiError> {
+        let (Some(id), Some(revision)) = (self.snapshot.id, &self.snapshot.revision) else {
+            return Ok(None);
+        };
+        let entries = read_tree(conn, id, &revision.digest).await?;
+        if let Some(inner) = marker(&entries, PseudoEntry::Link)
+            && let Some(local) = marker(&entries, PseudoEntry::Local)
+        {
+            let local = read_tree(conn, id, &local.clone().into()).await?;
+            return link_visit(state, &self.project, selection, &local, Some(inner)).await;
+        }
+        link_visit(state, &self.project, selection, &entries, None).await
+    }
+}
+
+impl PackageSnapshot {
     async fn read(
         conn: &mut PgConnection,
-        project: ProjectName,
-        package: PackageName,
-        target: TargetRef,
-    ) -> Result<(Self, Option<i64>), ApiError> {
-        let owner = PgProjects
-            .get_by_name(conn, &project)
-            .await
-            .map_err(database_error)?;
-        let package_id = if let Some(owner) = &owner {
+        project_id: Option<i64>,
+        package: &PackageName,
+        target: &TargetRef,
+    ) -> Result<Self, ApiError> {
+        let id = if let Some(project_id) = project_id {
             PgPackages
-                .get_by_name(conn, owner.id, &package)
+                .get_by_name(conn, project_id, package)
                 .await
                 .map_err(database_error)?
                 .map(|package| package.id)
         } else {
             None
         };
-        let snapshot = match (package_id, &target) {
+        let revision = match (id, target) {
             (Some(id), TargetRef::Latest) => revision(conn, id, RevisionSelector::Latest).await?,
             (Some(id), TargetRef::Number(rev)) if rev.get() != 0 => {
                 revision(conn, id, RevisionSelector::Number(*rev)).await?
@@ -482,19 +690,7 @@ impl PackageInput {
             }
             _ => None,
         };
-        let project_id = owner.as_ref().map(|project| project.id);
-        let shard = owner.map(|project| project.src_shard_id);
-        Ok((
-            Self {
-                project,
-                package,
-                target,
-                project_id,
-                package_id,
-                snapshot,
-            },
-            shard,
-        ))
+        Ok(Self { id, revision })
     }
 }
 
@@ -532,17 +728,49 @@ fn find<'a>(entries: &'a [TreeEntry], name: &str) -> Option<&'a TreeEntry> {
     entries.iter().find(|entry| entry.name() == name)
 }
 
-async fn read_link(
+async fn link_visit(
     state: &SrcstoreState,
-    package: &PackageName,
+    project: &ProjectName,
+    selection: &Selection,
     entries: &[TreeEntry],
-) -> Result<Option<obsr_model::xml::Link>, ApiError> {
+    pinned: Option<&obsr_model::types::Md5>,
+) -> Result<Option<Visit>, ApiError> {
     let Some(link) = find(entries, "_link") else {
         return Ok(None);
     };
-    let bytes = read_plan_blob(state, package, link, crate::link::patch::MAX_BYTES as u64).await?;
+    let bytes = read_plan_blob(
+        state,
+        &selection.package,
+        link,
+        crate::link::patch::MAX_BYTES as u64,
+    )
+    .await?;
     // Broken links remain check-in-able. Link expansion reports their diagnostic.
-    Ok(bytes.and_then(|bytes| spec::parse(&bytes).ok()))
+    let Some(link) = bytes.and_then(|bytes| spec::parse(&bytes).ok()) else {
+        return Ok(None);
+    };
+    let target = match pinned {
+        Some(digest) => TargetRef::Tree(digest.clone().into()),
+        None => {
+            let Ok(target) =
+                TargetRef::parse(link.rev.as_ref().map_or("latest", |rev| rev.as_str()))
+            else {
+                return Ok(None);
+            };
+            target
+        }
+    };
+    Ok(Some(Visit {
+        project: link.project.unwrap_or_else(|| project.clone()),
+        selection: Some(Selection {
+            package: link.package.map_or_else(
+                || selection.package.clone(),
+                |name| PackageName::try_from(name.as_str()).expect("validated link target"),
+            ),
+            target,
+            source_chain: selection.source_chain,
+        }),
+    }))
 }
 
 async fn read_tree(

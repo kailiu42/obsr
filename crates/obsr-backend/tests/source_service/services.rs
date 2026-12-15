@@ -1,13 +1,16 @@
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use obsr_backend::source::{ServiceAccess, SourceFuture};
+use obsr_db::events::{self, EventConsumer, NewEvent};
 use obsr_db::source::project_services::NewProjectService;
 use obsr_db::source::revisions::{PgSources, PseudoEntry, SourceRepository, TreeEntry};
 use obsr_db::source::services::{
     self, Failure, Outcome, Receipt, RunSelector, RunState, ServiceRun,
 };
 use obsr_db::tasks::PgTaskQueue;
+use obsr_model::events::{EventPayload, SourceChangedV1, SourceServiceChangedV1};
 use obsr_model::service::ServiceMode;
 use obsr_model::xml::{Services, directory::ServiceInfo};
 use tokio::sync::Notify;
@@ -176,6 +179,7 @@ async fn merge_service_preserves_upload_and_cannot_commit_twice_from_the_same_ma
             &fixture.project,
             &fixture.package,
             commit(&fixture.user),
+            Some(&run.mark),
             &Allow,
         )
         .await
@@ -194,6 +198,7 @@ async fn merge_service_preserves_upload_and_cannot_commit_twice_from_the_same_ma
         &fixture.project,
         &fixture.package,
         commit(&fixture.user),
+        Some(&run.mark),
         &gate,
     );
     tokio::pin!(stale);
@@ -206,6 +211,7 @@ async fn merge_service_preserves_upload_and_cannot_commit_twice_from_the_same_ma
             &fixture.project,
             &fixture.package,
             commit(&fixture.user),
+            Some(&run.mark),
             &Allow,
         )
         .await?;
@@ -246,6 +252,230 @@ async fn merge_service_preserves_upload_and_cannot_commit_twice_from_the_same_ma
 }
 
 #[tokio::test]
+async fn merge_service_rejects_an_expected_mark_from_a_deleted_incarnation() -> anyhow::Result<()> {
+    let mut fixture = Fixture::new().await?;
+    let service = fixture.service();
+    fixture.commit_plan(service.as_ref()).await?;
+    let observed = fixture.head_run(1).await?;
+    let output = fixture
+        .put_output("_service:set_version:example.txt", b"original")
+        .await?;
+    fixture.finish_success(&observed, [output]).await?;
+    service
+        .delete_package(&fixture.project, &fixture.package)
+        .await?;
+    fixture.package_id = service
+        .create_package(
+            &fixture.project,
+            &fixture.package,
+            meta_update(
+                &PackageMetaSpec::default(),
+                br#"<package name="sample" project="ServiceTest"/>"#,
+                &fixture.user,
+            ),
+        )
+        .await?
+        .id;
+    // Identical first revisions within one second have the same OBS mark.
+    // Give the replacement distinct service input, independent of wall time.
+    let name = "_service".parse()?;
+    service
+        .upload_file_authorized(
+            &fixture.project,
+            &fixture.package,
+            upload(&name, UploadTarget::Commit, commit(&fixture.user)),
+            body([br#"<services><service name="set_version"/></services>"#.as_slice()]),
+            &Allow,
+        )
+        .await?;
+    let replacement = fixture.head_run(1).await?;
+    assert_eq!(replacement.rev, observed.rev);
+    assert_ne!(replacement.mark, observed.mark);
+    let output = fixture
+        .put_output("_service:set_version:example.txt", b"replacement")
+        .await?;
+    fixture.finish_success(&replacement, [output]).await?;
+
+    let options = CommitOptions {
+        expected_rev: Some(observed.rev),
+        ..commit(&fixture.user)
+    };
+    let rejected = service
+        .merge_service(
+            &fixture.project,
+            &fixture.package,
+            options,
+            Some(&observed.mark),
+            &Allow,
+        )
+        .await
+        .expect_err("the same revision now belongs to a different successful run");
+    assert_eq!(rejected.kind, SourceErrorKind::Conflict);
+    let history = service.history(&fixture.project, &fixture.package).await?;
+    assert_eq!(history.revisions.len(), 1);
+    assert_eq!(history.revisions[0].srcmd5, replacement.srcmd5);
+    let merged = service
+        .merge_service(
+            &fixture.project,
+            &fixture.package,
+            options,
+            Some(&replacement.mark),
+            &Allow,
+        )
+        .await?;
+    assert_eq!(merged.rev, Rev::new(2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_commit_rejects_denied_or_stale_first_link_without_writes() -> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let service = fixture.service();
+    let (base, target) = fixture.private_link_target(service.as_ref()).await?;
+    let link = "_link".parse()?;
+    let upload = upload(&link, UploadTarget::Commit, commit(&fixture.user));
+    let deny = Deny(&base, Some(&target));
+    let error = service
+        .upload_file_authorized(
+            &fixture.project,
+            &fixture.package,
+            upload,
+            body([PRIVATE_LINK]),
+            &deny,
+        )
+        .await
+        .expect_err("the first _link introduces a dependency not in HEAD");
+    assert_eq!(error.code, "forbidden");
+    let error = service
+        .upload_file(
+            &fixture.project,
+            &fixture.package,
+            upload,
+            body([PRIVATE_LINK]),
+        )
+        .await
+        .expect_err("the ordinary facade without a callback must fail closed");
+    assert_eq!(error.kind, SourceErrorKind::Forbidden);
+    assert_eq!(error.code, "service_authorization_required");
+    fixture.assert_uncommitted(service.as_ref(), None).await?;
+
+    let gate = Gate::default();
+    let pending = service.upload_file_authorized(
+        &fixture.project,
+        &fixture.package,
+        upload,
+        body([PRIVATE_LINK]),
+        &gate,
+    );
+    tokio::pin!(pending);
+    tokio::select! {
+        result = &mut pending => panic!("commit should authorize its dependencies first: {result:?}"),
+        result = timeout(WAIT, gate.entered.notified()) => result?,
+    }
+    service
+        .put_project_service_definition(
+            &base,
+            NewProjectService {
+                content: Some(BUILD_TIME),
+                user_login: &fixture.user,
+            },
+        )
+        .await?;
+    gate.proceed.notify_one();
+    assert_eq!(
+        timeout(WAIT, pending)
+            .await?
+            .expect_err("inherited service inputs changed after preview")
+            .kind,
+        SourceErrorKind::Conflict
+    );
+    fixture.assert_uncommitted(service.as_ref(), None).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn commit_filelist_authorizes_the_autocommit_upload_before_writing_either_tree()
+-> anyhow::Result<()> {
+    let fixture = Fixture::new().await?;
+    let service = fixture.service();
+    let (base, target) = fixture.private_link_target(service.as_ref()).await?;
+    let deny = Deny(&base, Some(&target));
+    let link = "_link".parse()?;
+    let options = commit(&fixture.user);
+    let staged = service
+        .upload_file(
+            &fixture.project,
+            &fixture.package,
+            upload(&link, UploadTarget::Upload, options),
+            body([PRIVATE_LINK]),
+        )
+        .await?
+        .directory
+        .expect("the link is staged");
+    let file = "hello.txt".parse()?;
+    let mut request = FileListCommit {
+        entries: vec![CommitEntry {
+            name: file,
+            md5: FILE_MD5.parse()?,
+            hash: None,
+        }],
+        validate: true,
+        target: CommitTarget::Revision,
+        commit: options,
+    };
+    let missing = service
+        .commit_filelist_authorized(&fixture.project, &fixture.package, request.clone(), &deny)
+        .await?;
+    assert_eq!(missing.error.as_deref(), Some("missing"));
+    assert_eq!(entry(&missing, "hello.txt").md5, Some(FILE_MD5.parse()?));
+    service
+        .upload_file(
+            &fixture.project,
+            &fixture.package,
+            upload(&request.entries[0].name, UploadTarget::Repository, options),
+            body([FILE]),
+        )
+        .await?;
+    request.validate = false;
+    let error = service
+        .commit_filelist_authorized(&fixture.project, &fixture.package, request.clone(), &deny)
+        .await
+        .expect_err("the submitted file list has no link, but its autocommit upload does");
+    assert_eq!(error.code, "forbidden");
+    let error = service
+        .commit_filelist(&fixture.project, &fixture.package, request.clone())
+        .await
+        .expect_err("autocommit must not implicitly authorize the link");
+    assert_eq!(error.code, "service_authorization_required");
+    let error = service
+        .commit_upload_authorized(&fixture.project, &fixture.package, options, &deny)
+        .await
+        .expect_err("committing a staged upload directly also requires access");
+    assert_eq!(error.code, "forbidden");
+    let staged_digest = linkinfo(&staged)
+        .lsrcmd5
+        .as_ref()
+        .expect("local upload digest");
+    fixture
+        .assert_uncommitted(service.as_ref(), Some(staged_digest))
+        .await?;
+    service
+        .commit_filelist_authorized(&fixture.project, &fixture.package, request, &Allow)
+        .await?;
+    let history = service.history(&fixture.project, &fixture.package).await?;
+    assert_eq!(
+        history.revisions.len(),
+        2,
+        "the upload precedes the file list"
+    );
+    assert_eq!(
+        fixture.head_run(1).await?.srcmd5,
+        history.revisions[0].srcmd5
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn get_project_services_authorizes_inheritance_and_excludes_package_services()
 -> anyhow::Result<()> {
     let fixture = Fixture::new().await?;
@@ -275,11 +505,12 @@ async fn get_project_services_authorizes_inheritance_and_excludes_package_servic
     fixture.commit_plan(service.as_ref()).await?;
     let link = "_link".parse()?;
     service
-        .upload_file(
+        .upload_file_authorized(
             &fixture.project,
             &fixture.package,
             upload(&link, UploadTarget::Commit, commit(&fixture.user)),
-            body([br#"<link project="Inherited" package="target"/>"#]),
+            body([PRIVATE_LINK]),
+            &Allow,
         )
         .await?;
     let error = service
@@ -322,6 +553,7 @@ async fn get_project_services_authorizes_inheritance_and_excludes_package_servic
 }
 
 const PROJECT_LINK: &[u8] = br#"<services><link project="Inherited"/></services>"#;
+const PRIVATE_LINK: &[u8] = br#"<link project="Inherited" package="target"/>"#;
 
 struct Allow;
 
@@ -425,17 +657,7 @@ impl Fixture {
     }
 
     async fn link_project(&self, service: &dyn SourceService) -> anyhow::Result<ProjectName> {
-        let base = "Inherited".parse()?;
-        service
-            .create_project(
-                &base,
-                meta_update(
-                    &ProjectMetaSpec::default(),
-                    br#"<project name="Inherited"/>"#,
-                    &self.user,
-                ),
-            )
-            .await?;
+        let base = self.inherited_package(service, &self.package).await?;
         service
             .put_project_service_definition(
                 &self.project,
@@ -448,14 +670,142 @@ impl Fixture {
         Ok(base)
     }
 
+    async fn private_link_target(
+        &self,
+        service: &dyn SourceService,
+    ) -> anyhow::Result<(ProjectName, PackageName)> {
+        let target = "target".parse()?;
+        let base = self.inherited_package(service, &target).await?;
+        service
+            .put_project_service_definition(
+                &base,
+                NewProjectService {
+                    content: Some(ACTIVE_PLAN),
+                    user_login: &self.user,
+                },
+            )
+            .await?;
+        Ok((base, target))
+    }
+
+    async fn inherited_package(
+        &self,
+        service: &dyn SourceService,
+        package: &PackageName,
+    ) -> anyhow::Result<ProjectName> {
+        let base = "Inherited".parse()?;
+        service
+            .create_project(
+                &base,
+                meta_update(
+                    &ProjectMetaSpec::default(),
+                    br#"<project name="Inherited"/>"#,
+                    &self.user,
+                ),
+            )
+            .await?;
+        let xml = format!(r#"<package project="{base}" name="{package}"/>"#);
+        service
+            .create_package(
+                &base,
+                package,
+                meta_update(&PackageMetaSpec::default(), xml.as_bytes(), &self.user),
+            )
+            .await?;
+        let name = "base.txt".parse()?;
+        service
+            .upload_file(
+                &base,
+                package,
+                upload(&name, UploadTarget::Commit, commit(&self.user)),
+                body([b"base"]),
+            )
+            .await?;
+        Ok(base)
+    }
+
+    async fn assert_uncommitted(
+        &self,
+        service: &dyn SourceService,
+        upload: Option<&SrcMd5>,
+    ) -> anyhow::Result<()> {
+        let db = self.db.db();
+        assert!(
+            service
+                .history(&self.project, &self.package)
+                .await?
+                .revisions
+                .is_empty(),
+            "the rejected commit must leave source history unchanged",
+        );
+        {
+            let mut conn = db.pool().acquire().await?;
+            let stored = PgSources.get_upload(&mut conn, self.package_id).await?;
+            assert_eq!(
+                stored.as_ref(),
+                upload,
+                "the upload pointer must not change"
+            );
+        }
+        assert!(
+            PgTaskQueue::new(db)
+                .claim(services::QUEUE, 1, Duration::from_secs(60), RUNNER)
+                .await?
+                .is_empty(),
+            "the rejected commit must not enqueue services",
+        );
+        // A negative assertion is meaningful only after the consumer's low
+        // watermark has advanced past the attempted commit.
+        let barrier = events::append(
+            &mut *db.pool().acquire().await?,
+            &NewEvent {
+                kind: "test.barrier",
+                version: 1,
+                payload: &serde_json::json!({}),
+            },
+        )
+        .await?;
+        let kinds = [
+            SourceChangedV1::TYPE.to_owned(),
+            SourceServiceChangedV1::TYPE.to_owned(),
+            "test.barrier".to_owned(),
+        ];
+        let consumer = EventConsumer::register(db.pool(), "ordinary-commit", Some(&kinds)).await?;
+        let batch = timeout(WAIT, async {
+            loop {
+                let batch = consumer
+                    .begin(NonZeroU32::new(100).expect("positive limit"))
+                    .await?;
+                if batch.events().iter().any(|event| event.id == barrier) {
+                    return Ok::<_, anyhow::Error>(batch);
+                }
+                batch.rollback().await?;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        assert!(
+            !batch.events().iter().any(|event| {
+                event.payload["project"].as_str() == Some(self.project.as_str())
+                    && event.payload["package"].as_str() == Some(self.package.as_str())
+                    && (event.kind == SourceServiceChangedV1::TYPE
+                        || event.payload["change"].as_str() == Some("commit"))
+            }),
+            "the rejected commit must not emit source revision or service events",
+        );
+        batch.rollback().await?;
+        Ok(())
+    }
+
     async fn commit_plan(&self, service: &dyn SourceService) -> anyhow::Result<Directory> {
         let name = "_service".parse()?;
         Ok(service
-            .upload_file(
+            .upload_file_authorized(
                 &self.project,
                 &self.package,
                 upload(&name, UploadTarget::Commit, commit(&self.user)),
                 body([ACTIVE_PLAN]),
+                &Allow,
             )
             .await?
             .directory

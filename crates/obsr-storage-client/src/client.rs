@@ -256,8 +256,49 @@ impl StorageClient {
         package: &PackageName,
         request: &PackageCommitRequest,
     ) -> Result<PackageCommitResponse, ClientError> {
-        self.post_package(project, package, routes::source_commit_url, request)
+        self.post_package(project, package, routes::source_commit_url, request, None)
             .await
+    }
+
+    /// Resolves authorization targets for an ordinary numbered commit before mutation.
+    ///
+    /// # Errors
+    /// Returns a routing, transport, status or metadata error.
+    pub async fn preview_commit(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        request: &PackageCommitRequest,
+    ) -> Result<crate::v1::CommitPreview, ClientError> {
+        self.post_package(
+            project,
+            package,
+            routes::source_commit_preview_url,
+            request,
+            None,
+        )
+        .await
+    }
+
+    /// Commits exactly the proposed trees whose dependencies the caller authorized.
+    ///
+    /// # Errors
+    /// Returns a conflict for a stale preview, or a routing, transport or metadata error.
+    pub async fn commit_authorized(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        request: &PackageCommitRequest,
+        fingerprint: &Sha256,
+    ) -> Result<PackageCommitResponse, ClientError> {
+        self.post_package(
+            project,
+            package,
+            routes::source_commit_url,
+            request,
+            Some(fingerprint),
+        )
+        .await
     }
 
     /// Discovers the service plan snapshot and ordered resources requiring authorization.
@@ -269,7 +310,7 @@ impl StorageClient {
         project: &ProjectName,
         package: &PackageName,
     ) -> Result<crate::v1::ServicePlanPreview, ClientError> {
-        self.post_package(project, package, routes::source_services_url, &())
+        self.post_package(project, package, routes::source_services_url, &(), None)
             .await
     }
 
@@ -285,7 +326,7 @@ impl StorageClient {
         package: &PackageName,
         request: &ExpandRequest,
     ) -> Result<ExpandResponse, ClientError> {
-        self.post_package(project, package, routes::source_expand_url, request)
+        self.post_package(project, package, routes::source_expand_url, request, None)
             .await
     }
 
@@ -295,13 +336,16 @@ impl StorageClient {
         package: &PackageName,
         url: impl FnOnce(&Url, &ProjectName, &PackageName) -> Result<Url, RouteError>,
         request: &impl Serialize,
+        fingerprint: Option<&Sha256>,
     ) -> Result<T, ClientError> {
         let body = encode_json(request, MAX_PACKAGE_JSON_BYTES)?;
         let endpoint = self.router.route(project, ShardKind::Source).await?;
         let url = url(&endpoint.internal_url, project, package)?;
-        let response = self
-            .request(Method::POST, url)
-            .await?
+        let mut post = self.request(Method::POST, url).await?;
+        if let Some(fingerprint) = fingerprint {
+            post = post.header(crate::v1::OBSR_SERVICE_PLAN, fingerprint.as_str());
+        }
+        let response = post
             .header(header::CONTENT_TYPE, "application/json")
             .body(body)
             .send()

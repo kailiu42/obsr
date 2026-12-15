@@ -17,7 +17,7 @@ use obsr_model::events::{EventPayload, SourceServiceChangedV1};
 use obsr_model::service::{MAX_SERVICE_BYTES, ServiceMark, ServiceMode, ServicePlan};
 use obsr_model::types::{FileName, Md5, PackageName, ProjectName, Rev, SrcMd5};
 use obsr_model::xml::{Services, services as service_xml};
-use obsr_storage_client::v1::{CommitEntry, ExpandServiceState, ServicePlanPreview};
+use obsr_storage_client::v1::{CommitEntry, ExpandServiceState, ServicePlanPreview, ServiceTarget};
 use obsr_storage_client::{ClientError, StorageClient};
 use tokio::sync::OnceCell;
 
@@ -63,12 +63,20 @@ pub(super) async fn discover(
         .discover_services(project, package)
         .await
         .map_err(command_error)?;
-    for target in &preview.authorization {
+    authorize(&preview.authorization, access).await?;
+    Ok(preview)
+}
+
+pub(super) async fn authorize(
+    dependencies: &[ServiceTarget],
+    access: &dyn ServiceAccess,
+) -> Result<(), SourceServiceError> {
+    for target in dependencies {
         access
             .check(&target.project, target.package.as_ref())
             .await?;
     }
-    Ok(preview)
+    Ok(())
 }
 
 pub(super) fn command_error(error: ClientError) -> SourceServiceError {

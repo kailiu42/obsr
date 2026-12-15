@@ -12,6 +12,61 @@ use super::*;
 const DEADLINE: Duration = Duration::from_secs(5);
 
 #[tokio::test]
+async fn missing_source_project_stays_absent_until_the_reader_commits() {
+    let f = Fixture::start().await;
+    let name: ProjectName = "MissingSource".parse().expect("project");
+    let spec = ProjectMetaSpec::default();
+    for restore in [false, true] {
+        if restore {
+            f.service
+                .delete_project(&name)
+                .await
+                .expect("archive project");
+        }
+        let mut tx = f.db.db().pool().begin().await.expect("link reader");
+        obsr_db::advisory::xact_lock(&mut tx, "source-project-name", name.as_str())
+            .await
+            .expect("lock absent project");
+        let pid = backend_pid(&mut tx).await;
+        let mut writer = pin!(async {
+            if restore {
+                f.service.undelete_project(&name).await
+            } else {
+                f.service
+                    .create_project(&name, meta_update(&spec, b"<project/>", &f.user))
+                    .await
+                    .map(|_| ())
+            }
+        });
+        timeout(DEADLINE, async {
+            tokio::select! {
+                result = &mut writer => panic!("writer bypassed name guard: {result:?}"),
+                _ = blocked_backend(&mut tx, pid) => {}
+            }
+            assert!(
+                PgProjects
+                    .get_by_name(&mut tx, &name)
+                    .await
+                    .expect("read project")
+                    .is_none()
+            );
+            tx.commit().await.expect("release name guard");
+            writer.await.expect("publish project");
+        })
+        .await
+        .expect("writer waits until reader commits");
+    }
+    f.close().await;
+}
+
+async fn backend_pid(tx: &mut PgTransaction<'_>) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut **tx)
+        .await
+        .expect("read backend PID")
+}
+
+#[tokio::test]
 async fn project_delete_sees_development_reference_committed_by_waited_on_writer() {
     let fixture = Fixture::start().await;
     let spec = fixture.devel_spec();
@@ -177,10 +232,7 @@ async fn assert_restore_blocks(
     code: &str,
 ) {
     let before = projects::checkpoint(db).await;
-    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *restore)
-        .await
-        .expect("restore pid");
+    let pid = backend_pid(&mut restore).await;
     let result = timeout(DEADLINE, async {
         tokio::select! {
             result = &mut delete => panic!("delete bypassed pending restore: {result:?}"),
@@ -213,10 +265,7 @@ async fn run_in_lock_order(
             .execute(&mut *gate)
             .await
             .expect("hold the audit gate");
-        let gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *gate)
-            .await
-            .expect("read the audit gate's backend PID");
+        let gate_pid = backend_pid(&mut gate).await;
 
         let mut first = pin!(first);
         let first_pid = tokio::select! {

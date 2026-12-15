@@ -6,7 +6,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use bytes::Bytes;
-use obsr_db::events::{Event, EventConsumer};
+use obsr_db::events::{self, Event, EventConsumer, NewEvent};
 use obsr_db::lease::Claim;
 use obsr_db::pool::Db;
 use obsr_db::source::packages::{PackageRepository, PgPackages};
@@ -31,8 +31,8 @@ use obsr_storage_client::v1::services::{
     ServiceFinishOutcome, ServiceFinishRequest, ServiceInput, ServiceManifest, ServiceOutputFile,
 };
 use obsr_storage_client::v1::{
-    CommitEntry, CommitFiles, CommitTarget, ExpandRequest, ExpandResponse, PackageCommitRequest,
-    PackageCommitResponse, ServicePlanPreview,
+    CommitEntry, CommitFiles, CommitPreview, CommitTarget, ExpandRequest, ExpandResponse,
+    OBSR_SERVICE_PLAN, PackageCommitRequest, PackageCommitResponse, ServicePlanPreview,
 };
 use obsr_storage_client::{BlobInfo, ShardCatalog, ShardId};
 use serde::Serialize;
@@ -259,9 +259,45 @@ impl Fixture {
         .await
     }
 
+    pub async fn preview_commit(
+        &self,
+        package: &Target,
+        request: &PackageCommitRequest,
+    ) -> CommitPreview {
+        self.send(
+            Method::POST,
+            &package_path(package, "commit-preview"),
+            SERVICE_TOKEN,
+            json_body(request),
+        )
+        .await
+        .json(StatusCode::OK)
+    }
+
+    pub async fn commit_with_plan(
+        &self,
+        package: &Target,
+        request: &PackageCommitRequest,
+        fingerprint: &obsr_model::types::Sha256,
+    ) -> Reply {
+        let request = Request::post(package_path(package, "commit"))
+            .header(header::AUTHORIZATION, format!("Bearer {SERVICE_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(OBSR_SERVICE_PLAN, fingerprint.as_str())
+            .body(json_body(request))
+            .expect("authorized commit");
+        serve(&self.app, request).await
+    }
+
     pub async fn checked_in(&self, package: &Target, files: CommitFiles, rev: Rev) -> SrcMd5 {
+        let proposed = request(files, CommitTarget::Revision);
+        let CommitPreview::Ready { fingerprint, .. } =
+            self.preview_commit(package, &proposed).await
+        else {
+            panic!("all files must be uploaded");
+        };
         let response = self
-            .commit(package, &request(files, CommitTarget::Revision))
+            .commit_with_plan(package, &proposed, &fingerprint)
             .await
             .json(StatusCode::OK);
         let PackageCommitResponse::Committed { revision, srcmd5 } = response else {
@@ -349,14 +385,43 @@ impl Fixture {
     }
 
     pub async fn outbox(&self) -> Vec<Event> {
-        let outbox = EventConsumer::register(self.db().pool(), "service-runs-test", None)
+        // Another test database on the same server can pin snapshot xmin.
+        // Only compare snapshots after a later transaction becomes visible.
+        const BARRIER: &str = "test.barrier";
+        let pool = self.db().pool();
+        let barrier = events::append(
+            &mut pool.acquire().await.expect("outbox writer"),
+            &NewEvent {
+                kind: BARRIER,
+                version: 1,
+                payload: &json!({}),
+            },
+        )
+        .await
+        .expect("append snapshot barrier");
+        let outbox = EventConsumer::register(pool, "service-runs-test", None)
             .await
             .expect("open test outbox consumer");
-        let batch = outbox
-            .begin(NonZeroU32::new(100).expect("positive event limit"))
-            .await
-            .expect("read outbox snapshot");
-        batch.events().to_vec()
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let batch = outbox
+                    .begin(NonZeroU32::new(100).expect("positive event limit"))
+                    .await
+                    .expect("read outbox snapshot");
+                if batch.events().iter().any(|event| event.id == barrier) {
+                    return batch
+                        .events()
+                        .iter()
+                        .filter(|event| event.kind != BARRIER)
+                        .cloned()
+                        .collect();
+                }
+                batch.rollback().await.expect("release snapshot");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("outbox watermark advanced beyond the snapshot")
     }
 
     pub async fn manifest(&self, attempt: &str) -> ServiceManifest {
@@ -479,6 +544,10 @@ pub async fn send(app: &Router, method: Method, path: &str, token: &str, body: B
         .uri(path)
         .body(body)
         .expect("test HTTP request");
+    serve(app, request).await
+}
+
+async fn serve(app: &Router, request: Request<Body>) -> Reply {
     let response = app.clone().oneshot(request).await.expect("serve request");
     Reply {
         status: response.status(),

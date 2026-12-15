@@ -8,13 +8,14 @@ use obsr_db::source::prjconf::{NewProjectConfig, ProjectConfigRevision};
 use obsr_db::source::project_services::{NewProjectService, ProjectServiceRevision};
 use obsr_db::source::projects::{Project, ProjectMetaSpec};
 use obsr_db::source::services::RunState;
+use obsr_model::service::ServiceMark;
 use obsr_model::types::{FileName, PackageName, ProjectName, Rev};
 use obsr_model::xml::directory::{DirectoryEntry, DirectoryItem};
 use obsr_model::xml::revision::Revision;
 use obsr_model::xml::{Directory, RevisionList, services as service_xml};
 use obsr_storage_client::StorageClient;
 use obsr_storage_client::v1::{
-    CommitEntry as WireEntry, CommitFiles, CommitTarget as WireTarget,
+    CommitEntry as WireEntry, CommitFiles, CommitPreview, CommitTarget as WireTarget,
     PackageCommitRequest as CommitRequest, PackageCommitResponse as CommitResponse,
 };
 
@@ -63,12 +64,36 @@ impl BackendSourceService {
         project: &ProjectName,
         package: &PackageName,
         request: CommitRequest,
+        access: Option<&dyn ServiceAccess>,
     ) -> Result<Directory, SourceServiceError> {
-        match self
-            .storage
-            .commit_package(project, package, &request)
-            .await?
-        {
+        let response = match access {
+            Some(access) if request.target == WireTarget::Revision => {
+                match self
+                    .storage
+                    .preview_commit(project, package, &request)
+                    .await
+                    .map_err(services::command_error)?
+                {
+                    CommitPreview::Ready {
+                        authorization,
+                        fingerprint,
+                    } => {
+                        services::authorize(&authorization, access).await?;
+                        self.storage
+                            .commit_authorized(project, package, &request, &fingerprint)
+                            .await
+                            .map_err(services::command_error)?
+                    }
+                    CommitPreview::Missing { entries } => CommitResponse::Missing { entries },
+                }
+            }
+            _ => self
+                .storage
+                .commit_package(project, package, &request)
+                .await
+                .map_err(services::command_error)?,
+        };
+        match response {
             CommitResponse::Committed { revision, srcmd5 } => {
                 listing::committed_listing(
                     &self.db,
@@ -100,6 +125,127 @@ impl BackendSourceService {
                 "storage cleared an upload in response to a commit",
             )),
         }
+    }
+
+    async fn upload_with_access(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        request: UploadFile<'_>,
+        body: SourceStream,
+        access: Option<&dyn ServiceAccess>,
+    ) -> Result<FileUpload, SourceServiceError> {
+        request.commit.deferred.check()?;
+        writable_file(request.name)?;
+        {
+            let mut conn = self.db.pool().acquire().await?;
+            let project = metadata::project(&mut conn, project).await?;
+            metadata::package(&mut conn, project.id, package).await?;
+        }
+        let info = self
+            .storage
+            .put_source_blob(project, package, request.name, body, request.digest)
+            .await?;
+        let blob = BlobInfo {
+            md5: info.md5,
+            sha256: info.sha256,
+            size: info.size,
+        };
+        let target = match request.target {
+            UploadTarget::Repository => {
+                return Ok(FileUpload {
+                    blob,
+                    directory: None,
+                });
+            }
+            UploadTarget::Upload => CommitTarget::Upload,
+            UploadTarget::Commit => CommitTarget::Revision,
+        };
+        let files = CommitFiles::Delta {
+            put: vec![WireEntry {
+                name: request.name.clone(),
+                md5: blob.md5.clone(),
+                hash: None,
+            }],
+            delete: Vec::new(),
+        };
+        let directory = self
+            .commit(
+                project,
+                package,
+                commit_request(files, target, request.commit),
+                access,
+            )
+            .await?;
+        Ok(FileUpload {
+            blob,
+            directory: Some(directory),
+        })
+    }
+
+    async fn delete_with_access(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        name: &FileName,
+        target: CommitTarget,
+        options: CommitOptions<'_>,
+        access: Option<&dyn ServiceAccess>,
+    ) -> Result<Directory, SourceServiceError> {
+        options.deferred.check()?;
+        writable_file(name)?;
+        let files = CommitFiles::Delta {
+            put: Vec::new(),
+            delete: vec![name.clone()],
+        };
+        self.commit(
+            project,
+            package,
+            commit_request(files, target, options),
+            access,
+        )
+        .await
+    }
+
+    async fn filelist_with_access(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        request: FileListCommit<'_>,
+        access: Option<&dyn ServiceAccess>,
+    ) -> Result<Directory, SourceServiceError> {
+        request.commit.deferred.check()?;
+        let files = CommitFiles::Full(
+            request
+                .entries
+                .into_iter()
+                .map(|entry| WireEntry {
+                    name: entry.name,
+                    md5: entry.md5,
+                    hash: entry.hash,
+                })
+                .collect(),
+        );
+        let mut commit = commit_request(files, request.target, request.commit);
+        commit.validate = request.validate;
+        self.commit(project, package, commit, access).await
+    }
+
+    async fn commit_upload_with_access(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        options: CommitOptions<'_>,
+        access: Option<&dyn ServiceAccess>,
+    ) -> Result<Directory, SourceServiceError> {
+        options.deferred.check()?;
+        self.commit(
+            project,
+            package,
+            commit_request(CommitFiles::Upload, CommitTarget::Revision, options),
+            access,
+        )
+        .await
     }
 }
 
@@ -344,19 +490,22 @@ impl SourceService for BackendSourceService {
         project: &'a ProjectName,
         package: &'a PackageName,
         mut options: CommitOptions<'a>,
+        expected_mark: Option<&'a ServiceMark>,
         access: &'a dyn ServiceAccess,
     ) -> SourceFuture<'a, Revision> {
         Box::pin(async move {
             options.deferred.check()?;
-            let run = services::head_run(&self.db, project, package)
-                .await?
-                .ok_or_else(|| {
-                    SourceServiceError::new(
-                        SourceErrorKind::BadRequest,
-                        "no_source_service",
-                        "package has no service result",
-                    )
-                })?;
+            let run = services::head_run(&self.db, project, package).await?;
+            if expected_mark.is_some_and(|mark| Some(mark) != run.as_ref().map(|run| &run.mark)) {
+                return Err(services::conflict());
+            }
+            let run = run.ok_or_else(|| {
+                SourceServiceError::new(
+                    SourceErrorKind::BadRequest,
+                    "no_source_service",
+                    "package has no service result",
+                )
+            })?;
             if options
                 .expected_rev
                 .is_some_and(|expected| expected != run.rev)
@@ -455,53 +604,18 @@ impl SourceService for BackendSourceService {
         request: UploadFile<'a>,
         body: SourceStream,
     ) -> SourceFuture<'a, FileUpload> {
-        Box::pin(async move {
-            request.commit.deferred.check()?;
-            writable_file(request.name)?;
-            {
-                let mut conn = self.db.pool().acquire().await?;
-                let project = metadata::project(&mut conn, project).await?;
-                metadata::package(&mut conn, project.id, package).await?;
-            }
-            let info = self
-                .storage
-                .put_source_blob(project, package, request.name, body, request.digest)
-                .await?;
-            let blob = BlobInfo {
-                md5: info.md5,
-                sha256: info.sha256,
-                size: info.size,
-            };
-            let target = match request.target {
-                UploadTarget::Repository => {
-                    return Ok(FileUpload {
-                        blob,
-                        directory: None,
-                    });
-                }
-                UploadTarget::Upload => CommitTarget::Upload,
-                UploadTarget::Commit => CommitTarget::Revision,
-            };
-            let files = CommitFiles::Delta {
-                put: vec![WireEntry {
-                    name: request.name.clone(),
-                    md5: blob.md5.clone(),
-                    hash: None,
-                }],
-                delete: Vec::new(),
-            };
-            let directory = self
-                .commit(
-                    project,
-                    package,
-                    commit_request(files, target, request.commit),
-                )
-                .await?;
-            Ok(FileUpload {
-                blob,
-                directory: Some(directory),
-            })
-        })
+        Box::pin(self.upload_with_access(project, package, request, body, None))
+    }
+
+    fn upload_file_authorized<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        request: UploadFile<'a>,
+        body: SourceStream,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, FileUpload> {
+        Box::pin(self.upload_with_access(project, package, request, body, Some(access)))
     }
 
     fn delete_file<'a>(
@@ -512,16 +626,19 @@ impl SourceService for BackendSourceService {
         target: CommitTarget,
         options: CommitOptions<'a>,
     ) -> SourceFuture<'a, Directory> {
-        Box::pin(async move {
-            options.deferred.check()?;
-            writable_file(name)?;
-            let files = CommitFiles::Delta {
-                put: Vec::new(),
-                delete: vec![name.clone()],
-            };
-            self.commit(project, package, commit_request(files, target, options))
-                .await
-        })
+        Box::pin(self.delete_with_access(project, package, name, target, options, None))
+    }
+
+    fn delete_file_authorized<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        name: &'a FileName,
+        target: CommitTarget,
+        options: CommitOptions<'a>,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, Directory> {
+        Box::pin(self.delete_with_access(project, package, name, target, options, Some(access)))
     }
 
     fn commit_filelist<'a>(
@@ -530,23 +647,17 @@ impl SourceService for BackendSourceService {
         package: &'a PackageName,
         request: FileListCommit<'a>,
     ) -> SourceFuture<'a, Directory> {
-        Box::pin(async move {
-            request.commit.deferred.check()?;
-            let files = CommitFiles::Full(
-                request
-                    .entries
-                    .into_iter()
-                    .map(|entry| WireEntry {
-                        name: entry.name,
-                        md5: entry.md5,
-                        hash: entry.hash,
-                    })
-                    .collect(),
-            );
-            let mut commit = commit_request(files, request.target, request.commit);
-            commit.validate = request.validate;
-            self.commit(project, package, commit).await
-        })
+        Box::pin(self.filelist_with_access(project, package, request, None))
+    }
+
+    fn commit_filelist_authorized<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        request: FileListCommit<'a>,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, Directory> {
+        Box::pin(self.filelist_with_access(project, package, request, Some(access)))
     }
 
     fn commit_upload<'a>(
@@ -555,15 +666,17 @@ impl SourceService for BackendSourceService {
         package: &'a PackageName,
         options: CommitOptions<'a>,
     ) -> SourceFuture<'a, Directory> {
-        Box::pin(async move {
-            options.deferred.check()?;
-            self.commit(
-                project,
-                package,
-                commit_request(CommitFiles::Upload, CommitTarget::Revision, options),
-            )
-            .await
-        })
+        Box::pin(self.commit_upload_with_access(project, package, options, None))
+    }
+
+    fn commit_upload_authorized<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        options: CommitOptions<'a>,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, Directory> {
+        Box::pin(self.commit_upload_with_access(project, package, options, Some(access)))
     }
 
     fn delete_upload<'a>(
