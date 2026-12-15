@@ -88,7 +88,9 @@ def check_signatures(directory):
     subprocess.run(verify + [directory / "Release.gpg", directory / "Release"], env=env, check=True)
     clear = directory / "InRelease.verified"
     subprocess.run(verify + ["--output", clear, directory / "InRelease"], env=env, check=True)
-    require(clear.read_bytes() == (directory / "Release").read_bytes(), "signed Release views differ")
+    # gpgv can include the LF separating the cleartext from the signature armor.
+    raw = (directory / "Release").read_bytes()
+    require(clear.read_bytes() in (raw, raw + b"\n"), "signed Release views differ")
 
 
 def release(directory, side):
