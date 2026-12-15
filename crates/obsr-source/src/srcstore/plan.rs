@@ -221,20 +221,30 @@ impl Scan {
         mut candidate: Option<&[TreeEntry]>,
         steps: &mut Vec<ServiceStep>,
     ) -> Result<(), ApiError> {
-        let mut pending = vec![root];
+        let mut pending = vec![(root, true)];
         let mut seen = HashSet::new();
-        while let Some(visit) = pending.pop() {
-            if !seen.insert(visit.clone()) {
+        while let Some((visit, may_inherit)) = pending.pop() {
+            if !seen.insert((visit.clone(), may_inherit)) {
                 continue;
             }
             self.load_project(conn, &visit.project).await?;
+            // OBS stops collecting services at a repeated project, even when
+            // the package or revision differs. The actual source chain must
+            // still be resolved and fenced, but cannot collect more services.
+            let inherits = may_inherit
+                && self.projects[&visit.project]
+                    .as_ref()
+                    .is_some_and(|project| project.services.is_none());
+            if !inherits
+                && !visit
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.source_chain)
+            {
+                continue;
+            }
             if let Some(selection) = &visit.selection {
                 let link = if let Some(entries) = candidate.take() {
-                    // A cycle through project links must see the candidate, not old HEAD.
-                    seen.insert(Visit {
-                        project: visit.project.clone(),
-                        selection: Some(selection.for_project_link()),
-                    });
                     link_visit(state, &visit.project, selection, entries, None).await?
                 } else {
                     if selection.source_chain {
@@ -267,25 +277,25 @@ impl Scan {
                     }
                 };
                 if let Some(link) = link {
-                    pending.push(link);
+                    pending.push((link, inherits));
                 }
             }
-            if let Some(project) = self.visit_project(conn, &visit.project, steps).await? {
+            if inherits
+                && let Some(project) = self.visit_project(conn, &visit.project, steps).await?
+            {
                 let selection = visit.selection.as_ref().map(Selection::for_project_link);
                 let service_links = project.services.iter().flat_map(|services| &services.links);
                 // Push in reverse so metadata links precede service links, which
                 // in turn precede the package's own _link.
-                pending.extend(
-                    project
-                        .links
-                        .iter()
-                        .chain(service_links)
-                        .rev()
-                        .map(|name| Visit {
+                pending.extend(project.links.iter().chain(service_links).rev().map(|name| {
+                    (
+                        Visit {
                             project: name.clone(),
                             selection: selection.clone(),
-                        }),
-                );
+                        },
+                        true,
+                    )
+                }));
             }
         }
         Ok(())
