@@ -1,5 +1,5 @@
 #[path = "signing/import.rs"]
-mod import;
+pub(super) mod import;
 
 use std::cell::RefCell;
 use std::collections::HashMap;

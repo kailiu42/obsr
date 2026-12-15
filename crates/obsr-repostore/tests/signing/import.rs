@@ -15,7 +15,7 @@ const SIDECAR: &str = "widget-1-1-x86_64.pkg.tar.gz.sig";
 // A gzip-compressed ustar containing only .PKGINFO (widget 1-1, pkgbase pkg).
 const ARCH_BYTES: &[u8] = include_bytes!("../data/widget-1-1-x86_64.pkg.tar.gz");
 
-async fn signed(
+pub(in crate::tests) async fn signed(
     fixture: &Fixture,
     signer: &TestSigner,
     artifacts: &[(&str, &'static [u8])],
@@ -103,9 +103,12 @@ async fn replay_installs_only_the_winning_package_and_signature() -> Result<()> 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(bytes(response).await, data);
     }
-    for entry in PgBinaries.list_full(&mut conn, &fixture.target).await? {
-        assert_eq!(entry.binary.file.filename.as_str(), ARCH_PACKAGE);
-    }
+    let full = PgBinaries.list_full(&mut conn, &fixture.target).await?;
+    let [entry] = full.as_slice() else {
+        anyhow::bail!("only the signed Arch package belongs in :full: {full:?}");
+    };
+    assert_eq!(entry.binary.id, package.id);
+    assert_eq!(entry.binary.file.filename.as_str(), ARCH_PACKAGE);
     drop(conn);
     let params = signer
         .client()
