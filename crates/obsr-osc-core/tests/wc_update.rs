@@ -674,6 +674,171 @@ async fn service_update_does_not_fall_back_to_an_old_linked_result() {
     assert!(!f.root.join(PRODUCT).exists());
 }
 
+#[tokio::test]
+async fn service_update_keeps_the_local_base_for_frozen_and_pulled_links() {
+    const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for marker in ["_frozenlink", "_pulled"] {
+        let f = Fixture::with_sources(&[("inherited", b"from base A")]);
+        let wc = PackageWc::open(&f.root).expect("linked working copy");
+        let local_link = format!(r#"<linkinfo srcmd5="{BASE}" lsrcmd5="{RAW_SOURCE}"/>"#);
+        wc.store
+            .set_files_raw(
+                service_listing(
+                    1,
+                    SERVICE_MARK,
+                    &local_link,
+                    &[("inherited", b"from base A")],
+                )
+                .as_bytes(),
+            )
+            .expect("expanded working-copy manifest");
+        if marker == "_frozenlink" {
+            wc.store
+                .mark_frozen_link()
+                .expect("freeze the link at base A");
+        } else {
+            wc.store
+                .write_string(marker, Some(BASE))
+                .expect("record the pull base");
+        }
+        let moving_target = service_listing(
+            2,
+            RAW_SOURCE,
+            r#"<linkinfo srcmd5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" xsrcmd5="cccccccccccccccccccccccccccccccc"/>"#,
+            &[("_link", b"floating link")],
+        );
+        let selected = service_listing(
+            2,
+            RAW_SOURCE,
+            &format!(r#"<linkinfo srcmd5="{BASE}" xsrcmd5="{SERVICE_MARK}"/>"#),
+            &[("_link", b"floating link")],
+        );
+        let expanded = service_listing(
+            2,
+            SERVICE_MARK,
+            &local_link,
+            &[("inherited", b"from base A"), (PRODUCT, PRODUCT_BYTES)],
+        );
+        let server = ScriptedServer::start([
+            ScriptedStep::new(
+                "GET",
+                "/source/osctest/replay?rev=latest",
+                200,
+                moving_target,
+            ),
+            ScriptedStep::new(
+                "GET",
+                &format!("/source/osctest/replay?rev=latest&linkrev={BASE}"),
+                200,
+                selected,
+            ),
+            ScriptedStep::new(
+                "GET",
+                &format!("/source/osctest/replay?rev=2&linkrev={BASE}&expand=1"),
+                200,
+                expanded,
+            ),
+            ScriptedStep::new(
+                "GET",
+                &format!("/source/osctest/replay/{PRODUCT}?rev={SERVICE_MARK}"),
+                200,
+                PRODUCT_BYTES,
+            ),
+            get("/source/osctest/replay/_meta", META),
+        ])
+        .await;
+        let (client, url) = client(&server, &f.temp);
+        let remote = Remote::new(&client, &url).expect("remote");
+        // Observe that the floating target is now B before exercising `up -S`.
+        let head = remote
+            .files_meta_raw("osctest", "replay", Default::default())
+            .await
+            .expect("floating target listing")
+            .bytes()
+            .await
+            .expect("floating target XML");
+        assert!(String::from_utf8_lossy(&head).contains("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        update::update_package(
+            &remote,
+            &wc,
+            Path::new(""),
+            &UpdateOptions {
+                service_files: true,
+                ..UpdateOptions::default()
+            },
+            &GeneralOptions::default(),
+            |_| {},
+        )
+        .await
+        .expect("update links against base A");
+        server
+            .verify()
+            .expect("both service listings must pin base A");
+        f.assert_file("inherited", b"from base A");
+        f.assert_file(PRODUCT, PRODUCT_BYTES);
+        assert!(wc.store.exists(marker).expect("read link marker"));
+        assert!(!f.root.join("_link").exists());
+    }
+}
+
+#[tokio::test]
+async fn blocked_own_service_never_unexpands_an_existing_working_copy() {
+    for (state, info, reason) in [
+        ("running", "", "running"),
+        (
+            "failed",
+            "<error>checksum mismatch</error>",
+            "checksum mismatch",
+        ),
+    ] {
+        let f = Fixture::with_sources(&[("inherited", b"expanded content")]);
+        let wc = PackageWc::open(&f.root).expect("working copy");
+        let original = service_listing(
+            1,
+            SERVICE_MARK,
+            &format!(r#"<linkinfo srcmd5="{SERVICE_MARK}" lsrcmd5="{RAW_SOURCE}"/>"#),
+            &[("inherited", b"expanded content")],
+        );
+        wc.store
+            .set_files_raw(original.as_bytes())
+            .expect("expanded working-copy manifest");
+        fs::write(f.root.join(PRODUCT), PRODUCT_BYTES).expect("previous generated file");
+        let raw = service_listing(
+            2,
+            RAW_SOURCE,
+            &format!(r#"<serviceinfo code="{state}">{info}</serviceinfo>"#),
+            &[("_link", b"unexpanded")],
+        );
+        let (result, output) = f
+            .update(
+                vec![ScriptedStep::new(
+                    "GET",
+                    "/source/osctest/replay?rev=latest",
+                    200,
+                    raw,
+                )],
+                None,
+                None,
+                true,
+            )
+            .await;
+        let error = result
+            .expect_err("expanded service tree is not available")
+            .to_string();
+        assert!(
+            error.contains("LinkExpandError") && error.contains(reason),
+            "{error}"
+        );
+        assert!(output.is_empty(), "{state}: {output}");
+        f.assert_file("inherited", b"expanded content");
+        f.assert_file(PRODUCT, PRODUCT_BYTES);
+        f.assert_file(".osc/_files", original.as_bytes());
+        assert!(!f.root.join("_link").exists());
+        assert!(!f.root.join(".osc/_in_update").exists());
+        assert!(!f.root.join(".osc/_in_update_services").exists());
+    }
+}
+
 transcript!(metadata_mode, "metamode", None, None, false, [
     "/source/osctest/metamode?meta=1&rev=latest" => "testUpdateMetaMode_filesremote",
     "/source/osctest/metamode/_meta?meta=1&rev=1" => "testUpdateMetaMode__meta",
