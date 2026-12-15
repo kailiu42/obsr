@@ -10,7 +10,7 @@ use regex::RegexSet;
 
 use crate::debian::sources;
 
-use super::{Artifact, Group, build_reader};
+use super::{Artifact, Group, Provenance, build_reader};
 
 pub(super) struct BuildBinary {
     pub(super) arch: Arch,
@@ -18,6 +18,7 @@ pub(super) struct BuildBinary {
     pub(super) binary_id: i64,
     pub(super) file: BinaryFile,
     pub(super) sensitive: bool,
+    pub(super) provenance: Option<Provenance>,
 }
 
 impl BuildBinary {
@@ -44,6 +45,7 @@ impl BuildBinary {
             binary_id,
             file,
             sensitive,
+            provenance: None,
         }
     }
 
@@ -86,6 +88,7 @@ impl BuildBinary {
             primary: Artifact::at_path(self.binary_id, self.file, path),
             signature: None,
             references: Vec::new(),
+            provenance: self.provenance,
             from_build: true,
         })
     }

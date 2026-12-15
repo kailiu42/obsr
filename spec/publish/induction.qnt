@@ -151,7 +151,7 @@ module publish_induction {
   // and deletion for both grace values and all three generation comparisons.
   pure def frameCase(g: int, grace: int): bool = {
     val dir = { owner: 1, inputs: Set(1), withdrawals: Set(), policy: 0,
-      packages: Set(1), companions: Set(), sealed: true, committed: false, grace: grace }
+      packages: Set(1), companions: Set(), sealed: true, projected: true, committed: false, grace: grace }
     val s = { ...pubInit, generation: 2, inputs: Set(1), pending: true, snapshots: Map(g -> dir) }
     val gc = event("GC", 1, g)
     val t = age(s)

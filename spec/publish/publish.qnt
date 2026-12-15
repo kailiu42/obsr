@@ -19,7 +19,7 @@ module publish_core {
   pure val policyChange = at("PolicyChange", 1)
   pure val crashes = Set("SignCrash", "CrashPub", "SignerCrash")
   pure val disruptions = Set("LockLoss", "Redeliver", "BackendError", "SignerDown",
-    "Fail", "CancelJob", "Unpublish", "Defer")
+    "Fail", "SwitchIncomplete", "CancelJob", "Unpublish", "Defer")
   type Faults = { count: int, defers: int, seen: Set[str] }
   pure val clean: Faults = { count: 0, defers: 0, seen: Set() }
   pure def faultsSpent(f: Faults): int = f.count + f.defers + f.seen.size()
@@ -42,7 +42,7 @@ module publish_core {
     "Complete", "CompleteFail", "Defer", "Renew", "SignCrash", "SignRestart", "SignRecover", "BackendError",
     "SignerDown", "SignerCrash", "SignerUp")
   pure val publisherActions = Set("Acquire", "RecoverPub", "Begin", "Stage", "Meta",
-    "SignMeta", "Seal", "Switch", "Flip", "Ack", "LockLoss", "Fail", "Unpublish",
+    "SignMeta", "Seal", "Switch", "SwitchIncomplete", "Flip", "Ack", "LockLoss", "Fail", "Unpublish",
     "Redeliver", "CrashPub", "RestartPub")
   pure def actors(ks: Set[str]): Set[Event] = ks.map(k => ids.map(i => at(k, i))).flatten()
   pure val signEvents = actors(executorActions)
@@ -112,7 +112,8 @@ module publish {
   action BackendUp = takeEvent(at("BackendUp", 1))
 
   // P0..P10: advisory lock, reconcile, begin, stage in <g>-<nonce>, metadata,
-  // sign, seal, PG generation CAS (sole commit), flip, acknowledge, collect.
+  // sign, seal, stage search and require completeness in the PG generation
+  // CAS (sole commit), flip, acknowledge, collect.
   // Flip/RecoverPub re-read PG under the same volume lock as GC; never replay
   // a cached target. Restart abandons staging and starts a new generation.
   action Acquire = { nondet i = ids.oneOf() takeEvent(at("Acquire", i)) }
@@ -123,6 +124,7 @@ module publish {
   action SignMeta = { nondet i = ids.oneOf() takeEvent(at("SignMeta", i)) }
   action Seal = { nondet i = ids.oneOf() takeEvent(at("Seal", i)) }
   action Switch = { nondet i = ids.oneOf() takeEvent(at("Switch", i)) }
+  action SwitchIncomplete = { nondet i = ids.oneOf() takeEvent(at("SwitchIncomplete", i)) }
   action Flip = { nondet i = ids.oneOf() takeEvent(at("Flip", i)) }
   action Ack = { nondet i = ids.oneOf() takeEvent(at("Ack", i)) }
   action GC = { nondet i = ids.oneOf() nondet g = x.pub.snapshots.keys().oneOf() takeEvent(event("GC", i, g)) }
@@ -140,7 +142,7 @@ module publish {
     Claim, Prepare, SignParams, SignDigest, WriteBack, Complete, CompleteFail, Defer, Renew, Reap, Import,
     SignCrash, SignRestart, SignRecover, SignerCrash, SignerUp, SignerDown,
     BackendError, BackendUp, CancelJob, Acquire, RecoverPub, Begin, Stage, Meta,
-    SignMeta, Seal, Switch, Flip, Ack, GC, LockLoss, Fail, Unpublish, Withdraw, PolicyChange, Redeliver,
+    SignMeta, Seal, Switch, SwitchIncomplete, Flip, Ack, GC, LockLoss, Fail, Unpublish, Withdraw, PolicyChange, Redeliver,
     CrashPub, RestartPub, Tick, Idle,
   }
   invariant safety = safe(x)

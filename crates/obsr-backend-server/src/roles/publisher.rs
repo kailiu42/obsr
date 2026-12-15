@@ -18,7 +18,7 @@ use sqlx::Connection;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use super::heartbeat;
+use super::{heartbeat, search};
 
 // Leave five seconds for claim settlement and another five before Kubernetes SIGKILL.
 const DRAIN: Duration = Duration::from_secs(20);
@@ -117,23 +117,31 @@ async fn serve(
     ready: &Readiness,
     shutdown: &CancellationToken,
 ) -> Result<()> {
-    let Some((db, prepared)) = initialize(shutdown, async || {
+    let Some((db, publisher, prepared)) = initialize(shutdown, async || {
         let db = Db::connect(database).await?;
         let publisher = Publisher::open(db.clone(), settings).await?;
-        Ok((db, publisher.prepare(settings.max_concurrency).await?))
+        let prepared = publisher.clone().prepare(settings.max_concurrency).await?;
+        Ok((db, publisher, prepared))
     })
     .await
     else {
         return Ok(());
     };
 
-    let run = prepared.run(DRAIN, shutdown.clone());
-    tokio::pin!(run);
-    tokio::select! {
-        biased;
-        () = &mut run => {},
-        () = monitor_database(&db, ready, shutdown) => run.await,
-    }
+    let search_shutdown = shutdown.child_token();
+    tokio::join!(
+        async {
+            let run = prepared.run(DRAIN, shutdown.clone());
+            tokio::pin!(run);
+            tokio::select! {
+                biased;
+                () = &mut run => {},
+                () = monitor_database(&db, ready, shutdown) => run.await,
+            }
+            search_shutdown.cancel();
+        },
+        search::run(&db, search::Volume::Published(publisher), &search_shutdown),
+    );
     ready.set(false);
     Ok(())
 }

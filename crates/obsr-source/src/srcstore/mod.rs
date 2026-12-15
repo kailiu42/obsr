@@ -10,11 +10,13 @@ mod expand;
 mod multibuild;
 mod plan;
 pub(crate) mod routes;
+mod search;
 mod services;
 mod snapshot;
 mod state;
 
 pub use routes::router;
+pub use search::SourceProjectionError;
 pub use state::{InvalidSourceShard, SrcstoreState};
 
 /// Size of a newly published source blob, attached to the successful upload response.

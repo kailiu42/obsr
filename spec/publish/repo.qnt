@@ -14,7 +14,8 @@ module publishing {
   }
   type Snapshot = {
     owner: int, inputs: Set[int], withdrawals: Set[int], policy: int,
-    packages: Set[int], companions: Set[int], sealed: bool, committed: bool, grace: int
+    packages: Set[int], companions: Set[int], sealed: bool,
+    projected: bool, committed: bool, grace: int
   }
   type PubGhost = {
     sealedOk: bool, sourceOk: bool, fenceOk: bool, gcOk: bool,
@@ -50,7 +51,10 @@ module publishing {
   pure def linked(p: PubState, g: int): bool =
     if (p.snapshots.keys().contains(g)) p.snapshots.get(g).sealed else false
   pure def committed(p: PubState, g: int): bool =
-    if (linked(p, g)) p.snapshots.get(g).committed else false
+    if (linked(p, g)) {
+      val s = p.snapshots.get(g)
+      s.committed and s.projected
+    } else false
   pure def visible(p: PubState): int =
     if (linked(p, p.current)) p.snapshots.get(p.current).inputs.size() else 0
   pure def metaNeedsSigner(p: PubState, i: int): bool =
@@ -65,8 +69,10 @@ module publishing {
   pure def freshInputs(p: PubState, s: Snapshot): bool =
     s.inputs == p.inputs and s.withdrawals == p.withdrawals
   pure def freshPolicy(p: PubState, s: Snapshot): bool = s.policy == p.policy
+  pure def canStageProjection(p: PubState, a: Publisher, c: Config): bool =
+    (cas(p, a) or c.bugs.contains("switch_no_cas")) and linked(p, a.generation)
   pure def canSwitch(p: PubState, a: Publisher, c: Config): bool =
-    if ((cas(p, a) or c.bugs.contains("switch_no_cas")) and linked(p, a.generation)) {
+    if (canStageProjection(p, a, c)) {
       val dir = p.snapshots.get(a.generation)
       freshInputs(p, dir) and (freshPolicy(p, dir) or c.bugs.contains("switch_old_policy"))
     } else false
@@ -95,6 +101,10 @@ module publishing {
       }
     }
   }
+
+  // Fenced failure keeps the served PG/search pointer and the pending request.
+  pure def failRound(p: PubState, i: int, a: Publisher): PubState =
+    finish(if (cas(p, a)) writeRow(p, "failed", 0) else p, i)
 
   pure def writeSnapshot(p: PubState, i: int, g: int, s: Snapshot): PubState = {
     val hasDirectory = p.snapshots.keys().contains(g)
@@ -173,6 +183,9 @@ module publishing {
       else if (e.kind == "SignMeta") phase == "meta"
       else if (e.kind == "Seal") phase == "signed"
       else if (e.kind == "Switch") phase == (if (earlyFlip) "preflipped" else "sealed")
+      else if (e.kind == "SwitchIncomplete")
+        if (phase == "sealed" and canSwitch(p, a, c)) not(p.snapshots.get(a.generation).projected)
+        else false
       else if (e.kind == "Flip") phase == "switched" or (earlyFlip and phase == "sealed")
       else if (e.kind == "Ack") phase == "flipped" or (phase == "ready" and not(needsBuild(p)))
       else if (e.kind == "Fail") building(a)
@@ -219,7 +232,7 @@ module publishing {
         val staged = writeSnapshot(p, i, g, {
           owner: i, inputs: p.inputs, withdrawals: p.withdrawals, policy: p.policy,
           packages: packages, companions: companionSources.intersect(Set(2)),
-          sealed: false, committed: false, grace: GRACE_TICKS
+          sealed: false, projected: false, committed: false, grace: GRACE_TICKS
         })
         setActor(staged, i, a.with("phase", "staged"))
       } else if (e.kind == "Meta")
@@ -238,21 +251,29 @@ module publishing {
           val sealed = writeSnapshot(p, i, g, { ...p.snapshots.get(g), sealed: true, grace: GRACE_TICKS })
           setActor(sealed, i, a.with("phase", "sealed"))
         } else finish(p, i)
-      } else if (e.kind == "Switch") {
-        // P7: PgPublishedRepos::switch_snapshot is the sole commit point.
-        // An out-of-date sealed tree is retained for GC, not made visible.
-        if (canSwitch(p, a, c)) {
-          val dir = p.snapshots.get(g)
-          val switched = writeRow(p, "published", 0)
-          val after = { ...switched, pg: g, pgInputs: dir.inputs, pgApplied: dir.withdrawals,
-            pgPolicy: dir.policy,
-            snapshots: p.snapshots.set(g, dir.with("committed", true)),
-            ghost: switched.ghost.with("fenceOk",
-              p.ghost.fenceOk and cas(p, a) and p.beginOwner == i and freshPolicy(p, dir))
-          }
-          val phase = if (a.phase == "preflipped") "flipped" else "switched"
-          setActor(after, i, { ...a, phase: phase, target: g })
-        } else finish(p, i)
+      } else if (Set("Switch", "SwitchIncomplete").contains(e.kind)) {
+        // P7: commit the staged batch without changing what is served. A later
+        // input/policy recheck may reject the round and leave that batch hidden.
+        // SwitchIncomplete models no batch having been staged for this snapshot.
+        val prepared = if (e.kind == "Switch" and canStageProjection(p, a, c))
+          p.with("snapshots", p.snapshots.set(g, p.snapshots.get(g).with("projected", true)))
+        else p
+        if (canSwitch(prepared, a, c)) {
+          val dir = prepared.snapshots.get(g)
+          // For both policy paths, require completeness in the same transaction
+          // as the fenced PG switch, the sole commit point for serving/search.
+          if (dir.projected or c.bugs.contains("switch_without_projection")) {
+            val switched = writeRow(prepared, "published", 0)
+            val after = { ...switched, pg: g, pgInputs: dir.inputs, pgApplied: dir.withdrawals,
+              pgPolicy: dir.policy,
+              snapshots: prepared.snapshots.set(g, dir.with("committed", true)),
+              ghost: switched.ghost.with("fenceOk",
+                p.ghost.fenceOk and cas(p, a) and p.beginOwner == i and freshPolicy(p, dir))
+            }
+            val phase = if (a.phase == "preflipped") "flipped" else "switched"
+            setActor(after, i, { ...a, phase: phase, target: g })
+          } else failRound(prepared, i, a)
+        } else finish(prepared, i)
       } else if (e.kind == "Flip") {
         // P8: OBSR-22 replaces current using a temporary symlink + rename,
         // or removes current for a null PG pointer, then fsyncs the directory.
@@ -275,12 +296,8 @@ module publishing {
           ...p, snapshots: kept.mapBy(x => p.snapshots.get(x)),
           ghost: p.ghost.with("gcOk", p.ghost.gcOk and gcSafe(p, generation))
         }
-      } else if (e.kind == "Fail") {
-        // PgPublishedRepos::mark_failed uses the same CAS and keeps the
-        // previous PG pointer. The request survives a failure and is retried.
-        val failed = if (cas(p, a)) writeRow(p, "failed", 0) else p
-        finish(failed, i)
-      } else if (e.kind == "Unpublish") {
+      } else if (e.kind == "Fail") failRound(p, i, a)
+      else if (e.kind == "Unpublish") {
         // PgPublishedRepos::unpublish compares the just-read generation.
         // Like Switch, it changes only PG; Flip or Recover updates current.
         val unpublished = writeRow(p, "unpublished", 0)
@@ -310,6 +327,7 @@ module publishing {
   pure def ps2Pub(p: PubState): bool = p.ghost.sourceOk and p.snapshots.keys().forall(g => {
     val s = p.snapshots.get(g)
     s.inputs.subseteq(p.inputs) and s.withdrawals.subseteq(s.inputs) and
+      (not(s.projected) or s.sealed) and
       s.packages == s.inputs.exclude(s.withdrawals) and s.companions == s.packages.intersect(Set(2))
   })
   pure def ps4(p: PubState): bool = p.ghost.fenceOk

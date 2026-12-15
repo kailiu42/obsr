@@ -45,6 +45,10 @@ fn group(
         primary: file(format, &arch, filename, digest.repeat(64).parse()?)?,
         signature: None,
         references: Vec::new(),
+        provenance: Some(Provenance {
+            package_id: 1,
+            path_repository_id: None,
+        }),
         arch,
         package: package.parse()?,
         job: Some((JobId::new(1), Attempt::new(1))),
@@ -102,7 +106,7 @@ fn publish_filter_excludes_the_group_if_either_basename_matches() -> Result<()> 
 #[test]
 fn identical_targets_preserve_all_origins_through_a_manifest_and_withdrawal() -> Result<()> {
     let format = PublishedFormat::RpmMd;
-    let mut current = Manifest::new(RepoFormat::RpmMd, None);
+    let mut current = Manifest::new(RepoFormat::RpmMd, None, "standard".parse()?);
     current.inputs = [("x86_64".parse()?, 1), ("aarch64".parse()?, 2)].into();
     current.groups = vec![
         group(format, "x86_64", "hello", RPM, "a")?,
@@ -181,7 +185,11 @@ fn withdrawing_one_signed_origin_drops_the_signature_with_its_package() -> Resul
 fn debian_source_manifest_keeps_complete_groups_across_filtering_and_withdrawals() -> Result<()> {
     let format = PublishedFormat::Debian;
     let digest: Sha256 = "e".repeat(64).parse()?;
-    let mut manifest = Manifest::new(RepoFormat::Debian, Some(digest.clone()));
+    let mut manifest = Manifest::new(
+        RepoFormat::Debian,
+        Some(digest.clone()),
+        "standard".parse()?,
+    );
     manifest.inputs = [("x86_64".parse()?, 1), ("aarch64".parse()?, 2)].into();
     for arch in ["x86_64", "aarch64"] {
         let mut source = group(format, arch, "hello", DSC, "a")?;
@@ -306,7 +314,7 @@ fn fresh_debian_source_resolves_only_its_own_attempt_and_referenced_basenames() 
 fn manifest_rejects_missing_signature_remapped_target_and_wrong_policy() -> Result<()> {
     let format = PublishedFormat::Arch;
     let digest: Sha256 = "e".repeat(64).parse()?;
-    let mut manifest = Manifest::new(RepoFormat::Arch, Some(digest.clone()));
+    let mut manifest = Manifest::new(RepoFormat::Arch, Some(digest.clone()), "standard".parse()?);
     manifest.inputs.insert("x86_64".parse()?, 2);
     let mut package = group(format, "x86_64", "hello", ARCH, "a")?;
     package.signature = Some(file(

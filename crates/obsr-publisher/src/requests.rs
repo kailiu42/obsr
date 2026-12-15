@@ -15,7 +15,7 @@ use obsr_db::publish::{
     PgPublishedRepos, PublishError, PublishInputs, PublishState, PublishedRepo,
     PublishedRepoRepository,
 };
-use obsr_db::source::projects::{PgProjects, ProjectRepository};
+use obsr_db::search::projection::{PgSearchProjection, PublishedVersion};
 use obsr_db::storage::{PgStorageShards, ShardKind, StorageShardRepository};
 use obsr_db::tasks::{
     self, NewTask, PgTaskQueue, Task, TaskFailure, TaskHandler, TaskRunner, TaskRunnerOptions,
@@ -42,6 +42,9 @@ struct Request {
     repository_id: i64,
     // Absent for reconcile, null when no publication row existed.
     fence: Option<i64>,
+    // A legacy search gap can require a normal publish even when inputs did not advance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    republish_snapshot: Option<String>,
 }
 
 fn dropped(reason: &'static str) -> Option<Request> {
@@ -87,6 +90,12 @@ pub struct PreparedPublisher {
 }
 
 impl Publisher {
+    /// Returns the stable database ID of the bound repository shard.
+    #[must_use]
+    pub const fn shard_id(&self) -> i64 {
+        self.shard_id
+    }
+
     /// Constructs a publisher for an already resolved shard.
     #[must_use]
     pub fn new(
@@ -228,14 +237,10 @@ impl Publisher {
         if expected.is_some_and(|id| id != target.repository_id) {
             return Ok(dropped("repository_gone"));
         }
-        if !PgProjects
-            .get_by_name(conn, prpa.project())
-            .await?
-            .is_some_and(|p| p.repo_shard_id == self.shard_id)
-        {
+        let repository_id = target.repository_id;
+        if PgSearchProjection.repo_shard(conn, repository_id).await? != Some(self.shard_id) {
             return Ok(None);
         }
-        let repository_id = target.repository_id;
         let row = PgPublishedRepos.get(conn, repository_id).await?;
         if row
             .as_ref()
@@ -251,6 +256,7 @@ impl Publisher {
         Ok(Some(Request {
             repository_id,
             fence,
+            republish_snapshot: None,
         }))
     }
 
@@ -284,7 +290,17 @@ impl Publisher {
         round::needed(conn, id, self.shard_id, inputs, policy_digest, serving).await
     }
 
+    #[cfg(feature = "testing")]
     pub(crate) async fn begin(&self, id: i64, fence: Option<i64>) -> Result<Option<i64>> {
+        self.begin_publish(id, fence, None).await
+    }
+
+    async fn begin_publish(
+        &self,
+        id: i64,
+        fence: Option<i64>,
+        republish: Option<PublishedVersion<'_>>,
+    ) -> Result<Option<i64>> {
         let mut tx = self
             .db
             .pool()
@@ -292,7 +308,16 @@ impl Publisher {
             .await?;
         // Keep the ordering lock only through Begin, never across a signing RPC.
         advisory::xact_lock(&mut tx, crate::PUBLISH_REQUEST, &id.to_string()).await?;
-        let generation = match self.pending(&mut tx, id, fence).await? {
+        let demand = if let Some(version) = republish {
+            if self.search_pending(&mut tx, version).await? {
+                Demand::Publish
+            } else {
+                Demand::Covered
+            }
+        } else {
+            self.pending(&mut tx, id, fence).await?
+        };
+        let generation = match demand {
             Demand::Publish => Some(PgPublishedRepos.begin(&mut tx, id).await?),
             Demand::Covered => None,
             Demand::Deferred(format) => bail!("no repository metadata generator for {format:?}"),
@@ -317,11 +342,37 @@ impl Publisher {
     /// # Errors
     /// Returns an error on contention, failed publication or a still-uncovered input.
     pub async fn publish(&self, id: i64, fence: Option<i64>) -> Result<()> {
+        self.publish_inner(id, fence, None).await
+    }
+
+    async fn publish_inner(
+        &self,
+        id: i64,
+        fence: Option<i64>,
+        republish_snapshot: Option<&str>,
+    ) -> Result<()> {
+        let republish = if let Some(snapshot) = republish_snapshot {
+            let version = PublishedVersion {
+                repository_id: id,
+                generation: fence
+                    .context("search republish request lacks a publication generation")?,
+                snapshot,
+            };
+            if !self
+                .search_pending(&mut *self.db.pool().acquire().await?, version)
+                .await?
+            {
+                return Ok(());
+            }
+            Some(version)
+        } else {
+            None
+        };
         let _session = advisory::try_session_lock(&self.db, "publish", &id.to_string())
             .await?
             .context("publisher busy")?;
         reconcile::recover(&self.area, &self.db, id).await?;
-        let Some(generation) = self.begin(id, fence).await? else {
+        let Some(generation) = self.begin_publish(id, fence, republish).await? else {
             return Ok(());
         };
         if let Err(error) = round::build(
@@ -359,6 +410,34 @@ impl Publisher {
         Ok(())
     }
 
+    pub(crate) async fn request_search_republish(
+        &self,
+        version: PublishedVersion<'_>,
+    ) -> Result<bool> {
+        let id = version.repository_id;
+        let mut tx = self.db.pool().begin().await?;
+        advisory::xact_lock(&mut tx, crate::PUBLISH_REQUEST, &id.to_string()).await?;
+        let pending = self.search_pending(&mut tx, version).await?;
+        if pending {
+            Request {
+                repository_id: id,
+                fence: Some(version.generation),
+                republish_snapshot: Some(version.snapshot.to_owned()),
+            }
+            .enqueue(
+                &mut tx,
+                self.shard_id,
+                Some(&format!(
+                    "republish-search:{id}:{}:{}",
+                    version.generation, version.snapshot
+                )),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(pending)
+    }
+
     pub(crate) async fn sweep(&self) -> Result<()> {
         let area = self.area.clone();
         for id in tokio::task::spawn_blocking(move || area.repositories()).await?? {
@@ -384,6 +463,7 @@ impl Publisher {
             Request {
                 repository_id: id,
                 fence: Some(row.generation),
+                republish_snapshot: None,
             }
             .enqueue(&mut tx, self.shard_id, Some(&key))
             .await?;
@@ -475,7 +555,10 @@ impl TaskHandler for Publisher {
         let id = request.repository_id;
         match claim.item.kind.as_str() {
             "reconcile" => reconcile::recover(&self.area, &self.db, id).await,
-            "publish" => self.publish(id, request.fence).await,
+            "publish" => {
+                self.publish_inner(id, request.fence, request.republish_snapshot.as_deref())
+                    .await
+            }
             _ => return Err(TaskFailure::Permanent("unknown publisher task".into())),
         }
         .map_err(|error| {

@@ -1,4 +1,4 @@
-//! Replay M2 against a real queue, publication row, signer and shared volume.
+//! Replay M2 against a real queue, publication row, search index, signer and shared volume.
 
 pub mod common;
 
@@ -17,6 +17,7 @@ use obsr_db::publish::{
     PgPublishWithdrawals, PgPublishedRepos, PublishError, PublishInputs,
     PublishWithdrawalRepository as _, PublishedRepoRepository as _,
 };
+use obsr_db::search::projection::ProjectionError;
 use obsr_db::tasks::{self, NewTask, PgTaskQueue, Task};
 use obsr_db::testing::terminate_advisory_lock_holder;
 use obsr_db::transitions::StateMachine as _;
@@ -39,6 +40,15 @@ use common::{ARM, FIRST, Fixture, PACKAGE, SECOND, X86, verify_metadata, verify_
 
 const LEASE: Duration = Duration::from_secs(120);
 const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+const SEAL_ROUND: &[&str] = &[
+    "Acquire",
+    "RecoverPub",
+    "Begin",
+    "Stage",
+    "Meta",
+    "SignMeta",
+    "Seal",
+];
 
 #[test]
 fn publish_traces() -> Result<()> {
@@ -84,26 +94,9 @@ fn publish_traces() -> Result<()> {
 #[tokio::test]
 async fn stale_policy_cannot_switch_or_ack() -> Result<()> {
     let mut trace = Trace::start().await?;
-    for kind in [
-        "EnvImport",
-        "Acquire",
-        "RecoverPub",
-        "Begin",
-        "Stage",
-        "Meta",
-        "SignMeta",
-        "Seal",
-        "PolicyChange",
-        "Switch",
-    ] {
-        trace
-            .apply(&Event {
-                kind: kind.into(),
-                i: 1,
-                j: 1,
-            })
-            .await?;
-    }
+    trace.apply_steps(1, 1, &["EnvImport"]).await?;
+    trace.apply_steps(1, 1, SEAL_ROUND).await?;
+    trace.apply_steps(1, 1, &["PolicyChange", "Switch"]).await?;
     let rejected = trace.project().await?;
     ensure!(
         rejected.pg == 0
@@ -118,26 +111,8 @@ async fn stale_policy_cannot_switch_or_ack() -> Result<()> {
         !trace.requests.is_empty(),
         "new policy was acknowledged without a switch"
     );
-    for kind in [
-        "Acquire",
-        "RecoverPub",
-        "Begin",
-        "Stage",
-        "Meta",
-        "SignMeta",
-        "Seal",
-        "Switch",
-        "Flip",
-        "Ack",
-    ] {
-        trace
-            .apply(&Event {
-                kind: kind.into(),
-                i: 2,
-                j: 1,
-            })
-            .await?;
-    }
+    trace.apply_steps(2, 1, SEAL_ROUND).await?;
+    trace.apply_steps(2, 1, &["Switch", "Flip", "Ack"]).await?;
     let latest = trace.project().await?;
     ensure!(
         latest.pg > 0
@@ -148,6 +123,59 @@ async fn stale_policy_cannot_switch_or_ack() -> Result<()> {
         "policy-only retry was not covered: {latest:?}"
     );
     trace.fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_projection_preserves_the_served_snapshot() -> Result<()> {
+    for (request, input) in [("EnvImport", 2), ("PolicyChange", 1)] {
+        let mut trace = Trace::start().await?;
+        trace.apply_steps(1, 1, &["EnvImport"]).await?;
+        trace.apply_steps(1, 1, SEAL_ROUND).await?;
+        trace.apply_steps(1, 1, &["Switch", "Flip", "Ack"]).await?;
+        let old = trace.project().await?;
+
+        trace.apply_steps(1, input, &[request]).await?;
+        trace.apply_steps(2, 1, SEAL_ROUND).await?;
+        trace.apply_steps(2, 1, &["SwitchIncomplete"]).await?;
+        let failed = trace.project().await?;
+        ensure!(
+            failed.pg == old.pg
+                && failed.current == old.current
+                && failed.pg_policy == old.pg_policy
+                && failed.pg_inputs == old.pg_inputs
+                && failed.status == "failed"
+                && failed.pending
+                && failed
+                    .snapshots
+                    .get(&(failed.generation - 1))
+                    .is_some_and(|dir| dir.sealed && !dir.projected),
+            "{request} exposed the incomplete snapshot: {failed:?}"
+        );
+
+        trace.apply_steps(1, 1, SEAL_ROUND).await?;
+        trace.apply_steps(1, 1, &["Switch"]).await?;
+        let committed = trace.project().await?;
+        ensure!(
+            committed.pg > old.pg
+                && committed.current == old.current
+                && committed.pg_policy == failed.policy
+                && committed.pg_inputs == failed.inputs,
+            "{request} retry did not commit before Flip: {committed:?}"
+        );
+
+        trace
+            .apply_steps(1, 1, &["CrashPub", "RestartPub", "RecoverPub"])
+            .await?;
+        let recovered = trace.project().await?;
+        ensure!(
+            recovered.pg == committed.pg && recovered.current == committed.pg,
+            "{request} recovery did not converge to the committed snapshot: {recovered:?}"
+        );
+        trace.ack().await?;
+        ensure!(trace.requests.is_empty(), "{request} retry was not covered");
+        trace.fixture.close().await;
+    }
     Ok(())
 }
 
@@ -240,6 +268,7 @@ struct Directory {
     withdrawals: BTreeSet<i64>,
     policy: usize,
     sealed: bool,
+    projected: bool,
 }
 
 impl State<Replay<'_>> for Projection {
@@ -444,6 +473,19 @@ impl Trace {
         Ok(())
     }
 
+    async fn apply_steps(&mut self, i: usize, j: i64, kinds: &[&str]) -> Result<()> {
+        for &kind in kinds {
+            self.apply(&Event {
+                kind: kind.into(),
+                i,
+                j,
+            })
+            .await
+            .with_context(|| format!("{kind} for actor {i}, input {j}"))?;
+        }
+        Ok(())
+    }
+
     async fn apply(&mut self, e: &Event) -> Result<()> {
         let f = &self.fixture;
         let i = e.i - 1;
@@ -564,6 +606,35 @@ impl Trace {
                 }
                 Err(error) => return Err(error),
             },
+            ("SwitchIncomplete", Work::Sealed(s)) => {
+                // Simulate a stage that reports AlreadyComplete without having a
+                // marker. The require check must still reject the switch.
+                sqlx::raw_sql(
+                    "CREATE FUNCTION mbt_skip_search_batch() RETURNS trigger LANGUAGE plpgsql
+                         AS $$ BEGIN RETURN NULL; END; $$;
+                     CREATE TRIGGER mbt_skip_search_batch BEFORE INSERT ON published_search_batches
+                         FOR EACH ROW EXECUTE FUNCTION mbt_skip_search_batch();",
+                )
+                .execute(f.db().pool())
+                .await?;
+                let result = s.switch(f.db()).await;
+                sqlx::raw_sql(
+                    "DROP TRIGGER mbt_skip_search_batch ON published_search_batches;
+                     DROP FUNCTION mbt_skip_search_batch();",
+                )
+                .execute(f.db().pool())
+                .await?;
+                let error = result.expect_err("Switch accepted a snapshot without a search batch");
+                ensure!(
+                    matches!(
+                        error.downcast_ref::<ProjectionError>(),
+                        Some(ProjectionError::Incomplete)
+                    ),
+                    "Switch did not reject an incomplete projection: {error:#}"
+                );
+                mark_failed(f, generation, &error.to_string()).await?;
+                Work::Idle
+            }
             ("Flip", Work::Switched(g)) => {
                 testing::recover(&f.publisher, f.id).await?;
                 Work::Flipped(g)
@@ -575,16 +646,7 @@ impl Trace {
                     f.signer.set_fault(Fault::None);
                     ensure!(result.is_err(), "signing ignored backend failure");
                 }
-                let mut tx = f.db().pool().begin().await?;
-                advisory::xact_lock(&mut tx, "publish-request", &f.id.to_string()).await?;
-                match PgPublishedRepos
-                    .mark_failed(&mut tx, f.id, generation, "injected failure")
-                    .await
-                {
-                    Ok(_) => tx.commit().await?,
-                    Err(PublishError::StaleGeneration) => tx.rollback().await?,
-                    Err(error) => return Err(error.into()),
-                }
+                mark_failed(f, generation, "injected failure").await?;
                 Work::Idle
             }
             (_, work) => bail!("cannot apply {kind} to {:?}", work.view()),
@@ -654,6 +716,21 @@ impl Trace {
                 pg_applied.insert(j);
             }
         }
+        let projected: BTreeSet<String> = sqlx::query_scalar(
+            "SELECT snapshot FROM published_search_batches WHERE repository_id = $1",
+        )
+        .bind(f.id)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+        let served_binaries: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT filename, package_id FROM current_published_search_entries
+             WHERE repository_id = $1 AND kind = 'binary' ORDER BY filename",
+        )
+        .bind(f.id)
+        .fetch_all(&mut *conn)
+        .await?;
         drop(conn);
         // A queued bit is backed by a *live* lease, not just a local request.
         for claim in &self.requests {
@@ -664,12 +741,19 @@ impl Trace {
         let current = lock.current()?;
         let entries = lock.snapshots()?;
         drop(lock);
+        if let Some(pg) = &pg {
+            ensure!(
+                projected.contains(pg.as_str()),
+                "PG exposed a snapshot without a search batch: {pg}"
+            );
+        }
         for pointer in [pg.as_ref(), current.as_ref()].into_iter().flatten() {
             ensure!(
                 entries.iter().any(|s| !s.staged && &s.name == pointer),
                 "dangling pointer {pointer}"
             );
         }
+        let mut expected_binaries = Vec::new();
         for entry in entries {
             let root = f.root().join(entry.directory_name());
             #[derive(Deserialize)]
@@ -690,6 +774,9 @@ impl Trace {
                     let signed = self.signed_rpms.get(&j).context("RPM was not imported")?;
                     ensure!(fs::read(path)? == *signed, "incorrect signed RPM contents");
                     packages.insert(j);
+                    if pg.as_ref() == Some(&entry.name) {
+                        expected_binaries.push((format!("noarch/{filename}"), f.package_id));
+                    }
                 } else if inputs.contains(&j) {
                     omitted.insert(j);
                 }
@@ -705,10 +792,15 @@ impl Trace {
                     withdrawals: omitted,
                     policy: self.policy_revision(manifest.policy_digest.as_ref())?,
                     sealed: !entry.staged,
+                    projected: projected.contains(entry.name.as_str()),
                 },
             );
             ensure!(old.is_none(), "multiple directories for one Begin");
         }
+        ensure!(
+            served_binaries == expected_binaries,
+            "binary search disagrees with PG snapshot {pg:?}: got {served_binaries:?}, expected {expected_binaries:?}"
+        );
         let mut owner = 0;
         let mut actors = BTreeMap::new();
         for (i, actor) in self.actors.iter().enumerate() {
@@ -753,6 +845,20 @@ impl Trace {
         );
         Ok(1)
     }
+}
+
+async fn mark_failed(f: &Fixture, generation: i64, reason: &str) -> Result<()> {
+    let mut tx = f.db().pool().begin().await?;
+    advisory::xact_lock(&mut tx, "publish-request", &f.id.to_string()).await?;
+    match PgPublishedRepos
+        .mark_failed(&mut tx, f.id, generation, reason)
+        .await
+    {
+        Ok(_) => tx.commit().await?,
+        Err(PublishError::StaleGeneration) => tx.rollback().await?,
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
 }
 
 // GC can invalidate a superseded staging handle. It must never mask a real

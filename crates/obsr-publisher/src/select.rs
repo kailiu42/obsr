@@ -3,17 +3,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result, bail, ensure};
+use obsr_buildrecipe::prjconf::SearchPath;
 use obsr_db::build::binaries::{BinaryOrigin, BinaryRepository, PgBinaries};
 use obsr_db::build::prpa_state::PackStatusSnapshot;
-use obsr_db::build::{Target, TargetInfo, describe_target};
+use obsr_db::build::{Target, TargetInfo, describe_target, resolve_target};
 use obsr_db::config::{ConfigurationRepository, PgConfiguration};
 use obsr_db::pool::Db;
 use obsr_db::publish::{
     AppliedWithdrawal, PgPublishWithdrawals, PgPublishedRepos, PublishInputs,
     PublishWithdrawalRepository, PublishedRepo, PublishedRepoRepository, Withdrawal,
 };
+use obsr_db::search::projection::PgSearchProjection;
 use obsr_db::sign::{PgSigningKeys, SigningKeyRepository};
-use obsr_db::source::meta::FlagSpec;
+use obsr_db::source::meta::{FlagSpec, RepositoryPathKind};
 use obsr_db::source::packages::{PackageError, PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, ProjectError, ProjectRepository};
 use obsr_filestore::{
@@ -21,7 +23,8 @@ use obsr_filestore::{
     StagedSnapshot,
 };
 use obsr_model::types::{
-    Arch, FlagKind, FlagState, MultibuildName, PackageCode, PackageName, Producer, Prp, Sha256,
+    Arch, Attempt, FileName, FlagKind, FlagState, JobId, MultibuildName, PackageCode, PackageName,
+    Producer, Prp, Prpa, Sha256,
 };
 use regex::RegexSet;
 use sqlx::{PgConnection, PgTransaction};
@@ -33,14 +36,15 @@ use crate::round::RoundInvalidated;
 
 mod checkpoints;
 mod debian;
-mod manifest;
+pub(crate) mod manifest;
 #[cfg(test)]
 mod tests;
 
 use checkpoints::{Checkpoints, ReadyStamp, participates};
 use debian::{BuildBinary, BuildSources};
 use manifest::{
-    Artifact, Group, Manifest, debian_source_member, destinations, kind, published_format, reusable,
+    Artifact, Group, Manifest, Provenance, debian_source_member, destinations, kind,
+    published_format, reusable,
 };
 
 #[derive(PartialEq, Eq)]
@@ -50,6 +54,7 @@ struct Repository {
     title: String,
     architectures: Vec<Arch>,
     flags: Vec<FlagSpec>,
+    has_paths: bool,
 }
 
 // A queued repository ID outlives edits to the architecture list. Try the
@@ -116,7 +121,62 @@ async fn repository(
         title: meta.fields.title,
         architectures: spec.architectures,
         flags: meta.children.flags,
+        has_paths: spec
+            .paths
+            .iter()
+            .any(|path| path.kind == RepositoryPathKind::Path),
     }))
+}
+
+async fn path_repository_id(conn: &mut PgConnection, id: i64, arch: &Arch) -> Result<Option<i64>> {
+    // Follow only the expanded tail, as in the scheduler. The catalog does
+    // not have OBS's expanded-only <base> entry; an unrelated live name
+    // must not be substituted for an unresolved dependency.
+    let mut path = SearchPath::new(id);
+    let mut dependencies = Vec::new();
+    while let Some(tail) = path.next_tail() {
+        let target = Target {
+            repository_id: tail,
+            arch: arch.clone(),
+        };
+        let Some(info) = describe_target(conn, &target).await? else {
+            return Err(RoundInvalidated("effective path repository no longer exists").into());
+        };
+        let project = match PgProjects.load_meta(conn, info.project_id).await {
+            Ok(project) => project,
+            Err(ProjectError::NotFound) => {
+                return Err(RoundInvalidated("effective path project no longer exists").into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let (_, name, _) = info.prpa.into_parts();
+        let Some(repository) = project
+            .children
+            .repositories
+            .into_iter()
+            .find(|r| r.name == name)
+        else {
+            return Err(RoundInvalidated("effective path repository no longer exists").into());
+        };
+        for edge in repository
+            .paths
+            .into_iter()
+            .filter(|edge| edge.kind == RepositoryPathKind::Path)
+        {
+            let (project, repository) = edge.target.into_parts();
+            let Some(target) =
+                resolve_target(conn, &Prpa::new(project, repository, arch.clone())).await?
+            else {
+                return Err(RoundInvalidated(
+                    "effective path repository is not configured for the architecture",
+                )
+                .into());
+            };
+            dependencies.push(target.repository_id);
+        }
+        path.expand(dependencies.drain(..));
+    }
+    Ok(path.into_path().last().copied().filter(|&base| base != id))
 }
 
 #[derive(PartialEq, Eq)]
@@ -137,11 +197,7 @@ pub(crate) async fn needed(
     let Some(repo) = repository(conn, id, inputs).await? else {
         return Ok(Demand::Covered);
     };
-    if PgProjects
-        .get_by_name(conn, repo.prp.project())
-        .await?
-        .is_none_or(|p| p.id != repo.project_id || p.repo_shard_id != shard_id)
-    {
+    if PgSearchProjection.repo_shard(conn, id).await? != Some(shard_id) {
         return Ok(Demand::Covered);
     }
     let checkpoints =
@@ -193,7 +249,14 @@ pub(super) struct SelectionFence {
     published_digest: Option<Sha256>,
     ready: BTreeMap<Arch, ReadyStamp>,
     withdrawals: Vec<Withdrawal>,
-    permissions: BTreeMap<PackageName, Option<Vec<FlagSpec>>>,
+    permissions: BTreeMap<PackageName, Option<PackagePermission>>,
+    paths: BTreeMap<Arch, Option<i64>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct PackagePermission {
+    id: i64,
+    flags: Vec<FlagSpec>,
 }
 
 impl SelectionFence {
@@ -229,32 +292,40 @@ impl SelectionFence {
         );
         // Project/package metadata writers use these rows to serialize
         // updates; hold their locks until the pointer and settlements commit.
-        for (name, flags) in &self.permissions {
+        for (name, permission) in &self.permissions {
             let Some(pkg) = PgPackages
                 .get_by_name(tx, self.repo.project_id, name)
                 .await?
             else {
                 ensure!(
-                    flags.is_none(),
+                    permission.is_none(),
                     RoundInvalidated("source producer was removed")
                 );
                 continue;
             };
+            ensure!(
+                permission
+                    .as_ref()
+                    .is_some_and(|before| before.id == pkg.id),
+                RoundInvalidated("source producer identity changed")
+            );
             match PgPackages.lock(tx, pkg.id).await {
                 Ok(_) => {}
                 Err(PackageError::NotFound) => {
-                    ensure!(
-                        flags.is_none(),
-                        RoundInvalidated("source producer was removed")
-                    );
-                    continue;
+                    return Err(RoundInvalidated("source producer was removed").into());
                 }
                 Err(error) => return Err(error.into()),
             }
             let meta = PgPackages.load_meta(tx, pkg.id).await?;
             ensure!(
-                flags.as_ref() == Some(&meta.children.flags),
+                permission.as_ref().map(|before| &before.flags) == Some(&meta.children.flags),
                 RoundInvalidated("source permissions changed")
+            );
+        }
+        for (arch, &base) in &self.paths {
+            ensure!(
+                path_repository_id(tx, id, arch).await? == base,
+                RoundInvalidated("effective base repository identity changed")
             );
         }
         let mut withdrawals = PgPublishWithdrawals.list(tx, id, None).await?;
@@ -339,11 +410,19 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
             Generator::for_format(old.format).is_some() && withdrawals.iter().any(|w| !w.applied),
             "withdrawal requires a supported sealed snapshot and pending withdrawals"
         );
-        let mut manifest = Manifest::new(old.format, row.policy_digest.clone());
+        let mut manifest = Manifest::new(
+            old.format,
+            row.policy_digest.clone(),
+            repo.prp.repository().clone(),
+        );
         manifest.inputs = std::mem::take(&mut old.inputs);
         manifest
     } else {
-        Manifest::new(policy.format(), policy.digest().cloned())
+        Manifest::new(
+            policy.format(),
+            policy.digest().cloned(),
+            repo.prp.repository().clone(),
+        )
     };
     let mut carry = PublishInputs::new();
     let mut stamps = BTreeMap::new();
@@ -435,8 +514,12 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
     withdrawals.retain(|w| applies(w, &manifest.inputs));
     let excluded = withdrawn_groups(&withdrawals);
     let mut debian = DebianResults::default();
+    let mut paths = BTreeMap::new();
     if !withdrawal_only {
         for (arch, ready) in ready {
+            if repo.has_paths && manifest.inputs.contains_key(&arch) {
+                paths.insert(arch.clone(), path_repository_id(&mut tx, id, &arch).await?);
+            }
             if !excluded.contains(&(&arch, None))
                 && policy
                     .architecture(&arch)
@@ -459,6 +542,19 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
             }
         }
     }
+    if let Some((_, old)) = &previous {
+        manifest.paths.extend(
+            old.paths
+                .iter()
+                .filter(|(arch, _)| carry.contains_key(*arch))
+                .map(|(arch, &id)| (arch.clone(), id)),
+        );
+    }
+    manifest.paths.extend(
+        paths
+            .iter()
+            .filter_map(|(arch, &path)| path.map(|id| (arch.clone(), id))),
+    );
     debian.binaries.retain(|binary| {
         permitted(
             &binary.arch,
@@ -486,34 +582,114 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
     );
     let check_publish = withdrawal_only || policy.digest().is_some();
     let producers = candidates
-        .filter(|group| check_publish || group.source_sensitive(format))
         .map(|group| &group.package)
         .chain(debian.binaries.iter().map(|binary| &binary.package));
     let permissions = package_permissions(&mut tx, &repo, producers).await?;
     let live = |arch: &Arch, package: &MultibuildName, sensitive: bool| {
-        let flags = permissions
+        let Some(permission) = permissions
             .get(base_package(package))
-            .and_then(Option::as_deref);
-        if check_publish && !flags.is_some_and(|flags| live_publish(&repo, arch, flags)) {
+            .and_then(Option::as_ref)
+        else {
+            return false;
+        };
+        if check_publish && !live_publish(&repo, arch, &permission.flags) {
             return false;
         }
-        !sensitive || (!disabled(&repo.flags) && flags.is_some_and(|f| !disabled(f)))
+        !sensitive || (!disabled(&repo.flags) && !disabled(&permission.flags))
     };
-    debian
-        .binaries
-        .retain(|binary| live(&binary.arch, &binary.package, binary.sensitive));
+    let provenance = |arch: &Arch, package: &MultibuildName| {
+        permissions
+            .get(base_package(package))
+            .and_then(Option::as_ref)
+            .map(|permission| Provenance {
+                package_id: permission.id,
+                path_repository_id: paths.get(arch).copied().flatten(),
+            })
+    };
+    let previous_groups: HashMap<_, _> = previous
+        .iter()
+        .flat_map(|(_, old)| &old.groups)
+        .map(|group| {
+            (
+                (&group.arch, &group.package, &group.primary.filename),
+                group,
+            )
+        })
+        .collect();
+    let previous_origin = |arch: &Arch,
+                           package: &MultibuildName,
+                           filename: &FileName,
+                           binary_id: i64,
+                           job: Option<(JobId, Attempt)>| {
+        previous_groups
+            .get(&(arch, package, filename))
+            .filter(|group| {
+                group.primary.binary_id == binary_id || (job.is_some() && job == group.job)
+            })
+            .map(|group| group.provenance)
+    };
+    let unchanged_producer = |old: Option<Provenance>, live: Option<Provenance>| match (old, live) {
+        (Some(old), Some(live)) => old.package_id == live.package_id,
+        _ => true,
+    };
+    debian.binaries.retain_mut(|binary| {
+        if !live(&binary.arch, &binary.package, binary.sensitive) {
+            return false;
+        }
+        let live = provenance(&binary.arch, &binary.package);
+        if let Some(origin) = previous_origin(
+            &binary.arch,
+            &binary.package,
+            &binary.file.filename,
+            binary.binary_id,
+            match binary.file.origin {
+                BinaryOrigin::Job { id, attempt } => Some((id, attempt)),
+                _ => None,
+            },
+        ) {
+            binary.provenance = origin;
+            return unchanged_producer(origin, live);
+        }
+        binary.provenance = live;
+        true
+    });
     let allowed = |group: &Group| live(&group.arch, &group.package, group.source_sensitive(format));
-    manifest.groups.retain(allowed);
+    manifest.groups.retain_mut(|group| {
+        if !allowed(group) {
+            return false;
+        }
+        let live = provenance(&group.arch, &group.package);
+        if let Some(origin) = previous_origin(
+            &group.arch,
+            &group.package,
+            &group.primary.filename,
+            group.primary.binary_id,
+            group.job,
+        ) {
+            // Reselecting a previously published build is not a fresh origin.
+            // In particular an old binary ID or attempt cannot acquire a newly
+            // created same-name source owner even in a normal republish.
+            group.provenance = origin;
+            return unchanged_producer(origin, live);
+        }
+        group.provenance = live;
+        true
+    });
     let (previous, previous_tree) = if let Some((snapshot, old)) = previous {
         let previous_tree = (manifest.format == RepoFormat::RpmMd
             && old.format == manifest.format
             && reusable(&old.groups, &manifest.groups))
         .then(|| snapshot.tree_path());
-        manifest.groups.extend(
-            old.groups
-                .into_iter()
-                .filter(|group| carried(group) && allowed(group)),
-        );
+        manifest
+            .groups
+            .extend(old.groups.into_iter().filter(|group| {
+                carried(group)
+                    && allowed(group)
+                    && group.provenance.is_none_or(|origin| {
+                        provenance(&group.arch, &group.package)
+                            .is_some_and(|live| live.package_id == origin.package_id)
+                    })
+            }));
         (Some(snapshot), previous_tree)
     } else {
         (None, None)
@@ -557,6 +733,7 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
             published_digest: row.policy_digest,
             withdrawals,
             permissions,
+            paths,
         },
     })
 }
@@ -772,6 +949,7 @@ async fn add_results(
                 primary,
                 signature,
                 references: Vec::new(),
+                provenance: None,
                 from_build: true,
             });
         }
@@ -837,7 +1015,7 @@ async fn package_permissions<'a>(
     conn: &mut PgConnection,
     repo: &Repository,
     producers: impl Iterator<Item = &'a MultibuildName>,
-) -> Result<BTreeMap<PackageName, Option<Vec<FlagSpec>>>> {
+) -> Result<BTreeMap<PackageName, Option<PackagePermission>>> {
     let mut allowed = BTreeMap::new();
     for producer in producers {
         let base = base_package(producer);
@@ -846,7 +1024,10 @@ async fn package_permissions<'a>(
         }
         let name = base.parse()?;
         let enabled = match PgPackages.get_by_name(conn, repo.project_id, &name).await? {
-            Some(pkg) => Some(PgPackages.load_meta(conn, pkg.id).await?.children.flags),
+            Some(pkg) => Some(PackagePermission {
+                id: pkg.id,
+                flags: PgPackages.load_meta(conn, pkg.id).await?.children.flags,
+            }),
             None => None,
         };
         allowed.insert(name, enabled);
@@ -986,6 +1167,13 @@ impl Selection {
             }
         }
         drop(pending);
+        ensure!(
+            self.manifest
+                .groups
+                .iter()
+                .all(|group| group.provenance.is_some()),
+            crate::search::LegacyProvenance
+        );
         directory.write_manifest(&serde_json::to_vec(&self.manifest)?)?;
         let served_empty = self.manifest.groups.is_empty();
         if let Some(metadata) = &mut self.metadata.debian {

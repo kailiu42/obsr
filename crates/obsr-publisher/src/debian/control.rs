@@ -24,7 +24,7 @@ const MAX_XZ_MEMORY_KIB: u32 = 64 * 1024;
 const MAX_ZSTD_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Read the single binary control paragraph from an already opened package.
-pub(super) fn binary(file: File) -> Result<Fields> {
+pub(crate) fn binary(file: File) -> Result<Fields> {
     let size = file.metadata()?.len();
     read_package(BufReader::new(file), size)
 }
