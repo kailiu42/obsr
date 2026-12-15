@@ -1,6 +1,7 @@
 """Check enabled and disabled source runner isolation in rendered manifests."""
 
 import json
+import re
 import sys
 from urllib.parse import urlparse
 
@@ -30,6 +31,39 @@ def sandbox_peer(namespace, labels):
 
 def tcp(port):
     return {"protocol": "TCP", "port": port}
+
+
+def check_transfer_limits(policy, kube, policy_name):
+    # The offline check exercises the rendered regex and ceiling, not the full CEL policy.
+    for container, byte_limit, count_limit in (
+        ("receive", kube["file_bytes"], kube["file_count"]),
+        ("send", 896 * 1024**2, 4096),
+    ):
+        for index, name, limit in (
+            (2, "OBSR_FILE_BYTES", byte_limit),
+            (3, "OBSR_FILE_COUNT", count_limit),
+        ):
+            env = re.escape(f"variables.{container}.env[{index}]")
+            predicate = re.compile(
+                rf"{env}\.name == '{name}'\s*&&\s*{env}\.value\.matches\('([^']+)'\)"
+                rf"\s*&&\s*int\({env}\.value\) <= ([0-9]+)"
+            )
+            checks = [
+                match
+                for rule in policy["validations"]
+                for match in predicate.findall(rule["expression"])
+            ]
+            context = f"{policy_name}: {container} {name}"
+            assert len(checks) == 1, f"{context}: missing or duplicate limit predicate"
+            pattern, ceiling = checks[0]
+            # CEL's RE2 $ only matches the end of the text.
+            digits = re.compile(pattern.replace("$", r"\Z"), re.ASCII)
+            ceiling = int(ceiling)
+            cases = {"0": container == "send", "1": True, str(limit): True, str(limit + 1): False}
+            cases.update(dict.fromkeys(("", "00", "01", "+1", "-1", "1.0", " 1", "1\n"), False))
+            for value, expected in cases.items():
+                admitted = digits.search(value) is not None and int(value) <= ceiling
+                assert admitted == expected, f"{context}: {value!r} expected admitted={expected}"
 
 
 def check_runner(manifests, with_proxy):
@@ -106,6 +140,7 @@ def check_runner(manifests, with_proxy):
         assert binding["matchResources"]["namespaceSelector"] == {
             "matchLabels": {"kubernetes.io/metadata.name": sandbox}
         }
+        check_transfer_limits(policy, config["kubernetes"], name)
 
     if with_proxy:
         egress_config = json.loads(manifests["ConfigMap", release_ns, f"{proxy}-config"]["data"]["egress.json"])

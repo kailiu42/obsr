@@ -91,16 +91,16 @@ spec "https://$host/redirect.tar"
 log=$(service_program download_files --outdir /output/download 2>&1)
 [[ -z $log ]]
 cmp /output/download/redirect.tar /tmp/source.tar
-cp /output/download/redirect.tar _service:download_files:source.tar
-service_program verify_file --file _service:download_files:source.tar --verifier sha256 \
+cp /output/download/redirect.tar _service:download_files:redirect.tar
+service_program verify_file --file _service:download_files:redirect.tar --verifier sha256 \
   --checksum "$checksum" --outdir /output/verify
 [[ -z $(find /output/verify -mindepth 1 -print -quit) ]]
-service_program recompress --file _service:download_files:source.tar --compression gz \
+service_program recompress --file _service:download_files:redirect.tar --compression gz \
   --keep enable --outdir /output/recompress
-cmp _service:download_files:source.tar /tmp/source.tar
-gzip -dc /output/recompress/download_files:source.tar.gz | cmp - /tmp/source.tar
-cp /output/recompress/download_files:source.tar.gz _service:recompress:download_files:source.tar.gz
-service_program extract_file --archive _service:recompress:download_files:source.tar.gz \
+cmp _service:download_files:redirect.tar /tmp/source.tar
+gzip -dc /output/recompress/download_files:redirect.tar.gz | cmp - /tmp/source.tar
+cp /output/recompress/download_files:redirect.tar.gz _service:recompress:download_files:redirect.tar.gz
+service_program extract_file --archive _service:recompress:download_files:redirect.tar.gz \
   --files nested/payload.txt --outdir /output/extract
 cmp /output/extract/payload.txt /tmp/archive/nested/payload.txt
 cp /output/extract/payload.txt _service:extract_file:payload.txt
@@ -131,11 +131,11 @@ curl_fails_with 1 "https://$host/downgrade.tar"
 curl_fails_with 47 "https://$host/loop.tar"
 spec "https://$host/source.tar"
 reject env -u CURL_CA_BUNDLE "$services/download_files" --outdir /output/rejected
-reject "$services/verify_file" --file _service:download_files:source.tar --verifier sha256 \
+reject "$services/verify_file" --file _service:download_files:redirect.tar --verifier sha256 \
   --checksum "${checksum//?/0}" --outdir /output/rejected
-reject "$services/recompress" --file _service:download_files:source.tar --compression unknown \
+reject "$services/recompress" --file _service:download_files:redirect.tar --compression unknown \
   --keep enable --outdir /output/rejected
-reject "$services/extract_file" --archive _service:recompress:download_files:source.tar.gz \
+reject "$services/extract_file" --archive _service:recompress:download_files:redirect.tar.gz \
   --file nested/missing.txt --outdir /output/rejected
 reject "$services/set_version" --file absent.spec --version 2.5 --outdir /output/rejected
 reject service_program unknown --outdir /output/rejected

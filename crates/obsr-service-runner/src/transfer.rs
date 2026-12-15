@@ -585,6 +585,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn zero_byte_and_file_budgets_are_enforced_independently() -> Result<()> {
+        for (bytes, files, payload, status) in [
+            (0, 0, None, StatusCode::NO_CONTENT),
+            // Even an empty file counts as a member.
+            (8, 0, Some(""), StatusCode::PAYLOAD_TOO_LARGE),
+            (0, 1, Some("x"), StatusCode::PAYLOAD_TOO_LARGE),
+            (0, 1, Some(""), StatusCode::NO_CONTENT),
+        ] {
+            let temp = Arc::new(tempfile::tempdir()?);
+            let source = tempfile::tempdir()?;
+            if let Some(payload) = payload {
+                std::fs::write(source.path().join("result.txt"), payload)?;
+            }
+            let input = ArchiveLimits {
+                bytes: 8,
+                files: 1,
+                allow_old: false,
+            };
+            let output = ArchiveLimits {
+                bytes,
+                files,
+                allow_old: false,
+            };
+            let mut body = Vec::new();
+            archive::pack(source.path(), &mut body, input)?;
+            let transfers = Transfers::default();
+            let step = transfers.step(temp, input, output, &CancellationToken::new())?;
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {}", step.output_ticket()).parse()?,
+            );
+            assert_eq!(
+                put_output(State(transfers), headers, Body::from(body)).await,
+                status
+            );
+            assert_eq!(step.complete(), status == StatusCode::NO_CONTENT);
+            if status == StatusCode::PAYLOAD_TOO_LARGE {
+                assert_eq!(step.failure(), Some(ServiceFailure::Limit));
+                assert!(!step.output_path().join("result.txt").exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn interrupted_archive_never_marks_the_step_complete() -> Result<()> {
         let temp = Arc::new(tempfile::tempdir()?);
         let source = tempfile::tempdir()?;

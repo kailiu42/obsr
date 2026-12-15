@@ -240,7 +240,7 @@ impl Controller {
                 return Err(ServiceFailure::Infrastructure);
             }
             tracing::info!(
-                step = step.index, program = step.program, plan_digest = %run.manifest.input.plan_digest,
+                step = step.index, program = step.job.program().name(), plan_digest = %run.manifest.input.plan_digest,
                 "start isolated source service step"
             );
             let (mut bytes, mut files) = outputs.remaining_limits();
@@ -261,10 +261,7 @@ impl Controller {
             let sandbox = self
                 .sandbox
                 .run(
-                    JobStep {
-                        service: step.program,
-                        args: &step.args,
-                    },
+                    step.job,
                     TransferTickets {
                         input: transfer.input_ticket(),
                         output: transfer.output_ticket(),
@@ -368,17 +365,16 @@ fn job_failure(error: JobError) -> ServiceFailure {
     }
 }
 
-struct Step<'a> {
+struct Step {
     index: usize,
-    program: &'a str,
-    args: Vec<String>,
+    job: JobStep,
 }
 
-fn preflight<'a>(
-    policy: &'a SourceServicePolicy,
-    plan: &'a ServicePlan,
+fn preflight(
+    policy: &SourceServicePolicy,
+    plan: &ServicePlan,
     proxy: Option<&url::Url>,
-) -> Result<Vec<Step<'a>>, ServiceFailure> {
+) -> Result<Vec<Step>, ServiceFailure> {
     let approved = policy
         .select_server_steps(plan)
         .map_err(|_| ServiceFailure::Policy)?;
@@ -403,8 +399,11 @@ fn preflight<'a>(
             }
             Ok(Step {
                 index,
-                program: step.name.as_str(),
-                args,
+                job: JobStep::new(
+                    step.program().expect("policy selected a supported program"),
+                    args,
+                )
+                .map_err(job_failure)?,
             })
         })
         .collect()
@@ -426,7 +425,7 @@ mod tests {
         let steps = preflight(&policy, &plan, None).expect("approved offline plan");
         assert_eq!(steps[0].index, 1);
         assert_eq!(
-            steps[0].args,
+            steps[0].job.args(),
             ["--compression", "gz", "--file", "a", "--file", "b"]
         );
         Ok(())
@@ -446,6 +445,38 @@ mod tests {
             preflight(&policy, &plan, None),
             Err(ServiceFailure::Policy)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_final_job_arguments_prevent_the_first_download() -> serde_json::Result<()> {
+        let mut params = vec![serde_json::json!({"name":"compression", "value":"gz"})];
+        params
+            .extend((0..700).map(|_| serde_json::json!({"name":"file", "value":"a".repeat(100)})));
+        let plan: ServicePlan = serde_json::from_value(serde_json::json!([
+            {"name":"download_files"},
+            {"name":"recompress", "params": params}
+        ]))?;
+        let policy: SourceServicePolicy = serde_json::from_str(
+            r#"{
+            "download_egress": {
+                "proxy_url": "https://proxy.example.test",
+                "allowed_origins": ["https://source.example.test"]
+            }
+        }"#,
+        )?;
+        let proxy = "https://proxy.example.test"
+            .parse()
+            .expect("valid test proxy URL");
+        let first = ServicePlan::new(plan.steps()[..1].to_vec()).expect("valid download plan");
+        assert!(preflight(&policy, &first, Some(&proxy)).is_ok());
+        assert!(
+            matches!(
+                preflight(&policy, &plan, Some(&proxy)),
+                Err(ServiceFailure::Policy)
+            ),
+            "no executable prefix may be returned for an invalid plan"
+        );
         Ok(())
     }
 

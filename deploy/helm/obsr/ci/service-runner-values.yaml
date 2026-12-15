@@ -10,6 +10,8 @@ serviceRunner:
     downloadImage: registry.example.test/source-services-download@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
     isolatedNodesVerified: true
     networkIsolationVerified: true
+    fileBytes: 16777216
+    fileCount: 128
   transfer:
     clusterIP: 10.96.40.10
     tlsSecret: ci-service-runner-tls
