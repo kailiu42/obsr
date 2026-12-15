@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- OBS d0db5019, src/api/app/views/person/token/create.xml.builder.
+     The general status.rng only admits project/package data names. -->
+<element name="status" xmlns="http://relaxng.org/ns/structure/1.0"
+         datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+  <attribute name="code"><value>ok</value></attribute>
+  <optional><element name="summary"><text/></element></optional>
+  <element name="data">
+    <attribute name="name"><value>token</value></attribute>
+    <text/>
+  </element>
+  <element name="data">
+    <attribute name="name"><value>id</value></attribute>
+    <data type="positiveInteger"/>
+  </element>
+</element>

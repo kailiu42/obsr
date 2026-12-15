@@ -178,11 +178,16 @@ impl<'a> Session<'a> {
             self.assert_list(&wire, *state)?;
             return Ok(evidence(200, wire.media, None, state.evidence().as_bytes()));
         }
+        let creating = matches!(operation, Step::Create) && wire.status == 200;
+        let schema = if creating {
+            "compat/token-create.rng"
+        } else {
+            "status.rng"
+        };
+        self.validator.validate_sensitive(schema, &wire.body)?;
         let doc = parse(&wire.body)?;
         let code = wire.status_code(doc.root_element())?;
-        if let Step::Create = operation
-            && wire.status == 200
-        {
+        if creating {
             let (id, secret) = create_values(doc.root_element())?;
             let mut kind = "runservice";
             let mut project = None;
@@ -217,7 +222,8 @@ impl<'a> Session<'a> {
             wire.status == 200 && wire.error.is_none(),
             "could not read token directory"
         );
-        self.validator.validate_token_list(&wire.body)?;
+        self.validator
+            .validate_sensitive("tokenlist.rng", &wire.body)?;
         let doc = parse(&wire.body)?;
         let root = doc.root_element();
         let count = root
@@ -243,6 +249,14 @@ impl<'a> Session<'a> {
             .root_element()
             .children()
             .filter(move |entry| entry.attribute("description") == Some(scope)))
+    }
+
+    pub(crate) fn cleanup_deleted(&self, wire: Wire) -> bool {
+        self.validator
+            .validate_sensitive("status.rng", &wire.body)
+            .and_then(|()| parse(&wire.body))
+            .and_then(|doc| wire.status_code(doc.root_element()))
+            .is_ok_and(|code| matches!((wire.status, code), (200, "ok") | (404, "not_found")))
     }
 
     pub(crate) fn cleanup_ids(&self, wire: Wire) -> Result<BTreeSet<u64>> {
@@ -409,12 +423,6 @@ pub(crate) fn id_url(mut url: Url, id: u64) -> Result<Url> {
         .map_err(|()| anyhow::anyhow!("invalid token management URL"))?
         .push(&id.to_string());
     Ok(url)
-}
-
-pub(crate) fn cleanup_deleted(wire: Wire) -> bool {
-    parse(&wire.body)
-        .and_then(|doc| wire.status_code(doc.root_element()))
-        .is_ok_and(|code| matches!((wire.status, code), (200, "ok") | (404, "not_found")))
 }
 
 pub(crate) fn cleanup_response() -> Response {
@@ -663,8 +671,8 @@ mod tests {
             "http://localhost/person/alice/token?operation=rebuild&project=Test&package=pkg",
         )?;
         let wire = xml(format!(
-            "<status code=\"ok\"><summary>Ok</summary><data name=\"id\">17</data>\
-             <data name=\"token\">{SECRET}</data></status>"
+            "<status code=\"ok\"><summary>Ok</summary><data name=\"token\">{SECRET}</data>\
+             <data name=\"id\">17</data></status>"
         ))?;
         session.assert_response(&Step::Create, &url, wire)
     }

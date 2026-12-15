@@ -323,7 +323,7 @@ impl Target {
             let request = self.client.delete(token::id_url(url.clone(), id)?);
             let request = self.authenticate_token_owner(step, request).await?;
             failed |= match read_token_response(request).await {
-                Ok(wire) => !token::cleanup_deleted(wire),
+                Ok(wire) => !session.cleanup_deleted(wire),
                 Err(_) => true,
             };
         }
@@ -979,8 +979,8 @@ mod tests {
             200,
             &headers,
             format!(
-                "<status code=\"ok\"><data name=\"id\">17</data>\
-                 <data name=\"token\">{SECRET}</data></status>"
+                "<status code=\"ok\"><data name=\"token\">{SECRET}</data>\
+                 <data name=\"id\">17</data></status>"
             )
             .into_bytes(),
         )?;

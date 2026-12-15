@@ -13,11 +13,11 @@ mod checksum;
 
 const SUITE: &str = "p2-source/source-copy-branch";
 
-fn check(root: &Path, diagnostic: Option<&str>) -> Result<()> {
+fn check(root: &Path, suite: &str, diagnostic: Option<&str>) -> Result<()> {
     let output = Command::new(env!("CARGO_BIN_EXE_obsr-compat-qa"))
         .current_dir(root)
         .env_remove("GITHUB_STEP_SUMMARY")
-        .args(["check-recordings", "--recordings", ".", "--suite", SUITE])
+        .args(["check-recordings", "--recordings", ".", "--suite", suite])
         .output()?;
     let report = String::from_utf8(output.stdout)?;
     ensure!(
@@ -29,19 +29,52 @@ fn check(root: &Path, diagnostic: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn independent_wire_contract_survives_rehashed_recordings() -> Result<()> {
+fn copy_recording(suite: &str) -> Result<tempfile::TempDir> {
     let original = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("recordings/upstream")
-        .join(SUITE);
+        .join(suite);
     let temp = tempfile::tempdir()?;
-    let copy = temp.path().join(SUITE);
+    let copy = temp.path().join(suite);
     fs::create_dir_all(&copy)?;
     for file in original.read_dir()? {
         let file = file?;
         fs::copy(file.path(), copy.join(file.file_name()))?;
     }
-    check(temp.path(), None)?;
+    check(temp.path(), suite, None)?;
+    Ok(temp)
+}
+
+#[test]
+fn release_rejects_changed_srcmd5_even_with_a_matching_body_digest() -> Result<()> {
+    let suite = "p2-source/token-release";
+    let temp = copy_recording(suite)?;
+    let copy = temp.path().join(suite);
+    let path = copy.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let (index, step) = manifest["steps"]
+        .as_array_mut()
+        .context("missing steps")?
+        .iter_mut()
+        .enumerate()
+        .find(|(_, step)| step["name"] == "advance-source")
+        .context("missing release revision")?;
+    let file = copy.join(format!("{:03}-advance-source.body.xml", index + 1));
+    let mut body = fs::read(&file)?;
+    let pos = std::str::from_utf8(&body)?
+        .find("<srcmd5>")
+        .context("missing srcmd5")?
+        + "<srcmd5>".len();
+    body[pos] = if body[pos] == b'0' { b'1' } else { b'0' };
+    step["md5"] = json!(checksum::lowercase_hex(&Md5::digest(&body)));
+    fs::write(file, body)?;
+    fs::write(path, serde_json::to_vec(&manifest)?)?;
+    check(temp.path(), suite, Some("saved canonical XML differs"))
+}
+
+#[test]
+fn independent_wire_contract_survives_rehashed_recordings() -> Result<()> {
+    let temp = copy_recording(SUITE)?;
+    let copy = temp.path().join(SUITE);
     let path = copy.join("manifest.json");
     let baseline = fs::read(&path)?;
     for (change, diagnostic) in [
@@ -93,7 +126,7 @@ fn independent_wire_contract_survives_rehashed_recordings() -> Result<()> {
             }
         }
         fs::write(&path, serde_json::to_vec(&manifest)?)?;
-        check(temp.path(), Some(diagnostic))?;
+        check(temp.path(), SUITE, Some(diagnostic))?;
         fs::write(&file, saved)?;
     }
     Ok(())

@@ -72,20 +72,22 @@ body = { kind = "xml" }
 #[derive(Clone, Copy, Debug)]
 enum Mode {
     Success,
+    InvalidCreation,
+    InvalidTrigger,
     MalformedRejection,
     Oversize,
 }
 
 fn creation_xml() -> String {
     format!(
-        "<status code=\"ok\"><data name=\"id\">17</data><data name=\"token\">{SECRET}</data></status>"
+        "<status code=\"ok\"><data name=\"token\">{SECRET}</data><data name=\"id\">17</data></status>"
     )
 }
 
 fn create_fixture(root: &Path, address: std::net::SocketAddr) -> Result<()> {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"));
     for directory in [
-        "upstream/api",
+        "upstream/api/compat",
         "scenarios/p2-source",
         "targets",
         "tools",
@@ -96,6 +98,8 @@ fn create_fixture(root: &Path, address: std::net::SocketAddr) -> Result<()> {
     for name in [
         "upstream/UPSTREAM_REF",
         "upstream/api/tokenlist.rng",
+        "upstream/api/status.rng",
+        "upstream/api/compat/token-create.rng",
         "upstream/api/obs.rng",
     ] {
         fs::copy(source.join(name), root.join(name))?;
@@ -149,7 +153,13 @@ fn scan_artifacts(directory: &Path, forbidden: &[&[u8]]) -> Result<()> {
 
 #[tokio::test]
 async fn token_recording_never_writes_credentials_or_digests_even_on_failure() -> Result<()> {
-    for mode in [Mode::Success, Mode::MalformedRejection, Mode::Oversize] {
+    for mode in [
+        Mode::Success,
+        Mode::InvalidCreation,
+        Mode::InvalidTrigger,
+        Mode::MalformedRejection,
+        Mode::Oversize,
+    ] {
         let root = tempfile::tempdir()?;
         let active = Arc::new(AtomicBool::new(false));
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -176,7 +186,11 @@ async fn token_recording_never_writes_credentials_or_digests_even_on_failure() -
                 })
                 .post(move || async move {
                     create.store(true, Ordering::SeqCst);
-                    ([("content-type", "text/xml")], creation_xml())
+                    let mut xml = creation_xml();
+                    if matches!(mode, Mode::InvalidCreation) {
+                        xml = xml.replace("</status>", "<summary><unexpected/></summary></status>");
+                    }
+                    ([("content-type", "text/xml")], xml)
                 }),
             )
             .route(
@@ -197,7 +211,14 @@ async fn token_recording_never_writes_credentials_or_digests_even_on_failure() -
                     }
                     trigger.fetch_add(1, Ordering::SeqCst);
                     match mode {
-                        Mode::Success => (
+                        Mode::InvalidTrigger => (
+                            [("content-type", "text/xml")],
+                            format!(
+                                "<status code=\"ok\"><unexpected>{SECRET}</unexpected></status>"
+                            ),
+                        )
+                            .into_response(),
+                        Mode::Success | Mode::InvalidCreation => (
                             [("content-type", "text/xml"), ("x-gitlab-token", SECRET)],
                             format!("<status code=\"ok\"><summary>{SECRET}</summary></status>"),
                         )
@@ -258,7 +279,23 @@ async fn token_recording_never_writes_credentials_or_digests_even_on_failure() -
         assert_no_secret(&output.stdout, &forbidden)?;
         assert_no_secret(&output.stderr, &forbidden)?;
         scan_artifacts(root.path(), &forbidden)?;
-        assert_eq!(attempts.load(Ordering::SeqCst), 1, "{mode:?}");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            usize::from(!matches!(mode, Mode::InvalidCreation)),
+            "{mode:?}"
+        );
+        let expected_schema = match mode {
+            Mode::InvalidCreation => Some("compat/token-create.rng"),
+            Mode::InvalidTrigger => Some("status.rng"),
+            _ => None,
+        };
+        if let Some(schema) = expected_schema {
+            ensure!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains(&format!("token response does not match {schema}")),
+                "missing schema rejection for {mode:?}"
+            );
+        }
         assert!(!active.load(Ordering::SeqCst), "{mode:?}");
         let success = matches!(mode, Mode::Success);
         assert_eq!(
