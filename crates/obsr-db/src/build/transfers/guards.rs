@@ -703,25 +703,23 @@ async fn read_signing(
             .ok_or(Conflict)?;
         let mut explicitly_sign = false;
         let mut preserve = false;
-        let mut automatic = false;
+        let mut signable = false;
         for &i in &target.inputs {
             let input = &plan.inputs[i];
             if input.files.iter().any(|file| {
                 let name = file.filename.as_str();
                 name.ends_with(".rpm") || SignedFormat::for_name(name).is_some()
             }) {
-                match edges {
-                    Edges::Release(_) => automatic = true,
-                    Edges::Aggregate(edges) => {
-                        for edge in edges
-                            .iter()
-                            .filter(|edge| edge_matches(edge, target, input))
-                        {
-                            match edge.resign {
-                                Some(true) => explicitly_sign = true,
-                                Some(false) => preserve = true,
-                                None => automatic = true,
-                            }
+                signable = true;
+                if let Edges::Aggregate(edges) = edges {
+                    for edge in edges
+                        .iter()
+                        .filter(|edge| edge_matches(edge, target, input))
+                    {
+                        match edge.resign {
+                            Some(true) => explicitly_sign = true,
+                            Some(false) => preserve = true,
+                            None => {}
                         }
                     }
                 }
@@ -731,9 +729,9 @@ async fn read_signing(
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(read_policy(tx, repository).await?),
         };
-        let required = explicitly_sign || (automatic && policy.is_some());
-        // A single receipt represents one target signing operation. It cannot
-        // both preserve and replace signatures of the same selected inputs.
+        // The target's policy applies independently of an input edge's
+        // preference. Reject preservation when the target requires signing.
+        let required = explicitly_sign || (signable && policy.is_some());
         if required && (preserve || policy.is_none()) {
             return Err(Conflict);
         }
