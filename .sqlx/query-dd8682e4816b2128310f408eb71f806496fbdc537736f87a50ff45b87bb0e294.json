@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE artifact_transfers\n         SET state = CASE WHEN operation_key = sha256('commit'::bytea)\n                          THEN 'committed' ELSE 'aborted' END,\n             owner = NULL, lease_until = NULL, finished_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "dd8682e4816b2128310f408eb71f806496fbdc537736f87a50ff45b87bb0e294"
+}

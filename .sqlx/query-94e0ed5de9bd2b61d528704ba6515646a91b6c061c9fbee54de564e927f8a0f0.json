@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                   SELECT FROM packages k\n                   JOIN repositories repo ON repo.project_id = k.project_id\n                   JOIN repository_architectures ra ON ra.repository_id = repo.id\n                   WHERE k.id = $1 AND repo.id = $2 AND ra.arch = $3\n                     AND (SELECT head.id FROM source_revisions head\n                          WHERE head.package_id = k.id ORDER BY head.rev DESC LIMIT 1) = $4\n               ) AS \"is_current!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "is_current!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "94e0ed5de9bd2b61d528704ba6515646a91b6c061c9fbee54de564e927f8a0f0"
+}

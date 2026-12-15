@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT source.name AS source, project.name AS project, target.name AS repository\n         FROM repository_release_targets edge\n         JOIN repositories source ON source.id = edge.repository_id\n         JOIN repositories target ON target.id = edge.target_repository_id\n         JOIN projects project ON project.id = target.project_id\n         WHERE source.project_id = $1\n         ORDER BY source.id, edge.position",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "project",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "repository",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "1c63525cec1e6f5f99b4b9a9bc9068ae8847996618deaf5f1d4f8e85d9034eb2"
+}

@@ -1,5 +1,6 @@
 //! Durable build jobs, scheduler state, worker registrations, and result indexes.
 
+pub mod aggregate;
 pub mod binaries;
 pub mod history;
 pub mod jobs;
@@ -7,6 +8,7 @@ pub mod meta;
 pub mod prpa_state;
 pub mod scheduling;
 pub mod success_meta;
+pub mod transfers;
 pub mod workers;
 
 use obsr_model::types::{Arch, Prpa};

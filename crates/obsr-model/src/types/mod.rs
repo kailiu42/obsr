@@ -7,6 +7,7 @@ mod producer;
 mod prpa;
 mod rev;
 mod sysrq;
+mod transfer;
 
 pub use enums::{
     BlockMode, BuildOutcome, FlagKind, FlagState, GlobalRole, LinkedBuildMode, LocalRole,
@@ -24,3 +25,4 @@ pub use rev::{
     TriggerInvocationId, TriggerTokenId, VRev,
 };
 pub use sysrq::{InvalidSysrqKey, SysrqKey};
+pub use transfer::{TransferKind, TransferState};

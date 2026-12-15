@@ -23,6 +23,7 @@ mod build;
 mod project;
 mod repo;
 mod source;
+mod transfer;
 
 use serde::Serialize;
 use serde::de::{DeserializeOwned, Error as _};
@@ -35,6 +36,7 @@ pub use self::repo::{
     RepoWipeV1,
 };
 pub use self::source::{SourceChange, SourceChangedV1, SourceServiceChangedV1};
+pub use self::transfer::ArtifactTransferredV1;
 
 /// A typed payload stored with its permanent event name and encoding version.
 pub trait EventPayload: Serialize + DeserializeOwned {
@@ -72,6 +74,8 @@ pub enum Event {
     RepoFinishedV1(RepoFinishedV1),
     /// Repository completion with a production-time publication fence.
     RepoFinishedV2(RepoFinishedV2),
+    /// All targets of an artifact transfer were imported atomically.
+    ArtifactTransferredV1(ArtifactTransferredV1),
     /// Unknown type or version. Consumers should log and skip this event.
     Unknown {
         /// Type string received from the outbox.
@@ -129,6 +133,9 @@ impl Event {
             }
             (RepoFinishedV2::TYPE, RepoFinishedV2::VERSION) => {
                 decode_payload(payload).map(Self::RepoFinishedV2)
+            }
+            (ArtifactTransferredV1::TYPE, ArtifactTransferredV1::VERSION) => {
+                decode_payload(payload).map(Self::ArtifactTransferredV1)
             }
             _ => Ok(Self::Unknown {
                 event_type: event_type.to_owned(),

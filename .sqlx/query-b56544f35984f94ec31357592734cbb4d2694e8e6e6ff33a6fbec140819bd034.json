@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO artifact_transfers\n             (operation_key, kind, source_package_id, source_revision_id, plan)\n         VALUES (sha256('commit'::bytea), 'release', 1, 1, '{}'),\n                (sha256('abort-preparing'::bytea), 'release', 1, 1, '{}'),\n                (sha256('abort-verified'::bytea), 'aggregate', 1, 1, '{}')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "b56544f35984f94ec31357592734cbb4d2694e8e6e6ff33a6fbec140819bd034"
+}

@@ -159,6 +159,7 @@ async fn metadata_children_round_trip_in_render_order_and_keep_scopes_separate()
     let flags = vec![scoped, broad.clone()];
     let input = ProjectMetaChildren {
         repositories: vec![repository("B"), main.clone(), repository("base")],
+        release_targets: Default::default(),
         flags: flags.clone(),
         people: vec![
             person("foo", LocalRole::Maintainer),
@@ -177,6 +178,7 @@ async fn metadata_children_round_trip_in_render_order_and_keep_scopes_separate()
     main.paths = vec![fallback, dependency, host];
     let expected_project = ProjectMetaChildren {
         repositories: vec![repository("base"), main, repository("B")],
+        release_targets: Default::default(),
         flags,
         people: vec![
             person("foo", LocalRole::Bugowner),

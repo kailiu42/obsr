@@ -8,6 +8,7 @@ pub mod prjconf;
 pub mod project_services;
 pub mod projects;
 pub mod references;
+pub mod release_targets;
 pub mod revisions;
 pub mod services;
 

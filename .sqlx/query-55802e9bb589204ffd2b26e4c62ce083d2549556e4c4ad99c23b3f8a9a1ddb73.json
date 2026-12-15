@@ -1,0 +1,66 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT a.revision_id, k.id AS package_id, a.repository_id, a.arch\n             FROM aggregate_inputs a\n             JOIN repositories src ON src.id = a.source_repository_id\n             JOIN projects sp ON sp.id = src.project_id AND sp.deleted_at IS NULL\n             JOIN repository_architectures sa ON sa.repository_id = src.id AND sa.arch = a.source_arch\n             JOIN source_revisions r ON r.id = a.revision_id\n             JOIN packages k ON k.id = r.package_id AND k.deleted_at IS NULL\n             JOIN projects p ON p.id = k.project_id AND p.deleted_at IS NULL\n             JOIN repositories repo ON repo.id = a.repository_id AND repo.project_id = p.id\n             JOIN repository_architectures ra ON ra.repository_id = repo.id AND ra.arch = a.arch\n             WHERE a.source_repository_id = $1 AND a.source_arch = $2\n               AND (a.source_package = $3 OR a.source_package IS NULL)\n               AND r.rev = (SELECT head.rev FROM source_revisions head\n                            WHERE head.package_id = k.id ORDER BY head.rev DESC LIMIT 1)\n             ORDER BY a.repository_id, a.arch, k.id, a.revision_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revision_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "aggregate_inputs",
+            "name": "revision_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "package_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "repository_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "aggregate_inputs",
+            "name": "repository_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "aggregate_inputs",
+            "name": "arch"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "55802e9bb589204ffd2b26e4c62ce083d2549556e4c4ad99c23b3f8a9a1ddb73"
+}

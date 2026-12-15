@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO aggregate_inputs\n                     (revision_id, repository_id, arch, position, source_repository_id,\n                      source_arch, source_package, binaries, no_sources, no_updateinfo, resign)\n                 SELECT $1, $2, $3, ordinal - 1, source_repository_id, source_arch,\n                        source_package, binaries, no_sources, no_updateinfo, resign\n                 FROM ROWS FROM (\n                     jsonb_to_recordset($4::jsonb) AS\n                     (source_repository_id bigint, source_arch text, source_package text,\n                      binaries text[], no_sources boolean, no_updateinfo boolean, resign boolean)\n                 ) WITH ORDINALITY AS entries(\n                     source_repository_id, source_arch, source_package, binaries,\n                     no_sources, no_updateinfo, resign, ordinal\n                 )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "054682c56b3aa031da0a5edf9f79539eb805e656357c7a19e486cdcae737d158"
+}

@@ -1,5 +1,6 @@
 //! Durable state machines and their JSON contract for model drift checks.
 
+use obsr_model::types::TransferState;
 use serde::{Deserialize, Serialize};
 
 use crate::build::jobs::BuildJobState;
@@ -31,6 +32,27 @@ pub trait StateMachine: Copy + Eq + 'static {
     /// Returns whether this pair represents a legal state change.
     fn allows(from: Self, to: Self) -> bool {
         Self::TRANSITIONS.contains(&(from, to))
+    }
+}
+
+impl StateMachine for TransferState {
+    const MACHINE: &'static str = "artifact_transfers";
+    const STATES: &'static [Self] = &[
+        Self::Preparing,
+        Self::Verified,
+        Self::Committed,
+        Self::Aborted,
+    ];
+    const INITIAL: &'static [Self] = &[Self::Preparing];
+    const TRANSITIONS: &'static [(Self, Self)] = &[
+        (Self::Preparing, Self::Verified),
+        (Self::Preparing, Self::Aborted),
+        (Self::Verified, Self::Committed),
+        (Self::Verified, Self::Aborted),
+    ];
+
+    fn as_str(self) -> &'static str {
+        TransferState::as_str(self)
     }
 }
 
@@ -91,7 +113,7 @@ impl TransitionExport {
     /// Version emitted by [`Self::current`].
     pub const VERSION: u32 = 1;
 
-    /// Exports the build, sign task, and publication machines in that order.
+    /// Exports the build, sign task, publication, and transfer machines in that order.
     #[must_use]
     pub fn current() -> Self {
         Self {
@@ -100,6 +122,7 @@ impl TransitionExport {
                 TransitionTable::of::<BuildJobState>(),
                 TransitionTable::of::<SignTaskState>(),
                 TransitionTable::of::<PublishState>(),
+                TransitionTable::of::<TransferState>(),
             ],
         }
     }
@@ -109,6 +132,9 @@ impl TransitionExport {
 mod tests {
     use std::collections::HashSet;
     use std::fmt::Debug;
+
+    use proptest::prelude::*;
+    use proptest::test_runner::RngSeed;
 
     use super::*;
 
@@ -159,6 +185,45 @@ mod tests {
             SignTaskState::Cancelled,
         ]);
         check_machine::<PublishState>(&[]);
+        check_machine(&[TransferState::Committed, TransferState::Aborted]);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            rng_seed: RngSeed::Fixed(0x4f42_5352),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn transfer_sequences_require_verification_and_keep_terminal_outcomes(
+            proposals in proptest::collection::vec(
+                prop_oneof![
+                    Just(TransferState::Preparing),
+                    Just(TransferState::Verified),
+                    Just(TransferState::Committed),
+                    Just(TransferState::Aborted),
+                ],
+                1..64,
+            )
+        ) {
+            let mut state = TransferState::Preparing;
+            let mut verified = false;
+            let mut committed = false;
+            for proposed in proposals {
+                if TransferState::allows(state, proposed) {
+                    prop_assert!(!matches!(state, TransferState::Committed | TransferState::Aborted));
+                    if proposed == TransferState::Committed {
+                        prop_assert!(verified, "committed without verification");
+                        prop_assert!(!committed, "committed more than once");
+                        committed = true;
+                    } else if proposed == TransferState::Verified {
+                        verified = true;
+                    }
+                    state = proposed;
+                }
+            }
+        }
     }
 
     #[test]
@@ -200,6 +265,15 @@ mod tests {
                         ["published", "publishing"], ["published", "unpublished"],
                         ["publishing", "failed"], ["publishing", "published"],
                         ["publishing", "unpublished"], ["unpublished", "publishing"]
+                    ]
+                },
+                {
+                    "machine": "artifact_transfers",
+                    "states": ["aborted", "committed", "preparing", "verified"],
+                    "initial": ["preparing"],
+                    "transitions": [
+                        ["preparing", "aborted"], ["preparing", "verified"],
+                        ["verified", "aborted"], ["verified", "committed"]
                     ]
                 }
             ]

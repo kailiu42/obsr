@@ -184,7 +184,7 @@ pub struct ProjectMetaSpec {
     pub fields: ProjectFields,
     /// Links, in declaration order.
     pub links: Vec<ProjectLinkSpec>,
-    /// Repositories, flags, and local role assignments.
+    /// Repositories, manual release targets, flags, and local role assignments.
     pub children: ProjectMetaChildren,
 }
 
@@ -639,8 +639,8 @@ impl ProjectRepository for PgProjects {
             let target_id = lock_live_project_id(tx, &link.project).await?;
             links.push((position, target_id, link.vrevmode.as_str()));
         }
-        let repositories = &spec.children.repositories;
-        let external_paths = if repositories.iter().any(|repo| !repo.paths.is_empty()) {
+        let mut targets = spec.children.repository_targets().peekable();
+        let external_targets = if targets.peek().is_some() {
             let name = sqlx::query_scalar!(
                 "SELECT name FROM projects WHERE id = $1 AND deleted_at IS NULL",
                 id,
@@ -648,12 +648,12 @@ impl ProjectRepository for PgProjects {
             .fetch_optional(&mut **tx)
             .await?
             .ok_or(ProjectError::NotFound)?;
-            meta::lock_external_paths(tx, &name, repositories).await?
+            meta::lock_external_targets(tx, &name, targets).await?
         } else {
             HashMap::new()
         };
         self.lock(tx, id).await?;
-        meta::replace_project_children(tx, id, &spec.children, &external_paths).await?;
+        meta::replace_project_children(tx, id, &spec.children, &external_targets).await?;
         sqlx::query!("DELETE FROM project_links WHERE project_id = $1", id)
             .execute(&mut **tx)
             .await?;

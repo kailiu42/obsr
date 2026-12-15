@@ -1,0 +1,102 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT source_repository_id, source_arch, source_package,\n                    binaries, no_sources, no_updateinfo, resign\n             FROM aggregate_inputs\n             WHERE revision_id = $1 AND repository_id = $2 AND arch = $3\n             ORDER BY position",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "source_repository_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "aggregate_inputs",
+            "name": "source_repository_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "source_arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "aggregate_inputs",
+            "name": "source_arch"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "source_package",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "aggregate_inputs",
+            "name": "source_package"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "binaries",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "aggregate_inputs",
+            "name": "binaries"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "no_sources",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "aggregate_inputs",
+            "name": "no_sources"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "no_updateinfo",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "aggregate_inputs",
+            "name": "no_updateinfo"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "resign",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "aggregate_inputs",
+            "name": "resign"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "dedf4c5f808c2327951031710418212b94a1a3d30e4c854c29b8a68f6edef087"
+}
