@@ -11,6 +11,7 @@ use obsr_model::types::{Login, Md5, NameError, Rev, SrcMd5};
 use sqlx::{PgConnection, PgTransaction};
 use time::OffsetDateTime;
 
+use super::Visibility;
 use super::revisions::RevisionSelector;
 use crate::error::constraint;
 
@@ -341,7 +342,7 @@ impl MetaRevisionRepository for PgMetaRevisions {
         owner: MetaOwner,
         new: NewMetaRevision<'_>,
     ) -> Result<MetaTree, MetaRevisionError> {
-        let project_id = lock_owner(tx, owner).await?;
+        let project_id = lock_owner(tx, owner, Visibility::Live).await?;
         self.replace_locked_file(tx, owner, project_id, MetaFileName::Meta, new)
             .await
     }
@@ -441,27 +442,31 @@ impl MetaRevisionRepository for PgMetaRevisions {
 pub(super) async fn lock_owner(
     tx: &mut PgTransaction<'_>,
     owner: MetaOwner,
+    visibility: Visibility,
 ) -> Result<i64, MetaRevisionError> {
+    let include_deleted = visibility == Visibility::IncludeDeleted;
     match owner {
         MetaOwner::Project(id) => {
             sqlx::query_scalar!(
-                "SELECT id FROM projects WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE",
+                "SELECT id FROM projects WHERE id = $1 AND ($2 OR deleted_at IS NULL) FOR NO KEY UPDATE",
                 id,
+                include_deleted,
             )
             .fetch_optional(&mut **tx)
             .await?
         }
         MetaOwner::Package(id) => {
             // Use the same lock order and modes as normalized metadata and source
-            // writes: lock the live parent against deletion before locking the child.
+            // writes: lock the parent against deletion or restore before the child.
             sqlx::query_scalar!(
-                "WITH live_project AS MATERIALIZED (
+                "WITH parent AS MATERIALIZED (
                      SELECT p.id FROM projects p JOIN packages k ON k.project_id = p.id
-                     WHERE k.id = $1 AND p.deleted_at IS NULL FOR SHARE OF p
+                     WHERE k.id = $1 AND ($2 OR p.deleted_at IS NULL) FOR SHARE OF p
                  )
-                 SELECT k.project_id FROM live_project p JOIN packages k ON k.project_id = p.id
-                 WHERE k.id = $1 AND k.deleted_at IS NULL FOR NO KEY UPDATE OF k",
+                 SELECT k.project_id FROM parent p JOIN packages k ON k.project_id = p.id
+                 WHERE k.id = $1 AND ($2 OR k.deleted_at IS NULL) FOR NO KEY UPDATE OF k",
                 id,
+                include_deleted,
             )
             .fetch_optional(&mut **tx)
             .await?

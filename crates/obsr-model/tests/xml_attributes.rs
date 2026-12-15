@@ -1,7 +1,9 @@
 mod support;
 
 use obsr_model::types::LocalRole;
-use obsr_model::xml::attribute::{Attribute, Attributes, Definition, Issue, Namespace, Rule};
+use obsr_model::xml::attribute::{
+    Attribute, Attributes, Definition, Issue, Namespace, Rule, ValueList,
+};
 use obsr_model::xml::{from_str, from_str_strict, to_string};
 use support::{Schema, assert_contract};
 
@@ -34,8 +36,8 @@ fn definition_contract() {
         Some("A long description\nof this attribute.\n"),
     );
     assert_eq!(definition.count, Some(2));
-    assert_eq!(definition.allowed, ["A", "B", "C"]);
-    assert_eq!(definition.defaults, ["A", "B"]);
+    assert_eq!(definition.allowed.unwrap().values, ["A", "B", "C"]);
+    assert_eq!(definition.defaults.unwrap().values, ["A", "B"]);
     assert!(definition.issue_list);
     assert_eq!(definition.modifiable_by[2].role, Some(LocalRole::Bugowner));
 
@@ -44,11 +46,33 @@ fn definition_contract() {
     let open = from_str_strict::<Definition>(minimal).unwrap();
     assert_eq!(open.count, None);
     assert!(!open.issue_list);
-    assert!(open.defaults.is_empty());
+    assert_eq!(open.defaults, None);
+    assert_eq!(open.allowed, None);
 
     let zero = r#"<definition namespace="TEST" name="Flag"><count>0</count></definition>"#;
     assert_contract::<Definition>(zero, Some(Schema::Rng("attrib_type.rng")));
     assert_eq!(from_str_strict::<Definition>(zero).unwrap().count, Some(0));
+}
+
+#[test]
+fn definition_lists_distinguish_empty_containers_from_empty_values() {
+    for (xml, expected) in [
+        (
+            r#"<definition namespace="TEST" name="Empty"><default/><allowed/></definition>"#,
+            Some(ValueList::default()),
+        ),
+        (
+            r#"<definition namespace="TEST" name="One"><default><value/></default><allowed><value/></allowed></definition>"#,
+            Some(ValueList {
+                values: vec![String::new()],
+            }),
+        ),
+    ] {
+        assert_contract::<Definition>(xml, Some(Schema::Rng("attrib_type.rng")));
+        let definition = from_str_strict::<Definition>(xml).unwrap();
+        assert_eq!(definition.defaults, expected, "{xml}");
+        assert_eq!(definition.allowed, expected, "{xml}");
+    }
 }
 
 #[test]
@@ -59,8 +83,8 @@ fn definition_lists_preserve_order_and_empty_values() {
     </definition>"#;
     assert_contract::<Definition>(xml, Some(Schema::Rng("attrib_type.rng")));
     let definition = from_str_strict::<Definition>(xml).unwrap();
-    assert_eq!(definition.defaults, ["b", "", "a", "b"]);
-    assert_eq!(definition.allowed, ["a", "b", ""]);
+    assert_eq!(definition.defaults.unwrap().values, ["b", "", "a", "b"]);
+    assert_eq!(definition.allowed.unwrap().values, ["a", "b", ""]);
 }
 
 #[test]

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH parent AS MATERIALIZED (\n                     SELECT p.id FROM projects p JOIN packages k ON k.project_id = p.id\n                     WHERE k.id = $1 AND ($2 OR p.deleted_at IS NULL) FOR SHARE OF p\n                 )\n                 SELECT k.project_id FROM parent p JOIN packages k ON k.project_id = p.id\n                 WHERE k.id = $1 AND ($2 OR k.deleted_at IS NULL) FOR NO KEY UPDATE OF k",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "project_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "project_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "008342fb1f2edcd4a99ae4e14e52d26a736bed4e9fc8c3db977559376f9c7742"
+}

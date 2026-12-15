@@ -1,0 +1,98 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT i.project_id, i.package_id, i.\"binary\", n.name AS namespace, t.name,\n                  ARRAY(SELECT value FROM attribute_values WHERE instance_id = i.id ORDER BY position) AS \"vals!\",\n                  ARRAY(SELECT name FROM attribute_issues WHERE instance_id = i.id ORDER BY position) AS \"issue_names!\",\n                  ARRAY(SELECT tracker FROM attribute_issues WHERE instance_id = i.id ORDER BY position) AS \"trackers!\"\n           FROM attribute_instances i\n           JOIN attribute_types t ON t.id = i.type_id\n           JOIN attribute_namespaces n ON n.id = t.namespace_id\n           WHERE i.project_id = $1 AND i.package_id IS NOT DISTINCT FROM $2\n           ORDER BY i.\"binary\" NULLS FIRST, n.name, t.name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "project_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "attribute_instances",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "package_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "attribute_instances",
+            "name": "package_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "binary",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attribute_instances",
+            "name": "binary"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "namespace",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attribute_namespaces",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attribute_types",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "vals!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "issue_names!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "trackers!",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      false,
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "69b45bae9c0bdebb9ec295dc716b06c5faf0f7fb9ec6b6a64f3bba65286c8d2c"
+}

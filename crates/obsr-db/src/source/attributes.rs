@@ -13,6 +13,7 @@ use obsr_model::xml::{
 };
 use sqlx::{Acquire, PgTransaction};
 
+use super::Visibility;
 use super::meta_revisions::{
     MetaFileName, MetaOwner, MetaRevisionError, MetaTree, NewMetaRevision, PgMetaRevisions,
     lock_owner,
@@ -98,22 +99,6 @@ impl From<Instance> for Attribute {
     }
 }
 
-async fn read_owner(
-    tx: &mut PgTransaction<'_>,
-    scope: &Scope,
-    include_binaries: bool,
-) -> Result<Attributes, AttributeError> {
-    let attributes = sqlx::query_as!(Instance,
-        r#"SELECT project_id AS "project_id!", package_id, "binary", namespace AS "namespace!", name AS "name!",
-                  vals AS "vals!", issue_names AS "issue_names!", trackers AS "trackers!"
-           FROM live_attribute_instances
-           WHERE project_id = $1 AND package_id IS NOT DISTINCT FROM $2 AND ($3 OR "binary" IS NOT DISTINCT FROM $4)
-           ORDER BY "binary" NULLS FIRST, namespace, name"#,
-        scope.project_id, scope.package_id, include_binaries, scope.binary.as_deref())
-        .fetch_all(&mut **tx).await?.into_iter().map(Attribute::from).collect();
-    Ok(Attributes { attributes })
-}
-
 async fn snapshot(
     tx: &mut PgTransaction<'_>,
     project_id: i64,
@@ -125,7 +110,21 @@ async fn snapshot(
         package_id,
         binary: None,
     };
-    let content = xml::to_string(&read_owner(tx, &scope, true).await?)?;
+    // Catalog cascades also change archived owners. Read their remaining
+    // instances directly, including binaries, before they can be restored.
+    let attributes = sqlx::query_as!(Instance,
+        r#"SELECT i.project_id, i.package_id, i."binary", n.name AS namespace, t.name,
+                  ARRAY(SELECT value FROM attribute_values WHERE instance_id = i.id ORDER BY position) AS "vals!",
+                  ARRAY(SELECT name FROM attribute_issues WHERE instance_id = i.id ORDER BY position) AS "issue_names!",
+                  ARRAY(SELECT tracker FROM attribute_issues WHERE instance_id = i.id ORDER BY position) AS "trackers!"
+           FROM attribute_instances i
+           JOIN attribute_types t ON t.id = i.type_id
+           JOIN attribute_namespaces n ON n.id = t.namespace_id
+           WHERE i.project_id = $1 AND i.package_id IS NOT DISTINCT FROM $2
+           ORDER BY i."binary" NULLS FIRST, n.name, t.name"#,
+        project_id, package_id)
+        .fetch_all(&mut **tx).await?.into_iter().map(Attribute::from).collect();
+    let content = xml::to_string(&Attributes { attributes })?;
     Ok(PgMetaRevisions
         .replace_locked_file(
             tx,
@@ -169,7 +168,15 @@ impl PgAttributes {
         tx: &mut PgTransaction<'_>,
         scope: &Scope,
     ) -> Result<Attributes, AttributeError> {
-        read_owner(tx, scope, false).await
+        let attributes = sqlx::query_as!(Instance,
+            r#"SELECT project_id AS "project_id!", package_id, "binary", namespace AS "namespace!", name AS "name!",
+                      vals AS "vals!", issue_names AS "issue_names!", trackers AS "trackers!"
+               FROM live_attribute_instances
+               WHERE project_id = $1 AND package_id IS NOT DISTINCT FROM $2 AND "binary" IS NOT DISTINCT FROM $3
+               ORDER BY namespace, name"#,
+            scope.project_id, scope.package_id, scope.binary.as_deref())
+            .fetch_all(&mut **tx).await?.into_iter().map(Attribute::from).collect();
+        Ok(Attributes { attributes })
     }
 
     /// Finds all live containers carrying a qualified type, including empty instances.
@@ -212,7 +219,7 @@ impl PgAttributes {
         if ids.len() != batch.attributes.len() {
             return Err(AttributeError::NotFound);
         }
-        let project_id = lock_owner(&mut write, owner).await?;
+        let project_id = lock_owner(&mut write, owner, Visibility::Live).await?;
         let package_id = match owner {
             MetaOwner::Project(_) => None,
             MetaOwner::Package(id) => Some(id),
@@ -249,7 +256,7 @@ impl PgAttributes {
         let Some(type_id) = lock_types(&mut write, &[namespace], &[name]).await?.pop() else {
             return Ok(false);
         };
-        if lock_owner(&mut write, scope.owner()).await? != scope.project_id {
+        if lock_owner(&mut write, scope.owner(), Visibility::Live).await? != scope.project_id {
             return Err(AttributeError::NotFound);
         }
         let changed = remove(
@@ -267,7 +274,7 @@ impl PgAttributes {
         Ok(changed)
     }
 
-    /// Removes a definition and its instances, preserving each affected live owner's history.
+    /// Removes a definition and its instances, snapshotting even archived owners.
     ///
     /// # Errors
     /// Returns database or snapshot failures.
@@ -399,16 +406,11 @@ async fn delete_catalog(
     )
     .fetch_all(&mut *write)
     .await?;
-    let mut live = Vec::with_capacity(owners.len());
-    for row in owners {
+    for row in &owners {
         let owner = row
             .package_id
             .map_or(MetaOwner::Project(row.project_id), MetaOwner::Package);
-        match lock_owner(&mut write, owner).await {
-            Ok(project) => live.push((project, row.package_id)),
-            Err(MetaRevisionError::NotFound) => continue,
-            Err(error) => return Err(error.into()),
-        }
+        lock_owner(&mut write, owner, Visibility::IncludeDeleted).await?;
     }
     if name.is_some() {
         sqlx::query!("DELETE FROM attribute_types WHERE id = ANY($1)", &ids[..])
@@ -419,8 +421,8 @@ async fn delete_catalog(
             .execute(&mut *write)
             .await?;
     }
-    for (project, package) in live {
-        snapshot(&mut write, project, package, user).await?;
+    for row in owners {
+        snapshot(&mut write, row.project_id, row.package_id, user).await?;
     }
     write.commit().await?;
     Ok(true)

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use obsr_model::types::{GroupTitle, LocalRole, Login};
-use obsr_model::xml::attribute::{Definition, Namespace, Rule};
+use obsr_model::xml::attribute::{Definition, Namespace, Rule, ValueList};
 use serde::Deserialize as _;
 use serde::de::value::{Error as DeserializeError, StrDeserializer};
 use sqlx::{Acquire as _, PgTransaction};
@@ -35,6 +35,7 @@ impl PgAttributes {
     }
 
     /// Creates a definition or replaces its fields and rules without changing its identity.
+    /// Empty value lists are stored as absent.
     ///
     /// # Errors
     ///
@@ -67,8 +68,16 @@ impl PgAttributes {
             definition.name,
             definition.description.as_deref(),
             definition.count.map(i64::from),
-            &definition.allowed[..],
-            &definition.defaults[..],
+            definition
+                .allowed
+                .as_ref()
+                .map(|list| list.values.as_slice())
+                .unwrap_or_default(),
+            definition
+                .defaults
+                .as_ref()
+                .map(|list| list.values.as_slice())
+                .unwrap_or_default(),
             definition.issue_list,
         )
         .fetch_one(&mut *put)
@@ -153,8 +162,8 @@ impl PgAttributes {
                     name: row.name,
                     description: row.description,
                     count,
-                    allowed: row.allowed,
-                    defaults: row.defaults,
+                    allowed: stored_value_list(row.allowed),
+                    defaults: stored_value_list(row.defaults),
                     issue_list: row.issue_list,
                     modifiable_by: rules.remove(&row.id).unwrap_or_default(),
                 })
@@ -179,6 +188,10 @@ impl PgAttributes {
         .fetch_optional(&mut **tx)
         .await?)
     }
+}
+
+fn stored_value_list(values: Vec<String>) -> Option<ValueList> {
+    (!values.is_empty()).then_some(ValueList { values })
 }
 
 enum RuleOwner<T> {
