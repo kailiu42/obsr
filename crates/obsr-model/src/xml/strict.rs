@@ -168,7 +168,7 @@ fn xml_space(ch: char) -> bool {
     matches!(ch, ' ' | '\t' | '\n' | '\r')
 }
 
-fn is_xml_character(ch: char) -> bool {
+pub(super) fn is_xml_character(ch: char) -> bool {
     matches!(ch, '\t' | '\n' | '\r') || (ch >= ' ' && !matches!(ch, '\u{fffe}' | '\u{ffff}'))
 }
 

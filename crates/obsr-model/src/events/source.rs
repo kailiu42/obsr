@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::service::{ServiceMark, ServiceRunId};
 use crate::types::{PackageName, ProjectName, Rev, SrcMd5};
 
 use super::EventPayload;
@@ -50,5 +51,46 @@ impl SourceChangedV1 {
 
 impl EventPayload for SourceChangedV1 {
     const TYPE: &'static str = "source.changed";
+    const VERSION: u16 = 1;
+}
+
+/// Invalidates cached source service state; consumers reread the current revision and run.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct SourceServiceChangedV1 {
+    /// Project containing the package.
+    pub project: ProjectName,
+    /// Source package, without a build flavor.
+    pub package: PackageName,
+    /// Source revision associated with the changed run, not necessarily HEAD.
+    pub rev: Rev,
+    /// Changed service run.
+    pub run_id: ServiceRunId,
+    /// Service expansion key for the revision.
+    pub mark: ServiceMark,
+}
+
+impl SourceServiceChangedV1 {
+    /// Creates an invalidation for the service state of a source revision.
+    #[must_use]
+    pub fn new(
+        project: ProjectName,
+        package: PackageName,
+        rev: Rev,
+        run_id: ServiceRunId,
+        mark: ServiceMark,
+    ) -> Self {
+        Self {
+            project,
+            package,
+            rev,
+            run_id,
+            mark,
+        }
+    }
+}
+
+impl EventPayload for SourceServiceChangedV1 {
+    const TYPE: &'static str = "source.service.changed";
     const VERSION: u16 = 1;
 }

@@ -1,0 +1,113 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.task_id,s.mark,s.plan_digest,s.receipt,s.finished_at,s.error,r.rev,r.srcmd5\n        FROM source_service_runs s JOIN source_revisions r ON r.id=s.revision_id\n        WHERE s.id=$1 AND s.package_id=$2 FOR NO KEY UPDATE OF s",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "task_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "task_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "mark",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "mark"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "plan_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "plan_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "receipt",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "receipt"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "finished_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "error"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "rev",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "rev"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "srcmd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "srcmd5"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "f5a17442c38dc1f7ca04c5e6a0f84731d7f3ba1d7f9eaf97b5d3d9c22a2bfa01"
+}

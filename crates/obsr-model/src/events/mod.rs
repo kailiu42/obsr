@@ -34,7 +34,7 @@ pub use self::repo::{
     AbortMode, RepoAbortV1, RepoAbortV2, RepoFinishedV1, RepoFinishedV2, RepoRebuildV1, RepoScanV1,
     RepoWipeV1,
 };
-pub use self::source::{SourceChange, SourceChangedV1};
+pub use self::source::{SourceChange, SourceChangedV1, SourceServiceChangedV1};
 
 /// A typed payload stored with its permanent event name and encoding version.
 pub trait EventPayload: Serialize + DeserializeOwned {
@@ -52,6 +52,8 @@ pub enum Event {
     ProjectChangedV1(ProjectChangedV1),
     /// Source change sent by the source service to the scheduler.
     SourceChangedV1(SourceChangedV1),
+    /// Source service state invalidation sent to the scheduler.
+    SourceServiceChangedV1(SourceServiceChangedV1),
     /// Rebuild request sent by the API to the scheduler.
     RepoRebuildV1(RepoRebuildV1),
     /// Wipe request sent by the API to the scheduler and repository store.
@@ -97,6 +99,9 @@ impl Event {
             }
             (SourceChangedV1::TYPE, SourceChangedV1::VERSION) => {
                 decode_payload(payload).map(Self::SourceChangedV1)
+            }
+            (SourceServiceChangedV1::TYPE, SourceServiceChangedV1::VERSION) => {
+                decode_payload(payload).map(Self::SourceServiceChangedV1)
             }
             (RepoRebuildV1::TYPE, RepoRebuildV1::VERSION) => {
                 decode_payload(payload).map(Self::RepoRebuildV1)

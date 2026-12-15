@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO storage_shards (kind, name, internal_url, external_url) VALUES\n            ('src', 'source', 'https://src.invalid', 'https://src.invalid'),\n            ('repo', 'repo', 'https://repo.invalid', 'https://repo.invalid')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "374dbcef1b8ea11222f6640d60ad12b6ef9a0bd18df3f180ae63390a2730b5b8"
+}

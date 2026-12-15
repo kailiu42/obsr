@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE source_service_runs SET receipt=$2,finished_at=$3,\n        result=CASE WHEN $4 THEN mark END,error=$5 WHERE id=$1 AND task_id=$6 AND finished_at IS NULL RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Bytea",
+        "Timestamptz",
+        "Bool",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9f00575a4cd20b5e1ffd57d2229b9d86a8f69d5a991c3f6554c821caeef75919"
+}

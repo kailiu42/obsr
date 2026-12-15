@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH parent AS MATERIALIZED (\n            SELECT p.id,p.name,p.deleted_at FROM projects p JOIN packages k ON k.project_id=p.id\n            WHERE k.id=$1 FOR SHARE OF p\n        ) SELECT p.name AS \"project!\", k.name AS package,\n            (p.deleted_at IS NOT NULL OR k.deleted_at IS NOT NULL) AS \"deleted!\"\n            FROM parent p JOIN packages k ON k.project_id=p.id WHERE k.id=$1 FOR NO KEY UPDATE OF k",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "project!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "package",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "deleted!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "7c66e74806853df02f50923ed153f680f8afdd2ab36bc6c73774ad2cbc78e6c8"
+}

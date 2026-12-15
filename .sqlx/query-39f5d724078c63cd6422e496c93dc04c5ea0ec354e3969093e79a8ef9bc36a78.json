@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(DISTINCT d.project_id)=jsonb_array_length($1) AS \"valid!\"\n          FROM jsonb_to_recordset($1) AS v(project_id bigint, rev bigint)\n          JOIN project_service_revisions d USING (project_id,rev) WHERE d.content IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "valid!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "39f5d724078c63cd6422e496c93dc04c5ea0ec354e3969093e79a8ef9bc36a78"
+}

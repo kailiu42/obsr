@@ -105,6 +105,9 @@
       "description": "A configuration duration written with units, for example `30s` or `24h`.",
       "type": "string"
     },
+    "HttpsOrigin": {
+      "type": "string"
+    },
     "LogConfig": {
       "additionalProperties": false,
       "description": "Process-wide logging settings.",
@@ -238,6 +241,150 @@
       ],
       "type": "object"
     },
+    "SourceServiceEgress": {
+      "additionalProperties": false,
+      "description": "Explicit, proxy-only external network policy for `download_files`.",
+      "properties": {
+        "allowed_origins": {
+          "description": "Exact HTTPS origin allowlist, including ports; no patterns or IP literals.",
+          "items": {
+            "$ref": "#/$defs/HttpsOrigin"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "proxy_url": {
+          "$ref": "#/$defs/HttpsOrigin",
+          "description": "HTTPS address of the deployment's dedicated egress proxy, with no path or credentials."
+        }
+      },
+      "required": [
+        "proxy_url",
+        "allowed_origins"
+      ],
+      "type": "object"
+    },
+    "SourceServiceLimits": {
+      "additionalProperties": false,
+      "description": "Execution ceilings that an installation may lower, but cannot raise.",
+      "properties": {
+        "max_steps": {
+          "default": 16,
+          "description": "Maximum selected steps per run, at most 16.",
+          "format": "uint8",
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "output_bytes": {
+          "default": 1073741824,
+          "description": "Total output limit per run in bytes, at most 1 GiB.",
+          "format": "uint64",
+          "maximum": 1073741824,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "output_files": {
+          "default": 4096,
+          "description": "Maximum output files per run, at most 4096.",
+          "format": "uint16",
+          "maximum": 4096,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "run_timeout": {
+          "$ref": "#/$defs/Duration",
+          "default": "15m",
+          "description": "Total run wall-clock limit, positive and at most 900s."
+        },
+        "scratch_bytes": {
+          "default": 2147483648,
+          "description": "Temporary workspace limit per run in bytes, at most 2 GiB.",
+          "format": "uint64",
+          "maximum": 2147483648,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "step_cpu_millis": {
+          "default": 1000,
+          "description": "Per-step CPU limit in millicores, at most 1000 (one CPU).",
+          "format": "uint16",
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "step_memory_bytes": {
+          "default": 1073741824,
+          "description": "Per-step memory limit in bytes, at most 1 GiB.",
+          "format": "uint64",
+          "maximum": 1073741824,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "step_pids": {
+          "default": 128,
+          "description": "Per-step process limit, at most 128.",
+          "format": "uint16",
+          "maximum": 128,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "step_timeout": {
+          "$ref": "#/$defs/Duration",
+          "default": "5m",
+          "description": "Per-step wall-clock limit, positive and at most 300s."
+        }
+      },
+      "type": "object"
+    },
+    "SourceServicePolicy": {
+      "additionalProperties": false,
+      "description": "Installation policy for the fixed source service programs.",
+      "properties": {
+        "disabled_programs": {
+          "default": [],
+          "description": "Programs disabled in all modes, including modes that would not run on the server.",
+          "items": {
+            "enum": [
+              "download_files",
+              "verify_file",
+              "recompress",
+              "set_version",
+              "extract_file"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "download_egress": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceServiceEgress"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "No download egress is authorized when this setting is absent."
+        },
+        "limits": {
+          "$ref": "#/$defs/SourceServiceLimits",
+          "default": {
+            "max_steps": 16,
+            "output_bytes": 1073741824,
+            "output_files": 4096,
+            "run_timeout": "15m",
+            "scratch_bytes": 2147483648,
+            "step_cpu_millis": 1000,
+            "step_memory_bytes": 1073741824,
+            "step_pids": 128,
+            "step_timeout": "5m"
+          },
+          "description": "Resource ceilings applied to isolated steps and to the run as a whole."
+        }
+      },
+      "type": "object"
+    },
     "StorageConfig": {
       "additionalProperties": false,
       "description": "Routing, local filesystem, and authentication settings for a storage shard.",
@@ -369,6 +516,25 @@
         }
       ],
       "description": "Redis settings for daemon status reporting only. If omitted, this role\ndoes not appear in workerstatus's `<partition>` output."
+    },
+    "source_service": {
+      "$ref": "#/$defs/SourceServicePolicy",
+      "default": {
+        "disabled_programs": [],
+        "download_egress": null,
+        "limits": {
+          "max_steps": 16,
+          "output_bytes": 1073741824,
+          "output_files": 4096,
+          "run_timeout": "15m",
+          "scratch_bytes": 2147483648,
+          "step_cpu_millis": 1000,
+          "step_memory_bytes": 1073741824,
+          "step_pids": 128,
+          "step_timeout": "5m"
+        }
+      },
+      "description": "Source service policy. Download egress is denied unless explicitly configured."
     },
     "storage": {
       "$ref": "#/$defs/StorageConfig",

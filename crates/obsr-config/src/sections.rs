@@ -9,6 +9,7 @@ mod probes;
 mod public;
 mod redis;
 mod service_auth;
+mod source_service;
 
 pub use crate::duration::Duration;
 pub use capability::{CapabilityIssuerConfig, CapabilityPublicKeyConfig};
@@ -22,6 +23,10 @@ pub use probes::ProbesConfig;
 pub use public::{DomainMode, PublicConfig};
 pub use redis::RedisConfig;
 pub use service_auth::{ServiceAuthConfig, TokenReviewConfig};
+pub use source_service::{
+    ApprovedSourceServiceStep, SourceServiceEgress, SourceServiceLimits, SourceServicePolicy,
+    SourceServicePolicyError,
+};
 
 pub(crate) use capability::validate_capability_keys;
 pub(crate) use public::{validate_base_url, validate_http_endpoint};
