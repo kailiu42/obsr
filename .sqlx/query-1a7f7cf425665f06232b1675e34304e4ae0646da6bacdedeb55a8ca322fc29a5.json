@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                       SELECT FROM build_jobs j\n                       JOIN build_job_producers p ON p.job_id = j.id\n                       WHERE j.id = $1 AND j.attempt = $2 AND p.package_id = $3\n                         AND j.srcmd5 = $4 AND (j.verifymd5 IS NULL OR j.verifymd5 = $5)\n                   ) AS \"valid!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "valid!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Int8",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1a7f7cf425665f06232b1675e34304e4ae0646da6bacdedeb55a8ca322fc29a5"
+}

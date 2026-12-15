@@ -24,13 +24,13 @@ async fn arch_release_rejects_either_half_of_a_winning_pair() {
         let receipts = arch_receipts(&plan, &lease);
         assert!(
             matches!(
-                PgTransfers.verify(pool, &lease, &receipts).await,
+                verify(pool, &lease, &receipts).await,
                 Err(TransferError::InvalidInput)
             ),
             "accepted an incomplete Arch result containing only {filename}"
         );
         assert!(matches!(
-            PgTransfers.commit(pool, &lease).await,
+            commit(pool, &lease).await,
             Err(TransferError::Conflict)
         ));
         assert_no_release_import(pool, &fixture).await;
@@ -44,12 +44,11 @@ async fn arch_release_rejects_a_signature_from_another_build() {
     let pool = fixture.pool();
     let lease = register_and_claim(pool, &fixture.plan).await;
     let receipts = arch_receipts(&fixture.plan, &lease);
-    PgTransfers
-        .verify(pool, &lease, &receipts)
+    verify(pool, &lease, &receipts)
         .await
         .expect("receipt has both filenames and matches the selected rows");
     assert!(matches!(
-        PgTransfers.commit(pool, &lease).await,
+        commit(pool, &lease).await,
         Err(TransferError::Conflict)
     ));
     assert_no_release_import(pool, &fixture).await;
@@ -62,12 +61,10 @@ async fn arch_release_copies_a_winning_pair_without_a_new_signing_policy() {
     let pool = fixture.pool();
     let lease = register_and_claim(pool, &fixture.plan).await;
     let receipts = arch_receipts(&fixture.plan, &lease);
-    PgTransfers
-        .verify(pool, &lease, &receipts)
+    verify(pool, &lease, &receipts)
         .await
         .expect("verify the inherited Arch package and signature");
-    PgTransfers
-        .commit(pool, &lease)
+    commit(pool, &lease)
         .await
         .expect("commit the inherited pair");
     assert_arch_import(&fixture, SIGNATURE_SHA).await;
@@ -80,15 +77,12 @@ async fn arch_release_accepts_a_new_signature_derived_from_the_package() {
     fixture.plan.inputs[0]
         .files
         .retain(|file| file.filename.as_str() == ARCH_PACKAGE);
-    let policy: Sha256 = SELECTION.parse().expect("valid policy digest");
-    for destination in &mut fixture.plan.targets {
-        destination.policy_digest = Some(policy.clone());
-    }
+    require_target_signing(&mut fixture).await;
 
     let pool = fixture.pool();
     let lease = register_and_claim(pool, &fixture.plan).await;
     let mut receipts = arch_receipts(&fixture.plan, &lease);
-    for receipt in &mut receipts {
+    for (receipt, target) in receipts.iter_mut().zip(&fixture.plan.targets) {
         let package = &receipt.files[0];
         let signed = signed_outputs(package.sha256.as_str(), NEW_SIGNATURE_SHA);
         receipt.files.push(OutputFile {
@@ -98,18 +92,19 @@ async fn arch_release_accepts_a_new_signature_derived_from_the_package() {
             size: signed.files[0].size,
         });
         receipt.signature = Some(Signature {
-            policy_digest: policy.clone(),
-            fingerprint: FINGERPRINT.to_owned(),
+            policy_digest: target
+                .policy_digest
+                .clone()
+                .expect("target requires signing"),
+            fingerprint: TARGET_SIGNER.to_owned(),
             sign_attempt: SIGN_ATTEMPT,
             signed_outputs: Some(signed),
         });
     }
-    PgTransfers
-        .verify(pool, &lease, &receipts)
+    verify(pool, &lease, &receipts)
         .await
         .expect("verify the new signature and its source package");
-    PgTransfers
-        .commit(pool, &lease)
+    commit(pool, &lease)
         .await
         .expect("commit the re-signed pair");
     assert_arch_import(&fixture, NEW_SIGNATURE_SHA).await;

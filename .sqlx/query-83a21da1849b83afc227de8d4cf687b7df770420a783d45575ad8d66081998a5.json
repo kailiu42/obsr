@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT frozen_conditions FROM artifact_transfers WHERE id=$1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "frozen_conditions",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "artifact_transfers",
+            "name": "frozen_conditions"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "83a21da1849b83afc227de8d4cf687b7df770420a783d45575ad8d66081998a5"
+}

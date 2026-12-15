@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n               SELECT FROM source_service_runs\n               WHERE package_id = $1 AND revision_id = $2 AND mark = $3 AND result = mark\n           ) AS \"succeeded!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "succeeded!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "25480657b23d50e854e79a701860cc83151d66a1eb04eec2935aed779ef6dae6"
+}

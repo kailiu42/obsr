@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT receipt AS \"receipt!: Json<Receipt>\",\n                  prepared_tree AS \"prepared_tree?: Json<PreparedTree>\"\n           FROM artifact_transfer_targets\n           WHERE transfer_id=$1 AND receipt IS NOT NULL ORDER BY position",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "receipt!: Json<Receipt>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "artifact_transfer_targets",
+            "name": "receipt"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "prepared_tree?: Json<PreparedTree>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "artifact_transfer_targets",
+            "name": "prepared_tree"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "7b9c5e9a11d3ea23472de359fa6d5dd07b645925402791775d5b10bbe54dcdca"
+}

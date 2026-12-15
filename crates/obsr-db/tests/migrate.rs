@@ -1225,6 +1225,54 @@ async fn large_metadata_survives_search_upgrade_and_remains_searchable_after_upd
 }
 
 #[tokio::test]
+async fn transfer_preflight_upgrade_preserves_unfrozen_history() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    let fixture = TestDb::empty().await;
+    let pool = fixture.db().pool();
+    MIGRATOR
+        .run_to(20261215144500, pool)
+        .await
+        .expect("migrate through direct build proof");
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO artifact_transfers
+             (operation_key, kind, source_package_id, source_revision_id, plan)
+         VALUES (sha256('legacy'::bytea), 'release', 1, 1, '{\"legacy\":true}')
+         RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("seed an in-flight transfer without preflight");
+    sqlx::query(
+        "INSERT INTO artifact_transfer_targets
+             (transfer_id, position, repository_id, arch, producer, expected_generation)
+         VALUES ($1, 0, 1, 'x86_64', 'app', 0)",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("seed its destination");
+
+    migrate::run(fixture.db())
+        .await
+        .expect("apply transfer preflight and evidence migrations");
+    let compatible: bool = sqlx::query_scalar(
+        "SELECT t.state='preparing' AND t.plan='{\"legacy\":true}'
+                AND t.frozen_conditions IS NULL AND d.prepared_tree IS NULL
+         FROM artifact_transfers t JOIN artifact_transfer_targets d ON d.transfer_id=t.id
+         WHERE t.id=$1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("inspect the legacy operation after upgrade");
+    assert!(
+        compatible,
+        "upgrade must not invent a preflight or prepared source proof"
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn search_migrations_upgrade_existing_catalog_and_build_usable_indexes() {
     static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
     const BEFORE_SEARCH: i64 = 20261215124401;

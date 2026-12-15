@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE artifact_transfer_targets SET receipt=$3 WHERE transfer_id=$1 AND position=$2\n                 AND (receipt IS NULL OR (receipt->>'attempt')::bigint < $4 OR receipt=$3)\n                 RETURNING position",
+  "query": "UPDATE artifact_transfer_targets SET receipt=$3, prepared_tree=$5\n                 WHERE transfer_id=$1 AND position=$2\n                 AND (receipt IS NULL OR (receipt->>'attempt')::bigint < $4\n                      OR (receipt=$3 AND prepared_tree IS NOT DISTINCT FROM $5))\n                 RETURNING position",
   "describe": {
     "columns": [
       {
@@ -20,12 +20,13 @@
         "Int8",
         "Int4",
         "Jsonb",
-        "Int8"
+        "Int8",
+        "Jsonb"
       ]
     },
     "nullable": [
       false
     ]
   },
-  "hash": "8c6d5a566074bc2ed00f9af4d55c7f1ea9f1d00425d7521a84878fc2a1544a2b"
+  "hash": "0753f9bf498a6787c5ce9f1c83794ce2d936f8816187129d5fff50910c96a060"
 }

@@ -37,8 +37,7 @@ async fn release_requires_a_build_for_the_current_package_incarnation() {
     // The selected binary, generation, producer name, revision number, and
     // source checksum still match; only the source package identity changed.
     let stale = register_and_verify(fixture.pool(), &fixture.plan).await;
-    let error = PgTransfers
-        .commit(fixture.pool(), &stale)
+    let error = commit(fixture.pool(), &stale)
         .await
         .expect_err("a build for the archived package cannot release the recreated one");
     assert!(matches!(error, TransferError::Conflict), "{error:?}");
@@ -94,8 +93,7 @@ async fn release_requires_a_build_for_the_current_package_incarnation() {
 
     let pool = fixture.pool();
     let fresh = register_and_verify(pool, &fixture.plan).await;
-    PgTransfers
-        .commit(pool, &fresh)
+    commit(pool, &fresh)
         .await
         .expect("release the recreated package's build");
     let results = PgTransfers

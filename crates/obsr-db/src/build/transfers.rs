@@ -1,10 +1,20 @@
-//! Recoverable, all-target imports. Only `commit` touches live results. The
-//! storage owner stages and verifies bytes outside the database transaction.
+//! Recoverable, all-target imports. The storage owner stages and verifies bytes
+//! outside the database transaction; only checked settlement touches live results.
 
 mod arch;
+mod evidence;
+mod guards;
 mod inputs;
+mod prepared;
 mod settle;
 mod sources;
+
+pub use evidence::{
+    CommittedFileEvidence, EvidenceFile, EvidenceLookup, FileEvidence, TransferReceiptRef,
+    TransferSignatureEvidence,
+};
+pub use guards::{FrozenConditions, TargetSelection};
+pub use prepared::{PreparedFile, PreparedTree};
 
 use super::BuildError;
 use crate::{publish::PublishError, source::revisions::SourceError, transitions::StateMachine};
@@ -12,7 +22,8 @@ use obsr_model::types::{
     Arch, FileName, Login, MultibuildName, NameError, Sha256, TransferKind, TransferState,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, PgTransaction, types::Json};
+use serde_json::Value;
+use sqlx::{PgConnection, PgPool, PgTransaction, types::Json};
 use std::collections::HashSet;
 
 /// Durable identity of a file, independent of subsequent index replacement.
@@ -130,6 +141,8 @@ pub enum TransferError {
     Conflict,
     #[error("transfer lease lost")]
     Fenced,
+    #[error("repository writer transaction still in progress")]
+    WriterBusy,
     #[error(transparent)]
     Database(#[from] sqlx::Error),
     #[error(transparent)]
@@ -154,6 +167,15 @@ struct Row {
     plan: Json<TransferPlan>,
     attempt: i64,
 }
+
+#[derive(Serialize, Deserialize)]
+struct SettlementConditions {
+    version: u32,
+    database: FrozenConditions,
+    caller_facts: Value,
+}
+
+const CONDITIONS_VERSION: u32 = 1;
 
 impl TryFrom<Row> for Transfer {
     type Error = TransferError;
@@ -223,7 +245,7 @@ impl TransferPlan {
     }
 }
 
-/// Each call owns its transaction so an error cannot expose partial imports.
+/// Durable transfer protocol and transaction-scoped evidence queries.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PgTransfers;
 
@@ -246,35 +268,30 @@ impl PgTransfers {
         pool: &PgPool,
         id: i64,
     ) -> Result<Vec<CommittedTarget>, TransferError> {
-        let rows = sqlx::query!(
-            r#"SELECT package_id AS "package_id!",revision_id AS "revision_id!",
-                generation AS "generation!",receipt AS "receipt!: Json<Receipt>",
-                files AS "files!: Json<Vec<InputFile>>"
-            FROM artifact_transfer_targets d JOIN artifact_transfers t ON t.id=d.transfer_id
-            WHERE t.id=$1 AND t.state='committed' ORDER BY d.position"#,
-            id
-        )
-        .fetch_all(pool)
-        .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| CommittedTarget {
-                package_id: r.package_id,
-                revision_id: r.revision_id,
-                generation: r.generation,
-                receipt: r.receipt.0,
-                files: r.files.0,
-            })
-            .collect())
+        committed_results(&mut *pool.acquire().await?, id).await
     }
+
     /// Register once per active or committed operation. Abort retains history
     /// but releases the key for a new plan with refreshed preconditions.
+    ///
+    /// `database` comes from [`Self::freeze`]. Capture `caller_facts` in the
+    /// same preflight snapshot. They are passed to the mandatory settlement
+    /// check; store only the facts needed for comparison, not credentials.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conflict if the plan differs from the frozen conditions or
+    /// conflicts with an existing registration for the same operation.
     pub async fn register(
         &self,
         pool: &PgPool,
         mut plan: TransferPlan,
+        database: FrozenConditions,
+        caller_facts: Value,
     ) -> Result<Transfer, TransferError> {
         plan.normalize()?;
+        let mut tx = pool.begin().await?;
+        database.check_plan(&mut tx, &plan).await?;
         let targets: Vec<_> = plan
             .targets
             .iter()
@@ -288,17 +305,22 @@ impl PgTransfers {
             targets,
         ))?;
         let data = serde_json::to_value(&plan)?;
-        let mut tx = pool.begin().await?;
+        let conditions = serde_json::to_value(SettlementConditions {
+            version: CONDITIONS_VERSION,
+            database,
+            caller_facts,
+        })?;
         let id = sqlx::query_scalar!(
             "INSERT INTO artifact_transfers
-                 (operation_key, kind, source_package_id, source_revision_id, plan)
-             VALUES (sha256($1), $2, $3, $4, $5)
+                 (operation_key, kind, source_package_id, source_revision_id, plan, frozen_conditions)
+             VALUES (sha256($1), $2, $3, $4, $5, $6)
              ON CONFLICT (operation_key) WHERE state <> 'aborted' DO NOTHING RETURNING id",
             &key,
             plan.kind.as_str(),
             plan.source_package_id,
             plan.source_revision_id,
             &data,
+            &conditions,
         )
         .fetch_optional(&mut *tx)
         .await?;
@@ -322,9 +344,11 @@ impl PgTransfers {
                 Row,
                 r#"SELECT id, state, plan AS "plan!: Json<TransferPlan>", attempt
                FROM artifact_transfers WHERE operation_key = sha256($1)
-                 AND state <> 'aborted' AND plan = $2"#,
+                 AND state <> 'aborted' AND plan = $2
+                 AND (state = 'committed' OR frozen_conditions = $3)"#,
                 &key,
                 &data,
+                &conditions,
             )
             .fetch_optional(&mut *tx)
             .await?
@@ -437,12 +461,21 @@ impl PgTransfers {
         Ok(())
     }
 
+    /// Records verified staging results and source snapshots for this attempt.
+    ///
     /// Re-verification is mandatory after takeover even in the verified state.
+    /// Pass no trees for aggregates; a release requires a verified snapshot for
+    /// each destination base package.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid or conflicting receipts, a missing preflight, or a lost lease.
     pub async fn verify(
         &self,
         pool: &PgPool,
         lease: &Lease,
         receipts: &[Receipt],
+        trees: &[PreparedTree],
     ) -> Result<(), TransferError> {
         let mut tx = pool.begin().await?;
         let transfer = lock(&mut tx, lease, None).await?;
@@ -452,7 +485,7 @@ impl PgTransfers {
         }
         let mut ordered: Vec<_> = receipts.iter().collect();
         ordered.sort_unstable_by_key(|r| (r.repository_id, r.arch.as_str(), r.producer.as_str()));
-        for (position, (target, r)) in targets.iter().zip(ordered).enumerate() {
+        for (target, r) in targets.iter().zip(&ordered) {
             if r.transfer_id != lease.id || r.attempt != lease.attempt {
                 return Err(Fenced);
             }
@@ -462,13 +495,27 @@ impl PgTransfers {
                 return Err(InvalidInput);
             }
             settle::validate(&transfer.plan, target, r)?;
+        }
+        conditions(&mut tx, transfer.id).await?;
+        let prepared = prepared::validate_set(&mut tx, &transfer, trees).await?;
+        for (position, (r, tree)) in ordered.into_iter().zip(prepared).enumerate() {
             let data = serde_json::to_value(r)?;
+            let tree = tree.map(serde_json::to_value).transpose()?;
             sqlx::query!(
-                "UPDATE artifact_transfer_targets SET receipt=$3 WHERE transfer_id=$1 AND position=$2
-                 AND (receipt IS NULL OR (receipt->>'attempt')::bigint < $4 OR receipt=$3)
+                "UPDATE artifact_transfer_targets SET receipt=$3, prepared_tree=$5
+                 WHERE transfer_id=$1 AND position=$2
+                 AND (receipt IS NULL OR (receipt->>'attempt')::bigint < $4
+                      OR (receipt=$3 AND prepared_tree IS NOT DISTINCT FROM $5))
                  RETURNING position",
-                lease.id,i32::try_from(position).map_err(|_|InvalidInput)?,data,lease.attempt,
-            ).fetch_optional(&mut *tx).await?.ok_or(Conflict)?;
+                lease.id,
+                i32::try_from(position).map_err(|_| InvalidInput)?,
+                data,
+                lease.attempt,
+                tree,
+            )
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Conflict)?;
         }
         if transfer.state != TransferState::Verified
             && !TransferState::allows(transfer.state, TransferState::Verified)
@@ -481,12 +528,129 @@ impl PgTransfers {
     }
 
     pub async fn abort(&self, pool: &PgPool, lease: &Lease) -> Result<(), TransferError> {
-        finish(pool, lease, TransferState::Aborted).await
+        let mut tx = pool.begin().await?;
+        let transfer = lock(&mut tx, lease, Some(TransferState::Aborted)).await?;
+        if transfer.state != TransferState::Aborted {
+            if !TransferState::allows(transfer.state, TransferState::Aborted) {
+                return Err(Conflict);
+            }
+            sqlx::query!(
+                "UPDATE artifact_transfers SET state='aborted', finished_at=clock_timestamp(),
+                     owner=NULL, lease_until=NULL
+                 WHERE id=$1 AND owner=$2 AND attempt=$3 AND lease_until>clock_timestamp()
+                 RETURNING id",
+                lease.id,
+                lease.owner,
+                lease.attempt,
+            )
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Fenced)?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
-    pub async fn commit(&self, pool: &PgPool, lease: &Lease) -> Result<(), TransferError> {
-        finish(pool, lease, TransferState::Committed).await
+    /// Settles all targets in one transaction after rechecking the frozen conditions.
+    ///
+    /// `recheck` runs under the configuration and input locks, before any
+    /// destination writes. It must compare the caller's frozen facts and reject
+    /// changed facts. Use the supplied transaction only to lock and read any
+    /// additional facts needed for the check. No network, signing or storage
+    /// I/O. A committed attempt returns its saved results without calling
+    /// `recheck` again.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a lost lease, a missing or changed precondition, or a failed
+    /// recheck. On [`TransferError::WriterBusy`], retry with a valid lease.
+    pub async fn commit_checked(
+        &self,
+        pool: &PgPool,
+        lease: &Lease,
+        recheck: impl AsyncFnOnce(
+            &mut PgTransaction<'_>,
+            &Transfer,
+            &Value,
+        ) -> Result<(), TransferError>,
+    ) -> Result<Vec<CommittedTarget>, TransferError> {
+        let mut tx = pool.begin().await?;
+        sqlx::query!("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *tx)
+            .await?;
+        let transfer = lock(&mut tx, lease, Some(TransferState::Committed)).await?;
+        if transfer.state != TransferState::Committed {
+            if !TransferState::allows(transfer.state, TransferState::Committed) {
+                return Err(Conflict);
+            }
+            let frozen = conditions(&mut tx, transfer.id).await?;
+            let (receipts, trees) = settle::verified(&mut tx, &transfer).await?;
+            guards::lock_and_check(&mut tx, &transfer.plan, &frozen.database).await?;
+            recheck(&mut tx, &transfer, &frozen.caller_facts).await?;
+            guards::check_receipts(&mut tx, &transfer.plan, &frozen.database, &receipts).await?;
+            settle::apply(&mut tx, &transfer, &receipts, &trees).await?;
+            settle::fence_writers(&mut tx, &transfer.plan).await?;
+            guards::check_signature_expiry(&mut tx, &frozen.database).await?;
+            sqlx::query!(
+                "UPDATE artifact_transfers SET state='committed', finished_at=clock_timestamp(),
+                     owner=NULL, lease_until=NULL
+                 WHERE id=$1 AND owner=$2 AND attempt=$3 AND verified_attempt=attempt
+                   AND lease_until>clock_timestamp() RETURNING id",
+                lease.id,
+                lease.owner,
+                lease.attempt,
+            )
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Fenced)?;
+        }
+        let results = committed_results(&mut tx, transfer.id).await?;
+        tx.commit().await?;
+        Ok(results)
     }
+}
+
+async fn committed_results(
+    conn: &mut PgConnection,
+    id: i64,
+) -> Result<Vec<CommittedTarget>, TransferError> {
+    let rows = sqlx::query!(
+        r#"SELECT package_id AS "package_id!",revision_id AS "revision_id!",
+            generation AS "generation!",receipt AS "receipt!: Json<Receipt>",
+            files AS "files!: Json<Vec<InputFile>>"
+        FROM artifact_transfer_targets d JOIN artifact_transfers t ON t.id=d.transfer_id
+        WHERE t.id=$1 AND t.state='committed' ORDER BY d.position"#,
+        id
+    )
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| CommittedTarget {
+            package_id: r.package_id,
+            revision_id: r.revision_id,
+            generation: r.generation,
+            receipt: r.receipt.0,
+            files: r.files.0,
+        })
+        .collect())
+}
+
+async fn conditions(
+    tx: &mut PgTransaction<'_>,
+    id: i64,
+) -> Result<SettlementConditions, TransferError> {
+    let raw = sqlx::query_scalar!(
+        "SELECT frozen_conditions FROM artifact_transfers WHERE id=$1",
+        id
+    )
+    .fetch_one(&mut **tx)
+    .await?
+    .ok_or(Conflict)?;
+    if raw["version"].as_u64() != Some(u64::from(CONDITIONS_VERSION)) {
+        return Err(Conflict);
+    }
+    Ok(serde_json::from_value(raw)?)
 }
 
 async fn lock(
@@ -503,27 +667,4 @@ async fn lock(
         sqlx::query!("SELECT id FROM artifact_transfers WHERE id=$1 AND owner=$2 AND attempt=$3 AND lease_until>clock_timestamp()",lease.id,lease.owner,lease.attempt).fetch_optional(&mut **tx).await?.ok_or(Fenced)?;
     }
     Ok(transfer)
-}
-
-async fn finish(pool: &PgPool, lease: &Lease, state: TransferState) -> Result<(), TransferError> {
-    let mut tx = pool.begin().await?;
-    let transfer = lock(&mut tx, lease, Some(state)).await?;
-    if transfer.state == state {
-        tx.commit().await?;
-        return Ok(());
-    }
-    if !TransferState::allows(transfer.state, state) {
-        return Err(Conflict);
-    }
-    if state == TransferState::Committed {
-        settle::apply(&mut tx, &transfer).await?;
-    }
-    sqlx::query!(
-        "UPDATE artifact_transfers SET state=$2, finished_at=clock_timestamp(), owner=NULL, lease_until=NULL
-         WHERE id=$1 AND owner=$3 AND attempt=$4 AND lease_until>clock_timestamp()
-           AND ($2<>'committed' OR verified_attempt=attempt) RETURNING id",
-        lease.id,state.as_str(),lease.owner,lease.attempt,
-    ).fetch_optional(&mut *tx).await?.ok_or(Fenced)?;
-    tx.commit().await?;
-    Ok(())
 }

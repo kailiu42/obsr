@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE artifact_transfers SET state=$2, finished_at=clock_timestamp(), owner=NULL, lease_until=NULL\n         WHERE id=$1 AND owner=$3 AND attempt=$4 AND lease_until>clock_timestamp()\n           AND ($2<>'committed' OR verified_attempt=attempt) RETURNING id",
+  "query": "UPDATE artifact_transfers SET state='committed', finished_at=clock_timestamp(),\n                     owner=NULL, lease_until=NULL\n                 WHERE id=$1 AND owner=$2 AND attempt=$3 AND verified_attempt=attempt\n                   AND lease_until>clock_timestamp() RETURNING id",
   "describe": {
     "columns": [
       {
@@ -19,7 +19,6 @@
       "Left": [
         "Int8",
         "Text",
-        "Text",
         "Int8"
       ]
     },
@@ -27,5 +26,5 @@
       false
     ]
   },
-  "hash": "484665e40ced58dd89dc5735a1b121553cafc3a179211b93f3733e0236fc8357"
+  "hash": "2157b3904aa29f899d9c312de82e6a1c2c350f6bd566d9115a148292980ea4cb"
 }

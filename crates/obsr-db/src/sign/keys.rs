@@ -383,6 +383,58 @@ impl SigningKeyRepository for PgSigningKeys {
     }
 }
 
+impl PgSigningKeys {
+    // The caller already holds project name and row locks, including for
+    // ancestors and archived incarnations with potentially restorable keys.
+    pub(crate) async fn lock_transfer_scopes(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        scopes: &[&str],
+    ) -> Result<(), sqlx::Error> {
+        let global = advisory::lock_key("signing-key", "global");
+        sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+            .bind(global)
+            .execute(&mut **tx)
+            .await?;
+        // Key extension takes only the key row lock. Resolve again in a fresh
+        // statement after any in-progress extension completes.
+        sqlx::query(
+            "SELECT FROM signing_keys k
+             LEFT JOIN projects p ON p.id = k.project_id
+             WHERE k.retired_at IS NULL AND
+                   (k.project_id IS NULL OR (p.deleted_at IS NULL AND p.name = ANY($1)))
+             ORDER BY k.id FOR SHARE OF k",
+        )
+        .bind(scopes)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    // Keep the lookup identical to `resolve`, without fetching the public armor.
+    pub(crate) async fn resolve_transfer_key(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        project: &ProjectName,
+    ) -> Result<Option<(i64, Option<i64>, String, Option<OffsetDateTime>)>, sqlx::Error> {
+        let scopes: Vec<_> = std::iter::once(project.as_str())
+            .chain(project.parents())
+            .collect();
+        sqlx::query_as(
+            "SELECT id, project_id, lower(fingerprint), expires_at FROM signing_keys
+             WHERE id = coalesce((
+                 SELECT k.id FROM unnest($1::text[]) WITH ORDINALITY s(name, position)
+                 JOIN projects p ON p.name = s.name AND p.deleted_at IS NULL
+                 JOIN signing_keys k ON k.project_id = p.id AND k.retired_at IS NULL
+                 ORDER BY s.position LIMIT 1
+             ), (SELECT id FROM signing_keys WHERE project_id IS NULL AND retired_at IS NULL))",
+        )
+        .bind(&scopes)
+        .fetch_optional(&mut **tx)
+        .await
+    }
+}
+
 // Serialize writes even when the scope doesn't have a key yet.
 async fn lock_scope(
     tx: &mut PgTransaction<'_>,

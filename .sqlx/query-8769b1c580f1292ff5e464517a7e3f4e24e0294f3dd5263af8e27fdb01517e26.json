@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT dst.prepared_tree AS \"tree!: Json<PreparedTree>\"\n                   FROM artifact_transfer_targets dst\n                   JOIN artifact_transfers op ON op.id = dst.transfer_id\n                   WHERE dst.transfer_id = $1 AND dst.position = $2 AND op.attempt = $3\n                     AND op.kind = 'release' AND op.state = 'committed'\n                     AND dst.prepared_tree IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tree!: Json<PreparedTree>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "artifact_transfer_targets",
+            "name": "prepared_tree"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "8769b1c580f1292ff5e464517a7e3f4e24e0294f3dd5263af8e27fdb01517e26"
+}
