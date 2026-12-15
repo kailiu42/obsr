@@ -368,8 +368,19 @@ async fn browser_commands_use_csrf_and_merge_only_the_current_package_result() {
 
 #[tokio::test]
 async fn service_actions_require_current_access_to_inherited_definitions() {
-    let api = SourceApi::start().await;
+    let api = SourceApi::configured(None, |api, _| {
+        api.with_sse_options(SseOptions {
+            poll_interval: Duration::from_millis(30),
+            ..SseOptions::default()
+        })
+    })
+    .await;
     let alice = seed(&api).await;
+    let app_events = format!("{APP}/services/events");
+    let mut app = events(&api, alice.get(&app_events)).await;
+    assert_eq!(app.next("reset").await.data, json!({}));
+    let idle = status(&api, APP, &alice).await;
+    assert_eq!(idle["canRun"], false);
     for (path, content) in [
         (
             "/source/Inherited/_meta",
@@ -387,14 +398,18 @@ async fn service_actions_require_current_access_to_inherited_definitions() {
             .await
             .assert_status(StatusCode::OK);
     }
+    assert_eq!(app.next("invalidate").await.data, json!({}));
     let inherited = status(&api, APP, &alice).await;
+    assert_eq!(inherited["revision"], idle["revision"]);
     assert_eq!(inherited["state"], "idle");
     assert_eq!(inherited["canRun"], true);
+    drop(app);
     commit_service(&api, &alice, APP).await;
     let run = read_run(&api, &status(&api, APP, &alice).await).await;
     let task = claim(&api).await;
     finish_success(&api, &run, &task).await;
-    assert_eq!(status(&api, APP, &alice).await["canMerge"], true);
+    let succeeded = status(&api, APP, &alice).await;
+    assert_eq!(succeeded["canMerge"], true);
 
     api.call(
         Method::PUT,
@@ -404,7 +419,10 @@ async fn service_actions_require_current_access_to_inherited_definitions() {
     )
     .await
     .assert_status(StatusCode::OK);
-    assert_eq!(status(&api, OTHER, &alice).await["canRun"], true);
+    let mut other = events(&api, alice.get(&format!("{OTHER}/services/events"))).await;
+    assert_eq!(other.next("reset").await.data, json!({}));
+    let before_delete = status(&api, OTHER, &alice).await;
+    assert_eq!(before_delete["canRun"], true);
     api.call(
         Method::DELETE,
         "/source/Core/_project/_service",
@@ -413,7 +431,10 @@ async fn service_actions_require_current_access_to_inherited_definitions() {
     )
     .await
     .assert_status(StatusCode::OK);
+    assert_eq!(other.next("invalidate").await.data, json!({}));
     let old = status(&api, OTHER, &alice).await;
+    assert_eq!(old["revision"], before_delete["revision"]);
+    assert_eq!(old["runId"], before_delete["runId"]);
     assert_eq!(old["state"], "queued");
     assert_eq!(
         old["canRun"], false,
@@ -427,7 +448,14 @@ async fn service_actions_require_current_access_to_inherited_definitions() {
     )
     .await
     .assert_status(StatusCode::OK);
+    assert_eq!(other.next("invalidate").await.data, json!({}));
+    let restored = status(&api, OTHER, &alice).await;
+    assert_eq!(restored["revision"], old["revision"]);
+    assert_eq!(restored["canRun"], true);
+    drop(other);
 
+    let mut app = events(&api, alice.get(&app_events)).await;
+    assert_eq!(app.next("reset").await.data, json!({}));
     api.call(
         Method::PUT,
         "/source/Inherited/_meta",
@@ -436,7 +464,10 @@ async fn service_actions_require_current_access_to_inherited_definitions() {
     )
     .await
     .assert_ok();
+    assert_eq!(app.next("invalidate").await.data, json!({}));
     let denied = status(&api, APP, &alice).await;
+    assert_eq!(denied["revision"], succeeded["revision"]);
+    assert_eq!(denied["mark"], succeeded["mark"]);
     assert_eq!(denied["state"], "succeeded");
     assert_eq!(denied["canRun"], false);
     assert_eq!(denied["canMerge"], false);
@@ -453,6 +484,7 @@ async fn service_actions_require_current_access_to_inherited_definitions() {
     )
     .await
     .assert_status(StatusCode::FORBIDDEN);
+    drop(app);
     api.close().await;
 }
 
