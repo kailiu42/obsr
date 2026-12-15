@@ -38,11 +38,6 @@ pub(crate) async fn run(context: &Context, opts: Args) -> Result<()> {
             "Sorry, the options --expand-link and --unexpand-link and are mutually exclusive.",
         ));
     }
-    if opts.source_service_files || opts.server_side_source_service_files {
-        return Err(wrong_options(
-            "source services (-s/-S) are not supported yet",
-        ));
-    }
     assert_not_git(&Store::open_unchecked(Path::new("."))?)?;
     let general = context.general();
     let mut options = UpdateOptions {
@@ -55,6 +50,8 @@ pub(crate) async fn run(context: &Context, opts: Args) -> Result<()> {
         },
         linkrev: opts.linkrev,
         size_limit: opts.limit_size,
+        service_files: opts.server_side_source_service_files,
+        run_local_services: opts.source_service_files,
         ..UpdateOptions::default()
     };
     let paths = if opts.paths.is_empty() {

@@ -12,7 +12,7 @@ use reqwest::Method;
 use url::Url;
 
 use super::download;
-use super::files_xml::{entries, file_name, package_name, set_packages, xml_text};
+use super::files_xml::{self, entries, file_name, package_name, set_packages, xml_text};
 use super::update::{self, LinkMode, Source, UpdateOptions, default_linkrev, link, source_text};
 use super::{PackageWc, ProjectWc, WcError};
 use crate::api::{ApiError, RequestBody};
@@ -34,6 +34,10 @@ pub struct CheckoutOptions {
     pub meta: bool,
     /// Request expansion unless the mode explicitly specifies unexpanded sources.
     pub link: LinkMode,
+    /// Include server-generated files without adding them to the pristine cache.
+    pub service_files: bool,
+    /// Run local source services after creating and updating a working copy.
+    pub run_local_services: bool,
 }
 
 /// Create a local native package with an empty file manifest.
@@ -168,6 +172,38 @@ pub async fn checkout_file(
         project,
         package,
     };
+    if options.service_files && !options.meta {
+        let listing = source
+            .service_listing(
+                FilesQuery {
+                    revision: options.revision.as_deref(),
+                    link_revision: options.linkrev.as_deref().or(default_linkrev(general)),
+                    ..FilesQuery::default()
+                },
+                checkout_link_mode(options),
+            )
+            .await?
+            .directory;
+        files_xml::validate_entries(&listing)?;
+        let entry = entries(&listing)
+            .find(|entry| entry.name.as_deref() == Some(file))
+            .filter(|_| {
+                !files_xml::is_service_file(file) || update::service_results_allowed(&listing)
+            })
+            .ok_or_else(|| {
+                WcError::Invalid(format!(
+                    "file '{file}' is not in the selected source directory"
+                ))
+            })?;
+        return source
+            .download(
+                entry,
+                Some(update::pinned_source(&listing)?),
+                false,
+                &directory.join(file),
+            )
+            .await;
+    }
     let mut revision = options.revision.as_deref().or(Some("latest"));
     let mut expected = None;
     let mut mtime = None;
@@ -351,6 +387,15 @@ pub async fn checkout_package(
 pub(super) struct Prepared {
     revision: Option<String>,
     frozen: bool,
+    listing: Option<bytes::Bytes>,
+}
+
+fn checkout_link_mode(options: &CheckoutOptions) -> LinkMode {
+    if options.link == LinkMode::Unexpand {
+        LinkMode::Unexpand
+    } else {
+        LinkMode::Expand
+    }
 }
 
 pub(super) async fn prepare(
@@ -372,24 +417,32 @@ pub(super) async fn prepare(
     let mut prepared = Prepared {
         revision: options.revision.clone(),
         frozen: false,
+        listing: None,
     };
-    if options.link != LinkMode::Unexpand {
-        let options = FilesQuery {
-            revision: options.revision.as_deref(),
-            link_revision: options.linkrev.as_deref().or(default_linkrev(general)),
-            meta: options.meta,
-            ..FilesQuery::default()
-        };
-        let expanded = match source.expanded(options).await {
+    let query = FilesQuery {
+        revision: options.revision.as_deref(),
+        link_revision: options.linkrev.as_deref().or(default_linkrev(general)),
+        meta: options.meta,
+        ..FilesQuery::default()
+    };
+    if options.service_files && !options.meta {
+        prepared.listing = Some(
+            source
+                .service_listing(query, checkout_link_mode(options))
+                .await?
+                .raw,
+        );
+    } else if options.link != LinkMode::Unexpand {
+        let expanded = match source.expanded(query).await {
             Ok(rev) => rev,
             Err(error) => {
-                if options.link_revision == Some("base") {
+                if query.link_revision == Some("base") {
                     return Err(error);
                 }
                 let rev = source
                     .expanded(FilesQuery {
                         link_revision: Some("base"),
-                        ..options
+                        ..query
                     })
                     .await?;
                 prepared.frozen = rev.is_some();
@@ -437,19 +490,26 @@ pub(super) async fn write_package(
         track_package(tracker, source.package);
         set_packages(store, tracker)?;
     }
-    update::update_package(
+    update::update_package_from_listing(
         source.remote,
         &wc,
         path,
         &UpdateOptions {
             revision: prepared.revision,
             size_limit: options.size_limit,
+            service_files: options.service_files,
             ..UpdateOptions::default()
         },
         general,
-        output,
+        prepared.listing,
+        &mut *output,
     )
-    .await
+    .await?;
+    if options.run_local_services && !options.meta {
+        output("Running all source services local\n");
+        update::run_local_services(source.remote, &wc, options.service_files, output).await?;
+    }
+    Ok(())
 }
 
 /// Check out all native packages in a project, skipping links to sibling packages.

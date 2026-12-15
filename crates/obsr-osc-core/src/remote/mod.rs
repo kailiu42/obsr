@@ -2,6 +2,7 @@
 
 pub mod build;
 pub mod person;
+pub mod service;
 pub mod source;
 
 use reqwest::header::HeaderMap;
