@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE artifact_transfers SET state=$2, finished_at=clock_timestamp(), owner=NULL, lease_until=NULL\n         WHERE id=$1 AND owner=$3 AND attempt=$4 AND lease_until>clock_timestamp()\n           AND ($2<>'committed' OR verified_attempt=attempt) RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "artifact_transfers",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "484665e40ced58dd89dc5735a1b121553cafc3a179211b93f3733e0236fc8357"
+}

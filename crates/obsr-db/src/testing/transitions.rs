@@ -1,3 +1,4 @@
+use obsr_model::types::TransferState;
 use sqlx::PgPool;
 
 use crate::build::jobs::BuildJobState;
@@ -49,6 +50,14 @@ const INSTALL: &str = r#"
         EXECUTE FUNCTION public.obsr_testing_record_transition();
     CREATE OR REPLACE TRIGGER obsr_testing_transition_update
         AFTER UPDATE ON public.published_repos FOR EACH ROW
+        WHEN (OLD.state IS DISTINCT FROM NEW.state)
+        EXECUTE FUNCTION public.obsr_testing_record_transition();
+
+    CREATE OR REPLACE TRIGGER obsr_testing_transition_insert
+        AFTER INSERT ON public.artifact_transfers FOR EACH ROW
+        EXECUTE FUNCTION public.obsr_testing_record_transition();
+    CREATE OR REPLACE TRIGGER obsr_testing_transition_update
+        AFTER UPDATE ON public.artifact_transfers FOR EACH ROW
         WHEN (OLD.state IS DISTINCT FROM NEW.state)
         EXECUTE FUNCTION public.obsr_testing_record_transition();
 "#;
@@ -122,6 +131,7 @@ impl RecordedTransition {
             BuildJobState::MACHINE => self.is_allowed_for::<BuildJobState>(),
             SignTaskState::MACHINE => self.is_allowed_for::<SignTaskState>(),
             PublishState::MACHINE => self.is_allowed_for::<PublishState>(),
+            TransferState::MACHINE => self.is_allowed_for::<TransferState>(),
             _ => false,
         }
     }

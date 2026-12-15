@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id FROM repositories r JOIN repository_architectures a ON a.repository_id=r.id\n             JOIN projects p ON p.id=r.project_id WHERE r.id=$1 AND a.arch=$2\n             AND p.deleted_at IS NULL FOR KEY SHARE OF r,a",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "eb2761149a01921453162f0d516280598eaf58e998da5caa0b24cab9f7f2fe31"
+}

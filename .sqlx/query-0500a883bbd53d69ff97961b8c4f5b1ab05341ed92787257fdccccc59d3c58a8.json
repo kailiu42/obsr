@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM artifact_transfers WHERE finished_at IS NULL\n             AND (lease_until IS NULL OR lease_until <= statement_timestamp())\n             ORDER BY lease_until NULLS FIRST, id LIMIT $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "artifact_transfers",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0500a883bbd53d69ff97961b8c4f5b1ab05341ed92787257fdccccc59d3c58a8"
+}

@@ -1,12 +1,12 @@
 use obsr_model::events::{
-    AbortMode, BuildCancelledV1, BuildFinishedV1, Event, EventPayload, ProjectChange,
-    ProjectChangedV1, RepoAbortV1, RepoAbortV2, RepoFinishedV1, RepoFinishedV2, RepoRebuildV1,
-    RepoScanV1, RepoWipeV1, SourceChange, SourceChangedV1, SourceServiceChangedV1,
+    AbortMode, ArtifactTransferredV1, BuildCancelledV1, BuildFinishedV1, Event, EventPayload,
+    ProjectChange, ProjectChangedV1, RepoAbortV1, RepoAbortV2, RepoFinishedV1, RepoFinishedV2,
+    RepoRebuildV1, RepoScanV1, RepoWipeV1, SourceChange, SourceChangedV1, SourceServiceChangedV1,
 };
 use obsr_model::service::{ServiceMark, ServiceRunId};
 use obsr_model::types::{
     Attempt, BuildOutcome, JobId, PackageCode, ProjectName, Prpa, PublicationGeneration,
-    RepositoryId, Rev,
+    RepositoryId, Rev, TransferKind,
 };
 use serde_json::{Value, json};
 
@@ -211,6 +211,28 @@ fn build_cancelled_v1() {
         ),
         Event::BuildCancelledV1,
     );
+}
+
+#[test]
+fn artifact_transferred_v1() {
+    assert_eq!(ArtifactTransferredV1::VERSION, 1);
+    for (kind, fixture) in [
+        (
+            TransferKind::Release,
+            include_str!("data/events/artifact.transferred.v1.json"),
+        ),
+        (
+            TransferKind::Aggregate,
+            include_str!("data/events/artifact.transferred.v1.aggregate.json"),
+        ),
+    ] {
+        assert_golden(
+            "artifact.transferred",
+            fixture,
+            ArtifactTransferredV1::new(4_294_967_297, kind, 42, 51, 2),
+            Event::ArtifactTransferredV1,
+        );
+    }
 }
 
 #[test]

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO artifact_transfer_targets\n                     (transfer_id, position, repository_id, arch, producer, expected_generation, expected_head_id)\n                 SELECT $1, (ordinality-1)::integer, (t->>'repository_id')::bigint, t->>'arch',\n                        t->>'producer', (t->>'generation')::bigint, (t->>'head_id')::bigint\n                 FROM jsonb_array_elements($2::jsonb->'targets') WITH ORDINALITY AS targets(t, ordinality)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d2a6db11511257e0f3469c64f5b2dd23e151db2c88650d18f4c999d31a231ce3"
+}

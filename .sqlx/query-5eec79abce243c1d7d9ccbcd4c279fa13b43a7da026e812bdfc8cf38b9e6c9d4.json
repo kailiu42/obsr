@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM projects WHERE deleted_at IS NULL\n         AND (id IN (SELECT project_id FROM repositories WHERE id=ANY($1))\n              OR id IN (SELECT project_id FROM packages WHERE id=ANY($2)))\n         ORDER BY id FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5eec79abce243c1d7d9ccbcd4c279fa13b43a7da026e812bdfc8cf38b9e6c9d4"
+}

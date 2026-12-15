@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE artifact_transfers\n            SET lease_until=clock_timestamp()+make_interval(secs=>$2::integer)\n            WHERE id=$1 AND lease_until>clock_timestamp() AND owner=$3 AND attempt=$4\n            RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "artifact_transfers",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "dede86dacc96cbf8ee541bd56f46e6e6800dcbb7bfacb36058c3500d04b3c2f9"
+}

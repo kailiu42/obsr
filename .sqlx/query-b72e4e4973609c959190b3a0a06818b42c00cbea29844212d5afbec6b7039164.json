@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM repository_release_targets edge USING repositories repo\n         WHERE edge.repository_id = repo.id AND repo.project_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b72e4e4973609c959190b3a0a06818b42c00cbea29844212d5afbec6b7039164"
+}

@@ -18,7 +18,7 @@ pub enum SignedFormat {
 }
 
 impl SignedFormat {
-    fn for_name(name: &str) -> Option<Self> {
+    pub(crate) fn for_name(name: &str) -> Option<Self> {
         if name.ends_with(".apk") {
             Some(Self::Apk)
         } else if [".pkg.tar.gz", ".pkg.tar.xz", ".pkg.tar.zst"]
@@ -72,6 +72,19 @@ impl SignedOutputs {
         manifest: &[ResultFile],
         attempt: i32,
     ) -> Result<(), &'static str> {
+        self.validate_sources(
+            manifest
+                .iter()
+                .map(|file| (file.name.as_str(), &file.sha256)),
+            attempt,
+        )
+    }
+
+    pub(crate) fn validate_sources<'a>(
+        &self,
+        manifest: impl ExactSizeIterator<Item = (&'a str, &'a Sha256)>,
+        attempt: i32,
+    ) -> Result<(), &'static str> {
         if self.version != 1 {
             return Err("unsupported signed outputs version");
         }
@@ -85,8 +98,8 @@ impl SignedOutputs {
         // Imports flatten the logical paths, so a companion must not collide even
         // with a worker file in a different staging directory.
         let mut originals = HashMap::with_capacity(manifest.len());
-        for file in manifest {
-            if originals.insert(basename(&file.name), file).is_some() {
+        for (name, digest) in manifest {
+            if originals.insert(basename(name), (name, digest)).is_some() {
                 return Err("duplicate basename in the worker manifest");
             }
         }
@@ -98,7 +111,7 @@ impl SignedOutputs {
             let source = originals
                 .remove(source_basename)
                 .ok_or("missing or repeated signed source")?;
-            if source.name != file.source_name || source.sha256 != file.source_sha256 {
+            if source.0 != file.source_name || source.1 != &file.source_sha256 {
                 return Err("signed source does not match the worker manifest");
             }
             match self.format {

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM aggregate_inputs WHERE revision_id = $1 AND repository_id = $2 AND arch = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "94fd3d9888969debfdd3230e68dc4429ebcc3ecd49b6c66d627f661092e79952"
+}

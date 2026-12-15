@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO artifact_transfers\n                 (operation_key, kind, source_package_id, source_revision_id, plan)\n             VALUES (sha256($1), $2, $3, $4, $5)\n             ON CONFLICT (operation_key) DO NOTHING RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "artifact_transfers",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Text",
+        "Int8",
+        "Int8",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9518e6e35956ad8e4800bdfb4f75d1a39c2aedc421705f4f19322ad5575414a8"
+}

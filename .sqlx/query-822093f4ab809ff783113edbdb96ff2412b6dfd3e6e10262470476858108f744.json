@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT target.id AS repository_id, project.name AS project, target.name AS repository,\n                      (project.deleted_at IS NULL) AS \"live!\"\n               FROM repository_release_targets edge\n               JOIN repositories source ON source.id = edge.repository_id\n               JOIN projects owner ON owner.id = source.project_id\n               JOIN repositories target ON target.id = edge.target_repository_id\n               JOIN projects project ON project.id = target.project_id\n               WHERE edge.repository_id = $1 AND owner.deleted_at IS NULL\n               ORDER BY edge.position",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "repository_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "project",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "repository",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "live!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "822093f4ab809ff783113edbdb96ff2412b6dfd3e6e10262470476858108f744"
+}

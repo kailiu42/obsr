@@ -1,6 +1,6 @@
 //! Normalized repository, flag, and role metadata for projects and packages.
 
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::num::TryFromIntError;
 
 use obsr_model::types::{
@@ -9,6 +9,7 @@ use obsr_model::types::{
 };
 use sqlx::{PgConnection, PgTransaction};
 
+use super::release_targets;
 use crate::error::constraint;
 
 /// A project's metadata children other than project links.
@@ -16,12 +17,23 @@ use crate::error::constraint;
 pub struct ProjectMetaChildren {
     /// Build repositories defined by this project.
     pub repositories: Vec<RepositorySpec>,
+    /// Manual release destinations in declaration order per source repository.
+    pub release_targets: BTreeMap<RepoName, Vec<Prp>>,
     /// Ordered flag rules.
     pub flags: Vec<FlagSpec>,
     /// User role assignments.
     pub people: Vec<PersonSpec>,
     /// Group role assignments.
     pub groups: Vec<GroupSpec>,
+}
+
+impl ProjectMetaChildren {
+    pub(super) fn repository_targets(&self) -> impl Iterator<Item = &Prp> {
+        self.repositories
+            .iter()
+            .flat_map(|repo| repo.paths.iter().map(|path| &path.target))
+            .chain(self.release_targets.values().flatten())
+    }
 }
 
 /// A package's metadata children.
@@ -128,7 +140,7 @@ pub enum MetaError {
     /// No group matches the specified title.
     #[error("unknown group {0}")]
     UnknownGroup(GroupTitle),
-    /// A path target or flag repository could not be resolved.
+    /// A repository named by a path, release target, or flag could not be resolved.
     #[error("unknown repository {0}")]
     UnknownRepository(RepoName),
     /// The named architecture is not registered.
@@ -143,6 +155,9 @@ pub enum MetaError {
     /// A target occurs more than once for the same repository and path kind.
     #[error("duplicate repository path")]
     DuplicatePath,
+    /// The same manual release destination occurs more than once for a repository.
+    #[error("duplicate repository release target")]
+    DuplicateReleaseTarget,
     /// An architecture occurs more than once in a repository.
     #[error("duplicate repository architecture")]
     DuplicateArch,
@@ -173,9 +188,9 @@ pub(crate) async fn replace_project_children(
     tx: &mut PgTransaction<'_>,
     project_id: i64,
     children: &ProjectMetaChildren,
-    external_paths: &HashMap<&Prp, i64>,
+    external_targets: &HashMap<&Prp, i64>,
 ) -> Result<(), MetaError> {
-    replace_repositories(tx, project_id, &children.repositories, external_paths).await?;
+    replace_repositories(tx, project_id, children, external_targets).await?;
     replace_assignments(
         tx,
         project_id,
@@ -204,33 +219,30 @@ pub(crate) async fn replace_package_children(
     .await
 }
 
-pub(super) async fn lock_external_paths<'a>(
+pub(super) async fn lock_external_targets<'a>(
     tx: &mut PgTransaction<'_>,
     project_name: &str,
-    repositories: &'a [RepositorySpec],
+    targets: impl Iterator<Item = &'a Prp>,
 ) -> Result<HashMap<&'a Prp, i64>, MetaError> {
     let mut ids = HashMap::new();
-    for repo in repositories {
-        for path in &repo.paths {
-            let target = &path.target;
-            if target.project().as_str() == project_name {
-                continue;
-            }
-            let Entry::Vacant(entry) = ids.entry(target) else {
-                continue;
-            };
-            let id = sqlx::query_scalar!(
-                "SELECT repo.id FROM repositories repo JOIN projects project ON project.id = repo.project_id
+    for target in targets {
+        if target.project().as_str() == project_name {
+            continue;
+        }
+        let Entry::Vacant(entry) = ids.entry(target) else {
+            continue;
+        };
+        let id = sqlx::query_scalar!(
+            "SELECT repo.id FROM repositories repo JOIN projects project ON project.id = repo.project_id
                  WHERE project.name = $1 AND project.deleted_at IS NULL AND repo.name = $2
                  FOR KEY SHARE OF project",
-                target.project().as_str(),
-                target.repository().as_str(),
-            )
-            .fetch_optional(&mut **tx)
-            .await?
-            .ok_or_else(|| MetaError::UnknownRepository(target.repository().clone()))?;
-            entry.insert(id);
-        }
+            target.project().as_str(),
+            target.repository().as_str(),
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| MetaError::UnknownRepository(target.repository().clone()))?;
+        entry.insert(id);
     }
     Ok(ids)
 }
@@ -238,13 +250,19 @@ pub(super) async fn lock_external_paths<'a>(
 async fn replace_repositories(
     tx: &mut PgTransaction<'_>,
     project_id: i64,
-    repositories: &[RepositorySpec],
-    external_paths: &HashMap<&Prp, i64>,
+    children: &ProjectMetaChildren,
+    external_targets: &HashMap<&Prp, i64>,
 ) -> Result<(), MetaError> {
+    let repositories = &children.repositories;
     let mut seen = HashSet::with_capacity(repositories.len());
     for repository in repositories {
         if !seen.insert(&repository.name) {
             return Err(MetaError::RepositoryExists(repository.name.clone()));
+        }
+    }
+    for source in children.release_targets.keys() {
+        if !seen.contains(source) {
+            return Err(MetaError::UnknownRepository(source.clone()));
         }
     }
 
@@ -268,7 +286,7 @@ async fn replace_repositories(
         retained_ids.push(id);
     }
 
-    // Drop old outgoing paths first so only references outside this replacement can
+    // Drop old outgoing references first so only references outside this replacement can
     // prevent an omitted repository from being removed.
     sqlx::query!(
         "DELETE FROM repository_paths path USING repositories repo
@@ -277,6 +295,7 @@ async fn replace_repositories(
     )
     .execute(&mut **tx)
     .await?;
+    release_targets::delete_outgoing(tx, project_id).await?;
     sqlx::query!(
         "DELETE FROM repositories WHERE project_id = $1 AND NOT (id = ANY($2))",
         project_id,
@@ -285,7 +304,9 @@ async fn replace_repositories(
     .execute(&mut **tx)
     .await
     .map_err(|error| match constraint(&error) {
-        Some("repository_paths_target_fk") => MetaError::RepositoryInUse,
+        Some("repository_paths_target_fk" | "repository_release_targets_target_fk") => {
+            MetaError::RepositoryInUse
+        }
         _ => error.into(),
     })?;
     sqlx::query!(
@@ -305,21 +326,18 @@ async fn replace_repositories(
                 .enumerate()
             {
                 let position = i32::try_from(position)?;
-                let target_id = match external_paths.get(&path.target) {
-                    Some(&id) => id,
-                    // The local repository can have been created by this replacement.
-                    None => sqlx::query_scalar!(
-                        "SELECT id FROM repositories WHERE project_id = $1 AND name = $2",
-                        project_id,
-                        path.target.repository().as_str(),
-                    )
-                    .fetch_optional(&mut **tx)
-                    .await?
-                    .ok_or_else(|| {
-                        MetaError::UnknownRepository(path.target.repository().clone())
-                    })?,
-                };
+                let target_id =
+                    resolve_repository_target(tx, project_id, &path.target, external_targets)
+                        .await?;
                 insert_path(tx, id, position, path, target_id).await?;
+            }
+        }
+        if let Some(targets) = children.release_targets.get(&repository.name) {
+            for (position, target) in targets.iter().enumerate() {
+                let position = i32::try_from(position)?;
+                let target_id =
+                    resolve_repository_target(tx, project_id, target, external_targets).await?;
+                release_targets::insert(tx, id, position, target_id, target).await?;
             }
         }
         for (position, arch) in repository.architectures.iter().enumerate() {
@@ -340,6 +358,26 @@ async fn replace_repositories(
         }
     }
     Ok(())
+}
+
+async fn resolve_repository_target(
+    tx: &mut PgTransaction<'_>,
+    project_id: i64,
+    target: &Prp,
+    external_targets: &HashMap<&Prp, i64>,
+) -> Result<i64, MetaError> {
+    if let Some(&id) = external_targets.get(target) {
+        return Ok(id);
+    }
+    // A local repository can have been created by this replacement.
+    sqlx::query_scalar!(
+        "SELECT id FROM repositories WHERE project_id = $1 AND name = $2",
+        project_id,
+        target.repository().as_str(),
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| MetaError::UnknownRepository(target.repository().clone()))
 }
 
 async fn insert_path(
@@ -482,6 +520,7 @@ pub(crate) async fn load_project_children(
     project_id: i64,
 ) -> Result<ProjectMetaChildren, MetaError> {
     let repositories = load_repositories(conn, project_id).await?;
+    let release_targets = release_targets::load_project(conn, project_id).await?;
     let PackageMetaChildren {
         flags,
         people,
@@ -489,6 +528,7 @@ pub(crate) async fn load_project_children(
     } = load_assignments(conn, project_id, None).await?;
     Ok(ProjectMetaChildren {
         repositories,
+        release_targets,
         flags,
         people,
         groups,

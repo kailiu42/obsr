@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT package_id AS \"package_id!\",revision_id AS \"revision_id!\",\n                generation AS \"generation!\",receipt AS \"receipt!: Json<Receipt>\",\n                files AS \"files!: Json<Vec<InputFile>>\"\n            FROM artifact_transfer_targets d JOIN artifact_transfers t ON t.id=d.transfer_id\n            WHERE t.id=$1 AND t.state='committed' ORDER BY d.position",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "package_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "artifact_transfer_targets",
+            "name": "package_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "revision_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "artifact_transfer_targets",
+            "name": "revision_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "generation!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "artifact_transfer_targets",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "receipt!: Json<Receipt>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "artifact_transfer_targets",
+            "name": "receipt"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "files!: Json<Vec<InputFile>>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "artifact_transfer_targets",
+            "name": "files"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "2202f8a9195a4edaf38532758ae2d4930f92a1cdc7ddfefb384750a6aca43398"
+}

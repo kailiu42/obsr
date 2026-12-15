@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE artifact_transfers\n         SET state = 'verified', attempt = 1, owner = 'test',\n             lease_until = now(), verified_attempt = 1\n         WHERE operation_key IN (sha256('commit'::bytea), sha256('abort-verified'::bytea))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "b701694b265a2e370422a6d2c0f8143c1dd70865592916bfa95cd4d098b8b8ab"
+}
