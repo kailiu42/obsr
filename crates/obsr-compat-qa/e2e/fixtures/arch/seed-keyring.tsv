@@ -1,0 +1,11 @@
+# seed-keyring.asc is the minimal export of the Arch release keys that sign
+# the packages in lock.tsv. Only those primary fingerprints authorize signatures.
+# Source: archlinux-keyring release 20260909 (commit 9d751906e42613e159084242716dbb1248d9273d).
+# The detached signature for the keyring package was verified against its
+# release signer Christian Hesse, whose primary fingerprint is published at
+# https://archlinux.org/people/developers/ (02FD1C7A934E614545849F19A6234074498E9CEE).
+# `usr/share/pacman/keyrings/archlinux.gpg` is the public key export within the
+# package; never take trust keys from the cache or an OBS project key endpoint.
+# source	bytes	sha256
+https://archive.archlinux.org/repos/2026/12/01/core/os/x86_64/archlinux-keyring-20260909-1-any.pkg.tar.zst	1273532	6a8ea16f51d3b305c18322d5884ca959f12c32a3f186873090fdc18465605293
+https://archive.archlinux.org/repos/2026/12/01/core/os/x86_64/archlinux-keyring-20260909-1-any.pkg.tar.zst.sig	119	5942acd5b5e27a45051c447b8054696465872e834af1a5bd3cb85e2881cf6cf8

@@ -1,0 +1,9 @@
+Type: arch
+Binarytype: arch
+Repotype: arch
+ExpandFlags: preinstallexpand
+Preinstall: pacman pacman-mirrorlist sed grep perl
+VMinstall: util-linux
+Runscripts:
+Support: bash bzip2 coreutils file filesystem findutils gawk gettext gzip tar xz binutils debugedit fakeroot gcc glibc linux-api-headers make patch which sudo shadow zstd
+Prefer: bash gawk zlib dbus-broker-units

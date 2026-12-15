@@ -85,13 +85,13 @@ impl Run {
         get(self.request(Method::GET, path), path).await
     }
 
-    pub(super) async fn reset_projects(&self) -> Result<()> {
+    pub(super) async fn reset_projects(&self, projects: &[&str]) -> Result<()> {
         set_download_url(
             self.admin_request(Method::PUT, "/configuration"),
             &self.download_url,
         )
         .await?;
-        for project in ["obsr-e2e:hello", "obsr-e2e:base"] {
+        for project in projects {
             let status = self
                 .admin_request(Method::DELETE, &format!("/source/{project}?force=1"))
                 .send()
@@ -128,17 +128,21 @@ impl Run {
         Ok(())
     }
 
-    pub(super) async fn diagnose(&self) -> Result<()> {
+    pub(super) async fn diagnose(&self, project: &str, packages: &[&str]) -> Result<()> {
         let mut diagnostics = String::new();
         if !self.token.is_empty() {
-            for path in [
-                "/build/obsr-e2e:hello/_result",
-                "/build/obsr-e2e:hello/standard/x86_64/_jobhistory?package=obsr-e2e-hello",
-                "/build/obsr-e2e:hello/standard/x86_64/obsr-e2e-hello/_log?nostream=1",
-                "/source/obsr-e2e:hello/obsr-e2e-hello",
-            ] {
+            let build = format!("/build/{project}/standard/x86_64");
+            let mut paths = vec![format!("/build/{project}/_result")];
+            for package in packages {
+                paths.extend([
+                    format!("{build}/_jobhistory?package={package}"),
+                    format!("{build}/{package}/_log?nostream=1"),
+                    format!("/source/{project}/{package}"),
+                ]);
+            }
+            for path in paths {
                 let result = self
-                    .get(path)
+                    .get(&path)
                     .await
                     .unwrap_or_else(|error| error.to_string());
                 diagnostics.push_str(&format!("{path}: {}\n", self.scrub(&result)));
