@@ -102,7 +102,12 @@ struct Head {
     upload_pending: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Capabilities {
+    can_run: bool,
+    can_merge: bool,
+}
+
 enum ProjectPlan {
     Unavailable,
     Inactive,
@@ -141,7 +146,39 @@ impl Head {
         })
     }
 
-    fn status(&self, can_run: bool, can_modify: bool) -> SourceServiceStatus<'_> {
+    async fn capabilities(
+        &self,
+        state: &AppState,
+        subject: &Subject,
+        project: &ProjectName,
+        package: &PackageName,
+        writable: bool,
+    ) -> Result<Capabilities, ApiError> {
+        if !writable || self.upload_pending {
+            return Ok(Capabilities::default());
+        }
+        let can_run = match read_project_plan(state, subject, project, package).await {
+            ProjectPlan::Unavailable => return Ok(Capabilities::default()),
+            ProjectPlan::Active => true,
+            ProjectPlan::Inactive => match &self.run {
+                None => false,
+                Some(run) if run.state == RunState::Succeeded || run.projects.is_empty() => true,
+                // A pending or failed run may have inherited all its steps from a
+                // project definition that is no longer active. Check only the
+                // package definition at the committed revision.
+                Some(run) => has_package_server_steps(state, project, package, run.rev).await?,
+            },
+        };
+        Ok(Capabilities {
+            can_run,
+            can_merge: self
+                .run
+                .as_ref()
+                .is_some_and(|run| run.state == RunState::Succeeded),
+        })
+    }
+
+    fn status(&self, capabilities: Capabilities) -> SourceServiceStatus<'_> {
         let run = self.run.as_ref();
         let state = run.map(|run| run.state);
         SourceServiceStatus {
@@ -162,17 +199,16 @@ impl Head {
             error: run
                 .filter(|run| run.state == RunState::Failed)
                 .map(|run| access::failure_message(run.error.as_deref())),
-            can_run,
-            can_merge: can_modify && state == Some(RunState::Succeeded),
+            can_run: capabilities.can_run,
+            can_merge: capabilities.can_merge,
         }
     }
 
-    fn version(&self, writable: bool) -> Version {
+    fn version(&self, capabilities: Capabilities) -> Version {
         Version {
             rev: self.rev,
             run: self.run.as_ref().map(|run| (run.id, run.state)),
-            writable,
-            upload_pending: self.upload_pending,
+            capabilities,
         }
     }
 }
@@ -193,24 +229,10 @@ async fn status(
     let scope = access::read_package(&state, &subject, &project, &package).await?;
     let writable = scope.modify(LockMode::Enforce).is_ok();
     let head = Head::read(&state, scope.id(), writable).await?;
-    let project_plan = if writable && !head.upload_pending {
-        read_project_plan(&state, &subject, &project, &package).await
-    } else {
-        ProjectPlan::Unavailable
-    };
-    let can_run = match project_plan {
-        ProjectPlan::Unavailable => false,
-        ProjectPlan::Active => true,
-        ProjectPlan::Inactive => match &head.run {
-            None => false,
-            Some(run) if run.state == RunState::Succeeded || run.projects.is_empty() => true,
-            // A pending or failed run may have inherited all its steps from a
-            // project definition that is no longer active. Check only the
-            // package definition, pinned to the revision just authorized.
-            Some(run) => has_package_server_steps(&state, &project, &package, run.rev).await?,
-        },
-    };
-    Ok(Json(head.status(can_run, project_plan != ProjectPlan::Unavailable)).into_response())
+    let capabilities = head
+        .capabilities(&state, &subject, &project, &package, writable)
+        .await?;
+    Ok(Json(head.status(capabilities)).into_response())
 }
 
 async fn has_package_server_steps(
@@ -368,8 +390,7 @@ pub(crate) struct SourceServiceEvent {}
 struct Version {
     rev: Option<Rev>,
     run: Option<(ServiceRunId, RunState)>,
-    writable: bool,
-    upload_pending: bool,
+    capabilities: Capabilities,
 }
 
 struct Feed {
@@ -445,7 +466,17 @@ impl Feed {
             let head = Head::read(&self.state, self.package_id, writable)
                 .await
                 .ok()?;
-            let current = head.version(writable);
+            let capabilities = head
+                .capabilities(
+                    &self.state,
+                    &subject,
+                    &self.project,
+                    &self.package,
+                    writable,
+                )
+                .await
+                .ok()?;
+            let current = head.version(capabilities);
             let changed = self.version.replace(current) != Some(current);
             let event = if reset {
                 "reset"
