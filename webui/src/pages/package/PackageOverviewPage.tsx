@@ -6,6 +6,7 @@ import { RebuildButton } from "../../build/RebuildButton";
 import { useSession } from "../../auth";
 import { DeleteResourceDialog } from "../../components/DeleteResourceDialog";
 import { DeleteFileButton } from "./DeleteFileButton";
+import { SourceServices } from "./SourceServices";
 
 const from = "/package/show/$project/$package";
 const modified = new Intl.DateTimeFormat(undefined, {
@@ -141,6 +142,7 @@ export function PackageOverviewPage() {
     },
   } = useSuspenseQuery(packageOptions(project, pkg));
   const { data: session } = useSession();
+  const login = session?.user?.login ?? null;
   const canEdit = Boolean(
     session?.user && sourceAccess && edit_sources && rev === undefined,
   );
@@ -202,31 +204,41 @@ export function PackageOverviewPage() {
         <div className="browse-results">
           <BuildResultsBox project={project} pkg={pkg} />
         </div>
-        <section>
-          <h2>Source Files</h2>
-          {!sourceAccess ? (
-            <p>Access to this package's source is restricted.</p>
-          ) : current || rev !== undefined ? (
-            <>
-              {current && (
-                <p>
-                  Current revision: <strong>{current.rev}</strong>
-                  {current.version && ` (version ${current.version})`} by{" "}
-                  {current.user}
-                  {" on "}
-                  <SourceTime seconds={current.time} />
-                </p>
-              )}
-              <SourceFiles
-                key={`${project}/${pkg}`}
-                canEdit={canEdit}
-                baseRev={current?.rev ?? 0}
-              />
-            </>
-          ) : (
-            <p>This package has no revisions.</p>
+        <div>
+          <section>
+            <h2>Source Files</h2>
+            {!sourceAccess ? (
+              <p>Access to this package's source is restricted.</p>
+            ) : current || rev !== undefined ? (
+              <>
+                {current && (
+                  <p>
+                    Current revision: <strong>{current.rev}</strong>
+                    {current.version && ` (version ${current.version})`} by{" "}
+                    {current.user}
+                    {" on "}
+                    <SourceTime seconds={current.time} />
+                  </p>
+                )}
+                <SourceFiles
+                  key={`${project}/${pkg}`}
+                  canEdit={canEdit}
+                  baseRev={current?.rev ?? 0}
+                />
+              </>
+            ) : (
+              <p>This package has no revisions.</p>
+            )}
+          </section>
+          {session && sourceAccess && rev === undefined && (
+            <SourceServices
+              key={JSON.stringify([project, pkg, login])}
+              project={project}
+              pkg={pkg}
+              login={login}
+            />
           )}
-        </section>
+        </div>
       </div>
     </>
   );

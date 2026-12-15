@@ -9,6 +9,7 @@ import {
   pkg,
   files,
   revisions,
+  idleServices,
   summary,
   matrix,
   meta,
@@ -53,6 +54,11 @@ export const server = setupServer(
   http.get(packagePath, () => HttpResponse.json(pkg)),
   http.get(`${packagePath}/files`, () => HttpResponse.json(files)),
   http.get(`${packagePath}/revisions`, () => HttpResponse.json(revisions)),
+  http.get(`${packagePath}/services`, () => HttpResponse.json(idleServices)),
+  http.get(
+    `${packagePath}/services/events`,
+    () => new HttpResponse(null, { status: 204 }),
+  ),
   http.get(`${base}/results`, ({ request }) => {
     const params = new URL(request.url).searchParams;
     return HttpResponse.json(

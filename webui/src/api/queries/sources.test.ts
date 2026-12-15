@@ -55,6 +55,7 @@ test("one commit uses the fixed base and server digests only after all raw uploa
     keys.files(project, packageName, "latest"),
     keys.revisions(project, packageName),
     [...keys.results(project), "matrix", packageName],
+    keys.services(project, packageName, authenticated.user.login),
   ];
   snapshots.forEach((key) => queryClient.setQueryData(key, files));
   const historic = keys.files(project, packageName, "1");

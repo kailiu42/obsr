@@ -1,6 +1,26 @@
-import { infiniteQueryOptions, queryOptions } from "@tanstack/react-query";
+import {
+  infiniteQueryOptions,
+  queryOptions,
+  type QueryClient,
+} from "@tanstack/react-query";
 import { api, unwrap } from "../client";
 import { keys } from "../keys";
+
+export function invalidateLatestSources(
+  client: QueryClient,
+  project: string,
+  pkg: string,
+) {
+  return Promise.all([
+    client.invalidateQueries({ queryKey: keys.package(project, pkg) }),
+    client.invalidateQueries({
+      queryKey: keys.files(project, pkg, "latest"),
+      exact: true,
+    }),
+    client.invalidateQueries({ queryKey: keys.revisions(project, pkg) }),
+    client.invalidateQueries({ queryKey: keys.results(project) }),
+  ]);
+}
 
 export function packageOptions(project: string, pkg: string) {
   return queryOptions({
