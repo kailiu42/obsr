@@ -120,38 +120,6 @@ pub(super) async fn authorize(
     ))
 }
 
-pub(super) async fn authorize_staged_link(
-    state: &AppState,
-    subject: &Subject,
-    target: &ModifyPackage,
-) -> Result<(), ApiError> {
-    let read = ReadOptions {
-        rev: Some("upload".parse().map_err(ApiError::internal)?),
-        ..ReadOptions::default()
-    };
-    let directory = state
-        .sources
-        .list_files(&target.project, &target.package, &read)
-        .await
-        .map_err(read_error)?;
-    // Without a staged tree, rev=upload can fall back to the checked-in tree.
-    if directory.srcmd5 == Some(DirectorySource::Upload) {
-        for item in directory.items {
-            if let DirectoryItem::Entry(entry) = item
-                && let Some(name) = entry.name
-                && name == "_link"
-            {
-                let name = FileName::try_from(name).map_err(ApiError::internal)?;
-                let md5 = entry
-                    .md5
-                    .ok_or_else(|| validation_failed("Missing file checksum"))?;
-                authorize_stored_link(state, subject, target, &name, &md5).await?;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Check a stored link's XML and target; return false if the blob is absent.
 pub(crate) async fn authorize_stored_link(
     state: &AppState,

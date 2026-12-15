@@ -17,7 +17,7 @@ use sqlx::{Connection, PgConnection};
 
 use crate::error::ApiError;
 
-pub(crate) use admission::rebuild;
+pub(crate) use admission::invoke;
 pub(crate) use credentials::{Keys, authenticate};
 
 /// The repository exposes immutable names by ID through its lock operations.

@@ -165,6 +165,7 @@ fn documented() -> OpenApiRouter<AppState> {
         .merge(v1::meta::router())
         .merge(v1::results::router())
         .merge(v1::logs::router())
+        .merge(v1::services::router())
 }
 
 pub(crate) fn router(state: &AppState) -> Router<AppState> {

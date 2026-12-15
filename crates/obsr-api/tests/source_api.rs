@@ -779,8 +779,8 @@ async fn commands_distinguish_unsupported_unknown_and_conflicting_operations() {
         (
             Method::POST,
             "/source/Core/sources?cmd=runservice",
-            StatusCode::BAD_REQUEST,
-            "unsupported",
+            StatusCode::NOT_FOUND,
+            "not_found",
         ),
         (
             Method::POST,

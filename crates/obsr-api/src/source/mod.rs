@@ -2,6 +2,7 @@
 
 mod error;
 pub(crate) mod meta;
+pub(crate) mod services;
 
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};

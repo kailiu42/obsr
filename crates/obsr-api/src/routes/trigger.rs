@@ -9,13 +9,13 @@ use axum::{
     response::Response,
     routing::post,
 };
-use obsr_model::types::{TriggerOperation, TriggerTokenId};
+use obsr_model::types::TriggerTokenId;
 
 use crate::{
     app::AppState,
     error::ApiError,
     middleware::audit::ClientIp,
-    source::{api_ok, unsupported},
+    source::api_ok,
     trigger::{self, Selection, bad_request, invalid},
 };
 
@@ -77,11 +77,6 @@ async fn dispatch(
         route if route.strip_prefix("/trigger/") == Some(token.operation.as_str()) => {}
         _ => return Err(invalid()),
     }
-    match token.operation {
-        TriggerOperation::Rebuild => trigger::rebuild(&state, token, digest, selection).await?,
-        TriggerOperation::Runservice | TriggerOperation::Release => {
-            return Err(unsupported(token.operation.as_str()));
-        }
-    }
+    trigger::invoke(&state, token, digest, selection).await?;
     Ok(api_ok())
 }

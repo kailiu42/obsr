@@ -40,6 +40,8 @@ const ORIGINAL_RING: TriggerRing<'static> = TriggerRing {
 const ALICE_TOKENS: &str = "/person/alice/token";
 const REBUILD: &str = "?operation=rebuild";
 const BOUND: &str = "?operation=rebuild&project=Example&package=pkg";
+const BOUND_SERVICE: &str = "?operation=runservice&project=Example&package=pkg";
+const SERVICE_TRIGGER: &str = "/trigger/runservice";
 const WEBHOOK: &str = "/trigger/webhook";
 const SIGNATURE: &str = "x-obs-signature";
 const HUB: &str = "x-hub-signature-256";
@@ -50,6 +52,10 @@ const MAINTAINER: &str = r#"<person userid="alice" role="maintainer"/>"#;
 const REPOSITORIES: &str = "\
     <repository name=\"standard\"><arch>x86_64</arch><arch>aarch64</arch></repository>\
     <repository name=\"extra\"><arch>x86_64</arch></repository>";
+const SERVICE_PLAN: &str = "<services><service name=\"verify_file\">\
+    <param name=\"file\">payload</param><param name=\"verifier\">sha256</param>\
+    <param name=\"checksum\">6607925962df139fddf9711efc3ec5299f9fb9c09db98c928bf8ed3b0da7385c</param>\
+    </service></services>";
 const DEADLINE: Duration = Duration::from_secs(5);
 
 struct Fixture {
@@ -120,6 +126,17 @@ impl Fixture {
         .assert_ok();
     }
 
+    async fn put_service(&self) {
+        for (path, content) in [
+            ("/source/Example/pkg/payload", "token-service\n"),
+            ("/source/Example/pkg/_service", SERVICE_PLAN),
+        ] {
+            SourceApi::call_on(&self.router, Method::PUT, path, Some(ADMIN), content)
+                .await
+                .assert_status(StatusCode::OK);
+        }
+    }
+
     async fn issue(&self, query: &str) -> Issued {
         issue(&self.router, ALICE, ALICE_TOKENS, query).await
     }
@@ -141,6 +158,19 @@ impl Fixture {
         .fetch_all(self.pool())
         .await
         .expect("read trigger invocation audit")
+    }
+
+    async fn revisions(&self, package_id: i64) -> Vec<ServiceRevision> {
+        sqlx::query_as(
+            "SELECT rev, user_login, comment, actor, mark, task_id
+             FROM source_revisions AS revision
+             LEFT JOIN source_service_runs AS run ON run.revision_id=revision.id
+             WHERE revision.package_id=$1 ORDER BY rev",
+        )
+        .bind(package_id)
+        .fetch_all(self.pool())
+        .await
+        .expect("read persisted revisions, service runs, and their queue entries")
     }
 
     async fn assert_unused(&self, token: &Issued) {
@@ -173,6 +203,27 @@ struct Invocation {
     finished_at: Option<OffsetDateTime>,
     result: String,
     message_digest: Option<Vec<u8>>,
+}
+
+#[derive(sqlx::FromRow, Debug, PartialEq, Eq)]
+struct ServiceRevision {
+    rev: i64,
+    user_login: String,
+    comment: Option<String>,
+    actor: Option<String>,
+    mark: Option<String>,
+    task_id: Option<i64>,
+}
+
+impl ServiceRevision {
+    fn assert_rerun(&self, rev: i64) {
+        assert_eq!(self.rev, rev);
+        assert_eq!(self.user_login, "alice");
+        assert_eq!(self.actor.as_deref(), Some("alice"));
+        assert_eq!(self.comment, None, "credentials must not enter history");
+        assert!(self.mark.is_some(), "rerun has no service mark");
+        assert!(self.task_id.is_some(), "rerun did not queue a service task");
+    }
 }
 
 struct Issued {
@@ -577,23 +628,266 @@ async fn rejects_ambiguous_credentials_and_unsupported_operations_without_admiss
         .await
         .assert_status(StatusCode::METHOD_NOT_ALLOWED);
 
-    for operation in ["runservice", "release"] {
-        let unsupported = f
-            .issue(&format!(
-                "?operation={operation}&project=Example&package=pkg"
-            ))
-            .await;
-        for path in ["/trigger", &format!("/trigger/{operation}")] {
-            trigger_error(
-                &unsupported.trigger(router, path).await,
-                StatusCode::BAD_REQUEST,
-                "unsupported",
-            );
-        }
-        f.assert_unused(&unsupported).await;
+    let release = f
+        .issue("?operation=release&project=Example&package=pkg")
+        .await;
+    for path in ["/trigger", "/trigger/release"] {
+        trigger_error(
+            &release.trigger(router, path).await,
+            StatusCode::BAD_REQUEST,
+            "unsupported",
+        );
     }
+    f.assert_unused(&release).await;
     f.assert_unused(&token).await;
     f.assert_unused(&unbound).await;
+    f.close().await;
+}
+
+#[tokio::test]
+async fn runservice_routes_persist_real_reruns_and_share_signed_dedupe() {
+    let f = Fixture::start().await;
+    let router = &f.router;
+    SourceApi::call_on(
+        router,
+        Method::PUT,
+        "/source/Example/_meta",
+        Some(ADMIN),
+        format!("<project>{MAINTAINER}</project>"),
+    )
+    .await
+    .assert_ok();
+    f.put_service().await;
+    let bound = f.issue(BOUND_SERVICE).await;
+    let global = f.issue("").await;
+    let package_id = f.metadata(&bound).await.1.expect("bound package ID");
+    let initial = f.revisions(package_id).await;
+    assert_eq!(initial.len(), 2);
+    assert!(initial[1].task_id.is_some(), "the uploaded plan is active");
+
+    global
+        .trigger(router, "/trigger?project=Example&package=pkg")
+        .await
+        .assert_ok();
+    bound
+        .trigger(router, "/trigger/runservice?project=Example&package=pkg")
+        .await
+        .assert_ok();
+    let body = b"{\"delivery\":\"unique webhook body\"}";
+    let response = bound.signed(router, WEBHOOK, HUB, body).await;
+    assert_redacted(&response, "unique webhook body");
+    response.assert_ok();
+    trigger_error(
+        &bound.signed(router, SERVICE_TRIGGER, PAGURE, body).await,
+        StatusCode::CONFLICT,
+        "duplicate_trigger",
+    );
+
+    let revisions = f.revisions(package_id).await;
+    let [payload, plan, generic, dedicated, signed] = revisions.as_slice() else {
+        panic!("expected initial sources and exactly three reruns, got {revisions:?}");
+    };
+    assert_eq!([payload, plan], [&initial[0], &initial[1]]);
+    for (revision, number) in [(generic, 3), (dedicated, 4), (signed, 5)] {
+        revision.assert_rerun(number);
+    }
+    assert_ne!(plan.mark, generic.mark);
+    assert_ne!(generic.mark, dedicated.mark);
+    assert_ne!(dedicated.mark, signed.mark);
+    assert!(
+        f.control.take_calls().is_empty(),
+        "runservice is not rebuild"
+    );
+
+    let digest: [u8; 32] = Sha256::digest(body).into();
+    for (token, expected) in [
+        (&global, &[None][..]),
+        (&bound, &[None, Some(digest.as_slice())][..]),
+    ] {
+        let audits = f.audit(token).await;
+        assert_eq!(audits.len(), expected.len());
+        assert_eq!(
+            f.metadata(token).await.2,
+            audits.last().map(|audit| audit.started_at)
+        );
+        for (invocation, expected_digest) in audits.iter().zip(expected) {
+            assert_eq!(invocation.package_id, Some(package_id));
+            assert_eq!(invocation.project_id, None);
+            assert_eq!(invocation.result, "succeeded");
+            assert!(invocation.finished_at >= Some(invocation.started_at));
+            assert_eq!(invocation.message_digest.as_deref(), *expected_digest);
+        }
+    }
+    f.close().await;
+}
+
+#[tokio::test]
+async fn runservice_rejects_redirects_and_rechecks_owner_before_admission() {
+    let f = Fixture::start().await;
+    let router = &f.router;
+    let token = f.issue(BOUND_SERVICE).await;
+    let global = f.issue("").await;
+    for (issued, query, status, code) in [
+        (
+            &global,
+            "?project=Example",
+            StatusCode::BAD_REQUEST,
+            "missing_parameter",
+        ),
+        (
+            &global,
+            "?package=pkg",
+            StatusCode::BAD_REQUEST,
+            "missing_parameter",
+        ),
+        (
+            &global,
+            "?project=Example&package=missing",
+            StatusCode::NOT_FOUND,
+            "unknown_package",
+        ),
+        (
+            &token,
+            "?project=Other",
+            StatusCode::FORBIDDEN,
+            "invalid_token",
+        ),
+        (
+            &token,
+            "?package=other",
+            StatusCode::FORBIDDEN,
+            "invalid_token",
+        ),
+        (
+            &token,
+            "?package=pkg:flavor",
+            StatusCode::BAD_REQUEST,
+            "invalid_parameter",
+        ),
+        (
+            &token,
+            "?repository=standard",
+            StatusCode::BAD_REQUEST,
+            "invalid_parameter",
+        ),
+        (
+            &token,
+            "?architecture=x86_64",
+            StatusCode::BAD_REQUEST,
+            "invalid_parameter",
+        ),
+    ] {
+        trigger_error(
+            &issued
+                .trigger(router, &format!("{SERVICE_TRIGGER}{query}"))
+                .await,
+            status,
+            code,
+        );
+    }
+    let body = b"signed request";
+    trigger_error(
+        &global.signed(router, WEBHOOK, SIGNATURE, body).await,
+        StatusCode::FORBIDDEN,
+        "invalid_token",
+    );
+    let signature = token.signature(body);
+    let response = invoke(
+        router,
+        &format!("{WEBHOOK}?id={}&project=Example&package=pkg", token.id),
+        &[(SIGNATURE, &signature)],
+        body,
+    )
+    .await;
+    assert_redacted(&response, &token.value);
+    assert_redacted(&response, &signature);
+    trigger_error(&response, StatusCode::FORBIDDEN, "invalid_token");
+
+    for (options, status, code) in [
+        ("", StatusCode::FORBIDDEN, "permission_denied"),
+        (
+            "<access><disable/></access>",
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            r#"<person userid="alice" role="maintainer"/><lock><enable/></lock>"#,
+            StatusCode::FORBIDDEN,
+            "locked",
+        ),
+    ] {
+        f.put_project(options).await;
+        trigger_error(&token.trigger(router, SERVICE_TRIGGER).await, status, code);
+    }
+    f.assert_unused(&token).await;
+    f.assert_unused(&global).await;
+    f.close().await;
+}
+
+#[tokio::test]
+async fn runservice_finishes_after_disconnect_and_revocation_without_unlocking_dispatch() {
+    let f = Fixture::start().await;
+    f.put_service().await;
+    let token = f.issue(BOUND_SERVICE).await;
+    let package_id = f.metadata(&token).await.1.expect("bound package ID");
+    let mut block = f.pool().begin().await.expect("begin dispatch gate");
+    sqlx::query("LOCK TABLE source_revisions IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *block)
+        .await
+        .expect("pause real source dispatch before revision access");
+
+    timeout(DEADLINE, async {
+        let mut request = pin!(token.trigger(&f.router, SERVICE_TRIGGER));
+        wait_until_blocked(&mut block, request.as_mut()).await;
+        let audits = f.audit(&token).await;
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].result, "started");
+        assert_eq!(f.metadata(&token).await.2, Some(audits[0].started_at));
+    })
+    .await
+    .expect("admission must commit before dispatch accesses sources");
+
+    let metadata = advisory::try_session_lock(f.source.db(), "source-meta", "Example")
+        .await
+        .expect("probe project metadata lock");
+    assert!(metadata.is_none(), "disconnect released the dispatch lock");
+    let response = timeout(
+        DEADLINE,
+        manage(
+            &f.router,
+            Method::DELETE,
+            &format!("{ALICE_TOKENS}/{}", token.id),
+            ALICE,
+            "",
+        ),
+    )
+    .await
+    .expect("revocation must not wait for accepted source dispatch");
+    assert_redacted(&response, &token.value);
+    response.assert_ok();
+    block.rollback().await.expect("let dispatch continue");
+    let settled = timeout(DEADLINE, async {
+        loop {
+            let audits = f.audit(&token).await;
+            assert_eq!(audits.len(), 1);
+            if audits[0].finished_at.is_some() {
+                break audits;
+            }
+        }
+    })
+    .await
+    .expect("accepted runservice must settle after disconnect");
+    assert_eq!(settled[0].result, "succeeded");
+    assert_eq!(f.metadata(&token).await.2, Some(settled[0].started_at));
+    trigger_error(
+        &token.trigger(&f.router, SERVICE_TRIGGER).await,
+        StatusCode::FORBIDDEN,
+        "invalid_token",
+    );
+    assert_eq!(f.audit(&token).await, settled);
+    let revisions = f.revisions(package_id).await;
+    assert_eq!(revisions.len(), 3);
+    revisions[2].assert_rerun(3);
     f.close().await;
 }
 
@@ -1045,8 +1339,17 @@ async fn revocation_after_admission_does_not_cancel_or_block_an_accepted_rebuild
 
 #[tokio::test]
 async fn replacing_the_package_before_admission_cannot_rebuild_its_new_identity() {
+    package_replacement_cannot_redirect(BOUND, "/trigger").await;
+}
+
+#[tokio::test]
+async fn replacing_the_package_before_admission_cannot_runservice_on_its_new_identity() {
+    package_replacement_cannot_redirect(BOUND_SERVICE, SERVICE_TRIGGER).await;
+}
+
+async fn package_replacement_cannot_redirect(query: &str, route: &str) {
     let f = Fixture::start().await;
-    let token = f.issue(BOUND).await;
+    let token = f.issue(query).await;
     let (_, package, _) = f.metadata(&token).await;
     let package_id = package.expect("bound package ID");
     let mut replace = f.pool().begin().await.expect("begin metadata change");
@@ -1054,7 +1357,7 @@ async fn replacing_the_package_before_admission_cannot_rebuild_its_new_identity(
         .await
         .expect("hold project metadata lock used by normal delete");
     let response = timeout(DEADLINE, async {
-        let mut invoke = pin!(token.trigger(&f.router, "/trigger"));
+        let mut invoke = pin!(token.trigger(&f.router, route));
         wait_until_blocked(&mut replace, invoke.as_mut()).await;
         f.assert_unused(&token).await;
         let old = PgPackages
@@ -1077,10 +1380,10 @@ async fn replacing_the_package_before_admission_cannot_rebuild_its_new_identity(
         invoke.await
     })
     .await
-    .expect("wait for package replacement and rebuild");
+    .expect("wait for package replacement and trigger");
     trigger_error(&response, StatusCode::NOT_FOUND, "not_found");
     trigger_error(
-        &token.trigger(&f.router, "/trigger").await,
+        &token.trigger(&f.router, route).await,
         StatusCode::NOT_FOUND,
         "not_found",
     );
@@ -1114,6 +1417,31 @@ async fn failed_dispatch_keeps_admission_time_and_settles_once_as_failed() {
     assert!(
         f.control.take_calls().is_empty(),
         "failed dispatch was replayed"
+    );
+
+    let service = f.issue(BOUND_SERVICE).await;
+    let response = service.signed(&f.router, WEBHOOK, SIGNATURE, body).await;
+    trigger_error(&response, StatusCode::NOT_FOUND, "not_found");
+    let (_, package_id, activity) = f.metadata(&service).await;
+    let audits = f.audit(&service).await;
+    let [failed] = audits.as_slice() else {
+        panic!("expected exactly one admitted runservice, got {audits:?}");
+    };
+    assert_eq!(failed.package_id, package_id);
+    assert_eq!(failed.result, "failed");
+    assert_eq!(activity, Some(failed.started_at));
+    assert!(failed.finished_at >= Some(failed.started_at));
+    trigger_error(
+        &service.signed(&f.router, SERVICE_TRIGGER, HUB, body).await,
+        StatusCode::CONFLICT,
+        "duplicate_trigger",
+    );
+    assert_eq!(f.audit(&service).await, audits);
+    assert!(
+        f.revisions(package_id.expect("bound package ID"))
+            .await
+            .is_empty(),
+        "an inactive plan must not create a revision"
     );
     f.close().await;
 }

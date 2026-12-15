@@ -234,6 +234,7 @@ fn source_replica(config: &ApiConfig, db: &Db, store: &TestSourceStore) -> Api {
         .expect("connect to the real source store");
     Api::new(config, db.pool().clone(), None, Arc::new(sources))
         .expect("assemble source API with test services")
+        .with_source_service_wakeups(db)
 }
 
 async fn raw_response(router: &Router, request: Request<Body>) -> axum::response::Response {

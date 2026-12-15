@@ -549,10 +549,12 @@ async fn invalid_source_edits_do_not_create_revisions() {
     let api = SourceApi::start().await;
     let alice = seed_core(&api).await;
     let item = json!({"name":"missing.txt","md5":MISSING_MD5});
+    let service = json!({"name":"_service","md5":MISSING_MD5});
     for (upsert, delete, expected) in [
         (json!([]), json!([]), "empty_commit"),
         (json!([]), json!(["missing.txt"]), "unknown_file"),
         (json!([item]), json!([]), "missing_file_content"),
+        (json!([service]), json!([]), "missing_file_content"),
         (json!([item, item]), json!([]), "duplicate_file"),
         (
             json!([]),
@@ -561,6 +563,7 @@ async fn invalid_source_edits_do_not_create_revisions() {
         ),
         (json!([item]), json!(["missing.txt"]), "duplicate_file"),
     ] {
+        let missing = upsert[0]["name"].as_str().map(str::to_owned);
         let request = alice.commit(PACKAGE, 0, "invalid change", upsert, delete);
         let response = api.send(request).await;
         let body = problem(&response, StatusCode::BAD_REQUEST);
@@ -570,7 +573,7 @@ async fn invalid_source_edits_do_not_create_revisions() {
                 body["detail"]
                     .as_str()
                     .expect("missing content detail")
-                    .contains("missing.txt")
+                    .contains(missing.as_deref().expect("missing file name"))
             );
         }
     }
@@ -588,6 +591,7 @@ async fn invalid_source_edits_do_not_create_revisions() {
         ("_attribute", StatusCode::BAD_REQUEST, "unsupported"),
         ("_link", StatusCode::BAD_REQUEST, "validation_failed"),
         ("_constraints", StatusCode::BAD_REQUEST, "validation_failed"),
+        ("_service", StatusCode::BAD_REQUEST, "validation_failed"),
     ] {
         let request = alice
             .request(Method::PUT, &format!("{PACKAGE}/blobs/{name}"))

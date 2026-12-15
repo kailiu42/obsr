@@ -8,7 +8,7 @@ use axum::{
     Extension, Router,
     body::Body,
     extract::{
-        FromRequest, Path, Request, State,
+        DefaultBodyLimit, FromRequest, Path, Request, State,
         rejection::{ExtensionRejection, PathRejection},
     },
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
@@ -18,10 +18,12 @@ use axum::{
 use bytes::Bytes;
 use futures_util::{TryStreamExt, stream};
 use obsr_backend::source::{
-    ByteRange, FileDownload, FileListCommit, ReadOptions, SourceErrorKind, SourceServiceError,
-    SourceStream, UploadFile, UploadTarget,
+    BlobRead, ByteRange, FileDownload, FileListCommit, ReadOptions, SourceErrorKind,
+    SourceServiceError, SourceStream, UploadFile, UploadTarget,
 };
-use obsr_model::types::{FileName, PackageName, ProjectName, Rev, SrcMd5};
+use obsr_db::source::project_services::NewProjectService;
+use obsr_model::service::{MAX_SERVICE_BYTES, ServiceMark};
+use obsr_model::types::{FileName, Md5, PackageName, ProjectName, Rev, SrcMd5};
 use obsr_model::xml::{
     Constraints, Directory,
     directory::{DirectoryItem, DirectorySource},
@@ -30,9 +32,9 @@ use obsr_model::xml::{
 use crate::{
     app::AppState,
     auth::Principal,
-    authz::{Authorized, Denial, LockMode, ModifyPackage, Subject},
+    authz::{Authorized, Denial, LockMode, ModifyPackage, ModifyProject, Subject},
     error::ApiError,
-    source::{api_ok, backend_ok, invalid, unsupported},
+    source::{api_ok, backend_ok, invalid, meta, services, unsupported},
     xml,
 };
 
@@ -43,6 +45,7 @@ pub(crate) use params::{binary_flag, byte_range, read_options};
 const PACKAGE: &str = "/source/{project}/{package}";
 const FILE: &str = "/source/{project}/{package}/{file}";
 const PROJECT_PACKAGE: &str = "_project";
+const SERVICE_FILE: &str = "_service";
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -164,7 +167,11 @@ async fn download(
     let Path((project, package, file)) = path.map_err(|_| ApiError::missing())?;
     let Extension(subject) = subject.map_err(ApiError::internal)?;
     let (project, package) = names(project, package)?;
-    authorize_read(&state, &subject, &project, &package).await?;
+    if is_project_service(&package, &file) {
+        services::read_project(&state, &subject, &project).await?;
+    } else {
+        authorize_read(&state, &subject, &project, &package).await?;
+    }
     let name = file_name(file)?;
 
     let query = SourceQuery::parse(&uri)?;
@@ -202,12 +209,8 @@ pub(crate) async fn open_source_file(
             .await
             .map_err(&map_error)?;
         links::authorize(state, subject, &directory, &options).await?;
-        // Use exactly the immutable expansion checked above instead of resolving
-        // an unpinned link again after its target may have changed.
-        if directory
-            .items
-            .iter()
-            .any(|item| matches!(item, DirectoryItem::LinkInfo(info) if info.lsrcmd5.is_some()))
+        // Open the authorized tree, not another expansion of a moving HEAD.
+        if options.expand
             && let Some(DirectorySource::Digest(digest)) = directory.srcmd5
         {
             options.rev = Some(digest.as_str().parse().map_err(ApiError::internal)?);
@@ -259,6 +262,16 @@ async fn upload(
     let Extension(subject) = subject.map_err(ApiError::internal)?;
     let Extension(actor) = actor.map_err(ApiError::internal)?;
     let (project, package) = names(project, package)?;
+    if is_project_service(&package, &file) {
+        // Reject unauthorized uploads before consuming the XML. The write
+        // rechecks permission under the metadata lock after reading the body.
+        let _preflight =
+            authorize_project_service(&state, &subject, &project, FileWrite::Store).await?;
+        let query = SourceQuery::parse(request.uri())?;
+        let body = service_xml_body(&state, request).await?;
+        write_project_service(&state, &actor, &project, &query, Some(&body)).await?;
+        return Ok(backend_ok());
+    }
     let authorized =
         authorize_write(&state, &subject, &project, &package, FileWrite::Store).await?;
     let target = authorized.target();
@@ -280,8 +293,15 @@ async fn upload(
     let stream = upload_stream(&state, &subject, target, &name, request).await?;
     let uploaded = state
         .sources
-        .upload_file(&target.project, &target.package, upload, stream)
-        .await?;
+        .upload_file_authorized(
+            &target.project,
+            &target.package,
+            upload,
+            stream,
+            &services::Access::new(&state, &subject),
+        )
+        .await
+        .map_err(services::error)?;
     let Some(directory) = uploaded.directory else {
         return revision::repository();
     };
@@ -304,7 +324,7 @@ pub(crate) async fn upload_stream(
     name: &FileName,
     request: Request,
 ) -> Result<SourceStream, ApiError> {
-    if !matches!(name.as_str(), "_link" | "_constraints") {
+    if !matches!(name.as_str(), "_link" | "_constraints" | SERVICE_FILE) {
         return Ok(Box::pin(
             request
                 .into_body()
@@ -314,19 +334,34 @@ pub(crate) async fn upload_stream(
     }
 
     // Only validated XML files need a bounded buffer; keep their original bytes.
-    let bytes = Bytes::from_request(request, state).await.map_err(|error| {
+    let bytes = if name.as_str() == SERVICE_FILE {
+        service_xml_body(state, request).await?
+    } else {
+        source_xml_body(state, request).await?
+    };
+    match name.as_str() {
+        "_link" => links::authorize_link_xml(state, subject, target, &bytes).await?,
+        SERVICE_FILE => services::validate_package(&bytes)?,
+        _ => {
+            let _: Constraints = parse_xml(xml_input(&bytes)?)?;
+        }
+    }
+    Ok(Box::pin(stream::once(async move { Ok(bytes) })))
+}
+
+async fn service_xml_body(state: &AppState, mut request: Request) -> Result<Bytes, ApiError> {
+    DefaultBodyLimit::max(state.max_body_size.min(MAX_SERVICE_BYTES)).apply(&mut request);
+    source_xml_body(state, request).await
+}
+
+async fn source_xml_body(state: &AppState, request: Request) -> Result<Bytes, ApiError> {
+    Bytes::from_request(request, state).await.map_err(|error| {
         if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
             ApiError::body_too_large()
         } else {
             validation_failed("Could not read source XML")
         }
-    })?;
-    if name.as_str() == "_link" {
-        links::authorize_link_xml(state, subject, target, &bytes).await?;
-    } else {
-        let _: Constraints = parse_xml(xml_input(&bytes)?)?;
-    }
-    Ok(Box::pin(stream::once(async move { Ok(bytes) })))
+    })
 }
 
 async fn delete(
@@ -340,6 +375,11 @@ async fn delete(
     let Extension(subject) = subject.map_err(ApiError::internal)?;
     let Extension(actor) = actor.map_err(ApiError::internal)?;
     let (project, package) = names(project, package)?;
+    if is_project_service(&package, &file) {
+        let query = SourceQuery::parse(&uri)?;
+        write_project_service(&state, &actor, &project, &query, None).await?;
+        return Ok(api_ok());
+    }
     let authorized =
         authorize_write(&state, &subject, &project, &package, FileWrite::Delete).await?;
     let target = authorized.target();
@@ -347,17 +387,18 @@ async fn delete(
     let query = SourceQuery::parse(&uri)?;
     state
         .sources
-        .delete_file(
+        .delete_file_authorized(
             &target.project,
             &target.package,
             &name,
             query.commit_target()?,
             query.commit(&actor)?,
+            &services::Access::new(&state, &subject),
         )
         .await
         .map_err(|error| {
             if error.kind != SourceErrorKind::NotFound {
-                return error.into();
+                return services::error(error);
             }
             let summary = if error.code == "unknown_file" {
                 format!("file '{name}' does not exist")
@@ -370,11 +411,77 @@ async fn delete(
     Ok(api_ok())
 }
 
-#[derive(Clone, Copy)]
+fn is_project_service(package: &PackageName, file: &str) -> bool {
+    package.as_str() == PROJECT_PACKAGE && file == SERVICE_FILE
+}
+
+async fn write_project_service(
+    state: &AppState,
+    actor: &Principal,
+    project: &ProjectName,
+    query: &SourceQuery,
+    content: Option<&[u8]>,
+) -> Result<(), ApiError> {
+    let tx = meta::write_lock(state, project).await?;
+    let subject = state.authz.subject_uncached(actor).await?;
+    let operation = if content.is_some() {
+        FileWrite::Store
+    } else {
+        FileWrite::Delete
+    };
+    let authorized = authorize_project_service(state, &subject, project, operation).await?;
+    if query.revision().is_some() {
+        return Err(invalid("rev"));
+    }
+    if let Some(bytes) = content {
+        services::validate_project(state, &subject, bytes).await?;
+    }
+    state
+        .sources
+        .put_project_service_definition(
+            &authorized.target().name,
+            NewProjectService {
+                content,
+                user_login: query.commit(actor)?.user,
+            },
+        )
+        .await
+        .map_err(services::error)?;
+    tx.commit().await.map_err(ApiError::internal)
+}
+
+async fn authorize_project_service(
+    state: &AppState,
+    subject: &Subject,
+    project: &ProjectName,
+    operation: FileWrite,
+) -> Result<Authorized<ModifyProject>, ApiError> {
+    let scope = state.authz.project(subject, project).await?;
+    scope
+        .modify(LockMode::Enforce)
+        .map_err(|denial| match denial {
+            Denial::Forbidden | Denial::Locked => ApiError::new(
+                StatusCode::FORBIDDEN,
+                match operation {
+                    FileWrite::Store => "put_file_no_permission",
+                    FileWrite::Delete => "delete_file_no_permission",
+                },
+                "Insufficient permissions to modify the project service definition",
+            ),
+            denial => denial.into(),
+        })
+}
+
 pub(crate) enum PackageWriteCommand {
     Commit,
     CommitFileList,
     DeleteUploadRev,
+    RunService,
+    MergeService {
+        package_id: i64,
+        expected_rev: Rev,
+        expected_mark: Option<ServiceMark>,
+    },
 }
 
 /// Runs a file write command after the caller has authorized the package.
@@ -382,31 +489,36 @@ pub(crate) async fn package_command(
     state: &AppState,
     actor: &Principal,
     subject: &Subject,
-    target: &ModifyPackage,
+    authorized: &Authorized<ModifyPackage>,
     command: PackageWriteCommand,
     uri: &Uri,
     body: &[u8],
 ) -> Result<Response, ApiError> {
+    let target = authorized.target();
     let (project, package) = (&target.project, &target.package);
     let query = SourceQuery::parse(uri)?;
     let options = query.commit(actor)?;
+    let access = services::Access::new(state, subject);
     match command {
         PackageWriteCommand::Commit => {
             if !matches!(query.revision(), None | Some("upload")) {
                 return Err(invalid("rev"));
             }
-            links::authorize_staged_link(state, subject, target).await?;
+            validate_staged_source_xml(state, subject, target).await?;
             let directory = state
                 .sources
-                .commit_upload(project, package, options)
-                .await?;
+                .commit_upload_authorized(project, package, options, &access)
+                .await
+                .map_err(services::error)?;
             revision::write_response(state, target.id, &directory).await
         }
         PackageWriteCommand::CommitFileList => {
             let entries = params::file_list(body)?;
-            // file_list rejects duplicate names, so at most one _link needs authorization.
-            if let Some(entry) = entries.iter().find(|entry| entry.name.as_str() == "_link") {
-                authorize_stored_link(state, subject, target, &entry.name, &entry.md5).await?;
+            for entry in entries
+                .iter()
+                .filter(|entry| is_checked_source_xml(entry.name.as_str()))
+            {
+                check_stored_source_xml(state, subject, target, &entry.name, &entry.md5).await?;
             }
             let validate = query.withvalidate.unwrap_or_default();
             if validate {
@@ -431,8 +543,9 @@ pub(crate) async fn package_command(
             };
             let mut directory = state
                 .sources
-                .commit_filelist(project, package, request)
-                .await?;
+                .commit_filelist_authorized(project, package, request, &access)
+                .await
+                .map_err(services::error)?;
             if directory.items.iter().any(is_link_info) {
                 match links::authorize(state, subject, &directory, &ReadOptions::default()).await {
                     Ok(target) => sanitize_link_errors(&mut directory, target),
@@ -450,6 +563,111 @@ pub(crate) async fn package_command(
             // source_package_command_controller.rb:373 forwards deleteuploadrev.
             Ok(backend_ok())
         }
+        PackageWriteCommand::RunService => {
+            services::run(state, subject, authorized, options).await?;
+            Ok(backend_ok())
+        }
+        PackageWriteCommand::MergeService {
+            package_id,
+            expected_rev,
+            expected_mark,
+        } => {
+            if package_id != target.id {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "source_service_stale",
+                    "source revision or service inputs changed",
+                ));
+            }
+            let mut options = options;
+            options.expected_rev = Some(expected_rev);
+            let revision =
+                services::merge(state, subject, authorized, options, expected_mark.as_ref())
+                    .await?;
+            revision::merge_response(&revision)
+        }
+    }
+}
+
+fn is_checked_source_xml(name: &str) -> bool {
+    matches!(name, "_link" | SERVICE_FILE)
+}
+
+async fn validate_staged_source_xml(
+    state: &AppState,
+    subject: &Subject,
+    target: &ModifyPackage,
+) -> Result<(), ApiError> {
+    let read = ReadOptions {
+        rev: Some("upload".parse().map_err(ApiError::internal)?),
+        ..ReadOptions::default()
+    };
+    let directory = state
+        .sources
+        .list_files(&target.project, &target.package, &read)
+        .await
+        .map_err(read_error)?;
+    // Without a staged tree, rev=upload can fall back to the checked-in tree.
+    if directory.srcmd5 != Some(DirectorySource::Upload) {
+        return Ok(());
+    }
+    for item in directory.items {
+        if let DirectoryItem::Entry(entry) = item
+            && let Some(name) = entry.name
+            && is_checked_source_xml(&name)
+        {
+            let name = FileName::try_from(name).map_err(ApiError::internal)?;
+            let md5 = entry
+                .md5
+                .ok_or_else(|| validation_failed("Missing file checksum"))?;
+            check_stored_source_xml(state, subject, target, &name, &md5).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn check_stored_source_xml(
+    state: &AppState,
+    subject: &Subject,
+    target: &ModifyPackage,
+    name: &FileName,
+    md5: &Md5,
+) -> Result<(), ApiError> {
+    if name.as_str() == SERVICE_FILE {
+        validate_stored_service(state, target, name, md5).await?;
+    } else {
+        authorize_stored_link(state, subject, target, name, md5).await?;
+    }
+    // Let storage negotiate absent blobs with osc.
+    Ok(())
+}
+
+/// Validate stored service XML, or return false for a missing blob.
+pub(crate) async fn validate_stored_service(
+    state: &AppState,
+    target: &ModifyPackage,
+    name: &FileName,
+    md5: &Md5,
+) -> Result<bool, ApiError> {
+    let request = BlobRead {
+        name,
+        md5,
+        max_len: state.max_body_size.min(MAX_SERVICE_BYTES) as u64,
+    };
+    match state
+        .sources
+        .read_blob(&target.project, &target.package, request)
+        .await
+    {
+        Ok(Some(bytes)) => {
+            services::validate_package(&bytes)?;
+            Ok(true)
+        }
+        Ok(None) => Ok(false),
+        Err(error) if error.code == "blob_too_large" => {
+            Err(validation_failed("Source service definition is too large"))
+        }
+        Err(error) => Err(services::error(error)),
     }
 }
 
@@ -474,16 +692,32 @@ fn passthrough_error(error: SourceServiceError) -> ApiError {
             ApiError::backend(StatusCode::NOT_FOUND, "no such revision")
         }
         SourceErrorKind::NotFound => ApiError::backend(StatusCode::NOT_FOUND, error.summary),
+        SourceErrorKind::BadRequest
+            if matches!(
+                error.code.as_str(),
+                "source_service_failed" | "source_service_running"
+            ) =>
+        {
+            ApiError::backend_summary(StatusCode::BAD_REQUEST, error.summary)
+        }
         _ => read_error(error),
     }
 }
 
 fn directory_response(mut directory: Directory) -> Result<Response, ApiError> {
-    // The facade emits its optional linkinfo before the entries, but directory.xsd
-    // requires the entries first.
-    if matches!(directory.items.first(), Some(DirectoryItem::LinkInfo(_))) {
-        directory.items.rotate_left(1);
-    }
+    // The facade emits linkinfo and serviceinfo before the entries, but
+    // directory.xsd requires entries first.
+    let metadata = directory
+        .items
+        .iter()
+        .take_while(|item| {
+            matches!(
+                item,
+                DirectoryItem::LinkInfo(_) | DirectoryItem::ServiceInfo(_)
+            )
+        })
+        .count();
+    directory.items.rotate_left(metadata);
     xml::backend_list_response(&directory, directory.items.is_empty())
 }
 

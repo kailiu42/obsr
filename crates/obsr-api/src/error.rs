@@ -13,6 +13,7 @@ pub(crate) const XML_CONTENT_TYPE: &str = "application/xml; charset=utf-8";
 enum Origin {
     Rails,
     Backend,
+    BackendSummary,
     // Rails rescue_handler.rb:25-31 adds origin to Backend::Error before rendering XML.
     RescuedBackend,
 }
@@ -51,14 +52,26 @@ impl ApiError {
         }
     }
 
-    pub(crate) fn rescued_backend(
+    pub(crate) fn backend_summary(
         status: StatusCode,
         summary: impl Into<Cow<'static, str>>,
     ) -> Self {
         Self {
-            origin: Origin::RescuedBackend,
+            origin: Origin::BackendSummary,
             ..Self::backend(status, summary)
         }
+    }
+
+    pub(crate) fn rescued_backend(
+        status: StatusCode,
+        summary: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self::backend(status, summary).with_backend_origin()
+    }
+
+    pub(crate) fn with_backend_origin(mut self) -> Self {
+        self.origin = Origin::RescuedBackend;
+        self
     }
 
     pub(crate) fn authentication_required() -> Self {
@@ -129,6 +142,11 @@ impl IntoResponse for ApiError {
                 Some("backend".into()),
                 vec![StatusItem::Summary(self.summary.into())],
             ),
+            Origin::BackendSummary => (
+                crate::xml::BACKEND_XML_CONTENT_TYPE,
+                None,
+                vec![StatusItem::Summary(self.summary.into())],
+            ),
             Origin::Backend => {
                 let details = format!("{} {}", self.code, self.summary);
                 (
@@ -141,8 +159,13 @@ impl IntoResponse for ApiError {
                 )
             }
         };
+        let code = if matches!(self.origin, Origin::RescuedBackend) {
+            self.status.as_u16().to_string()
+        } else {
+            self.code.into_owned()
+        };
         let wire = ApiStatus {
-            code: self.code.into_owned(),
+            code,
             origin,
             items,
         };

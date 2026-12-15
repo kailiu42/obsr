@@ -9,6 +9,7 @@ pub(super) mod logs;
 pub(super) mod meta;
 pub(super) mod rebuild;
 pub(super) mod results;
+pub(super) mod services;
 pub(super) mod sources;
 
 /// PostgreSQL text cannot represent a NUL, including one escaped on the wire.
