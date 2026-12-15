@@ -56,3 +56,19 @@ worker version; the old version exits after draining. Keep only one
 worker service on each build host.
 
 For Kubernetes, see [the chart's worker settings](../helm/obsr/README.md#build-workers).
+
+The OBSR worker image supports merged-`/usr` Debian builds with Podman for
+both `.dsc` and `debian.control` sources. It lets Debian's maintainer scripts
+merge the build root's directories inside the container and retains the
+per-slot `/usr/src/packages` output after the container is removed. This
+compatibility fix is applied only to the verified obs-build scripts in the
+worker image; a separate systemd installation uses the host's obs-build.
+
+To test this path, run `bash deploy/worker/test-podman-dsc.sh BUILDCONFIG
+RPMLIST OBSR_SUPPORT_SOURCE_DIR` in a disposable x86_64 worker container
+with nested Podman. Supply the canonical `Type: dsc` build config and
+obs-build package list for the locked Bookworm root. Generate the
+`obsr-support` source directory with
+`crates/obsr-compat-qa/e2e/fixtures/debian/recipes/prepare.sh`. The test
+builds the same source in two concurrent slots and checks the `.deb` in
+each slot after container removal.

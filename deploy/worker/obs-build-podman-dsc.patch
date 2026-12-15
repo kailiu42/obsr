@@ -1,0 +1,175 @@
+--- a/build-vm-podman
++++ b/build-vm-podman
+@@ -26,11 +26,12 @@
+ podmanvm_create_extract_hook() {
+     local hook_dir="$1"
+     local extract_tar="$2"
++    shift 2
+     cat > "$hook_dir/create.sh" << EOF
+ #!/bin/sh
+-exec "$BUILD_ROOT/.build/unpackarchive" --tar --try-chroot < "$extract_tar"
++exec "$BUILD_ROOT/.build/unpackarchive" --tar $* < "$extract_tar"
+ EOF
+-    chmod 755 "$hook_dir/create.sh"
++    chmod 755 "$hook_dir/create.sh" || return
+     cat > "$hook_dir/create.json" << EOF
+ {
+     "version": "1.0.0",
+@@ -55,6 +56,22 @@
+     mkdir -p "$BUILD_ROOT/home"
+     local mounts=()
+     local non_mounts=()
++    local tar_opts=()
++    local extract_opts=(--try-chroot)
++    local archive="$BUILD_ROOT/.build/.podman-toextract.tar"
++    if test "$BUILDTYPE" = dsc ; then
++	# usrmerge must be able to rename the root directories and merge them into /usr.
++	# Only keep /usr/src mounted so /usr/src/packages survives container removal.
++	if [[ $BUILD_ROOT != /* || $BUILD_ROOT == *[!a-zA-Z0-9_./-]* ||
++	      $(realpath -e -- "$BUILD_ROOT") != "$BUILD_ROOT" ||
++	      -L $BUILD_ROOT/usr || ! -d $BUILD_ROOT/usr || -L $BUILD_ROOT/usr/src ]] ||
++	   ! mkdir -p -- "$BUILD_ROOT/usr/src" ; then
++	    cleanup_and_exit 1 "Invalid Podman DSC build root or /usr/src directory"
++	fi
++	mounts+=(--mount "type=bind,source=$BUILD_ROOT/usr/src,destination=/usr/src")
++	tar_opts=(--format=gnu --exclude=usr/src)
++	extract_opts=(--chroot --preserve-tar-owner)
++    fi
+     local d
+     for d in $BUILD_ROOT/* $BUILD_ROOT/.??*; do
+ 	d="${d##*/}"
+@@ -63,6 +80,13 @@
+ 	    .build.log | .build.podman-oci-hooks) continue ;;
+ 	    *,*) continue ;;
+ 	esac
++	if test "$BUILDTYPE" = dsc ; then
++	    case $d in
++		usr | bin | sbin | lib | lib32 | lib64 | libo32 | libx32)
++		    non_mounts+=("$d")
++		    continue ;;
++	    esac
++	fi
+ 	if test -d "$BUILD_ROOT/$d" -a ! -L "$BUILD_ROOT/$d" ; then
+ 	    mounts[${#mounts[@]}]="--mount"
+ 	    mounts[${#mounts[@]}]="type=bind,source=$BUILD_ROOT/$d,destination=/$d"
+@@ -74,8 +98,12 @@
+     rm -rf "$BUILD_ROOT/.build.podman-oci-hooks"
+     mkdir -p "$BUILD_ROOT/.build.podman-oci-hooks"
+     if test -n "${non_mounts[*]}" ; then
+-	tar -C "$BUILD_ROOT" -cf - -- "${non_mounts[@]}" > "$BUILD_ROOT/.build/.podman-toextract.tar"
+-	podmanvm_create_extract_hook "$BUILD_ROOT/.build.podman-oci-hooks" "$BUILD_ROOT/.build/.podman-toextract.tar"
++	if ! tar "${tar_opts[@]}" -C "$BUILD_ROOT" -cf - -- "${non_mounts[@]}" > "$archive" ||
++	   ! podmanvm_create_extract_hook "$BUILD_ROOT/.build.podman-oci-hooks" "$archive" "${extract_opts[@]}" ; then
++	    rm -f "$archive"
++	    rm -rf "$BUILD_ROOT/.build.podman-oci-hooks"
++	    cleanup_and_exit 1 "Could not prepare Podman root archive"
++	fi
+     fi
+     podman --hooks-dir="$BUILD_ROOT/.build.podman-oci-hooks" run \
+         --runtime=runc \
+@@ -86,6 +114,7 @@
+     test "$BUILDSTATUS" != 255 || BUILDSTATUS=3
+     # clean up and copyout the .build.packages link
+     rm -rf "$BUILD_ROOT/.build.podman-oci-hooks"
++    rm -f "$archive"
+     rm -f "$BUILD_ROOT/.build.packages"
+     test -L "$BUILD_ROOT/.build/.build.packages" && cp -a "$BUILD_ROOT/.build/.build.packages" "$BUILD_ROOT/.build.packages"
+     cleanup_and_exit "$BUILDSTATUS"
+--- a/unpackarchive
++++ b/unpackarchive
+@@ -164,7 +164,13 @@
+   my @head = unpack('A100A8A8A8A12A12A8a1A100a6a2A32A32A8A8A155x12', $tarhead);
+   /^([^\0]*)/s && ($_ = $1) for @head;
+   $head[7] = '0' if $head[7] eq '';	# map old \0 type to 0
+-  $head[$_] = oct($head[$_]) for (1, 2, 3, 5, 6, 13, 14);
++  $head[$_] = oct($head[$_]) for (1, 5, 6, 13, 14);
++  # GNU tar encodes IDs too large for the octal field in base 256.
++  for my $field (2, 3) {
++    my $id = substr($tarhead, 100 + 8 * ($field - 1), 8);
++    $head[$field] = $id =~ /^\x80\0\0\0/s
++        ? unpack('x4N', $id) : oct($head[$field]);
++  }
+   my $pad;
+   if (substr($tarhead, 124, 1) eq "\x80") {
+     # not octal, but binary!
+@@ -568,6 +574,7 @@
+ my $format = shift @ARGV;
+ my $root = '.';
+ my $do_chroot;
++my $preserve_tar_owner;
+ while (@ARGV) {
+   if (@ARGV > 1 && $ARGV[0] eq '-C') {
+     (undef, $root) = splice(@ARGV, 0, 2);
+@@ -579,6 +586,9 @@
+   } elsif ($ARGV[0] eq '--try-chroot') {
+     $do_chroot = 1;
+     shift @ARGV;
++  } elsif ($ARGV[0] eq '--preserve-tar-owner') {
++    $preserve_tar_owner = 1;
++    shift @ARGV;
+   } elsif ($ARGV[0] =~ /^-/) {
+     die("unpackarchive: unsupported option $ARGV[0]\n");
+   } else {
+@@ -586,6 +596,9 @@
+   }
+ }
+ 
++die("--preserve-tar-owner requires --tar and --chroot\n")
++  if $preserve_tar_owner && ($format ne '--tar' || ($do_chroot || 0) != 2);
++
+ die("$root: No such file or directory\n") unless -d $root;
+ my $readhead;
+ $readhead = \&cpio_readhead if $format eq '--cpio';
+@@ -608,6 +621,16 @@
+   }
+ }
+ 
++# chown can clear set-ID bits, so restore the archived mode afterwards.
++sub restore_tar_owner {
++  my ($path, $ent) = @_;
++  POSIX::lchown($ent->{'uid'}, $ent->{'gid'}, $path)
++    or die("lchown $path: $!\n");
++  return if $ent->{'type'} eq 'l';
++  chmod($ent->{'mode'} & 07777, $path)
++    or die("chmod $path: $!\n");
++}
++
+ while (1) {
+   my ($ent, $size, $pad) = $readhead->($prepend);
+   undef $prepend;
+@@ -640,6 +663,10 @@
+     if (-d _) {
+       die("$name: Is a directory\n") unless $type eq 'd';
+-      chmod(($ent->{'mode'} & 07777) | $add_dirmode, "$root$name");
++      if ($preserve_tar_owner) {
++        restore_tar_owner("$root$name", $ent);
++      } else {
++        chmod(($ent->{'mode'} & 07777) | $add_dirmode, "$root$name");
++      }
+       utime($ent->{'mtime'}, $ent->{'mtime'}, "$root$name");
+       skipdata($size + $pad);
+       next;
+@@ -654,6 +681,7 @@
+   if (defined($linkname) && $linkname ne '') {
+     if ($type eq 'l') {
+       symlink($linkname, "$root$name") || die("symlink $linkname $name: $!\n");
++      restore_tar_owner("$root$name", $ent) if $preserve_tar_owner;
+       skipdata($size + $pad);
+       next;
+     }
+@@ -670,6 +698,7 @@
+   }
+   if ($type eq 'd') {
+     create_dir($root, $name, $ent->{'mode'} & 07777);
++    restore_tar_owner("$root$name", $ent) if $preserve_tar_owner;
+     utime($ent->{'mtime'}, $ent->{'mtime'}, "$root$name");
+   } elsif ($type eq 'f') {
+     my $fd;
+@@ -680,6 +709,7 @@
+       copydata($fd, $size);
+     }
+     close($fd) || die("close $name: $!\n");
++    restore_tar_owner("$root$name", $ent) if $preserve_tar_owner;
+     utime($ent->{'mtime'}, $ent->{'mtime'}, "$root$name");
+     skipdata($pad);
+   } else {
