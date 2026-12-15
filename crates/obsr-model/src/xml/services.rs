@@ -11,6 +11,7 @@ use crate::service::{
     InvalidServiceMode, MAX_SERVICE_BYTES, MAX_SERVICE_PARAMS, MAX_SERVICE_STEPS, ServiceMode,
     ServiceParam, ServicePlan, ServicePlanError, ServiceStep,
 };
+use crate::types::ProjectName;
 
 use super::strict::is_xml_character;
 
@@ -40,6 +41,13 @@ impl<'xml> Services<'xml> {
     /// Rejects unknown fields, malformed XML, DTDs, unsupported steps and oversized
     /// definitions.
     pub fn parse(raw: &'xml [u8]) -> Result<Self, ServicesError> {
+        Self::parse_definition(raw, None)
+    }
+
+    fn parse_definition(
+        raw: &'xml [u8],
+        links: Option<&mut Vec<ProjectServiceLink>>,
+    ) -> Result<Self, ServicesError> {
         if raw.len() > MAX_SERVICE_BYTES {
             return Err(ServicesError::DocumentTooLarge);
         }
@@ -49,7 +57,7 @@ impl<'xml> Services<'xml> {
                 offset: offset as u64,
             });
         }
-        let plan = Parser::new(input).parse()?;
+        let plan = Parser::new(input).parse(links)?;
         Ok(Self { raw, plan })
     }
 
@@ -69,6 +77,52 @@ impl<'xml> Services<'xml> {
     #[must_use]
     pub fn into_plan(self) -> ServicePlan {
         self.plan
+    }
+}
+
+/// One project reference, not an executable step. Repeated links retain their order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectServiceLink {
+    /// Project whose definition should be resolved by the source service.
+    pub project: ProjectName,
+    /// Number of local steps preceding this link, including unselected modes.
+    pub preceding_steps: usize,
+}
+
+/// Project `_service` document before authorization and inheritance resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectServices<'xml> {
+    local: Services<'xml>,
+    links: Vec<ProjectServiceLink>,
+}
+
+impl<'xml> ProjectServices<'xml> {
+    /// Reads project definitions, allowing up to 64 links in addition to local steps.
+    ///
+    /// # Errors
+    /// Rejects invalid package service syntax, malformed links and oversized documents.
+    pub fn parse(raw: &'xml [u8]) -> Result<Self, ServicesError> {
+        let mut links = Vec::new();
+        let local = Services::parse_definition(raw, Some(&mut links))?;
+        Ok(Self { local, links })
+    }
+
+    /// Original bytes including link placement, formatting and comments.
+    #[must_use]
+    pub fn raw(&self) -> &'xml [u8] {
+        self.local.raw()
+    }
+
+    /// Only the steps declared by this project, not the resolved execution plan.
+    #[must_use]
+    pub fn local_plan(&self) -> &ServicePlan {
+        self.local.plan()
+    }
+
+    /// References in declaration order, without deduplication or traversal.
+    #[must_use]
+    pub fn links(&self) -> &[ProjectServiceLink] {
+        &self.links
     }
 }
 
@@ -122,6 +176,9 @@ pub fn to_xml(plan: &ServicePlan) -> Result<String, ServicesError> {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ServicesError {
+    /// A project definition has too many links to other definitions.
+    #[error("project service XML exceeds {MAX_SERVICE_LINKS} links")]
+    TooManyLinks,
     /// The original or newly encoded document exceeds the byte limit.
     #[error("source service XML exceeds {MAX_SERVICE_BYTES} bytes")]
     DocumentTooLarge,
@@ -150,6 +207,8 @@ pub enum ServicesError {
     Plan(#[from] ServicePlanError),
 }
 
+const MAX_SERVICE_LINKS: usize = 64;
+
 struct Parser<'xml> {
     reader: Reader<&'xml [u8]>,
     parameters: usize,
@@ -166,7 +225,10 @@ impl<'xml> Parser<'xml> {
         }
     }
 
-    fn parse(mut self) -> Result<ServicePlan, ServicesError> {
+    fn parse(
+        mut self,
+        mut links: Option<&mut Vec<ProjectServiceLink>>,
+    ) -> Result<ServicePlan, ServicesError> {
         let mut event = self.event()?;
         if let Event::Decl(decl) = &event {
             if !valid_declaration(decl) {
@@ -188,6 +250,21 @@ impl<'xml> Parser<'xml> {
                         return Err(ServicePlanError::TooManySteps.into());
                     }
                     steps.push(self.step(&service, steps.len() + 1)?);
+                }
+                Event::Start(link) if link.name().as_ref() == "link" => {
+                    let links = links.as_deref_mut().ok_or_else(|| self.malformed())?;
+                    if links.len() == MAX_SERVICE_LINKS {
+                        return Err(ServicesError::TooManyLinks);
+                    }
+                    let project = self.single_attribute(&link, "project")?;
+                    let project = ProjectName::try_from(project).map_err(|_| self.malformed())?;
+                    if !matches!(self.structural_event()?, Event::End(_)) {
+                        return Err(self.malformed());
+                    }
+                    links.push(ProjectServiceLink {
+                        project,
+                        preceding_steps: steps.len(),
+                    });
                 }
                 Event::End(_) => break,
                 _ => return Err(self.malformed()),
@@ -241,22 +318,26 @@ impl<'xml> Parser<'xml> {
         }
     }
 
-    fn param(&mut self, tag: &BytesStart<'_>) -> Result<ServiceParam, ServicesError> {
+    fn single_attribute(&self, tag: &BytesStart<'_>, key: &str) -> Result<String, ServicesError> {
         let mut attrs = tag.attributes();
         let Some(Ok(attr)) = attrs.next() else {
             return Err(self.malformed());
         };
-        if attr.key.as_ref() != "name"
+        if attr.key.as_ref() != key
             || !separated_attribute(tag, attr.key.as_ref())
             || attr.value.contains('<')
             || attrs.next().is_some()
         {
             return Err(self.malformed());
         }
-        let name = attr
+        Ok(attr
             .normalized_value(XmlVersion::Implicit1_0)
             .map_err(|_| self.malformed())?
-            .into_owned();
+            .into_owned())
+    }
+
+    fn param(&mut self, tag: &BytesStart<'_>) -> Result<ServiceParam, ServicesError> {
+        let name = self.single_attribute(tag, "name")?;
         let mut value = String::new();
         loop {
             match self.event()? {
