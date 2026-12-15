@@ -57,6 +57,35 @@ fn group(
 }
 
 #[test]
+fn missing_companion_cannot_mask_inconsistent_verified_group_owners() -> Result<()> {
+    use obsr_db::build::jobs::JobAttempt;
+    use obsr_db::build::provenance::ProvenanceMatch::{Missing, Verified};
+
+    let format = PublishedFormat::Debian;
+    let mut source = group(format, "x86_64", "hello", DSC, "a")?;
+    source.provenance = None;
+    source.references = vec![
+        file(format, &source.arch, UPSTREAM, "b".repeat(64).parse()?)?,
+        file(format, &source.arch, UPSTREAM_SIG, "c".repeat(64).parse()?)?,
+    ];
+    let job = JobAttempt {
+        id: JobId::new(1),
+        attempt: Attempt::new(1),
+    };
+    let error = super::manifest::apply_group_provenance(
+        &mut [source],
+        vec![
+            Verified { package_id: 1, job },
+            Missing,
+            Verified { package_id: 2, job },
+        ],
+    )
+    .expect_err("different owners in the same group conflict");
+    assert!(error.to_string().contains("inconsistent build provenance"));
+    Ok(())
+}
+
+#[test]
 fn policy_applies_per_package_overrides_before_deduplication() -> Result<()> {
     let mut document: Value =
         serde_json::from_str(include_str!("../../tests/data/publication_policy_v1.json"))?;

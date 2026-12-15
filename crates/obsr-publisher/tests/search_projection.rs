@@ -323,6 +323,63 @@ async fn verified_v1_backfills_in_place_without_a_checkpoint_or_withdrawal() -> 
 }
 
 #[tokio::test]
+async fn a_missing_v1_receipt_never_masks_a_conflicting_receipt() -> Result<()> {
+    let f = Fixture::start().await?;
+    f.import(X86, 1).await?;
+    f.import(ARM, 2).await?;
+    f.publisher.publish(f.id, None).await?;
+    let row = f.status().await?;
+    erase_batch(&f, &row).await?;
+    let mut manifest = f.legacy_manifest()?;
+    let groups = manifest["groups"].as_array().context("legacy groups")?;
+    let [first, second] = groups.as_slice() else {
+        anyhow::bail!("expected two legacy groups");
+    };
+    sqlx::query("DELETE FROM binary_provenance WHERE binary_id = $1")
+        .bind(
+            first["primary"]["binary_id"]
+                .as_i64()
+                .context("first binary ID")?,
+        )
+        .execute(f.db().pool())
+        .await?;
+    sqlx::query("UPDATE binary_provenance SET job_attempt = job_attempt + 1 WHERE binary_id = $1")
+        .bind(
+            second["primary"]["binary_id"]
+                .as_i64()
+                .context("second binary ID")?,
+        )
+        .execute(f.db().pool())
+        .await?;
+
+    let path = f.current()?.join("manifest.json");
+    let queue = PgTaskQueue::new(f.db());
+    for _ in 0..2 {
+        fs::write(&path, serde_json::to_vec(&manifest)?)?;
+        let error = f
+            .publisher
+            .backfill_search(f.id, row.generation, name(&row)?)
+            .await
+            .expect_err("conflicting evidence forbids backfill");
+        assert!(error.to_string().contains("conflicting build provenance"));
+        assert_eq!(search(&f, Resource::PublishedBinary).await?.matches, 0);
+        assert!(
+            queue
+                .claim(&f.queue(), 1, Duration::from_secs(30), "repair")
+                .await?
+                .is_empty()
+        );
+        manifest["groups"]
+            .as_array_mut()
+            .context("legacy groups")?
+            .reverse();
+    }
+    assert_eq!(f.status().await?, row);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn legacy_gap_requests_normal_republish_only_after_digest_verification() -> Result<()> {
     let f = Fixture::start().await?;
     f.import(X86, 1).await?;
