@@ -1,0 +1,6 @@
+<buildinfo project="P" repository="standard" package="pkg">
+  <arch>x86_64</arch>
+  <bdep name="obsr-fixture-split" version="1.10" release="2" arch="any" project="Deps" repository="R" hdrmd5="2aa9e29113e8e778b21328ed6729431e" preinstall="1"/>
+  <bdep name="obsr-fixture-arch" version="1.10" release="2" arch="x86_64" project="Deps" repository="R" hdrmd5="34167fa4247d6b7cace649e07ef60900"/>
+  <bdep name="obsr-fixture-arch" version="1.9" release="1" arch="x86_64" project="Other" repository="R" package="arch-header-base" binary="obsr-fixture-arch-1.9-1-x86_64.pkg.tar.gz" hdrmd5="650615d852d4b43b3961407496f5a444"/>
+</buildinfo>

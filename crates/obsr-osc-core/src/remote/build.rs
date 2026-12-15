@@ -56,6 +56,16 @@ pub struct LogTarget<'a> {
 }
 
 impl<'a> LogTarget<'a> {
+    fn binaries_path(self) -> [&'a str; 5] {
+        [
+            "build",
+            self.project,
+            self.repository,
+            self.arch,
+            self.package,
+        ]
+    }
+
     fn path(self, file: &'a str) -> [&'a str; 6] {
         [
             "build",
@@ -191,34 +201,62 @@ impl Remote<'_> {
         size: Option<u64>,
     ) -> Result<(), ApiError> {
         validate_binary_name(filename)?;
-        let mut response = self
+        let response = self
             .send(Method::GET, &target.path(filename), &[], RequestBody::Empty)
             .await?;
-        let expected = size.or_else(|| response.content_length());
-        let dir = destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        let mut received = 0;
-        while let Some(chunk) = response.chunk().await? {
-            received += chunk.len() as u64;
-            if expected.is_some_and(|limit| received > limit) {
-                break;
-            }
-            temp.write_all(&chunk)?;
+        download(response, filename, destination, size, u64::MAX).await
+    }
+
+    pub(crate) async fn download_binary_archive(
+        &self,
+        target: LogTarget<'_>,
+        binaries: &[&str],
+        destination: &Path,
+        max_size: u64,
+    ) -> Result<(), ApiError> {
+        for name in binaries {
+            validate_binary_name(name)?;
         }
-        if let Some(length) = expected.filter(|length| received != *length) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "size mismatch for {filename}: received {received} bytes, expected {length}"
-                ),
+        let response = self
+            .send(
+                Method::GET,
+                &target.binaries_path(),
+                &[
+                    ("view", QueryValue::Text("cpio")),
+                    ("binary", QueryValue::Repeated(binaries)),
+                ],
+                RequestBody::Empty,
             )
-            .into());
+            .await?;
+        download(response, "cpio archive", destination, None, max_size).await
+    }
+
+    pub(crate) async fn dependency_binary_list(
+        &self,
+        target: LogTarget<'_>,
+    ) -> Result<BinaryList, ApiError> {
+        const MAX_SIZE: usize = 4 * 1024 * 1024;
+        let mut response = self
+            .send(
+                Method::GET,
+                &target.binaries_path(),
+                &[],
+                RequestBody::Empty,
+            )
+            .await?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > MAX_SIZE - bytes.len() {
+                return Err(response_too_large(
+                    "dependency binary listing",
+                    MAX_SIZE as u64,
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        temp.persist(destination).map_err(|error| error.error)?;
-        Ok(())
+        let text = str::from_utf8(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok(xml::from_str(text)?)
     }
 
     /// List build package names, including flavors, for one repository and architecture.
@@ -251,15 +289,19 @@ impl Remote<'_> {
         arch: &str,
         package: Option<&str>,
     ) -> Result<BinaryList, ApiError> {
-        let path = [
-            "build",
+        let target = LogTarget {
             project,
             repository,
             arch,
-            package.unwrap_or("_repository"),
-        ];
+            package: package.unwrap_or("_repository"),
+        };
         let response = self
-            .send(Method::GET, &path, &[], RequestBody::Empty)
+            .send(
+                Method::GET,
+                &target.binaries_path(),
+                &[],
+                RequestBody::Empty,
+            )
             .await?;
         ApiClient::decode_xml(response).await
     }
@@ -468,4 +510,51 @@ impl Remote<'_> {
             .await?;
         ApiClient::decode_xml(response).await
     }
+}
+
+async fn download(
+    mut response: Response,
+    name: &str,
+    destination: &Path,
+    size: Option<u64>,
+    max_size: u64,
+) -> Result<(), ApiError> {
+    let expected = size.or_else(|| response.content_length());
+    if expected.is_some_and(|length| length > max_size) {
+        return Err(response_too_large(name, max_size));
+    }
+    let dir = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    let mut received = 0;
+    while let Some(chunk) = response.chunk().await? {
+        let len = chunk.len() as u64;
+        if len > max_size - received {
+            return Err(response_too_large(name, max_size));
+        }
+        received += len;
+        if expected.is_some_and(|length| received > length) {
+            break;
+        }
+        temp.write_all(&chunk)?;
+    }
+    if let Some(length) = expected.filter(|length| received != *length) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("size mismatch for {name}: received {received} bytes, expected {length}"),
+        )
+        .into());
+    }
+    temp.persist(destination).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn response_too_large(name: &str, max_size: u64) -> ApiError {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{name} exceeds the {max_size}-byte download limit"),
+    )
+    .into()
 }

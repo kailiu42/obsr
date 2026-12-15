@@ -1,0 +1,5 @@
+pkgname=pkg
+pkgver=1.0
+pkgrel=1
+arch=('x86_64')
+makedepends=('obsr-fixture-split' 'obsr-fixture-arch')
