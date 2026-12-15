@@ -12,6 +12,22 @@ const PUBLIC: &str = "/repositories/Test:/Core/standard";
 const FIRST: &str = "1-0123456789abcdef";
 const SECOND: &str = "2-fedcba9876543210";
 const REPOMD: &str = "repodata/repomd.xml";
+const APT_FILES: &[&str] = &[
+    "Release",
+    "Release.gpg",
+    "Release.key",
+    "InRelease",
+    "Packages",
+    "Packages.gz",
+    "Sources",
+    "Sources.gz",
+    "amd64/package_1-1_amd64.deb",
+    "all/package-data_1-1_all.deb",
+    "src/package_1-1.dsc",
+    "src/package_1.orig.tar.gz",
+    "src/package_1.orig.tar.gz.asc",
+    "src/package_1-1.debian.tar.xz",
+];
 
 fn snapshot(fixture: &Fixture, id: i64) -> anyhow::Result<PathBuf> {
     let repo = fixture.dir.path().join("published").join(id.to_string());
@@ -41,7 +57,19 @@ async fn request(
     path: &str,
     headers: &[(&str, &str)],
 ) -> Response {
-    send(&fixture.app, method, path, SERVICE, headers, Body::empty()).await
+    if path.starts_with("/v1/published/") {
+        return send(&fixture.app, method, path, SERVICE, headers, Body::empty()).await;
+    }
+    let mut request = Request::builder().method(method).uri(path);
+    for &(name, value) in headers {
+        request = request.header(name, value);
+    }
+    fixture
+        .app
+        .clone()
+        .oneshot(request.body(Body::empty()).expect("request"))
+        .await
+        .expect("router")
 }
 
 #[tokio::test]
@@ -180,9 +208,6 @@ async fn published_indexes_are_json_for_services_and_safe_html_for_visitors() ->
     }
     let tree = repo.join(FIRST).join("tree");
     for tail in [
-        "InRelease",
-        "Packages.gz",
-        "amd64/package_1_amd64.deb",
         "x86_64/project.db",
         "x86_64/package-1-1-any.pkg.tar.zst.sig",
         "aarch64/APKINDEX.tar.gz",
@@ -226,6 +251,53 @@ async fn published_indexes_are_json_for_services_and_safe_html_for_visitors() ->
     Ok(())
 }
 
+async fn assert_apt_downloads(fixture: &Fixture, tree: &std::path::Path) -> anyhow::Result<()> {
+    for &tail in APT_FILES {
+        let entry = tree.join(tail);
+        fs::create_dir_all(entry.parent().context("APT entry parent")?)?;
+        // The HTTP routes serve opaque bytes; distinct payloads catch wrong-file responses.
+        fs::write(entry, tail)?;
+        for root in [PUBLIC, INTERNAL] {
+            let path = format!("{root}/{tail}");
+            let response = request(fixture, Method::GET, &path, &[]).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-cache",
+                "{path}"
+            );
+            let etag = response.headers()[header::ETAG].to_str()?.to_owned();
+            assert_eq!(bytes(response).await, tail, "{path}");
+
+            let partial = request(
+                fixture,
+                Method::GET,
+                &path,
+                &[("range", "bytes=0-2"), ("if-range", &etag)],
+            )
+            .await;
+            assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT, "{path}");
+            assert_eq!(
+                partial.headers()[header::CONTENT_RANGE].to_str()?,
+                format!("bytes 0-2/{}", tail.len()),
+                "{path}"
+            );
+            assert_eq!(bytes(partial).await, &tail[..3], "{path}");
+
+            let cached = request(fixture, Method::GET, &path, &[("if-none-match", &etag)]).await;
+            assert_eq!(cached.status(), StatusCode::NOT_MODIFIED, "{path}");
+            assert_eq!(cached.headers()[header::ETAG], etag, "{path}");
+            assert_eq!(
+                cached.headers()[header::CACHE_CONTROL],
+                "no-cache",
+                "{path}"
+            );
+            assert!(bytes(cached).await.is_empty(), "{path}");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn published_downloads_enforce_auth_visibility_placement_and_confinement()
 -> anyhow::Result<()> {
@@ -263,6 +335,11 @@ async fn published_downloads_enforce_auth_visibility_placement_and_confinement()
             );
         }
     }
+    assert_apt_downloads(&fixture, &tree).await?;
+    let in_release = format!("{PUBLIC}/InRelease");
+    let before_hiding = anonymous(&fixture, &in_release).await;
+    let etag = before_hiding.headers()[header::ETAG].to_str()?;
+
     let mut tx = fixture.db().pool().begin().await?;
     let remote = Prpa::new(REMOTE_PROJECT.parse()?, REPO.parse()?, ARCH.parse()?);
     let target = resolve_target(&mut tx, &remote)
@@ -294,6 +371,36 @@ async fn published_downloads_enforce_auth_visibility_placement_and_confinement()
             );
         }
     }
+    for &tail in APT_FILES {
+        let path = format!("{PUBLIC}/{tail}");
+        assert_eq!(
+            anonymous(&fixture, &path).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+        assert_eq!(
+            fixture.download(&path).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    let hidden_cached = request(
+        &fixture,
+        Method::GET,
+        &in_release,
+        &[("if-none-match", etag), ("range", "bytes=0-2")],
+    )
+    .await;
+    assert_eq!(hidden_cached.status(), StatusCode::NOT_FOUND);
+    let internal_in_release = format!("{INTERNAL}/InRelease");
+    assert_eq!(
+        anonymous(&fixture, &internal_in_release).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let private_apt = fixture.download(&internal_in_release).await;
+    assert_eq!(private_apt.status(), StatusCode::OK);
+    assert_eq!(bytes(private_apt).await, "InRelease");
+
     let remote = fixture.download("/v1/published/Test:Remote/standard").await;
     assert_eq!(remote.status(), StatusCode::MISDIRECTED_REQUEST);
     let private = fixture.download(&format!("{INTERNAL}/{REPOMD}")).await;

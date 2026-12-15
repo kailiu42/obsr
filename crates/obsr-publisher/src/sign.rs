@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use obsr_model::types::ProjectName;
 use obsr_storage_client::sign::{
     SignClient,
@@ -72,6 +72,66 @@ pub(crate) async fn arch(
         key_id: prepared.key_id(),
         fingerprint: prepared.fingerprint().to_owned(),
     })
+}
+
+pub(crate) async fn release(
+    signer: &SignClient,
+    project: &ProjectName,
+    tree: &Path,
+) -> Result<Identity> {
+    // Release only describes the four indices. Pin its bytes across both RPCs.
+    let source = fs::read(tree.join("Release")).await?;
+    let binary = signer
+        .prepare(project.as_str(), SignatureType::Binary, None)
+        .await?;
+    let detached = binary
+        .digest_reader(&mut source.as_slice())?
+        .sign(signer)
+        .await?;
+    let text = signer
+        .prepare(
+            project.as_str(),
+            SignatureType::Text,
+            Some(detached.created()),
+        )
+        .await?;
+    ensure!(
+        text.created() == detached.created()
+            && text.key_id() == detached.key_id()
+            && text
+                .fingerprint()
+                .eq_ignore_ascii_case(detached.fingerprint()),
+        "Release signing parameters changed between signatures"
+    );
+    let clear = text
+        .digest_cleartext_reader(&mut source.as_slice())?
+        .sign(signer)
+        .await?;
+    let tree = tree.to_owned();
+    task::spawn_blocking(move || {
+        let key = detached
+            .public_key()
+            .to_armored_string(Default::default())?;
+        let armor = detached.to_armored()?;
+        verify_armored_detached(
+            &mut File::open(tree.join("Release"))?,
+            &armor,
+            &key,
+            detached.fingerprint(),
+        )?;
+        // write_cleartext rechecks the original bytes as well as the canonical digest.
+        clear.write_cleartext(
+            &mut source.as_slice(),
+            &mut File::create_new(tree.join("InRelease"))?,
+        )?;
+        std::fs::write(tree.join("Release.gpg"), armor)?;
+        std::fs::write(tree.join("Release.key"), key)?;
+        Ok(Identity {
+            key_id: detached.key_id(),
+            fingerprint: detached.fingerprint().to_owned(),
+        })
+    })
+    .await?
 }
 
 pub(crate) async fn repomd(

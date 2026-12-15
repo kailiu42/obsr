@@ -1,0 +1,14 @@
+Unmodified Debian 12 (bookworm) GNU hello 2.10-3 packages and source group.
+Every file in SHA256SUMS was downloaded from:
+https://deb.debian.org/debian/pool/main/h/hello/
+
+Debian's binary digest records:
+https://packages.debian.org/bookworm/amd64/hello/download
+https://packages.debian.org/bookworm/arm64/hello/download
+
+Source and licensing: https://packages.debian.org/source/bookworm/hello
+The original tarball includes GNU hello's GPLv3-or-later terms; the Debian
+tarball contains debian/copyright. The upstream .asc is an original member
+of the source group, listed and hashed in the Debian maintainer's .dsc.
+
+Check the vendored bytes with `sha256sum -c SHA256SUMS` from this directory.

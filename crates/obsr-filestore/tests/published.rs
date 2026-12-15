@@ -167,6 +167,12 @@ fn artifact_paths_keep_formats_and_metadata_namespaces_separate() -> TestResult 
             SourceOrDebug,
         ),
         (
+            Debian,
+            "foo_1.orig-lib.tar.xz.asc",
+            "src/foo_1.orig-lib.tar.xz.asc",
+            SourceOrDebug,
+        ),
+        (
             Pacman,
             "foo-1-1-any.pkg.tar.zst",
             "i686/foo-1-1-any.pkg.tar.zst",
@@ -202,6 +208,9 @@ fn artifact_paths_keep_formats_and_metadata_namespaces_separate() -> TestResult 
         (Debian, "foo_1_src.deb"),
         (Debian, "foo_1_amd64.changes"),
         (Debian, "Release.gpg"),
+        (Debian, "foo_1_amd64.deb.asc"),
+        (Debian, "foo_1.debian.tar.xz.asc"),
+        (Debian, "foo_1.orig.tar.zst.asc"),
         (Pacman, "standard.db.tar.gz.sig"),
         (Pacman, "foo-1-1-any.pkg.tar.lz4"),
         (Pacman, "foo-1-r0.apk"),
@@ -284,6 +293,9 @@ async fn build_reader_links_the_attempt_it_checked_even_after_a_view_exchange() 
             .build_package(REPO, &arch, &package)?
             .matches_job(job, attempt)?
     );
+    let mut inspected = Vec::new();
+    reader.open_artifact(&dest)?.read_to_end(&mut inspected)?;
+    assert_eq!(inspected, b"old");
 
     let repo = area.repository(REPO)?;
     let snapshot = FIRST.parse()?;
@@ -298,6 +310,10 @@ async fn build_reader_links_the_attempt_it_checked_even_after_a_view_exchange() 
     ));
     let link = PublishedPath::artifact(PublishedFormat::RpmMd, "link.x86_64.rpm", &arch)?;
     symlink(name, old_dir.join(link.filename()))?;
+    assert!(matches!(
+        reader.open_artifact(&link),
+        Err(StoreError::UnexpectedEntry)
+    ));
     assert!(matches!(
         stage.link_build(&reader, &link, 3),
         Err(StoreError::UnexpectedEntry)

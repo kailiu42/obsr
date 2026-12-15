@@ -19,6 +19,7 @@ hex.workspace = true
 lzma-rust2.workspace = true
 md-5.workspace = true
 metrics.workspace = true
+obsr-buildrecipe.workspace = true
 obsr-config.workspace = true
 obsr-db.workspace = true
 obsr-filestore.workspace = true
@@ -28,9 +29,11 @@ regex.workspace = true
 ruzstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 tar.workspace = true
+time = { workspace = true, features = ["formatting"] }
 tokio = { workspace = true, features = ["fs", "process"] }
 tokio-util.workspace = true
 tracing.workspace = true
@@ -47,7 +50,10 @@ quint-connect.workspace = true
 roxmltree.workspace = true
 rpm.workspace = true
 tempfile.workspace = true
-time.workspace = true
+
+[[test]]
+name = "debian"
+required-features = ["testing"]
 
 [[test]]
 name = "crash_consistency"

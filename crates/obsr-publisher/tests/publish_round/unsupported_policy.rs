@@ -24,9 +24,8 @@ use crate::common::{
 };
 
 const RPM_MD: [&str; 3] = ["spec", "rpm", "rpm-md"];
-const DEBIAN: [&str; 3] = ["dsc", "deb", "debian"];
 const APK: [&str; 3] = ["apk", "apk", "apk"];
-const DEB: &[u8] = include_bytes!("../../../obsr-repostore/tests/data/widget_1_amd64.deb");
+const APK_BYTES: &[u8] = b"unsupported artifact";
 const FLAVOR: &str = "obsr-repostore-fixture:flavor";
 
 pub(super) async fn update_checkpoint(
@@ -90,10 +89,15 @@ async fn unsupported_checkpoints_cannot_publish_an_empty_rpm_repo_or_replace_the
 -> Result<()> {
     let f = Fixture::start().await?;
     for arch in [X86, ARM] {
-        f.replace(arch, 1, &[("app.deb", DEB)], RepoStateCode::Finished)
-            .await?;
+        f.replace(
+            arch,
+            1,
+            &[("app-1-r0.apk", APK_BYTES)],
+            RepoStateCode::Finished,
+        )
+        .await?;
     }
-    set_policy(&f, DEBIAN, &[X86, ARM]).await?;
+    set_policy(&f, APK, &[X86, ARM]).await?;
     assert_policy_refused(&f, None).await;
     assert!(
         f.row().await?.is_none(),
@@ -115,21 +119,19 @@ async fn unsupported_checkpoints_cannot_publish_an_empty_rpm_repo_or_replace_the
     for arch in [X86, ARM] {
         f.replace(arch, 3, &[], RepoStateCode::Finished).await?;
     }
-    for format in [DEBIAN, APK] {
-        set_policy(&f, format, &[X86, ARM]).await?;
-        assert_policy_refused(&f, Some(good.generation)).await;
-        assert_eq!(f.status().await?, good);
-        assert_eq!(f.current()?, previous);
-        assert_eq!(fs::read(previous.join("tree/noarch").join(SECOND))?, rpm);
-    }
+    set_policy(&f, APK, &[X86, ARM]).await?;
+    assert_policy_refused(&f, Some(good.generation)).await;
+    assert_eq!(f.status().await?, good);
+    assert_eq!(f.current()?, previous);
+    assert_eq!(fs::read(previous.join("tree/noarch").join(SECOND))?, rpm);
     verify_metadata(&previous.join("tree"))?;
     f.close().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn disabled_arch_with_historical_debian_policy_does_not_block_same_generation_rpm()
--> Result<()> {
+async fn disabled_arch_with_historical_apk_policy_does_not_block_same_generation_rpm() -> Result<()>
+{
     let f = Fixture::start().await?;
     let x86 = f.import_signed(X86, 1).await?;
     let rpm1 = fs::read(f.build(X86).join(FIRST))?;
@@ -148,13 +150,13 @@ async fn disabled_arch_with_historical_debian_policy_does_not_block_same_generat
     assert_eq!(before.policy_digest.as_ref(), Some(&digest));
     assert_eq!(fs::read(previous.join("tree/noarch").join(SECOND))?, rpm2);
 
-    set_policy(&f, DEBIAN, &[X86, ARM]).await?;
+    set_policy(&f, APK, &[X86, ARM]).await?;
     assert_policy_refused(&f, Some(before.generation)).await;
     assert_eq!(f.status().await?, before);
     assert_eq!(f.current()?, previous);
 
     // The x86 binary generation is unchanged, and the unpublished ARM
-    // checkpoint retains its old Debian policy.
+    // checkpoint retains its old APK policy.
     let digest = set_policy(&f, RPM_MD, &[X86]).await?;
     update_checkpoint(&f, ARM, |state| state.state = RepoStateCode::Unpublished).await?;
     f.publisher.publish(f.id, Some(before.generation)).await?;
@@ -202,8 +204,7 @@ pub(super) async fn record_withdrawal(
 }
 
 #[tokio::test]
-async fn withdrawals_switch_only_sealed_rpms_without_acknowledging_completed_debian() -> Result<()>
-{
+async fn withdrawals_switch_only_sealed_rpms_without_acknowledging_completed_apk() -> Result<()> {
     const FLAVOR_RPM: &str = "obsr-repostore-fixture-flavor-1-1.noarch.rpm";
     let f = Fixture::start().await?;
     f.import_signed(X86, 1).await?;
@@ -238,20 +239,25 @@ async fn withdrawals_switch_only_sealed_rpms_without_acknowledging_completed_deb
     assert_eq!(fs::read(noarch.join(FLAVOR_RPM))?, rpm1);
     assert_eq!(fs::read(noarch.join(SECOND))?, rpm2);
 
-    let debian_x86 = f
+    let apk_x86 = f
         .replace_packages(
             X86,
             3,
             &[
-                (PACKAGE, &[("app.deb", DEB)]),
-                (FLAVOR, &[("flavor.deb", DEB)]),
+                (PACKAGE, &[("app-1-r0.apk", APK_BYTES)]),
+                (FLAVOR, &[("flavor-1-r0.apk", APK_BYTES)]),
             ],
             RepoStateCode::Finished,
         )
         .await?;
-    f.replace(ARM, 3, &[("app.deb", DEB)], RepoStateCode::Finished)
-        .await?;
-    set_policy(&f, DEBIAN, &[X86, ARM]).await?;
+    f.replace(
+        ARM,
+        3,
+        &[("app-1-r0.apk", APK_BYTES)],
+        RepoStateCode::Finished,
+    )
+    .await?;
+    set_policy(&f, APK, &[X86, ARM]).await?;
     assert_policy_refused(&f, Some(before.generation)).await;
     assert_eq!(f.status().await?, before);
     assert_eq!(f.current()?, previous);
@@ -268,11 +274,11 @@ async fn withdrawals_switch_only_sealed_rpms_without_acknowledging_completed_deb
             .context("new withdrawal must be pending")?;
         assert_eq!(pending.arch, target.arch);
         assert_eq!(pending.package_name.as_ref(), scope);
-        assert_eq!(pending.full_generation, debian_x86);
+        assert_eq!(pending.full_generation, apk_x86);
         pending.applied = true;
         assert!(expected.iter().all(|row| row.applied));
 
-        // The withdrawal switches the served RPM snapshot, but the Debian
+        // The withdrawal switches the served RPM snapshot, but the APK
         // demand is still not covered by that switch.
         assert_policy_refused(&f, Some(before.generation)).await;
         let after = f.status().await?;
@@ -306,7 +312,7 @@ async fn withdrawals_switch_only_sealed_rpms_without_acknowledging_completed_deb
         #[cfg(feature = "testing")]
         assert!(
             !matches!(covered(&f.publisher, f.id, fence).await, Ok(true)),
-            "settling the withdrawal must not cover the Debian demand"
+            "settling the withdrawal must not cover the APK demand"
         );
         assert_policy_refused(&f, fence).await;
         assert_eq!(f.status().await?, after);
@@ -362,29 +368,29 @@ async fn retry_withdraws_a_signed_rpm_after_the_only_checkpoint_becomes_broken()
     assert_eq!(fs::read(tree.join("noarch").join(SECOND))?, rpm2);
     assert_primary_rpms(&tree, &[FIRST, SECOND])?;
 
-    let debian_generation = f
+    let apk_generation = f
         .replace_packages(
             X86,
             3,
             &[
-                (PACKAGE, &[("app.deb", DEB)]),
-                (FLAVOR, &[("flavor.deb", DEB)]),
+                (PACKAGE, &[("app-1-r0.apk", APK_BYTES)]),
+                (FLAVOR, &[("flavor-1-r0.apk", APK_BYTES)]),
             ],
             RepoStateCode::Finished,
         )
         .await?;
-    let digest_b = set_policy(&f, DEBIAN, &[X86]).await?;
+    let digest_b = set_policy(&f, APK, &[X86]).await?;
     assert_ne!(digest_a, digest_b);
     let fence = Some(before.generation);
     let error = publisher
         .publish(f.id, fence)
         .await
-        .expect_err("the Finished Debian demand must not be acknowledged");
+        .expect_err("the Finished APK demand must not be acknowledged");
     assert!(
         error
             .to_string()
-            .contains("no repository metadata generator for Debian"),
-        "expected unsupported Debian demand, got {error:#}"
+            .contains("no repository metadata generator for Apk"),
+        "expected unsupported APK demand, got {error:#}"
     );
     assert_eq!(f.status().await?, before);
     assert_eq!(f.current()?, previous);
@@ -401,7 +407,7 @@ async fn retry_withdraws_a_signed_rpm_after_the_only_checkpoint_becomes_broken()
         let lastcheck = broken
             .content
             .lastcheck
-            .context("retained Debian checkpoint")?;
+            .context("retained APK checkpoint")?;
         assert_eq!(lastcheck["policy_digest"], json!(digest_b));
         assert!(
             PgPrpaState
@@ -420,7 +426,7 @@ async fn retry_withdraws_a_signed_rpm_after_the_only_checkpoint_becomes_broken()
     assert!(!pending.applied, "the withdrawal must start pending");
     assert_eq!(pending.arch, target.arch);
     assert_eq!(pending.package_name.as_ref(), Some(&package));
-    assert_eq!(pending.full_generation, debian_generation);
+    assert_eq!(pending.full_generation, apk_generation);
     pending.applied = true;
 
     publisher.publish(f.id, fence).await?;
@@ -453,7 +459,7 @@ async fn retry_withdraws_a_signed_rpm_after_the_only_checkpoint_becomes_broken()
     #[cfg(feature = "testing")]
     assert!(
         covered(&publisher, f.id, Some(after.generation)).await?,
-        "historical Debian check must not keep the request uncovered"
+        "historical APK check must not keep the request uncovered"
     );
     publisher.publish(f.id, fence).await?;
     assert_eq!(f.status().await?, after);

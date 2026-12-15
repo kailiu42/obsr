@@ -12,6 +12,7 @@ use rustix::fs::{self, AtFlags, Dev, Dir, FileType, Mode, OFlags, RenameFlags};
 use crate::{
     StoreError,
     layout::{PACKAGE_SUCCESS_JOB, RepoLayout},
+    path::valid_component,
     volume::{
         FILE_FLAGS, check_device, dot_entry, entry_stat, entry_type, new_directory, new_file,
         open_child, open_regular, walk,
@@ -83,6 +84,17 @@ impl BuildReader {
             Err(error) => return Err(error.into()),
         }
         Ok(actual[..len] == expected[..len] && file.read(&mut [0])? == 0)
+    }
+
+    /// Opens an artifact in the pinned build directory before linking it.
+    ///
+    /// The caller must check the successful producer with [`Self::matches_job`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the artifact is missing, is not a regular file, or crosses a filesystem.
+    pub fn open_artifact(&self, path: &PublishedPath) -> Result<File, StoreError> {
+        open_regular(&self.dir, path.filename(), self.area.0.device)
     }
 }
 
@@ -301,6 +313,29 @@ impl SealedSnapshot {
     /// Returns the sealed tree path for read-only metadata reuse.
     pub fn tree_path(&self) -> PathBuf {
         self.repo.path().join(self.name.as_str()).join(TREE)
+    }
+
+    /// Opens the artifact at its canonical path in the pinned sealed tree.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a component is missing or unsafe, or the artifact is not a regular file.
+    pub fn open_artifact(&self, path: &PublishedPath) -> Result<File, StoreError> {
+        let device = self.repo.device();
+        let dir = open_child(&self.tree, path.directory(), device)?;
+        open_regular(dir, path.filename(), device)
+    }
+
+    /// Opens a named repository metadata file at the root of the pinned sealed tree.
+    ///
+    /// # Errors
+    ///
+    /// Fails for unsafe basenames, missing or nonregular entries, or filesystem boundaries.
+    pub fn open_root_file(&self, filename: &str) -> Result<File, StoreError> {
+        if !valid_component(filename) {
+            return Err(StoreError::InvalidPath);
+        }
+        open_regular(&self.tree, filename, self.repo.device())
     }
 
     /// Reads the manifest belonging to this snapshot, not the mutable `current` link.

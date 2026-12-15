@@ -68,13 +68,15 @@ pub(super) struct Group {
     pub(super) job: Option<(JobId, Attempt)>,
     pub(super) primary: Artifact,
     pub(super) signature: Option<Artifact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) references: Vec<Artifact>,
     // A sealed file must always be carried from the old tree, even if its job
     // still has a current build directory.
     #[serde(skip)]
     pub(super) from_build: bool,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Artifact {
     pub(super) filename: FileName,
@@ -83,7 +85,7 @@ pub(super) struct Artifact {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     arch_installable: bool,
     binary_id: i64,
-    sha256: Sha256,
+    pub(super) sha256: Sha256,
     pub(super) size: u64,
     pub(super) target: String,
 }
@@ -128,6 +130,7 @@ impl Manifest {
                             target: path.as_str().to_owned(),
                         },
                         signature: None,
+                        references: Vec::new(),
                         from_build: false,
                     });
                 }
@@ -183,7 +186,13 @@ impl Manifest {
 
 impl Group {
     pub(super) fn files(&self) -> impl Iterator<Item = &Artifact> {
-        std::iter::once(&self.primary).chain(self.signature.as_ref())
+        std::iter::once(&self.primary)
+            .chain(self.signature.as_ref())
+            .chain(&self.references)
+    }
+
+    pub(super) fn debian_source(&self, format: PublishedFormat) -> bool {
+        format == PublishedFormat::Debian && self.primary.filename.as_str().ends_with(".dsc")
     }
 
     pub(super) fn source_sensitive(&self, format: PublishedFormat) -> bool {
@@ -210,6 +219,28 @@ impl Group {
             (_, Some(sidecar)) => anyhow::bail!("unexpected signature {}", sidecar.filename),
             (_, None) => {}
         }
+        if self.debian_source(format) {
+            ensure!(
+                !self.references.is_empty(),
+                "missing source references for {}",
+                self.primary.filename
+            );
+            let mut seen = HashSet::with_capacity(self.references.len());
+            for reference in &self.references {
+                ensure!(
+                    debian_source_member(&reference.filename) && seen.insert(&reference.filename),
+                    "invalid or duplicate source reference {} for {}",
+                    reference.filename,
+                    self.primary.filename
+                );
+            }
+        } else {
+            ensure!(
+                self.references.is_empty(),
+                "unexpected source references for {}",
+                self.primary.filename
+            );
+        }
         for file in self.files() {
             ensure!(
                 file.binary_id > 0,
@@ -222,19 +253,22 @@ impl Group {
     }
 }
 
-// A Debian source archive is not independently publishable: it needs a
-// validated complete .dsc reference set, which belongs to the APT generator.
 pub(super) fn kind(format: PublishedFormat, name: &FileName) -> Option<PublishedKind> {
+    let kind = PublishedPath::classify(format, name.as_str())?;
+    (format != PublishedFormat::Debian || !debian_companion(kind, name.as_str())).then_some(kind)
+}
+
+pub(super) fn debian_source_member(name: &FileName) -> bool {
     let name = name.as_str();
-    let kind = PublishedPath::classify(format, name)?;
-    if format == PublishedFormat::Debian
-        && kind == PublishedKind::SourceOrDebug
-        && !name.ends_with(".deb")
-        && !name.ends_with(".ddeb")
-    {
-        return None;
-    }
-    Some(kind)
+    PublishedPath::classify(PublishedFormat::Debian, name)
+        .is_some_and(|kind| debian_companion(kind, name))
+}
+
+fn debian_companion(kind: PublishedKind, name: &str) -> bool {
+    kind == PublishedKind::SourceOrDebug
+        && ![".deb", ".ddeb", ".dsc"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
 }
 
 impl Artifact {
@@ -267,8 +301,11 @@ impl Artifact {
         Ok(path)
     }
 
-    pub(super) fn verify(&self, file: File, buffer: &mut [u8]) -> Result<()> {
-        self.verify_remaining(HashReader::new(file), buffer)
+    pub(super) fn verify(&self, file: impl Read, buffer: &mut [u8]) -> Result<()> {
+        self.verify_remaining(
+            HashReader::new(file.take(self.size.saturating_add(1))),
+            buffer,
+        )
     }
 
     pub(super) fn verify_rpm(
@@ -293,7 +330,7 @@ impl Artifact {
         self.verify_remaining(reader, buffer)
     }
 
-    fn verify_remaining(&self, mut reader: HashReader, buffer: &mut [u8]) -> Result<()> {
+    fn verify_remaining(&self, mut reader: HashReader<impl Read>, buffer: &mut [u8]) -> Result<()> {
         while reader
             .read(buffer)
             .with_context(|| format!("reading {}", self.target))?
@@ -330,7 +367,7 @@ impl Artifact {
         self.check(package)
     }
 
-    fn check(&self, reader: HashReader) -> Result<()> {
+    fn check(&self, reader: HashReader<impl Read>) -> Result<()> {
         let sum = reader.hash.finalize();
         let hex = self.sha256.as_str().as_bytes();
         ensure!(
@@ -349,14 +386,14 @@ impl Artifact {
     }
 }
 
-struct HashReader {
-    file: File,
+struct HashReader<R> {
+    file: R,
     hash: Hasher,
     size: u64,
 }
 
-impl HashReader {
-    fn new(file: File) -> Self {
+impl<R> HashReader<R> {
+    fn new(file: R) -> Self {
         Self {
             file,
             hash: Hasher::new(),
@@ -365,7 +402,7 @@ impl HashReader {
     }
 }
 
-impl Read for HashReader {
+impl<R: Read> Read for HashReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.file.read(buf)?;
         self.hash.update(&buf[..n]);

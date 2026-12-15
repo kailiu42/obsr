@@ -5,6 +5,7 @@
 //!
 //! RFC-0001 §§4, 11; OBSR-22.
 
+mod debian;
 mod gc;
 mod metadata;
 mod policy;

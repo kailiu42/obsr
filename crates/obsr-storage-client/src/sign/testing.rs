@@ -42,6 +42,8 @@ pub enum Fault {
     Status(Code),
     /// `SignDigest` fails before producing a signature.
     BackendError,
+    /// Preparing a text signature fails; binary signing still works.
+    CleartextBackendError,
     /// `SignDigest` returns a valid signature for a different digest.
     BadSignature,
     /// No usable key resolves on `PrepareSignature`.
@@ -253,8 +255,14 @@ impl SignService for TestService {
         &self,
         request: Request<PrepareSignatureRequest>,
     ) -> Result<Response<PrepareSignatureResponse>, Status> {
-        if self.check_signing(&request)? == Fault::MissingKey {
-            return Err(Status::not_found("no usable test signing key"));
+        match self.check_signing(&request)? {
+            Fault::MissingKey => return Err(Status::not_found("no usable test signing key")),
+            Fault::CleartextBackendError if request.get_ref().r#type() == SignatureType::Text => {
+                return Err(Status::internal(
+                    "injected cleartext signing backend failure",
+                ));
+            }
+            _ => {}
         }
         if !matches!(
             request.get_ref().r#type(),

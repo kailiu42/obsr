@@ -131,6 +131,7 @@ allowed-dependencies = ["obsr-model", "obsr-config", "obsr-db", "obsr-storage-cl
 [crates.obsr-publisher]
 domain = "obsr-backend-core"
 allowed-dependencies = [
+    "obsr-buildrecipe",
     "obsr-model",
     "obsr-config",
     "obsr-db",

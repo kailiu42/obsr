@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use obsr_model::types::{ProjectName, Prp};
 use tokio::{fs, process::Command, sync::Semaphore, task, time::timeout};
 
-use crate::{policy::RepoFormat, repo_file};
+use crate::{debian, policy::RepoFormat, repo_file};
 
 mod arch;
 
@@ -19,12 +19,14 @@ const GENERATION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) enum Generator {
     RpmMd,
+    Debian,
     Arch,
 }
 
 #[derive(Debug)]
 pub(crate) enum SigningTargets {
     Repomd,
+    Release,
     Arch(Vec<PathBuf>),
 }
 
@@ -33,12 +35,14 @@ impl Generator {
         match format {
             RepoFormat::RpmMd => Some(Self::RpmMd),
             RepoFormat::Arch => Some(Self::Arch),
-            RepoFormat::Debian | RepoFormat::Apk => None,
+            RepoFormat::Debian => Some(Self::Debian),
+            RepoFormat::Apk => None,
         }
     }
 }
 
 pub(crate) struct Metadata {
+    pub debian: Option<debian::Inputs>,
     pub prp: Prp,
     pub title: String,
     pub instance: String,
@@ -57,6 +61,16 @@ impl Metadata {
         let targets = match Generator::for_format(format)
             .with_context(|| format!("no repository metadata generator for {format:?}"))?
         {
+            Generator::Debian => {
+                let tree = tree.to_owned();
+                let inputs = self.debian.context("missing Debian publication inputs")?;
+                let prp = self.prp;
+                return task::spawn_blocking(move || {
+                    debian::write(&tree, &prp, &self.instance, inputs)?;
+                    Ok((prp.into_parts().0, SigningTargets::Release))
+                })
+                .await?;
+            }
             Generator::RpmMd => {
                 self.rpm_md(tree, createrepo).await?;
                 if let Some(base) = &self.download_url {
@@ -115,25 +129,24 @@ mod tests {
     #[tokio::test]
     async fn an_unimplemented_format_never_runs_the_rpm_generator() -> Result<()> {
         let tree = tempfile::tempdir()?;
-        for format in [RepoFormat::Debian, RepoFormat::Apk] {
-            let error = Metadata {
-                prp: Prp::new("project".parse()?, "standard".parse()?),
-                title: String::new(),
-                instance: "obs.example".into(),
-                download_url: None,
-                previous_tree: None,
-                arch_packages: BTreeMap::new(),
-            }
-            .write(tree.path(), format, Path::new("/bin/false"))
-            .await
-            .expect_err("unsupported repositories must fail closed");
-            assert!(
-                error
-                    .to_string()
-                    .contains("no repository metadata generator"),
-                "{error:#}"
-            );
+        let error = Metadata {
+            debian: None,
+            prp: Prp::new("project".parse()?, "standard".parse()?),
+            title: String::new(),
+            instance: "obs.example".into(),
+            download_url: None,
+            previous_tree: None,
+            arch_packages: BTreeMap::new(),
         }
+        .write(tree.path(), RepoFormat::Apk, Path::new("/bin/false"))
+        .await
+        .expect_err("unsupported repositories must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("no repository metadata generator"),
+            "{error:#}"
+        );
         Ok(())
     }
 }
