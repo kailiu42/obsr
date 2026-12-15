@@ -1152,6 +1152,130 @@ async fn attribute_schema_enforces_scope_and_cascades_catalog_deletions() {
 }
 
 #[tokio::test]
+async fn search_migrations_upgrade_existing_catalog_and_build_usable_indexes() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    const BEFORE_SEARCH: i64 = 20261215124401;
+    const CATALOG: &str = "SELECT jsonb_build_array(to_jsonb(p), to_jsonb(k))
+        FROM projects AS p JOIN packages AS k ON k.project_id = p.id
+        ORDER BY p.id, k.id";
+
+    let fixture = TestDb::empty().await;
+    let db = fixture.db();
+    let pool = db.pool();
+    MIGRATOR
+        .run_to(BEFORE_SEARCH, pool)
+        .await
+        .expect("apply migrations before search");
+    sqlx::query(
+        "WITH shards AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src', 'source', 'https://src.test', 'https://src.test'),
+                    ('repo', 'results', 'https://repo.test', 'https://repo.test')
+             RETURNING id, kind
+         ), projects_inserted AS (
+             INSERT INTO projects (name, title, description, src_shard_id, repo_shard_id)
+             SELECT n.name, 'Legacy tools', 'Release artifacts', s.id, r.id
+             FROM shards AS s, shards AS r, (VALUES ('First'), ('Second')) AS n(name)
+             WHERE s.kind = 'src' AND r.kind = 'repo'
+             RETURNING id
+         )
+         INSERT INTO packages (project_id, name, title, description, deleted_at)
+         SELECT p.id, k.name, 'Widget manual', 'Software archive',
+                CASE WHEN k.retired THEN now() END
+         FROM projects_inserted AS p
+         CROSS JOIN (VALUES ('new_widget', false), ('new-widget', false),
+                            ('old_new_widget', true)) AS k(name, retired)",
+    )
+    .execute(pool)
+    .await
+    .expect("seed duplicate package names across projects and soft-deleted history");
+    let legacy: Vec<serde_json::Value> = sqlx::query_scalar(CATALOG)
+        .fetch_all(pool)
+        .await
+        .expect("read the legacy catalog");
+
+    let report = migrate::run(db).await.expect("upgrade the search schema");
+    assert!(
+        report
+            .newly_applied
+            .starts_with(&[20261215130000, 20261215130001])
+            && (20261215130100..=20261215130111)
+                .all(|version| report.newly_applied.contains(&version)),
+        "expected projection, backfill, extension, and index migrations: {:?}",
+        report.newly_applied
+    );
+    let catalog: Vec<serde_json::Value> = sqlx::query_scalar(CATALOG)
+        .fetch_all(pool)
+        .await
+        .expect("read the migrated catalog");
+    assert_eq!(catalog, legacy, "the upgrade must not rewrite catalog rows");
+
+    let trgm_installed: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_extension WHERE extname = 'pg_trgm')")
+            .fetch_one(pool)
+            .await
+            .expect("read extension status");
+    assert!(trgm_installed, "pg_trgm must be installed");
+
+    let unusable: Vec<String> = sqlx::query_scalar(
+        "SELECT e.index_name
+         FROM (VALUES
+             ('projects', 'projects_live_name_key', 'btree'),
+             ('packages', 'packages_live_name_key', 'btree'),
+             ('packages', 'packages_live_search_name_idx', 'btree'),
+             ('projects', 'projects_search_fts_idx', 'gin'),
+             ('packages', 'packages_search_fts_idx', 'gin'),
+             ('projects', 'projects_search_name_trgm_idx', 'gin'),
+             ('projects', 'projects_search_title_trgm_idx', 'gin'),
+             ('projects', 'projects_search_description_trgm_idx', 'gin'),
+             ('packages', 'packages_search_name_trgm_idx', 'gin'),
+             ('packages', 'packages_search_title_trgm_idx', 'gin'),
+             ('packages', 'packages_search_description_trgm_idx', 'gin'),
+             ('role_assignments', 'role_assignments_search_package_idx', 'btree'),
+             ('tasks', 'tasks_search_backfill_active_idx', 'btree'),
+             ('source_search_issues', 'source_search_issues_lookup', 'btree'),
+             ('source_search_channels', 'source_search_channels_lookup', 'btree'),
+             ('source_search_channel_binaries', 'source_search_channel_binaries_lookup', 'btree'),
+             ('published_search_entries', 'published_search_entries_lookup', 'btree'),
+             ('published_search_entries', 'published_search_entries_package', 'btree'),
+             ('published_search_entries', 'published_search_binary_file_key', 'btree')
+         ) AS e(table_name, index_name, access_method)
+         WHERE NOT EXISTS (
+             SELECT FROM pg_index AS i
+             JOIN pg_class AS c ON c.oid = i.indexrelid
+             JOIN pg_am AS am ON am.oid = c.relam
+             WHERE i.indrelid = to_regclass(e.table_name)
+               AND i.indexrelid = to_regclass(e.index_name)
+               AND am.amname = e.access_method
+               AND i.indisvalid AND i.indisready AND i.indislive
+         )
+         ORDER BY e.index_name",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read search index status");
+    assert!(unusable.is_empty(), "unusable search indexes: {unusable:?}");
+
+    let hits: Vec<String> = sqlx::query_scalar(
+        r"SELECT p.name || '/' || k.name
+          FROM projects AS p JOIN packages AS k ON k.project_id = p.id
+          WHERE p.deleted_at IS NULL AND k.deleted_at IS NULL
+            AND k.name ILIKE $1 ESCAPE E'\\'
+            AND to_tsvector('pg_catalog.simple'::regconfig, p.name || ' ' || p.title || ' ' || p.description)
+                @@ plainto_tsquery('pg_catalog.simple'::regconfig, 'legacy artifacts')
+            AND to_tsvector('pg_catalog.simple'::regconfig, k.name || ' ' || k.title || ' ' || k.description)
+                @@ plainto_tsquery('pg_catalog.simple'::regconfig, 'widget archive')
+          ORDER BY p.name, k.name",
+    )
+    .bind(r"%EW\_WID%")
+    .fetch_all(pool)
+    .await
+    .expect("search upgraded live projects and packages");
+    assert_eq!(hits, ["First/new_widget", "Second/new_widget"]);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn schema_checks_do_not_migrate_and_allow_newer_versions() {
     let fixture = TestDb::empty().await;
     let db = fixture.db();
@@ -1208,6 +1332,13 @@ async fn schema_checks_do_not_migrate_and_allow_newer_versions() {
         "attribute_instances",
         "attribute_values",
         "attribute_issues",
+        "source_search_batches",
+        "source_search_issues",
+        "source_search_channels",
+        "source_search_channel_binaries",
+        "published_search_batches",
+        "published_search_entries",
+        "search_backfill_cursor",
         "project_config_revisions",
         "project_service_revisions",
         "source_service_runs",

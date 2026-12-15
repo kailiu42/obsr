@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH repository AS MATERIALIZED (\n             SELECT id FROM repositories WHERE id = $1 FOR KEY SHARE\n         )\n         SELECT p.repository_id FROM repository r JOIN published_repos p ON p.repository_id = r.id\n         WHERE p.generation = $2 AND\n             CASE WHEN $4::boolean THEN p.current_snapshot = $3\n                  ELSE p.state = 'publishing' AND p.current_snapshot IS DISTINCT FROM $3\n             END\n         FOR NO KEY UPDATE OF p",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "repository_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "published_repos",
+            "name": "repository_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a98747a663fbd8299b8b8e32171a117267b9772c6d38474466759dfbe578c45b"
+}

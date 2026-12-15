@@ -232,6 +232,34 @@ Only disposable local services should use `database.ssl_mode: disable`.
 PostgreSQL listeners and session advisory locks require a direct connection
 or a session pooler, not a transaction pooler.
 
+### Upgrade search on an existing database
+
+1. As the migration role, run
+   `obsr-admin search preflight --config /etc/obsr/admin.yaml`. This reads the
+   catalog without installing anything. Missing search indexes are expected
+   before the upgrade; resolve unavailable `pg_trgm`, insufficient install
+   privileges, and invalid indexes before continuing. If an authorized role
+   preinstalls `pg_trgm`, its `gin_trgm_ops` operator class must be on the
+   migration role's search path.
+2. Run `obsr-admin migrate --config /etc/obsr/admin.yaml`, then rerun preflight
+   and confirm the search indexes are valid. If a concurrent index build was
+   interrupted, verify that no migration is still running and that the index
+   is invalid. Follow the corresponding migration's `DROP INDEX CONCURRENTLY`
+   recovery instruction and rerun `migrate`; do not drop a valid index.
+3. Run `obsr-admin search backfill --config /etc/obsr/admin.yaml --batch-size 250`.
+   A restart resumes the last committed batch. This queues versioned requests
+   on `search.backfill.v1`; only the projection workers with source and
+   publication volume access can complete them. `Pending` and `Completed`
+   describe current versions when scanned, including empty projections in
+   `Completed`. `Stale` counts outstanding requests superseded by source or
+   publication changes. Queuing a request does not count as completion.
+4. Deploy the projection consumers and let them process the queue. Run
+   another backfill sweep to pick up changes behind the checkpoint or retry
+   a failed request that has no completion marker. Do not enable search
+   readers for volume-backed facts until a sweep reports no pending versions.
+   Enable live producers after the new readers and consumers are ready, then
+   sweep again to catch changes during the rollout.
+
 ## Observability
 
 Initialize stderr logging once per process through `obsr-telemetry`. Explicit

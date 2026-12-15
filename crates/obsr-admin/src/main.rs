@@ -24,6 +24,8 @@ enum Command {
     Migrate(cmd::migrate::Args),
     /// Check storage consistency.
     Fsck(cmd::fsck::Args),
+    /// Inspect and backfill the search indexes and projections.
+    Search(cmd::search::Args),
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -39,6 +41,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Config(args) => cmd::config::run(args).await,
         Command::Migrate(args) => cmd::migrate::run(args).await,
         Command::Fsck(args) => cmd::fsck::run(args).await,
+        Command::Search(args) => cmd::search::run(args).await,
     }
 }
 

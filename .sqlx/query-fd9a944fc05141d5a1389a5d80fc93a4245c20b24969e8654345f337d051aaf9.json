@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE search_backfill_cursor\n         SET published = $1, after_id = $2, ceiling_id = $3,\n             pending = $4, completed = $5, enqueued = $6\n         WHERE singleton",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fd9a944fc05141d5a1389a5d80fc93a4245c20b24969e8654345f337d051aaf9"
+}
