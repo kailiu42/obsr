@@ -28,6 +28,7 @@ pub mod pool;
 pub mod publish;
 #[cfg(feature = "redis")]
 pub mod redis;
+pub mod search;
 pub mod sign;
 pub mod source;
 pub mod storage;

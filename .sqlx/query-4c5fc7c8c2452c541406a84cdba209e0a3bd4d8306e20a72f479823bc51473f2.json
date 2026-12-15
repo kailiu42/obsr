@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH package_page AS (\n            SELECT id, project_id, deleted_at FROM packages\n            WHERE NOT $1::boolean AND id > $2 AND id <= $3 ORDER BY id LIMIT $4\n        ), publication_page AS (\n            SELECT repository_id, generation, current_snapshot FROM published_repos\n            WHERE $1 AND repository_id > $2 AND repository_id <= $3\n            ORDER BY repository_id LIMIT $4\n        ), targets AS MATERIALIZED (\n            SELECT k.id, head.id AS version, NULL::text AS snapshot,\n                   b.revision_id IS NOT NULL AS complete\n            FROM package_page k JOIN projects p ON p.id = k.project_id\n            LEFT JOIN LATERAL (\n                SELECT id FROM source_revisions\n                WHERE package_id = k.id AND k.deleted_at IS NULL AND p.deleted_at IS NULL\n                ORDER BY rev DESC LIMIT 1\n            ) head ON true\n            LEFT JOIN source_search_batches b ON b.package_id = k.id AND b.revision_id = head.id\n            UNION ALL\n            SELECT pr.repository_id,\n                   CASE WHEN pr.current_snapshot IS NOT NULL AND p.deleted_at IS NULL\n                        THEN pr.generation END,\n                   pr.current_snapshot, b.snapshot IS NOT NULL\n            FROM publication_page pr JOIN repositories r ON r.id = pr.repository_id\n            JOIN projects p ON p.id = r.project_id\n            LEFT JOIN published_search_batches b ON b.repository_id = pr.repository_id\n                                                AND b.snapshot = pr.current_snapshot\n        ), missing AS (\n            SELECT id, version, snapshot, CASE WHEN snapshot IS NULL\n                   THEN 'source:' || id || ':' || version\n                   ELSE 'published:' || id || ':' || version || ':' || snapshot END AS key\n            FROM targets WHERE version IS NOT NULL AND NOT complete\n        ), unqueued AS MATERIALIZED (\n            SELECT m.* FROM missing m WHERE NOT EXISTS (\n                SELECT FROM tasks t WHERE t.queue = 'search.backfill.v1'\n                AND t.state IN ('pending', 'running') AND t.unique_key = m.key\n            )\n        ), queued AS (\n            SELECT q.inserted FROM unqueued m\n            CROSS JOIN LATERAL obsr_task_enqueue(\n                'search.backfill.v1', 'search.backfill.v1',\n                CASE WHEN m.snapshot IS NULL\n                     THEN jsonb_build_object('kind', 'source', 'package_id', m.id,\n                                             'revision_id', m.version)\n                     ELSE jsonb_build_object('kind', 'published', 'repository_id', m.id,\n                                             'generation', m.version, 'snapshot', m.snapshot) END,\n                0::smallint, NULL, 10, m.key\n            ) q\n        )\n        SELECT max(id) AS last_id,\n               count(*) FILTER (WHERE version IS NOT NULL AND NOT complete) AS \"pending!\",\n               count(*) FILTER (WHERE version IS NOT NULL AND complete) AS \"completed!\",\n               (SELECT count(*) FROM queued WHERE inserted) AS \"enqueued!\"\n        FROM targets\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "last_id",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "pending!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "completed!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "enqueued!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "4c5fc7c8c2452c541406a84cdba209e0a3bd4d8306e20a72f479823bc51473f2"
+}

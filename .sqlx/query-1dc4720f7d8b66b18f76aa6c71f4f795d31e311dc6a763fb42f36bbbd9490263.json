@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH batch AS (\n               INSERT INTO published_search_batches (repository_id, snapshot)\n               VALUES ($1, $2) ON CONFLICT DO NOTHING\n               RETURNING repository_id, snapshot\n           ), entries AS (\n               INSERT INTO published_search_entries (\n                   repository_id, snapshot, kind, arch, filename, name, version, versrel,\n                   package_id, path_repository_id, version_sort_key\n               )\n               SELECT b.repository_id, b.snapshot, e.kind, e.arch, e.filename, e.name,\n                      e.version, e.versrel, e.package_id, e.path_repository_id, e.version_sort_key\n               FROM batch b CROSS JOIN ROWS FROM (\n                   jsonb_to_recordset($3::jsonb) AS (\n                       kind text, arch text, filename text, name text, version text, versrel text,\n                       package_id bigint, path_repository_id bigint\n                   ),\n                   unnest($4::bytea[])\n               ) AS e(\n                   kind, arch, filename, name, version, versrel,\n                   package_id, path_repository_id, version_sort_key\n               )\n           )\n           SELECT EXISTS (SELECT 1 FROM batch) AS \"inserted!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "inserted!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Jsonb",
+        "ByteaArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1dc4720f7d8b66b18f76aa6c71f4f795d31e311dc6a763fb42f36bbbd9490263"
+}
