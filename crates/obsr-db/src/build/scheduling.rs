@@ -366,12 +366,25 @@ pub async fn load_package_publication_flags(
     for row in rows {
         // Only the unmatched row of a live project lacks these three fields.
         if let (Some(package), Some(kind), Some(state)) = (row.package, row.kind, row.state) {
-            packages.entry(package.try_into()?).or_default().push(
-                meta::decode_flag(kind, state, row.repository, row.arch).map_err(meta_error)?,
-            );
+            let (package, flag) =
+                decode_package_publication_flag(package, kind, state, row.repository, row.arch)?;
+            packages.entry(package).or_default().push(flag);
         }
     }
     Ok(Some(packages))
+}
+
+fn decode_package_publication_flag(
+    package: String,
+    kind: String,
+    state: String,
+    repository: Option<String>,
+    arch: Option<String>,
+) -> Result<(PackageName, FlagSpec), BuildError> {
+    Ok((
+        package.try_into()?,
+        meta::decode_flag(kind, state, repository, arch).map_err(meta_error)?,
+    ))
 }
 
 async fn load_project_links(
@@ -602,4 +615,41 @@ pub async fn recent_builds(
         })
     })
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BuildError, decode_package_publication_flag};
+
+    #[test]
+    fn publication_flags_reject_invalid_stored_names() {
+        for (package, repository) in [("", None), ("pkg", Some(String::new()))] {
+            let result = decode_package_publication_flag(
+                package.into(),
+                "publish".into(),
+                "enable".into(),
+                repository,
+                None,
+            );
+            assert!(
+                matches!(result, Err(BuildError::Name(_))),
+                "expected a stored name error for package {package:?}, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn publication_flags_reject_invalid_stored_state() {
+        let result = decode_package_publication_flag(
+            "pkg".into(),
+            "sourceaccess".into(),
+            "invalid".into(),
+            None,
+            None,
+        );
+        assert!(
+            matches!(result, Err(BuildError::Encoding(_))),
+            "expected a stored setting error, got {result:?}"
+        );
+    }
 }
