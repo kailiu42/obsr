@@ -1,0 +1,100 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, name, description, value_count, allowed, defaults, issue_list\n             FROM attribute_types WHERE namespace_id = $1 ORDER BY name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "attribute_types",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attribute_types",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "description",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attribute_types",
+            "name": "description"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "value_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "attribute_types",
+            "name": "value_count"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "allowed",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "attribute_types",
+            "name": "allowed"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "defaults",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "attribute_types",
+            "name": "defaults"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "issue_list",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "attribute_types",
+            "name": "issue_list"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "71a22d7c9964484fa9351332a31c0132a256c80375cc40c9d3b23c979cd0db05"
+}

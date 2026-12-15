@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO users (login) VALUES ('editor'), ('reviewer')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "e414084c020d7f44532409061f135fdaa2412cd5f55a8ca7a27bee3a5296a91b"
+}

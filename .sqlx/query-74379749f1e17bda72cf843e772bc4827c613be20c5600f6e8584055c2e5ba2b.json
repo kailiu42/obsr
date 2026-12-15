@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO attribute_values (instance_id, position, value)\n         VALUES ($1, 0, 'repeated'), ($1, 1, 'repeated')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "74379749f1e17bda72cf843e772bc4827c613be20c5600f6e8584055c2e5ba2b"
+}

@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO attribute_types\n                 (namespace_id, name, description, value_count, allowed, defaults, issue_list)\n             VALUES ($1, $2, $3, $4, $5, $6, $7)\n             ON CONFLICT (namespace_id, name) DO UPDATE SET\n                 description = EXCLUDED.description,\n                 value_count = EXCLUDED.value_count,\n                 allowed = EXCLUDED.allowed,\n                 defaults = EXCLUDED.defaults,\n                 issue_list = EXCLUDED.issue_list\n             RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "attribute_types",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Int8",
+        "TextArray",
+        "TextArray",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "be4031c3a84445a8fd4e29668e67b71171feba3083a4c92ada4fa697f518c33b"
+}

@@ -1,4 +1,4 @@
-//! Independent revision history for project and package `_meta` XML.
+//! Shared `_meta` and `_attribute` history for each project or package.
 //!
 //! Callers render the XML and update normalized metadata in the same transaction
 //! as the snapshot. Stored bytes are never re-rendered. Callers authorize access
@@ -38,6 +38,8 @@ impl MetaOwner {
 pub enum MetaFileName {
     /// The owner's `_meta` XML document.
     Meta,
+    /// All explicit attributes, including binaries for a package.
+    Attribute,
 }
 
 impl MetaFileName {
@@ -46,6 +48,7 @@ impl MetaFileName {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Meta => "_meta",
+            Self::Attribute => "_attribute",
         }
     }
 }
@@ -222,15 +225,17 @@ pub trait MetaRevisionRepository: Send + Sync {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PgMetaRevisions;
 
-impl MetaRevisionRepository for PgMetaRevisions {
-    async fn commit(
+impl PgMetaRevisions {
+    /// `project_id` must come from `lock_owner` in the same transaction.
+    pub(super) async fn replace_locked_file(
         &self,
         tx: &mut PgTransaction<'_>,
         owner: MetaOwner,
+        project_id: i64,
+        file: MetaFileName,
         new: NewMetaRevision<'_>,
     ) -> Result<MetaTree, MetaRevisionError> {
         let requestid = new.request_id.map(i64::try_from).transpose()?;
-        let project_id = lock_owner(tx, owner).await?;
         let (project_owner, package_id) = owner.ids();
         // Read a fresh snapshot after acquiring the lock, including if it waited
         // for a concurrent writer to commit.
@@ -251,7 +256,7 @@ impl MetaRevisionRepository for PgMetaRevisions {
             .map_or(0, |row| row.rev)
             .checked_add(1)
             .ok_or(MetaRevisionError::RevisionExhausted)?;
-        let name = MetaFileName::Meta.as_str();
+        let name = file.as_str();
         let digest = sqlx::query!(
             "WITH replacement AS (SELECT md5($1::bytea) AS md5, $2::text COLLATE \"C\" AS name),
                   manifest AS (
@@ -326,6 +331,19 @@ impl MetaRevisionRepository for PgMetaRevisions {
                 .map(MetaFileInfo::try_from)
                 .collect::<Result<_, _>>()?,
         })
+    }
+}
+
+impl MetaRevisionRepository for PgMetaRevisions {
+    async fn commit(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        owner: MetaOwner,
+        new: NewMetaRevision<'_>,
+    ) -> Result<MetaTree, MetaRevisionError> {
+        let project_id = lock_owner(tx, owner).await?;
+        self.replace_locked_file(tx, owner, project_id, MetaFileName::Meta, new)
+            .await
     }
 
     async fn get_tree(
@@ -420,7 +438,7 @@ impl MetaRevisionRepository for PgMetaRevisions {
     }
 }
 
-async fn lock_owner(
+pub(super) async fn lock_owner(
     tx: &mut PgTransaction<'_>,
     owner: MetaOwner,
 ) -> Result<i64, MetaRevisionError> {
@@ -531,6 +549,7 @@ impl TryFrom<FileInfoRow> for MetaFileInfo {
     fn try_from(row: FileInfoRow) -> Result<Self, Self::Error> {
         let name = match row.name.as_str() {
             "_meta" => MetaFileName::Meta,
+            "_attribute" => MetaFileName::Attribute,
             _ => return Err(MetaRevisionError::UnknownMetaFile(row.name)),
         };
         Ok(Self {
@@ -549,12 +568,12 @@ mod tests {
     #[test]
     fn rejects_unknown_stored_file_names() {
         let error = MetaFileInfo::try_from(FileInfoRow {
-            name: "_attribute".into(),
+            name: "_unknown".into(),
             md5: "d41d8cd98f00b204e9800998ecf8427e".into(),
             size: 0,
             mtime: OffsetDateTime::UNIX_EPOCH,
         })
         .expect_err("an unsupported name must not be reported as _meta");
-        assert!(matches!(error, MetaRevisionError::UnknownMetaFile(name) if name == "_attribute"));
+        assert!(matches!(error, MetaRevisionError::UnknownMetaFile(name) if name == "_unknown"));
     }
 }

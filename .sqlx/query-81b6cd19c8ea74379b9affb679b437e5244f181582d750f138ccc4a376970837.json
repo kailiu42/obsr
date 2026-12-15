@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO attribute_rules (namespace_id, type_id, position, user_id, group_id, role)\n         SELECT $1, $2, input.position - 1, u.id, g.id, input.role\n         FROM unnest($3::text[], $4::text[], $5::text[]) WITH ORDINALITY\n             AS input(login, title, role, position)\n         LEFT JOIN users u ON u.login = input.login\n         LEFT JOIN groups g ON g.title = input.title\n         WHERE (input.login IS NULL OR u.id IS NOT NULL)\n           AND (input.title IS NULL OR g.id IS NOT NULL)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "81b6cd19c8ea74379b9affb679b437e5244f181582d750f138ccc4a376970837"
+}
