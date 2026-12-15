@@ -469,3 +469,28 @@ SELECT p.name, k.name
    )
  ORDER BY p.name, k.name
  LIMIT $5 OFFSET $6";
+
+#[cfg(test)]
+mod tests {
+    use super::{OwnerError, assignment};
+
+    #[test]
+    fn owner_assignment_rejects_unknown_role() {
+        assert!(matches!(
+            assignment("unknown", Some("alice".into()), None),
+            Err(OwnerError::InvalidAssignment)
+        ));
+    }
+
+    #[test]
+    fn owner_assignment_requires_exactly_one_principal() {
+        assert!(matches!(
+            assignment("maintainer", None, None),
+            Err(OwnerError::InvalidAssignment)
+        ));
+        assert!(matches!(
+            assignment("maintainer", Some("alice".into()), Some("owners".into())),
+            Err(OwnerError::InvalidAssignment)
+        ));
+    }
+}
