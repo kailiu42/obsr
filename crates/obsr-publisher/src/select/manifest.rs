@@ -392,6 +392,13 @@ pub(crate) async fn prove_groups(
     Ok(())
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("missing build provenance for {file} (binary ID {binary_id})")]
+pub(crate) struct MissingFileProvenance {
+    file: String,
+    binary_id: i64,
+}
+
 pub(super) fn require_file_provenance(
     result: ProvenanceMatch,
     file: &str,
@@ -399,9 +406,11 @@ pub(super) fn require_file_provenance(
 ) -> Result<(i64, JobAttempt)> {
     match result {
         ProvenanceMatch::Verified { package_id, job } => Ok((package_id, job)),
-        ProvenanceMatch::Missing => {
-            bail!("missing build provenance for {file} (binary ID {binary_id})")
+        ProvenanceMatch::Missing => Err(MissingFileProvenance {
+            file: file.to_owned(),
+            binary_id,
         }
+        .into()),
         ProvenanceMatch::Mismatch => {
             bail!("conflicting build provenance for {file} (binary ID {binary_id})")
         }

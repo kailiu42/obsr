@@ -267,7 +267,9 @@ or a session pooler, not a transaction pooler.
    against the same volume.
    Deploy `srcstore` on all source shards and let the consumers process the
    queue. Run another backfill sweep to pick up changes behind the checkpoint
-   or retry requests that did not complete.
+   or retry requests that did not complete. A served v1 snapshot whose files
+   have matching build receipts can be backfilled in place without another
+   build or publication. Only metadata present in that snapshot is indexed.
 5. For cutover, pause and drain writes that change source HEADs, publication
    pointers or which objects are live. Keep projection consumers running.
    With a single backfill operator, finish any interrupted sweep, then run
