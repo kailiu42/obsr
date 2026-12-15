@@ -281,6 +281,51 @@ fn trigger_error(response: &TestResponse, status: StatusCode, code: &str) {
 }
 
 #[tokio::test]
+async fn osc_create_command_is_optional_but_must_be_unique_and_exact() {
+    let f = Fixture::start().await;
+    let default = f.issue("?cmd=create").await;
+    let bound = f
+        .issue("?cmd=create&operation=rebuild&project=Example&package=pkg")
+        .await;
+    for query in [
+        "cmd=",
+        "cmd=delete",
+        "cmd=create&cmd=create",
+        "cmd=create&extra=1",
+    ] {
+        let response = manage(
+            &f.router,
+            Method::POST,
+            &format!("{ALICE_TOKENS}?{query}"),
+            ALICE,
+            "",
+        )
+        .await;
+        response.assert_error(StatusCode::BAD_REQUEST, "invalid_parameter");
+    }
+
+    let response = manage(&f.router, Method::GET, ALICE_TOKENS, ALICE, "").await;
+    assert_redacted(&response, &bound.value);
+    let list = token_list(&response, &default);
+    let root = list.root_element();
+    assert_eq!(root.attribute("count"), Some("2"));
+    let mut entries = root.children().filter(|node| node.has_tag_name("entry"));
+    let service = entries.next().expect("default token");
+    assert_eq!(
+        service.attribute("id"),
+        Some(default.id.to_string().as_str())
+    );
+    assert_eq!(service.attribute("kind"), Some("runservice"));
+    let rebuild = entries.next().expect("bound token");
+    assert_eq!(rebuild.attribute("id"), Some(bound.id.to_string().as_str()));
+    assert_eq!(rebuild.attribute("kind"), Some("rebuild"));
+    assert_eq!(rebuild.attribute("project"), Some("Example"));
+    assert_eq!(rebuild.attribute("package"), Some("pkg"));
+    assert!(entries.next().is_none());
+    f.close().await;
+}
+
+#[tokio::test]
 async fn management_is_owner_scoped_and_plaintext_is_returned_only_on_issue() {
     let f = Fixture::start().await;
     let router = &f.router;
