@@ -41,6 +41,8 @@ fn load_sample<T: ComponentConfig>(
     vars: &[(&str, &str)],
 ) -> Result<T, ConfigError> {
     let dir = tempdir().expect("temporary config directory");
+    // This fixture exercises buildinfo independently of the optional API key ring.
+    fields(&mut sample).remove("trigger_tokens");
     for (pointer, contents) in [
         ("/database/password_file", "sample-test-only\n"),
         ("/redis/password_file", "sample-test-only\n"),
