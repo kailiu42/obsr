@@ -437,6 +437,82 @@ async fn arch_carries_sealed_pairs_and_withdraws_them_without_finished_inputs() 
     Ok(())
 }
 
+#[tokio::test]
+async fn renamed_debug_packages_require_sourceaccess_on_fresh_and_sealed_inputs() -> Result<()> {
+    let f = Fixture::start().await?;
+    let normal = SignedPackage::new(&f, CORE, core(b"executable")?).await?;
+    let debug = SignedPackage::new(
+        &f,
+        "symbols-2-1-x86_64.pkg.tar.gz",
+        gzip(&package_tar("tool-debug", X86, b"debug symbols")?)?,
+    )
+    .await?;
+    let results = [normal.results(), debug.results()].concat();
+    // The importer demotes the debug header to Other, not its ordinary sibling.
+    let publish_inputs = async |version| {
+        f.replace_classified(
+            X86,
+            version,
+            &[(PACKAGE, &results)],
+            RepoStateCode::Finished,
+            &[debug.filename],
+        )
+        .await?;
+        f.replace(ARM, version, &[], RepoStateCode::Finished)
+            .await?;
+        set_policy(&f, ARCH, &[X86, ARM]).await?;
+        f.publisher.publish(f.id, None).await
+    };
+    publish_inputs(1).await?;
+    let key = public_key(&f)?;
+    let initial = f.current()?.join("tree").join(X86);
+    debug.assert_served(&initial, &key)?;
+    assert!(
+        indexes(&initial, &key)?
+            .0
+            .contains_key("tool-debug-2-1/desc")
+    );
+
+    let assert_filtered = || -> Result<()> {
+        let dir = f.current()?.join("tree").join(X86);
+        normal.assert_served(&dir, &key)?;
+        debug.assert_absent(&dir)?;
+        let (db, files) = indexes(&dir, &key)?;
+        assert!(db.contains_key("tool-core-2-1/desc"));
+        assert!(files.contains_key("tool-core-2-1/files"));
+        assert!(!db.contains_key("tool-debug-2-1/desc"));
+        assert!(!files.contains_key("tool-debug-2-1/desc"));
+        assert!(!files.contains_key("tool-debug-2-1/files"));
+        Ok(())
+    };
+    // Carry both pairs while allowed, then tighten live permissions while
+    // neither architecture can vote. Only the sealed manifest is available.
+    fs::remove_dir_all(f.build(X86))?;
+    update_checkpoint(&f, X86, |state| state.state = RepoStateCode::Broken).await?;
+    let arm = SignedPackage::new(
+        &f,
+        "manual-2-1-any.pkg.tar.gz",
+        gzip(&package_tar("manual", "any", b"manual")?)?,
+    )
+    .await?;
+    f.replace(ARM, 2, &arm.results(), RepoStateCode::Finished)
+        .await?;
+    set_policy(&f, ARCH, &[X86, ARM]).await?;
+    f.publisher.publish(f.id, None).await?;
+    arm.assert_served(&f.current()?.join("tree").join(ARM), &key)?;
+    debug.assert_served(&f.current()?.join("tree").join(X86), &key)?;
+    super::disable_sourceaccess(&f).await?;
+    update_checkpoint(&f, ARM, |state| state.state = RepoStateCode::Broken).await?;
+    record_withdrawal(&f, &f.target(ARM)?, None).await?;
+    f.publisher.publish(f.id, None).await?;
+    assert_filtered()?;
+
+    publish_inputs(3).await?;
+    assert_filtered()?;
+    f.close().await;
+    Ok(())
+}
+
 async fn assert_failed_switch(f: &Fixture, good: &PublishedRepo, current: &Path) -> Result<()> {
     f.publisher
         .publish(f.id, Some(good.generation))

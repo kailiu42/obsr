@@ -111,9 +111,7 @@ async fn publishes_once_and_carries_over_only_the_last_finished_view() -> Result
     Ok(())
 }
 
-#[tokio::test]
-async fn package_sourceaccess_filters_before_deduplicating_same_content() -> Result<()> {
-    let f = Fixture::start().await?;
+async fn disable_sourceaccess(f: &Fixture) -> Result<()> {
     let mut protected = PackageMetaSpec::default();
     protected.children.flags.push(FlagSpec {
         kind: FlagKind::SourceAccess,
@@ -126,7 +124,13 @@ async fn package_sourceaccess_filters_before_deduplicating_same_content() -> Res
         .replace_meta(&mut tx, f.package_id, &protected)
         .await?;
     tx.commit().await?;
+    Ok(())
+}
 
+#[tokio::test]
+async fn package_sourceaccess_filters_before_deduplicating_same_content() -> Result<()> {
+    let f = Fixture::start().await?;
+    disable_sourceaccess(&f).await?;
     let private = [
         ("src", "pkg-1-1.src.rpm"),
         ("nosrc", "pkg-1-1.nosrc.rpm"),
