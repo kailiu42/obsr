@@ -14,8 +14,9 @@ use sqlx::postgres::PgTransaction;
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
+use super::binaries::BinaryFile;
 use super::meta::meta_md5;
-use super::{BuildError, ReaperEpoch, SchedulerEpoch, Target, history};
+use super::{BuildError, ReaperEpoch, SchedulerEpoch, Target, history, provenance};
 use crate::dispatch::DispatchQueue;
 use crate::error::constraint;
 use crate::events::{self, NewEvent};
@@ -521,6 +522,9 @@ pub trait BuildJobRepository: Sync {
     ) -> impl Future<Output = Result<Option<JobAttempt>, BuildError>> + Send;
 
     /// Creates a runnable job and queues its dispatch notification in the same transaction.
+    ///
+    /// This legacy entry point does not bind a source owner. Use
+    /// [`PgBuildJobs::create_with_producer`] when scheduling new work with provenance.
     fn create(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -645,6 +649,9 @@ pub trait BuildJobRepository: Sync {
     ) -> impl Future<Output = Result<Vec<BuildImport>, BuildError>> + Send;
 
     /// Finishes import and records history and the outbox event as one atomic write.
+    ///
+    /// A successful job scheduled with a source owner requires
+    /// [`PgBuildJobs::mark_imported_with_files`] instead.
     fn mark_imported(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -674,6 +681,47 @@ pub trait BuildJobRepository: Sync {
 /// Stateless PostgreSQL repository for build jobs.
 #[derive(Debug, Clone, Copy)]
 pub struct PgBuildJobs;
+
+impl PgBuildJobs {
+    /// Schedules a job with the stable base package selected by source resolution.
+    ///
+    /// The source owner can belong to a linked project, and every flavor of that
+    /// package uses its base ID. The destination repository never selects the owner.
+    ///
+    /// # Errors
+    ///
+    /// Rejects stale leadership, a deleted or mismatched owner, and invalid job data.
+    /// Returns database errors without committing the caller's transaction.
+    pub async fn create_with_producer(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        epoch: &SchedulerEpoch,
+        job: NewBuildJob<'_>,
+        package_id: i64,
+    ) -> Result<JobId, BuildError> {
+        create_job(tx, epoch, job, Some(package_id)).await
+    }
+
+    /// Finishes a claimed import and records the exact indexed files for a bound success.
+    ///
+    /// Call in the `claim_imports` transaction, after replacing the producer's result
+    /// with `files`. Supply the final files (including signing outputs) with the build
+    /// attempt as their origin. A failed build or an empty successful result uses
+    /// an empty slice. A legacy, unbound job settles without evidence.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a stale settlement or conflicting file set. On any error, roll back the
+    /// caller's transaction to discard the index replacement alongside the settlement.
+    pub async fn mark_imported_with_files(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        job: JobAttempt,
+        files: &[BinaryFile],
+    ) -> Result<(), BuildError> {
+        settle_import(tx, job, Some(files)).await
+    }
+}
 
 impl BuildJobRepository for PgBuildJobs {
     async fn dispatch_inputs(
@@ -804,44 +852,7 @@ impl BuildJobRepository for PgBuildJobs {
         epoch: &SchedulerEpoch,
         job: NewBuildJob<'_>,
     ) -> Result<JobId, BuildError> {
-        epoch.fence_arch(tx, &job.target.arch).await?;
-        if &meta_md5(job.meta) != job.meta_md5 {
-            return Err(BuildError::InvalidInput);
-        }
-        let id = sqlx::query_scalar!(
-            "INSERT INTO build_jobs
-                 (repository_id, arch, package_name, repo_shard_id, job_name, srcmd5,
-                  verifymd5, rev, versrel, bcnt, reason, buildinfo, constraints, sign, epoch,
-                  dispatch_score, meta, meta_md5)
-             SELECT r.id, $2, $3, p.repo_shard_id, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                    $14, $15, $16, $17
-             FROM repositories r JOIN projects p ON p.id = r.project_id
-             WHERE r.id = $1 AND p.deleted_at IS NULL
-             RETURNING id",
-            job.target.repository_id,
-            job.target.arch.as_str(),
-            job.package_name.as_str(),
-            job.job_name,
-            job.srcmd5.as_str(),
-            job.verifymd5.map(SrcMd5::as_str),
-            job.rev.map(RevSpec::as_str),
-            job.versrel,
-            job.bcnt,
-            job.reason,
-            job.buildinfo,
-            job.constraints,
-            job.sign,
-            epoch.epoch,
-            job.dispatch_score,
-            job.meta,
-            job.meta_md5.as_str(),
-        )
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(job_write)?
-        .ok_or(BuildError::InvalidInput)?;
-        notify_job(tx, job.target.arch.as_str(), false).await?;
-        Ok(JobId::new(id))
+        create_job(tx, epoch, job, None).await
     }
 
     async fn update_dispatch_scores(
@@ -1258,25 +1269,7 @@ impl BuildJobRepository for PgBuildJobs {
         tx: &mut PgTransaction<'_>,
         job: JobAttempt,
     ) -> Result<(), BuildError> {
-        use sqlx::Acquire as _;
-
-        let (id, attempt) = job.db()?;
-        let mut import = tx.begin().await?;
-        let updated = sqlx::query!(
-            "UPDATE build_jobs SET state = 'done', updated_at = clock_timestamp()
-             WHERE id = $1 AND attempt = $2 AND state = 'finished'",
-            id,
-            attempt,
-        )
-        .execute(&mut *import)
-        .await
-        .map_err(job_write)?;
-        if updated.rows_affected() == 0 {
-            return Err(BuildError::InvalidTransition);
-        }
-        history::record_settlement(&mut import, id, attempt, history::Settlement::Imported).await?;
-        import.commit().await?;
-        Ok(())
+        settle_import(tx, job, None).await
     }
 
     async fn mark_failed(
@@ -1339,6 +1332,114 @@ impl BuildJobRepository for PgBuildJobs {
         .await?;
         Ok(deleted.rows_affected())
     }
+}
+
+async fn create_job(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    job: NewBuildJob<'_>,
+    package_id: Option<i64>,
+) -> Result<JobId, BuildError> {
+    epoch.fence_arch(tx, &job.target.arch).await?;
+    if &meta_md5(job.meta) != job.meta_md5 {
+        return Err(BuildError::InvalidInput);
+    }
+    if let Some(package_id) = package_id {
+        let producer = job.package_name.as_str();
+        // Generated products and patchinfos contain a colon in the source name itself.
+        let base = producer
+            .split_once(':')
+            .filter(|(base, _)| !matches!(*base, "_product" | "_patchinfo"))
+            .map_or(producer, |(base, _)| base);
+        // Lock in the source mutation order: project before package.
+        sqlx::query_scalar!(
+            "WITH live_project AS MATERIALIZED (
+                 SELECT p.id FROM projects p JOIN packages k ON k.project_id = p.id
+                 WHERE k.id = $1 AND p.deleted_at IS NULL FOR SHARE OF p
+             )
+             SELECT k.id FROM live_project p JOIN packages k ON k.project_id = p.id
+             WHERE k.id = $1 AND k.name = $2 AND k.deleted_at IS NULL FOR SHARE OF k",
+            package_id,
+            base,
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(BuildError::InvalidInput)?;
+    }
+    let id = sqlx::query_scalar!(
+        "INSERT INTO build_jobs
+             (repository_id, arch, package_name, repo_shard_id, job_name, srcmd5,
+              verifymd5, rev, versrel, bcnt, reason, buildinfo, constraints, sign, epoch,
+              dispatch_score, meta, meta_md5)
+         SELECT r.id, $2, $3, p.repo_shard_id, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+                $14, $15, $16, $17
+         FROM repositories r JOIN projects p ON p.id = r.project_id
+         WHERE r.id = $1 AND p.deleted_at IS NULL
+         RETURNING id",
+        job.target.repository_id,
+        job.target.arch.as_str(),
+        job.package_name.as_str(),
+        job.job_name,
+        job.srcmd5.as_str(),
+        job.verifymd5.map(SrcMd5::as_str),
+        job.rev.map(RevSpec::as_str),
+        job.versrel,
+        job.bcnt,
+        job.reason,
+        job.buildinfo,
+        job.constraints,
+        job.sign,
+        epoch.epoch,
+        job.dispatch_score,
+        job.meta,
+        job.meta_md5.as_str(),
+    )
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(job_write)?
+    .ok_or(BuildError::InvalidInput)?;
+    if let Some(package_id) = package_id {
+        sqlx::query!(
+            "INSERT INTO build_job_producers (job_id, package_id) VALUES ($1, $2)",
+            id,
+            package_id,
+        )
+        .execute(&mut **tx)
+        .await?;
+    }
+    notify_job(tx, job.target.arch.as_str(), false).await?;
+    Ok(JobId::new(id))
+}
+
+async fn settle_import(
+    tx: &mut PgTransaction<'_>,
+    job: JobAttempt,
+    files: Option<&[BinaryFile]>,
+) -> Result<(), BuildError> {
+    use sqlx::Acquire as _;
+
+    let (id, attempt) = job.db()?;
+    let mut import = tx.begin().await?;
+    let needs_evidence = sqlx::query_scalar!(
+        r#"UPDATE build_jobs SET state = 'done', updated_at = clock_timestamp()
+           WHERE id = $1 AND attempt = $2 AND state = 'finished'
+           RETURNING (result = 'succeeded' AND EXISTS (
+               SELECT FROM build_job_producers p WHERE p.job_id = build_jobs.id
+           )) AS "needs_evidence!""#,
+        id,
+        attempt,
+    )
+    .fetch_optional(&mut *import)
+    .await
+    .map_err(job_write)?
+    .ok_or(BuildError::InvalidTransition)?;
+    if needs_evidence {
+        let files = files.ok_or(BuildError::Conflict)?;
+        provenance::record_files(&mut import, job, files).await?;
+    }
+    history::record_settlement(&mut import, id, attempt, history::Settlement::Imported).await?;
+    import.commit().await?;
+    Ok(())
 }
 
 enum CancelScope {

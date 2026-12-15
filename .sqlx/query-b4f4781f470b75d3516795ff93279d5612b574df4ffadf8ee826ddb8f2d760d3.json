@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH live_project AS MATERIALIZED (\n                 SELECT p.id FROM projects p JOIN packages k ON k.project_id = p.id\n                 WHERE k.id = $1 AND p.deleted_at IS NULL FOR SHARE OF p\n             )\n             SELECT k.id FROM live_project p JOIN packages k ON k.project_id = p.id\n             WHERE k.id = $1 AND k.name = $2 AND k.deleted_at IS NULL FOR SHARE OF k",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b4f4781f470b75d3516795ff93279d5612b574df4ffadf8ee826ddb8f2d760d3"
+}

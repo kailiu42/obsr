@@ -156,6 +156,8 @@ async fn arch_fixture(companion: CompanionOrigin) -> Fixture {
         .list_package(&mut tx, &target, &producer)
         .await
         .expect("read indexed Arch pair");
+    let ids: Vec<_> = files.iter().map(|binary| binary.id).collect();
+    seed_provenance(&mut tx, input.package_id, &ids).await;
     tx.commit().await.expect("commit signed source fixture");
     fixture.plan.inputs[0].generation = generation;
     fixture.plan.inputs[0].files = files

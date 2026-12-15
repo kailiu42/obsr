@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH source AS (\n               SELECT j.repository_id, j.arch, j.package_name, j.id, j.attempt, p.package_id\n               FROM build_jobs j JOIN build_job_producers p ON p.job_id = j.id\n               WHERE j.id = $1\n           ), current_files AS MATERIALIZED (\n               SELECT b.id AS binary_id, b.repository_id, b.arch, b.package_name AS producer,\n                      s.package_id, b.job_id, b.job_attempt, b.sha256, b.size, b.filename,\n                      s.id AS expected_job, s.attempt AS expected_attempt\n               FROM source s JOIN binaries b ON (b.repository_id, b.arch, b.package_name)\n                                               = (s.repository_id, s.arch, s.package_name)\n               FOR SHARE OF b\n           ), matched AS (\n               SELECT b.binary_id, b.repository_id, b.arch, b.producer, b.package_id,\n                      b.job_id, b.job_attempt, b.sha256, b.size\n               FROM current_files b JOIN unnest($2::text[], $3::text[], $4::bigint[])\n                   AS f(filename, sha256, size) USING (filename, sha256, size)\n               WHERE (b.job_id, b.job_attempt) = (b.expected_job, b.expected_attempt)\n           ), inserted AS (\n               INSERT INTO binary_provenance\n                   (binary_id, repository_id, arch, producer, package_id, job_id, job_attempt, sha256, size)\n               SELECT * FROM matched\n               ON CONFLICT (binary_id) DO NOTHING\n               RETURNING binary_id\n           )\n           SELECT (\n               (SELECT count(*) FROM current_files) = cardinality($2)\n               AND (SELECT count(*) FROM inserted) +\n                   (SELECT count(DISTINCT m.binary_id) FROM matched m\n                    JOIN binary_provenance p USING (binary_id)\n                    WHERE (p.repository_id, p.arch, p.producer, p.package_id, p.job_id,\n                           p.job_attempt, p.sha256, p.size)\n                        = (m.repository_id, m.arch, m.producer, m.package_id, m.job_id,\n                           m.job_attempt, m.sha256, m.size))\n                   = cardinality($2)\n           ) AS \"complete!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "complete!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "TextArray",
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ff2baeb8bd89cb62fc98bb4e4079a7f4003c74a5f922516e816099f5c6034623"
+}
