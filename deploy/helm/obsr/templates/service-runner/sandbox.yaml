@@ -1,0 +1,32 @@
+{{- if .Values.serviceRunner.enabled -}}
+{{- include "obsr.serviceRunner.validate" . -}}
+{{- $namespace := .Values.serviceRunner.sandbox.namespace -}}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $namespace | quote }}
+  annotations:
+    # Keep the isolation boundary when disabling/uninstalling the runner.
+    # Only remove it once all sandbox Pods have been removed.
+    helm.sh/resource-policy: keep
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: runner
+  namespace: {{ $namespace | quote }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: source-service-transfer-ca
+  namespace: {{ $namespace | quote }}
+data:
+  ca.crt: |
+    {{- .Values.serviceRunner.transfer.caBundle | nindent 4 }}
+{{- end }}

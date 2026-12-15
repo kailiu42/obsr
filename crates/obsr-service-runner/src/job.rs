@@ -1,0 +1,1548 @@
+//! The controller's Kubernetes API boundary and fixed source-service Job template.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::future::{Future, ready};
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::time::Duration;
+
+use reqwest::{Client, Method, Response, StatusCode};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tokio::time::{sleep, timeout};
+use url::Url;
+use uuid::Uuid;
+
+const SA_ROOT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+const AUTH_TOKEN: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
+const APP: &str = "obsr-source-service-job";
+const INSTANCE: &str = "app.kubernetes.io/instance";
+const NAME: &str = "app.kubernetes.io/name";
+const NETWORK: &str = "obsr.io/network";
+const NODE_LABEL: &str = "obsr.io.node-restriction.kubernetes.io/source-service";
+const PIDS_ATTESTATION: &str = "obsr.io/pod-pids-limit";
+const TICKET_CA: &str = "source-service-transfer-ca";
+const JOB_PREFIX: &str = "obsr-ss-";
+const METADATA: &str = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1";
+const METADATA_LIST: &str = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1";
+const CREATE: &[(&str, &str)] = &[("fieldValidation", "Strict")];
+const DRY_RUN: &[(&str, &str)] = &[("fieldValidation", "Strict"), ("dryRun", "All")];
+const RUNNER: &str = "/usr/bin/obsr-service-runner";
+const SERVICE_WRAPPER: &str = "/usr/bin/obsr-source-service";
+const GRACE: u64 = 5;
+const TTL: u64 = 60;
+const POLL: Duration = Duration::from_secs(1);
+const API_TIMEOUT: Duration = Duration::from_secs(5);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(25);
+const INPUT_BYTES: u64 = 512 * 1024 * 1024;
+const OUTPUT_BYTES: u64 = 896 * 1024 * 1024;
+const MAX_DEADLINE_SECONDS: u32 = 300;
+const MAX_PIDS: u16 = 128;
+const EXIT_TRANSFER_LIMIT: u64 = 42;
+const EXIT_TRANSFER_VERIFICATION: u64 = 43;
+const MAX_API_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ARG_BYTES: usize = 64 * 1024;
+
+/// Trusted deployment settings, independent of the package's service definition.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct KubeConfig {
+    pub(crate) namespace: String,
+    pub(crate) controller_namespace: String,
+    pub(crate) release: String,
+    pub(crate) runtime_class: String,
+    pub(crate) runtime_handler: String,
+    pub(crate) transfer_service: String,
+    pub(crate) transfer_url: String,
+    pub(crate) transfer_ip: IpAddr,
+    pub(crate) runner_image: String,
+    pub(crate) offline_image: String,
+    pub(crate) download_image: String,
+    pub(crate) proxy: Option<DownloadProxy>,
+    pub(crate) file_bytes: u64,
+    pub(crate) file_count: u32,
+    pub(crate) deadline_seconds: u32,
+}
+
+/// The only extra network destination permitted for a download step.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DownloadProxy {
+    pub(crate) service: String,
+    pub(crate) url: String,
+    pub(crate) ip: IpAddr,
+    pub(crate) namespace: String,
+    pub(crate) pod_selector: BTreeMap<String, String>,
+    pub(crate) port: u16,
+}
+
+/// A validated upstream executable and its already validated argument vector.
+pub(crate) struct JobStep<'a> {
+    pub(crate) service: &'a str,
+    pub(crate) args: &'a [String],
+}
+
+/// One-shot tickets and the independent budget for the send container.
+pub(crate) struct TransferTickets<'a> {
+    pub(crate) input: &'a str,
+    pub(crate) output: &'a str,
+    pub(crate) output_file_bytes: u64,
+    pub(crate) output_file_count: u32,
+}
+
+/// A classified failure with no credentials, command lines, or response bodies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JobError {
+    Infrastructure,
+    Policy,
+    Limit,
+    Verification,
+    Service,
+    Cancelled,
+}
+
+impl fmt::Display for JobError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Infrastructure => "source service job infrastructure failed",
+            Self::Policy => "source service job isolation policy rejected",
+            Self::Limit => "source service job resource limit exceeded",
+            Self::Verification => "source service transfer failed verification",
+            Self::Service => "source service executable failed",
+            Self::Cancelled => "source service job cancelled",
+        })
+    }
+}
+
+impl std::error::Error for JobError {}
+
+type Result<T> = std::result::Result<T, JobError>;
+
+/// An HTTPS client authenticated by the controller's rotating projected API token.
+pub(crate) struct Kube {
+    client: Client,
+    server: String,
+    config: KubeConfig,
+    transfer_host: String,
+    proxy_host: Option<String>,
+    // A dropped future or interrupted cleanup leaves this dirty until the next sweep.
+    dirty: Mutex<bool>,
+}
+
+impl Kube {
+    /// Connect only to the in-cluster service IP, using its projected trust roots.
+    pub(crate) async fn in_cluster(config: KubeConfig) -> Result<Self> {
+        let (transfer_host, proxy_host) = config.validate()?;
+        let host = cluster_env("KUBERNETES_SERVICE_HOST")?;
+        let port = cluster_env("KUBERNETES_SERVICE_PORT_HTTPS")?;
+        let address = SocketAddr::new(
+            host.parse().map_err(|_| JobError::Policy)?,
+            port.parse().map_err(|_| JobError::Policy)?,
+        );
+        if address.port() == 0 || !usable_ip(address.ip()) {
+            return Err(JobError::Policy);
+        }
+        let namespace = tokio::fs::read_to_string(format!("{SA_ROOT}/namespace"))
+            .await
+            .map_err(|_| JobError::Infrastructure)?;
+        if namespace.trim() != config.controller_namespace {
+            return Err(JobError::Policy);
+        }
+        let ca = tokio::fs::read(format!("{SA_ROOT}/ca.crt"))
+            .await
+            .map_err(|_| JobError::Infrastructure)?;
+        let client = Client::builder()
+            .https_only(true)
+            .tls_certs_only(certificates(&ca)?)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(API_TIMEOUT)
+            .build()
+            .map_err(|_| JobError::Infrastructure)?;
+        Ok(Self {
+            client,
+            server: format!("https://{address}"),
+            config,
+            transfer_host,
+            proxy_host,
+            dirty: Mutex::new(true),
+        })
+    }
+
+    /// Fail closed before claiming work if the live isolation prerequisites are absent.
+    pub(crate) async fn verify_isolation(&self) -> Result<()> {
+        let namespace = &self.config.namespace;
+        let runtime = &self.config.runtime_class;
+        let ns_path = format!("/api/v1/namespaces/{namespace}");
+        let runtime_path = format!("/apis/node.k8s.io/v1/runtimeclasses/{runtime}");
+        let account_path = self.core("serviceaccounts/runner");
+        let ca_path = self.core(&format!("configmaps/{TICKET_CA}"));
+        let network_path = self.network_policies();
+        let (ns, class, sa, ca, policies) = tokio::try_join!(
+            self.get(&ns_path),
+            self.get(&runtime_path),
+            self.get(&account_path),
+            self.get(&ca_path),
+            self.list(&network_path, &[], None),
+        )?;
+        if ns["status"]["phase"] != "Active"
+            || ns["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] != "restricted"
+            || !class["metadata"]["deletionTimestamp"].is_null()
+            || class["handler"] != self.config.runtime_handler
+            || class["scheduling"]["nodeSelector"] != json!({(NODE_LABEL): runtime})
+            || class["scheduling"]["tolerations"] != json!([dedicated_toleration()])
+            // Pod PID limits are kubelet settings, not a PodSpec feature. This is
+            // an explicit trusted platform assertion, not a read of kubelet state.
+            || !class["metadata"]["annotations"][PIDS_ATTESTATION]
+                .as_str()
+                .and_then(|value| value.parse::<u16>().ok())
+                .is_some_and(|value| (1..=MAX_PIDS).contains(&value))
+            || sa["automountServiceAccountToken"] != false
+            || !is_empty_array(&sa["secrets"])
+            || !is_empty_array(&sa["imagePullSecrets"])
+        {
+            return Err(JobError::Policy);
+        }
+        certificates(
+            ca["data"]["ca.crt"]
+                .as_str()
+                .ok_or(JobError::Policy)?
+                .as_bytes(),
+        )?;
+        self.verify_network_policies(policies)?;
+        self.verify_services().await?;
+        self.verify_admission().await?;
+
+        // Positive probes exercise the actual API authorization, schema, and admission
+        // chain. Negative probes are valid Kubernetes Jobs but violate our admission
+        // contract, independently of Pod Security admission and Kubernetes schema checks.
+        let name = new_job_name();
+        for service in ["verify_file", "recompress", "download_files"] {
+            if service == "download_files" && self.proxy_host.is_none() {
+                continue;
+            }
+            let args = match service {
+                "verify_file" => vec![
+                    "--file".to_owned(),
+                    "probe".to_owned(),
+                    "--checksum".to_owned(),
+                    "0".repeat(64),
+                ],
+                "recompress" => ["--file", "probe", "--compression", "gz"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                _ => Vec::new(),
+            };
+            let job = self.template(
+                &name,
+                JobStep {
+                    service,
+                    args: &args,
+                },
+                1,
+                1,
+            )?;
+            let admitted = self
+                .request(Method::POST, &self.jobs(), DRY_RUN, Some(&job), None)
+                .await?;
+            verify_admitted_job(&job, decode(admitted).await?)?;
+            if service == "verify_file" {
+                let mut wrong_account = job.clone();
+                wrong_account["spec"]["template"]["spec"]["serviceAccountName"] = json!("default");
+                let mut wrong_parallelism = job;
+                wrong_parallelism["spec"]["parallelism"] = json!(2);
+                for rejected in [&wrong_account, &wrong_parallelism] {
+                    match self
+                        .request(Method::POST, &self.jobs(), DRY_RUN, Some(rejected), None)
+                        .await
+                    {
+                        Err(ApiError::Status(
+                            StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY,
+                        )) => {}
+                        Err(error) => return Err(error.into()),
+                        Ok(_) => return Err(JobError::Policy),
+                    }
+                }
+            }
+        }
+
+        self.check_permissions().await
+    }
+
+    /// Remove no-longer-owned work before claims resume. Only the singleton controller
+    /// may call this; the in-process lock excludes concurrent Job execution.
+    pub(crate) async fn reap_orphans(&self) -> Result<()> {
+        let mut dirty = self.dirty.lock().await;
+        *dirty = true;
+        timeout(CLEANUP_TIMEOUT, self.sweep())
+            .await
+            .map_err(|_| JobError::Infrastructure)??;
+        *dirty = false;
+        Ok(())
+    }
+
+    /// Execute one step, then foreground-delete the Job before another step can run.
+    ///
+    /// The controller owns the cancellation signal and must revoke the corresponding
+    /// transfer tickets on lease loss independently of Kubernetes request latency.
+    pub(crate) async fn run(
+        &self,
+        step: JobStep<'_>,
+        tickets: TransferTickets<'_>,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<()> {
+        tokio::pin!(cancelled);
+        let mut dirty = tokio::select! {
+            biased;
+            () = &mut cancelled => return Err(JobError::Cancelled),
+            lock = self.dirty.lock() => lock,
+        };
+        if *dirty {
+            timeout(CLEANUP_TIMEOUT, self.sweep())
+                .await
+                .map_err(|_| JobError::Infrastructure)??;
+            self.verify_isolation().await?;
+            *dirty = false;
+        }
+        if tickets.input == tickets.output
+            || !valid_ticket(tickets.input)
+            || !valid_ticket(tickets.output)
+        {
+            return Err(JobError::Policy);
+        }
+        let name = new_job_name();
+        let job = self.template(
+            &name,
+            step,
+            tickets.output_file_bytes.min(OUTPUT_BYTES),
+            tickets.output_file_count.min(self.config.file_count),
+        )?;
+        if cancellation_ready(cancelled.as_mut()).await {
+            return Err(JobError::Cancelled);
+        }
+        *dirty = true;
+        let admitted = self.create_job(&job).await;
+        let mut uid = None;
+        let result = async {
+            // Do not drop the create request in flight on cancellation: it could
+            // commit later, after cleanup looked for it. Its own timeout is bounded.
+            // A scheduled Pod has neither Secret volume until this response passes.
+            let actual = admitted?;
+            let owner = uid
+                .insert(self.identity(&actual, &name)?.to_owned())
+                .as_str();
+            verify_admitted_job(&job, actual)?;
+            if cancellation_ready(cancelled.as_mut()).await {
+                return Err(JobError::Cancelled);
+            }
+            self.create_ticket(&job, owner, "output", tickets.output)
+                .await?;
+            if cancellation_ready(cancelled.as_mut()).await {
+                return Err(JobError::Cancelled);
+            }
+            self.create_ticket(&job, owner, "input", tickets.input)
+                .await?;
+            tokio::select! {
+                biased;
+                () = &mut cancelled => Err(JobError::Cancelled),
+                result = self.wait(&name, owner) => result,
+            }
+        }
+        .await;
+        timeout(CLEANUP_TIMEOUT, self.cleanup(&name, uid.as_deref()))
+            .await
+            .map_err(|_| JobError::Infrastructure)??;
+        // An unknown create result cannot prove absence when its HTTP request
+        // timed out; keep the orphan sweep armed before accepting new work.
+        if uid.is_some() {
+            *dirty = false;
+        }
+        result
+    }
+
+    async fn create_job(&self, job: &Value) -> Result<Value> {
+        let response = self
+            .request(Method::POST, &self.jobs(), CREATE, Some(job), None)
+            .await?;
+        decode(response).await
+    }
+
+    fn core(&self, resource: &str) -> String {
+        format!("/api/v1/namespaces/{}/{resource}", self.config.namespace)
+    }
+
+    fn jobs(&self) -> String {
+        format!("/apis/batch/v1/namespaces/{}/jobs", self.config.namespace)
+    }
+
+    fn network_policies(&self) -> String {
+        format!(
+            "/apis/networking.k8s.io/v1/namespaces/{}/networkpolicies",
+            self.config.namespace
+        )
+    }
+
+    fn selector(&self) -> String {
+        format!("{NAME}={APP},{INSTANCE}={}", self.config.release)
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+        accept: Option<&str>,
+    ) -> std::result::Result<Response, ApiError> {
+        let token = tokio::fs::read_to_string(AUTH_TOKEN)
+            .await
+            .map_err(|_| ApiError::Transport)?;
+        let mut url =
+            Url::parse(&format!("{}{path}", self.server)).map_err(|_| ApiError::Transport)?;
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query.iter().copied());
+        }
+        let mut request = self.client.request(method, url).bearer_auth(token.trim());
+        if let Some(accept) = accept {
+            request = request.header(reqwest::header::ACCEPT, accept);
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request.send().await.map_err(|_| ApiError::Transport)?;
+        if response.status().is_success() {
+            Ok(response)
+        } else {
+            Err(ApiError::Status(response.status()))
+        }
+    }
+
+    async fn get(&self, path: &str) -> Result<Value> {
+        decode(self.request(Method::GET, path, &[], None, None).await?).await
+    }
+
+    async fn list(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        accept: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let mut items = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let mut query = query.to_vec();
+            query.push(("limit", "100"));
+            if !cursor.is_empty() {
+                query.push(("continue", cursor.as_str()));
+            }
+            let mut page: Value = decode(
+                self.request(Method::GET, path, &query, None, accept)
+                    .await?,
+            )
+            .await?;
+            if accept == Some(METADATA_LIST) && page["kind"] != "PartialObjectMetadataList" {
+                return Err(JobError::Policy);
+            }
+            let next = page["metadata"]["continue"].as_str().unwrap_or("");
+            if !next.is_empty() && (next == cursor || items.len() >= 1000) {
+                return Err(JobError::Infrastructure);
+            }
+            cursor = next.to_owned();
+            let Some(Value::Array(mut page_items)) = page.get_mut("items").map(Value::take) else {
+                return Err(JobError::Infrastructure);
+            };
+            items.append(&mut page_items);
+            if cursor.is_empty() {
+                return Ok(items);
+            }
+        }
+    }
+
+    async fn check_permissions(&self) -> Result<()> {
+        for (group, resource, verbs) in [
+            ("batch", "jobs", &["get", "list", "delete"][..]),
+            ("", "secrets", &["create", "list", "delete"][..]),
+            ("", "pods", &["list"][..]),
+        ] {
+            for verb in verbs {
+                let review = json!({
+                    "apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview",
+                    "spec": {"resourceAttributes": {
+                        "namespace": self.config.namespace, "verb": verb,
+                        "group": group, "resource": resource
+                    }}
+                });
+                let response = self
+                    .request(
+                        Method::POST,
+                        "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+                        &[],
+                        Some(&review),
+                        None,
+                    )
+                    .await?;
+                let result: Value = decode(response).await?;
+                if result["status"]["allowed"] != true
+                    || result["status"]["evaluationError"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                {
+                    return Err(JobError::Policy);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_network_policies(&self, policies: Vec<Value>) -> Result<()> {
+        let expected = if self.proxy_host.is_some() { 3 } else { 2 };
+        if policies.len() != expected {
+            return Err(JobError::Policy);
+        }
+        let jobs = json!({"matchLabels": {(NAME): APP, (INSTANCE): self.config.release}});
+        let mut download_jobs = jobs.clone();
+        download_jobs["matchLabels"][NETWORK] = json!("download");
+        let mut seen = [false; 3];
+        for policy in policies {
+            let spec = &policy["spec"];
+            let (index, matches) = match policy["metadata"]["name"].as_str() {
+                Some("default-deny") => (
+                    0,
+                    spec["podSelector"] == json!({})
+                        && (spec["policyTypes"] == json!(["Ingress", "Egress"])
+                            || spec["policyTypes"] == json!(["Egress", "Ingress"]))
+                        && is_empty_array(&spec["ingress"])
+                        && is_empty_array(&spec["egress"]),
+                ),
+                Some("transfer") => (
+                    1,
+                    spec["podSelector"] == jobs
+                        && verify_egress(
+                            spec,
+                            &self.config.controller_namespace,
+                            &self.config.service_selector("service-runner"),
+                            8443,
+                        ),
+                ),
+                Some("download-proxy") => {
+                    let proxy = self.config.proxy.as_ref().ok_or(JobError::Policy)?;
+                    (
+                        2,
+                        spec["podSelector"] == download_jobs
+                            && verify_egress(
+                                spec,
+                                &proxy.namespace,
+                                &json!(proxy.pod_selector),
+                                proxy.port,
+                            ),
+                    )
+                }
+                _ => return Err(JobError::Policy),
+            };
+            if !matches || seen[index] || !policy["metadata"]["deletionTimestamp"].is_null() {
+                return Err(JobError::Policy);
+            }
+            seen[index] = true;
+        }
+        Ok(())
+    }
+
+    async fn verify_services(&self) -> Result<()> {
+        self.verify_service(
+            &self.config.controller_namespace,
+            &self.config.transfer_service,
+            self.config.transfer_ip,
+            &self.config.service_selector("service-runner"),
+            8443,
+        )
+        .await?;
+        if let Some(proxy) = &self.config.proxy {
+            self.verify_service(
+                &proxy.namespace,
+                &proxy.service,
+                proxy.ip,
+                &json!(proxy.pod_selector),
+                proxy.port,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn verify_service(
+        &self,
+        namespace: &str,
+        name: &str,
+        ip: IpAddr,
+        selector: &Value,
+        port: u16,
+    ) -> Result<()> {
+        let object = self
+            .get(&format!("/api/v1/namespaces/{namespace}/services/{name}"))
+            .await?;
+        let spec = &object["spec"];
+        let ports = spec["ports"].as_array().ok_or(JobError::Policy)?;
+        if !object["metadata"]["deletionTimestamp"].is_null()
+            || spec["clusterIP"] != ip.to_string()
+            || spec["type"] != "ClusterIP"
+            || !is_empty_array(&spec["externalIPs"])
+            || &spec["selector"] != selector
+            || ports.len() != 1
+            || ports[0]["port"] != port
+            || ports[0]["protocol"] != "TCP"
+            || !(ports[0]["targetPort"] == port || ports[0]["targetPort"] == "https")
+        {
+            return Err(JobError::Policy);
+        }
+        Ok(())
+    }
+
+    async fn verify_admission(&self) -> Result<()> {
+        let prefix = "/apis/admissionregistration.k8s.io/v1";
+        for (resource, group, resources) in [
+            ("job", "batch", &["jobs"][..]),
+            ("pod", "", &["pods", "pods/ephemeralcontainers"][..]),
+        ] {
+            let name = format!("source-service-{}-{resource}", self.config.namespace);
+            let policy_path = format!("{prefix}/validatingadmissionpolicies/{name}");
+            let binding_path = format!("{prefix}/validatingadmissionpolicybindings/{name}");
+            let (policy, binding) =
+                tokio::try_join!(self.get(&policy_path), self.get(&binding_path),)?;
+            let spec = &policy["spec"];
+            let matches = &spec["matchConstraints"];
+            let narrow = &binding["spec"]["matchResources"];
+            let rules = matches["resourceRules"]
+                .as_array()
+                .ok_or(JobError::Policy)?;
+            if spec["failurePolicy"] != "Fail"
+                || !spec["validations"]
+                    .as_array()
+                    .is_some_and(|v| !v.is_empty())
+                || !spec["paramKind"].is_null()
+                || !is_empty_array(&spec["matchConditions"])
+                || !empty_selector(&matches["namespaceSelector"])
+                || !empty_selector(&matches["objectSelector"])
+                || !is_empty_array(&matches["excludeResourceRules"])
+                || rules.len() != 1
+                || rules[0]
+                    != json!({
+                        "apiGroups": [group], "apiVersions": ["v1"],
+                        "operations": ["CREATE", "UPDATE"], "resources": resources,
+                        "scope": "Namespaced"
+                    })
+                || !is_empty_array(&policy["status"]["typeChecking"]["expressionWarnings"])
+                || !policy["metadata"]["deletionTimestamp"].is_null()
+                || !binding["metadata"]["deletionTimestamp"].is_null()
+                || binding["spec"]["policyName"] != name
+                || binding["spec"]["validationActions"] != json!(["Deny"])
+                || !binding["spec"]["paramRef"].is_null()
+                || !empty_selector(&narrow["objectSelector"])
+                || !is_empty_array(&narrow["resourceRules"])
+                || !is_empty_array(&narrow["excludeResourceRules"])
+                || narrow["namespaceSelector"]
+                    != json!({"matchLabels": {"kubernetes.io/metadata.name": self.config.namespace}})
+            {
+                return Err(JobError::Policy);
+            }
+        }
+        Ok(())
+    }
+
+    fn template(
+        &self,
+        name: &str,
+        step: JobStep<'_>,
+        output_bytes: u64,
+        output_count: u32,
+    ) -> Result<Value> {
+        let download = match step.service {
+            "download_files" if self.proxy_host.is_some() => true,
+            "extract_file" | "recompress" | "set_version" | "verify_file" => false,
+            _ => return Err(JobError::Policy),
+        };
+        if step.args.iter().any(|argument| argument.contains('\0'))
+            || step
+                .args
+                .iter()
+                .try_fold(0usize, |total, argument| {
+                    total
+                        .checked_add(argument.len() + 1)
+                        .filter(|&n| n <= MAX_ARG_BYTES)
+                })
+                .is_none()
+        {
+            return Err(JobError::Policy);
+        }
+        let work_copy = step.service == "recompress";
+        let labels = json!({
+            (NAME): APP, (INSTANCE): self.config.release,
+            (NETWORK): if download { "download" } else { "offline" },
+        });
+        let mut volumes = vec![
+            empty_dir("input", "512Mi"),
+            empty_dir("output", "896Mi"),
+            empty_dir("tmp", "128Mi"),
+            json!({"name": "transfer-ca", "configMap": {
+                "name": TICKET_CA, "defaultMode": 0o444, "items": [{"key": "ca.crt", "path": "ca.crt"}]
+            }}),
+            ticket_volume(name, "input"),
+            ticket_volume(name, "output"),
+        ];
+        let mut receive = self.transfer_container(
+            "receive",
+            "input",
+            self.config.file_bytes,
+            self.config.file_count,
+        );
+        let mut service = container(
+            "service",
+            if download {
+                &self.config.download_image
+            } else {
+                &self.config.offline_image
+            },
+            SERVICE_WRAPPER,
+        );
+        service["args"] = json!(
+            [
+                step.service.to_owned(),
+                "--outdir".to_owned(),
+                "/output".to_owned()
+            ]
+            .into_iter()
+            // The kubelet expands $(VAR) even without a shell. Escape dollars
+            // before submission to preserve the already validated literal argv.
+            .chain(step.args.iter().map(|argument| argument.replace('$', "$$")))
+            .collect::<Vec<_>>()
+        );
+        service["workingDir"] = json!(if work_copy { "/work" } else { "/input" });
+        service["env"] = json!([
+            env("HOME", "/nonexistent"),
+            env("CURL_HOME", "/etc/obsr/source-services")
+        ]);
+        service["volumeMounts"] = json!([
+            mount("input", "/input", true),
+            mount("output", "/output", false),
+            mount("tmp", "/tmp", false)
+        ]);
+        if work_copy {
+            volumes.push(empty_dir("work", "512Mi"));
+            append(&mut receive["env"], env("OBSR_WORK_COPY", "/work"));
+            append(&mut receive["volumeMounts"], mount("work", "/work", false));
+            append(&mut service["volumeMounts"], mount("work", "/work", false));
+            let mut old = mount("input", "/work/.old", true);
+            old["subPath"] = json!(".old");
+            append(&mut service["volumeMounts"], old);
+        }
+        let mut aliases = vec![host_alias(&self.transfer_host, self.config.transfer_ip)];
+        if download {
+            let proxy = self.config.proxy.as_ref().ok_or(JobError::Policy)?;
+            let host = self.proxy_host.as_deref().ok_or(JobError::Policy)?;
+            aliases.push(host_alias(host, proxy.ip));
+            append(&mut service["env"], env("HTTPS_PROXY", &proxy.url));
+            append(
+                &mut service["volumeMounts"],
+                mount("transfer-ca", "/trust", true),
+            );
+        }
+        let send = self.transfer_container("send", "output", output_bytes, output_count);
+        Ok(json!({
+            "apiVersion": "batch/v1", "kind": "Job",
+            "metadata": {"namespace": self.config.namespace, "name": name, "labels": labels},
+            "spec": {
+                "parallelism": 1, "completions": 1, "backoffLimit": 0,
+                "podReplacementPolicy": "Failed",
+                "ttlSecondsAfterFinished": TTL, "activeDeadlineSeconds": self.config.deadline_seconds,
+                "template": {
+                    "metadata": {"labels": labels},
+                    "spec": {
+                        "runtimeClassName": self.config.runtime_class,
+                        "serviceAccountName": "runner", "automountServiceAccountToken": false,
+                        "hostNetwork": false, "hostPID": false, "hostIPC": false,
+                        "shareProcessNamespace": false, "enableServiceLinks": false,
+                        "dnsPolicy": "None", "dnsConfig": {"nameservers": ["127.0.0.1"]},
+                        "hostAliases": aliases,
+                        "nodeSelector": {(NODE_LABEL): self.config.runtime_class},
+                        "tolerations": [dedicated_toleration()],
+                        "os": {"name": "linux"},
+                        "restartPolicy": "Never", "terminationGracePeriodSeconds": GRACE,
+                        "activeDeadlineSeconds": self.config.deadline_seconds,
+                        "securityContext": {
+                            "runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532,
+                            "fsGroup": 65532, "seccompProfile": {"type": "RuntimeDefault"},
+                        },
+                        "volumes": volumes, "initContainers": [receive, service], "containers": [send],
+                    }
+                }
+            }
+        }))
+    }
+
+    fn transfer_container(&self, verb: &str, data: &str, bytes: u64, count: u32) -> Value {
+        let mut value = container(verb, &self.config.runner_image, RUNNER);
+        value["args"] = json!([verb]);
+        value["env"] = json!([
+            env("OBSR_TRANSFER_URL", &self.config.transfer_url),
+            env("OBSR_TRANSFER_TICKET", "/ticket/token"),
+            env("OBSR_FILE_BYTES", &bytes.to_string()),
+            env("OBSR_FILE_COUNT", &count.to_string()),
+            env("OBSR_TRANSFER_CA", "/trust/ca.crt"),
+        ]);
+        value["volumeMounts"] = json!([
+            mount(
+                data,
+                if data == "input" { "/input" } else { "/output" },
+                data != "input"
+            ),
+            mount(&format!("{data}-ticket"), "/ticket", true),
+            mount("transfer-ca", "/trust", true),
+        ]);
+        value
+    }
+
+    async fn create_ticket(
+        &self,
+        job: &Value,
+        uid: &str,
+        direction: &str,
+        ticket: &str,
+    ) -> Result<()> {
+        let name = job["metadata"]["name"].as_str().ok_or(JobError::Policy)?;
+        let secret = json!({
+            "apiVersion": "v1", "kind": "Secret", "type": "Opaque", "immutable": true,
+            "metadata": {
+                "name": format!("{name}-{direction}"), "namespace": self.config.namespace,
+                "labels": job["metadata"]["labels"],
+                "ownerReferences": [{
+                    "apiVersion": "batch/v1", "kind": "Job", "name": name, "uid": uid,
+                    "controller": true, "blockOwnerDeletion": false
+                }],
+            },
+            "stringData": {"token": ticket}
+        });
+        self.request(
+            Method::POST,
+            &self.core("secrets"),
+            CREATE,
+            Some(&secret),
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn wait(&self, name: &str, uid: &str) -> Result<()> {
+        let deadline = Duration::from_secs(u64::from(self.config.deadline_seconds) + GRACE);
+        let path = format!("{}/{name}", self.jobs());
+        timeout(deadline, async {
+            loop {
+                let job = self.get(&path).await?;
+                if self.identity(&job, name)? != uid
+                    || !job["metadata"]["deletionTimestamp"].is_null()
+                {
+                    return Err(JobError::Infrastructure);
+                }
+                match job_state(&job["status"]) {
+                    JobState::Complete => return Ok(()),
+                    JobState::Limit => return Err(JobError::Limit),
+                    JobState::Failed => {
+                        let selector = format!("batch.kubernetes.io/controller-uid={uid}");
+                        let pods = self
+                            .list(&self.core("pods"), &[("labelSelector", &selector)], None)
+                            .await?;
+                        return Err(classify_pod_failure(&pods, uid));
+                    }
+                    JobState::Pending => sleep(POLL).await,
+                }
+            }
+        })
+        .await
+        .map_err(|_| JobError::Limit)?
+    }
+
+    async fn cleanup(&self, name: &str, uid: Option<&str>) -> Result<()> {
+        let path = format!("{}/{name}", self.jobs());
+        if let Some(uid) = uid {
+            return self.delete_and_wait(&path, uid).await;
+        }
+        // A timeout or cancelled POST may have committed before the response arrived.
+        match self
+            .request(Method::GET, &path, &[], None, Some(METADATA))
+            .await
+        {
+            Ok(response) => {
+                let job: Value = decode(response).await?;
+                self.delete_and_wait(&path, self.identity(&job, name)?)
+                    .await
+            }
+            Err(ApiError::Status(StatusCode::NOT_FOUND)) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn delete_and_wait(&self, path: &str, uid: &str) -> Result<()> {
+        let options = json!({
+            "apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": uid},
+            "propagationPolicy": "Foreground", "gracePeriodSeconds": GRACE,
+        });
+        match self
+            .request(Method::DELETE, path, &[], Some(&options), None)
+            .await
+        {
+            Err(ApiError::Status(StatusCode::NOT_FOUND)) => return Ok(()),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        loop {
+            match self
+                .request(Method::GET, path, &[], None, Some(METADATA))
+                .await
+            {
+                Err(ApiError::Status(StatusCode::NOT_FOUND)) => return Ok(()),
+                Err(error) => return Err(error.into()),
+                Ok(response) => {
+                    let current: Value = decode(response).await?;
+                    if current["metadata"]["uid"] != uid {
+                        return Err(JobError::Infrastructure);
+                    }
+                    sleep(POLL).await;
+                }
+            }
+        }
+    }
+
+    async fn sweep(&self) -> Result<()> {
+        let selector = self.selector();
+        let jobs = self
+            .list(
+                &self.jobs(),
+                &[("labelSelector", &selector)],
+                Some(METADATA_LIST),
+            )
+            .await?;
+        for job in jobs {
+            let name = job["metadata"]["name"].as_str().ok_or(JobError::Policy)?;
+            let uid = self.identity(&job, name)?;
+            self.delete_and_wait(&format!("{}/{name}", self.jobs()), uid)
+                .await?;
+        }
+
+        let secrets = self
+            .list(
+                &self.core("secrets"),
+                &[("labelSelector", &selector)],
+                Some(METADATA_LIST),
+            )
+            .await?;
+        for secret in secrets {
+            let name = secret["metadata"]["name"]
+                .as_str()
+                .ok_or(JobError::Policy)?;
+            let job = name
+                .strip_suffix("-input")
+                .or_else(|| name.strip_suffix("-output"))
+                .ok_or(JobError::Policy)?;
+            if !valid_job_name(job) || !self.has_labels(&secret) {
+                return Err(JobError::Policy);
+            }
+            let uid = object_uid(&secret)?;
+            let options = json!({
+                "apiVersion": "v1", "kind": "DeleteOptions",
+                "preconditions": {"uid": uid}, "propagationPolicy": "Background",
+            });
+            match self
+                .request(
+                    Method::DELETE,
+                    &self.core(&format!("secrets/{name}")),
+                    &[],
+                    Some(&options),
+                    None,
+                )
+                .await
+            {
+                Ok(_) | Err(ApiError::Status(StatusCode::NOT_FOUND)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn identity<'a>(&self, object: &'a Value, name: &str) -> Result<&'a str> {
+        if !valid_job_name(name) || object["metadata"]["name"] != name || !self.has_labels(object) {
+            return Err(JobError::Policy);
+        }
+        object_uid(object)
+    }
+
+    fn has_labels(&self, object: &Value) -> bool {
+        let metadata = &object["metadata"];
+        metadata["namespace"] == self.config.namespace
+            && metadata["labels"][NAME] == APP
+            && metadata["labels"][INSTANCE] == self.config.release
+            && matches!(
+                metadata["labels"][NETWORK].as_str(),
+                Some("offline" | "download")
+            )
+    }
+}
+
+impl KubeConfig {
+    fn validate(&self) -> Result<(String, Option<String>)> {
+        if !dns_label(&self.namespace)
+            || !dns_label(&self.controller_namespace)
+            || self.namespace == self.controller_namespace
+            || self.namespace == "default"
+            || self.namespace.starts_with("kube-")
+            || !dns_label(&self.release)
+            || !dns_label(&self.transfer_service)
+            || !dns_label(&self.runtime_class)
+            || !dns_label(&self.runtime_handler)
+            || !digest_reference(&self.runner_image)
+            || !digest_reference(&self.offline_image)
+            || (self.proxy.is_some() || !self.download_image.is_empty())
+                && !digest_reference(&self.download_image)
+            || self.file_bytes == 0
+            || self.file_bytes > INPUT_BYTES
+            || self.file_count == 0
+            || !(1..=MAX_DEADLINE_SECONDS).contains(&self.deadline_seconds)
+        {
+            return Err(JobError::Policy);
+        }
+        let transfer = checked_service_host(
+            &self.transfer_url,
+            self.transfer_ip,
+            &self.transfer_service,
+            &self.controller_namespace,
+            8443,
+        )?;
+        let proxy = self
+            .proxy
+            .as_ref()
+            .map(|proxy| {
+                if proxy.namespace != self.controller_namespace
+                    || !dns_label(&proxy.service)
+                    || proxy.service == self.transfer_service
+                    || proxy.port != 8444
+                    || proxy.ip == self.transfer_ip
+                    || json!(proxy.pod_selector) != self.service_selector("service-runner-proxy")
+                {
+                    return Err(JobError::Policy);
+                }
+                checked_service_host(
+                    &proxy.url,
+                    proxy.ip,
+                    &proxy.service,
+                    &proxy.namespace,
+                    proxy.port,
+                )
+            })
+            .transpose()?;
+        Ok((transfer, proxy))
+    }
+
+    fn service_selector(&self, component: &str) -> Value {
+        json!({
+            (INSTANCE): self.release, "app.kubernetes.io/part-of": "obsr",
+            "app.kubernetes.io/component": component,
+        })
+    }
+}
+
+fn verify_egress(spec: &Value, namespace: &str, selector: &Value, port: u16) -> bool {
+    spec["policyTypes"] == json!(["Egress"])
+        && is_empty_array(&spec["ingress"])
+        && spec["egress"]
+            == json!([{
+                "ports": [{"protocol": "TCP", "port": port}],
+                "to": [{
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": namespace}},
+                    "podSelector": {"matchLabels": selector},
+                }],
+            }])
+}
+
+async fn cancellation_ready(signal: Pin<&mut impl Future<Output = ()>>) -> bool {
+    tokio::select! {
+        biased;
+        () = signal => true,
+        () = ready(()) => false,
+    }
+}
+
+fn checked_service_host(
+    raw: &str,
+    ip: IpAddr,
+    service: &str,
+    namespace: &str,
+    port: u16,
+) -> Result<String> {
+    let host = format!("{service}.{namespace}.svc");
+    if !usable_ip(ip) || raw != format!("https://{host}:{port}") {
+        return Err(JobError::Policy);
+    }
+    Ok(host)
+}
+
+fn usable_ip(ip: IpAddr) -> bool {
+    !ip.is_unspecified()
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && match ip {
+            IpAddr::V4(ip) => !ip.is_link_local() && !ip.is_broadcast(),
+            IpAddr::V6(ip) => !ip.is_unicast_link_local() && ip.to_ipv4_mapped().is_none(),
+        }
+}
+
+fn dns_label(value: &str) -> bool {
+    let alnum = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    value.len() <= 63
+        && value.as_bytes().first().is_some_and(alnum)
+        && value.as_bytes().last().is_some_and(alnum)
+        && value.bytes().all(|b| alnum(&b) || b == b'-')
+}
+
+fn digest_reference(value: &str) -> bool {
+    let Some((repo, digest)) = value.split_once("@sha256:") else {
+        return false;
+    };
+    let Some((registry, path)) = repo.split_once('/') else {
+        return false;
+    };
+    let (host, port) = registry
+        .split_once(':')
+        .map_or((registry, None), |(host, port)| (host, Some(port)));
+    value.len() <= 512
+        && digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && host.split('.').all(dns_label)
+        && (host.contains('.') || port.is_some())
+        && port.is_none_or(|p| {
+            p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n != 0)
+        })
+        && path.split('/').all(|component| {
+            let alnum = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+            component.as_bytes().first().is_some_and(alnum)
+                && component.as_bytes().last().is_some_and(alnum)
+                && component.bytes().all(|b| alnum(&b) || b"._-".contains(&b))
+        })
+}
+
+fn valid_ticket(ticket: &str) -> bool {
+    (32..=128).contains(&ticket.len())
+        && ticket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
+fn new_job_name() -> String {
+    format!("{JOB_PREFIX}{}", Uuid::new_v4().simple())
+}
+
+fn valid_job_name(name: &str) -> bool {
+    name.strip_prefix(JOB_PREFIX).is_some_and(|id| {
+        id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn object_uid(object: &Value) -> Result<&str> {
+    let uid = object["metadata"]["uid"].as_str().ok_or(JobError::Policy)?;
+    Uuid::try_parse(uid).map_err(|_| JobError::Policy)?;
+    Ok(uid)
+}
+
+fn cluster_env(key: &str) -> Result<String> {
+    std::env::var(key).map_err(|_| JobError::Infrastructure)
+}
+
+fn certificates(pem: &[u8]) -> Result<Vec<reqwest::Certificate>> {
+    let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|_| JobError::Policy)?;
+    if certs.is_empty() {
+        return Err(JobError::Policy);
+    }
+    Ok(certs)
+}
+
+#[derive(Clone, Copy)]
+enum ApiError {
+    Transport,
+    Status(StatusCode),
+}
+
+impl From<ApiError> for JobError {
+    fn from(error: ApiError) -> Self {
+        match error {
+            ApiError::Status(StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY) => {
+                Self::Policy
+            }
+            _ => Self::Infrastructure,
+        }
+    }
+}
+
+async fn decode<T: DeserializeOwned>(mut response: Response) -> Result<T> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| JobError::Infrastructure)?
+    {
+        if bytes.len() + chunk.len() > MAX_API_BYTES {
+            return Err(JobError::Infrastructure);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| JobError::Infrastructure)
+}
+
+fn container(name: &str, image: &str, command: &str) -> Value {
+    json!({
+        "name": name, "image": image, "imagePullPolicy": "IfNotPresent", "command": [command],
+        "terminationMessagePolicy": "File",
+        "securityContext": {
+            "allowPrivilegeEscalation": false, "privileged": false, "readOnlyRootFilesystem": true,
+            "capabilities": {"drop": ["ALL"]},
+        },
+        "resources": {
+            "requests": {"cpu": "100m", "memory": "64Mi", "ephemeral-storage": "16Mi"},
+            "limits": {"cpu": "1", "memory": "512Mi", "ephemeral-storage": "2Gi"},
+        },
+    })
+}
+
+fn dedicated_toleration() -> Value {
+    json!({"key": "obsr.io/source-service", "operator": "Equal", "value": "true", "effect": "NoSchedule"})
+}
+
+fn empty_dir(name: &str, limit: &str) -> Value {
+    json!({"name": name, "emptyDir": {"sizeLimit": limit}})
+}
+
+fn mount(name: &str, path: &str, read_only: bool) -> Value {
+    json!({"name": name, "mountPath": path, "readOnly": read_only})
+}
+
+fn ticket_volume(job: &str, direction: &str) -> Value {
+    json!({
+        "name": format!("{direction}-ticket"),
+        "secret": {
+            "secretName": format!("{job}-{direction}"), "defaultMode": 0o440,
+            "items": [{"key": "token", "path": "token"}]
+        },
+    })
+}
+
+fn env(name: &str, value: &str) -> Value {
+    json!({"name": name, "value": value})
+}
+
+fn append(values: &mut Value, value: Value) {
+    values
+        .as_array_mut()
+        .expect("template field is defined as an array")
+        .push(value);
+}
+
+fn host_alias(host: &str, ip: IpAddr) -> Value {
+    json!({"ip": ip.to_string(), "hostnames": [host]})
+}
+
+fn is_empty_array(value: &Value) -> bool {
+    value.is_null() || value.as_array().is_some_and(Vec::is_empty)
+}
+
+fn empty_selector(value: &Value) -> bool {
+    value.is_null() || value.as_object().is_some_and(serde_json::Map::is_empty)
+}
+
+fn verify_admitted_job(expected: &Value, mut admitted: Value) -> Result<()> {
+    // API defaults and Job-generated selectors are permitted; injected volumes,
+    // mount options, security context, containers, or other Pod fields are not.
+    let mut actual = admitted.get_mut("spec").ok_or(JobError::Policy)?.take();
+    let uid = object_uid(&admitted)?;
+    let name = &expected["metadata"]["name"];
+    if actual["selector"] != json!({"matchLabels": {"batch.kubernetes.io/controller-uid": uid}}) {
+        return Err(JobError::Policy);
+    }
+    for key in ["selector", "manualSelector", "completionMode", "suspend"] {
+        match (key, &actual[key]) {
+            ("selector", Value::Object(_)) => {}
+            ("manualSelector" | "suspend", Value::Bool(false)) => {}
+            ("completionMode", value) if value == "NonIndexed" => {}
+            (_, Value::Null) => {}
+            _ => return Err(JobError::Policy),
+        }
+        actual.as_object_mut().ok_or(JobError::Policy)?.remove(key);
+    }
+    let metadata = actual
+        .pointer_mut("/template/metadata")
+        .and_then(Value::as_object_mut)
+        .ok_or(JobError::Policy)?;
+    let labels = metadata
+        .get_mut("labels")
+        .and_then(Value::as_object_mut)
+        .ok_or(JobError::Policy)?;
+    for (key, value) in [
+        ("batch.kubernetes.io/controller-uid", &json!(uid)),
+        ("controller-uid", &json!(uid)),
+        ("batch.kubernetes.io/job-name", name),
+        ("job-name", name),
+    ] {
+        if labels.remove(key).as_ref() != Some(value) {
+            return Err(JobError::Policy);
+        }
+    }
+    metadata.remove("creationTimestamp");
+
+    let pod = actual
+        .pointer_mut("/template/spec")
+        .ok_or(JobError::Policy)?;
+    take_default(pod, "schedulerName", &json!("default-scheduler"))?;
+    take_default(pod, "serviceAccount", &json!("runner"))?;
+    for key in ["hostNetwork", "hostPID", "hostIPC"] {
+        if pod[key].is_null() {
+            pod[key] = json!(false);
+        }
+    }
+    for group in ["initContainers", "containers"] {
+        let containers = pod[group].as_array_mut().ok_or(JobError::Policy)?;
+        for item in containers {
+            take_default(
+                item,
+                "terminationMessagePath",
+                &json!("/dev/termination-log"),
+            )?;
+            let mounts = item["volumeMounts"]
+                .as_array_mut()
+                .ok_or(JobError::Policy)?;
+            for mount in mounts {
+                let mount = mount.as_object_mut().ok_or(JobError::Policy)?;
+                mount.entry("readOnly").or_insert(json!(false));
+            }
+        }
+    }
+    // Kubelet withholds all package data on admission of an altered template.
+    if actual != expected["spec"]
+        || admitted["metadata"]["name"] != expected["metadata"]["name"]
+        || admitted["metadata"]["namespace"] != expected["metadata"]["namespace"]
+        || admitted["metadata"]["labels"] != expected["metadata"]["labels"]
+    {
+        return Err(JobError::Policy);
+    }
+    Ok(())
+}
+
+fn take_default(object: &mut Value, key: &str, default: &Value) -> Result<()> {
+    if object[key].is_null() || &object[key] == default {
+        object.as_object_mut().ok_or(JobError::Policy)?.remove(key);
+        Ok(())
+    } else {
+        Err(JobError::Policy)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobState {
+    Pending,
+    Complete,
+    Limit,
+    Failed,
+}
+
+fn job_state(status: &Value) -> JobState {
+    let mut result = JobState::Pending;
+    for condition in status["conditions"].as_array().into_iter().flatten() {
+        if condition["status"] != "True" {
+            continue;
+        }
+        match condition["type"].as_str() {
+            Some("Failed" | "FailureTarget") if condition["reason"] == "DeadlineExceeded" => {
+                return JobState::Limit;
+            }
+            Some("Failed") => return JobState::Failed,
+            Some("Complete") => result = JobState::Complete,
+            _ => {}
+        }
+    }
+    result
+}
+
+fn classify_pod_failure(pods: &[Value], uid: &str) -> JobError {
+    let mut failure = JobError::Infrastructure;
+    for pod in pods {
+        if !pod["metadata"]["ownerReferences"]
+            .as_array()
+            .is_some_and(|owners| {
+                owners.iter().any(|owner| {
+                    owner["uid"] == uid && owner["kind"] == "Job" && owner["controller"] == true
+                })
+            })
+        {
+            continue;
+        }
+        let status = &pod["status"];
+        if matches!(
+            status["reason"].as_str(),
+            Some("DeadlineExceeded" | "OutOfcpu" | "OutOfmemory" | "OutOfephemeral-storage")
+        ) || status["reason"] == "Evicted"
+            && status["message"].as_str().is_some_and(|message| {
+                message.contains("ephemeral-storage") || message.contains("local ephemeral storage")
+            })
+        {
+            return JobError::Limit;
+        }
+        for group in ["initContainerStatuses", "containerStatuses"] {
+            for container in status[group].as_array().into_iter().flatten() {
+                let terminated = &container["state"]["terminated"];
+                if terminated["reason"] == "OOMKilled" {
+                    return JobError::Limit;
+                }
+                if terminated["reason"] == "Error"
+                    && terminated["signal"].as_u64().unwrap_or(0) == 0
+                {
+                    match (container["name"].as_str(), terminated["exitCode"].as_u64()) {
+                        (Some("receive" | "send"), Some(EXIT_TRANSFER_LIMIT)) => {
+                            return JobError::Limit;
+                        }
+                        (Some("receive" | "send"), Some(EXIT_TRANSFER_VERIFICATION)) => {
+                            failure = JobError::Verification;
+                        }
+                        (Some("service"), Some(41)) => return JobError::Policy,
+                        (Some("service"), Some(1..)) if failure != JobError::Verification => {
+                            failure = JobError::Service;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    failure
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_terminating_job_is_not_a_success() {
+        assert_eq!(
+            job_state(&json!({"conditions": [{"type": "SuccessCriteriaMet", "status": "True"}]})),
+            JobState::Pending
+        );
+        assert_eq!(
+            job_state(&json!({"conditions": [
+                {"type": "Complete", "status": "False"},
+                {"type": "FailureTarget", "status": "True", "reason": "DeadlineExceeded"}
+            ]})),
+            JobState::Limit
+        );
+    }
+
+    #[test]
+    fn transfer_errors_and_foreign_pod_errors_do_not_blame_the_service() {
+        let pod = |uid: &str, container: &str, reason: &str, code: u64| {
+            json!({
+                "metadata": {"ownerReferences": [{"uid": uid, "kind": "Job", "controller": true}]},
+                "status": {"initContainerStatuses": [{
+                    "name": container, "state": {"terminated": {"reason": reason, "exitCode": code}}
+                }]}
+            })
+        };
+        assert_eq!(
+            classify_pod_failure(
+                &[
+                    pod("ours", "receive", "Error", 1),
+                    pod("other", "service", "Error", 43)
+                ],
+                "ours"
+            ),
+            JobError::Infrastructure
+        );
+        assert_eq!(
+            classify_pod_failure(&[pod("ours", "service", "Error", 43)], "ours"),
+            JobError::Service
+        );
+        assert_eq!(
+            classify_pod_failure(&[pod("ours", "receive", "OOMKilled", 137)], "ours"),
+            JobError::Limit
+        );
+        assert_eq!(
+            classify_pod_failure(&[pod("ours", "send", "Error", 42)], "ours"),
+            JobError::Limit
+        );
+        assert_eq!(
+            classify_pod_failure(&[pod("ours", "send", "Error", 43)], "ours"),
+            JobError::Verification
+        );
+    }
+
+    #[test]
+    fn additive_egress_is_rejected_even_when_approved_rules_are_present() {
+        let mut spec = json!({
+            "policyTypes": ["Egress"],
+            "egress": [{
+                "ports": [{"protocol": "TCP", "port": 8443}],
+                "to": [{
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "obsr"}},
+                    "podSelector": {"matchLabels": {"controller": "yes"}},
+                }],
+            }],
+        });
+        let selector = json!({"controller": "yes"});
+        assert!(verify_egress(&spec, "obsr", &selector, 8443));
+        append(&mut spec["egress"], json!({}));
+        assert!(!verify_egress(&spec, "obsr", &selector, 8443));
+    }
+
+    #[test]
+    fn mutating_admission_cannot_add_a_ticket_mount_to_the_service() {
+        let uid = "1767b02d-a5f9-42a6-a03f-a17bb4bfa8e3";
+        let name = "obsr-ss-1767b02da5f942a6a03fa17bb4bfa8e3";
+        let job = json!({
+            "metadata": {"name": name, "namespace": "sandbox"},
+            "spec": {"template": {
+                "metadata": {"labels": {}},
+                "spec": {
+                    "hostNetwork": false, "hostPID": false, "hostIPC": false,
+                    "initContainers": [{"name": "service", "volumeMounts": [
+                        {"name": "output", "mountPath": "/output", "readOnly": false}
+                    ]}],
+                    "containers": []
+                }
+            }}
+        });
+        let mut admitted = job.clone();
+        admitted["metadata"]["uid"] = json!(uid);
+        admitted["spec"]["selector"] = json!({
+            "matchLabels": {"batch.kubernetes.io/controller-uid": uid}
+        });
+        admitted["spec"]["template"]["metadata"]["labels"] = json!({
+            "batch.kubernetes.io/controller-uid": uid, "controller-uid": uid,
+            "batch.kubernetes.io/job-name": name, "job-name": name,
+        });
+        assert_eq!(verify_admitted_job(&job, admitted.clone()), Ok(()));
+        append(
+            &mut admitted["spec"]["template"]["spec"]["initContainers"][0]["volumeMounts"],
+            json!({"name": "output-ticket", "mountPath": "/ticket", "readOnly": true}),
+        );
+        assert_eq!(verify_admitted_job(&job, admitted), Err(JobError::Policy));
+    }
+
+    #[test]
+    fn digest_pin_rejects_short_names_and_other_references() {
+        let hex = "a".repeat(64);
+        assert!(digest_reference(&format!(
+            "registry.example/team/offline@sha256:{hex}"
+        )));
+        assert!(!digest_reference(&format!("offline@sha256:{hex}")));
+        assert!(!digest_reference(&format!(
+            "registry.example/team/offline:latest@sha256:{hex}"
+        )));
+    }
+}

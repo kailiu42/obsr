@@ -1,0 +1,152 @@
+{{- if .Values.serviceRunner.enabled -}}
+{{- $runner := .Values.serviceRunner -}}
+{{- $context := dict "root" . "component" "serviceRunner" "dependencies" (list "database" "redis") -}}
+{{- $proxy := dict "root" . "component" "service-runner-proxy" -}}
+{{- $name := include "obsr.componentFullname" $context -}}
+{{- $image := include "obsr.serviceRunner.image" . -}}
+{{- $shared := include "obsr.configData" $context | fromYaml -}}
+{{- if not ($shared.database | default dict).url -}}
+  {{- fail "serviceRunner requires database.url or a database URL in global.config" -}}
+{{- end -}}
+{{- $kube := dict
+    "namespace" $runner.sandbox.namespace
+    "controller_namespace" .Release.Namespace
+    "release" .Release.Name
+    "runtime_class" $runner.sandbox.runtimeClass
+    "runtime_handler" $runner.sandbox.runtimeHandler
+    "transfer_url" (include "obsr.serviceRunner.transferURL" .)
+    "transfer_ip" $runner.transfer.clusterIP
+    "transfer_service" $name
+    "runner_image" $image
+    "offline_image" $runner.sandbox.offlineImage
+    "download_image" $runner.sandbox.downloadImage
+    "file_bytes" $runner.sandbox.fileBytes
+    "file_count" $runner.sandbox.fileCount
+    "deadline_seconds" $runner.sandbox.deadlineSeconds -}}
+{{- if $runner.proxy.enabled -}}
+  {{- $_ := set $kube "proxy" (dict
+      "url" (include "obsr.serviceRunner.proxyURL" .)
+      "namespace" .Release.Namespace
+      "service" (include "obsr.componentFullname" $proxy)
+      "pod_selector" (include "obsr.selectorLabels" $proxy | fromYaml)
+      "port" 8444
+      "ip" $runner.proxy.clusterIP) -}}
+{{- end -}}
+{{- $config := mustToPrettyJson (merge (dict
+    "kubernetes" $kube
+    "owner" (include "obsr.serviceRunner.identity" .)
+    "storage_token" (include "obsr.storageClientTokenPath" $context)
+    "source_service" (include "obsr.serviceRunner.sourcePolicy" . | fromJson)
+    "scratch_dir" "/var/lib/obsr-runner"
+    "tls_cert" "/tls/tls.crt"
+    "tls_key" "/tls/tls.key"
+    "admin_bind" "0.0.0.0:8081"
+    "transfer_bind" "0.0.0.0:8443") (pick $shared "database" "redis")) -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "obsr.configName" $context }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+data:
+  config.json: |
+    {{- $config | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "obsr.selectorLabels" $context | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "obsr.labels" $context | nindent 8 }}
+      annotations:
+        checksum/config: {{ sha256sum $config }}
+    spec:
+      {{- include "obsr.podSecurity" $context | nindent 6 }}
+      serviceAccountName: {{ include "obsr.serviceRunner.account" . }}
+      enableServiceLinks: false
+      containers:
+        - name: controller
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ $runner.image.pullPolicy | default "IfNotPresent" }}
+          command: [/usr/bin/obsr-service-runner]
+          args: [run, --config, /etc/obsr-runner/config.json]
+          {{- include "obsr.containerSecurity" $context | nindent 10 }}
+          ports:
+            - name: transfer
+              containerPort: 8443
+            - name: admin
+              containerPort: 8081
+          {{- include "obsr.adminProbes" $context | nindent 10 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/obsr-runner
+              readOnly: true
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            - name: scratch
+              mountPath: /var/lib/obsr-runner
+            - name: kube-api
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            {{- include "obsr.storageClientTokenMount" $context | nindent 12 }}
+            {{- range $kind, $_ := include "obsr.secretFiles" $context | fromYaml }}
+            - name: {{ $kind }}
+              mountPath: /etc/obsr/secrets/{{ $kind }}
+              readOnly: true
+            {{- end }}
+            {{- if .Values.global.trustedCA }}
+            - name: trusted-ca
+              mountPath: /etc/obsr/ca
+              readOnly: true
+            {{- end }}
+          {{- with $runner.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      {{- include "obsr.volumes" $context | nindent 6 }}
+        {{- include "obsr.serviceRunner.tlsVolume" $runner.transfer.tlsSecret | nindent 8 }}
+        - name: scratch
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: storage-client-token
+          projected:
+            defaultMode: 288 # 0440
+            sources:
+              - serviceAccountToken:
+                  audience: obsr.source.service.v1
+                  path: token
+                  expirationSeconds: 3600
+        - name: kube-api
+          projected:
+            defaultMode: 288 # 0440
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+---
+{{ include "obsr.serviceRunner.service" (dict "root" . "context" $context "clusterIP" $runner.transfer.clusterIP "port" 8443) }}
+{{- end }}

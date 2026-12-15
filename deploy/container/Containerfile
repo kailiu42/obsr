@@ -44,6 +44,14 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
     cargo build --release --locked -p obsr-worker \
     && install -Dm755 -t /out target/release/obsr-worker
 
+FROM builder AS service-runner-binary
+ARG TARGETARCH
+COPY --exclude=webui . .
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo build --release --locked -p obsr-service-runner \
+    && install -Dm755 -t /out target/release/obsr-service-runner target/release/obsr-source-service
+
 FROM builder AS binaries
 ARG TARGETARCH
 COPY --exclude=webui . .
@@ -91,6 +99,16 @@ RUN zypper --non-interactive --installroot /target install --no-recommends creat
     && find /target -type f -perm /6000 -exec chmod a-s {} + \
     && test "$(cat /builder-glibc-version)" = "$(rpm --root /target -q --qf '%{VERSION}\n' glibc)"
 
+FROM bci-base AS source-services-rootfs
+COPY --from=micro / /target/
+COPY --from=builder /builder-glibc-version /builder-glibc-version
+COPY deploy/container/source-services/install.sh deploy/container/source-services/rpms.tsv /pins/
+COPY deploy/container/source-services/curlrc /target/etc/obsr/source-services/.curlrc
+COPY LICENSE /target/usr/share/licenses/obsr/source-services/GPL-2.0.txt
+COPY deploy/container/licenses/GPL-3.0.txt /target/usr/share/licenses/obsr/source-services/GPL-3.0.txt
+RUN /bin/bash /pins/install.sh /pins/rpms.tsv \
+    && test "$(cat /builder-glibc-version)" = "$(rpm --root /target -q --qf '%{VERSION}\n' glibc)"
+
 FROM scratch AS runtime
 LABEL org.opencontainers.image.source="https://github.com/kailiu42/obsr" \
       org.opencontainers.image.licenses="GPL-3.0-or-later"
@@ -116,6 +134,18 @@ FROM runtime AS api
 COPY --from=rootfs /target/ /
 COPY --from=binaries /out/obsr-api /usr/bin/
 ENTRYPOINT ["/usr/bin/obsr-api"]
+
+FROM runtime AS service-runner
+COPY --from=rootfs /target/ /
+COPY --from=service-runner-binary /out/obsr-service-runner /usr/bin/
+ENTRYPOINT ["/usr/bin/obsr-service-runner"]
+
+# The job supplies the approved program and arguments to the fixed launcher.
+FROM runtime AS source-services
+LABEL org.opencontainers.image.licenses="GPL-2.0-or-later AND MIT"
+ENV CURL_HOME=/etc/obsr/source-services
+COPY --from=source-services-rootfs /target/ /
+COPY --from=service-runner-binary /out/obsr-source-service /usr/bin/
 
 FROM bci-base AS worker
 LABEL org.opencontainers.image.source="https://github.com/kailiu42/obsr" \

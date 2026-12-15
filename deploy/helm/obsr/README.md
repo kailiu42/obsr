@@ -152,6 +152,63 @@ networkPolicy:
   When `redis.url` is set, also allow the configured Valkey endpoint
   in both stores' egress rules so they can publish status heartbeats.
 
+## Server-side source services
+
+Set `serviceRunner.enabled: true` only on Kubernetes 1.34 or newer with
+`srcstore.enabled: true`. Each selected step runs in its own restricted Job,
+separate from the controller. Jobs have no Kubernetes API, PostgreSQL, Valkey,
+or storage credential, and no DNS. The chart grants the runner identity access
+to source storage only; ordinary source storage callers are still required.
+The controller uses the registered internal shard endpoint and dedicated
+storage token audience. Protect that trusted network with encryption (for
+example, CNI encryption or an existing service mesh) when the internal
+endpoint itself uses HTTP. Do not inject the mesh into the sandbox.
+
+Before enabling the runner, prepare and verify these cluster controls:
+
+- Give `serviceRunner.sandbox.namespace` a dedicated name used by no other
+  release or workload. Install the configured `runtimeClass` with the exact
+  `runtimeHandler` for a sandboxed Linux runtime. Its scheduling selector
+  must be `obsr.io.node-restriction.kubernetes.io/source-service: <runtimeClass>`
+  and its toleration `obsr.io/source-service=true:NoSchedule`. Enable
+  NodeRestriction, and apply the protected label and taint to isolated
+  nodes only. Set the kubelet Pod PID limit to at most 128, record that
+  limit in the RuntimeClass annotation `obsr.io/pod-pids-limit`, and enforce
+  local ephemeral storage accounting.
+- Verify that the CNI enforces ingress and egress for the sandbox, including
+  Service DNAT and same-node traffic. Block node, link-local, cloud metadata,
+  internal, and control-plane access at the platform layer wherever
+  Kubernetes NetworkPolicy cannot. Exclude the sandbox from mesh injection,
+  cloud workload identities, and other Pod mutation. Limit API audit for
+  sandbox Job, Pod, and Secret requests to metadata so source service
+  arguments and ticket values are not recorded.
+- Pin `serviceRunner.image.digest` and `serviceRunner.sandbox.offlineImage`
+  (a full `registry/repository@sha256:…` reference with no tag).
+  Reserve an internal IPv4 `serviceRunner.transfer.clusterIP`; provide an
+  existing `transfer.tlsSecret` in the release namespace and its public CA
+  in `transfer.caBundle`. The certificate must cover the DNS name in the
+  rendered controller's `kubernetes.transfer_url`. The sandbox resolves that
+  name with a fixed hosts entry. Do not put private keys in Helm values.
+
+Only set `isolatedNodesVerified` and `networkIsolationVerified` after checking
+these requirements on the target cluster. With chart-wide egress isolation,
+allow the trusted controller to reach its dependencies in `controllerEgress`.
+Use `sourceService.disabledPrograms` to disable individual services.
+
+Network access for `download_files` is separately opt-in. Set `proxy.enabled`,
+pin the downloader image, reserve a second Service IP, and supply the proxy
+TLS Secret with the DNS SAN from the rendered proxy URL and trust anchored
+by `transfer.caBundle`. Configure the exact approved HTTPS origins, the trusted
+DNS Service IP and DNS Pod selector, and all protected IPv4 CIDRs in
+`proxy.protectedCIDRs`. Verify that no other policies widen sandbox or proxy
+egress. The proxy can reach only DNS and public IPv4 addresses at the
+configured HTTPS ports. No other source service can use the proxy.
+
+Drain sandbox Jobs before disabling or uninstalling the runner. The chart
+keeps the namespace, default-deny policy and admission policies/bindings
+to preserve isolation during removal. Remove those objects explicitly when
+retiring the dedicated namespace, after all its Pods are gone.
+
 ## Repository publication and downloads
 
 With repostore configured, set `publisher.enabled: true` to publish signed

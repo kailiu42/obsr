@@ -131,6 +131,10 @@
 {{- if not $accounts -}}
   {{- fail (printf "%s.serviceAuth.allowedServiceAccounts must list at least one caller" .component) -}}
 {{- end -}}
+{{- if and (eq .component "srcstore") .root.Values.serviceRunner.enabled -}}
+  {{- $accounts = append $accounts (include "obsr.serviceRunner.identity" .root) | mustUniq -}}
+  {{- $_ := set $config "source_service" (include "obsr.serviceRunner.sourcePolicy" .root | fromJson) -}}
+{{- end -}}
 {{- $_ := set $auth "allowed_service_accounts" $accounts -}}
 {{- $_ := set $auth "token_review" (include "obsr.tokenReviewConfig" . | fromYaml) -}}
 {{- $_ := set $storage "service_auth" $auth -}}

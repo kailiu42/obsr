@@ -8,7 +8,30 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
 clap.workspace = true
+futures-util.workspace = true
+metrics.workspace = true
+obsr-config.workspace = true
+obsr-db = { workspace = true, features = ["redis"] }
+obsr-model.workspace = true
+obsr-storage-client.workspace = true
+obsr-telemetry.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+rustix.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "signal", "sync"] }
+tokio-rustls.workspace = true
+tokio-util = { workspace = true, features = ["io", "io-util", "rt"] }
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,142 @@
+{{- if .Values.serviceRunner.enabled -}}
+{{- $runner := .Values.serviceRunner -}}
+{{- $sandbox := $runner.sandbox.namespace -}}
+{{- $controller := dict "root" . "component" "serviceRunner" -}}
+{{- $proxy := dict "root" . "component" "service-runner-proxy" -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: {{ $sandbox | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: transfer
+  namespace: {{ $sandbox | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "obsr.serviceRunner.jobLabels" . | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - {{ include "obsr.serviceRunner.trustedPeer" $controller | indent 10 | trim }}
+      ports:
+        - protocol: TCP
+          port: 8443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "obsr.componentFullname" $controller }}
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "obsr.selectorLabels" $controller | nindent 6 }}
+  policyTypes:
+    - Ingress
+    {{- if .Values.networkPolicy.egress.enabled }}
+    - Egress
+    {{- end }}
+  ingress:
+    - from:
+        - {{ include "obsr.serviceRunner.sandboxPeer" $controller | indent 10 | trim }}
+      ports:
+        - protocol: TCP
+          port: 8443
+  {{- if .Values.networkPolicy.egress.enabled }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "obsr.selectorLabels" (dict "root" . "component" "srcstore") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ include "obsr.storagePort" . }}
+    {{- toYaml $runner.controllerEgress | nindent 4 }}
+  {{- end }}
+{{- if $runner.proxy.enabled }}
+{{- $ports := list }}
+{{- range $origin := $runner.proxy.allowedOrigins }}
+  {{- $host := (urlParse $origin).host }}
+  {{- $port := 443 }}
+  {{- if contains ":" $host }}
+    {{- $port = int (last (splitList ":" $host)) }}
+  {{- end }}
+  {{- if gt $port 65535 }}
+    {{- fail (printf "invalid port in serviceRunner.proxy.allowedOrigins origin %q" $origin) }}
+  {{- end }}
+  {{- $ports = append $ports $port }}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: download-proxy
+  namespace: {{ $sandbox | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "obsr.serviceRunner.jobLabels" . | nindent 6 }}
+      obsr.io/network: download
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - {{ include "obsr.serviceRunner.trustedPeer" $proxy | indent 10 | trim }}
+      ports:
+        - protocol: TCP
+          port: 8444
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "obsr.componentFullname" $proxy }}
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "obsr.selectorLabels" $proxy | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - {{ include "obsr.serviceRunner.sandboxPeer" (merge (dict "download" true) $proxy) | indent 10 | trim }}
+      ports:
+        - protocol: TCP
+          port: 8444
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $runner.proxy.dns.namespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $runner.proxy.dns.podLabels | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              {{- $nonPublic := list "0.0.0.0/8" "10.0.0.0/8" "100.64.0.0/10" "127.0.0.0/8" "169.254.0.0/16"
+                  "172.16.0.0/12" "192.0.0.0/24" "192.0.2.0/24" "192.88.99.0/24" "192.168.0.0/16"
+                  "198.18.0.0/15" "198.51.100.0/24" "203.0.113.0/24" "224.0.0.0/4" "240.0.0.0/4" }}
+              {{- toYaml (concat $nonPublic $runner.proxy.protectedCIDRs | mustUniq) | nindent 14 }}
+      ports:
+        {{- range mustUniq $ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+{{- end }}
+{{- end }}

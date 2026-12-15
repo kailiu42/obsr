@@ -1,0 +1,38 @@
+serviceRunner:
+  enabled: true
+  image:
+    digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  sandbox:
+    namespace: ci-source-services
+    runtimeClass: ci-sandbox
+    runtimeHandler: ci-handler
+    offlineImage: registry.example.test/source-services@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    downloadImage: registry.example.test/source-services-download@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    isolatedNodesVerified: true
+    networkIsolationVerified: true
+  transfer:
+    clusterIP: 10.96.40.10
+    tlsSecret: ci-service-runner-tls
+    # Public certificate for Helm rendering only; the private key was discarded.
+    caBundle: |
+      -----BEGIN CERTIFICATE-----
+      MIIBTDCB/6ADAgECAhRzMvGau+UDghhY1cHlqEqBvnhN7jAFBgMrZXAwHDEaMBgG
+      A1UEAwwRT0JTUiBIZWxtIFRlc3QgQ0EwHhcNMjYxMjE1MTAwMzAzWhcNMzYxMjEy
+      MTAwMzAzWjAcMRowGAYDVQQDDBFPQlNSIEhlbG0gVGVzdCBDQTAqMAUGAytlcAMh
+      ANjYlQveBJTCeWigDAxyPQ4j0aCFtsttq2WJpy847YCAo1MwUTAdBgNVHQ4EFgQU
+      XEcCVcIGLFr8nCUVDIOMr0W29ZYwHwYDVR0jBBgwFoAUXEcCVcIGLFr8nCUVDIOM
+      r0W29ZYwDwYDVR0TAQH/BAUwAwEB/zAFBgMrZXADQQDVYlpbLaV9H7A5yE8W9j1G
+      jqMeCxCZ7z8G6wxgGwY/OEJ0linbhT0OXXfmAryxVtZ3pbt3AmOgie2aE116AI0I
+      -----END CERTIFICATE-----
+  sourceService:
+    disabledPrograms: [extract_file]
+  proxy:
+    clusterIP: 10.96.40.11
+    tlsSecret: ci-service-proxy-tls
+    allowedOrigins: [https://files.example.test, https://mirror.example.test:8443]
+    dns:
+      namespace: kube-system
+      serviceIP: 10.96.0.10
+      podLabels:
+        k8s-app: kube-dns
+    protectedCIDRs: [198.51.0.0/16]

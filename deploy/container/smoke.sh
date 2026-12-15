@@ -32,12 +32,24 @@ if [[ $user != "$expected_user" ]]; then
   exit 1
 fi
 license=$("$engine" image inspect --format '{{index .Config.Labels "org.opencontainers.image.licenses"}}' "$image")
-if [[ $license != GPL-3.0-or-later ]]; then
-  printf 'Expected OCI license GPL-3.0-or-later, got %s\n' "$license" >&2
+expected_license=GPL-3.0-or-later
+if [[ $target == obsr-source-services ]]; then
+  expected_license='GPL-2.0-or-later AND MIT'
+fi
+if [[ $license != "$expected_license" ]]; then
+  printf 'Expected OCI license %s, got %s\n' "$expected_license" "$license" >&2
   exit 1
 fi
 
 entrypoint=$("$engine" image inspect --format '{{json .Config.Entrypoint}}' "$image")
+if [[ $target == obsr-source-services ]]; then
+  cmd=$("$engine" image inspect --format '{{json .Config.Cmd}}' "$image")
+  if [[ ! $entrypoint =~ ^(null|\[\])$ || ! $cmd =~ ^(null|\[\])$ ]]; then
+    printf 'Expected no default program, got entrypoint %s and command %s\n' "$entrypoint" "$cmd" >&2
+    exit 1
+  fi
+  exec bash "${BASH_SOURCE[0]%/*}/source-services/smoke.sh" "$engine" "$image"
+fi
 if [[ $entrypoint != "[\"/usr/bin/$binary\"]" ]]; then
   printf 'Expected entrypoint /usr/bin/%s, got %s\n' "$binary" "$entrypoint" >&2
   exit 1

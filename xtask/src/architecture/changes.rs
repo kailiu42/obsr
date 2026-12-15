@@ -6,12 +6,14 @@ use anyhow::{Context, Result, ensure};
 use super::{Plan, Workspace};
 use crate::ci_changes::ChangePlan;
 
-const IMAGE_TARGETS: [(&str, &str); 5] = [
+const IMAGE_TARGETS: [(&str, &str); 7] = [
     ("admin", "obsr-admin"),
     ("backend", "obsr-backend-server"),
     ("publisher", "obsr-backend-server"),
     ("api", "obsr-api"),
     ("webui", "obsr-webui"),
+    ("service-runner", "obsr-service-runner"),
+    ("source-services", "obsr-service-runner"),
 ];
 
 // Include optional and target-specific edges conservatively. Dev dependencies
@@ -76,24 +78,29 @@ pub(super) fn select<'a>(
         let member = file.ancestors().find_map(|dir| members.get(dir));
         let affected =
             |packages: &BTreeSet<&str>| member.is_some_and(|name| packages.contains(name));
-        let all = matches!(path, "Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml")
+        let planning =
+            path.starts_with("xtask/") || path.starts_with(".github/actions/ci-changes/");
+        let all = planning
+            || matches!(path, "Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml")
             || path.starts_with(".cargo/")
-            || path.starts_with("xtask/")
-            || path.starts_with(".github/actions/ci-changes/")
             || (path.starts_with("crates/") && member.is_none());
-        let all_images = all
-            || (file.ends_with("Cargo.toml")
-                && file.parent().is_some_and(|dir| members.contains_key(dir)))
+        let source_services = path.starts_with("deploy/container/source-services/");
+        let all_images = planning
             || matches!(
                 path,
                 ".dockerignore" | "LICENSE" | ".github/workflows/images.yml"
             )
-            || path.starts_with(".sqlx/")
-            || path.starts_with("deploy/container/")
+            || (!source_services && path.starts_with("deploy/container/"))
             || path.starts_with(".github/actions/build-image/");
+        let rust_images = all
+            || (file.ends_with("Cargo.toml")
+                && file.parent().is_some_and(|dir| members.contains_key(dir)))
+            || path.starts_with(".sqlx/");
         for (target, package) in IMAGE_TARGETS {
             if all_images
+                || rust_images
                 || affected(&image_deps[package])
+                || (target == "source-services" && source_services)
                 || (target == "webui" && path.starts_with("webui/"))
             {
                 reasons.entry(target).or_insert(path);

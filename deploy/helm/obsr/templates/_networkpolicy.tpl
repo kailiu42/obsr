@@ -27,6 +27,9 @@
 {{- if and (eq .component "repostore") .root.Values.dispatcher.enabled -}}
   {{- $components = append $components "dispatcher" | uniq -}}
 {{- end -}}
+{{- if and (eq .component "srcstore") .root.Values.serviceRunner.enabled -}}
+  {{- $components = append $components "serviceRunner" | mustUniq -}}
+{{- end -}}
 {{- $gateway := $allow.gateway -}}
 {{- if and (eq .component "repostore") (not (hasKey $allow "gateway")) (include "obsr.downloadEnabled" .root) -}}
   {{- $gateway = true -}}
