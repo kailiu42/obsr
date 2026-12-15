@@ -1,5 +1,10 @@
 #![cfg(feature = "testing")]
 
+#[path = "transfers/arch.rs"]
+mod arch;
+#[path = "transfers/full.rs"]
+mod full;
+
 use std::time::Duration;
 
 use obsr_db::build::Target;
@@ -278,7 +283,7 @@ fn receipts(plan: &TransferPlan, lease: &Lease) -> Vec<Receipt> {
                 sha256: file.sha256.clone(),
                 size: SIZE,
             }],
-            full: vec![Selection {
+            full: vec![Selection::Output {
                 name: FULL_NAME.parse().expect("valid selection name"),
                 filename: file.filename.clone(),
             }],
@@ -660,7 +665,7 @@ async fn renewal_checks_expiry_after_waiting_for_the_transfer_row() {
 }
 
 #[tokio::test]
-async fn commit_rejects_stale_input_and_second_target_generations() {
+async fn aborted_target_conflict_allows_one_concurrent_replan() {
     let fixture = Fixture::start().await;
     let pool = fixture.pool();
     let lease = register_and_verify(pool, &fixture.plan).await;
@@ -688,9 +693,51 @@ async fn commit_rejects_stale_input_and_second_target_generations() {
 
     let mut updated = fixture.plan.clone();
     updated.targets[1].generation = newer_target;
-    updated.inputs[0].selection = SHA.parse().expect("valid updated selection digest");
-    let lease = register_and_verify(pool, &updated).await;
-    let input = &updated.inputs[0];
+    let (a, b) = tokio::join!(
+        PgTransfers.register(pool, updated.clone()),
+        PgTransfers.register(pool, updated.clone()),
+    );
+    let retry = a.expect("register with refreshed generation");
+    assert_ne!(retry.id, lease.id);
+    assert_eq!(retry.id, b.expect("join concurrent retry").id);
+    assert_eq!(
+        PgTransfers
+            .get(pool, lease.id)
+            .await
+            .expect("retain history")
+            .state,
+        TransferState::Aborted
+    );
+    let retry_lease = register_and_verify(pool, &updated).await;
+    let (first, second) = tokio::join!(
+        PgTransfers.commit(pool, &retry_lease),
+        PgTransfers.commit(pool, &retry_lease),
+    );
+    first.expect("commit replan");
+    second.expect("replay concurrent commit");
+    assert_eq!(event_payloads(pool, "artifact.transferred").await.len(), 1);
+    assert_eq!(event_payloads(pool, "repo.finished").await.len(), 2);
+    assert_eq!(
+        PgTransfers
+            .register(pool, updated)
+            .await
+            .expect("deduplicate success")
+            .id,
+        retry.id
+    );
+    assert!(matches!(
+        PgTransfers.register(pool, fixture.plan.clone()).await,
+        Err(TransferError::Conflict)
+    ));
+    fixture.db.close().await;
+}
+
+#[tokio::test]
+async fn commit_rejects_stale_input_generation() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+    let lease = register_and_verify(pool, &fixture.plan).await;
+    let input = &fixture.plan.inputs[0];
     let mut tx = pool.begin().await.expect("begin concurrent input update");
     PgBinaries
         .update_full_entries(&mut tx, &target(input.repository_id), &[], input.generation)

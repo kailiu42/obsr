@@ -1,6 +1,7 @@
 //! Recoverable, all-target imports. Only `commit` touches live results. The
 //! storage owner stages and verifies bytes outside the database transaction.
 
+mod arch;
 mod inputs;
 mod settle;
 mod sources;
@@ -70,11 +71,17 @@ pub struct OutputFile {
     pub size: u64,
 }
 
-/// A winning `:full` name selected by repostore for this producer.
+/// One change to an affected `:full` name, computed by repostore against
+/// the target's pinned generation. Omitted names keep their selection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Selection {
-    pub name: FileName,
-    pub filename: FileName,
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Selection {
+    /// Select a file in this receipt's replacement producer.
+    Output { name: FileName, filename: FileName },
+    /// Select a surviving row on this same repository and architecture.
+    Existing { name: FileName, binary_id: i64 },
+    /// No candidate remains eligible, even if the old binary still exists.
+    Remove { name: FileName },
 }
 
 /// Attestation from the trusted storage verifier, not a worker submission.
@@ -260,8 +267,8 @@ impl PgTransfers {
             })
             .collect())
     }
-    /// Register once. The actor and destination preconditions are checked on
-    /// replay but are not part of the logical operation identity.
+    /// Register once per active or committed operation. Abort retains history
+    /// but releases the key for a new plan with refreshed preconditions.
     pub async fn register(
         &self,
         pool: &PgPool,
@@ -286,7 +293,7 @@ impl PgTransfers {
             "INSERT INTO artifact_transfers
                  (operation_key, kind, source_package_id, source_revision_id, plan)
              VALUES (sha256($1), $2, $3, $4, $5)
-             ON CONFLICT (operation_key) DO NOTHING RETURNING id",
+             ON CONFLICT (operation_key) WHERE state <> 'aborted' DO NOTHING RETURNING id",
             &key,
             plan.kind.as_str(),
             plan.source_package_id,
@@ -314,7 +321,8 @@ impl PgTransfers {
             sqlx::query_as!(
                 Row,
                 r#"SELECT id, state, plan AS "plan!: Json<TransferPlan>", attempt
-               FROM artifact_transfers WHERE operation_key = sha256($1) AND plan = $2"#,
+               FROM artifact_transfers WHERE operation_key = sha256($1)
+                 AND state <> 'aborted' AND plan = $2"#,
                 &key,
                 &data,
             )

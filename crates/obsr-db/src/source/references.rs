@@ -67,7 +67,7 @@ pub struct DetachedReferrers {
     pub created_placeholder: bool,
 }
 
-async fn read_committed(tx: &mut PgTransaction<'_>) -> Result<bool, sqlx::Error> {
+pub(crate) async fn read_committed(tx: &mut PgTransaction<'_>) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar!(
         r#"SELECT current_setting('transaction_isolation') = 'read committed' AS "ok!""#
     )

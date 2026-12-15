@@ -4,7 +4,7 @@ SET LOCAL lock_timeout = '5s';
 -- mutable build results. Re-resolve the recorded IDs under locks at commit.
 CREATE TABLE artifact_transfers (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    operation_key bytea NOT NULL UNIQUE CHECK (octet_length(operation_key) = 32),
+    operation_key bytea NOT NULL CHECK (octet_length(operation_key) = 32),
     kind text NOT NULL CHECK (kind IN ('aggregate', 'release')),
     source_package_id bigint NOT NULL CHECK (source_package_id > 0),
     source_revision_id bigint NOT NULL CHECK (source_revision_id > 0),
@@ -24,6 +24,9 @@ CREATE TABLE artifact_transfers (
     CHECK (state NOT IN ('verified','committed') OR verified_attempt IS NOT NULL),
     CHECK (state <> 'committed' OR verified_attempt = attempt)
 );
+-- Aborting frees the logical key for a new plan, never for a second success.
+CREATE UNIQUE INDEX artifact_transfers_operation ON artifact_transfers (operation_key)
+    WHERE state <> 'aborted';
 CREATE INDEX artifact_transfers_pending ON artifact_transfers (lease_until NULLS FIRST, id)
     WHERE finished_at IS NULL;
 CREATE INDEX artifact_transfers_released ON artifact_transfers (source_package_id, id)
