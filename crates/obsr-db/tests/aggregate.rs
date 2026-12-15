@@ -379,6 +379,54 @@ async fn only_the_current_scheduler_can_replace_a_live_target_head() {
 }
 
 #[tokio::test]
+async fn replace_rejects_repeatable_read_after_head_advances() {
+    let f = Fixture::new().await;
+    let (_leader, epoch) = f.elect(&f.target.arch).await;
+    let mut snapshot = f.pool().begin().await.expect("begin snapshot transaction");
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *snapshot)
+        .await
+        .expect("select repeatable read for the transaction");
+    let head: i64 = sqlx::query_scalar(
+        "SELECT id FROM source_revisions WHERE package_id = $1 ORDER BY rev DESC LIMIT 1",
+    )
+    .bind(f.package_id)
+    .fetch_one(&mut *snapshot)
+    .await
+    .expect("pin the snapshot before HEAD advances");
+    assert_eq!(head, f.revision_id);
+
+    // The open snapshot holds its connection. The pool commits the new
+    // revision on a second connection without updating the package row.
+    revision(f.pool(), f.package_id, 2).await;
+
+    let result = PgAggregateInputs
+        .replace(
+            &mut snapshot,
+            &epoch,
+            head,
+            &f.target,
+            &[input(&f.source, None)],
+        )
+        .await;
+    assert!(
+        matches!(result, Err(BuildError::InvalidInput)),
+        "a stale snapshot must not authorize replacing inputs: {result:?}",
+    );
+    snapshot.commit().await.expect("end rejected transaction");
+
+    let mut conn = f.pool().acquire().await.expect("acquire connection");
+    assert!(
+        PgAggregateInputs
+            .list(&mut conn, head, &f.target)
+            .await
+            .expect("read inputs for the superseded revision")
+            .is_empty(),
+        "the rejected replacement must not persist inputs",
+    );
+}
+
+#[tokio::test]
 async fn deleting_and_recreating_either_repository_does_not_restore_edges() {
     let f = Fixture::new().await;
     let (_leader, epoch) = f.elect(&f.target.arch).await;

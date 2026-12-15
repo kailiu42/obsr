@@ -7,6 +7,7 @@ use sqlx::types::Json;
 use sqlx::{PgConnection, PgTransaction};
 
 use super::{BuildError, SchedulerEpoch, Target};
+use crate::source::references::read_committed;
 
 /// Selects the source build containers of a resolved aggregate entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,12 +61,16 @@ pub struct PgAggregateInputs;
 impl PgAggregateInputs {
     /// Replaces one revision and target's inputs in declaration order; an empty slice clears them.
     ///
+    /// The transaction must use `READ COMMITTED` so the HEAD check sees commits
+    /// made before the package lock was acquired.
+    ///
     /// # Errors
     ///
-    /// Returns [`BuildError::Fenced`] for an outdated or different-architecture
-    /// epoch, [`BuildError::Conflict`] if the target revision is not live HEAD
-    /// on the given target or a source repository no longer exists, and a
-    /// database error if the write fails.
+    /// Returns [`BuildError::InvalidInput`] for any other isolation level,
+    /// [`BuildError::Fenced`] for an outdated or different-architecture epoch,
+    /// [`BuildError::Conflict`] if the target revision is not live HEAD on the
+    /// given target or a source repository no longer exists, and a database
+    /// error if the write fails.
     pub async fn replace(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -74,6 +79,9 @@ impl PgAggregateInputs {
         target: &Target,
         inputs: &[AggregateInput],
     ) -> Result<(), BuildError> {
+        if !read_committed(tx).await? {
+            return Err(BuildError::InvalidInput);
+        }
         epoch.fence_arch(tx, &target.arch).await?;
         // Match source writers' project-then-package lock order to serialize with
         // _meta changes, source commits, and soft deletes.

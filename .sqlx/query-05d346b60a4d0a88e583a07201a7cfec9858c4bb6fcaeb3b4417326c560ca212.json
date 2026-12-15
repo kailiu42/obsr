@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE artifact_transfer_targets SET package_id=$3, revision_id=$4, generation=$5, files=$6\n             WHERE transfer_id=$1 AND position=$2 RETURNING position",
+  "query": "UPDATE artifact_transfer_targets SET package_id=$3, revision_id=$4, generation=$5, files=$6\n                 WHERE transfer_id=$1 AND position=$2 RETURNING position",
   "describe": {
     "columns": [
       {
@@ -29,5 +29,5 @@
       false
     ]
   },
-  "hash": "7290313c18a5cb4deec90e4215b269faefd45dbf46107a7a196f24ec250112e5"
+  "hash": "05d346b60a4d0a88e583a07201a7cfec9858c4bb6fcaeb3b4417326c560ca212"
 }

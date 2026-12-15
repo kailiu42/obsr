@@ -1,9 +1,9 @@
 //! The short, database-only part of the transfer protocol.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use super::{
-    Conflict, Fenced, InputFile, InvalidInput, Receipt, Transfer, TransferError, TransferPlan,
-    TransferTarget, inputs, sources,
+    Conflict, Fenced, InputFile, InvalidInput, Receipt, Selection, Transfer, TransferError,
+    TransferPlan, TransferTarget, arch, inputs, sources,
 };
 use crate::{
     advisory,
@@ -38,10 +38,12 @@ pub(super) fn validate(
             return Err(InvalidInput);
         }
     }
-    if r.full
-        .iter()
-        .any(|s| !outputs.contains_key(s.filename.as_str()))
-    {
+    arch::validate(&r.files)?;
+    if r.full.iter().any(|s| match s {
+        Selection::Output { filename, .. } => !outputs.contains_key(filename.as_str()),
+        Selection::Existing { binary_id, .. } => *binary_id <= 0,
+        Selection::Remove { .. } => false,
+    }) {
         return Err(InvalidInput);
     }
     if target.policy_digest.as_ref() != r.signature.as_ref().map(|s| &s.policy_digest) {
@@ -253,7 +255,9 @@ async fn install(
     r: &Receipt,
     originals: &HashMap<i64, BinaryFile>,
     generation: i64,
+    changes: &mut Vec<FullChange>,
 ) -> Result<(i64, Vec<InputFile>), TransferError> {
+    arch::check_origins(r, originals)?;
     let mut files = Vec::with_capacity(r.files.len());
     for output in &r.files {
         let mut file = originals.get(&output.binary_id).ok_or(Conflict)?.clone();
@@ -274,19 +278,19 @@ async fn install(
         .await?;
     let rows = PgBinaries.list_package(tx, target, &producer).await?;
     let ids: HashMap<_, _> = rows.iter().map(|b| (&b.file.filename, b.id)).collect();
-    let changes = r
-        .full
-        .iter()
-        .map(|s| {
-            Ok(FullChange::Select(FullEntry {
-                name: s.name.clone(),
-                binary_id: *ids.get(&s.filename).ok_or(Conflict)?,
-            }))
-        })
-        .collect::<Result<Vec<_>, TransferError>>()?;
-    let next = PgBinaries
-        .update_full_entries(tx, target, &changes, replaced)
-        .await?;
+    for selection in &r.full {
+        changes.push(match selection {
+            Selection::Output { name, filename } => FullChange::Select(FullEntry {
+                name: name.clone(),
+                binary_id: *ids.get(filename).ok_or(Conflict)?,
+            }),
+            Selection::Existing { name, binary_id } => FullChange::Select(FullEntry {
+                name: name.clone(),
+                binary_id: *binary_id,
+            }),
+            Selection::Remove { name } => FullChange::Remove(name.clone()),
+        });
+    }
     let manifest = rows
         .into_iter()
         .map(|b| InputFile {
@@ -295,7 +299,7 @@ async fn install(
             sha256: b.file.sha256,
         })
         .collect();
-    Ok((next, manifest))
+    Ok((replaced, manifest))
 }
 
 pub(super) async fn apply(
@@ -317,30 +321,40 @@ pub(super) async fn apply(
         }
     }
     let destinations = sources::register(tx, plan).await?;
-    let mut generations = HashMap::new();
     let mut last_repository = None;
-    let mut names = HashSet::new();
-    for (pos, (r, (package, revision))) in receipts.iter().zip(destinations).enumerate() {
-        let t = &plan.targets[pos];
+    let mut start = 0;
+    // Canonical order groups producers by target. Resolve all replacements
+    // before the target-scoped FK checks any fallback winner: a later
+    // replacement could otherwise cascade-delete an earlier selection.
+    for group in receipts.chunk_by(|a, b| a.repository_id == b.repository_id && a.arch == b.arch) {
+        let t = &plan.targets[start];
         let target = Target {
             repository_id: t.repository_id,
             arch: t.arch.clone(),
         };
-        if r.full
-            .iter()
-            .any(|s| !names.insert((t.repository_id, &t.arch, &s.name)))
-        {
-            return Err(Conflict);
+        let mut generation = t.generation;
+        let mut changes = Vec::new();
+        let mut manifests = Vec::with_capacity(group.len());
+        for receipt in group {
+            let (next, files) =
+                install(tx, &target, receipt, &originals, generation, &mut changes).await?;
+            generation = next;
+            manifests.push(files);
         }
-        let generation = generations.entry(target.clone()).or_insert(t.generation);
-        let (next, files) = install(tx, &target, r, &originals, *generation).await?;
-        *generation = next;
-        let data = serde_json::to_value(files)?;
-        sqlx::query!(
-            "UPDATE artifact_transfer_targets SET package_id=$3, revision_id=$4, generation=$5, files=$6
-             WHERE transfer_id=$1 AND position=$2 RETURNING position",
-            transfer.id,i32::try_from(pos).map_err(|_|InvalidInput)?,package,revision,next,data,
-        ).fetch_one(&mut **tx).await?;
+        let next = PgBinaries
+            .update_full_entries(tx, &target, &changes, generation)
+            .await?;
+        for (offset, files) in manifests.into_iter().enumerate() {
+            let pos = start + offset;
+            let (package, revision) = destinations[pos];
+            let data = serde_json::to_value(files)?;
+            sqlx::query!(
+                "UPDATE artifact_transfer_targets SET package_id=$3, revision_id=$4, generation=$5, files=$6
+                 WHERE transfer_id=$1 AND position=$2 RETURNING position",
+                transfer.id,i32::try_from(pos).map_err(|_|InvalidInput)?,package,revision,next,data,
+            ).fetch_one(&mut **tx).await?;
+        }
+        start += group.len();
         if last_repository != Some(t.repository_id) {
             handoff(tx, &target).await?;
             last_repository = Some(t.repository_id);
