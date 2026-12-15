@@ -18,7 +18,7 @@ use super::results::normalize_project;
 use crate::context::Context;
 use crate::errors::{CliError, wrong_args, wrong_options};
 
-const SNAPSHOT_MAGIC: &[u8] = b"OSCBLD\0\x01";
+const SNAPSHOT_MAGIC: &[u8] = b"OSCBLD\0\x02";
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
@@ -444,24 +444,25 @@ async fn prepare_build(
     let dist = metadata.dist();
     let fingerprint = recipe.fingerprint(checkout, dist, &upload);
     let online_info;
-    let info = match metadata {
+    let (info, new_fingerprint) = match metadata {
         BuildMetadata::Offline(cached) => {
             ensure!(
-                cached.fingerprint == &fingerprint,
-                "--offline: cached buildconfig and buildinfo do not match the selected recipe or its inputs; rerun without --offline"
+                cached.fingerprint == &fingerprint.finish(cached.info),
+                "--offline: cached buildconfig or buildinfo is corrupt or no longer matches the selected recipe and its inputs; rerun without --offline"
             );
-            cached.info
+            (cached.info, None)
         }
         BuildMetadata::Online { remote, .. } => {
             online_info = remote.build_info(target, Some(upload)).await?;
-            online_info.as_ref()
+            let info = online_info.as_ref();
+            (info, Some(fingerprint.finish(info)))
         }
     };
     let dependencies = deps::BuildDependencies::parse(info)?;
     let build_arch = dependencies.build_arch().unwrap_or(target.arch);
     check_component("build architecture", build_arch)?;
     let rpmlist = dependencies.prepare(options, recipe.kind()).await?;
-    if matches!(metadata, BuildMetadata::Online { .. }) {
+    if let Some(fingerprint) = new_fingerprint {
         save_metadata(metadata_path, &fingerprint, dist, info)?;
     }
     let inputs = tempfile::tempdir()?;
@@ -769,5 +770,19 @@ mod tests {
         snapshot.extend_from_slice(&20_u64.to_le_bytes());
         snapshot.extend_from_slice(b"Macros:\n");
         assert!(decode_metadata(&snapshot).is_err());
+    }
+
+    #[test]
+    fn offline_metadata_refuses_snapshots_that_did_not_hash_buildinfo() {
+        let mut snapshot = b"OSCBLD\0\x01".to_vec();
+        snapshot.extend_from_slice(&[0; 32]);
+        let dist = b"Type: dsc\n";
+        snapshot.extend_from_slice(&(dist.len() as u64).to_le_bytes());
+        snapshot.extend_from_slice(dist);
+        snapshot.extend_from_slice(b"<buildinfo/>");
+        let Err(error) = decode_metadata(&snapshot) else {
+            panic!("version 1 snapshot accepted");
+        };
+        assert!(error.to_string().contains("incompatible or corrupt"));
     }
 }
