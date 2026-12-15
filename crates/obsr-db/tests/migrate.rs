@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use obsr_db::migrate::{self, SchemaError};
 use obsr_db::pool::{Db, DbOptions};
+use obsr_db::search::backfill::{self, IndexState};
 use obsr_db::testing::TestDb;
-use sqlx::PgPool;
 use sqlx::migrate::{Migrate, Migrator};
+use sqlx::{AssertSqlSafe, PgPool, PgTransaction};
 use tokio::time;
 
 #[tokio::test]
@@ -1347,6 +1348,360 @@ async fn search_migrations_upgrade_existing_catalog_and_build_usable_indexes() {
     .expect("search upgraded live projects and packages");
     assert_eq!(hits, ["First/new_widget", "Second/new_widget"]);
     fixture.close().await;
+}
+
+#[tokio::test]
+async fn search_token_upgrade_preserves_catalog_writes_across_online_index_builds() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    const BEFORE_TOKEN_UPGRADE: i64 = 20261215144500;
+    const FIRST_TOKEN_MIGRATION: i64 = 20261216100000;
+    const LAST_TOKEN_MIGRATION: i64 = 20261216100006;
+    const STABLE_INDEX_OIDS: &str = "SELECT 'projects_search_fts_idx'::regclass::oid::bigint,
+                'packages_search_fts_idx'::regclass::oid::bigint";
+    const INSERT_PROJECT: &str =
+        "INSERT INTO projects (name, description, src_shard_id, repo_shard_id)
+         SELECT $1, $2, s.id, r.id FROM storage_shards s, storage_shards r
+         WHERE s.kind = 'src' AND r.kind = 'repo'";
+    const INSERT_PACKAGE: &str = "INSERT INTO packages (project_id, name, description)
+                                  SELECT id, $1, $2 FROM projects WHERE name = 'boundary'";
+
+    let fixture = TestDb::empty().await;
+    let db = fixture.db();
+    let pool = db.pool();
+    MIGRATOR
+        .run_to(BEFORE_TOKEN_UPGRADE, pool)
+        .await
+        .expect("apply the schema with the original FTS indexes");
+    let old_indexes: (i64, i64) = sqlx::query_as(STABLE_INDEX_OIDS)
+        .fetch_one(pool)
+        .await
+        .expect("identify the two original FTS indexes");
+    let old_functions: (i64, i64) = sqlx::query_as(
+        "SELECT 'search_vectors(text)'::regprocedure::oid::bigint,
+                'search_lexemes(text)'::regprocedure::oid::bigint",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("identify the original FTS functions");
+    sqlx::query(
+        "INSERT INTO storage_shards (kind, name, internal_url, external_url)
+         VALUES ('src', 'source', 'https://src.test', 'https://src.test'),
+                ('repo', 'results', 'https://repo.test', 'https://repo.test')",
+    )
+    .execute(pool)
+    .await
+    .expect("seed catalog shards");
+
+    // The old 32768-byte window takes the first two bytes of the term.
+    let prefix = "a,".repeat(16_383);
+    let document = format!("{prefix}needle,rest");
+    for (table, insert) in [("projects", INSERT_PROJECT), ("packages", INSERT_PACKAGE)] {
+        write_fts_metadata(pool, insert, "boundary", &document).await;
+        write_fts_metadata(pool, insert, "edited", "obsolete").await;
+        let lexemes = format!(
+            "SELECT ARRAY(SELECT DISTINCT term FROM unnest(search_lexemes(doc)) AS term
+                          ORDER BY term),
+                    tsvector_to_array(to_tsvector('pg_catalog.simple', doc))
+             FROM (SELECT name || ' ' || title || ' ' || description AS doc
+                   FROM {table} WHERE name = 'boundary') AS metadata"
+        );
+        // Only the fixed fixture table name is interpolated.
+        let (legacy, native): (Vec<String>, Vec<String>) = sqlx::query_as(AssertSqlSafe(lexemes))
+            .fetch_one(pool)
+            .await
+            .expect("compare the original expression with unsegmented PostgreSQL FTS");
+        assert_eq!(legacy, ["a", "boundary", "edle", "ne", "rest"], "{table}");
+        assert_eq!(native, ["a", "boundary", "needle", "rest"], "{table}");
+    }
+
+    // Make term matching selective enough for GIN to win over scanning the
+    // live-name index. All comparison rows remain eligible for the predicate.
+    sqlx::query(
+        "WITH filler AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT 'filler-' || n, src_shard_id, repo_shard_id
+             FROM projects CROSS JOIN generate_series(1, 512) n WHERE name = 'boundary'
+             RETURNING id
+         )
+         INSERT INTO packages (project_id, name) SELECT id, 'filler' FROM filler",
+    )
+    .execute(pool)
+    .await
+    .expect("seed nonmatching live catalog entries");
+
+    // Keep the second build from scanning until its own snapshot is pinned.
+    // An idle READ COMMITTED transaction holding only a write lock has no
+    // old snapshot to stall the first build.
+    let mut package_writer = pool.begin().await.expect("begin package write barrier");
+    sqlx::query("LOCK TABLE packages IN ROW EXCLUSIVE MODE")
+        .execute(&mut *package_writer)
+        .await
+        .expect("hold package write lock");
+    let (project_snapshot, project_pid) = pin_fts_snapshot(pool).await;
+
+    let (shadow_indexes, report) = {
+        let mut migration = std::pin::pin!(migrate::run(db));
+        let shadow_indexes = tokio::select! {
+            result = &mut migration => panic!("migration finished before the concurrent writes: {result:?}"),
+            shadows = async {
+                let projects = wait_for_fts_snapshot(pool, "projects_search_fts_v2_idx", project_pid).await;
+                write_fts_metadata(pool, INSERT_PROJECT, "during", &document).await;
+                project_snapshot.commit().await.expect("release project snapshot");
+
+                let (package_snapshot, package_pid) = pin_fts_snapshot(pool).await;
+                package_writer.commit().await.expect("release package write lock");
+                let packages = wait_for_fts_snapshot(pool, "packages_search_fts_v2_idx", package_pid).await;
+                write_fts_metadata(pool, INSERT_PACKAGE, "during", &document).await;
+                // An idle reader has no current snapshot to stall the build, but
+                // it retains its table lock between count and page queries.
+                let mut reader = pool.begin().await.expect("begin reader before cutover");
+                sqlx::query("LOCK TABLE projects IN ACCESS SHARE MODE")
+                    .execute(&mut *reader)
+                    .await
+                    .expect("hold the reader's table lock");
+                package_snapshot.commit().await.expect("release package snapshot");
+                assert_fts_cutover_waits_for_reader(pool, reader).await;
+                (projects, packages)
+            } => shadows,
+        };
+        let report = time::timeout(Duration::from_secs(5), migration)
+            .await
+            .expect("finish migration after the writes")
+            .expect("upgrade the FTS expressions and indexes");
+        (shadow_indexes, report)
+    };
+    assert!(
+        report
+            .newly_applied
+            .iter()
+            .copied()
+            .take_while(|version| *version <= LAST_TOKEN_MIGRATION)
+            .eq(FIRST_TOKEN_MIGRATION..=LAST_TOKEN_MIGRATION),
+        "expected the full FTS upgrade, got {:?}",
+        report.newly_applied
+    );
+    let stable_indexes: (i64, i64) = sqlx::query_as(STABLE_INDEX_OIDS)
+        .fetch_one(pool)
+        .await
+        .expect("identify the cutover indexes");
+    assert_eq!(
+        stable_indexes, shadow_indexes,
+        "promote the built GIN indexes"
+    );
+    let leftovers: (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS (SELECT FROM pg_class WHERE oid::bigint IN ($1, $2)),
+                EXISTS (SELECT FROM pg_proc WHERE oid::bigint IN ($3, $4))",
+    )
+    .bind(old_indexes.0)
+    .bind(old_indexes.1)
+    .bind(old_functions.0)
+    .bind(old_functions.1)
+    .fetch_one(pool)
+    .await
+    .expect("check cleanup of the original FTS objects");
+    assert_eq!(
+        leftovers,
+        (false, false),
+        "remove both old indexes and functions"
+    );
+    let preflight = backfill::preflight(db)
+        .await
+        .expect("post-upgrade preflight");
+    for name in ["projects_search_fts_idx", "packages_search_fts_idx"] {
+        assert!(
+            preflight
+                .indexes
+                .iter()
+                .any(|index| index.name == name && index.state == IndexState::Valid),
+            "preflight must report {name} valid: {preflight:?}"
+        );
+    }
+
+    let updated = format!("{prefix}mended,rest");
+    for (insert, update) in [
+        (
+            INSERT_PROJECT,
+            "UPDATE projects SET description = $2 WHERE name = $1",
+        ),
+        (
+            INSERT_PACKAGE,
+            "UPDATE packages SET description = $2 WHERE name = $1",
+        ),
+    ] {
+        write_fts_metadata(pool, insert, "new", &document).await;
+        write_fts_metadata(pool, update, "edited", &updated).await;
+    }
+    sqlx::raw_sql("ANALYZE projects; ANALYZE packages;")
+        .execute(pool)
+        .await
+        .expect("collect planner statistics for the upgraded indexes");
+    for table in ["projects", "packages"] {
+        assert_upgraded_fts_results(pool, table).await;
+    }
+
+    let repeat = migrate::run(db).await.expect("repeat the FTS upgrade");
+    assert!(
+        repeat.newly_applied.is_empty()
+            && repeat.previously_applied.ends_with(&report.newly_applied),
+        "repeating the upgrade must not apply migrations: {repeat:?}"
+    );
+    fixture.close().await;
+}
+
+async fn write_fts_metadata(pool: &PgPool, statement: &'static str, name: &str, description: &str) {
+    let result = sqlx::query(statement)
+        .bind(name)
+        .bind(description)
+        .execute(pool)
+        .await
+        .expect("write FTS fixture metadata");
+    assert_eq!(result.rows_affected(), 1, "store {name} with {statement}");
+}
+
+async fn pin_fts_snapshot(pool: &PgPool) -> (PgTransaction<'_>, i32) {
+    let mut tx = pool.begin().await.expect("begin snapshot gate");
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .expect("configure snapshot gate");
+    let pid = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM pg_database WHERE datname = current_database()",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("pin snapshot and identify its session");
+    (tx, pid)
+}
+
+async fn wait_for_fts_snapshot(pool: &PgPool, index: &str, snapshot_pid: i32) -> i64 {
+    // Both scans are done at this point, but the builder cannot mark the
+    // index valid until the snapshot ends. Our committed insert must be
+    // maintained by the shadow index rather than found by a build scan.
+    time::timeout(Duration::from_secs(5), async {
+        loop {
+            let oid = sqlx::query_scalar(
+                "SELECT progress.index_relid::bigint
+                 FROM pg_stat_progress_create_index progress
+                 JOIN pg_class c ON c.oid = progress.index_relid
+                 JOIN pg_am am ON am.oid = c.relam
+                 WHERE progress.datname = current_database()
+                   AND progress.index_relid = to_regclass($1)
+                   AND progress.command = 'CREATE INDEX CONCURRENTLY'
+                   AND progress.phase = 'waiting for old snapshots'
+                   AND progress.current_locker_pid = $2::int AND am.amname = 'gin'",
+            )
+            .bind(index)
+            .bind(snapshot_pid)
+            .fetch_optional(pool)
+            .await
+            .expect("inspect concurrent GIN build");
+            if let Some(oid) = oid {
+                break oid;
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{index} did not wait for pinned snapshot {snapshot_pid}"))
+}
+
+async fn assert_fts_cutover_waits_for_reader(pool: &PgPool, mut reader: PgTransaction<'_>) {
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *reader)
+        .await
+        .expect("identify the reader");
+    time::timeout(Duration::from_secs(4), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT FROM pg_locks
+                     WHERE relation = 'projects'::regclass
+                       AND mode = 'AccessExclusiveLock' AND NOT granted
+                       AND $1 = ANY(pg_blocking_pids(pid))
+                 )",
+            )
+            .bind(pid)
+            .fetch_one(pool)
+            .await
+            .expect("inspect cutover lock");
+            if waiting {
+                break;
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cutover must wait for the in-flight reader");
+    let old_hits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM projects WHERE deleted_at IS NULL
+         AND search_lexemes(name || ' ' || title || ' ' || description) @> ARRAY['edle']",
+    )
+    .fetch_one(&mut *reader)
+    .await
+    .expect("complete the read with the old FTS semantics");
+    assert_eq!(old_hits, 2, "cutover must not change an in-flight read");
+    reader.commit().await.expect("release the reader");
+}
+
+async fn assert_upgraded_fts_results(pool: &PgPool, table: &str) {
+    let search = format!(
+        "SELECT name FROM {table}
+         WHERE deleted_at IS NULL
+           AND search_lexemes(name || ' ' || title || ' ' || description) @> ARRAY[$1::text]"
+    );
+    let explain = format!("EXPLAIN (COSTS OFF) {search}");
+    for (settings, plan_node) in [
+        (
+            "SET LOCAL enable_seqscan = on; SET LOCAL enable_bitmapscan = off;",
+            format!("Seq Scan on {table}"),
+        ),
+        (
+            "SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = on;",
+            format!("Bitmap Index Scan on {table}_search_fts_idx"),
+        ),
+    ] {
+        let mut tx = pool.begin().await.expect("begin FTS path check");
+        sqlx::raw_sql(
+            "SET LOCAL enable_indexscan = off; SET LOCAL enable_indexonlyscan = off;
+             SET LOCAL plan_cache_mode = force_custom_plan;",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("isolate the expected FTS access path");
+        sqlx::raw_sql(settings)
+            .execute(&mut *tx)
+            .await
+            .expect("select sequential or bitmap access");
+        let cases: [(&str, &[&str]); 7] = [
+            ("needle", &["boundary", "during", "new"]),
+            ("mended", &["edited"]),
+            ("obsolete", &[]),
+            ("ne", &[]),
+            ("edle", &[]),
+            ("me", &[]),
+            ("nded", &[]),
+        ];
+        for (term, expected) in cases {
+            // The helper is only called with the two fixture table names.
+            let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(explain.as_str()))
+                .bind(term)
+                .fetch_all(&mut *tx)
+                .await
+                .expect("explain FTS access");
+            assert!(
+                plan.iter().any(|line| line.contains(&plan_node)),
+                "{table} lookup for {term:?} must use {plan_node}: {plan:?}"
+            );
+            let mut hits: Vec<String> = sqlx::query_scalar(AssertSqlSafe(search.as_str()))
+                .bind(term)
+                .fetch_all(&mut *tx)
+                .await
+                .expect("search the upgraded catalog");
+            hits.sort_unstable();
+            assert_eq!(hits, expected, "{table} {plan_node} lookup for {term:?}");
+        }
+        tx.commit().await.expect("finish FTS path check");
+    }
 }
 
 #[tokio::test]

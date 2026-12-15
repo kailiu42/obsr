@@ -657,3 +657,127 @@ async fn xpath_text_is_literal_and_is_not_constrained_by_full_text_tokenization(
         "{invalid:?}"
     );
 }
+
+fn text_across_fts_window(text: &str, bytes_before_boundary: usize) -> String {
+    const OLD_WINDOW_BYTES: usize = 32 * 1024;
+    const FILLER: &str = "filler,";
+    let padding = OLD_WINDOW_BYTES - bytes_before_boundary;
+    let mut description = String::with_capacity(padding + text.len());
+    for _ in 0..padding / FILLER.len() {
+        description.push_str(FILLER);
+    }
+    description.extend(std::iter::repeat_n(',', padding % FILLER.len()));
+    description.push_str(text);
+    description
+}
+
+#[tokio::test]
+async fn full_text_preserves_native_tokens_at_window_boundaries() {
+    let mut boundary = text_across_fts_window("needle", "ne".len());
+    // Put the other AND term more than a window away from the crossing term.
+    for _ in 0..5_000 {
+        boundary.push_str(",filler");
+    }
+    boundary.push_str(",endmarker");
+    // The old byte window ended one byte into é, not at a character boundary.
+    let utf8 = text_across_fts_window("caféine,endmarker", "caf".len() + 1);
+    let compound = text_across_fts_window("rain-shadow", "rain-".len());
+    let oversized = text_across_fts_window(&format!("{}phantomsuffix", "x".repeat(2048)), 2048);
+    let markup = text_across_fts_window(
+        r#"<test safe="a" masked="ghostword">tagcontents</test>"#,
+        r#"<test safe="a" "#.len(),
+    );
+
+    let documents = [
+        ("ASingle", "needle"),
+        ("BBoundary", boundary.as_str()),
+        ("CRepeat", "needle needle"),
+        ("DUtf8", utf8.as_str()),
+        ("ECompound", compound.as_str()),
+        ("FOversized", oversized.as_str()),
+        ("GMarkup", markup.as_str()),
+    ];
+    let names = documents.map(|(name, _)| name);
+    let (_db, mut conn) = fixture(&names).await;
+    for (name, description) in documents {
+        sqlx::query(
+            "WITH updated AS (
+                 UPDATE projects SET title = 'search title', description = $2
+                 WHERE name = $1 RETURNING id, name, title, description
+             )
+             INSERT INTO packages (project_id, name, title, description)
+             SELECT id, name, title, description FROM updated",
+        )
+        .bind(name)
+        .bind(description)
+        .execute(&mut *conn)
+        .await
+        .expect("seed identical project and package search documents");
+    }
+
+    let baselines = sqlx::query_as::<_, (String, String, Vec<String>, Vec<String>, f32, f32)>(
+        "WITH docs AS (
+             SELECT 'project' AS kind, name, title, description FROM projects
+             UNION ALL
+             SELECT 'package', name, title, description FROM packages
+         ), inputs AS (
+             SELECT kind, name, name || ' ' || title || ' ' || description AS document FROM docs
+         )
+         SELECT kind, name, search_lexemes(document), tsvector_to_array(native),
+                (SELECT sum(ts_rank(v, term)) FROM search_vectors(document) v),
+                ts_rank(native, term)
+         FROM inputs
+         CROSS JOIN LATERAL (
+             SELECT to_tsvector('pg_catalog.simple', document) AS native,
+                    plainto_tsquery('pg_catalog.simple', 'needle') AS term
+         ) baseline",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .expect("compare segmented search with PostgreSQL parsing the full document");
+    for (kind, name, mut lexemes, mut native_lexemes, rank, native_rank) in baselines {
+        lexemes.sort_unstable();
+        lexemes.dedup();
+        native_lexemes.sort_unstable();
+        assert_eq!(lexemes, native_lexemes, "{kind} {name} lexemes");
+        assert_eq!(rank, native_rank, "{kind} {name} single-term rank");
+    }
+
+    for resource in [Resource::Project, Resource::Package] {
+        let identity = |name| (name, (resource == Resource::Package).then_some(name));
+        for (query, expected) in [
+            // A genuine repeat outranks either single occurrence; the singles tie by rank.
+            ("needle", &["CRepeat", "ASingle", "BBoundary"][..]),
+            ("ne", &[]),
+            ("edle", &[]),
+            ("needle endmarker", &["BBoundary"]),
+            ("caféine", &["DUtf8"]),
+            ("rain-shadow", &["ECompound"]),
+            ("rain", &["ECompound"]),
+            ("shadow", &["ECompound"]),
+            ("phantomsuffix", &[]),
+            ("tagcontents", &["GMarkup"]),
+            ("ghostword", &[]),
+        ] {
+            let result =
+                PgSearch::full_text(&mut conn, ANONYMOUS, resource, query, Page::default())
+                    .await
+                    .unwrap_or_else(|error| panic!("{resource:?} full text {query:?}: {error}"));
+            let expected: Vec<_> = expected.iter().copied().map(identity).collect();
+            assert_rows(&result, &expected);
+            assert_eq!(
+                result.matches,
+                i64::try_from(expected.len()).expect("fixture count"),
+                "{resource:?} for {query:?}"
+            );
+        }
+        assert_matches(
+            &mut conn,
+            ANONYMOUS,
+            resource,
+            &compare(Field::Description, Comparison::Contains, "nEeDlE,FiLl"),
+            &[identity("BBoundary")],
+        )
+        .await;
+    }
+}
