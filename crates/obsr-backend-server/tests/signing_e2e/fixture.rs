@@ -16,13 +16,13 @@ use md5::{Digest as _, Md5};
 use obsr_config::components::{SignerConfig, SignerSettings};
 use obsr_config::{EnvSource, FileSource, LoadOptions, load};
 use obsr_db::build::jobs::{
-    BuildJobRepository as _, BuildJobSelector, CommitStatus, JobAttempt, NewBuildJob,
-    PgBuildJobQueue, PgBuildJobs, ResultFile,
+    BuildJobRepository as _, BuildJobSelector, BuildJobState, CommitStatus, JobAttempt,
+    NewBuildJob, PgBuildJobQueue, PgBuildJobs, ResultFile,
 };
 use obsr_db::build::meta::meta_md5;
 use obsr_db::build::{SchedulerEpoch, Target, resolve_target};
 use obsr_db::dispatch::DispatchQueue as _;
-use obsr_db::leader::LeaderElector;
+use obsr_db::leader::{LeaderElector, Leadership};
 use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
 use obsr_db::source::packages::{PackageRepository as _, PgPackages};
 use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository as _};
@@ -49,6 +49,8 @@ use tokio::{fs, time};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 
+#[path = "fixture/apt.rs"]
+mod apt;
 #[path = "fixture/arch.rs"]
 mod arch;
 #[path = "fixture/token_review.rs"]
@@ -278,12 +280,28 @@ signer:
 
     /// Seeds a real committed build at the worker-to-signing boundary.
     pub(super) async fn queue(&self, artifacts: &[(&str, &[u8])]) -> Result<JobAttempt> {
+        let leader = self.scheduling_leadership().await?;
+        self.commit_build(artifacts, true, &leader).await
+    }
+
+    async fn scheduling_leadership(&self) -> Result<Leadership> {
+        LeaderElector::new(self.db.db())
+            .acquire(
+                &SchedulerEpoch::election_name(&self.target.arch),
+                "signing-e2e",
+            )
+            .await?
+            .context("acquire scheduling leadership")
+    }
+
+    async fn commit_build(
+        &self,
+        artifacts: &[(&str, &[u8])],
+        sign: bool,
+        leader: &Leadership,
+    ) -> Result<JobAttempt> {
         let db = self.db.db();
         let arch = &self.target.arch;
-        let leader = LeaderElector::new(db)
-            .acquire(&SchedulerEpoch::election_name(arch), "signing-e2e")
-            .await?
-            .context("acquire scheduling leadership")?;
         let mut tx = db.pool().begin().await?;
         let meta = format!("{SRCMD5}  {PACKAGE}\n");
         let id = PgBuildJobs
@@ -307,7 +325,7 @@ signer:
                     reason: None,
                     buildinfo: "<buildinfo><buildtime>1700000000</buildtime></buildinfo>",
                     constraints: None,
-                    sign: true,
+                    sign,
                     dispatch_score: 0.0,
                 },
             )
@@ -376,11 +394,7 @@ signer:
         let status = PgBuildJobs
             .commit_result(&mut tx, lease, &request.outcome, &files)
             .await?;
-        assert_eq!(
-            status,
-            CommitStatus::Accepted,
-            "commit and enqueue the build to sign"
-        );
+        assert_eq!(status, CommitStatus::Accepted, "commit the build result");
         tx.commit().await?;
         Ok(lease.job)
     }
@@ -490,11 +504,9 @@ signer:
     pub(super) async fn import(&self, job: JobAttempt) -> Result<()> {
         let shutdown = CancellationToken::new();
         let observe = async {
-            let result = self
-                .wait_for_state(job, "repository import", |state| state.job_state == "done")
-                .await;
+            let result = time::timeout(DEADLINE, self.wait_for_import(job)).await;
             shutdown.cancel();
-            result
+            result.context("waiting for repository import")?
         };
         let ((), state) = time::timeout(DEADLINE * 2, async {
             tokio::join!(self.store.run(&shutdown), observe)
@@ -503,6 +515,28 @@ signer:
         .context("drain repository importer")?;
         state?;
         Ok(())
+    }
+
+    async fn wait_for_import(&self, job: JobAttempt) -> Result<()> {
+        loop {
+            let mut conn = self.db.db().pool().acquire().await?;
+            let location = PgBuildJobs
+                .locate(&mut conn, job.id)
+                .await?
+                .context("committed job")?;
+            drop(conn);
+            ensure!(
+                location.job == job,
+                "unexpected import attempt: {location:?}"
+            );
+            match location.state {
+                BuildJobState::Done => return Ok(()),
+                BuildJobState::Failed | BuildJobState::Cancelled => {
+                    bail!("could not import fixture: {location:?}");
+                }
+                _ => time::sleep(Duration::from_millis(20)).await,
+            }
+        }
     }
 
     pub(super) async fn close(self) -> Result<()> {

@@ -249,6 +249,24 @@ fn debian_source(filename: &str) -> bool {
     ]
     .into_iter()
     .any(|suffix| filename.ends_with(suffix))
+        || debian_upstream_signature(filename)
+}
+
+fn debian_upstream_signature(filename: &str) -> bool {
+    // Mirror the Worker allowlist: only detached signatures of upstream tarballs.
+    [
+        ".tar.gz.asc",
+        ".tar.bz2.asc",
+        ".tar.lzma.asc",
+        ".tar.xz.asc",
+    ]
+    .into_iter()
+    .filter_map(|suffix| filename.strip_suffix(suffix))
+    .filter_map(|stem| stem.rsplit_once(".orig"))
+    .any(|(package, component)| {
+        !package.is_empty()
+            && (component.is_empty() || component.len() > 1 && component.starts_with('-'))
+    })
 }
 
 fn package_name(stem: &str, suffix_fields: usize) -> &str {

@@ -10,6 +10,9 @@ use super::*;
 const RPM: &str = "hello-1-1.noarch.rpm";
 const ARCH: &str = "hello-1-1-x86_64.pkg.tar.zst";
 const ARCH_SIG: &str = "hello-1-1-x86_64.pkg.tar.zst.sig";
+const DSC: &str = "hello_1.dsc";
+const UPSTREAM: &str = "hello_1.orig.tar.xz";
+const UPSTREAM_SIG: &str = "hello_1.orig.tar.xz.asc";
 
 fn file(format: PublishedFormat, arch: &Arch, filename: &str, sha256: Sha256) -> Result<Artifact> {
     Artifact::from_result(
@@ -41,6 +44,7 @@ fn group(
     Ok(Group {
         primary: file(format, &arch, filename, digest.repeat(64).parse()?)?,
         signature: None,
+        references: Vec::new(),
         arch,
         package: package.parse()?,
         job: Some((JobId::new(1), Attempt::new(1))),
@@ -65,6 +69,13 @@ fn policy_applies_per_package_overrides_before_deduplication() -> Result<()> {
     for (arch, package, filename, allowed) in [
         ("x86_64", "private:flavor", "hello_1_amd64.deb", true),
         ("x86_64", "private:flavor", "hello_1_amd64.ddeb", false),
+        (
+            "x86_64",
+            "private:flavor",
+            "hello-dbgsym_1_amd64.deb",
+            false,
+        ),
+        ("x86_64", "private:flavor", DSC, false),
         ("x86_64", "other", "hello_1_amd64.deb", false),
         ("aarch64", "private", "hello_1_arm64.deb", false),
     ] {
@@ -163,6 +174,131 @@ fn withdrawing_one_signed_origin_drops_the_signature_with_its_package() -> Resul
     assert!(files.contains_key(&format!("x86_64/{ARCH_SIG}")[..]));
     assert!(!files.contains_key(&format!("x86_64/{debug}")[..]));
     assert!(!files.contains_key(&format!("x86_64/{debug}.sig")[..]));
+    Ok(())
+}
+
+#[test]
+fn debian_source_manifest_keeps_complete_groups_across_filtering_and_withdrawals() -> Result<()> {
+    let format = PublishedFormat::Debian;
+    let digest: Sha256 = "e".repeat(64).parse()?;
+    let mut manifest = Manifest::new(RepoFormat::Debian, Some(digest.clone()));
+    manifest.inputs = [("x86_64".parse()?, 1), ("aarch64".parse()?, 2)].into();
+    for arch in ["x86_64", "aarch64"] {
+        let mut source = group(format, arch, "hello", DSC, "a")?;
+        for name in [UPSTREAM, UPSTREAM_SIG] {
+            source
+                .references
+                .push(file(format, &source.arch, name, "b".repeat(64).parse()?)?);
+        }
+        manifest.groups.push(source);
+    }
+    let mut carried = Manifest::read(
+        &serde_json::to_vec(&manifest)?,
+        &manifest.inputs,
+        Some(&digest),
+    )?;
+    let withdrawn = &manifest.groups[0];
+    let excluded = HashSet::from([(&withdrawn.arch, Some(&withdrawn.package))]);
+    carried
+        .groups
+        .retain(|group| eligible(group, format, &PublicationPolicy::default(), &excluded));
+    let files = destinations(&carried.groups)?;
+    for name in [DSC, UPSTREAM, UPSTREAM_SIG] {
+        assert!(files.contains_key(format!("src/{name}").as_str()));
+    }
+    let filter = RegexSet::new([r"\.asc$"])?;
+    carried.groups.retain(|group| !filtered(group, &filter));
+    assert!(destinations(&carried.groups)?.is_empty());
+
+    // An old-style group without references is valid for RPM and binary
+    // packages, but must not be accepted as a carried Debian source group.
+    let mut broken = serde_json::to_value(&manifest)?;
+    broken["groups"][0]
+        .as_object_mut()
+        .context("manifest source group")?
+        .remove("references");
+    assert!(
+        Manifest::read(
+            &serde_json::to_vec(&broken)?,
+            &manifest.inputs,
+            Some(&digest)
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn fresh_debian_source_resolves_only_its_own_attempt_and_referenced_basenames() -> Result<()> {
+    use std::fs;
+
+    use sha2::Digest as _;
+
+    const REPO: i64 = 41;
+    let format = PublishedFormat::Debian;
+    let root = tempfile::tempdir()?;
+    fs::write(
+        root.path().join(".obsr-volume"),
+        b"obsr-volume-v1\nrepo\ntest\n",
+    )?;
+    let dir = root.path().join("build/41/x86_64/hello");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join(".success-job"), b"1/1")?;
+    let reference_sha256: Sha256 = hex::encode(sha2::Sha256::digest(b"abc")).parse()?;
+    let dsc = format!(
+        "Source: hello\nVersion: 1\n\
+         Files:\n 900150983cd24fb0d6963f7d28e17f72 3 {UPSTREAM}\n\
+         Checksums-Sha256:\n {reference_sha256} 3 {UPSTREAM}\n"
+    );
+    fs::write(dir.join(DSC), &dsc)?;
+    let area = PublishArea::open(root.path())?;
+    let candidate = || -> Result<Group> {
+        let mut source = group(format, "x86_64", "hello", DSC, "a")?;
+        source.primary.sha256 = hex::encode(sha2::Sha256::digest(dsc.as_bytes())).parse()?;
+        source.primary.size = dsc.len() as u64;
+        Ok(source)
+    };
+    let mut groups = vec![candidate()?];
+    let mut sources = BuildSources::default();
+    let mut buffer = [0; 512];
+    let no_filters = HashMap::new();
+    let with_attempt = |attempt| BinaryOrigin::Job {
+        id: JobId::new(1),
+        attempt: Attempt::new(attempt),
+    };
+    let companions = |arch: &Arch, attempt| -> Result<Vec<_>> {
+        Ok(vec![
+            (
+                with_attempt(attempt),
+                file(format, arch, UPSTREAM, reference_sha256.clone())?,
+            ),
+            (
+                with_attempt(attempt),
+                file(format, arch, UPSTREAM_SIG, reference_sha256.clone())?,
+            ),
+        ])
+    };
+    let arch = groups[0].arch.clone();
+    let package = groups[0].package.clone();
+    let other_arch = "aarch64".parse()?;
+    sources.insert(&other_arch, package.clone(), companions(&other_arch, 1)?);
+    sources.insert(&arch, "other".parse()?, companions(&arch, 1)?);
+    sources.insert(&arch, package.clone(), companions(&arch, 2)?);
+    let missing = sources
+        .resolve(&area, REPO, &mut groups, &no_filters, &mut buffer)
+        .expect_err("a different arch, producer or attempt cannot supply source members");
+    assert!(missing.to_string().contains(UPSTREAM));
+
+    sources.insert(&arch, package, companions(&arch, 1)?);
+    sources.resolve(&area, REPO, &mut groups, &no_filters, &mut buffer)?;
+    let files = destinations(&groups)?;
+    assert!(files.contains_key(format!("src/{UPSTREAM}").as_str()));
+    assert!(!files.contains_key(format!("src/{UPSTREAM_SIG}").as_str()));
+
+    let filters = HashMap::from([(arch, RegexSet::new([r"\.orig\.tar\.xz$"])?)]);
+    let mut filtered = vec![candidate()?];
+    sources.resolve(&area, REPO, &mut filtered, &filters, &mut buffer)?;
+    assert!(destinations(&filtered)?.is_empty());
     Ok(())
 }
 

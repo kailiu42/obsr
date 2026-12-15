@@ -316,12 +316,12 @@ async fn sweep_retries_policy_only_demand_and_ack_rejects_an_uncovered_policy() 
             .is_empty()
     );
 
-    checkpoint_policy(&f, ["dsc", "deb", "debian"], false).await?;
+    checkpoint_policy(&f, ["apk", "apk", "apk"], false).await?;
     let fence = Some(current.generation);
     assert!(!covered(&f.publisher, f.id, fence).await?);
     assert!(
         f.publisher.publish(f.id, fence).await.is_err(),
-        "a Debian policy must not fall back to rpm-md"
+        "an APK policy must not fall back to rpm-md"
     );
     let failed = f.status().await?;
     assert_eq!(failed.policy_digest, current.policy_digest);

@@ -225,6 +225,9 @@ impl Snapshot<MetaReady> {
             SigningTargets::Arch(paths) => sign::arch(signer, &project, &tree, paths)
                 .await
                 .context("signing pacman indexes")?,
+            SigningTargets::Release => sign::release(signer, &project, &tree)
+                .await
+                .context("signing Release")?,
         };
         if let Some(expected) = expected {
             ensure!(

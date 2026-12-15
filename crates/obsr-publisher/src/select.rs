@@ -17,7 +17,8 @@ use obsr_db::source::meta::FlagSpec;
 use obsr_db::source::packages::{PackageError, PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, ProjectError, ProjectRepository};
 use obsr_filestore::{
-    PublishArea, PublishedFormat, PublishedKind, PublishedPath, SealedSnapshot, StagedSnapshot,
+    BuildReader, PublishArea, PublishedFormat, PublishedKind, PublishedPath, SealedSnapshot,
+    StagedSnapshot,
 };
 use obsr_model::types::{
     Arch, FlagKind, FlagState, MultibuildName, PackageCode, PackageName, Producer, Prp, Sha256,
@@ -31,12 +32,16 @@ use crate::policy::{PolicyKey, PublicationPolicy, RepoFormat};
 use crate::round::RoundInvalidated;
 
 mod checkpoints;
+mod debian;
 mod manifest;
 #[cfg(test)]
 mod tests;
 
 use checkpoints::{Checkpoints, ReadyStamp, participates};
-use manifest::{Artifact, Group, Manifest, destinations, kind, published_format, reusable};
+use debian::BuildSources;
+use manifest::{
+    Artifact, Group, Manifest, debian_source_member, destinations, kind, published_format, reusable,
+};
 
 #[derive(PartialEq, Eq)]
 struct Repository {
@@ -171,8 +176,10 @@ pub(super) struct LinkedSelection {
 
 pub(crate) struct Selection {
     manifest: Manifest,
-    package_key: Option<String>,
+    verification_key: Option<String>,
     previous: Option<SealedSnapshot>,
+    sources: BuildSources,
+    filters: HashMap<Arch, RegexSet>,
     metadata: Metadata,
     applied: Vec<AppliedWithdrawal>,
     signing_key: Option<PolicyKey>,
@@ -338,51 +345,6 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
     } else {
         Manifest::new(policy.format(), policy.digest().cloned())
     };
-    let format = published_format(manifest.format);
-    let mut signing_key = if policy.digest().is_some() {
-        Some(
-            policy
-                .key()
-                .context("publication policy has no signing key")?
-                .clone(),
-        )
-    } else {
-        None
-    };
-    let package_key = if matches!(format, PublishedFormat::Arch | PublishedFormat::RpmMd)
-        && manifest.policy_digest.is_some()
-    {
-        let active = PgSigningKeys
-            .resolve(&mut tx, repo.prp.project())
-            .await?
-            .ok_or(RoundInvalidated("missing active package signing key"))?;
-        if let Some(expected) = &signing_key {
-            ensure!(
-                expected.valid
-                    && active.id == expected.id
-                    && active
-                        .fingerprint
-                        .eq_ignore_ascii_case(&expected.fingerprint),
-                RoundInvalidated("package signing key changed")
-            );
-        } else {
-            // The manifest authenticates the served digest, not a complete
-            // policy document. Pin the live key for both packages and metadata.
-            signing_key = Some(PolicyKey {
-                id: active.id,
-                fingerprint: active.fingerprint,
-                created_at_us: (active.created_at.unix_timestamp_nanos() / 1000).try_into()?,
-                expires_at_us: active
-                    .expires_at
-                    .map(|at| (at.unix_timestamp_nanos() / 1000).try_into())
-                    .transpose()?,
-                valid: true,
-            });
-        }
-        Some(active.public_key)
-    } else {
-        None
-    };
     let mut carry = PublishInputs::new();
     let mut stamps = BTreeMap::new();
     let mut filters = HashMap::new();
@@ -401,7 +363,7 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
                 .with_context(|| format!("invalid PublishFilter encoding for {id}/{arch}"))?;
             let filter = RegexSet::new(patterns)
                 .with_context(|| format!("invalid PublishFilter for {id}/{arch}"))?;
-            filters.insert(arch, filter);
+            filters.insert(arch.clone(), filter);
         }
         if let Some(ready) = ready.get(arch) {
             ensure!(
@@ -460,9 +422,19 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
                 .map(|(arch, &generation)| (arch.clone(), generation)),
         );
     }
+    let format = published_format(manifest.format);
+    let (signing_key, verification_key) = signing_keys(
+        &mut tx,
+        &repo,
+        format,
+        manifest.policy_digest.is_some(),
+        (!withdrawal_only).then_some(policy),
+    )
+    .await?;
 
     withdrawals.retain(|w| applies(w, &manifest.inputs));
     let excluded = withdrawn_groups(&withdrawals);
+    let mut sources = BuildSources::default();
     if !withdrawal_only {
         for (arch, ready) in ready {
             if !excluded.contains(&(&arch, None))
@@ -481,6 +453,7 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
                     format,
                     &excluded,
                     &mut manifest.groups,
+                    &mut sources,
                 )
                 .await?;
             }
@@ -514,10 +487,6 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
             || (!disabled(&repo.flags) && flags.is_some_and(|f| !disabled(f)))
     };
     manifest.groups.retain(allowed);
-    for group in &manifest.groups {
-        group.validate(format)?;
-    }
-
     let (previous, previous_tree) = if let Some((snapshot, old)) = previous {
         let previous_tree = (manifest.format == RepoFormat::RpmMd
             && old.format == manifest.format
@@ -532,7 +501,6 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
     } else {
         (None, None)
     };
-    destinations(&manifest.groups)?;
     manifest.sort_groups();
     let applied = withdrawals
         .iter()
@@ -550,12 +518,18 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
         download_url: config.download_url,
         previous_tree,
         arch_packages: BTreeMap::new(),
+        debian: (format == PublishedFormat::Debian).then(|| crate::debian::Inputs {
+            architectures: repo.architectures.clone(),
+            groups: Vec::new(),
+        }),
     };
     tx.commit().await?;
     Ok(Selection {
         manifest,
-        package_key,
+        verification_key,
         previous,
+        sources,
+        filters,
         applied,
         metadata,
         signing_key,
@@ -569,6 +543,64 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
             permissions,
         },
     })
+}
+
+async fn signing_keys(
+    conn: &mut PgConnection,
+    repo: &Repository,
+    format: PublishedFormat,
+    versioned: bool,
+    policy: Option<&PublicationPolicy>,
+) -> Result<(Option<PolicyKey>, Option<String>)> {
+    if !versioned {
+        return Ok((None, None));
+    }
+    let mut signing_key = policy
+        .map(|policy| {
+            policy
+                .key()
+                .context("publication policy has no signing key")
+        })
+        .transpose()?
+        .cloned();
+    let requires_verification = match format {
+        PublishedFormat::RpmMd | PublishedFormat::Arch => true,
+        PublishedFormat::Debian => policy.is_none(),
+        PublishedFormat::Apk => false,
+    };
+    let verification_key = if requires_verification {
+        let active = PgSigningKeys
+            .resolve(conn, repo.prp.project())
+            .await?
+            .ok_or(RoundInvalidated("missing active signing key"))?;
+        if let Some(expected) = &signing_key {
+            ensure!(
+                expected.valid
+                    && active.id == expected.id
+                    && active
+                        .fingerprint
+                        .eq_ignore_ascii_case(&expected.fingerprint),
+                RoundInvalidated("package signing key changed")
+            );
+        } else {
+            // A newer vote cannot authorize a withdrawal from the old format.
+            // Verify the retained packages or Release with the pinned live key.
+            signing_key = Some(PolicyKey {
+                id: active.id,
+                fingerprint: active.fingerprint,
+                created_at_us: (active.created_at.unix_timestamp_nanos() / 1000).try_into()?,
+                expires_at_us: active
+                    .expires_at
+                    .map(|at| (at.unix_timestamp_nanos() / 1000).try_into())
+                    .transpose()?,
+                valid: true,
+            });
+        }
+        Some(active.public_key)
+    } else {
+        None
+    };
+    Ok((signing_key, verification_key))
 }
 
 fn applies(withdrawal: &Withdrawal, inputs: &PublishInputs) -> bool {
@@ -586,13 +618,11 @@ fn withdrawn_groups(withdrawals: &[Withdrawal]) -> WithdrawnGroups<'_> {
         .collect()
 }
 
-// OBS matches PublishFilter against basenames. Never keep half of a signed pair.
+// OBS matches PublishFilter against basenames, and a group is indivisible.
 fn filtered(group: &Group, filter: &RegexSet) -> bool {
-    filter.is_match(group.primary.filename.as_str())
-        || group
-            .signature
-            .as_ref()
-            .is_some_and(|sig| filter.is_match(sig.filename.as_str()))
+    group
+        .files()
+        .any(|file| filter.is_match(file.filename.as_str()))
 }
 
 fn eligible(
@@ -623,6 +653,7 @@ async fn add_results(
     format: PublishedFormat,
     excluded: &WithdrawnGroups<'_>,
     groups: &mut Vec<Group>,
+    sources: &mut BuildSources,
 ) -> Result<()> {
     ensure!(
         status.format == 1,
@@ -639,9 +670,16 @@ async fn add_results(
         // uploads remain available to build dependency resolution, not publication.
         let mut originals = Vec::new();
         let mut signatures = HashMap::new();
+        let mut companions = Vec::new();
         let mut job = None;
         for binary in PgBinaries.list_package(conn, target, &producer).await? {
             let file = binary.file;
+            if format == PublishedFormat::Debian && debian_source_member(&file.filename) {
+                let origin = file.origin;
+                let artifact = Artifact::from_result(format, &target.arch, binary.id, file)?;
+                companions.push((origin, artifact));
+                continue;
+            }
             let Some(kind) = kind(format, &file.filename) else {
                 continue;
             };
@@ -667,6 +705,13 @@ async fn add_results(
                 originals.push(file);
             }
         }
+        if !companions.is_empty()
+            && originals
+                .iter()
+                .any(|file| file.filename.as_str().ends_with(".dsc"))
+        {
+            sources.insert(&target.arch, package.clone(), companions);
+        }
         for primary in originals {
             let signature = signatures.remove(primary.filename.as_str());
             groups.push(Group {
@@ -675,6 +720,7 @@ async fn add_results(
                 job,
                 primary,
                 signature,
+                references: Vec::new(),
                 from_build: true,
             });
         }
@@ -759,6 +805,18 @@ async fn package_permissions<'a>(
     Ok(allowed)
 }
 
+fn build_reader(area: &PublishArea, id: i64, group: &Group) -> Result<BuildReader> {
+    let (job, attempt) = group.job.context("missing selected build job")?;
+    let reader = area.build_package(id, &group.arch, &group.package)?;
+    ensure!(
+        reader.matches_job(job, attempt)?,
+        "build view not ready for {id}/{}/{}",
+        group.arch,
+        group.package
+    );
+    Ok(reader)
+}
+
 impl Selection {
     pub(super) fn link(
         mut self,
@@ -775,8 +833,36 @@ impl Selection {
                     .or_default();
             }
         }
-        let mut linked = HashSet::new();
         let mut buffer = [0; 64 * 1024];
+        let fingerprint = self
+            .signing_key
+            .as_ref()
+            .map(|key| key.fingerprint.as_str());
+        let previous = || {
+            self.previous
+                .as_ref()
+                .context("missing snapshot for carried artifact")
+        };
+        if format == PublishedFormat::Debian {
+            if let Some(key) = self.verification_key.as_deref() {
+                debian::verify_release(
+                    previous()?,
+                    key,
+                    fingerprint.context("missing signing key")?,
+                )?;
+            }
+            self.sources.resolve(
+                area,
+                id,
+                &mut self.manifest.groups,
+                &self.filters,
+                &mut buffer,
+            )?;
+        }
+        for group in &self.manifest.groups {
+            group.validate(format)?;
+        }
+        let mut pending = destinations(&self.manifest.groups)?;
         for groups in self
             .manifest
             .groups
@@ -784,41 +870,42 @@ impl Selection {
         {
             let first = &groups[0];
             let reader = if first.from_build {
-                let (job, attempt) = first.job.context("missing selected build job")?;
-                let reader = area.build_package(id, &first.arch, &first.package)?;
-                ensure!(
-                    reader.matches_job(job, attempt)?,
-                    "build view not ready for {id}/{}/{}",
-                    first.arch,
-                    first.package
-                );
-                Some(reader)
+                Some(build_reader(area, id, first)?)
             } else {
                 None
             };
             for group in groups {
-                if !linked.insert(group.primary.target.as_str()) {
-                    continue;
-                }
                 let link = |file: &Artifact| -> Result<_> {
                     let path = file.path(format, &first.arch)?;
                     Ok(if let Some(reader) = &reader {
                         directory.link_build(reader, &path, file.size)?
                     } else {
-                        let previous = self
-                            .previous
-                            .as_ref()
-                            .context("missing snapshot for carried artifact")?;
-                        directory.link_snapshot(previous, &path, file.size)?
+                        directory.link_snapshot(previous()?, &path, file.size)?
                     })
                 };
+                if format == PublishedFormat::Debian {
+                    for file in group.files() {
+                        let pinned = if pending.remove(file.target.as_str()).is_some() {
+                            link(file)?
+                        } else {
+                            // A shared destination does not prove that the same
+                            // bytes exist in this producer's pinned directory.
+                            let path = file.path(format, &first.arch)?;
+                            match &reader {
+                                Some(reader) => reader.open_artifact(&path)?,
+                                None => previous()?.open_artifact(&path)?,
+                            }
+                        };
+                        file.verify(pinned, &mut buffer)?;
+                    }
+                    continue;
+                }
+                if pending.remove(group.primary.target.as_str()).is_none() {
+                    continue;
+                }
                 let package = link(&group.primary)?;
-                if let Some(key) = self.package_key.as_deref() {
-                    let fingerprint = &self
-                        .signing_key
-                        .as_ref()
-                        .context("missing signing key")?
-                        .fingerprint;
+                if let Some(key) = self.verification_key.as_deref() {
+                    let fingerprint = fingerprint.context("missing signing key")?;
                     if let Some(signature) = &group.signature {
                         group.primary.verify_signed(
                             package,
@@ -843,14 +930,33 @@ impl Selection {
                 }
             }
         }
+        drop(pending);
         directory.write_manifest(&serde_json::to_vec(&self.manifest)?)?;
+        let served_empty = self.manifest.groups.is_empty();
+        if let Some(metadata) = &mut self.metadata.debian {
+            metadata.groups = self
+                .manifest
+                .groups
+                .into_iter()
+                .map(|group| crate::debian::Group {
+                    target: group.primary.target,
+                    size: group.primary.size,
+                    sha256: group.primary.sha256,
+                    companions: group
+                        .references
+                        .into_iter()
+                        .map(|file| file.target)
+                        .collect(),
+                })
+                .collect();
+        }
         Ok(LinkedSelection {
             inputs: self.manifest.inputs,
             format: self.manifest.format,
             policy_digest: self.manifest.policy_digest,
             metadata: self.metadata,
             applied: self.applied,
-            served_empty: self.manifest.groups.is_empty(),
+            served_empty,
             signing_key: self.signing_key,
             fence: self.fence,
         })
