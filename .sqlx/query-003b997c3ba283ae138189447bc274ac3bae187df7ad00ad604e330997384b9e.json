@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT max(id) FROM tasks\n                 WHERE queue = 'search.backfill.v1' AND state IN ('pending', 'running')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "max",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "003b997c3ba283ae138189447bc274ac3bae187df7ad00ad604e330997384b9e"
+}

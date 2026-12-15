@@ -1152,6 +1152,79 @@ async fn attribute_schema_enforces_scope_and_cascades_catalog_deletions() {
 }
 
 #[tokio::test]
+async fn large_metadata_survives_search_upgrade_and_remains_searchable_after_updates() {
+    use obsr_db::search::query::PgSearch;
+    use obsr_db::source::projects::ProjectViewer;
+    use obsr_model::search::{Comparison, Field, Page, Predicate, Resource};
+
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    let fixture = TestDb::empty().await;
+    let pool = fixture.db().pool();
+    MIGRATOR
+        .run_to(20261215124401, pool)
+        .await
+        .expect("pre-search schema");
+    // Distinct lexemes alone exceed 1 MiB, even before positions are stored.
+    sqlx::query(
+        "WITH shards AS (
+             INSERT INTO storage_shards(kind,name,internal_url,external_url)
+             VALUES ('src','s','https://s.test','https://s.test'),
+                    ('repo','r','https://r.test','https://r.test') RETURNING id,kind
+         ), docs AS (
+             SELECT 'firstterm ' || string_agg('word' || lpad(i::text,8,'0'),' ') ||
+                    ' legacytail' AS body FROM generate_series(1,100000) i
+         ), parent AS (
+             INSERT INTO projects(name,src_shard_id,repo_shard_id,description)
+             SELECT 'Large',s.id,r.id,body FROM shards s,shards r,docs
+             WHERE s.kind='src' AND r.kind='repo' RETURNING id,description
+         )
+         INSERT INTO packages(project_id,name,description) SELECT id,'large',description FROM parent"
+    ).execute(pool).await.expect("store large descriptions before upgrade");
+    migrate::run(fixture.db())
+        .await
+        .expect("build both GIN indexes over existing metadata");
+
+    let mut conn = pool.acquire().await.expect("reader");
+    for tail in ["legacytail", "updatedtail"] {
+        if tail == "updatedtail" {
+            sqlx::raw_sql(
+                "UPDATE projects SET description=description || ' ' || repeat('界',12000) || ' updatedtail';
+                 UPDATE packages SET description=description || ' updatedtail';"
+            ).execute(&mut *conn).await.expect("update indexed text across UTF-8 boundaries");
+        }
+        for resource in [Resource::Project, Resource::Package] {
+            let literal = Predicate::Compare {
+                field: Field::Description,
+                comparison: Comparison::EndsWith,
+                value: tail.to_uppercase(),
+            };
+            let hits = PgSearch::search(
+                &mut conn,
+                ProjectViewer::Anonymous,
+                resource,
+                &literal,
+                Page::default(),
+            )
+            .await
+            .expect("XPath uses the complete original text");
+            assert_eq!(hits.matches, 1);
+            let ranked = PgSearch::full_text(
+                &mut conn,
+                ProjectViewer::Anonymous,
+                resource,
+                &format!("firstterm {tail}"),
+                Page::default(),
+            )
+            .await
+            .expect("terms across segments");
+            assert_eq!(ranked, hits);
+        }
+    }
+    drop(conn);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn search_migrations_upgrade_existing_catalog_and_build_usable_indexes() {
     static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
     const BEFORE_SEARCH: i64 = 20261215124401;
@@ -1198,8 +1271,8 @@ async fn search_migrations_upgrade_existing_catalog_and_build_usable_indexes() {
     assert!(
         report
             .newly_applied
-            .starts_with(&[20261215130000, 20261215130001])
-            && (20261215130100..=20261215130111)
+            .starts_with(&[20261215130000, 20261215130001, 20261215130002])
+            && (20261215130100..=20261215130112)
                 .all(|version| report.newly_applied.contains(&version)),
         "expected projection, backfill, extension, and index migrations: {:?}",
         report.newly_applied
@@ -1233,6 +1306,7 @@ async fn search_migrations_upgrade_existing_catalog_and_build_usable_indexes() {
              ('packages', 'packages_search_description_trgm_idx', 'gin'),
              ('role_assignments', 'role_assignments_search_package_idx', 'btree'),
              ('tasks', 'tasks_search_backfill_active_idx', 'btree'),
+             ('tasks', 'tasks_search_backfill_id_idx', 'btree'),
              ('source_search_issues', 'source_search_issues_lookup', 'btree'),
              ('source_search_channels', 'source_search_channels_lookup', 'btree'),
              ('source_search_channel_binaries', 'source_search_channel_binaries_lookup', 'btree'),
@@ -1261,10 +1335,10 @@ async fn search_migrations_upgrade_existing_catalog_and_build_usable_indexes() {
           FROM projects AS p JOIN packages AS k ON k.project_id = p.id
           WHERE p.deleted_at IS NULL AND k.deleted_at IS NULL
             AND k.name ILIKE $1 ESCAPE E'\\'
-            AND to_tsvector('pg_catalog.simple'::regconfig, p.name || ' ' || p.title || ' ' || p.description)
-                @@ plainto_tsquery('pg_catalog.simple'::regconfig, 'legacy artifacts')
-            AND to_tsvector('pg_catalog.simple'::regconfig, k.name || ' ' || k.title || ' ' || k.description)
-                @@ plainto_tsquery('pg_catalog.simple'::regconfig, 'widget archive')
+            AND search_lexemes(p.name || ' ' || p.title || ' ' || p.description)
+                @> ARRAY['legacy','artifacts']
+            AND search_lexemes(k.name || ' ' || k.title || ' ' || k.description)
+                @> ARRAY['widget','archive']
           ORDER BY p.name, k.name",
     )
     .bind(r"%EW\_WID%")

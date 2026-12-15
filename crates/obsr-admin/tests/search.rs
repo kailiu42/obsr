@@ -71,7 +71,7 @@ async fn preflight_before_and_after_upgrade_and_backfill_reentry() -> anyhow::Re
         let report = stdout(search(&["backfill", "--batch-size", "1"])?)?;
         assert_eq!(
             report,
-            "Pending: 0\nCompleted: 0\nStale: 0\nNewly enqueued: 0\n"
+            "Sweep progress only (not a readiness check):\nPending: 0\nCompleted: 0\nStale: 0\nNewly enqueued: 0\n"
         );
     }
     db.close().await;

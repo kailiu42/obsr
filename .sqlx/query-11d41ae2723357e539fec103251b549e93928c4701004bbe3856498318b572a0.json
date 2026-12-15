@@ -1,16 +1,16 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT published, after_id, ceiling_id, pending, completed, enqueued\n         FROM search_backfill_cursor WHERE singleton FOR UPDATE",
+  "query": "SELECT phase AS \"phase: Phase\", after_id, ceiling_id, pending, completed, enqueued, stale\n           FROM search_backfill_cursor WHERE singleton FOR UPDATE",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "published",
-        "type_info": "Bool",
+        "name": "phase: Phase",
+        "type_info": "Text",
         "origin": {
           "Table": {
             "table": "search_backfill_cursor",
-            "name": "published"
+            "name": "phase"
           }
         }
       },
@@ -68,6 +68,17 @@
             "name": "enqueued"
           }
         }
+      },
+      {
+        "ordinal": 6,
+        "name": "stale",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "search_backfill_cursor",
+            "name": "stale"
+          }
+        }
       }
     ],
     "parameters": {
@@ -79,8 +90,9 @@
       true,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "8e8402c870d876dfb15ab5b12627384a1874904de4e63620febe359d2fa844e1"
+  "hash": "11d41ae2723357e539fec103251b549e93928c4701004bbe3856498318b572a0"
 }

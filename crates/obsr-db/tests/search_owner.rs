@@ -169,6 +169,123 @@ async fn owner_scopes_are_visible_cycle_safe_and_recent() {
     );
 }
 
+async fn assert_development_pages(
+    conn: &mut PgConnection,
+    viewer: ProjectViewer,
+    target: OwnerTarget<'_>,
+    expected: &[(&str, i32)],
+) {
+    for (offset, scope) in expected.iter().copied().map(Some).chain([None]).enumerate() {
+        let page = PgOwners
+            .owners(
+                conn,
+                viewer,
+                target,
+                OwnerOptions {
+                    development: Development::Follow,
+                    page: PageRequest::new(1, offset.try_into().expect("small test offset"))
+                        .expect("valid page request"),
+                    ..OwnerOptions::default()
+                },
+            )
+            .await
+            .expect("page through development ownership");
+        assert!(
+            page.items
+                .iter()
+                .map(|fact| (fact.scope.project.as_str(), fact.development_depth))
+                .eq(scope),
+            "unexpected owner facts at offset {offset} for {expected:?}: {page:?}"
+        );
+        assert_eq!(
+            page.limited,
+            offset + 1 < expected.len(),
+            "wrong continuation at offset {offset} for {expected:?}: {page:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn development_owner_pages_filter_each_hop_by_source_read_access() {
+    let db = setup(&["A", "B", "C"]).await;
+    let pool = db.db().pool();
+    seed(
+        pool,
+        r"
+        INSERT INTO users (login) VALUES ('alice'), ('reader');
+        INSERT INTO packages (project_id, name)
+        SELECT id, 'sample' FROM projects;
+        UPDATE packages k SET devel_package_id = target.id
+          FROM projects p, projects d, packages target
+         WHERE p.id = k.project_id AND d.id = target.project_id
+           AND (p.name, d.name) IN (('A', 'B'), ('B', 'C'));
+        INSERT INTO flags (project_id, package_id, kind, state, position)
+        SELECT k.project_id, k.id, 'sourceaccess', 'disable', 0
+          FROM packages k JOIN projects p ON p.id = k.project_id WHERE p.name IN ('B', 'C');
+        INSERT INTO role_assignments (project_id, package_id, user_id, role)
+        SELECT k.project_id, k.id, u.id, 'maintainer' FROM packages k, users u WHERE u.login = 'alice';
+        ",
+    )
+    .await;
+    let mut conn = pool.acquire().await.expect("acquire search connection");
+    let reader = sqlx::query_scalar("SELECT id FROM users WHERE login = 'reader'")
+        .fetch_one(&mut *conn)
+        .await
+        .expect("read viewer's ID");
+    let viewer = ProjectViewer::User { user_id: reader };
+    let a = "A".parse().expect("valid project name");
+    let b = "B".parse().expect("valid project name");
+    let sample = "sample".parse().expect("valid package name");
+    let target = OwnerTarget::Package {
+        project: Some(&a),
+        name: &sample,
+    };
+    let direct = PgOwners
+        .owners(
+            &mut conn,
+            viewer,
+            OwnerTarget::Package {
+                project: Some(&b),
+                name: &sample,
+            },
+            OwnerOptions::default(),
+        )
+        .await
+        .expect("look up the metadata-visible intermediate package");
+    assert!(
+        matches!(direct.items.as_slice(), [fact] if fact.scope.project == b),
+        "B must be metadata-visible without source read access: {direct:?}"
+    );
+
+    assert_development_pages(&mut conn, viewer, target, &[("A", 0)]).await;
+    for (project, expected) in [
+        ("B", &[("A", 0), ("B", 1)][..]),
+        ("C", &[("A", 0), ("B", 1), ("C", 2)][..]),
+    ] {
+        sqlx::query(
+            "INSERT INTO role_assignments (project_id, package_id, user_id, role)
+             SELECT p.id, k.id, $2, 'reader' FROM projects p JOIN packages k ON k.project_id = p.id
+              WHERE p.name = $1",
+        )
+        .bind(project)
+        .bind(reader)
+        .execute(&mut *conn)
+        .await
+        .expect("grant package source read access");
+        assert_development_pages(&mut conn, viewer, target, expected).await;
+    }
+
+    sqlx::query(
+        "DELETE FROM role_assignments r USING projects p
+          WHERE r.project_id = p.id AND p.name = 'B' AND r.role = 'reader' AND r.user_id = $1",
+    )
+    .bind(reader)
+    .execute(&mut *conn)
+    .await
+    .expect("revoke intermediate source read access, leaving C readable");
+    assert_development_pages(&mut conn, viewer, target, &[("A", 0)]).await;
+}
+
 async fn missing(conn: &mut PgConnection, viewer: ProjectViewer) -> Vec<(String, String)> {
     PgOwners
         .missing_owners(conn, viewer, None, OWNERS, PageRequest::default())

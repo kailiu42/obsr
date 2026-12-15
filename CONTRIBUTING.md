@@ -251,14 +251,21 @@ or a session pooler, not a transaction pooler.
    on `search.backfill.v1`; only the projection workers with source and
    publication volume access can complete them. `Pending` and `Completed`
    describe current versions when scanned, including empty projections in
-   `Completed`. `Stale` counts outstanding requests superseded by source or
-   publication changes. Queuing a request does not count as completion.
+   `Completed`. `Stale` counts superseded requests still active when their
+   task ID was scanned. Queuing a request does not count as completion.
+   All counts are progress observations, not a readiness check: a new HEAD
+   or snapshot can appear behind the cursor even when `Pending` is zero.
 4. Deploy the projection consumers and let them process the queue. Run
    another backfill sweep to pick up changes behind the checkpoint or retry
-   a failed request that has no completion marker. Do not enable search
-   readers for volume-backed facts until a sweep reports no pending versions.
-   Enable live producers after the new readers and consumers are ready, then
-   sweep again to catch changes during the rollout.
+   a failed request that has no completion marker.
+5. For cutover, pause and drain writes that change source HEADs, publication
+   pointers or which objects are live. Keep projection consumers running.
+   With a single backfill operator, finish any interrupted sweep, then run
+   `search backfill` again from the beginning. If anything is pending, let
+   consumers complete it and repeat full sweeps until one started and
+   finished under the write pause reports `Pending: 0`. Only then enable
+   search readers and live producers, and resume writes. If writes resume
+   early, repeat this cutover before exposing volume-backed results.
 
 ## Observability
 

@@ -46,6 +46,7 @@ async fn preflight_distinguishes_an_interrupted_index_from_a_missing_one() {
     };
     assert_eq!(state("projects_search_name_trgm_idx"), IndexState::Invalid);
     assert_eq!(state("projects_search_title_trgm_idx"), IndexState::Missing);
+    assert_eq!(state("tasks_search_backfill_id_idx"), IndexState::Missing);
     assert_eq!(
         backfill::preflight(fixture.db())
             .await
@@ -183,6 +184,98 @@ async fn resumes_at_the_checkpoint_and_repairs_missing_current_versions() {
     fixture.close().await;
 }
 
+#[tokio::test]
+async fn resumes_stale_task_pages_with_the_prior_count() {
+    let fixture = TestDb::start().await;
+    let db = fixture.db();
+    let pool = db.pool();
+    let (first, second, _) = targets(pool).await;
+    revision(pool, first, 1).await;
+    revision(pool, second, 1).await;
+
+    assert_eq!(scan_batch(db, 1).await.expect("first source page"), None);
+    let queue = PgTaskQueue::new(db);
+    let first_task = queue
+        .claim(QUEUE, 1, Duration::from_secs(30), "test-worker")
+        .await
+        .expect("claim the first source request")
+        .pop()
+        .expect("the first source request was queued");
+    for page in [
+        "second source page",
+        "headless source page",
+        "publication page",
+    ] {
+        assert_eq!(scan_batch(db, 1).await.expect(page), None, "{page}");
+    }
+    revision(pool, first, 2).await;
+    revision(pool, second, 2).await;
+    assert_eq!(
+        scan_batch(db, 1).await.expect("first stale-task page"),
+        None
+    );
+
+    // The worker settles the first stale request while the admin scan is stopped.
+    // Its committed count must survive even though the task is no longer active.
+    queue
+        .complete(&first_task)
+        .await
+        .expect("discard the obsolete request");
+    assert_eq!(
+        scan_batch(db, 1).await.expect("second stale-task page"),
+        None
+    );
+    let report = scan_batch(db, 1)
+        .await
+        .expect("scan the current publication task")
+        .expect("the third task closes the sweep");
+    assert_eq!(counts(report), (3, 0, 3, 2));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn fresh_sweep_finds_a_new_head_behind_a_completed_page() {
+    let fixture = TestDb::start().await;
+    let db = fixture.db();
+    let pool = db.pool();
+    let (first, _, repository) = targets(pool).await;
+    let old_head = revision(pool, first, 1).await;
+    sqlx::query("INSERT INTO source_search_batches VALUES ($1, $2)")
+        .bind(first)
+        .bind(old_head)
+        .execute(pool)
+        .await
+        .expect("mark the initial HEAD complete");
+    sqlx::query("INSERT INTO published_search_batches VALUES ($1, 'old')")
+        .bind(repository)
+        .execute(pool)
+        .await
+        .expect("mark the current publication complete");
+
+    assert_eq!(
+        scan_batch(db, 1).await.expect("scan the completed HEAD"),
+        None
+    );
+    let head = revision(pool, first, 2).await;
+    assert_eq!(counts(finish(db).await), (0, 2, 0, 0));
+    assert_eq!(counts(finish(db).await), (1, 1, 1, 0));
+    let claims = PgTaskQueue::new(db)
+        .claim(QUEUE, 10, Duration::from_secs(30), "test-worker")
+        .await
+        .expect("claim the work from the fresh sweep");
+    let [claim] = claims.as_slice() else {
+        panic!("expected only the new HEAD to be queued, got {claims:?}");
+    };
+    assert_eq!(
+        BackfillRequest::deserialize(&claim.item.payload).expect("decode the new HEAD request"),
+        BackfillRequest::Source {
+            package_id: first,
+            revision_id: head,
+        }
+    );
+    fixture.close().await;
+}
+
 fn counts(report: Report) -> (i64, i64, i64, i64) {
     (
         report.pending,
@@ -193,7 +286,7 @@ fn counts(report: Report) -> (i64, i64, i64, i64) {
 }
 
 async fn finish(db: &Db) -> Report {
-    for _ in 0..5 {
+    for _ in 0..8 {
         if let Some(report) = scan_batch(db, 1).await.expect("resume discovery") {
             return report;
         }

@@ -136,20 +136,22 @@ impl Search {
             Filter::Literal(expr) => ("", expr),
             Filter::Text(text) => {
                 let document = match resource {
-                    Resource::Project => {
-                        "to_tsvector('pg_catalog.simple',p.name || ' ' || p.title || ' ' || p.description)"
-                    }
-                    Resource::Package => {
-                        "to_tsvector('pg_catalog.simple',k.name || ' ' || k.title || ' ' || k.description)"
-                    }
+                    Resource::Project => "p.name || ' ' || p.title || ' ' || p.description",
+                    Resource::Package => "k.name || ' ' || k.title || ' ' || k.description",
                     _ => return Err(SearchError::InvalidPredicate),
                 };
-                order = format!("ts_rank({document}, terms) DESC, {order}").into();
+                order = format!(
+                    "(SELECT sum(ts_rank(v, terms)) FROM search_vectors({document}) v) DESC, {order}"
+                ).into();
                 PostgresQueryBuilder.prepare_expr(&Expr::cust_with_values(
-                    ", search_input AS (SELECT plainto_tsquery('pg_catalog.simple',$1) AS terms)", [text]), &mut writer);
+                    ", search_input AS (SELECT plainto_tsquery('pg_catalog.simple', q) AS terms,
+                        tsvector_to_array(to_tsvector('pg_catalog.simple', q)) AS lexemes
+                        FROM (VALUES ($1::text)) input(q))", [text]), &mut writer);
                 (
                     "CROSS JOIN search_input",
-                    Expr::cust(format!("{document} @@ terms")),
+                    Expr::cust(format!(
+                        "cardinality(lexemes) > 0 AND search_lexemes({document}) @> lexemes"
+                    )),
                 )
             }
         };

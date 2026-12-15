@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH expected(table_name, index_name) AS (\n            VALUES ('packages', 'packages_live_name_key'),\n                   ('packages', 'packages_live_search_name_idx'),\n                   ('packages', 'packages_search_fts_idx'),\n                   ('packages', 'packages_search_name_trgm_idx'),\n                   ('packages', 'packages_search_title_trgm_idx'),\n                   ('packages', 'packages_search_description_trgm_idx'),\n                   ('projects', 'projects_live_name_key'),\n                   ('projects', 'projects_search_fts_idx'),\n                   ('projects', 'projects_search_name_trgm_idx'),\n                   ('projects', 'projects_search_title_trgm_idx'),\n                   ('projects', 'projects_search_description_trgm_idx'),\n                   ('published_search_entries', 'published_search_binary_file_key'),\n                   ('published_search_entries', 'published_search_entries_lookup'),\n                   ('published_search_entries', 'published_search_entries_package'),\n                   ('role_assignments', 'role_assignments_search_package_idx'),\n                   ('source_search_channel_binaries', 'source_search_channel_binaries_lookup'),\n                   ('source_search_channels', 'source_search_channels_lookup'),\n                   ('source_search_issues', 'source_search_issues_lookup'),\n                   ('tasks', 'tasks_search_backfill_active_idx'),\n                   ('tasks', 'tasks_search_backfill_id_idx')\n        )\n        SELECT e.table_name AS \"table!\", e.index_name AS \"name!\",\n               i.indisvalid AND i.indisready AND i.indislive AS \"valid?\"\n        FROM expected e\n        LEFT JOIN pg_catalog.pg_class t ON t.oid = to_regclass(e.table_name)\n        LEFT JOIN pg_catalog.pg_class c ON c.relnamespace = t.relnamespace\n                                       AND c.relname = e.index_name\n        LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid AND i.indrelid = t.oid\n        ORDER BY e.table_name, e.index_name\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "table!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "valid?",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "1f72f7bd7f2b7c274a8e2282f9ab5e05f76b41fac4e222c2fe700487947b2459"
+}
