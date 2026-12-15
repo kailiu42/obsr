@@ -2,10 +2,12 @@
 
 Use a disposable Linux x86_64 runner. **The default RPM run deletes `obsr-e2e:hello` and
 `obsr-e2e:base` before recreating them. Arch resets `obsr-e2e:arch` and
-`obsr-e2e:archbase` on both test instances.** The test-only Helm overlay maps the
+`obsr-e2e:archbase`; Debian resets `obsr-e2e:debian` and `obsr-e2e:debianbase`
+on both test instances.** The test-only Helm overlay maps the
 `obsr-ci` client to `obsr-e2e`. The runner signs in as the kind test user
 `admin` with Authorization Code + PKCE only for instance setup, project
-creation with `obsr-e2e` as maintainer, and build-root import. The machine
+creation with `obsr-e2e` as maintainer, build-root import and tightening
+source access on the existing Debian project (an admin-only change). The machine
 identity runs `whois`, package and source operations, and publication checks.
 It does not receive Admin privileges. Never install this overlay on
 a shared cluster. The worker uses nested Podman in a privileged pod; the
@@ -110,6 +112,52 @@ versions, positive and negative client logs, and the differential report.
 Neither merging the tests nor passing offline checks qualifies as a live
 result. A failed run blocks acceptance; Debian and Arch both need successful
 client evidence before starting Alpine.
+
+## Debian 12: builds, dependency changes and APT trust
+
+Use the Arch setup and oracle commands above on a fresh runner, replacing
+`--scenario arch` with `--scenario debian`. Use a separate report directory
+for each run. Install `dpkg-dev`, GnuPG, `xz-utils` and GNU `cpio` on the
+host. HTTPS and `--ca` are mandatory. `--pending` is not supported.
+The three workflow jobs run independently; a failed job does not cancel
+the others.
+
+`fixtures/debian/recipes/prepare.sh OUTPUT_ROOT` creates deterministic
+native `.dsc` source groups and a `debian.control` with `source.obscpio`.
+The administrator imports 142 packages locked to the 2026-06-01 Bookworm
+snapshot into the disabled
+base repository. The maintainer creates a project signing key and builds
+`obsr-support` under `Type: dsc`. The child then uses `Type: deb` (the
+OBSR-220 1A alias); `_config` must retain the alias while `_buildconfig`
+must select `dsc`, `deb`, `debian`. Keep the configuration fixed thereafter.
+
+Compare the job histories, build inputs and output hashes with these
+expectations:
+
+1. Install the first build and run `obsr-app`: `compiled=1 runtime=1`.
+2. Update only `obsr-support`. The new `all` package must be available
+   to the build environment but must not trigger a new app job.
+3. Update only `obsr-lib`. Require a new app job for the same app source,
+   changed app bytes and `compiled=2 runtime=2`.
+4. Disable source access. The ordinary reader `bob` must not receive
+   source or debug files. Old public source URLs must stop working and
+   the binary installation must still work.
+
+Each client starts in a fresh pinned amd64 Bookworm container. The trust
+anchor comes from authenticated `_keyinfo` and `_pubkey`, never from the
+download directory. Inspect both the direct `InRelease` and detached
+`Release.gpg` logs for `apt-get update`, installation, source extraction
+and the expected rejections. Only the detached test hides `InRelease`
+with a 404. A bad signature is not a reason to fall back.
+
+For offline checks run `cargo test --locked -p obsr-compat-qa --bin
+obsr-compat-qa e2e` and `cargo test --locked -p obsr-compat-qa --test
+e2e_debian --test e2e_arch --test e2e_mock`. For acceptance, dispatch
+`gh workflow run e2e-kind.yml --ref main` after merge. Record the run URL
+and commit, and retain `e2e-kind-debian-*` with its image and input hashes,
+project fingerprint, per-step client logs, job evidence and OBS/osc
+differences. Retain the RPM and Arch results too. Report any failure;
+neither offline tests nor a merged PR release the Alpine gate.
 
 ## Interpret the RPM run
 

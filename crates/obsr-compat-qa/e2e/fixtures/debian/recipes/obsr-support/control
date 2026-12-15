@@ -1,0 +1,12 @@
+Source: obsr-support
+Section: misc
+Priority: optional
+Maintainer: OBSR Fixture <fixture@example.invalid>
+Standards-Version: 4.6.2
+Build-Conflicts: obsr-support
+Rules-Requires-Root: no
+
+Package: obsr-support
+Architecture: all
+Description: Architecture-independent Support package for the OBSR Debian probe
+ Installs the support generation marker without supplying an app build dependency.

@@ -1,0 +1,29 @@
+#!/usr/bin/make -f
+
+include /usr/share/dpkg/architecture.mk
+include /usr/share/dpkg/buildflags.mk
+stage := debian/obsr-lib
+libdir := $(stage)/usr/lib/$(DEB_HOST_MULTIARCH)
+
+.PHONY: clean build build-arch build-indep binary binary-arch binary-indep
+
+clean:
+	rm -rf $(stage) libobsr.so.1 debian/files
+
+build: build-arch build-indep
+build-arch: libobsr.so.1
+build-indep:
+
+libobsr.so.1: obsr.c obsr.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -fPIC -shared $(LDFLAGS) -Wl,-soname,libobsr.so.1 -o $@ obsr.c
+
+binary: binary-arch binary-indep
+binary-indep:
+binary-arch: build-arch
+	install -Dm755 libobsr.so.1 $(libdir)/libobsr.so.1
+	ln -sf libobsr.so.1 $(libdir)/libobsr.so
+	install -Dm644 obsr.h $(stage)/usr/include/obsr.h
+	mkdir -p $(stage)/DEBIAN
+	printf 'libobsr 1 obsr-lib\n' > $(stage)/DEBIAN/shlibs
+	dpkg-gencontrol -P$(stage)
+	dpkg-deb --root-owner-group --build $(stage) ..

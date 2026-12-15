@@ -1,0 +1,12 @@
+Source: obsr-lib
+Section: misc
+Priority: optional
+Maintainer: OBSR Fixture <fixture@example.invalid>
+Standards-Version: 4.6.2
+Build-Conflicts: obsr-support
+Rules-Requires-Root: no
+
+Package: obsr-lib
+Architecture: amd64
+Description: Shared library and headers for the OBSR Debian lifecycle probe
+ Provides the compile-time and runtime generation markers.

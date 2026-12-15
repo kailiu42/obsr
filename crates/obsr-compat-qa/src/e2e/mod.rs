@@ -2,6 +2,7 @@
 
 mod arch;
 mod base;
+mod debian;
 mod exec;
 mod obs;
 mod osc;
@@ -9,6 +10,7 @@ mod pending;
 mod publish;
 mod report;
 mod steps;
+mod trust;
 
 use std::fs;
 use std::path::PathBuf;
@@ -65,6 +67,7 @@ pub(crate) struct SeedBaseArgs {
 enum Scenario {
     Rpm,
     Arch,
+    Debian,
 }
 
 #[derive(clap::Args)]
@@ -151,21 +154,25 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
                 .pending
                 .unwrap_or_else(|| root.join("e2e/pending.toml")),
         )?,
-        Scenario::Arch => {
-            ensure!(args.pending.is_none(), "--pending is forbidden for Arch");
-            ensure!(args.ca.is_some(), "Arch requires --ca");
+        scenario @ (Scenario::Arch | Scenario::Debian) => {
+            ensure!(
+                args.pending.is_none(),
+                "--pending is forbidden for {scenario:?}"
+            );
+            ensure!(args.ca.is_some(), "{scenario:?} requires --ca");
             pending::Pending::new()
         }
     };
     let api = http::credential_url(&args.api)?;
     let download_url = http::credential_url(&args.download_url)?;
     let token_url = http::credential_url(&args.token_url)?;
-    if matches!(args.scenario, Scenario::Arch) {
+    if !matches!(args.scenario, Scenario::Rpm) {
         ensure!(
             [&api, &download_url, &token_url]
                 .iter()
                 .all(|url| url.scheme() == "https"),
-            "Arch requires HTTPS for all endpoints"
+            "{:?} requires HTTPS for all endpoints",
+            args.scenario
         );
     }
     let ca = args.ca.map(fs::canonicalize).transpose()?;

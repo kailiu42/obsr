@@ -1,0 +1,20 @@
+#!/usr/bin/make -f
+
+stage := debian/obsr-support
+
+.PHONY: clean build build-arch build-indep binary binary-arch binary-indep
+
+clean:
+	rm -rf $(stage) debian/files
+
+build: build-arch build-indep
+build-arch:
+build-indep:
+
+binary: binary-arch binary-indep
+binary-arch:
+binary-indep:
+	install -Dm644 message.txt $(stage)/usr/share/obsr-support/message.txt
+	mkdir -p $(stage)/DEBIAN
+	dpkg-gencontrol -P$(stage)
+	dpkg-deb --root-owner-group --build $(stage) ..

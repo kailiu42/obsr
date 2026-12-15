@@ -1,0 +1,14 @@
+Type: dsc
+Binarytype: deb
+Repotype: debian
+ExpandFlags: preinstallexpand ignorerebuildforsupport
+Preinstall: base-passwd user-setup perl init-system-helpers debianutils dpkg libc-bin dash coreutils diffutils sed gawk grep gzip debconf bash base-files libsystemd0 xz-utils findutils util-linux
+VMinstall: binutils libblkid1 libuuid1 mount libmount1 libsmartcols1
+Runscripts: base-passwd user-setup base-files gawk
+Support: bsdutils e2fsprogs hostname login ncurses-base ncurses-bin perl-base sysvinit-utils tar cpio build-essential fakeroot procps
+Order: user-setup:base-files
+
+# The two producer recipes exclude this package with Build-Conflicts.
+%if "%{_project}" == "obsr-e2e:debian"
+Support: obsr-support
+%endif

@@ -44,30 +44,38 @@ impl Run {
     }
 
     pub(super) async fn login_admin(&mut self) -> Result<()> {
+        self.admin_token = self.kind_token("admin-login").await?;
+        Ok(())
+    }
+
+    pub(super) async fn reader_token(&self) -> Result<String> {
+        self.kind_token("reader-login").await
+    }
+
+    async fn kind_token(&self, login: &str) -> Result<String> {
         // Never send the login helper's output through the command log.
         let output = timeout(
             Duration::from_secs(90),
             Command::new(self.root.join("e2e/env.sh"))
-                .args(["admin-login", &self.api])
+                .args([login, &self.api])
                 .env_remove("OSC_ACCESS_TOKEN")
                 .env_remove("OSC_OIDC_CLIENT_SECRET")
                 .kill_on_drop(true)
                 .output(),
         )
         .await
-        .context("kind admin login timed out")??;
+        .with_context(|| format!("kind {login} timed out"))??;
         ensure!(
             output.status.success(),
-            "kind admin login failed: {}",
+            "kind {login} failed: {}",
             output.status
         );
         let token = std::str::from_utf8(&output.stdout)?.trim_end();
         ensure!(
             !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
-            "invalid kind admin token"
+            "invalid kind {login} token"
         );
-        self.admin_token = token.into();
-        Ok(())
+        Ok(token.into())
     }
 
     pub(super) async fn exec(&self, cmd: &mut Command) -> Result<String> {

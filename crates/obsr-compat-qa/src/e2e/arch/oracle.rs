@@ -16,7 +16,7 @@ use crate::e2e::{Run, exec};
 use crate::{checksum, cpio, rewrite::Rewrites, xml};
 
 // Only the disposable Compose oracle may receive the development Basic credentials.
-const UPSTREAM: &str = "http://127.0.0.1:3000";
+pub(in crate::e2e) const UPSTREAM: &str = "http://127.0.0.1:3000";
 const PASSWORD: &str = "opensuse";
 const OSC_VERSION: &str = "1.28.0";
 const TARGET: &str = "standard/x86_64";
@@ -26,13 +26,18 @@ const SOURCES: &[(&str, &[&str])] = &[
     ("obsr-app", &["PKGBUILD", "main.c"]),
 ];
 
-fn upstream(run: &Run, user: &str, method: Method, path: &str) -> RequestBuilder {
+pub(in crate::e2e) fn upstream(
+    run: &Run,
+    user: &str,
+    method: Method,
+    path: &str,
+) -> RequestBuilder {
     run.client
         .request(method, format!("{UPSTREAM}{path}"))
         .basic_auth(user, Some(PASSWORD))
 }
 
-async fn write_upstream(
+pub(in crate::e2e) async fn write_upstream(
     run: &Run,
     user: &str,
     method: Method,
@@ -50,7 +55,10 @@ async fn write_upstream(
     Ok(())
 }
 
-async fn response(request: RequestBuilder, status: StatusCode) -> Result<reqwest::Response> {
+pub(in crate::e2e) async fn response(
+    request: RequestBuilder,
+    status: StatusCode,
+) -> Result<reqwest::Response> {
     let response = request.send().await?;
     ensure!(
         response.status() == status,
@@ -61,7 +69,7 @@ async fn response(request: RequestBuilder, status: StatusCode) -> Result<reqwest
     Ok(response)
 }
 
-async fn upstream_text(run: &Run, path: &str) -> Result<String> {
+pub(in crate::e2e) async fn upstream_text(run: &Run, path: &str) -> Result<String> {
     Ok(
         response(upstream(run, "alice", Method::GET, path), StatusCode::OK)
             .await?
@@ -89,84 +97,9 @@ fn is_published(result: &str) -> Result<bool> {
 }
 
 async fn provision(run: &Run, fixtures: &Path, seed: &[PathBuf], work: &Path) -> Result<String> {
-    let base = format!("/build/{BASE}/{TARGET}/_repository");
-    for project in [PROJECT, BASE] {
-        let path = format!("/source/{project}?force=1");
-        let status = upstream(run, "Admin", Method::DELETE, &path)
-            .send()
-            .await?
-            .status();
-        ensure!(
-            status.is_success() || status == StatusCode::NOT_FOUND,
-            "resetting upstream {project}: {status}"
-        );
-    }
-    for (project, file) in [(BASE, "base.xml"), (PROJECT, "project.xml")] {
-        let meta = fs::read_to_string(fixtures.join(file))?;
-        let maintainer = r#"userid="obsr-e2e" role="maintainer""#;
-        ensure!(meta.contains(maintainer), "{file} has no test maintainer");
-        write_upstream(
-            run,
-            "Admin",
-            Method::PUT,
-            &format!("/source/{project}/_meta"),
-            "application/xml",
-            meta.replace(maintainer, r#"userid="alice" role="maintainer""#)
-                .into_bytes(),
-        )
-        .await?;
-    }
-    write_upstream(
-        run,
-        "alice",
-        Method::PUT,
-        &format!("/source/{BASE}/_config"),
-        "text/plain",
-        fs::read(fixtures.join("prjconf"))?,
-    )
-    .await?;
-    write_upstream(
-        run,
-        "alice",
-        Method::POST,
-        &format!("/source/{PROJECT}?cmd=createkey"),
-        "application/octet-stream",
-        Vec::new(),
-    )
-    .await?;
-    for (i, path) in seed.iter().enumerate() {
-        let filename = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .context("invalid locked Arch filename")?;
-        let wipe = if i == 0 { "?wipe=1" } else { "" };
-        write_upstream(
-            run,
-            "Admin",
-            Method::PUT,
-            &format!("{base}/{filename}{wipe}"),
-            "application/octet-stream",
-            fs::read(path)?,
-        )
-        .await?;
-    }
+    provision_projects(run, fixtures, BASE, PROJECT, seed).await?;
     for &(name, files) in SOURCES {
-        let meta = format!(
-            r#"<package project="{PROJECT}" name="{name}">
-  <title>{name}</title><description>OBSR Arch lifecycle fixture</description>
-</package>"#
-        );
-        write_upstream(
-            run,
-            "alice",
-            Method::PUT,
-            &format!("/source/{PROJECT}/{name}/_meta"),
-            "application/xml",
-            meta.into_bytes(),
-        )
-        .await?;
-        upstream_osc(run, work, &["checkout", PROJECT, name], work).await?;
-        let checkout = work.join(PROJECT).join(name);
+        let checkout = checkout_fixture(run, PROJECT, name, work).await?;
         for file in files {
             fs::copy(fixtures.join(name).join(file), checkout.join(file))?;
         }
@@ -197,7 +130,107 @@ async fn provision(run: &Run, fixtures: &Path, seed: &[PathBuf], work: &Path) ->
     }
 }
 
-async fn upstream_osc(run: &Run, work: &Path, args: &[&str], cwd: &Path) -> Result<String> {
+pub(in crate::e2e) async fn provision_projects(
+    run: &Run,
+    fixtures: &Path,
+    base_project: &str,
+    project: &str,
+    seed: &[PathBuf],
+) -> Result<()> {
+    let base = format!("/build/{base_project}/{TARGET}/_repository");
+    for project in [project, base_project] {
+        let path = format!("/source/{project}?force=1");
+        let status = upstream(run, "Admin", Method::DELETE, &path)
+            .send()
+            .await?
+            .status();
+        ensure!(
+            status.is_success() || status == StatusCode::NOT_FOUND,
+            "resetting upstream {project}: {status}"
+        );
+    }
+    for (project, file) in [(base_project, "base.xml"), (project, "project.xml")] {
+        let meta = fs::read_to_string(fixtures.join(file))?;
+        let maintainer = r#"userid="obsr-e2e" role="maintainer""#;
+        ensure!(meta.contains(maintainer), "{file} has no test maintainer");
+        write_upstream(
+            run,
+            "Admin",
+            Method::PUT,
+            &format!("/source/{project}/_meta"),
+            "application/xml",
+            meta.replace(maintainer, r#"userid="alice" role="maintainer""#)
+                .into_bytes(),
+        )
+        .await?;
+    }
+    write_upstream(
+        run,
+        "alice",
+        Method::PUT,
+        &format!("/source/{base_project}/_config"),
+        "text/plain",
+        fs::read(fixtures.join("prjconf"))?,
+    )
+    .await?;
+    write_upstream(
+        run,
+        "alice",
+        Method::POST,
+        &format!("/source/{project}?cmd=createkey"),
+        "application/octet-stream",
+        Vec::new(),
+    )
+    .await?;
+    for (i, path) in seed.iter().enumerate() {
+        let filename = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("invalid locked base filename")?;
+        let wipe = if i == 0 { "?wipe=1" } else { "" };
+        write_upstream(
+            run,
+            "Admin",
+            Method::PUT,
+            &format!("{base}/{filename}{wipe}"),
+            "application/octet-stream",
+            fs::read(path)?,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(in crate::e2e) async fn checkout_fixture(
+    run: &Run,
+    project: &str,
+    name: &str,
+    work: &Path,
+) -> Result<PathBuf> {
+    let meta = format!(
+        r#"<package project="{project}" name="{name}">
+  <title>{name}</title><description>OBSR lifecycle fixture</description>
+</package>"#
+    );
+    write_upstream(
+        run,
+        "alice",
+        Method::PUT,
+        &format!("/source/{project}/{name}/_meta"),
+        "application/xml",
+        meta.into_bytes(),
+    )
+    .await?;
+    upstream_osc(run, work, &["checkout", project, name], work).await?;
+    Ok(work.join(project).join(name))
+}
+
+pub(in crate::e2e) async fn upstream_osc(
+    run: &Run,
+    work: &Path,
+    args: &[&str],
+    cwd: &Path,
+) -> Result<String> {
     run.exec(
         Command::new(&run.python_osc)
             .arg("--config")
@@ -211,27 +244,27 @@ async fn upstream_osc(run: &Run, work: &Path, args: &[&str], cwd: &Path) -> Resu
     .await
 }
 
-struct Differential<'a> {
-    run: &'a mut Run,
+pub(in crate::e2e) struct Differential<'a> {
+    pub(in crate::e2e) run: &'a mut Run,
     reports: PathBuf,
     failures: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
-enum Side {
+pub(in crate::e2e) enum Side {
     Upstream,
     Obsr,
 }
 
 impl Side {
-    fn label(self) -> &'static str {
+    pub(in crate::e2e) fn label(self) -> &'static str {
         match self {
             Self::Upstream => "upstream",
             Self::Obsr => "obsr",
         }
     }
 
-    fn request(self, run: &Run, method: Method, path: &str) -> RequestBuilder {
+    pub(in crate::e2e) fn request(self, run: &Run, method: Method, path: &str) -> RequestBuilder {
         match self {
             Self::Upstream => upstream(run, "alice", method, path),
             Self::Obsr => run.request(method, path),
@@ -239,7 +272,25 @@ impl Side {
     }
 }
 
-impl Differential<'_> {
+impl<'a> Differential<'a> {
+    pub(in crate::e2e) fn new(run: &'a mut Run, reports: PathBuf) -> Self {
+        Self {
+            run,
+            reports,
+            failures: Vec::new(),
+        }
+    }
+
+    pub(in crate::e2e) fn finish(self) -> Result<()> {
+        ensure!(
+            self.failures.is_empty(),
+            "differential failed (see {}): {}",
+            self.reports.display(),
+            self.failures.join(", ")
+        );
+        Ok(())
+    }
+
     fn compare(&mut self, name: &str, upstream: String, candidate: String) -> Result<()> {
         let equal = upstream == candidate;
         for (target, data) in [("upstream", upstream), ("obsr", candidate)] {
@@ -254,7 +305,24 @@ impl Differential<'_> {
         Ok(())
     }
 
-    async fn probe(
+    pub(in crate::e2e) fn compare_results(
+        &mut self,
+        name: &str,
+        upstream: Result<String>,
+        obsr: Result<String>,
+    ) -> Result<()> {
+        let [upstream, obsr] =
+            [(Side::Upstream, upstream), (Side::Obsr, obsr)].map(|(side, value)| match value {
+                Ok(text) => text,
+                Err(err) => {
+                    self.failures.push(format!("{name}:{}", side.label()));
+                    format!("{err:#}")
+                }
+            });
+        self.compare(name, upstream, obsr)
+    }
+
+    pub(in crate::e2e) async fn probe(
         &mut self,
         name: &str,
         method: Method,
@@ -308,7 +376,7 @@ impl Differential<'_> {
         self.compare(name, baseline, candidate)
     }
 
-    async fn osc(
+    pub(in crate::e2e) async fn osc(
         &mut self,
         work: &Path,
         name: &str,
@@ -318,25 +386,15 @@ impl Differential<'_> {
         self.run.refresh().await?;
         let baseline = upstream_osc(self.run, work, args, work).await;
         let candidate = self.run.python_args(args, Some(work)).await;
-        let mut output = Vec::with_capacity(2);
-        for (side, value) in [(Side::Upstream, baseline), (Side::Obsr, candidate)] {
-            output.push(
-                match value.and_then(|text| normalize(side, text.as_bytes())) {
-                    Ok(text) => text,
-                    Err(err) => {
-                        self.failures.push(format!("{name}:{}", side.label()));
-                        format!("{err:#}")
-                    }
-                },
-            );
-        }
-        let candidate = output.pop().context("missing osc OBSR output")?;
-        let baseline = output.pop().context("missing osc upstream output")?;
-        self.compare(name, baseline, candidate)
+        self.compare_results(
+            name,
+            baseline.and_then(|text| normalize(Side::Upstream, text.as_bytes())),
+            candidate.and_then(|text| normalize(Side::Obsr, text.as_bytes())),
+        )
     }
 }
 
-fn xml_body(body: &[u8]) -> Result<String> {
+pub(in crate::e2e) fn xml_body(body: &[u8]) -> Result<String> {
     Ok(xml::normalize(body, &xml::Options::default(), &Rewrites::default())?.canonical)
 }
 
@@ -400,7 +458,7 @@ fn missing_buildinfo(_: Side, body: &[u8]) -> Result<String> {
     xml_body(body)
 }
 
-fn binary_list(_: Side, body: &[u8]) -> Result<String> {
+pub(in crate::e2e) fn binary_list(_: Side, body: &[u8]) -> Result<String> {
     Ok(xml::normalize(
         body,
         &xml::Options {
@@ -446,6 +504,10 @@ fn build_config(_: Side, body: &[u8]) -> Result<String> {
         text.lines().any(|line| line == "Type: arch"),
         "not an Arch build config"
     );
+    normalize_config(text)
+}
+
+pub(in crate::e2e) fn normalize_config(text: &str) -> Result<String> {
     // The upstream config renderer gets the vendor host from instance configuration.
     // Instances are intentionally distinct; the signing project stays literal.
     let vendor = "%vendor obs://";
@@ -561,6 +623,63 @@ async fn indexes(run: &Run, side: Side, work: &Path) -> Result<String> {
     .await
 }
 
+pub(in crate::e2e) async fn prepare(run: &Run, work: &Path, reports: &Path) -> Result<()> {
+    fs::create_dir(work)?;
+    fs::create_dir_all(reports)?;
+    let oracle = run.root.join("../../target/compat-oracle");
+    let pin = fs::read_to_string(run.root.join("upstream/UPSTREAM_REF"))?;
+    let actual = run
+        .exec(
+            Command::new("git")
+                .arg("-C")
+                .arg(oracle.join("open-build-service"))
+                .args(["rev-parse", "HEAD"]),
+        )
+        .await
+        .context("start the independent pinned OBS via crates/obsr-compat-qa/oracle/up.sh")?;
+    ensure!(
+        pin.trim() == actual.trim(),
+        "upstream checkout is not at UPSTREAM_REF"
+    );
+    let images =
+        fs::read(oracle.join("images.json")).context("missing upstream image provenance")?;
+    let images: serde_json::Value = serde_json::from_slice(&images)?;
+    for service in ["db", "cache", "backend", "worker", "frontend"] {
+        ensure!(
+            images[service]
+                .as_str()
+                .and_then(|value| value.strip_prefix("sha256:"))
+                .is_some_and(|hash| {
+                    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }),
+            "missing upstream {service} image digest"
+        );
+    }
+    let mut config = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(work.join("upstream.oscrc"))?;
+    writeln!(
+        config,
+        "[general]\napiurl = {UPSTREAM}\nuse_keyring = 0\n[{UPSTREAM}]\nuser = alice\npass = {PASSWORD}"
+    )?;
+    let version = upstream_osc(run, work, &["version"], work).await?;
+    ensure!(
+        version.trim() == OSC_VERSION,
+        "upstream osc must be {OSC_VERSION}, found {version:?}"
+    );
+    fs::write(
+        reports.join("provenance.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "upstream_ref": pin.trim(),
+            "python_osc": version.trim(),
+            "images": images,
+        }))?,
+    )?;
+    Ok(())
+}
+
 impl Run {
     /// Compare v1 with independent OBS builds and Python osc on the pinned stack.
     pub(in crate::e2e) async fn arch_oracle(&mut self, seed: &[PathBuf]) -> Result<()> {
@@ -568,68 +687,12 @@ impl Run {
         let fixtures = self.root.join("e2e/fixtures/arch");
         let work = self.private.join("arch-oracle");
         let reports = self.artifacts.join("arch-oracle");
-        fs::create_dir(&work)?;
-        fs::create_dir_all(&reports)?;
-        let oracle = self.root.join("../../target/compat-oracle");
-        let pin = fs::read_to_string(self.root.join("upstream/UPSTREAM_REF"))?;
-        let actual = self
-            .exec(
-                Command::new("git")
-                    .arg("-C")
-                    .arg(oracle.join("open-build-service"))
-                    .args(["rev-parse", "HEAD"]),
-            )
-            .await
-            .context("start the independent pinned OBS via crates/obsr-compat-qa/oracle/up.sh")?;
-        ensure!(
-            pin.trim() == actual.trim(),
-            "upstream checkout is not at UPSTREAM_REF"
-        );
-        let images =
-            fs::read(oracle.join("images.json")).context("missing upstream image provenance")?;
-        let images: serde_json::Value = serde_json::from_slice(&images)?;
-        for service in ["db", "cache", "backend", "worker", "frontend"] {
-            ensure!(
-                images[service]
-                    .as_str()
-                    .and_then(|value| value.strip_prefix("sha256:"))
-                    .is_some_and(|hash| {
-                        hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    }),
-                "missing upstream {service} image digest"
-            );
-        }
-        let mut config = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(work.join("upstream.oscrc"))?;
-        writeln!(
-            config,
-            "[general]\napiurl = {UPSTREAM}\nuse_keyring = 0\n[{UPSTREAM}]\nuser = alice\npass = {PASSWORD}"
-        )?;
-        let version = upstream_osc(self, &work, &["version"], &work).await?;
-        ensure!(
-            version.trim() == OSC_VERSION,
-            "upstream osc must be {OSC_VERSION}, found {version:?}"
-        );
-        fs::write(
-            reports.join("provenance.json"),
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "upstream_ref": pin.trim(),
-                "python_osc": version.trim(),
-                "images": images,
-            }))?,
-        )?;
+        prepare(self, &work, &reports).await?;
         let result = provision(self, &fixtures, seed, &work).await?;
         fs::write(reports.join("v1-result.upstream.xml"), self.scrub(&result))?;
         // Building on the oracle can outlast the OBSR token lifetime.
         self.refresh().await?;
-        let mut diff = Differential {
-            run: self,
-            reports,
-            failures: Vec::new(),
-        };
+        let mut diff = Differential::new(self, reports);
         let recipe = fs::read(fixtures.join("obsr-app/PKGBUILD"))?;
         // osc splits arguments at slashes before deciding which one is the recipe.
         fs::write(work.join("PKGBUILD"), &recipe)?;
@@ -782,27 +845,8 @@ impl Run {
         diff.run.refresh().await?;
         let upstream_index = indexes(diff.run, Side::Upstream, &work).await;
         let obsr_index = indexes(diff.run, Side::Obsr, &work).await;
-        let mut index_output = Vec::with_capacity(2);
-        for (side, index) in [("upstream", upstream_index), ("obsr", obsr_index)] {
-            index_output.push(match index {
-                Ok(index) => index,
-                Err(error) => {
-                    diff.failures.push(format!("indexes:{side}"));
-                    format!("{error:#}")
-                }
-            });
-        }
-        let candidate = index_output.pop().context("missing OBSR index output")?;
-        let baseline = index_output
-            .pop()
-            .context("missing upstream index output")?;
-        diff.compare("indexes", baseline, candidate)?;
-        ensure!(
-            diff.failures.is_empty(),
-            "Arch differential failed (see arch-oracle/): {}",
-            diff.failures.join(", ")
-        );
-        Ok(())
+        diff.compare_results("indexes", upstream_index, obsr_index)?;
+        diff.finish()
     }
 }
 

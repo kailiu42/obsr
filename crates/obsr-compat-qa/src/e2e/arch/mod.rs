@@ -1,7 +1,7 @@
 //! Arch lifecycle. Only the authenticated API supplies trust and build identities.
 
 mod build;
-mod oracle;
+pub(super) mod oracle;
 mod seed;
 
 use std::fs;
@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use reqwest::{Method, StatusCode};
-use roxmltree::Document;
 use tokio::process::Command;
 
 use super::{Run, publish};
@@ -31,38 +30,6 @@ pub(super) const STEPS: &[(&str, &[&str])] = &[
     ("arch.withdraw", &["arch.install-v2"]),
 ];
 
-fn project_fingerprint(xml: &str, listing: &str) -> Result<String> {
-    let doc = Document::parse(xml)?;
-    let root = doc.root_element();
-    ensure!(
-        root.has_tag_name("keyinfo") && root.attribute("project") == Some(PROJECT),
-        "expected a project key, not a fallback"
-    );
-    let mut keys = root.children().filter(|node| node.has_tag_name("pubkey"));
-    let fingerprint = keys
-        .next()
-        .and_then(|k| k.attribute("fingerprint"))
-        .context("missing project fingerprint")?
-        .replace(' ', "")
-        .to_ascii_uppercase();
-    ensure!(
-        keys.next().is_none()
-            && fingerprint.len() == 40
-            && fingerprint.bytes().all(|b| b.is_ascii_hexdigit()),
-        "expected one full OpenPGP v4 fingerprint"
-    );
-    let mut primary = listing.lines().filter(|line| line.starts_with("pub:"));
-    let actual = listing
-        .lines()
-        .find(|line| line.starts_with("fpr:"))
-        .and_then(|line| line.split(':').nth(9));
-    ensure!(
-        primary.next().is_some() && primary.next().is_none() && actual == Some(&fingerprint),
-        "_pubkey does not match _keyinfo"
-    );
-    Ok(fingerprint)
-}
-
 impl Run {
     pub(super) async fn arch_projects(&mut self) -> Result<()> {
         self.login_admin().await?;
@@ -72,33 +39,7 @@ impl Run {
         // The child inherits the base configuration along its sole repository path.
         self.project_meta("prj", PROJECT, "arch/project.xml")
             .await?;
-        self.refresh().await?;
-        let status = self
-            .request(Method::POST, &format!("/source/{PROJECT}?cmd=createkey"))
-            .send()
-            .await?
-            .status();
-        ensure!(status.is_success(), "creating Arch project key: {status}");
-        let info = self.get(&format!("/source/{PROJECT}/_keyinfo")).await?;
-        let key = self.get(&format!("/source/{PROJECT}/_pubkey")).await?;
-        let work = self.private.join("pacman");
-        fs::create_dir(&work)?;
-        fs::copy(self.ca.as_ref().context("missing CA")?, work.join("ca.pem"))?;
-        let path = work.join("project.asc");
-        fs::write(&path, key)?;
-        let home = tempfile::tempdir_in(&self.private)?;
-        let listing = self
-            .exec(
-                Command::new("gpg")
-                    .args(["--batch", "--no-options", "--homedir"])
-                    .arg(home.path())
-                    .args(["--with-colons", "--show-keys"])
-                    .arg(path),
-            )
-            .await?;
-        let fingerprint = project_fingerprint(&info, &listing)?;
-        fs::write(self.private.join("fingerprint"), &fingerprint)?;
-        fs::write(self.artifacts.join("project-fingerprint.txt"), fingerprint)?;
+        self.pin_project_key(PROJECT, "pacman").await?;
         self.exec(
             Command::new("sha256sum")
                 .current_dir(self.root.join("e2e/fixtures/arch"))
@@ -194,19 +135,8 @@ impl Run {
             self.artifacts.join(format!("{phase}-expected.tsv")),
             expected,
         )?;
-        let images: toml::Table =
-            toml::from_str(&fs::read_to_string(self.root.join("e2e/images.toml"))?)?;
-        let image = images
-            .get("arch")
-            .and_then(toml::Value::as_str)
-            .context("missing Arch client image")?;
-        ensure!(
-            image.split_once("@sha256:").is_some_and(
-                |(_, hash)| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
-            ),
-            "Arch image must be digest-pinned"
-        );
-        let fingerprint = fs::read_to_string(self.private.join("fingerprint"))?;
+        let image = self.pinned_image("arch")?;
+        let fingerprint = fs::read_to_string(work.join("fingerprint"))?;
         let script = self.root.join("e2e/container/verify-pacman.sh");
         let mut cmd = Command::new(&self.engine);
         cmd.args(["run", "--rm", "--network", "host"]);
@@ -224,7 +154,7 @@ impl Run {
             .args([
                 "--workdir",
                 "/work",
-                image,
+                &image,
                 "bash",
                 "/verify.sh",
                 phase,
@@ -243,19 +173,6 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pin_rejects_fallback_second_key_and_subkey_match() -> Result<()> {
-        let fp = "0123456789ABCDEF0123456789ABCDEF01234567";
-        let xml = format!(r#"<keyinfo project="{PROJECT}"><pubkey fingerprint="{fp}"/></keyinfo>"#);
-        let listing = format!("pub:\nfpr:::::::::{fp}:\n");
-        assert_eq!(project_fingerprint(&xml, &listing)?, fp);
-        assert!(project_fingerprint(&xml.replace(PROJECT, "parent"), &listing).is_err());
-        assert!(project_fingerprint(&xml, &listing.repeat(2)).is_err());
-        let sub = format!("pub:\nfpr:::::::::BAD:\nsub:\nfpr:::::::::{fp}:");
-        assert!(project_fingerprint(&xml, &sub).is_err());
-        Ok(())
-    }
 
     #[test]
     fn publication_must_be_clean_and_for_this_project() -> Result<()> {
